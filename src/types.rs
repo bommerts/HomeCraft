@@ -2359,6 +2359,25 @@ pub unsafe extern "C" fn along(w: *mut Json, s: f64) -> V {
 }
 
 impl PlanEdit<'_> {
+    /// Reorder a schedule without exposing its backing array to the caller.
+    pub(crate) fn sort_rows(
+        &mut self,
+        compare: impl Fn(PlanRef<'_>, PlanRef<'_>) -> std::cmp::Ordering,
+    ) {
+        let count = self.view().count();
+        if self.view().kind() != ARRAY || count < 2 {
+            return;
+        }
+        // SAFETY: the exclusive edit keeps the array live. Each comparison
+        // borrows two children only until the sorter resumes moving slots.
+        unsafe {
+            let slots = std::slice::from_raw_parts_mut((*self.as_mut_ptr()).child, count as usize);
+            crt_sort(slots, |&a, &b| {
+                compare(PlanRef::from_raw(a), PlanRef::from_raw(b))
+            });
+        }
+    }
+
     pub(crate) fn set_xy(&mut self, p: V) {
         self.set_number(c"x", p.x);
         self.set_number(c"y", p.y);

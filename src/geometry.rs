@@ -87,7 +87,7 @@ fn order(a: f64, b: f64) -> Ordering {
 /// and is visible in saved wall regions. Follow the Windows CRT `qsort` exactly
 /// so existing plans keep their joints. Indices stay in bounds even when a
 /// comparison is inconsistent.
-fn crt_sort<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
+pub(crate) fn crt_sort<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
     if items.len() < 2 {
         return;
     }
@@ -1868,6 +1868,73 @@ fn smallest_ring<'a>(rings: impl Iterator<Item = (Bounds, f64, &'a [V])>, p: V) 
     best
 }
 
+/// Owns the room geometry of one detection pass. Wall and tag pointers
+/// only identify nodes in the source plan. They are never owned here.
+pub(crate) struct DetectedFaces(Faces);
+
+impl DetectedFaces {
+    /// # Safety
+    /// Both arguments must be readable by detect. Resolve wall and tag
+    /// identities against the live plan before using them after an edit.
+    pub(crate) unsafe fn new(plan: *mut Json, level: *mut i8) -> Self {
+        Self(unsafe { detect(plan, level) })
+    }
+
+    pub(crate) fn limited(&self) -> bool {
+        self.0.limited
+    }
+
+    pub(crate) fn rooms(&self) -> &[Room] {
+        // SAFETY: detect supplies these arrays until the owner is dropped.
+        unsafe { view(self.0.room, self.0.n) }
+    }
+
+    pub(crate) fn edges(&self) -> &[Stretch] {
+        // SAFETY: the edge array is owned alongside the rooms.
+        unsafe { view(self.0.edge, self.0.edges) }
+    }
+
+    pub(crate) fn boundary(&self, index: usize) -> &[i32] {
+        let room = &self.rooms()[index];
+        // SAFETY: each detected room owns one edge index per corner.
+        unsafe { view(room.edges, room.n) }
+    }
+
+    pub(crate) fn corners(&self, index: usize) -> &[V] {
+        let room = &self.rooms()[index];
+        // SAFETY: only rooms returned by detect can reach this method.
+        unsafe { view(room.p, room.n) }
+    }
+
+    pub(crate) fn room_at(&self, p: V) -> Option<usize> {
+        let rings = self
+            .rooms()
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.bounds, r.area, self.corners(i)));
+        usize::try_from(smallest_ring(rings, p)).ok()
+    }
+
+    pub(crate) fn set_tag(&mut self, index: usize, tag: &mut PlanEdit<'_>) {
+        // SAFETY: the exclusive borrow permits updating the one identity.
+        assert!(index < self.rooms().len());
+        unsafe { (*self.0.room.add(index)).tag = tag.as_mut_ptr() };
+    }
+
+    /// For native readers that still accept a mutable pointer. Do not free
+    /// or modify the arrays through this pointer.
+    pub(crate) fn as_ptr_for_read(&mut self) -> *mut Faces {
+        &raw mut self.0
+    }
+}
+
+impl Drop for DetectedFaces {
+    fn drop(&mut self) {
+        // SAFETY: one owner, with no remaining references to its arrays.
+        unsafe { free_faces(&mut self.0) }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn room_at(f: *mut Faces, p: V) -> i32 {
     let rooms = view((*f).room, (*f).n).iter();
@@ -2800,6 +2867,24 @@ mod tests {
         assert_eq!(spans(7.0, 1), [(2.0, 10.0)]);
         assert_eq!(spans(5.0, 8), [(2.0, 50.0)]);
         assert!(spans(20.0, 8).is_empty());
+    }
+
+    #[test]
+    fn owned_room_geometry_survives_plan_release() {
+        let faces = {
+            let plan = Plan::new(&format!(r#"{{"walls":[{}]}}"#, box_walls().join(",")));
+            // SAFETY: both inputs are live for detection. Never follow the
+            // wall or tag pointers after leaving this scope.
+            unsafe { DetectedFaces::new(plan.0, key(c"L")) }
+        };
+        assert!(!faces.limited());
+        assert_eq!(faces.rooms().len(), 1);
+        assert_eq!(faces.room_at(v(50.0, 50.0)), Some(0));
+        assert_eq!(faces.room_at(v(-50.0, 50.0)), None);
+        assert_eq!(faces.boundary(0).len(), faces.corners(0).len());
+        for &side in faces.boundary(0) {
+            assert!(faces.edges().get(side as usize / 2).is_some());
+        }
     }
 
     #[test]

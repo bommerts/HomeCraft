@@ -38,6 +38,15 @@ read-only allocation shared by all its nodes.
 before replacing the destination.
 
 Geometry and terrain calculations work on slices and owned buffers.
+`DetectedFaces` owns room outlines and edges for wall edits, foundations
+and Chief imports. Its wall and tag pointers identify objects in the
+source plan. Check that they still belong to the plan after edits.
+The geometry is released when the owner goes out of scope.
+
+When a tie can affect a roof outline, a joint or the order of exported
+faces, use `crt_sort` to preserve the Windows sort order on a Rust slice.
+Schedule builders use `PlanEdit::sort_rows` for the same reason.
+
 Each joist bay owns its floor panels, including their corner, edge and
 rim data. Support cuts finish before panels are grouped. A shared open
 edge joins two panels, while a bearing edge keeps them separate.
@@ -53,6 +62,10 @@ DXF records use offsets into owned text. The drawing and its layer data
 must remain live and unchanged while the importer builds the new objects.
 Plant meshes are shared while drawing. The cache keeps up to 256 meshes
 and 24 MiB of mesh data. Eviction leaves active draws intact.
+Each drawing thread caches up to 32 plan picture tiles with a combined
+limit of 32 MiB of pixel data. A draw holds a reference until it removes
+the bitmap from the Windows device context. HDR import validates one
+scanline at a time before embedding the original file.
 
 Keep each typed callback paired with its original context. Use `Option`
 for callbacks that may be absent. The Windows media and imaging methods

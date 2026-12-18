@@ -12973,6 +12973,10 @@ static void painter_scope_commands(const wchar_t *dir) {
     CHECK(!enabled_edit(MAT_DUPLICATE) && !paint_current());
     command(MAT_RESTORE);
     CHECK(paint_current() == red && count(get(opts, "recent")) == 1);
+    /* Alt switches to picking one surface. Exercise both states explicitly
+       on this thread so a physical key cannot select a different paint scope. */
+    BYTE saved[256], keys[256] = {0};
+    CHECK(GetKeyboardState(saved) && SetKeyboardState(keys));
     V wall = v(70, 2);
     paint_motion(wall, v(70, 2));
     CHECK(paint_preview() && paint_preview()->n == 1);
@@ -12984,6 +12988,15 @@ static void painter_scope_commands(const wchar_t *dir) {
     CHECK(is(opts, "scope", "room") && paint_preview() && paint_preview()->n == 4);
     command(MAT_FLOOR);
     CHECK(is(opts, "scope", "floor") && paint_preview() && paint_preview()->n >= 8);
+    keys[VK_MENU] = 128;
+    CHECK(SetKeyboardState(keys));
+    paint_motion(wall, wall);
+    CHECK(paint_preview() && paint_preview()->n == 1);
+    keys[VK_MENU] = 0;
+    CHECK(SetKeyboardState(keys));
+    paint_motion(wall, wall);
+    CHECK(paint_preview() && paint_preview()->n >= 8);
+    CHECK(SetKeyboardState(saved));
     command(MAT_EDIT);
     CHECK(app.variant == PAINT_EDIT && app.tool == PAINT_TOOL);
     command(MAT_ROOM);

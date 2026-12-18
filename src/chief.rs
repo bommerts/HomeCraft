@@ -1,5170 +1,3839 @@
+//! Import of Chief Architect `.plan` drawings.
+//!
+//! The file is one borrowed byte slice. Every read from it is checked, and a
+//! read past the end of a record yields zero, NaN or nothing. Records form a
+//! tree of indices into one list. Only the calls into the shared plan, wall and
+//! room code use raw nodes, each inside a small helper.
+
 use crate::*;
-const MAX_RECORDS: i32 = 250000;
-const MAX_WALLS: i32 = 5000;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, OsString};
+use std::io::Read;
+use std::ops::{Deref, Range};
+use std::os::windows::ffi::OsStringExt;
+
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RECORDS: usize = 250_000;
+const MAX_WALLS: usize = 5000;
+const MAX_FLOORS: usize = 256;
 const MAX_ITEMS: i32 = 16000;
-const MAX_VERTICES: i32 = 100000;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Record {
-    pub p: *mut u8,
-    pub len: i32,
-    pub type_: i32,
-    pub parent: *mut Record,
-    pub first: *mut Record,
-    pub last: *mut Record,
-    pub next: *mut Record,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Span {
-    pub lo: i32,
-    pub hi: i32,
-    pub next: *mut Record,
-}
-unsafe fn offset(c: *mut Record, child: *mut Record) -> i32 {
-    return if !child.is_null() {
-        ((*child).p.offset_from((*c).p) as i32)
-    } else {
-        (*c).len
-    };
+const MAX_VERTICES: usize = 100_000;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const SUMMARY_CHARS: usize = 2048;
+const X12: u32 = 2994;
+
+/// A static message for `ChiefReport::error`.
+type Failure = *mut u16;
+
+fn too_large() -> Failure {
+    wide_ptr!("This plan exceeds the import limits. Use a smaller .plan file.")
 }
 
-unsafe fn span(c: *mut Record, prior: *mut Record) -> Span {
-    let next: *mut Record = if !prior.is_null() {
-        (*prior).next
-    } else {
-        (*c).first
-    };
-    return Span {
-        lo: if !prior.is_null() {
-            (offset(c, prior) + (*prior).len)
-        } else {
-            8
-        },
-        hi: offset(c, next),
-        next: next,
-    };
+fn nothing_found() -> Failure {
+    wide_ptr!("No supported drawing objects were found in this .plan file.")
 }
 
-unsafe fn child_of(c: *mut Record, type_: i32) -> *mut Record {
-    {
-        let mut r: *mut Record = (*c).first;
-        while !r.is_null() {
-            if (*r).type_ == type_ {
-                return r;
-            }
-            r = (*r).next;
+/// Text built by the importer, which never contains a NUL.
+fn c_string(text: String) -> CString {
+    CString::new(text).unwrap_or_default()
+}
+
+/* Checked reads */
+
+#[derive(Clone, Copy)]
+struct Bytes<'a>(&'a [u8]);
+
+/// A straight run as stored in the file: start, unit direction and length.
+#[derive(Clone, Copy, Default)]
+struct Run {
+    start: V,
+    dir: V,
+    len: f64,
+}
+
+impl Run {
+    fn end(self) -> V {
+        add(self.start, mul(self.dir, self.len))
+    }
+}
+
+impl<'a> Bytes<'a> {
+    fn len(self) -> i32 {
+        self.0.len() as i32
+    }
+
+    fn slice(self, pos: i32, len: usize) -> Option<&'a [u8]> {
+        let pos = usize::try_from(pos).ok()?;
+        self.0.get(pos..pos.checked_add(len)?)
+    }
+
+    fn array<const N: usize>(self, pos: i32) -> Option<[u8; N]> {
+        self.slice(pos, N)?.try_into().ok()
+    }
+
+    fn byte(self, pos: i32) -> u8 {
+        self.array::<1>(pos).map_or(0, |b| b[0])
+    }
+
+    fn word(self, pos: i32) -> i32 {
+        self.array(pos).map_or(0, u16::from_le_bytes).into()
+    }
+
+    fn long(self, pos: i32) -> u32 {
+        self.array(pos).map_or(0, u32::from_le_bytes)
+    }
+
+    fn real(self, pos: i32) -> f64 {
+        self.array(pos).map_or(f64::NAN, f64::from_le_bytes)
+    }
+
+    /// The file measures Y upward. The plan measures it downward.
+    fn pair(self, pos: i32) -> V {
+        v(self.real(pos), -self.real(pos + 8))
+    }
+
+    fn run(self, pos: i32) -> Option<Run> {
+        let run = Run {
+            start: self.pair(pos),
+            dir: self.pair(pos + 16),
+            len: self.real(pos + 32),
+        };
+        (within(run.start, 10_000_000.0)
+            && (length(run.dir) - 1.0).abs() < 1e-6
+            && between(run.len, 0.0, 100_000.0))
+        .then_some(run)
+    }
+
+    /// Counted, terminated, printable ASCII text.
+    fn string(self, pos: i32, limit: u32) -> Option<&'a CStr> {
+        let n = self.long(pos);
+        if n == 0 || n > limit {
+            return None;
         }
+        let text = self.slice(pos + 4, n as usize + 1)?;
+        let (_, body) = text.split_last()?;
+        if !body.iter().all(|b| matches!(b, 9..=13 | 32..=126)) {
+            return None;
+        }
+        CStr::from_bytes_with_nul(text).ok()
     }
-    return null_mut::<Record>();
-}
-
-unsafe fn word_at(c: *mut Record, pos: i32) -> u32 {
-    if pos < 0 || pos > (*c).len - 2 {
-        return 0u32;
-    }
-    return ((*(*c).p.offset(pos as isize) as u32)
-        | ((*(*c).p.offset((pos + 1) as isize) as u32) << 8));
-}
-
-unsafe fn u32(c: *mut Record, pos: i32) -> u32 {
-    let mut x: u32 = 0u32;
-    if pos >= 0 && pos <= (*c).len - 4 {
-        memcpy(
-            &raw mut x as *mut c_void,
-            (*c).p.offset(pos as isize) as *mut c_void,
-            4usize,
-        );
-    }
-    return x;
-}
-
-unsafe fn real_at(c: *mut Record, pos: i32) -> f64 {
-    let mut x: f64 = f32::NAN as f64;
-    if pos >= 0 && pos <= (*c).len - 8 {
-        memcpy(
-            &raw mut x as *mut c_void,
-            (*c).p.offset(pos as isize) as *mut c_void,
-            8usize,
-        );
-    }
-    return x;
-}
-
-unsafe fn pair_at(c: *mut Record, pos: i32) -> V {
-    return v(real_at(c, pos), -real_at(c, pos + 8));
 }
 
 fn within(p: V, range: f64) -> bool {
-    return fabs(p.x) <= range && fabs(p.y) <= range;
+    p.x.abs() <= range && p.y.abs() <= range
 }
 
 fn between(n: f64, lo: f64, hi: f64) -> bool {
-    return n >= lo && n <= hi;
+    n >= lo && n <= hi
 }
 
 fn fraction(x: f64, denom: i32, tolerance: f64) -> bool {
-    return (fabs(x * (denom as f64) - round(x * (denom as f64))) < tolerance);
+    let x = x * f64::from(denom);
+    (x - x.round()).abs() < tolerance
 }
 
-unsafe fn string_at(r: *mut Record, p: i32, limit: u32) -> *mut i8 {
-    let n: u32 = u32(r, p);
-    if n == 0
-        || n > limit
-        || p + 5 + (n as i32) > (*r).len
-        || (*(*r).p.offset((((p + 4) as u32) + n) as isize) as i32) != 0
-    {
-        return null_mut::<i8>();
+/* The record tree */
+
+/// Links are positions in the record list. The file is at 0, which can never
+/// be a child or sibling, so 0 also means none.
+struct Item<'a> {
+    bytes: Bytes<'a>,
+    start: u32,
+    kind: i32,
+    parent: u32,
+    first: u32,
+    last: u32,
+    next: u32,
+}
+
+impl<'a> Item<'a> {
+    fn new(bytes: &'a [u8], start: usize, kind: i32, parent: usize) -> Self {
+        Self {
+            bytes: Bytes(bytes),
+            start: start as u32,
+            kind,
+            parent: parent as u32,
+            first: 0,
+            last: 0,
+            next: 0,
+        }
     }
-    let s: *mut u8 = (*r).p.offset(p as isize).offset(4isize);
-    {
-        let mut i: u32 = 0u32;
-        while i < n {
-            if ((*s.offset(i as isize) as i32) < 9
-                || ((*s.offset(i as isize) as i32) > 13 && (*s.offset(i as isize) as i32) < 32)
-                || (*s.offset(i as isize) as i32) > 126)
-            {
-                return null_mut::<i8>();
+
+    fn end(&self) -> usize {
+        self.start as usize + self.bytes.0.len()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Record<'a> {
+    items: &'a [Item<'a>],
+    index: usize,
+}
+
+impl<'a> Deref for Record<'a> {
+    type Target = Bytes<'a>;
+
+    fn deref(&self) -> &Bytes<'a> {
+        &self.item().bytes
+    }
+}
+
+impl<'a> Record<'a> {
+    fn item(self) -> &'a Item<'a> {
+        &self.items[self.index]
+    }
+
+    fn kind(self) -> i32 {
+        self.item().kind
+    }
+
+    fn link(self, index: u32) -> Option<Self> {
+        (index != 0).then_some(Self {
+            index: index as usize,
+            ..self
+        })
+    }
+
+    fn first(self) -> Option<Self> {
+        self.link(self.item().first)
+    }
+
+    fn next(self) -> Option<Self> {
+        self.link(self.item().next)
+    }
+
+    fn children(self) -> impl Iterator<Item = Self> + 'a {
+        std::iter::successors(self.first(), |child| child.next())
+    }
+
+    fn child(self, kind: i32) -> Option<Self> {
+        self.children().find(|child| child.kind() == kind)
+    }
+
+    /// Where a child starts, or the end of this record without one.
+    fn offset(self, child: Option<Self>) -> i32 {
+        child.map_or(self.len(), |child| {
+            child.item().start as i32 - self.item().start as i32
+        })
+    }
+
+    /// The stretches of this record's own data between its children.
+    fn spans(self) -> impl Iterator<Item = (i32, i32)> + 'a {
+        let starts = self
+            .children()
+            .map(move |child| self.offset(Some(child)) + child.len());
+        let ends = self.children().map(move |child| self.offset(Some(child)));
+        std::iter::once(8)
+            .chain(starts)
+            .zip(ends.chain(std::iter::once(self.len())))
+            .take_while(move |&(lo, _)| lo < self.len())
+    }
+}
+
+fn index_records(file: &[u8], start: usize, version: u32) -> Result<Vec<Item<'_>>, Failure> {
+    let capacity = (file.len() / 8 + 1).min(MAX_RECORDS);
+    let data = Bytes(file);
+    let mut items = vec![Item::new(file, 0, 0, 0)];
+    let mut parent = 0;
+    let mut i = start;
+    while i + 8 <= file.len() {
+        if file[i] != 0xcd || file[i + 1] != 0xab {
+            i += 1;
+            continue;
+        }
+        while parent != 0 && i >= items[parent].end() {
+            parent = items[parent].parent as usize;
+        }
+        let kind = data.word(i as i32 + 2);
+        let size = data.long(i as i32 + 4) as usize;
+        if size < 4 || size > file.len() - i - 4 {
+            if parent == 0 && kind == 30 {
+                return Err(wide_ptr!("The .plan file has a truncated floor record."));
             }
             i += 1;
+            continue;
         }
-    }
-    return s as *mut i8;
-}
-
-unsafe fn contains(mut s: *mut i8, part: *mut i8) -> bool {
-    let n: usize = strlen(part);
-    while (*s) != 0 {
-        if _strnicmp(s, part, n) == 0 {
-            return true;
-        }
-        s = s.add(1);
-    }
-    return false;
-}
-
-unsafe fn matches(s: *mut i8, mut choices: *mut i8) -> bool {
-    let mut pattern: [i8; 64] = [0; 64];
-    while (*choices) != 0 {
-        let len: usize = strcspn(choices, c"|".as_ptr().cast_mut());
-        if len > 0usize && len < size_of::<[i8; 64]>() {
-            memcpy(
-                (&raw mut pattern as *mut i8) as *mut c_void,
-                choices as *mut c_void,
-                len,
-            );
-            pattern[len as usize] = 0 as i8;
-            let mut single: *mut i8 = strchr(&raw mut pattern as *mut i8, 63);
-            let mut tail: *mut i8 = strchr(&raw mut pattern as *mut i8, 42);
-            if !single.is_null() {
-                (*{
-                    let place = &raw mut single;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = 0 as i8;
-                let prefix: usize = strlen(&raw mut pattern as *mut i8);
-                {
-                    let mut p: *mut i8 = s;
-                    while (*p) != 0 {
-                        if _strnicmp(p, &raw mut pattern as *mut i8, prefix) == 0
-                            && (*p.offset(prefix as isize) as i32) != 0
-                            && _strnicmp(
-                                p.offset(prefix as isize).offset(1isize),
-                                single,
-                                strlen(single),
-                            ) == 0
-                        {
-                            return true;
-                        }
-                        p = p.add(1);
-                    }
-                }
-            } else if !tail.is_null() {
-                (*{
-                    let place = &raw mut tail;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = 0 as i8;
-                let prefix: usize = strlen(&raw mut pattern as *mut i8);
-                {
-                    let mut p: *mut i8 = s;
-                    while (*p) != 0 {
-                        if _strnicmp(p, &raw mut pattern as *mut i8, prefix) == 0
-                            && (contains(p.offset(prefix as isize), tail) as i32) != 0
-                        {
-                            return true;
-                        }
-                        p = p.add(1);
-                    }
-                }
-            } else if (pattern[0] as i32) == 126
-                && len >= 3usize
-                && (pattern[(len - 1usize) as usize] as i32) == 126
-            {
-                pattern[(len - 1usize) as usize] = 0 as i8;
-                {
-                    let mut p: *mut i8 = s;
-                    while (*p) != 0 {
-                        if (p == s || isalnum((*p.offset(-1i32 as isize) as u8) as i32) == 0)
-                            && _strnicmp(
-                                p,
-                                (&raw mut pattern as *mut i8).offset(1isize),
-                                len - 2usize,
-                            ) == 0
-                            && isalnum((*p.offset((len - 2usize) as isize) as u8) as i32) == 0
-                        {
-                            return true;
-                        }
-                        p = p.add(1);
-                    }
-                }
-            } else if contains(s, &raw mut pattern as *mut i8) {
-                return true;
-            }
-        }
-        {
-            let place = &raw mut choices;
-            *place = (*place).offset(len as isize);
-            *place
-        };
-        if (*choices) != 0 {
-            choices = choices.add(1);
-        }
-    }
-    return false;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Match {
-    pub pattern: *mut i8,
-    pub name: *mut i8,
-}
-unsafe fn classify(s: *mut i8, mut rules: *mut Match, fallback: *mut i8) -> *mut i8 {
-    while !(*rules).pattern.is_null() {
-        if matches(s, (*rules).pattern) {
-            return (*rules).name;
-        }
-        rules = rules.add(1);
-    }
-    return fallback;
-}
-
-unsafe fn boilerplate(s: *mut i8) -> bool {
-    let mut skip: [*mut i8; 15] = [
-        c"description".as_ptr().cast_mut(),
-        c"%automatic_description%".as_ptr().cast_mut(),
-        c"Default".as_ptr().cast_mut(),
-        c"Default Base Molding".as_ptr().cast_mut(),
-        c"Arial".as_ptr().cast_mut(),
-        c"Chief Blueprint".as_ptr().cast_mut(),
-        c"Tahoma".as_ptr().cast_mut(),
-        c"Calibri".as_ptr().cast_mut(),
-        c"Times New Roman".as_ptr().cast_mut(),
-        c"Copyright".as_ptr().cast_mut(),
-        c"Chief Architect, Inc.".as_ptr().cast_mut(),
-        c"Windows-1252".as_ptr().cast_mut(),
-        c"--N/A--".as_ptr().cast_mut(),
-        c"PADDLE".as_ptr().cast_mut(),
-        c"HARDWARE".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(s, skip[i as usize]) == 0 {
-                return true;
-            }
+        let end = i + size + 4;
+        if end > items[parent].end() {
             i += 1;
+            continue;
         }
-    }
-    return false;
-}
-
-unsafe fn labels(r: *mut Record, start: i32, out: *mut i8) -> *mut i8 {
-    let mut last: *mut i8 = null_mut::<i8>();
-    let mut used: usize = 0usize;
-    (*out.offset(0isize)) = 0 as i8;
-    {
-        let mut i: i32 = start;
-        'cycle1: while i <= (*r).len - 6 && used < 1900usize {
-            {
-                let s: *mut i8 = string_at(r, i, 120u32);
-                if s.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let n: usize = strlen(s);
-                i += (n as i32) + 4;
-                if (n < 2usize || (*s as i32) == 61 || (boilerplate(s) as i32) != 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if used != 0 {
-                    (*out.offset({
-                        let old = used;
-                        used += 1;
-                        old
-                    } as isize)) = 32 as i8;
-                }
-                memcpy(
-                    out.offset(used as isize) as *mut c_void,
-                    s as *mut c_void,
-                    n + 1usize,
-                );
-                used += n;
-                if (*r).type_ == 123 {
-                    if last.is_null()
-                        && n >= 3usize
-                        && isdigit((*s.offset(0isize) as u8) as i32) == 0
-                        && strchr(s, 37).is_null()
-                    {
-                        last = s;
-                    }
-                } else if !matches(s, c"Living Area|Standard Area".as_ptr().cast_mut())
-                    && strspn(s, c"0123456789 \t'\".,xX/-".as_ptr().cast_mut()) != n
-                {
-                    last = s;
-                }
-            }
-            i += 1;
+        // The file itself takes one extra entry.
+        if items.len() > capacity {
+            return Err(too_large());
         }
-    }
-    return last;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct WallType {
-    pub ref_: u32,
-    pub count: u32,
-    pub name: *mut i8,
-    pub kind: *mut i8,
-    pub type_: *mut i8,
-    pub width: f64,
-    pub record: *mut Record,
-    pub data: i32,
-    pub stride: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Wall {
-    pub record: *mut Record,
-    pub a: V,
-    pub b: V,
-    pub start: V,
-    pub dir: V,
-    pub len: f64,
-    pub type_: *mut WallType,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Storey {
-    pub record: *mut Record,
-    pub level: *mut Json,
-    pub z: f64,
-    pub height: f64,
-    pub begin: i32,
-    pub end: i32,
-    pub start_wall: i32,
-    pub end_wall: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Chief {
-    pub report: *mut ChiefReport,
-    pub records: *mut Record,
-    pub count: i32,
-    pub types: i32,
-    pub nfloors: i32,
-    pub nwalls: i32,
-    pub vertices: i32,
-    pub items: i32,
-    pub image_bytes: u32,
-    pub definitions: *mut WallType,
-    pub custom: *mut *mut WallType,
-    pub uses: *mut Json,
-    pub walls: *mut Wall,
-    pub floors: [Storey; 256],
-    pub p: *mut Json,
-    pub shift: V,
-    pub pitch: f64,
-    pub bounds: *mut Bounds,
-    pub sheet: bool,
-}
-static mut too_large: *mut u16 =
-    wide_ptr!("This plan exceeds the import limits. Use a smaller .plan file.");
-unsafe fn index_records(c: *mut Chief, file: *mut Record, start: i32) -> bool {
-    let mut capacity: i32 = (*file).len / 8 + 1;
-    if capacity > MAX_RECORDS {
-        capacity = MAX_RECORDS;
-    }
-    (*c).records = (resize(
-        null_mut::<c_void>(),
-        ((capacity as usize) * size_of::<Record>()),
-    ) as *mut Record);
-    let mut parent: *mut Record = file;
-    {
-        let mut i: i32 = start;
-        'cycle1: while i <= (*file).len - 8 {
-            {
-                if (*(*file).p.offset(i as isize) as i32) != 205
-                    || (*(*file).p.offset((i + 1) as isize) as i32) != 171
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                while parent != file
-                    && (*file).p.offset(i as isize) >= (*parent).p.offset((*parent).len as isize)
-                {
-                    parent = (*parent).parent;
-                }
-                let type_: i32 = word_at(file, i + 2) as i32;
-                let length0: u32 = u32(file, i + 4);
-                if (length0 < 4u32 || length0 > (((*file).len - i - 4) as u32)) {
-                    if parent == file && type_ == 30 {
-                        (*(*c).report).error =
-                            wide_ptr!("The .plan file has a truncated floor record.");
-                        return false;
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let len: i32 = (length0 as i32) + 4;
-                if (*file).p.offset(i as isize).offset(len as isize)
-                    > (*parent).p.offset((*parent).len as isize)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*c).count >= capacity {
-                    (*(*c).report).error = too_large;
-                    return false;
-                }
-                let r: *mut Record = (*c).records.offset({
-                    let old = (*c).count;
-                    (*c).count += 1;
-                    old
-                } as isize);
-                (*r) = Record {
-                    p: (*file).p.offset(i as isize),
-                    len: len,
-                    type_: type_,
-                    parent: parent,
-                    ..Default::default()
-                };
-                if !(*parent).last.is_null() {
-                    (*(*parent).last).next = r;
-                } else {
-                    (*parent).first = r;
-                }
-                (*parent).last = r;
-                if type_ == 75 && (*parent).type_ == 30 && (*(*c).report).version == 2994u32 {
-                    i += len - 1;
-                } else {
-                    parent = r;
-                    i += 7;
-                }
-            }
-            i += 1;
+        let index = items.len();
+        items.push(Item::new(&file[i..end], i, kind, parent));
+        match items[parent].last as usize {
+            0 => items[parent].first = index as u32,
+            last => items[last].next = index as u32,
         }
-    }
-    return true;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ChiefRecord251 {
-    pub code: i32,
-    pub label: *mut u16,
-}
-static mut categories: [ChiefRecord251; 23] = [
-    ChiefRecord251 {
-        code: 6,
-        label: wide_ptr!("walls"),
-    },
-    ChiefRecord251 {
-        code: 9,
-        label: wide_ptr!("doors"),
-    },
-    ChiefRecord251 {
-        code: 10,
-        label: wide_ptr!("windows"),
-    },
-    ChiefRecord251 {
-        code: 15,
-        label: wide_ptr!("cabinets"),
-    },
-    ChiefRecord251 {
-        code: 21,
-        label: wide_ptr!("electrical"),
-    },
-    ChiefRecord251 {
-        code: 24,
-        label: wide_ptr!("dimensions"),
-    },
-    ChiefRecord251 {
-        code: 25,
-        label: wide_ptr!("labels"),
-    },
-    ChiefRecord251 {
-        code: 31,
-        label: wide_ptr!("lines"),
-    },
-    ChiefRecord251 {
-        code: 33,
-        label: wide_ptr!("boxes"),
-    },
-    ChiefRecord251 {
-        code: 38,
-        label: wide_ptr!("page boundaries"),
-    },
-    ChiefRecord251 {
-        code: 46,
-        label: wide_ptr!("stair flights"),
-    },
-    ChiefRecord251 {
-        code: 47,
-        label: wide_ptr!("landings"),
-    },
-    ChiefRecord251 {
-        code: 48,
-        label: wide_ptr!("leaders"),
-    },
-    ChiefRecord251 {
-        code: 50,
-        label: wide_ptr!("roof planes"),
-    },
-    ChiefRecord251 {
-        code: 52,
-        label: wide_ptr!("CAD outlines"),
-    },
-    ChiefRecord251 {
-        code: 55,
-        label: wide_ptr!("mulled windows"),
-    },
-    ChiefRecord251 {
-        code: 67,
-        label: wide_ptr!("markers"),
-    },
-    ChiefRecord251 {
-        code: 75,
-        label: wide_ptr!("pictures"),
-    },
-    ChiefRecord251 {
-        code: 79,
-        label: wide_ptr!("sheet details"),
-    },
-    ChiefRecord251 {
-        code: 93,
-        label: wide_ptr!("moldings"),
-    },
-    ChiefRecord251 {
-        code: 123,
-        label: wide_ptr!("fixtures"),
-    },
-    ChiefRecord251 {
-        code: 320,
-        label: wide_ptr!("notes"),
-    },
-    ChiefRecord251 {
-        code: -1i32,
-        label: wide_ptr!("other records"),
-    },
-];
-unsafe fn skipped(c: *mut Chief, code: i32) {
-    let mut i: i32 = 0;
-    while (i < ((size_of::<[ChiefRecord251; 23]>() / size_of::<ChiefRecord251>()) as i32) - 1
-        && categories[i as usize].code != code)
-    {
-        i += 1;
-    }
-    (*(*c).report).omitted[i as usize] += 1;
-    (*(*c).report).skipped += 1;
-}
-
-unsafe fn guess_width(name: *mut i8) -> f64 {
-    if matches(name, c"divider|invisible".as_ptr().cast_mut()) {
-        return 0.5f64;
-    }
-    if contains(name, c"glass".as_ptr().cast_mut()) {
-        return 0.5f64;
-    }
-    if matches(name, c"railing|fence".as_ptr().cast_mut()) {
-        return 3.5f64;
-    }
-    let mut sizes: [*mut i8; 5] = [
-        c"brick".as_ptr().cast_mut(),
-        c"siding".as_ptr().cast_mut(),
-        c"stucco".as_ptr().cast_mut(),
-        c"interior".as_ptr().cast_mut(),
-        c"fire".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                {
-                    let mut s: *mut i8 = name;
-                    'cycle2: while (*s) != 0 {
-                        {
-                            if _strnicmp(s, sizes[i as usize], strlen(sizes[i as usize])) != 0 {
-                                {
-                                    s = s.add(1);
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !strchr(s, 54).is_null() {
-                                return if i != 0 { 6.5f64 } else { 10.4475f64 };
-                            }
-                            if !strchr(s, 52).is_null() {
-                                return if i != 0 { 4.5f64 } else { 8.4475f64 };
-                            }
-                            break 'cycle2;
-                        }
-                        s = s.add(1);
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut s: *mut i8 = name;
-        'cycle3: while (*s) != 0 {
-            {
-                if isdigit((*s as u8) as i32) == 0 {
-                    {
-                        s = s.add(1);
-                        continue 'cycle3;
-                    }
-                }
-                let mut end: *mut i8 = null_mut::<i8>();
-                let width: f64 = strtod(s, &raw mut end);
-                while isspace((*end as u8) as i32) != 0 {
-                    end = end.add(1);
-                }
-                if (*end as i32) == 34 && (between(width, 0.1f64, 48.0f64) as i32) != 0 {
-                    return width;
-                }
-                s = end.offset(-1isize);
-            }
-            s = s.add(1);
-        }
-    }
-    return 4.5f64;
-}
-
-unsafe extern "C" fn by_ref(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: u32 = (*(a as *mut WallType)).ref_;
-    let y: u32 = (*(b as *mut WallType)).ref_;
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-unsafe fn wall_types(c: *mut Chief, file: *mut Record) {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*c).count {
-            {
-                let r: *mut Record = (*c).records.offset(i as isize);
-                if (*r).type_ != 215 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let off: i32 = offset(file, r);
-                let name: *mut i8 = string_at(r, 8, 120u32);
-                if name.is_null() || off < 8 || u32(file, off - 4) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let pos: i32 = 13 + (strlen(name) as i32);
-                let bytes: i32 = (*r).len - pos;
-                let n: u32 = u32(r, pos);
-                if bytes < 8 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut t: WallType = WallType {
-                    ref_: u32(file, off - 8),
-                    count: n,
-                    name: name,
-                    kind: c"wall".as_ptr().cast_mut(),
-                    width: f32::NAN as f64,
-                    record: r,
-                    data: pos + 4,
-                    ..Default::default()
-                };
-                if (n >= 2u32 && n <= 32u32 && ((bytes - 55) % (n as i32)) == 0) {
-                    let stride: i32 = (bytes - 55) / (n as i32);
-                    if stride >= 40 && stride <= 1024 {
-                        let mut prev: f64 = real_at(r, t.data);
-                        let mut valid: bool = prev == 0.0f64;
-                        {
-                            let mut k: i32 = 1;
-                            while (k < (n as i32)) {
-                                {
-                                    let value: f64 = real_at(r, t.data + k * stride);
-                                    valid = ((valid as i32) != 0
-                                        && value - prev >= 5e-07f64
-                                        && value <= 48.0f64);
-                                    prev = value;
-                                }
-                                k += 1;
-                            }
-                        }
-                        if valid {
-                            t.stride = stride;
-                        }
-                        if between(prev, 0.0f64, 48.0f64) {
-                            t.width = prev;
-                        }
-                    }
-                }
-                if !(fpclassify(2, 1, -1i32, -2i32, 0, t.width as f64) <= 0) {
-                    t.width = guess_width(name);
-                }
-                if matches(name, c"divider|invisible".as_ptr().cast_mut()) {
-                    t.kind = c"divider".as_ptr().cast_mut();
-                    t.width = 0.5f64;
-                } else if matches(name, c"railing|fence".as_ptr().cast_mut()) {
-                    t.kind = c"railing".as_ptr().cast_mut();
-                    t.type_ = c"railing".as_ptr().cast_mut();
-                    if t.width <= 0.5f64 {
-                        t.width = 3.5f64;
-                    }
-                } else if contains(name, c"glass".as_ptr().cast_mut()) {
-                    t.type_ = c"glass-wall".as_ptr().cast_mut();
-                    if t.width <= 0.1f64 {
-                        t.width = 0.5f64;
-                    }
-                } else if matches(
-                    name,
-                    c"foundation|concrete|cmu|block|footing|stem wall"
-                        .as_ptr()
-                        .cast_mut(),
-                ) {
-                    t.kind = c"foundation".as_ptr().cast_mut();
-                }
-                if ((*c).types % 64) == 0 {
-                    (*c).definitions = (resize(
-                        (*c).definitions as *mut c_void,
-                        ((((*c).types as usize) + 64usize) * size_of::<WallType>()),
-                    ) as *mut WallType);
-                }
-                (*(*c).definitions.offset({
-                    let old = (*c).types;
-                    (*c).types += 1;
-                    old
-                } as isize)) = t;
-            }
-            i += 1;
-        }
-    }
-    if (*c).types != 0 {
-        qsort(
-            (*c).definitions as *mut c_void,
-            (*c).types as usize,
-            size_of::<WallType>(),
-            by_ref as *mut c_void,
-        );
-    }
-}
-
-unsafe fn lookup(c: *mut Chief, ref_: u32) -> *mut WallType {
-    let mut key: WallType = WallType {
-        ref_: ref_,
-        ..Default::default()
-    };
-    return ((if (*c).types != 0 {
-        bsearch(
-            &raw mut key as *mut c_void,
-            (*c).definitions as *mut c_void,
-            (*c).types as usize,
-            size_of::<WallType>(),
-            by_ref as *mut c_void,
-        )
-    } else {
-        null_mut::<c_void>()
-    }) as *mut WallType);
-}
-
-unsafe fn wall_type(c: *mut Chief, wall: *mut Record, line: *mut Record) -> *mut WallType {
-    let surf: *mut Record = child_of(wall, 93);
-    if surf.is_null() {
-        return null_mut::<WallType>();
-    }
-    let begin: i32 = offset(wall, line) + (*line).len;
-    let end: i32 = offset(wall, surf);
-    {
-        let mut n: u32 = 1u32;
-        'cycle1: while n < 32u32 {
-            {
-                let p: i32 = end - 185 - 190 * (n as i32);
-                if p <= begin {
-                    break 'cycle1;
-                }
-                if (*(*wall).p.offset((p - 1) as isize) as i32) != 1 || u32(wall, p + 4) != 0 {
-                    {
-                        n += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: *mut WallType = lookup(c, u32(wall, p));
-                if !t.is_null() && (*t).count == n + 1u32 {
-                    return t;
-                }
-            }
-            n += 1;
-        }
-    }
-    {
-        let mut p: i32 = begin + 8;
-        'cycle2: while p + 9 <= end {
-            {
-                if (*(*wall).p.offset(p as isize) as i32) != 1
-                    || u32(wall, p - 8) != 0
-                    || u32(wall, p - 4) != 0
-                    || u32(wall, p + 5) != 0
-                {
-                    {
-                        p += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let t: *mut WallType = lookup(c, u32(wall, p + 1));
-                if !t.is_null() {
-                    return t;
-                }
-            }
-            p += 1;
-        }
-    }
-    return null_mut::<WallType>();
-}
-
-unsafe fn layer_width(t: *mut WallType, i: i32) -> f64 {
-    let pos: i32 = (*t).data + i * (*t).stride;
-    return round(
-        (real_at((*t).record, pos + (*t).stride) - real_at((*t).record, pos)) * 1000000.0f64,
-    ) / 1000000.0f64;
-}
-
-unsafe fn same_definition(a: *mut WallType, b: *mut WallType) -> bool {
-    if !(strcmp((*a).name, (*b).name) == 0)
-        || fabs((*a).width - (*b).width) > 1e-05f64
-        || (((*a).stride != 0) as i32) != (((*b).stride != 0) as i32)
-    {
-        return false;
-    }
-    if (*a).stride == 0 {
-        return true;
-    }
-    if (*a).count != (*b).count {
-        return false;
-    }
-    {
-        let mut k: i32 = 0;
-        while (k < ((*a).count as i32) - 1) {
-            if layer_width(a, k) != layer_width(b, k) {
-                return false;
-            }
-            k += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn chief_layer(
-    layers: *mut Json,
-    name: *mut i8,
-    width: f64,
-    material: *mut i8,
-    role: *mut i8,
-) -> *mut Json {
-    let l: *mut Json = push(layers, node(OBJECT));
-    setstr(l, c"name".as_ptr().cast_mut(), name);
-    setstr(l, c"role".as_ptr().cast_mut(), role);
-    setstr(l, c"material".as_ptr().cast_mut(), material);
-    setnum(l, c"thickness".as_ptr().cast_mut(), width);
-    return l;
-}
-
-unsafe fn define_type(c: *mut Chief, t: *mut WallType) {
-    if t.is_null()
-        || !(*t).type_.is_null()
-        || strcmp((*t).kind, c"divider".as_ptr().cast_mut()) == 0
-    {
-        return;
-    }
-    static mut baseTypes: [Match; 5] = unsafe {
-        [
-            Match {
-                pattern: c"brick".as_ptr().cast_mut(),
-                name: c"brick-10".as_ptr().cast_mut(),
-            },
-            Match {
-                pattern: c"stone".as_ptr().cast_mut(),
-                name: c"stone-8".as_ptr().cast_mut(),
-            },
-            Match {
-                pattern: c"stucco".as_ptr().cast_mut(),
-                name: c"stucco-6".as_ptr().cast_mut(),
-            },
-            Match {
-                pattern: c"siding|icf|sip|exterior|garage".as_ptr().cast_mut(),
-                name: c"siding-6".as_ptr().cast_mut(),
-            },
-            zeroed::<Match>(),
-        ]
-    };
-    let mut six: bool = (*t).width >= 5.75f64;
-    {
-        let mut s: *mut i8 = (*t).name;
-        while (*s) != 0 {
-            if (*s as i32) == 54
-                && isalnum((*s.offset(1isize) as u8) as i32) == 0
-                && (*s.offset(1isize) as i32) != 95
-            {
-                six = true;
-            }
-            s = s.add(1);
-        }
-    }
-    let base: *mut i8 = if strcmp((*t).kind, c"foundation".as_ptr().cast_mut()) == 0 {
-        c"foundation-8".as_ptr().cast_mut()
-    } else {
-        classify(
-            (*t).name,
-            &raw mut baseTypes as *mut Match,
-            if (six as i32) != 0 {
-                c"interior-6".as_ptr().cast_mut()
-            } else {
-                c"interior-4".as_ptr().cast_mut()
-            },
-        )
-    };
-    let types: *mut Json = get((*c).p, c"wallTypes".as_ptr().cast_mut());
-    let example: *mut Json = find_id(types, base);
-    let src: *mut Json = get(example, c"layers".as_ptr().cast_mut());
-    let n: i32 = if (*t).stride != 0 {
-        (((*t).count as i32) - 1)
-    } else {
-        0
-    };
-    if (*t).width < 0.5f64 {
-        (*t).width = type_width(example);
-    }
-    let mut standard: bool =
-        fabs((*t).width - type_width(example)) < 1e-06f64 && (n == 0 || n == count(src));
-    {
-        let mut i: i32 = 0;
-        while (i < n && (standard as i32) != 0) {
-            standard = fabs(layer_width(t, i) - num(at(src, i), c"thickness".as_ptr().cast_mut()))
-                < 1e-06f64;
-            i += 1;
-        }
-    }
-    if standard {
-        (*t).type_ = base;
-        (*t).width = type_width(example);
-        return;
-    }
-    {
-        let mut k: i32 = 0;
-        while k < (*(*c).report).custom_types {
-            {
-                let other: *mut WallType = *(*c).custom.offset(k as isize);
-                if same_definition(t, other) {
-                    (*t).type_ = (*other).type_;
-                    (*t).width = (*other).width;
-                    return;
-                }
-            }
-            k += 1;
-        }
-    }
-    (*(*c).custom.offset({
-        let place = &raw mut (*(*c).report).custom_types;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = t;
-    let mut buf: [i8; 48] = [0; 48];
-    let type_: *mut Json = push(types, node(OBJECT));
-    let layers: *mut Json = put(type_, c"layers".as_ptr().cast_mut(), node(ARRAY));
-    snprintf(
-        &raw mut buf as *mut i8,
-        size_of::<[i8; 48]>(),
-        c"chief-wt-%d".as_ptr().cast_mut(),
-        (*(*c).report).custom_types,
-    );
-    setstr(type_, c"id".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-    (*t).type_ = id(type_);
-    setstr(type_, c"name".as_ptr().cast_mut(), (*t).name);
-    setstr(
-        type_,
-        c"use".as_ptr().cast_mut(),
-        text(example, c"use".as_ptr().cast_mut()),
-    );
-    let mut main: i32 = 0;
-    let mut wrap: i32 = -1i32;
-    if n == count(src) + 1 {
-        {
-            let mut i: i32 = 0;
-            'cycle4: while i < count(src) {
-                if ((is(
-                    at(src, i),
-                    c"material".as_ptr().cast_mut(),
-                    c"osb".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && layer_width(t, i) <= 0.1f64)
-                {
-                    wrap = i;
-                    break 'cycle4;
-                }
-                i += 1;
-            }
-        }
-    }
-    if n != 0 && n == count(src) + ((wrap >= 0) as i32) {
-        {
-            let mut i: i32 = 0;
-            'cycle5: while i < n {
-                {
-                    let width: f64 = layer_width(t, i);
-                    if i == wrap {
-                        chief_layer(
-                            layers,
-                            c"Housewrap".as_ptr().cast_mut(),
-                            width,
-                            c"default".as_ptr().cast_mut(),
-                            c"standard".as_ptr().cast_mut(),
-                        );
-                        {
-                            i += 1;
-                            continue 'cycle5;
-                        }
-                    }
-                    let index: i32 = i - ((wrap >= 0 && i > wrap) as i32);
-                    let l: *mut Json = push(layers, copy(at(src, index)));
-                    if index == (num(example, c"main".as_ptr().cast_mut()) as i32) {
-                        main = i;
-                        if (is(
-                            l,
-                            c"role".as_ptr().cast_mut(),
-                            c"framing".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                            && width != num(l, c"thickness".as_ptr().cast_mut())
-                        {
-                            setstr(
-                                l,
-                                c"name".as_ptr().cast_mut(),
-                                c"Framing".as_ptr().cast_mut(),
-                            );
-                            setstr(
-                                l,
-                                c"stud".as_ptr().cast_mut(),
-                                if width >= 7.0f64 {
-                                    c"2x8".as_ptr().cast_mut()
-                                } else {
-                                    (if width >= 5.0f64 {
-                                        c"2x6".as_ptr().cast_mut()
-                                    } else {
-                                        c"2x4".as_ptr().cast_mut()
-                                    })
-                                },
-                            );
-                        }
-                    }
-                    setnum(l, c"thickness".as_ptr().cast_mut(), width);
-                }
-                i += 1;
-            }
-        }
-    } else if n != 0 {
-        let mut widest: f64 = 0.0f64;
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let width: f64 = layer_width(t, i);
-                    snprintf(
-                        &raw mut buf as *mut i8,
-                        size_of::<[i8; 48]>(),
-                        c"Layer %d".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    chief_layer(
-                        layers,
-                        &raw mut buf as *mut i8,
-                        width,
-                        c"default".as_ptr().cast_mut(),
-                        c"standard".as_ptr().cast_mut(),
-                    );
-                    if width > widest {
-                        widest = width;
-                        main = i;
-                    }
-                }
-                i += 1;
-            }
-        }
-    } else {
-        let exterior: bool = is(
-            example,
-            c"use".as_ptr().cast_mut(),
-            c"exterior".as_ptr().cast_mut(),
-        );
-        let foundation: bool = is(
-            example,
-            c"use".as_ptr().cast_mut(),
-            c"foundation".as_ptr().cast_mut(),
-        );
-        let mat: *mut i8 = text(at(src, 0), c"material".as_ptr().cast_mut());
-        if ((foundation as i32) != 0 || (*t).width < 2.0f64) {
-            chief_layer(
-                layers,
-                if (foundation as i32) != 0 {
-                    c"Concrete".as_ptr().cast_mut()
-                } else {
-                    (*t).name
-                },
-                (*t).width,
-                mat,
-                c"standard".as_ptr().cast_mut(),
-            );
+        items[parent].last = index as u32;
+        // A picture can contain record markers by chance.
+        if kind == 75 && items[parent].kind == 30 && version == X12 {
+            i = end;
         } else {
-            chief_layer(
-                layers,
-                if (exterior as i32) != 0 {
-                    c"Exterior Finish".as_ptr().cast_mut()
-                } else {
-                    c"Drywall".as_ptr().cast_mut()
-                },
-                0.5f64,
-                mat,
-                if (exterior as i32) != 0 {
-                    c"cladding".as_ptr().cast_mut()
-                } else {
-                    c"standard".as_ptr().cast_mut()
-                },
-            );
-            let core: *mut Json = chief_layer(
-                layers,
-                c"Framing".as_ptr().cast_mut(),
-                (*t).width - 1.0f64,
-                c"lumber-spf".as_ptr().cast_mut(),
-                c"framing".as_ptr().cast_mut(),
-            );
-            setstr(
-                core,
-                c"stud".as_ptr().cast_mut(),
-                if (*t).width >= 6.0f64 {
-                    c"2x6".as_ptr().cast_mut()
-                } else {
-                    c"2x4".as_ptr().cast_mut()
-                },
-            );
-            setnum(core, c"spacing".as_ptr().cast_mut(), 16.0f64);
-            setbool(core, c"insulation".as_ptr().cast_mut(), exterior);
-            chief_layer(
-                layers,
-                c"Drywall".as_ptr().cast_mut(),
-                0.5f64,
-                c"drywall".as_ptr().cast_mut(),
-                c"standard".as_ptr().cast_mut(),
-            );
-            main = 1;
+            parent = index;
+            i += 8;
         }
     }
-    setnum(type_, c"main".as_ptr().cast_mut(), main as f64);
-    (*t).width = type_width(type_);
+    Ok(items)
 }
 
-unsafe fn chief_defaults(c: *mut Chief) {
-    let types: *mut Json = get((*c).p, c"wallTypes".as_ptr().cast_mut());
-    let s: *mut Json = settings((*c).p);
-    {
-        let mut j: i32 = 0;
-        while j < 2 {
-            {
-                let mut best: *mut Json = null_mut::<Json>();
-                let mut uses: f64 = 0.0f64;
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(types) {
-                        {
-                            let t: *mut Json = at(types, i);
-                            if !is(
-                                t,
-                                c"use".as_ptr().cast_mut(),
-                                if j != 0 {
-                                    c"interior".as_ptr().cast_mut()
-                                } else {
-                                    c"exterior".as_ptr().cast_mut()
-                                },
-                            ) || num((*c).uses, id(t)) <= uses
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            uses = num((*c).uses, id(t));
-                            best = t;
-                        }
-                        i += 1;
-                    }
-                }
-                if !best.is_null() {
-                    setstr(
-                        s,
-                        if j != 0 {
-                            c"interiorWallType".as_ptr().cast_mut()
-                        } else {
-                            c"exteriorWallType".as_ptr().cast_mut()
-                        },
-                        id(best),
-                    );
-                    setnum(
-                        s,
-                        if j != 0 {
-                            c"interiorWallThickness".as_ptr().cast_mut()
-                        } else {
-                            c"exteriorWallThickness".as_ptr().cast_mut()
-                        },
-                        type_width(best),
-                    );
-                }
-            }
-            j += 1;
-        }
+/* Names */
+
+fn starts(s: &[u8], part: &[u8]) -> bool {
+    s.get(..part.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(part))
+}
+
+/// Every nonempty tail of `s` with the position where it starts.
+fn tails(s: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    (0..s.len()).map(move |i| (i, &s[i..]))
+}
+
+fn contains(s: &[u8], part: &str) -> bool {
+    tails(s).any(|(_, tail)| starts(tail, part.as_bytes()))
+}
+
+/// Choices are separated by `|`. `a*b` allows anything between, `a?b` exactly
+/// one character, and `~a~` matches whole words.
+fn matches(s: &[u8], choices: &str) -> bool {
+    choices
+        .split('|')
+        .filter(|choice| !choice.is_empty())
+        .any(|choice| matches_one(s, choice))
+}
+
+fn matches_one(s: &[u8], pattern: &str) -> bool {
+    if let Some((head, rest)) = pattern.split_once('?') {
+        return tails(s).any(|(_, tail)| {
+            starts(tail, head.as_bytes())
+                && tail
+                    .get(head.len() + 1..)
+                    .is_some_and(|tail| starts(tail, rest.as_bytes()))
+        });
     }
-}
-
-unsafe fn segment(r: *mut Record, pos: i32, start: *mut V, dir: *mut V, len: *mut f64) -> bool {
-    (*start) = pair_at(r, pos);
-    (*dir) = pair_at(r, pos + 16);
-    (*len) = real_at(r, pos + 32);
-    return ((within(*start, 10000000.0f64) as i32) != 0
-        && fabs(length(*dir) - 1.0f64) < 1e-06f64
-        && (between(*len, 0.0f64, 100000.0f64) as i32) != 0);
-}
-
-unsafe fn wall_width(w: *mut Wall) -> f64 {
-    return if !(*w).type_.is_null() {
-        (*(*w).type_).width
-    } else {
-        4.5f64
+    if let Some((head, rest)) = pattern.split_once('*') {
+        return tails(s)
+            .any(|(_, tail)| starts(tail, head.as_bytes()) && contains(&tail[head.len()..], rest));
+    }
+    let word = pattern
+        .strip_prefix('~')
+        .and_then(|rest| rest.strip_suffix('~'))
+        .filter(|word| !word.is_empty());
+    let Some(word) = word else {
+        return contains(s, pattern);
     };
+    let inside = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+    tails(s).any(|(i, tail)| {
+        !inside(s[..i].last()) && starts(tail, word.as_bytes()) && !inside(tail.get(word.len()))
+    })
 }
 
-unsafe fn join_walls(c: *mut Chief, floor0: *mut Storey) {
-    {
-        let mut i: i32 = (*floor0).begin;
-        while i < (*floor0).end {
-            {
-                let w: *mut Wall = (*c).walls.offset(i as isize);
-                {
-                    let mut k: i32 = 0;
-                    while k < 2 {
-                        {
-                            let p: V = if k != 0 { (*w).b } else { (*w).a };
-                            let mut match_: *mut V = null_mut::<V>();
-                            let mut best: f64 = f64::INFINITY;
-                            {
-                                let mut j: i32 = (*floor0).begin;
-                                'cycle3: while j < (*floor0).end {
-                                    {
-                                        let other: *mut Wall = (*c).walls.offset(j as isize);
-                                        if i == j {
-                                            {
-                                                j += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let delta: V = sub(p, (*other).a);
-                                        if fabs(cross(delta, (*other).dir)) > 0.001f64 {
-                                            {
-                                                j += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let s: f64 = dot(delta, (*other).dir);
-                                        let len: f64 = dist((*other).a, (*other).b);
-                                        let gap: f64 = fmax(-s, s - len);
-                                        if gap < 0.001f64 {
-                                            match_ = null_mut::<V>();
-                                            break 'cycle3;
-                                        }
-                                        if gap >= best
-                                            || gap
-                                                > fmax(wall_width(w), wall_width(other)) * 0.5f64
-                                                    + 0.001f64
-                                            || fabs(dot((*w).dir, (*other).dir)) > 0.9999f64
-                                        {
-                                            {
-                                                j += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        match_ = if s < 0.0f64 {
-                                            (&raw mut (*other).a)
-                                        } else {
-                                            (&raw mut (*other).b)
-                                        };
-                                        best = gap;
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if !match_.is_null() {
-                                (*match_) = p;
-                            }
-                        }
-                        k += 1;
-                    }
+/// Choices as for `matches`, and the library entry they stand for.
+type Rule = (&'static str, &'static CStr);
+
+fn classify(s: &[u8], rules: &[Rule]) -> Option<&'static CStr> {
+    rules
+        .iter()
+        .find(|(choices, _)| matches(s, choices))
+        .map(|&(_, name)| name)
+}
+
+const BOILERPLATE: [&str; 15] = [
+    "description",
+    "%automatic_description%",
+    "Default",
+    "Default Base Molding",
+    "Arial",
+    "Chief Blueprint",
+    "Tahoma",
+    "Calibri",
+    "Times New Roman",
+    "Copyright",
+    "Chief Architect, Inc.",
+    "Windows-1252",
+    "--N/A--",
+    "PADDLE",
+    "HARDWARE",
+];
+
+fn boilerplate(s: &CStr) -> bool {
+    BOILERPLATE
+        .iter()
+        .any(|skip| skip.as_bytes() == s.to_bytes())
+}
+
+/// All useful text in a record, and the single best name for it.
+fn labels<'a>(r: Record<'a>, start: i32) -> (Vec<u8>, Option<&'a CStr>) {
+    let mut all = Vec::new();
+    let mut best = None;
+    let mut i = start;
+    while i <= r.len() - 6 && all.len() < 1900 {
+        let Some(text) = r.string(i, 120) else {
+            i += 1;
+            continue;
+        };
+        let s = text.to_bytes();
+        i += s.len() as i32 + 5;
+        if s.len() < 2 || s[0] == b'=' || boilerplate(text) {
+            continue;
+        }
+        if !all.is_empty() {
+            all.push(b' ');
+        }
+        all.extend_from_slice(s);
+        if r.kind() == 123 {
+            if best.is_none() && s.len() >= 3 && !s[0].is_ascii_digit() && !s.contains(&b'%') {
+                best = Some(text);
+            }
+        } else if !matches(s, "Living Area|Standard Area")
+            && !s.iter().all(|b| b"0123456789 \t'\".,xX/-".contains(b))
+        {
+            best = Some(text);
+        }
+    }
+    (all, best)
+}
+
+fn space(b: u8) -> bool {
+    matches!(b, 9..=13 | 32)
+}
+
+/// The decimal number at the start of `s` and the bytes it takes.
+fn decimal(s: &[u8]) -> (f64, usize) {
+    let digits = |from: usize| {
+        let rest = s.get(from..).unwrap_or_default();
+        rest.iter().take_while(|b| b.is_ascii_digit()).count()
+    };
+    let mut n = digits(0);
+    if s.get(n) == Some(&b'.') {
+        n += 1 + digits(n + 1);
+    }
+    if matches!(s.get(n), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(s.get(n + 1), Some(b'+' | b'-')));
+        let exponent = digits(n + 1 + sign);
+        if exponent != 0 {
+            n += 1 + sign + exponent;
+        }
+    }
+    let number = std::str::from_utf8(&s[..n])
+        .ok()
+        .and_then(|s| s.parse().ok());
+    (number.unwrap_or(f64::NAN), n)
+}
+
+const BASE_TYPES: &[Rule] = &[
+    ("brick", c"brick-10"),
+    ("stone", c"stone-8"),
+    ("stucco", c"stucco-6"),
+    ("siding|icf|sip|exterior|garage", c"siding-6"),
+];
+
+const FIXTURE_TYPES: &[Rule] = &[
+    ("floor register", c"mep-floor-register"),
+    ("tub?shower", c"fx-tub-alcove-60x30"),
+    ("fireplace|mantel|hearth", c"fx-fireplace-zero-clearance"),
+    ("wood stove", c"fx-wood-stove"),
+    ("refrigerator|fridge", c"fx-fridge-french-36"),
+    ("wine|beverage", c"fx-wine-cooler-24"),
+    ("dishwasher", c"fx-dishwasher-24"),
+    ("microwave", c"fx-microwave-otr-30"),
+    ("range hood|vent hood|hood", c"fx-hood-wall-36"),
+    ("cooktop", c"fx-cooktop-gas-36"),
+    ("wall oven|double oven", c"fx-wall-oven-double-30"),
+    ("range|stove|oven", c"fx-range-gas-36"),
+    ("washer*dryer|stacked", c"fx-washer-dryer-stacked-27"),
+    ("washer|washing", c"fx-washer-front-27"),
+    ("dryer", c"fx-dryer-front-27"),
+    ("laundry sink|utility sink", c"fx-laundry-sink-25"),
+    ("farmhouse|apron*sink", c"fx-sink-farmhouse-33"),
+    ("pedestal*sink", c"fx-sink-pedestal"),
+    ("toilet|water closet|~wc~", c"fx-toilet-elongated"),
+    ("bidet", c"fx-bidet"),
+    (
+        "bathtub|garden tub|slipper|clawfoot|freestanding*tub|soaking|~tub~",
+        c"fx-tub-freestanding-66",
+    ),
+    ("shower", c"fx-shower-walk-in-60x36"),
+    ("sink|lavatory", c"fx-sink-undermount-bath"),
+    ("sectional", c"furn-sectional"),
+    ("loveseat", c"furn-loveseat"),
+    ("sofa|couch", c"furn-sofa"),
+    ("recliner", c"furn-recliner"),
+    ("office chair|desk chair|swivel", c"furn-office-chair"),
+    ("bar stool|counter stool|stool", c"furn-counter-stool"),
+    ("armchair|chair", c"furn-armchair"),
+    ("ottoman", c"furn-ottoman"),
+    ("king*bed|queen*bed|~bed~|mattress", c"furn-bed-queen"),
+    ("l-desk|l shaped desk|corner desk", c"furn-l-desk"),
+    ("desk", c"furn-desk"),
+    ("coffee table", c"furn-coffee-table"),
+    ("end table|side table|nightstand", c"furn-end-table"),
+    ("dining*table|table", c"furn-console-table"),
+    ("bookcase|bookshelf", c"furn-bookcase"),
+    ("filing|file cabinet", c"furn-filing-cabinet"),
+    ("shelf|shelving|closet rod|rack", c"furn-shelving-unit"),
+    ("workbench", c"furn-workbench"),
+    ("~tv~|television|monitor", c"furn-tv-65"),
+    ("media|credenza|buffet|console", c"furn-media-console"),
+    ("piano", c"furn-piano"),
+    ("mirror", c"furn-wall-mirror"),
+    ("rug|carpet", c"furn-rug-5x8"),
+    ("grill|bbq", c"furn-grill"),
+    ("hot tub|spa", c"furn-hot-tub"),
+    ("plant|tree|ficus", c"furn-plant-ficus"),
+];
+
+const ELECTRICAL_TYPES: &[Rule] = &[
+    ("ceiling fan", c"el-fan-light"),
+    ("bath*fan|exhaust", c"el-bath-fan"),
+    ("fan", c"el-fan-light"),
+    ("recessed|can light|down light", c"el-light-recessed-6"),
+    ("chandelier", c"el-light-chandelier"),
+    ("pendant", c"el-light-pendant"),
+    ("sconce", c"el-light-sconce"),
+    ("vanity", c"el-light-vanity"),
+    ("track", c"el-light-track"),
+    ("flood|exterior", c"el-light-flood"),
+    ("smoke", c"el-smoke"),
+    ("thermostat", c"el-thermostat"),
+    ("gfci|gfi", c"el-outlet-gfci"),
+    ("220v|range|dryer", c"el-outlet-dryer"),
+    ("duplex|outlet|receptacle", c"el-outlet-duplex"),
+    ("dimmer", c"el-switch-dimmer"),
+    ("3-way|3 way|three way", c"el-switch-3way"),
+    ("switch", c"el-switch"),
+];
+
+const ROOM_TYPES: &[Rule] = &[
+    ("kitchen", c"kitchen"),
+    ("pantry", c"pantry"),
+    ("dining", c"dining"),
+    ("nook|breakfast", c"nook"),
+    ("master|primary|bedroom|~bed~|~br~", c"bedroom"),
+    ("bath|powder|toilet|~wc~|shower", c"bath"),
+    ("closet|wardrobe|wic", c"closet"),
+    ("laundry|utility", c"laundry"),
+    ("mud room|mudroom", c"mud-room"),
+    ("garage|carport", c"garage"),
+    ("study", c"study"),
+    ("office", c"office"),
+    ("family", c"family"),
+    ("great", c"great-room"),
+    ("living", c"living"),
+    ("foyer|entry|vestibule", c"entry"),
+    ("hall|corridor", c"hall"),
+    ("porch", c"porch"),
+    ("patio", c"patio"),
+    ("deck", c"deck"),
+    ("basement|cellar", c"basement"),
+    ("attic", c"attic"),
+    ("bonus", c"bonus"),
+    ("media|theater", c"media"),
+    ("gym|exercise", c"gym"),
+    ("den", c"den"),
+    ("storage|mech", c"storage"),
+];
+
+/// Positions match `ChiefReport::omitted`. The last entry collects the rest.
+const CATEGORIES: [(i32, &str); 23] = [
+    (6, "walls"),
+    (9, "doors"),
+    (10, "windows"),
+    (15, "cabinets"),
+    (21, "electrical"),
+    (24, "dimensions"),
+    (25, "labels"),
+    (31, "lines"),
+    (33, "boxes"),
+    (38, "page boundaries"),
+    (46, "stair flights"),
+    (47, "landings"),
+    (48, "leaders"),
+    (50, "roof planes"),
+    (52, "CAD outlines"),
+    (55, "mulled windows"),
+    (67, "markers"),
+    (75, "pictures"),
+    (79, "sheet details"),
+    (93, "moldings"),
+    (123, "fixtures"),
+    (320, "notes"),
+    (-1, "other records"),
+];
+
+/* The plan being built */
+
+/// The only owner of an editable tree.
+struct OwnedTree(*mut Json);
+
+impl OwnedTree {
+    fn object() -> Self {
+        Self(node(OBJECT))
+    }
+
+    /// An independent copy, or an empty tree when the source is missing.
+    fn copy(source: &mut PlanEdit<'_>) -> Self {
+        // SAFETY: the borrow keeps the source live, and copy only reads it.
+        Self(unsafe { copy(source.as_mut_ptr()) })
+    }
+
+    fn view(&self) -> PlanRef<'_> {
+        // SAFETY: we own the tree, and edits need an exclusive borrow.
+        unsafe { PlanRef::from_raw(self.0) }
+    }
+
+    fn edit(&mut self) -> PlanEdit<'_> {
+        // SAFETY: we own the tree and lend it for one exclusive borrow.
+        unsafe { PlanEdit::from_raw(self.0) }
+    }
+
+    fn settings(&mut self) -> PlanEdit<'_> {
+        // SAFETY: as for edit. The settings are part of this tree.
+        unsafe { PlanEdit::from_raw(settings(self.0)) }
+    }
+
+    /// Replace a list in place, so its field keeps its position.
+    fn clear_list(&mut self, name: &CStr) {
+        // SAFETY: put copies the name and takes ownership of the new list.
+        unsafe { put(self.0, name.as_ptr().cast_mut(), node(ARRAY)) };
+    }
+
+    /// Add an object with a new id to a list of the plan.
+    fn create(&mut self, collection: &CStr, level: Option<&CStr>) -> PlanEdit<'_> {
+        let level = level.map_or(null_mut(), |id| id.as_ptr().cast_mut());
+        // SAFETY: create copies both names. The result belongs to this tree.
+        unsafe { PlanEdit::from_raw(create(self.0, collection.as_ptr().cast_mut(), level)) }
+    }
+
+    fn into_raw(self) -> *mut Json {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for OwnedTree {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the whole tree, and null is accepted.
+        unsafe { crate::drop(self.0) };
+    }
+}
+
+/// Add a separate tree to the end of a list.
+fn append<'a>(list: &'a mut PlanEdit<'_>, child: OwnedTree) -> PlanEdit<'a> {
+    // SAFETY: push takes ownership, even on failure. The result is null or the
+    // child, which now belongs to the borrowed list.
+    unsafe { PlanEdit::from_raw(push(list.as_mut_ptr(), child.into_raw())) }
+}
+
+fn push_points(list: &mut PlanEdit<'_>, points: &[V]) {
+    for &p in points {
+        list.append_object().set_xy(p);
+    }
+}
+
+/// Fill a list that the new object does not have yet.
+fn set_points(o: &mut PlanEdit<'_>, name: &CStr, points: &[V]) {
+    o.default_array(name);
+    push_points(&mut o.field(name), points);
+}
+
+fn layer_total(wall_type: &mut PlanEdit<'_>) -> f64 {
+    // SAFETY: type_width only reads the borrowed node, or null.
+    unsafe { type_width(wall_type.as_mut_ptr()) }
+}
+
+fn extend(bounds: &mut Bounds, p: V) {
+    // SAFETY: an exclusive reference is a valid pointer.
+    unsafe { include(bounds, p) }
+}
+
+impl DetectedFaces {
+    fn detect_floor(plan: &mut OwnedTree, level: &CStr) -> Self {
+        // SAFETY: the plan is live and detection only reads the level id.
+        unsafe { Self::new(plan.0, level.as_ptr().cast_mut()) }
+    }
+
+    /// The edges with this room on either side.
+    fn sides(&self, room: usize) -> impl Iterator<Item = &Stretch> {
+        let room = room as i32;
+        self.edges()
+            .iter()
+            .filter(move |e| e.left == room || e.right == room)
+    }
+
+    /// The corners of a four-sided room.
+    fn quad(&self, room: usize) -> Option<[V; 4]> {
+        self.rooms().get(room)?;
+        self.corners(room).try_into().ok()
+    }
+
+    /// The room at a point, or one whose edge passes through it.
+    fn arrival(&mut self, p: V) -> Option<usize> {
+        if let Some(room) = self.room_at(p) {
+            return Some(room);
+        }
+        self.edges()
+            .iter()
+            .filter(|e| dist(p, closest(p, e.a, e.b)) < 0.01)
+            .find_map(|e| {
+                usize::try_from(e.left)
+                    .or_else(|_| usize::try_from(e.right))
+                    .ok()
+            })
+    }
+
+    fn tag<'p>(&self, room: usize, plan: &'p OwnedTree) -> PlanRef<'p> {
+        let tags = plan.view().field(c"roomTags");
+        tags.at(tags.child_index(self.rooms()[room].tag).unwrap_or(-1))
+    }
+
+    fn move_tag(&self, room: usize, plan: &mut OwnedTree, pos: V) {
+        let mut root = plan.edit();
+        let mut tags = root.field(c"roomTags");
+        if let Some(index) = tags.view().child_index(self.rooms()[room].tag) {
+            tags.at(index).set_point(c"at", pos);
+        }
+    }
+}
+
+/* Import state */
+
+struct WallType<'a> {
+    reference: u32,
+    count: u32,
+    name: &'a CStr,
+    kind: &'static CStr,
+    /// The wall type in the plan, once it is known.
+    id: Option<CString>,
+    width: f64,
+    record: Record<'a>,
+    data: i32,
+    /// Bytes between layer records, or 0 when their layout is unknown.
+    stride: i32,
+}
+
+impl WallType<'_> {
+    fn layers(&self) -> Vec<f64> {
+        if self.stride == 0 {
+            return Vec::new();
+        }
+        let edge = |i: i32| self.record.real(self.data + i * self.stride);
+        (0..self.count as i32 - 1)
+            .map(|i| ((edge(i + 1) - edge(i)) * 1_000_000.0).round() / 1_000_000.0)
+            .collect()
+    }
+
+    fn same_definition(&self, other: &Self) -> bool {
+        self.name == other.name
+            && (self.width - other.width).abs() <= 1e-5
+            && self.layers() == other.layers()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Wall<'a> {
+    record: Record<'a>,
+    /// As stored. Openings are measured from here.
+    run: Run,
+    /// The ends, after joining them to other walls.
+    ends: [V; 2],
+    definition: Option<usize>,
+}
+
+struct Storey<'a> {
+    record: Record<'a>,
+    /// Records already counted as skipped, in file order.
+    rejected: Vec<usize>,
+    id: CString,
+    elevation: f64,
+    z: f64,
+    height: f64,
+    /// Positions in the list of source walls.
+    walls: Range<usize>,
+    /// Positions in the plan's wall list.
+    placed: Range<i32>,
+}
+
+impl Storey<'_> {
+    /// Heights in the file are absolute. Move them to the imported floor.
+    fn rise(&self) -> f64 {
+        if self.z.is_finite() {
+            self.elevation - self.z
+        } else {
+            0.0
+        }
+    }
+}
+
+struct Chief<'a> {
+    report: &'a mut ChiefReport,
+    library: PlanRef<'a>,
+    plan: OwnedTree,
+    definitions: Vec<WallType<'a>>,
+    /// Definitions that were added to the plan as new wall types.
+    custom: Vec<usize>,
+    uses: HashMap<CString, u32>,
+    walls: Vec<Wall<'a>>,
+    floors: Vec<Storey<'a>>,
+    items: i32,
+    vertices: usize,
+    image_bytes: usize,
+    shift: V,
+    pitch: f64,
+}
+
+fn skip(report: &mut ChiefReport, kind: i32) {
+    let other = CATEGORIES.len() - 1;
+    let i = CATEGORIES[..other]
+        .iter()
+        .position(|&(code, _)| code == kind)
+        .unwrap_or(other);
+    report.omitted[i] += 1;
+    report.skipped += 1;
+}
+
+/* Wall types */
+
+fn guess_width(name: &[u8]) -> f64 {
+    if matches(name, "divider|invisible|glass") {
+        return 0.5;
+    }
+    if matches(name, "railing|fence") {
+        return 3.5;
+    }
+    for word in ["brick", "siding", "stucco", "interior", "fire"] {
+        let found = tails(name).find(|(_, tail)| starts(tail, word.as_bytes()));
+        let Some((_, tail)) = found else {
+            continue;
+        };
+        let brick = word == "brick";
+        if tail.contains(&b'6') {
+            return if brick { 10.4475 } else { 6.5 };
+        }
+        if tail.contains(&b'4') {
+            return if brick { 8.4475 } else { 4.5 };
+        }
+    }
+    let mut i = 0;
+    while i < name.len() {
+        if !name[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let (width, n) = decimal(&name[i..]);
+        i += n;
+        i += name[i..].iter().take_while(|&&b| space(b)).count();
+        if name.get(i) == Some(&b'"') && between(width, 0.1, 48.0) {
+            return width;
+        }
+    }
+    4.5
+}
+
+/// Read every wall type, sorted by the reference walls use for it.
+fn wall_types<'a>(items: &'a [Item<'a>]) -> Vec<WallType<'a>> {
+    let file = Record { items, index: 0 };
+    let mut types: Vec<_> = (1..items.len())
+        .map(|index| Record { items, index })
+        .filter(|r| r.kind() == 215)
+        .filter_map(|r| wall_type(file, r))
+        .collect();
+    types.sort_by_key(|t| t.reference);
+    types
+}
+
+fn wall_type<'a>(file: Record<'a>, r: Record<'a>) -> Option<WallType<'a>> {
+    let start = file.offset(Some(r));
+    let text = r.string(8, 120)?;
+    let name = text.to_bytes();
+    if start < 8 || file.long(start - 4) != 0 {
+        return None;
+    }
+    let pos = 13 + name.len() as i32;
+    let bytes = r.len() - pos;
+    let count = r.long(pos);
+    if bytes < 8 {
+        return None;
+    }
+    let mut t = WallType {
+        reference: file.long(start - 8),
+        count,
+        name: text,
+        kind: c"wall",
+        id: None,
+        width: f64::NAN,
+        record: r,
+        data: pos + 4,
+        stride: 0,
+    };
+    if (2..=32).contains(&count) && (bytes - 55) % count as i32 == 0 {
+        let stride = (bytes - 55) / count as i32;
+        if (40..=1024).contains(&stride) {
+            let mut prev = r.real(t.data);
+            let mut valid = prev == 0.0;
+            for k in 1..count as i32 {
+                let value = r.real(t.data + k * stride);
+                valid = valid && value - prev >= 5e-7 && value <= 48.0;
+                prev = value;
+            }
+            if valid {
+                t.stride = stride;
+            }
+            if between(prev, 0.0, 48.0) {
+                t.width = prev;
+            }
+        }
+    }
+    if !t.width.is_finite() {
+        t.width = guess_width(name);
+    }
+    if matches(name, "divider|invisible") {
+        t.kind = c"divider";
+        t.width = 0.5;
+    } else if matches(name, "railing|fence") {
+        t.kind = c"railing";
+        t.id = Some(c"railing".to_owned());
+        if t.width <= 0.5 {
+            t.width = 3.5;
+        }
+    } else if contains(name, "glass") {
+        t.id = Some(c"glass-wall".to_owned());
+        if t.width <= 0.1 {
+            t.width = 0.5;
+        }
+    } else if matches(name, "foundation|concrete|cmu|block|footing|stem wall") {
+        t.kind = c"foundation";
+    }
+    Some(t)
+}
+
+/// The type a wall refers to. Its position depends on the number of layers.
+fn find_type(types: &[WallType], wall: Record, line: Record) -> Option<usize> {
+    let lookup = |reference: u32| {
+        let i = types.partition_point(|t| t.reference < reference);
+        types.get(i).filter(|t| t.reference == reference).map(|_| i)
+    };
+    let surface = wall.child(93)?;
+    let begin = wall.offset(Some(line)) + line.len();
+    let end = wall.offset(Some(surface));
+    for n in 1..32 {
+        let p = end - 185 - 190 * n;
+        if p <= begin {
+            break;
+        }
+        if wall.byte(p - 1) != 1 || wall.long(p + 4) != 0 {
+            continue;
+        }
+        let found = lookup(wall.long(p)).filter(|&i| types[i].count == n as u32 + 1);
+        if found.is_some() {
+            return found;
+        }
+    }
+    (begin + 8..=end - 9)
+        .filter(|&p| {
+            wall.byte(p) == 1
+                && wall.long(p - 8) == 0
+                && wall.long(p - 4) == 0
+                && wall.long(p + 5) == 0
+        })
+        .find_map(|p| lookup(wall.long(p + 1)))
+}
+
+fn add_layer<'a>(
+    layers: &'a mut PlanEdit<'_>,
+    name: &CStr,
+    width: f64,
+    material: &CStr,
+    role: &CStr,
+) -> PlanEdit<'a> {
+    let mut layer = append(layers, OwnedTree::object());
+    layer.set_text(c"name", name);
+    layer.set_text(c"role", role);
+    layer.set_text(c"material", material);
+    layer.set_number(c"thickness", width);
+    layer
+}
+
+/// Reuse the layers of a library type, with the widths from the file. The file
+/// can list a housewrap layer that the library type does not have.
+fn copy_layers(
+    layers: &mut PlanEdit<'_>,
+    example: &mut PlanEdit<'_>,
+    widths: &[f64],
+    wrap: Option<usize>,
+) -> i32 {
+    let core = example.view().num(c"main") as i32;
+    let mut main = 0;
+    for (i, &width) in widths.iter().enumerate() {
+        if wrap == Some(i) {
+            add_layer(layers, c"Housewrap", width, c"default", c"standard");
+            continue;
+        }
+        let index = i as i32 - i32::from(wrap.is_some_and(|wrap| i > wrap));
+        let source = OwnedTree::copy(&mut example.field(c"layers").at(index));
+        let mut layer = append(layers, source);
+        if index == core {
+            main = i as i32;
+            if layer.view().is(c"role", c"framing") && width != layer.view().num(c"thickness") {
+                layer.set_text(c"name", c"Framing");
+                let stud = if width >= 7.0 {
+                    c"2x8"
+                } else if width >= 5.0 {
+                    c"2x6"
+                } else {
+                    c"2x4"
+                };
+                layer.set_text(c"stud", stud);
+            }
+        }
+        layer.set_number(c"thickness", width);
+    }
+    main
+}
+
+/// Build the layers of a wall when only its total width is known.
+fn standard_layers(layers: &mut PlanEdit<'_>, example: PlanRef<'_>, t: &WallType) -> i32 {
+    let exterior = example.is(c"use", c"exterior");
+    let foundation = example.is(c"use", c"foundation");
+    let material = example.field(c"layers").at(0).text(c"material");
+    if foundation || t.width < 2.0 {
+        let name = if foundation { c"Concrete" } else { t.name };
+        add_layer(layers, name, t.width, material, c"standard");
+        return 0;
+    }
+    let (name, role) = if exterior {
+        (c"Exterior Finish", c"cladding")
+    } else {
+        (c"Drywall", c"standard")
+    };
+    add_layer(layers, name, 0.5, material, role);
+    let width = t.width - 1.0;
+    let mut core = add_layer(layers, c"Framing", width, c"lumber-spf", c"framing");
+    core.set_text(c"stud", if t.width >= 6.0 { c"2x6" } else { c"2x4" });
+    core.set_number(c"spacing", 16.0);
+    core.set_flag(c"insulation", exterior);
+    add_layer(layers, c"Drywall", 0.5, c"drywall", c"standard");
+    1
+}
+
+/// Keep each layer's width when the library type has nothing to match them.
+fn plain_layers(layers: &mut PlanEdit<'_>, widths: &[f64]) -> i32 {
+    let mut widest = 0.0;
+    let mut main = 0;
+    for (i, &width) in widths.iter().enumerate() {
+        let name = c_string(format!("Layer {}", i + 1));
+        add_layer(layers, &name, width, c"default", c"standard");
+        if width > widest {
+            widest = width;
+            main = i as i32;
+        }
+    }
+    main
+}
+
+impl Chief<'_> {
+    /// Match a definition to a library type, an earlier one or a new type.
+    fn define_type(&mut self, index: usize) {
+        let t = &mut self.definitions[index];
+        if t.id.is_some() || t.kind == c"divider" {
+            return;
+        }
+        let name = t.name.to_bytes();
+        let six = t.width >= 5.75
+            || tails(name).any(|(_, tail)| {
+                let more = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+                tail[0] == b'6' && !tail.get(1).is_some_and(more)
+            });
+        let base = if t.kind == c"foundation" {
+            c"foundation-8"
+        } else {
+            let interior = if six { c"interior-6" } else { c"interior-4" };
+            classify(name, BASE_TYPES).unwrap_or(interior)
+        };
+        let widths = t.layers();
+        let mut plan = self.plan.edit();
+        let mut types = plan.field(c"wallTypes");
+        let position = types.view().children().position(|t| t.is(c"id", base));
+        let position = position.map_or(-1, |i| i as i32);
+        let mut example = OwnedTree::copy(&mut types.at(position));
+        let total = layer_total(&mut example.edit());
+        if t.width < 0.5 {
+            t.width = total;
+        }
+        let source = example.view().field(c"layers");
+        let n = source.count() as usize;
+        let standard = (t.width - total).abs() < 1e-6
+            && (widths.is_empty() || widths.len() == n)
+            && widths
+                .iter()
+                .zip(source.children())
+                .all(|(width, layer)| (width - layer.num(c"thickness")).abs() < 1e-6);
+        if standard {
+            t.id = Some(base.to_owned());
+            t.width = total;
+            return;
+        }
+        let t = &self.definitions[index];
+        let same = self
+            .custom
+            .iter()
+            .map(|&k| &self.definitions[k])
+            .find(|other| t.same_definition(other))
+            .map(|other| (other.id.clone(), other.width));
+        let t = &mut self.definitions[index];
+        if let Some((id, width)) = same {
+            t.id = id;
+            t.width = width;
+            return;
+        }
+        self.custom.push(index);
+        self.report.custom_types += 1;
+
+        let id = c_string(format!("chief-wt-{}", self.report.custom_types));
+        let wrap = if widths.len() == n + 1 {
+            source
+                .children()
+                .zip(&widths)
+                .position(|(layer, &width)| layer.is(c"material", c"osb") && width <= 0.1)
+        } else {
+            None
+        };
+        let mut added = OwnedTree::object();
+        let mut type_ = added.edit();
+        type_.default_array(c"layers");
+        type_.set_text(c"id", &id);
+        type_.set_text(c"name", t.name);
+        type_.set_text(c"use", example.view().text(c"use"));
+        let mut layers = type_.field(c"layers");
+        let main = if widths.is_empty() {
+            standard_layers(&mut layers, example.view(), t)
+        } else if widths.len() == n + usize::from(wrap.is_some()) {
+            copy_layers(&mut layers, &mut example.edit(), &widths, wrap)
+        } else {
+            plain_layers(&mut layers, &widths)
+        };
+        type_.set_number(c"main", f64::from(main));
+        t.width = layer_total(&mut type_);
+        t.id = Some(id);
+        append(&mut types, added);
+    }
+
+    /// Draw new walls with the types this plan uses most.
+    fn set_defaults(&mut self) {
+        for (purpose, type_key, width_key) in [
+            (c"exterior", c"exteriorWallType", c"exteriorWallThickness"),
+            (c"interior", c"interiorWallType", c"interiorWallThickness"),
+        ] {
+            let mut best = None;
+            let mut most = 0;
+            let types = self.plan.view().field(c"wallTypes");
+            for (i, t) in types.children().enumerate() {
+                let uses = self.uses.get(t.id()).copied().unwrap_or(0);
+                if t.is(c"use", purpose) && uses > most {
+                    most = uses;
+                    best = Some((i as i32, t.id().to_owned()));
                 }
             }
-            i += 1;
+            if let Some((i, id)) = best {
+                let width = layer_total(&mut self.plan.edit().field(c"wallTypes").at(i));
+                let mut settings = self.plan.settings();
+                settings.set_text(type_key, &id);
+                settings.set_number(width_key, width);
+            }
         }
     }
-}
 
-unsafe fn build_walls(c: *mut Chief, floor0: *mut Storey) -> bool {
-    let walls: *mut Json = get((*c).p, c"walls".as_ptr().cast_mut());
-    (*floor0).start_wall = count(walls);
-    {
-        let mut i: i32 = (*floor0).begin;
-        while i < (*floor0).end {
-            define_type(c, (*(*c).walls.offset(i as isize)).type_);
-            i += 1;
+    /* Walls */
+
+    fn wall_width(&self, wall: &Wall) -> f64 {
+        wall.definition.map_or(4.5, |t| self.definitions[t].width)
+    }
+
+    /// Close the gap where a wall stops just short of the end of another.
+    fn join_walls(&mut self, floor: usize) {
+        let range = self.floors[floor].walls.clone();
+        for i in range.clone() {
+            for k in 0..2 {
+                let wall = self.walls[i];
+                let p = wall.ends[k];
+                let mut nearest = None;
+                let mut best = f64::INFINITY;
+                for j in range.clone() {
+                    let other = &self.walls[j];
+                    if i == j {
+                        continue;
+                    }
+                    let delta = sub(p, other.ends[0]);
+                    if cross(delta, other.run.dir).abs() > 0.001 {
+                        continue;
+                    }
+                    let s = dot(delta, other.run.dir);
+                    let gap = (-s).max(s - dist(other.ends[0], other.ends[1]));
+                    if gap < 0.001 {
+                        nearest = None;
+                        break;
+                    }
+                    let reach = self.wall_width(&wall).max(self.wall_width(other)) * 0.5 + 0.001;
+                    let parallel = dot(wall.run.dir, other.run.dir).abs() > 0.9999;
+                    if gap < best && gap <= reach && !parallel {
+                        nearest = Some((j, usize::from(s >= 0.0)));
+                        best = gap;
+                    }
+                }
+                if let Some((j, end)) = nearest {
+                    self.walls[j].ends[end] = p;
+                }
+            }
         }
     }
-    join_walls(c, floor0);
-    {
-        let mut i: i32 = (*floor0).begin;
-        while i < (*floor0).end {
-            {
-                let w: *mut Wall = (*c).walls.offset(i as isize);
-                let t: *mut WallType = (*w).type_;
-                let type_: *mut i8 = if !t.is_null() {
-                    (*t).type_
-                } else {
-                    c"interior-4".as_ptr().cast_mut()
-                };
-                let options: *mut Json = node(OBJECT);
-                if t.is_null() {
-                    (*(*c).report).unknown_types += 1;
-                }
-                if !type_.is_null() {
-                    setstr(options, c"typeId".as_ptr().cast_mut(), type_);
-                    setnum((*c).uses, type_, num((*c).uses, type_) + 1.0f64);
-                }
-                if !wall_insert(
-                    (*c).p,
-                    id((*floor0).level),
-                    sub((*w).a, (*c).shift),
-                    sub((*w).b, (*c).shift),
-                    wall_width(w),
-                    if !t.is_null() {
-                        (*t).kind
-                    } else {
-                        c"wall".as_ptr().cast_mut()
-                    },
-                    options,
+
+    fn wall_count(&self) -> i32 {
+        self.plan.view().field(c"walls").count()
+    }
+
+    fn build_walls(&mut self, floor: usize) -> Result<(), Failure> {
+        let first = self.wall_count();
+        for i in self.floors[floor].walls.clone() {
+            if let Some(t) = self.walls[i].definition {
+                self.define_type(t);
+            }
+        }
+        self.join_walls(floor);
+        for i in self.floors[floor].walls.clone() {
+            let wall = self.walls[i];
+            let width = self.wall_width(&wall);
+            let definition = wall.definition.map(|t| &self.definitions[t]);
+            if definition.is_none() {
+                self.report.unknown_types += 1;
+            }
+            let id = definition.map_or(Some(c"interior-4"), |t| t.id.as_deref());
+            let kind = definition.map_or(c"wall", |t| t.kind);
+            let mut options = OwnedTree::object();
+            if let Some(id) = id {
+                options.edit().set_text(c"typeId", id);
+                *self.uses.entry(id.to_owned()).or_default() += 1;
+            }
+            // SAFETY: the plan and options are separate live trees. The names
+            // and options are copied, and the result is only tested for null.
+            let placed = unsafe {
+                !wall_insert(
+                    self.plan.0,
+                    self.floors[floor].id.as_ptr().cast_mut(),
+                    sub(wall.ends[0], self.shift),
+                    sub(wall.ends[1], self.shift),
+                    width,
+                    kind.as_ptr().cast_mut(),
+                    options.0,
                     false,
                 )
                 .is_null()
+            };
+            if placed {
+                self.report.walls += 1;
+            } else {
+                skip(self.report, 6);
+            }
+            if self.wall_count() > 8192 {
+                return Err(too_large());
+            }
+        }
+        self.floors[floor].placed = first..self.wall_count();
+        Ok(())
+    }
+}
+
+/* Openings */
+
+fn door_style(s: &[u8], width: f64) -> &'static CStr {
+    let by_width = |limit: f64, wide: &'static CStr, narrow: &'static CStr| {
+        if width >= limit {
+            wide
+        } else {
+            narrow
+        }
+    };
+    if matches(s, "~doorway~|~cased opening~|pass?through|~passthrough~") {
+        c"cased-opening"
+    } else if contains(s, "garage")
+        || (width >= 96.0 && !matches(s, "sliding|slider|patio|glass|french|bifold|bi-fold"))
+    {
+        by_width(144.0, c"door-garage-16", c"door-garage-9")
+    } else if contains(s, "pocket") {
+        c"door-pocket"
+    } else if matches(s, "bifold|bi-fold") {
+        by_width(48.0, c"door-bifold-4", c"door-bifold-2")
+    } else if contains(s, "barn") {
+        c"door-barn"
+    } else if contains(s, "shower") {
+        c"door-shower"
+    } else if contains(s, "french") {
+        c"door-double"
+    } else if matches(s, "sliding|slider|patio") {
+        by_width(96.0, c"door-sliding-3", c"door-sliding-2")
+    } else if contains(s, "bypass") {
+        c"door-bypass"
+    } else if contains(s, "glass") {
+        by_width(54.0, c"door-double", c"door-full-lite")
+    } else {
+        by_width(54.0, c"door-double-panel", c"hinged")
+    }
+}
+
+fn window_style(s: &[u8], r: Record) -> &'static CStr {
+    let sashes = if r.kind() == 55 {
+        let parts = r.children().filter(|part| matches!(part.kind(), 10 | 55));
+        parts.count().max(2)
+    } else {
+        1
+    };
+    if contains(s, "bay") {
+        c"window-bay"
+    } else if contains(s, "bow") {
+        c"window-bow"
+    } else if contains(s, "awning") {
+        c"window-awning"
+    } else if contains(s, "hopper") {
+        c"window-hopper"
+    } else if matches(s, "sliding|slider|glider") {
+        if sashes >= 3 {
+            c"window-sliding-3"
+        } else {
+            c"window-sliding-2"
+        }
+    } else if matches(s, "fixed|picture") {
+        c"window-fixed"
+    } else if sashes >= 3 {
+        c"window-casement-triple"
+    } else if sashes == 2 {
+        c"window-casement-double"
+    } else if contains(s, "casement") {
+        c"window-casement"
+    } else {
+        c"double-hung"
+    }
+}
+
+/// The size block of a door or window, as stored.
+struct OpeningSize {
+    at: i32,
+    hi: i32,
+    along: f64,
+    width: f64,
+    height: f64,
+    top: f64,
+}
+
+/// Versions store the height at one of two distances from the position. Try
+/// the expected one first.
+fn opening_size(r: Record, wall_len: f64, version: u32) -> Option<OpeningSize> {
+    let order = if version >= 3500 { [26, 20] } else { [20, 26] };
+    for delta in order {
+        for (lo, hi) in r.spans() {
+            for at in lo..=(lo + 800).min(hi - delta - 16) {
+                let along = r.real(at);
+                let width = r.real(at + 8);
+                if !between(along, 0.25, wall_len - 0.25)
+                    || !between(width, 6.0, 360.0)
+                    || !fraction(width, 16, 0.02)
                 {
-                    (*(*c).report).walls += 1;
-                } else {
-                    skipped(c, 6);
+                    continue;
                 }
-                drop(options);
-                if count(walls) > 8192 {
-                    return false;
+                let height = r.real(at + delta);
+                let top = r.real(at + delta + 8);
+                if between(height, 6.0, 200.0)
+                    && between(top, height - 2.0, 260.0)
+                    && fraction(height, 16, 0.02)
+                    && fraction(top, 16, 0.02)
+                {
+                    return Some(OpeningSize {
+                        at,
+                        hi,
+                        along,
+                        width,
+                        height,
+                        top,
+                    });
                 }
             }
-            i += 1;
         }
     }
-    (*floor0).end_wall = count(walls);
-    return true;
+    None
 }
 
-unsafe fn door_style(s: *mut i8, width: f64) -> *mut i8 {
-    if matches(
-        s,
-        c"~doorway~|~cased opening~|pass?through|~passthrough~"
-            .as_ptr()
-            .cast_mut(),
-    ) {
-        return c"cased-opening".as_ptr().cast_mut();
+impl Chief<'_> {
+    /// The clear stretch of a wall around a position along it.
+    fn clear_span(&mut self, wall: i32, offset: f64) -> (f64, f64) {
+        let wall = self.plan.edit().field(c"walls").at(wall).as_mut_ptr();
+        let (mut lo, mut hi) = (0.0, 0.0);
+        // SAFETY: the wall belongs to this plan, which the call only reads.
+        unsafe { opening_span(self.plan.0, wall, offset, &mut lo, &mut hi) };
+        (lo, hi)
     }
-    if (contains(s, c"garage".as_ptr().cast_mut()) as i32) != 0
-        || (width >= 96.0f64
-            && !matches(
-                s,
-                c"sliding|slider|patio|glass|french|bifold|bi-fold"
-                    .as_ptr()
-                    .cast_mut(),
-            ))
-    {
-        return if width >= 144.0f64 {
-            c"door-garage-16".as_ptr().cast_mut()
-        } else {
-            c"door-garage-9".as_ptr().cast_mut()
-        };
-    }
-    if contains(s, c"pocket".as_ptr().cast_mut()) {
-        return c"door-pocket".as_ptr().cast_mut();
-    }
-    if matches(s, c"bifold|bi-fold".as_ptr().cast_mut()) {
-        return if width >= 48.0f64 {
-            c"door-bifold-4".as_ptr().cast_mut()
-        } else {
-            c"door-bifold-2".as_ptr().cast_mut()
-        };
-    }
-    if contains(s, c"barn".as_ptr().cast_mut()) {
-        return c"door-barn".as_ptr().cast_mut();
-    }
-    if contains(s, c"shower".as_ptr().cast_mut()) {
-        return c"door-shower".as_ptr().cast_mut();
-    }
-    if contains(s, c"french".as_ptr().cast_mut()) {
-        return c"door-double".as_ptr().cast_mut();
-    }
-    if matches(s, c"sliding|slider|patio".as_ptr().cast_mut()) {
-        return if width >= 96.0f64 {
-            c"door-sliding-3".as_ptr().cast_mut()
-        } else {
-            c"door-sliding-2".as_ptr().cast_mut()
-        };
-    }
-    if contains(s, c"bypass".as_ptr().cast_mut()) {
-        return c"door-bypass".as_ptr().cast_mut();
-    }
-    if contains(s, c"glass".as_ptr().cast_mut()) {
-        return if width >= 54.0f64 {
-            c"door-double".as_ptr().cast_mut()
-        } else {
-            c"door-full-lite".as_ptr().cast_mut()
-        };
-    }
-    return if width >= 54.0f64 {
-        c"door-double-panel".as_ptr().cast_mut()
-    } else {
-        c"hinged".as_ptr().cast_mut()
-    };
-}
 
-unsafe fn window_style(s: *mut i8, r: *mut Record) -> *mut i8 {
-    let mut n: i32 = 1;
-    if (*r).type_ == 55 {
-        n = 0;
+    fn opening(&mut self, floor: usize, source: Run, r: Record) -> bool {
+        let version = self.report.version;
+        let Some(size) = opening_size(r, source.len, version) else {
+            return false;
+        };
+        let center = sub(add(source.start, mul(source.dir, size.along)), self.shift);
+        let walls = self.plan.view().field(c"walls");
+        let mut found = None;
+        let mut nearest = f64::INFINITY;
+        for k in self.floors[floor].placed.clone() {
+            let wall = walls.at(k);
+            if wall.is(c"kind", c"divider") {
+                continue;
+            }
+            let (a, b) = (wall.point(c"a"), wall.point(c"b"));
+            let alignment = dot(source.dir, unit(sub(b, a)));
+            if alignment.abs() < 0.9999 {
+                continue;
+            }
+            let error = dist(center, closest(center, a, b));
+            if error <= 0.01 && error < nearest {
+                nearest = error;
+                found = Some((k, alignment < 0.0));
+            }
+        }
+        let Some((index, reversed)) = found else {
+            return false;
+        };
+        let wall = walls.at(index);
+        let wall_id = wall.id().to_owned();
+        let offset = dist(center, wall.point(c"a"));
+        let wall_height = wall.num(c"height");
+
+        let (title, _) = labels(r, 8);
+        let door = r.kind() == 9;
+        let style = if door {
+            door_style(&title, size.width)
+        } else {
+            window_style(&title, r)
+        };
+        let kind = if !door {
+            c"window"
+        } else if style == c"cased-opening" {
+            c"opening"
+        } else {
+            c"door"
+        };
+        let (lo, hi) = self.clear_span(index, offset);
+        let sill = if door && size.top - size.height < 3.0 {
+            0.0
+        } else {
+            (size.top - size.height).max(0.0)
+        };
+        let width = size.width.min(hi - lo);
+        let placed = clamp(offset, lo + width / 2.0, hi - width / 2.0);
+        let placed_sill = sill.min(wall_height - 1.0);
+        let height = size.height.min(wall_height - placed_sill);
+        let change = (width - size.width).abs()
+            + (height - size.height).abs()
+            + (placed - offset).abs()
+            + (placed_sill - sill).abs();
+        if change > 0.001 {
+            self.report.fitted += 1;
+        }
+        let mut o = self.plan.create(c"openings", None);
+        o.set_text(c"wallId", &wall_id);
+        o.set_text(c"style", style);
+        o.set_text(c"kind", kind);
+        o.set_number(c"height", height);
+        o.set_number(c"width", width);
+        o.set_number(c"offset", placed);
+        o.set_number(c"sill", placed_sill);
+        if kind == c"door"
+            && version == X12
+            && size.at == 237
+            && size.hi >= 660
+            && r.byte(632) <= 1
+            && r.byte(634) <= 1
+            && r.long(636) == 0x7ffe_7ffe
         {
-            let mut part: *mut Record = (*r).first;
-            while !part.is_null() {
-                if (*part).type_ == 10 || (*part).type_ == 55 {
-                    n += 1;
-                }
-                part = (*part).next;
+            o.set_flag(c"hingeAtB", (r.byte(632) == 1) != reversed);
+            o.set_flag(c"swingRight", (r.byte(634) == 0) != reversed);
+            let angle = r.real(644);
+            let percent = r.real(652);
+            if between(angle, 0.0, 180.0) {
+                o.set_number(c"openAngle", angle);
+            }
+            if between(percent, 0.0, 100.0) {
+                o.set_number(c"openPct", percent);
             }
         }
-        if n < 2 {
-            n = 2;
-        }
+        true
     }
-    if contains(s, c"bay".as_ptr().cast_mut()) {
-        return c"window-bay".as_ptr().cast_mut();
-    }
-    if contains(s, c"bow".as_ptr().cast_mut()) {
-        return c"window-bow".as_ptr().cast_mut();
-    }
-    if contains(s, c"awning".as_ptr().cast_mut()) {
-        return c"window-awning".as_ptr().cast_mut();
-    }
-    if contains(s, c"hopper".as_ptr().cast_mut()) {
-        return c"window-hopper".as_ptr().cast_mut();
-    }
-    if matches(s, c"sliding|slider|glider".as_ptr().cast_mut()) {
-        return if n >= 3 {
-            c"window-sliding-3".as_ptr().cast_mut()
+}
+
+/* Cabinets, fixtures and devices */
+
+fn cabinet_style(s: &[u8], w: f64, d: f64, h: f64, z: f64) -> &'static CStr {
+    if z >= 36.0 {
+        return if contains(s, "microwave") {
+            c"cab-wall-microwave"
+        } else if contains(s, "corner") {
+            c"cab-wall-corner"
+        } else if contains(s, "glass") {
+            c"cab-wall-glass"
+        } else if matches(s, "open|shelf") {
+            c"cab-wall-open"
         } else {
-            c"window-sliding-2".as_ptr().cast_mut()
+            c"cab-wall"
         };
     }
-    if matches(s, c"fixed|picture".as_ptr().cast_mut()) {
-        return c"window-fixed".as_ptr().cast_mut();
+    if h >= 60.0 {
+        return if contains(s, "oven") {
+            c"cab-oven"
+        } else if matches(s, "fridge|refrigerator") {
+            c"cab-fridge"
+        } else if contains(s, "linen") {
+            c"cab-linen"
+        } else {
+            c"cab-pantry"
+        };
     }
-    if n >= 3 {
-        return c"window-casement-triple".as_ptr().cast_mut();
-    }
-    if n == 2 {
-        return c"window-casement-double".as_ptr().cast_mut();
-    }
-    return if (contains(s, c"casement".as_ptr().cast_mut()) as i32) != 0 {
-        c"window-casement".as_ptr().cast_mut()
+    if matches(s, "vanity|bathroom sink|oval sink|bathroom fixture") {
+        if w >= 54.0 {
+            c"cab-vanity-double"
+        } else {
+            c"cab-vanity"
+        }
+    } else if contains(s, "island") || (d >= 30.0 && w >= 48.0) {
+        c"cab-island"
+    } else if contains(s, "sink") {
+        c"cab-sink-base"
+    } else if contains(s, "corner") {
+        c"cab-corner-base"
+    } else if contains(s, "drawer") {
+        c"cab-drawer-base"
+    } else if contains(s, "filler") {
+        c"cab-filler-base"
     } else {
-        c"double-hung".as_ptr().cast_mut()
-    };
+        c"cab-base"
+    }
 }
 
-unsafe fn opening(c: *mut Chief, l: *mut Storey, src: *mut Wall, r: *mut Record) -> bool {
-    {
-        let mut attempt: i32 = 0;
-        while attempt < 2 {
-            {
-                let dh: i32 =
-                    if (((*(*c).report).version >= 3500u32) as i32) != ((attempt != 0) as i32) {
-                        26
-                    } else {
-                        20
-                    };
+/// A placed box. `pos` is the middle of its back, and `dir` points forward.
+struct Placement {
+    pos: V,
+    dir: V,
+    width: f64,
+    depth: f64,
+    height: f64,
+    top: f64,
+}
+
+fn placement(r: Record) -> Option<Placement> {
+    for (lo, hi) in r.spans() {
+        for p in lo..=hi - 60 {
+            let depth = r.real(p + 32);
+            if !between(depth, 0.5, 400.0) {
+                continue;
+            }
+            let pos = r.pair(p);
+            let dir = r.pair(p + 16);
+            if !within(pos, 50_000.0) || !((length(dir) - 1.0).abs() < 0.0001) {
+                continue;
+            }
+            // Older files store the width as a whole number of sixteenths.
+            let sixteenths = f64::from(r.long(p + 40)) / 16.0;
+            for (width, h) in [(r.real(p + 40), p + 48), (sixteenths, p + 44)] {
+                if h + 16 > hi {
+                    continue;
+                }
+                let height = r.real(h);
+                let top = r.real(h + 8);
+                if between(width, 0.5, 500.0)
+                    && between(height, 0.5, 300.0)
+                    && between(top, height - 2.0, 400.0)
                 {
-                    let mut s: Span = span(r, null_mut::<Record>());
-                    while s.lo < (*r).len {
-                        {
-                            {
-                                let mut p: i32 = s.lo;
-                                'cycle3: while p <= s.lo + 800 && p + dh + 16 <= s.hi {
-                                    {
-                                        let pos: f64 = real_at(r, p);
-                                        let width: f64 = real_at(r, p + 8);
-                                        if !between(pos, 0.25f64, (*src).len - 0.25f64)
-                                            || !between(width, 6.0f64, 360.0f64)
-                                            || !fraction(width, 16, 0.02f64)
-                                        {
-                                            {
-                                                p += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let height: f64 = real_at(r, p + dh);
-                                        let top: f64 = real_at(r, p + dh + 8);
-                                        if !between(height, 6.0f64, 200.0f64)
-                                            || !between(top, height - 2.0f64, 260.0f64)
-                                            || !fraction(height, 16, 0.02f64)
-                                            || !fraction(top, 16, 0.02f64)
-                                        {
-                                            {
-                                                p += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let center: V = sub(
-                                            add((*src).start, mul((*src).dir, pos)),
-                                            (*c).shift,
-                                        );
-                                        let mut wall: *mut Json = null_mut::<Json>();
-                                        let mut nearest: f64 = f64::INFINITY;
-                                        let mut reversed: bool = false;
-                                        {
-                                            let mut k: i32 = (*l).start_wall;
-                                            'cycle4: while k < (*l).end_wall {
-                                                {
-                                                    let candidate: *mut Json = at(
-                                                        get((*c).p, c"walls".as_ptr().cast_mut()),
-                                                        k,
-                                                    );
-                                                    if is(
-                                                        candidate,
-                                                        c"kind".as_ptr().cast_mut(),
-                                                        c"divider".as_ptr().cast_mut(),
-                                                    ) {
-                                                        {
-                                                            k += 1;
-                                                            continue 'cycle4;
-                                                        }
-                                                    }
-                                                    let a: V =
-                                                        pt(candidate, c"a".as_ptr().cast_mut());
-                                                    let b: V =
-                                                        pt(candidate, c"b".as_ptr().cast_mut());
-                                                    let alignment: f64 =
-                                                        dot((*src).dir, unit(sub(b, a)));
-                                                    if fabs(alignment) < 0.9999f64 {
-                                                        {
-                                                            k += 1;
-                                                            continue 'cycle4;
-                                                        }
-                                                    }
-                                                    let error: f64 =
-                                                        dist(center, closest(center, a, b));
-                                                    if error <= 0.01f64 && error < nearest {
-                                                        nearest = error;
-                                                        wall = candidate;
-                                                        reversed = alignment < 0.0f64;
-                                                    }
-                                                }
-                                                k += 1;
-                                            }
-                                        }
-                                        if wall.is_null() {
-                                            return false;
-                                        }
-                                        let mut title: [i8; 2048] = [0; 2048];
-                                        labels(r, 8, &raw mut title as *mut i8);
-                                        let door: bool = (*r).type_ == 9;
-                                        let style: *mut i8 = if (door as i32) != 0 {
-                                            door_style(&raw mut title as *mut i8, width)
-                                        } else {
-                                            window_style(&raw mut title as *mut i8, r)
-                                        };
-                                        let kind: *mut i8 = if !door {
-                                            c"window".as_ptr().cast_mut()
-                                        } else {
-                                            (if strcmp(style, c"cased-opening".as_ptr().cast_mut())
-                                                == 0
-                                            {
-                                                c"opening".as_ptr().cast_mut()
-                                            } else {
-                                                c"door".as_ptr().cast_mut()
-                                            })
-                                        };
-                                        let mut lo: f64 = 0.0;
-                                        let mut hi: f64 = 0.0;
-                                        let off: f64 =
-                                            dist(center, pt(wall, c"a".as_ptr().cast_mut()));
-                                        let h: f64 = num(wall, c"height".as_ptr().cast_mut());
-                                        opening_span((*c).p, wall, off, &raw mut lo, &raw mut hi);
-                                        let sill: f64 =
-                                            (if ((door as i32) != 0 && top - height < 3.0f64) {
-                                                0.0f64
-                                            } else {
-                                                fmax(0.0f64, top - height)
-                                            });
-                                        let actual_width: f64 = fmin(width, hi - lo);
-                                        let actual_offset: f64 = clamp(
-                                            off,
-                                            lo + actual_width / 2.0f64,
-                                            hi - actual_width / 2.0f64,
-                                        );
-                                        let actual_sill: f64 = fmin(sill, h - 1.0f64);
-                                        let actual_height: f64 = fmin(height, h - actual_sill);
-                                        if fabs(actual_width - width)
-                                            + fabs(actual_height - height)
-                                            + fabs(actual_offset - off)
-                                            + fabs(actual_sill - sill)
-                                            > 0.001f64
-                                        {
-                                            (*(*c).report).fitted += 1;
-                                        }
-                                        let o: *mut Json = create(
-                                            (*c).p,
-                                            c"openings".as_ptr().cast_mut(),
-                                            null_mut::<i8>(),
-                                        );
-                                        setstr(o, c"wallId".as_ptr().cast_mut(), id(wall));
-                                        setstr(o, c"style".as_ptr().cast_mut(), style);
-                                        setstr(o, c"kind".as_ptr().cast_mut(), kind);
-                                        setnum(o, c"height".as_ptr().cast_mut(), actual_height);
-                                        setnum(o, c"width".as_ptr().cast_mut(), actual_width);
-                                        setnum(o, c"offset".as_ptr().cast_mut(), actual_offset);
-                                        setnum(o, c"sill".as_ptr().cast_mut(), actual_sill);
-                                        if (strcmp(kind, c"door".as_ptr().cast_mut()) == 0
-                                            && (*(*c).report).version == 2994u32
-                                            && p == 237
-                                            && s.hi >= 660
-                                            && (*(*r).p.offset(632isize) as i32) <= 1
-                                            && (*(*r).p.offset(634isize) as i32) <= 1
-                                            && u32(r, 636) == 2147385342u32)
-                                        {
-                                            setbool(
-                                                o,
-                                                c"hingeAtB".as_ptr().cast_mut(),
-                                                (((*(*r).p.offset(632isize) as i32) == 1) as i32)
-                                                    != (reversed as i32),
-                                            );
-                                            setbool(
-                                                o,
-                                                c"swingRight".as_ptr().cast_mut(),
-                                                (((*(*r).p.offset(634isize) as i32) == 0) as i32)
-                                                    != (reversed as i32),
-                                            );
-                                            let angle: f64 = real_at(r, 644);
-                                            let pct: f64 = real_at(r, 652);
-                                            if between(angle, 0.0f64, 180.0f64) {
-                                                setnum(o, c"openAngle".as_ptr().cast_mut(), angle);
-                                            }
-                                            if between(pct, 0.0f64, 100.0f64) {
-                                                setnum(o, c"openPct".as_ptr().cast_mut(), pct);
-                                            }
-                                        }
-                                        return true;
-                                    }
-                                    p += 1;
-                                }
-                            }
-                        }
-                        s = if !s.next.is_null() {
-                            span(r, s.next)
-                        } else {
-                            Span {
-                                lo: (*r).len,
-                                hi: 0,
-                                next: null_mut::<Record>(),
-                            }
-                        };
-                    }
+                    return Some(Placement {
+                        pos,
+                        dir,
+                        width,
+                        depth,
+                        height,
+                        top,
+                    });
                 }
             }
-            attempt += 1;
         }
     }
-    return false;
+    None
 }
 
-unsafe fn chief_cabinet(s: *mut i8, w: f64, d: f64, h: f64, z: f64) -> *mut i8 {
-    if z >= 36.0f64 {
-        if contains(s, c"microwave".as_ptr().cast_mut()) {
-            return c"cab-wall-microwave".as_ptr().cast_mut();
-        }
-        if contains(s, c"corner".as_ptr().cast_mut()) {
-            return c"cab-wall-corner".as_ptr().cast_mut();
-        }
-        if contains(s, c"glass".as_ptr().cast_mut()) {
-            return c"cab-wall-glass".as_ptr().cast_mut();
-        }
-        return if (matches(s, c"open|shelf".as_ptr().cast_mut()) as i32) != 0 {
-            c"cab-wall-open".as_ptr().cast_mut()
-        } else {
-            c"cab-wall".as_ptr().cast_mut()
-        };
-    }
-    if h >= 60.0f64 {
-        if contains(s, c"oven".as_ptr().cast_mut()) {
-            return c"cab-oven".as_ptr().cast_mut();
-        }
-        if matches(s, c"fridge|refrigerator".as_ptr().cast_mut()) {
-            return c"cab-fridge".as_ptr().cast_mut();
-        }
-        return if (contains(s, c"linen".as_ptr().cast_mut()) as i32) != 0 {
-            c"cab-linen".as_ptr().cast_mut()
-        } else {
-            c"cab-pantry".as_ptr().cast_mut()
-        };
-    }
-    if matches(
-        s,
-        c"vanity|bathroom sink|oval sink|bathroom fixture"
-            .as_ptr()
-            .cast_mut(),
-    ) {
-        return if w >= 54.0f64 {
-            c"cab-vanity-double".as_ptr().cast_mut()
-        } else {
-            c"cab-vanity".as_ptr().cast_mut()
-        };
-    }
-    if (contains(s, c"island".as_ptr().cast_mut()) as i32) != 0 || (d >= 30.0f64 && w >= 48.0f64) {
-        return c"cab-island".as_ptr().cast_mut();
-    }
-    if contains(s, c"sink".as_ptr().cast_mut()) {
-        return c"cab-sink-base".as_ptr().cast_mut();
-    }
-    if contains(s, c"corner".as_ptr().cast_mut()) {
-        return c"cab-corner-base".as_ptr().cast_mut();
-    }
-    if contains(s, c"drawer".as_ptr().cast_mut()) {
-        return c"cab-drawer-base".as_ptr().cast_mut();
-    }
-    return if (contains(s, c"filler".as_ptr().cast_mut()) as i32) != 0 {
-        c"cab-filler-base".as_ptr().cast_mut()
-    } else {
-        c"cab-base".as_ptr().cast_mut()
-    };
-}
-
-static mut fixture_types: [Match; 50] = unsafe {
-    [
-        Match {
-            pattern: c"floor register".as_ptr().cast_mut(),
-            name: c"mep-floor-register".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"tub?shower".as_ptr().cast_mut(),
-            name: c"fx-tub-alcove-60x30".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"fireplace|mantel|hearth".as_ptr().cast_mut(),
-            name: c"fx-fireplace-zero-clearance".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"wood stove".as_ptr().cast_mut(),
-            name: c"fx-wood-stove".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"refrigerator|fridge".as_ptr().cast_mut(),
-            name: c"fx-fridge-french-36".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"wine|beverage".as_ptr().cast_mut(),
-            name: c"fx-wine-cooler-24".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"dishwasher".as_ptr().cast_mut(),
-            name: c"fx-dishwasher-24".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"microwave".as_ptr().cast_mut(),
-            name: c"fx-microwave-otr-30".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"range hood|vent hood|hood".as_ptr().cast_mut(),
-            name: c"fx-hood-wall-36".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"cooktop".as_ptr().cast_mut(),
-            name: c"fx-cooktop-gas-36".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"wall oven|double oven".as_ptr().cast_mut(),
-            name: c"fx-wall-oven-double-30".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"range|stove|oven".as_ptr().cast_mut(),
-            name: c"fx-range-gas-36".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"washer*dryer|stacked".as_ptr().cast_mut(),
-            name: c"fx-washer-dryer-stacked-27".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"washer|washing".as_ptr().cast_mut(),
-            name: c"fx-washer-front-27".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"dryer".as_ptr().cast_mut(),
-            name: c"fx-dryer-front-27".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"laundry sink|utility sink".as_ptr().cast_mut(),
-            name: c"fx-laundry-sink-25".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"farmhouse|apron*sink".as_ptr().cast_mut(),
-            name: c"fx-sink-farmhouse-33".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"pedestal*sink".as_ptr().cast_mut(),
-            name: c"fx-sink-pedestal".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"toilet|water closet|~wc~".as_ptr().cast_mut(),
-            name: c"fx-toilet-elongated".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"bidet".as_ptr().cast_mut(),
-            name: c"fx-bidet".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"bathtub|garden tub|slipper|clawfoot|freestanding*tub|soaking|~tub~"
-                .as_ptr()
-                .cast_mut(),
-            name: c"fx-tub-freestanding-66".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"shower".as_ptr().cast_mut(),
-            name: c"fx-shower-walk-in-60x36".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"sink|lavatory".as_ptr().cast_mut(),
-            name: c"fx-sink-undermount-bath".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"sectional".as_ptr().cast_mut(),
-            name: c"furn-sectional".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"loveseat".as_ptr().cast_mut(),
-            name: c"furn-loveseat".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"sofa|couch".as_ptr().cast_mut(),
-            name: c"furn-sofa".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"recliner".as_ptr().cast_mut(),
-            name: c"furn-recliner".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"office chair|desk chair|swivel".as_ptr().cast_mut(),
-            name: c"furn-office-chair".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"bar stool|counter stool|stool".as_ptr().cast_mut(),
-            name: c"furn-counter-stool".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"armchair|chair".as_ptr().cast_mut(),
-            name: c"furn-armchair".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"ottoman".as_ptr().cast_mut(),
-            name: c"furn-ottoman".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"king*bed|queen*bed|~bed~|mattress".as_ptr().cast_mut(),
-            name: c"furn-bed-queen".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"l-desk|l shaped desk|corner desk".as_ptr().cast_mut(),
-            name: c"furn-l-desk".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"desk".as_ptr().cast_mut(),
-            name: c"furn-desk".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"coffee table".as_ptr().cast_mut(),
-            name: c"furn-coffee-table".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"end table|side table|nightstand".as_ptr().cast_mut(),
-            name: c"furn-end-table".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"dining*table|table".as_ptr().cast_mut(),
-            name: c"furn-console-table".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"bookcase|bookshelf".as_ptr().cast_mut(),
-            name: c"furn-bookcase".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"filing|file cabinet".as_ptr().cast_mut(),
-            name: c"furn-filing-cabinet".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"shelf|shelving|closet rod|rack".as_ptr().cast_mut(),
-            name: c"furn-shelving-unit".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"workbench".as_ptr().cast_mut(),
-            name: c"furn-workbench".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"~tv~|television|monitor".as_ptr().cast_mut(),
-            name: c"furn-tv-65".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"media|credenza|buffet|console".as_ptr().cast_mut(),
-            name: c"furn-media-console".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"piano".as_ptr().cast_mut(),
-            name: c"furn-piano".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"mirror".as_ptr().cast_mut(),
-            name: c"furn-wall-mirror".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"rug|carpet".as_ptr().cast_mut(),
-            name: c"furn-rug-5x8".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"grill|bbq".as_ptr().cast_mut(),
-            name: c"furn-grill".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"hot tub|spa".as_ptr().cast_mut(),
-            name: c"furn-hot-tub".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"plant|tree|ficus".as_ptr().cast_mut(),
-            name: c"furn-plant-ficus".as_ptr().cast_mut(),
-        },
-        zeroed::<Match>(),
-    ]
-};
-static mut electrical_types: [Match; 19] = unsafe {
-    [
-        Match {
-            pattern: c"ceiling fan".as_ptr().cast_mut(),
-            name: c"el-fan-light".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"bath*fan|exhaust".as_ptr().cast_mut(),
-            name: c"el-bath-fan".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"fan".as_ptr().cast_mut(),
-            name: c"el-fan-light".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"recessed|can light|down light".as_ptr().cast_mut(),
-            name: c"el-light-recessed-6".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"chandelier".as_ptr().cast_mut(),
-            name: c"el-light-chandelier".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"pendant".as_ptr().cast_mut(),
-            name: c"el-light-pendant".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"sconce".as_ptr().cast_mut(),
-            name: c"el-light-sconce".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"vanity".as_ptr().cast_mut(),
-            name: c"el-light-vanity".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"track".as_ptr().cast_mut(),
-            name: c"el-light-track".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"flood|exterior".as_ptr().cast_mut(),
-            name: c"el-light-flood".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"smoke".as_ptr().cast_mut(),
-            name: c"el-smoke".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"thermostat".as_ptr().cast_mut(),
-            name: c"el-thermostat".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"gfci|gfi".as_ptr().cast_mut(),
-            name: c"el-outlet-gfci".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"220v|range|dryer".as_ptr().cast_mut(),
-            name: c"el-outlet-dryer".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"duplex|outlet|receptacle".as_ptr().cast_mut(),
-            name: c"el-outlet-duplex".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"dimmer".as_ptr().cast_mut(),
-            name: c"el-switch-dimmer".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"3-way|3 way|three way".as_ptr().cast_mut(),
-            name: c"el-switch-3way".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"switch".as_ptr().cast_mut(),
-            name: c"el-switch".as_ptr().cast_mut(),
-        },
-        zeroed::<Match>(),
-    ]
-};
-static mut import_room_types: [Match; 28] = unsafe {
-    [
-        Match {
-            pattern: c"kitchen".as_ptr().cast_mut(),
-            name: c"kitchen".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"pantry".as_ptr().cast_mut(),
-            name: c"pantry".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"dining".as_ptr().cast_mut(),
-            name: c"dining".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"nook|breakfast".as_ptr().cast_mut(),
-            name: c"nook".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"master|primary|bedroom|~bed~|~br~".as_ptr().cast_mut(),
-            name: c"bedroom".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"bath|powder|toilet|~wc~|shower".as_ptr().cast_mut(),
-            name: c"bath".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"closet|wardrobe|wic".as_ptr().cast_mut(),
-            name: c"closet".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"laundry|utility".as_ptr().cast_mut(),
-            name: c"laundry".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"mud room|mudroom".as_ptr().cast_mut(),
-            name: c"mud-room".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"garage|carport".as_ptr().cast_mut(),
-            name: c"garage".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"study".as_ptr().cast_mut(),
-            name: c"study".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"office".as_ptr().cast_mut(),
-            name: c"office".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"family".as_ptr().cast_mut(),
-            name: c"family".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"great".as_ptr().cast_mut(),
-            name: c"great-room".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"living".as_ptr().cast_mut(),
-            name: c"living".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"foyer|entry|vestibule".as_ptr().cast_mut(),
-            name: c"entry".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"hall|corridor".as_ptr().cast_mut(),
-            name: c"hall".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"porch".as_ptr().cast_mut(),
-            name: c"porch".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"patio".as_ptr().cast_mut(),
-            name: c"patio".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"deck".as_ptr().cast_mut(),
-            name: c"deck".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"basement|cellar".as_ptr().cast_mut(),
-            name: c"basement".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"attic".as_ptr().cast_mut(),
-            name: c"attic".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"bonus".as_ptr().cast_mut(),
-            name: c"bonus".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"media|theater".as_ptr().cast_mut(),
-            name: c"media".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"gym|exercise".as_ptr().cast_mut(),
-            name: c"gym".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"den".as_ptr().cast_mut(),
-            name: c"den".as_ptr().cast_mut(),
-        },
-        Match {
-            pattern: c"storage|mech".as_ptr().cast_mut(),
-            name: c"storage".as_ptr().cast_mut(),
-        },
-        zeroed::<Match>(),
-    ]
-};
-unsafe fn box_item(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
-    {
-        let mut s: Span = span(r, null_mut::<Record>());
-        while s.lo < (*r).len {
-            {
-                {
-                    let mut p: i32 = s.lo;
-                    'cycle2: while p + 60 <= s.hi {
-                        {
-                            let pos: V = pair_at(r, p);
-                            let dir: V = pair_at(r, p + 16);
-                            let d: f64 = real_at(r, p + 32);
-                            if !between(d, 0.5f64, 400.0f64)
-                                || !within(pos, 50000.0f64)
-                                || !(fabs(length(dir) - 1.0f64) < 0.0001f64)
-                            {
-                                {
-                                    p += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            {
-                                let mut legacy: i32 = 0;
-                                'cycle3: while legacy < 2 {
-                                    {
-                                        let hpos: i32 = p + (if legacy != 0 { 44 } else { 48 });
-                                        if hpos + 16 > s.hi {
-                                            {
-                                                legacy += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let w: f64 = if legacy != 0 {
-                                            ((u32(r, p + 40) as f64) / 16.0f64)
-                                        } else {
-                                            real_at(r, p + 40)
-                                        };
-                                        let h: f64 = real_at(r, hpos);
-                                        let top: f64 = real_at(r, hpos + 8);
-                                        if !between(w, 0.5f64, 500.0f64)
-                                            || !between(h, 0.5f64, 300.0f64)
-                                            || !between(top, h - 2.0f64, 400.0f64)
-                                        {
-                                            {
-                                                legacy += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let z: f64 = fmax(0.0f64, top - h);
-                                        let mut all: [i8; 2048] = [0; 2048];
-                                        let name: *mut i8 = labels(r, 8, &raw mut all as *mut i8);
-                                        let mut catalog: *mut i8 = if (*r).type_ == 15 {
-                                            chief_cabinet(&raw mut all as *mut i8, w, d, h, z)
-                                        } else {
-                                            classify(
-                                                &raw mut all as *mut i8,
-                                                &raw mut fixture_types as *mut Match,
-                                                c"shape-box".as_ptr().cast_mut(),
-                                            )
-                                        };
-                                        if get(
-                                            get(app.lib.data, c"items".as_ptr().cast_mut()),
-                                            catalog,
-                                        )
-                                        .is_null()
-                                        {
-                                            catalog = c"shape-box".as_ptr().cast_mut();
-                                        }
-                                        let item: *mut Json = create(
-                                            (*c).p,
-                                            c"objects".as_ptr().cast_mut(),
-                                            id((*floor0).level),
-                                        );
-                                        setstr(item, c"catalogId".as_ptr().cast_mut(), catalog);
-                                        if !name.is_null() && (*r).type_ == 123 {
-                                            setstr(item, c"label".as_ptr().cast_mut(), name);
-                                        }
-                                        setxy(
-                                            item,
-                                            sub(add(pos, mul(dir, d / 2.0f64)), (*c).shift),
-                                        );
-                                        setnum(
-                                            item,
-                                            c"rotation".as_ptr().cast_mut(),
-                                            atan2(-dir.x, dir.y),
-                                        );
-                                        setnum(item, c"width".as_ptr().cast_mut(), w);
-                                        setnum(item, c"depth".as_ptr().cast_mut(), d);
-                                        setnum(item, c"height".as_ptr().cast_mut(), h);
-                                        setnum(item, c"elevation".as_ptr().cast_mut(), z);
-                                        return true;
-                                    }
-                                    legacy += 1;
-                                }
-                            }
-                        }
-                        p += 1;
-                    }
-                }
-            }
-            s = if !s.next.is_null() {
-                span(r, s.next)
-            } else {
-                Span {
-                    lo: (*r).len,
-                    hi: 0,
-                    next: null_mut::<Record>(),
-                }
-            };
-        }
-    }
-    return false;
-}
-
+/// Random data often decodes to tiny numbers, which are not real positions.
 fn device_position(a: V) -> bool {
-    return (within(a, 50000.0f64) as i32) != 0
-        && (a.x == 0.0f64 || fabs(a.x) >= 1e-06f64)
-        && (a.y == 0.0f64 || fabs(a.y) >= 1e-06f64)
-        && (a.x != 0.0 || a.y != 0.0);
+    let plausible = |x: f64| x == 0.0 || x.abs() >= 1e-6;
+    within(a, 50_000.0) && plausible(a.x) && plausible(a.y) && (a.x != 0.0 || a.y != 0.0)
 }
 
-unsafe fn electrical(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
-    let mut all: [i8; 2048] = [0; 2048];
-    labels(r, 8, &raw mut all as *mut i8);
-    if (*(&raw mut all as *mut i8)) == 0
-        || (matches(
-            &raw mut all as *mut i8,
-            c"Construction Notes|Electrical Notes|Floor Plan Notes"
-                .as_ptr()
-                .cast_mut(),
-        ) as i32)
-            != 0
-    {
-        return false;
-    }
-    let mut pos: V = V::default();
-    {
-        let mut s: Span = span(r, null_mut::<Record>());
-        'cycle1: while s.lo < (*r).len {
+fn find_device(r: Record, version: u32) -> Option<V> {
+    let mut best = None;
+    for (lo, hi) in r.spans() {
+        let known = r.pair(223);
+        if version == X12 && lo <= 223 && hi >= 239 && device_position(known) {
+            return Some(known);
+        }
+        for i in lo + 140..=(lo + 320).min(hi - 16) {
+            let q = r.pair(i);
+            if !device_position(q)
+                || (q.x.abs() < 1.0 && q.y.abs() < 1.0)
+                || !fraction(q.x, 16, 0.02)
+                || !fraction(q.y, 16, 0.02)
             {
-                if ((*(*c).report).version == 2994u32
-                    && s.lo <= 223
-                    && s.hi >= 239
-                    && (device_position(pair_at(r, 223)) as i32) != 0)
-                {
-                    pos = pair_at(r, 223);
-                    break 'cycle1;
-                }
-                {
-                    let mut i: i32 = s.lo + 140;
-                    'cycle2: while i <= s.lo + 320 && i + 16 <= s.hi {
-                        {
-                            let q: V = pair_at(r, i);
-                            if !device_position(q)
-                                || (fabs(q.x) < 1.0f64 && fabs(q.y) < 1.0f64)
-                                || !fraction(q.x, 16, 0.02f64)
-                                || !fraction(q.y, 16, 0.02f64)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if q.x != 0.0 && q.y != 0.0 {
-                                pos = q;
-                                break 'cycle2;
-                            }
-                            if !device_position(pos) {
-                                pos = q;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if device_position(pos) {
-                    break 'cycle1;
-                }
+                continue;
             }
-            s = if !s.next.is_null() {
-                span(r, s.next)
-            } else {
-                Span {
-                    lo: (*r).len,
-                    hi: 0,
-                    next: null_mut::<Record>(),
-                }
-            };
+            // Prefer a position that is off both axes.
+            if q.x != 0.0 && q.y != 0.0 {
+                return Some(q);
+            }
+            best = best.or(Some(q));
+        }
+        if best.is_some() {
+            break;
         }
     }
-    if !device_position(pos) {
-        return false;
-    }
-    let catalog: *mut i8 = classify(
-        &raw mut all as *mut i8,
-        &raw mut electrical_types as *mut Match,
-        c"el-light-flush".as_ptr().cast_mut(),
-    );
-    let def: *mut Json = get(get(app.lib.data, c"items".as_ptr().cast_mut()), catalog);
-    let o: *mut Json = create((*c).p, c"objects".as_ptr().cast_mut(), id((*floor0).level));
-    setstr(o, c"catalogId".as_ptr().cast_mut(), catalog);
-    setxy(o, sub(pos, (*c).shift));
-    setnum(o, c"rotation".as_ptr().cast_mut(), 0.0f64);
-    setnum(
-        o,
-        c"width".as_ptr().cast_mut(),
-        number(def, c"width".as_ptr().cast_mut(), 12.0f64),
-    );
-    setnum(
-        o,
-        c"depth".as_ptr().cast_mut(),
-        number(def, c"depth".as_ptr().cast_mut(), 12.0f64),
-    );
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        number(def, c"height".as_ptr().cast_mut(), 6.0f64),
-    );
-    setnum(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        if (matches(catalog, c"fan|light|smoke".as_ptr().cast_mut()) as i32) != 0 {
-            fmax(
-                0.0f64,
-                (*floor0).height - num(o, c"height".as_ptr().cast_mut()),
-            )
+    best
+}
+
+impl Chief<'_> {
+    fn box_item(&mut self, floor: usize, r: Record) -> bool {
+        let Some(b) = placement(r) else {
+            return false;
+        };
+        let z = (b.top - b.height).max(0.0);
+        let (all, name) = labels(r, 8);
+        let mut catalog = if r.kind() == 15 {
+            cabinet_style(&all, b.width, b.depth, b.height, z)
         } else {
-            16.0f64
-        },
-    );
-    return true;
+            classify(&all, FIXTURE_TYPES).unwrap_or(c"shape-box")
+        };
+        if self.library.field(c"items").field(catalog).is_null() {
+            catalog = c"shape-box";
+        }
+        let center = add(b.pos, mul(b.dir, b.depth / 2.0));
+        let mut item = self.plan.create(c"objects", Some(&self.floors[floor].id));
+        item.set_text(c"catalogId", catalog);
+        if let Some(name) = name.filter(|_| r.kind() == 123) {
+            item.set_text(c"label", name);
+        }
+        item.set_xy(sub(center, self.shift));
+        item.set_number(c"rotation", (-b.dir.x).atan2(b.dir.y));
+        item.set_number(c"width", b.width);
+        item.set_number(c"depth", b.depth);
+        item.set_number(c"height", b.height);
+        item.set_number(c"elevation", z);
+        true
+    }
+
+    fn electrical(&mut self, floor: usize, r: Record) -> bool {
+        let (all, _) = labels(r, 8);
+        if all.is_empty() || matches(&all, "Construction Notes|Electrical Notes|Floor Plan Notes") {
+            return false;
+        }
+        let Some(pos) = find_device(r, self.report.version) else {
+            return false;
+        };
+        let catalog = classify(&all, ELECTRICAL_TYPES).unwrap_or(c"el-light-flush");
+        let source = self.library.field(c"items").field(catalog);
+        let height = source.number(c"height", 6.0);
+        let elevation = if matches(catalog.to_bytes(), "fan|light|smoke") {
+            (self.floors[floor].height - height).max(0.0)
+        } else {
+            16.0
+        };
+        let mut o = self.plan.create(c"objects", Some(&self.floors[floor].id));
+        o.set_text(c"catalogId", catalog);
+        o.set_xy(sub(pos, self.shift));
+        o.set_number(c"rotation", 0.0);
+        o.set_number(c"width", source.number(c"width", 12.0));
+        o.set_number(c"depth", source.number(c"depth", 12.0));
+        o.set_number(c"height", height);
+        o.set_number(c"elevation", elevation);
+        true
+    }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct RoomInfo {
-    pub name: *mut i8,
-    pub center: V,
-    pub height: f64,
+/* Rooms and notes */
+
+#[derive(Default)]
+struct RoomInfo<'a> {
+    name: Option<&'a CStr>,
+    /// NaN when the position is unknown.
+    center: V,
+    /// 0 when the height is unknown.
+    height: f64,
 }
-unsafe fn room_info(r: *mut Record, x12: bool) -> RoomInfo {
-    let mut info: RoomInfo = RoomInfo {
-        center: V {
-            x: f32::NAN as f64,
-            y: f32::NAN as f64,
-        },
-        ..Default::default()
+
+/// The room's name with the position where its data continues.
+fn room_name(r: Record<'_>) -> Option<(&CStr, i32)> {
+    let read = |at: i32| {
+        let name = r.string(at, 80)?;
+        Some((name, at + 5 + name.to_bytes().len() as i32))
     };
-    let mut name: *mut i8 = string_at(r, 50, 80u32);
-    if name.is_null() {
-        name = string_at(r, 85, 80u32);
-    }
-    {
-        let mut i: i32 = 28;
-        while name.is_null() && i < 148 && i + 5 < (*r).len {
-            {
-                name = string_at(r, i, 80u32);
-                if !name.is_null() && (boilerplate(name) as i32) != 0 {
-                    name = null_mut::<i8>();
-                }
-            }
-            i += 1;
-        }
-    }
-    let start: i32 = if !name.is_null() {
-        ((((name as *mut u8).offset_from((*r).p) as usize) + strlen(name) + 1usize) as i32)
-    } else {
-        48
+    read(50).or_else(|| read(85)).or_else(|| {
+        (28..148.min(r.len() - 5))
+            .filter_map(read)
+            .find(|(name, _)| !boilerplate(name))
+    })
+}
+
+fn room_info(r: Record<'_>, x12: bool) -> RoomInfo<'_> {
+    let found = room_name(r);
+    let start = found.map_or(48, |(_, end)| end);
+    let mut info = RoomInfo {
+        name: found
+            .map(|(name, _)| name)
+            .filter(|&name| name != c"Default"),
+        center: v(f64::NAN, f64::NAN),
+        height: 0.0,
     };
-    if !name.is_null() && !(strcmp(name, c"Default".as_ptr().cast_mut()) == 0) {
-        info.name = name;
-    }
-    if ((x12 as i32) != 0
-        && !name.is_null()
-        && start + 19 <= (*r).len
-        && (*(*r).p.offset((start + 18) as isize) as i32) <= 1)
-    {
-        let at0: i32 = start + 19 + (*(*r).p.offset((start + 18) as isize) as i32) * 16;
-        if at0 + 192 <= (*r).len {
-            if real_at(r, at0) < 0.0f64 && real_at(r, at0 + 8) < 0.0f64 {
+    if x12 && found.is_some() && start + 19 <= r.len() && r.byte(start + 18) <= 1 {
+        let at = start + 19 + i32::from(r.byte(start + 18)) * 16;
+        if at + 192 <= r.len() {
+            // The outside of a floor is a room with no area.
+            if r.real(at) < 0.0 && r.real(at + 8) < 0.0 {
                 return RoomInfo::default();
             }
-            let q: V = pair_at(r, at0 + 32);
-            if (between(real_at(r, at0 + 16), 0.001f64, 5000.0f64) as i32) != 0
-                && (between(real_at(r, at0 + 24), 0.001f64, 5000.0f64) as i32) != 0
-                && (within(q, 50000.0f64) as i32) != 0
+            let center = r.pair(at + 32);
+            if between(r.real(at + 16), 0.001, 5000.0)
+                && between(r.real(at + 24), 0.001, 5000.0)
+                && within(center, 50_000.0)
             {
-                info.center = q;
-                let h: f64 = real_at(r, at0 + 184);
-                if between(h, 36.0f64, 600.0f64) {
-                    info.height = h;
+                info.center = center;
+                let height = r.real(at + 184);
+                if between(height, 36.0, 600.0) {
+                    info.height = height;
                 }
                 return info;
             }
         }
     }
-    {
-        let mut i: i32 = start;
-        'cycle2: while i <= start + 120 && i + 32 <= (*r).len {
-            {
-                let w: f64 = real_at(r, i);
-                let d: f64 = real_at(r, i + 8);
-                let q: V = pair_at(r, i + 16);
-                if (between(w, 12.0f64, 5000.0f64) as i32) != 0
-                    && (between(d, 12.0f64, 5000.0f64) as i32) != 0
-                    && (within(q, 50000.0f64) as i32) != 0
-                    && (fraction(w, 16, 0.05f64) as i32) != 0
-                    && (fraction(d, 16, 0.05f64) as i32) != 0
-                {
-                    info.center = q;
-                    break 'cycle2;
-                }
-            }
-            i += 1;
+    for i in start..=(start + 120).min(r.len() - 32) {
+        let (w, d, q) = (r.real(i), r.real(i + 8), r.pair(i + 16));
+        if between(w, 12.0, 5000.0)
+            && between(d, 12.0, 5000.0)
+            && within(q, 50_000.0)
+            && fraction(w, 16, 0.05)
+            && fraction(d, 16, 0.05)
+        {
+            info.center = q;
+            break;
         }
     }
-    {
-        let mut s: Span = span(r, null_mut::<Record>());
-        while s.lo < (*r).len {
-            {
-                let mut i: i32 = s.lo + 120;
-                while i + 8 <= s.hi {
-                    {
-                        let h: f64 = real_at(r, i);
-                        if ((between(h, 84.0f64, 180.0f64) as i32) != 0
-                            && (fraction(h, 8, 0.0001f64) as i32) != 0
-                            && (fmod(h, 12.0f64) < 0.01f64
-                                || fabs(fmod(h, 12.0f64) - 1.125f64) < 0.01f64))
-                        {
-                            info.height = h;
-                            return info;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            s = if !s.next.is_null() {
-                span(r, s.next)
-            } else {
-                Span {
-                    lo: (*r).len,
-                    hi: 0,
-                    next: null_mut::<Record>(),
-                }
-            };
-        }
-    }
-    return info;
-}
-
-unsafe fn note(c: *mut Chief, floor0: *mut Storey, pos: V, s: *mut i8, height: f64) {
-    let mut lines: i32 = 1;
-    {
-        let mut p: *mut i8 = s;
-        while (*p) != 0 {
-            if (*p as i32) == 10 {
-                lines += 1;
-            }
-            p = p.add(1);
-        }
-    }
-    let size: f64 = if height != 0.0 {
-        clamp(height / (1.5f64 * (lines as f64)), 1.0f64, 48.0f64)
-    } else {
-        8.0f64
+    // Ceilings are whole feet, or whole feet with plates and drywall.
+    let usual = |h: &f64| {
+        between(*h, 84.0, 180.0)
+            && fraction(*h, 8, 0.0001)
+            && (h % 12.0 < 0.01 || (h % 12.0 - 1.125).abs() < 0.01)
     };
-    let o: *mut Json = create(
-        (*c).p,
-        c"annotations".as_ptr().cast_mut(),
-        id((*floor0).level),
-    );
-    setstr(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut());
-    setstr(o, c"text".as_ptr().cast_mut(), s);
-    setstr(
-        o,
-        c"align".as_ptr().cast_mut(),
-        c"center".as_ptr().cast_mut(),
-    );
-    setnum(o, c"size".as_ptr().cast_mut(), size);
-    setpt(
-        o,
-        c"at".as_ptr().cast_mut(),
-        sub(
-            pos,
-            v(
-                0.0f64,
-                (if height != 0.0 {
-                    height
-                } else {
-                    (size * (lines as f64))
-                }) / 2.0f64,
-            ),
-        ),
-    );
+    info.height = r
+        .spans()
+        .flat_map(|(lo, hi)| lo + 120..=hi - 8)
+        .map(|i| r.real(i))
+        .find(usual)
+        .unwrap_or(0.0);
+    info
 }
 
-unsafe fn rich_text(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
-    let pos: V = pair_at(r, 50);
-    let h: f64 = real_at(r, 82);
-    if !within(pos, 100000.0f64)
-        || !between(h, 0.001f64, 5000.0f64)
-        || !between(real_at(r, 90), 0.001f64, 5000.0f64)
-    {
-        return false;
-    }
-    let mut text0: [u16; 8194] = [0; 8194];
-    let mut n: i32 = 0;
-    {
-        let mut part: *mut Record = (*r).first;
-        'cycle1: while !part.is_null() {
+/// Text stored as counted UTF-32 strings, one for each paragraph. A bad
+/// character drops its paragraph.
+fn paragraphs(r: Record) -> String {
+    const MAX_UNITS: usize = 8194;
+    let mut all = String::new();
+    let mut units = 0;
+    for part in r.children().filter(|p| matches!(p.kind(), 329 | 330)) {
+        let mut i = 12;
+        while i + 8 <= part.len() {
+            let len = part.long(i) as usize;
+            if part.long(i - 4) != 1
+                || !(1..=4096).contains(&len)
+                || i + 4 + 4 * len as i32 > part.len()
+                || units + 1 + 2 * len >= MAX_UNITS
             {
-                if (*part).type_ != 329 && (*part).type_ != 330 {
-                    {
-                        part = (*part).next;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut i: i32 = 12;
-                    'cycle2: while i + 8 <= (*part).len {
-                        {
-                            if u32(part, i - 4) != 1u32 {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let len: u32 = u32(part, i);
-                            if (len == 0u32
-                                || len > 4096u32
-                                || i + 4 + 4 * (len as i32) > (*part).len
-                                || ((n + 1) as u32) + 2u32 * len
-                                    >= (((size_of::<[u16; 8194]>() / size_of::<u16>()) as i32)
-                                        as u32))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let before: i32 = n;
-                            if n != 0 {
-                                text0[{
-                                    let old = n;
-                                    n += 1;
-                                    old
-                                } as usize] = 10u16;
-                            }
-                            {
-                                let mut j: u32 = 1u32;
-                                'cycle3: while j <= len {
-                                    {
-                                        let mut cp: u32 = u32(part, i + (j as i32) * 4);
-                                        if cp < 32u32
-                                            || cp > 1114111u32
-                                            || (cp >= 55296u32 && cp <= 57343u32)
-                                        {
-                                            n = before;
-                                            break 'cycle3;
-                                        }
-                                        if cp > 65535u32 {
-                                            cp -= 65536u32;
-                                            text0[{
-                                                let old = n;
-                                                n += 1;
-                                                old
-                                            }
-                                                as usize] = (55296u32 + (cp >> 10)) as u16;
-                                            cp = 56320u32 + (cp & 1023u32);
-                                        }
-                                        text0[{
-                                            let old = n;
-                                            n += 1;
-                                            old
-                                        } as usize] = cp as u16;
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            if n > before {
-                                i += 4 * (len as i32) + 3;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            part = (*part).next;
-        }
-    }
-    if n == 0 {
-        return false;
-    }
-    text0[n as usize] = 0u16;
-    let mut buf: [i8; 32768] = [0; 32768];
-    if (WideCharToMultiByte(
-        65001u32,
-        0u32,
-        &raw mut text0 as *mut u16,
-        -1i32,
-        &raw mut buf as *mut i8,
-        (size_of::<[i8; 32768]>() as i32),
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0)
-    {
-        return false;
-    }
-    note(c, floor0, sub(pos, (*c).shift), &raw mut buf as *mut i8, h);
-    return true;
-}
-
-unsafe fn dimension(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
-    let n: u32 = u32(r, 442);
-    if (n < 2u32 || n > 1024u32 || (*r).len < 446 + 120 * (n as i32)) {
-        return false;
-    }
-    let axis: V = pair_at(r, 359);
-    let start: V = pair_at(r, 383);
-    let len: f64 = length(axis);
-    if !between(len, 0.001f64, 100000.0f64) {
-        return false;
-    }
-    let dir: V = unit(axis);
-    let mut points: [V; 1024] = [V::default(); 1024];
-    let mut prev: f64 = -1i32 as f64;
-    {
-        let mut i: u32 = 0u32;
-        while i < n {
-            {
-                let mut p: i32 = 446 + (i as i32) * 126;
-                if i == n - 1u32 {
-                    let mut adjust: [i32; 3] = [0, 2, 6];
-                    let mut j: i32 = 0;
-                    {
-                        j = 0;
-                        'cycle2: while j < 3 {
-                            if (fabs(real_at(r, p - adjust[j as usize]) - len) < 0.001f64) {
-                                p -= adjust[j as usize];
-                                break 'cycle2;
-                            }
-                            j += 1;
-                        }
-                    }
-                    if j == 3 {
-                        return false;
-                    }
-                }
-                let s: f64 = real_at(r, p);
-                let d: f64 = real_at(r, p + 8);
-                if !between(s, -0.001f64, len + 0.001f64)
-                    || !(s > prev)
-                    || !(fabs(d) <= 100000.0f64)
-                {
-                    return false;
-                }
-                points[i as usize] =
-                    sub(add(start, add(mul(dir, s), mul(perp(dir), d))), (*c).shift);
-                if !within(points[i as usize], 10000000.0f64) {
-                    return false;
-                }
-                prev = s;
-            }
-            i += 1;
-        }
-    }
-    (*c).vertices += n as i32;
-    if (*c).vertices > MAX_VERTICES {
-        return false;
-    }
-    let o: *mut Json = create(
-        (*c).p,
-        c"dimensions".as_ptr().cast_mut(),
-        id((*floor0).level),
-    );
-    setstr(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"linear".as_ptr().cast_mut(),
-    );
-    setstr(
-        o,
-        c"tool".as_ptr().cast_mut(),
-        c"manual".as_ptr().cast_mut(),
-    );
-    setnum(o, c"dir".as_ptr().cast_mut(), atan2(dir.y, dir.x));
-    setnum(o, c"offset".as_ptr().cast_mut(), -real_at(r, 454));
-    setpt(o, c"a".as_ptr().cast_mut(), points[0]);
-    setpt(o, c"b".as_ptr().cast_mut(), points[(n - 1u32) as usize]);
-    let mid: *mut Json = put(o, c"mid".as_ptr().cast_mut(), node(ARRAY));
-    {
-        let mut i: u32 = 1u32;
-        while i < n - 1u32 {
-            push(mid, point(points[i as usize]));
-            i += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn big_word(p: *mut u8) -> u32 {
-    return (((*p.offset(0isize) as u32) << 8) | (*p.offset(1isize) as u32));
-}
-
-unsafe fn chief_picture(c: *mut Chief, r: *mut Record, pts: *mut Json) -> *mut Json {
-    if (*r).len < 242 || count(get((*c).p, c"textures".as_ptr().cast_mut())) >= 256 {
-        return null_mut::<Json>();
-    }
-    let len: u32 = u32(r, 226);
-    if (len < 12u32
-        || len > ((8 * 1024 * 1024) as u32) - (*c).image_bytes
-        || len > ((*r).len as u32) - 230u32)
-    {
-        return null_mut::<Json>();
-    }
-    let jpeg: *mut u8 = (*r).p.offset(230isize);
-    if big_word(jpeg) != 65496u32 || big_word(jpeg.offset(len as isize).offset(-2isize)) != 65497u32
-    {
-        return null_mut::<Json>();
-    }
-    {
-        let mut pos: u32 = 2u32;
-        while (pos + 9u32 < len && (*jpeg.offset(pos as isize) as i32) == 255) {
-            let marker: u32 = *jpeg.offset((pos + 1u32) as isize) as u32;
-            let size: u32 = big_word(jpeg.offset(pos as isize).offset(2isize));
-            if size < 2u32 || pos + 2u32 + size > len {
-                return null_mut::<Json>();
-            }
-            if (marker == 192u32 || marker == 194u32) && size >= 8u32 {
-                let pixels: u32 = big_word(jpeg.offset(pos as isize).offset(5isize))
-                    * big_word(jpeg.offset(pos as isize).offset(7isize));
-                if pixels == 0 || pixels > 16000000u32 {
-                    return null_mut::<Json>();
-                }
-                let picture: *mut Json = node(OBJECT);
-                if !set_picture_bytes(picture, jpeg, len, true) {
-                    drop(picture);
-                    return null_mut::<Json>();
-                }
-                let textures: *mut Json = ensure((*c).p, c"textures".as_ptr().cast_mut(), ARRAY);
-                let mut code: [i8; 64] = [0; 64];
-                let mut label: [i8; 80] = [0; 80];
-                snprintf(
-                    &raw mut code as *mut i8,
-                    size_of::<[i8; 64]>(),
-                    c"chief-image-%d".as_ptr().cast_mut(),
-                    count(textures) + 1,
-                );
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 80]>(),
-                    c"Imported picture %d".as_ptr().cast_mut(),
-                    count(textures) + 1,
-                );
-                setstr(picture, c"id".as_ptr().cast_mut(), &raw mut code as *mut i8);
-                setstr(
-                    picture,
-                    c"name".as_ptr().cast_mut(),
-                    &raw mut label as *mut i8,
-                );
-                setnum(
-                    picture,
-                    c"width".as_ptr().cast_mut(),
-                    dist(xy(at(pts, 0)), xy(at(pts, 1))),
-                );
-                setnum(
-                    picture,
-                    c"height".as_ptr().cast_mut(),
-                    dist(xy(at(pts, 0)), xy(at(pts, 3))),
-                );
-                (*c).image_bytes += len;
-                return push(textures, picture);
-            }
-            pos += 2u32 + size;
-        }
-    }
-    return null_mut::<Json>();
-}
-
-unsafe fn cad(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
-    let closed: bool = (*r).type_ == 52 || (*r).type_ == 33 || (*r).type_ == 75;
-    let pts: *mut Json = node(ARRAY);
-    'to_invalid: {
-        if (*r).type_ == 67 {
-            let q: V = pair_at(r, 95);
-            if !within(q, 100000.0f64) {
-                break 'to_invalid;
-            }
-            push(pts, point(sub(q, (*c).shift)));
-        } else if (*r).type_ == 33 || (*r).type_ == 75 {
-            let mut pos: V = V::default();
-            let mut dir: V = V::default();
-            let mut q: [V; 4] = [V::default(); 4];
-            let mut h: f64 = 0.0;
-            let w: f64 = real_at(r, 90);
-            if !segment(r, 50, &raw mut pos, &raw mut dir, &raw mut h)
-                || !within(pos, 100000.0f64)
-                || h <= 0.0f64
-                || !between(w, 0.001f64, 100000.0f64)
-            {
-                break 'to_invalid;
-            }
-            footprint(
-                sub(pos, (*c).shift),
-                atan2(-dir.x, dir.y),
-                w,
-                h,
-                &raw mut q as *mut V,
-            );
-            {
-                let mut i: i32 = 0;
-                while i < 4 {
-                    push(pts, point(q[i as usize]));
-                    i += 1;
-                }
-            }
-        } else {
-            let n: u32 = if (*r).type_ == 31 { 1u32 } else { u32(r, 272) };
-            if (n < 1u32 || n > 8192u32 || 276 + 84 * (n as i32) > (*r).len) {
-                break 'to_invalid;
-            }
-            let mut start: i32 = 276;
-            let mut last: V = V::default();
-            let mut style: *mut Record = (*r).first;
-            {
-                let mut i: u32 = 0u32;
-                while i < n {
-                    {
-                        if start + 84 > (*r).len || ((*r).type_ != 31 && word_at(r, start) != 31u32)
-                        {
-                            break 'to_invalid;
-                        }
-                        let pos: i32 = if !style.is_null() && (*style).type_ == 131 {
-                            (offset(r, style) + (*style).len + 25)
-                        } else {
-                            (start + 44)
-                        };
-                        let mut p: V = V::default();
-                        let mut u: V = V::default();
-                        let mut len: f64 = 0.0;
-                        if !segment(r, pos, &raw mut p, &raw mut u, &raw mut len)
-                            || len <= 0.0f64
-                            || (i != 0 && dist(p, last) > 0.01f64)
-                        {
-                            break 'to_invalid;
-                        }
-                        push(pts, point(sub(p, (*c).shift)));
-                        last = add(p, mul(u, len));
-                        if i + 1u32 < n {
-                            if !style.is_null() {
-                                start = pos + 47;
-                            } else {
-                                let mut stride: i32 = 135;
-                                'cycle3: while stride <= 183 {
-                                    if (start + stride + 24 <= (*r).len
-                                        && word_at(r, start + stride) == 31u32
-                                        && (*(*r).p.offset((start + stride + 23) as isize) as i32)
-                                            == 254)
-                                    {
-                                        break 'cycle3;
-                                    }
-                                    stride += 16;
-                                }
-                                if stride > 183 {
-                                    break 'to_invalid;
-                                }
-                                start += stride;
-                            }
-                            if !style.is_null() {
-                                style = (*style).next;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if closed {
-                if count(pts) < 3 || dist(sub(last, (*c).shift), xy(at(pts, 0))) > 0.01f64 {
-                    break 'to_invalid;
-                }
-            } else {
-                push(pts, point(sub(last, (*c).shift)));
-            }
-        }
-        (*c).vertices += count(pts);
-        if (*c).vertices > MAX_VERTICES {
-            break 'to_invalid;
-        }
-        let mut pic: *mut Json = null_mut::<Json>();
-        if (*r).type_ == 75
-            && ({
-                let value = chief_picture(c, r, pts);
-                pic = value;
-                value
-            })
-            .is_null()
-        {
-            break 'to_invalid;
-        }
-        let o: *mut Json = create(
-            (*c).p,
-            c"cadShapes".as_ptr().cast_mut(),
-            id((*floor0).level),
-        );
-        if !pic.is_null() {
-            setstr(o, c"imageId".as_ptr().cast_mut(), id(pic));
-            setbool(o, c"box".as_ptr().cast_mut(), true);
-        }
-        setstr(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            if count(pts) == 1 {
-                c"point".as_ptr().cast_mut()
-            } else {
-                (if count(pts) == 2 {
-                    c"line".as_ptr().cast_mut()
-                } else {
-                    c"polyline".as_ptr().cast_mut()
-                })
-            },
-        );
-        setbool(o, c"closed".as_ptr().cast_mut(), closed);
-        put(o, c"pts".as_ptr().cast_mut(), pts);
-        if (*r).type_ == 48 && !(*r).first.is_null() {
-            setstr(
-                o,
-                c"arrowEnd".as_ptr().cast_mut(),
-                c"arrow".as_ptr().cast_mut(),
-            );
-        }
-        return true;
-    }
-    drop(pts);
-    return false;
-}
-
-/* Inline segments are separate closed rings. A gap invalidates the profile. */
-
-unsafe fn outlines(c: *mut Chief, r: *mut Record, end: i32) -> *mut Json {
-    let rings: *mut Json = node(ARRAY);
-    let mut ring: *mut Json = null_mut::<Json>();
-    let mut child: *mut Record = (*r).first;
-    let mut left: i32 = 0;
-    let mut last: V = V::default();
-    'to_invalid: {
-        {
-            let mut i: i32 = 12;
-            'cycle1: while i + 84 <= end {
-                {
-                    if word_at(r, i) != 31u32 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    while !child.is_null() && offset(r, child) + (*child).len <= i {
-                        child = (*child).next;
-                    }
-                    if !child.is_null() && offset(r, child) <= i {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let pos: i32 = if !child.is_null()
-                        && (*child).type_ == 131
-                        && offset(r, child) == i + 19
-                    {
-                        (offset(r, child) + (*child).len + 25)
-                    } else {
-                        (i + (if (*(*r).p.offset((i + 18) as isize) as i32) == 1
-                            && u32(r, i + 19) == 1u32
-                        {
-                            56
-                        } else {
-                            44
-                        }))
-                    };
-                    let mut q: V = V::default();
-                    let mut d: V = V::default();
-                    let mut len: f64 = 0.0;
-                    if pos + 40 > end
-                        || (*(*r).p.offset((pos - 21) as isize) as i32) != 254
-                        || !segment(r, pos, &raw mut q, &raw mut d, &raw mut len)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    if left == 0 {
-                        let n: u32 = u32(r, i - 4);
-                        if n < 3u32 || n > 8192u32 {
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        left = n as i32;
-                        ring = push(rings, node(ARRAY));
-                    } else if dist(last, q) > 0.01f64 {
-                        break 'to_invalid;
-                    }
-                    last = add(q, mul(d, len));
-                    if {
-                        (*c).vertices += 1;
-                        (*c).vertices
-                    } > MAX_VERTICES
-                    {
-                        break 'to_invalid;
-                    }
-                    if len > 0.001f64 {
-                        push(ring, point(sub(q, (*c).shift)));
-                    }
-                    if {
-                        left -= 1;
-                        left
-                    } == 0
-                        && (count(ring) < 3
-                            || dist(sub(last, (*c).shift), xy(at(ring, 0))) > 0.01f64)
-                    {
-                        break 'to_invalid;
-                    }
-                    i = pos + 39;
-                }
                 i += 1;
+                continue;
             }
-        }
-        if left == 0 && count(rings) != 0 {
-            return rings;
+            let line: Option<String> = (1..=len as i32)
+                .map(|j| char::from_u32(part.long(i + 4 * j)).filter(|&c| c >= ' '))
+                .collect();
+            if let Some(line) = line {
+                if units != 0 {
+                    all.push('\n');
+                    units += 1;
+                }
+                units += line.encode_utf16().count();
+                all.push_str(&line);
+                i += 4 * len as i32 + 3;
+            }
+            i += 1;
         }
     }
-    drop(rings);
-    return null_mut::<Json>();
+    all
 }
 
-unsafe fn roof(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
-    let newer: bool = (*(*c).report).version >= 3500u32;
-    let mut stop: i32 = (*r).len;
-    let delta: i32 = if (newer as i32) != 0 { 76 } else { 68 };
-    {
-        let mut part: *mut Record = (*r).first;
-        'cycle1: while !part.is_null() {
-            if (*part).type_ == 50 || (*part).type_ == 93 {
-                stop = offset(r, part);
-                break 'cycle1;
-            }
-            part = (*part).next;
+/// 1 for UP, -1 for DN or DOWN, or 0 for any other label. Arrows and
+/// punctuation around the word are ignored.
+fn stair_mark(mut s: &[u8]) -> i32 {
+    let mut label = Vec::with_capacity(4);
+    while let Some((&b, rest)) = s.split_first() {
+        if s.starts_with("\u{2191}".as_bytes()) || s.starts_with("\u{2193}".as_bytes()) {
+            s = &s[3..];
+            continue;
         }
+        s = rest;
+        if space(b) || b"/\\<>^".contains(&b) {
+            continue;
+        }
+        if label.len() == 4 {
+            return 0;
+        }
+        label.push(b.to_ascii_uppercase());
     }
-    {
-        let mut pos: i32 = stop - delta - 8;
-        'cycle2: while pos >= 33 && pos >= stop - 1024 {
-            {
-                if (*(*r).p.offset((pos - 21) as isize) as i32) != 254
-                    || u32(r, pos - 20) != 4294967295u32
-                    || !between(u32(r, pos + 64) as f64, 1.0f64, 2.0f64)
-                {
-                    {
-                        pos -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut a: V = V::default();
-                let mut dir: V = V::default();
-                let mut len: f64 = 0.0;
-                let angle: f64 = real_at(r, pos + delta);
-                if !segment(r, pos, &raw mut a, &raw mut dir, &raw mut len)
-                    || len < 0.01f64
-                    || !between(angle, 0.0f64, atan(4.0f64))
-                {
-                    {
-                        pos -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                let pitch: f64 = round(tan(angle) * 12000000.0f64) / 1000000.0f64;
-                if floor0.is_null() {
-                    (*c).pitch = pitch;
-                    return true;
-                }
-                let mut h: f64 = real_at(r, pos + 56)
-                    + (if (newer as i32) != 0 {
-                        real_at(r, pos + 68)
-                    } else {
-                        0.0f64
-                    });
-                if !(fabs(h) <= 100000.0f64) {
-                    return false;
-                }
-                let rings: *mut Json = outlines(c, r, pos - 25);
-                let outer: *mut Json = at(rings, 0);
-                let mut area: f64 = 0.0f64;
-                {
-                    let mut i: i32 = 0;
-                    while i < count(outer) {
-                        area += cross(xy(at(outer, i)), xy(at(outer, (i + 1) % count(outer))));
-                        i += 1;
-                    }
-                }
-                if fabs(area) <= 0.02f64 {
-                    drop(rings);
-                    return false;
-                }
-                if !(*c).bounds.is_null() {
-                    {
-                        let mut i: i32 = 0;
-                        while i < count(outer) {
-                            include((*c).bounds, xy(at(outer, i)));
-                            i += 1;
-                        }
-                    }
-                    drop(rings);
-                    return true;
-                }
-                if area < 0.0f64 {
-                    {
-                        let mut k: i32 = 0;
-                        while k < count(outer) / 2 {
-                            {
-                                let z: i32 = count(outer) - k - 1;
-                                let tmp: *mut Json = *(*outer).child.offset(k as isize);
-                                (*(*outer).child.offset(k as isize)) =
-                                    *(*outer).child.offset(z as isize);
-                                (*(*outer).child.offset(z as isize)) = tmp;
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                let o: *mut Json = create(
-                    (*c).p,
-                    c"roofPlanes".as_ptr().cast_mut(),
-                    id((*floor0).level),
-                );
-                let s: *mut Json = settings((*c).p);
-                put(o, c"outline".as_ptr().cast_mut(), copy(outer));
-                remove_at(rings, 0);
-                if count(rings) != 0 {
-                    put(o, c"cutouts".as_ptr().cast_mut(), rings);
+    match label.as_slice() {
+        b"UP" => 1,
+        b"DN" | b"DOWN" => -1,
+        _ => 0,
+    }
+}
+
+impl<'a> Chief<'a> {
+    fn note(&mut self, floor: usize, pos: V, text: &CStr, height: f64) {
+        let lines = 1 + text.to_bytes().iter().filter(|&&b| b == b'\n').count();
+        let lines = lines as f64;
+        let (size, height) = if height != 0.0 {
+            (clamp(height / (1.5 * lines), 1.0, 48.0), height)
+        } else {
+            (8.0, 8.0 * lines)
+        };
+        let mut o = self
+            .plan
+            .create(c"annotations", Some(&self.floors[floor].id));
+        o.set_text(c"kind", c"text");
+        o.set_text(c"text", text);
+        o.set_text(c"align", c"center");
+        o.set_number(c"size", size);
+        o.set_point(c"at", sub(pos, v(0.0, height / 2.0)));
+    }
+
+    fn rich_text(&mut self, floor: usize, r: Record) -> bool {
+        let pos = r.pair(50);
+        let height = r.real(82);
+        if !within(pos, 100_000.0)
+            || !between(height, 0.001, 5000.0)
+            || !between(r.real(90), 0.001, 5000.0)
+        {
+            return false;
+        }
+        let text = paragraphs(r);
+        if text.is_empty() {
+            return false;
+        }
+        self.note(floor, sub(pos, self.shift), &c_string(text), height);
+        true
+    }
+
+    fn room_type(&self, name: &CStr) -> Option<&'a CStr> {
+        let named = |s: &CStr| s.to_bytes().eq_ignore_ascii_case(name.to_bytes());
+        self.library
+            .field(c"rooms")
+            .children()
+            .find(|room| named(room.id()) || named(room.text(c"label")))
+            .map(|room| room.id())
+            .or_else(|| classify(name.to_bytes(), ROOM_TYPES))
+    }
+
+    /// Name rooms from their own records first, then from labels that match a
+    /// room type, then from short labels. Anything left becomes a note.
+    fn room_labels(&mut self, floor: usize, faces: &mut DetectedFaces) {
+        let x12 = self.report.version == X12;
+        for priority in [2, 1, 0] {
+            for r in self.floors[floor].record.children() {
+                let mut plain = false;
+                let (name, pos) = if priority == 2 && r.kind() == 23 {
+                    let info = room_info(r, x12);
+                    (info.name, info.center)
+                } else if priority < 2 && r.kind() == 25 {
+                    let layer = r.long(42) as i32;
+                    plain = layer != 0 && layer != -3;
+                    (labels(r, 72).1, r.pair(50))
                 } else {
-                    drop(rings);
+                    continue;
+                };
+                let Some(name) = name.filter(|_| within(pos, 50_000.0)) else {
+                    continue;
+                };
+                let type_ = self.room_type(name);
+                if priority < 2 && priority != i32::from(type_.is_some()) {
+                    continue;
                 }
-                a = sub(a, (*c).shift);
-                setpt(o, c"baseA".as_ptr().cast_mut(), a);
-                setpt(o, c"baseB".as_ptr().cast_mut(), add(a, mul(dir, len)));
-                setpt(o, c"up".as_ptr().cast_mut(), perp(dir));
-                if (fpclassify(2, 1, -1i32, -2i32, 0, (*floor0).z as f64) <= 0) {
-                    h += num((*floor0).level, c"elevation".as_ptr().cast_mut()) - (*floor0).z;
+                let pos = sub(pos, self.shift);
+                let room = faces.room_at(pos);
+                let tagged = room.filter(|&room| !faces.tag(room, &self.plan).is_null());
+                let same = tagged.filter(|&room| faces.tag(room, &self.plan).is(c"name", name));
+                if let (Some(room), false) = (same, plain) {
+                    if priority < 2 {
+                        faces.move_tag(room, &mut self.plan, pos);
+                    }
+                    continue;
                 }
-                setnum(o, c"baseHeight".as_ptr().cast_mut(), h);
-                setnum(o, c"pitch".as_ptr().cast_mut(), pitch);
-                setnum(
-                    o,
-                    c"thickness".as_ptr().cast_mut(),
-                    number(s, c"roofThickness".as_ptr().cast_mut(), 8.0f64)
-                        * hypot(1.0f64, pitch / 12.0f64),
-                );
-                setnum(
-                    o,
-                    c"rafterDepth".as_ptr().cast_mut(),
-                    number(s, c"rafterDepth".as_ptr().cast_mut(), 7.25f64),
-                );
-                setstr(
-                    o,
-                    c"framing".as_ptr().cast_mut(),
-                    c"rafters".as_ptr().cast_mut(),
-                );
-                setbool(o, c"auto".as_ptr().cast_mut(), false);
-                setstr(
-                    o,
-                    c"material".as_ptr().cast_mut(),
-                    text(
-                        s,
-                        if pitch < 2.0f64 {
-                            c"lowSlopeMaterial".as_ptr().cast_mut()
-                        } else {
-                            c"roofMaterial".as_ptr().cast_mut()
-                        },
-                    ),
-                );
-                return true;
+                let free = room.filter(|_| {
+                    !plain
+                        && tagged.is_none()
+                        && (priority != 0 || name.to_bytes().len() <= 22)
+                        && stair_mark(name.to_bytes()) == 0
+                });
+                let Some(room) = free else {
+                    self.note(floor, pos, name, 0.0);
+                    continue;
+                };
+                let mut tag = self.plan.create(c"roomTags", Some(&self.floors[floor].id));
+                faces.set_tag(room, &mut tag);
+                tag.set_text(c"name", name);
+                self.report.rooms += 1;
+                tag.set_point(c"at", pos);
+                if let Some(type_) = type_ {
+                    tag.set_text(c"type", type_);
+                    if type_ == c"unspecified" {
+                        tag.default_object(c"typeApplied");
+                        tag.field(c"typeApplied").set_text(c"type", type_);
+                    }
+                }
             }
-            pos -= 1;
         }
     }
-    return false;
 }
 
-unsafe fn stair(
-    c: *mut Chief,
-    floor0: *mut Storey,
+/* Dimensions and CAD */
+
+/// The points of a dimension line and its direction.
+fn dimension_points(r: Record, shift: V) -> Option<(Vec<V>, V)> {
+    let n = r.long(442);
+    if !(2..=1024).contains(&n) || r.len() < 446 + 120 * n as i32 {
+        return None;
+    }
+    let n = n as i32;
+    let axis = r.pair(359);
+    let start = r.pair(383);
+    let len = length(axis);
+    if !between(len, 0.001, 100_000.0) {
+        return None;
+    }
+    let dir = unit(axis);
+    let mut prev = -1.0;
+    let mut points = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let mut p = 446 + i * 126;
+        if i == n - 1 {
+            // The last point can be stored slightly early. It ends the line.
+            p = [p, p - 2, p - 6]
+                .into_iter()
+                .find(|&p| (r.real(p) - len).abs() < 0.001)?;
+        }
+        let s = r.real(p);
+        let d = r.real(p + 8);
+        if !between(s, -0.001, len + 0.001) || !(s > prev) || !(d.abs() <= 100_000.0) {
+            return None;
+        }
+        let q = add(start, add(mul(dir, s), mul(perp(dir), d)));
+        let q = sub(q, shift);
+        if !within(q, 10_000_000.0) {
+            return None;
+        }
+        points.push(q);
+        prev = s;
+    }
+    Some((points, dir))
+}
+
+/// Check that the markers of a JPEG lead to a supported picture size.
+fn usable_jpeg(data: &[u8]) -> bool {
+    let word = |at: usize| u32::from(data[at]) << 8 | u32::from(data[at + 1]);
+    if data.len() < 12 || word(0) != 0xffd8 || word(data.len() - 2) != 0xffd9 {
+        return false;
+    }
+    let mut pos = 2;
+    while pos + 9 < data.len() && data[pos] == 0xff {
+        let size = word(pos + 2) as usize;
+        if size < 2 || pos + 2 + size > data.len() {
+            return false;
+        }
+        if matches!(data[pos + 1], 0xc0 | 0xc2) && size >= 8 {
+            return (1..=16_000_000).contains(&(word(pos + 5) * word(pos + 7)));
+        }
+        pos += 2 + size;
+    }
+    false
+}
+
+/// The outline of a drawing record, relative to the new origin.
+fn cad_points(r: Record, closed: bool, shift: V) -> Option<Vec<V>> {
+    match r.kind() {
+        67 => {
+            let q = r.pair(95);
+            return within(q, 100_000.0).then(|| vec![sub(q, shift)]);
+        }
+        33 | 75 => {
+            let run = r.run(50)?;
+            let width = r.real(90);
+            if !within(run.start, 100_000.0) || run.len <= 0.0 || !between(width, 0.001, 100_000.0)
+            {
+                return None;
+            }
+            let mut corners = [V::default(); 4];
+            let angle = (-run.dir.x).atan2(run.dir.y);
+            // SAFETY: there is room for the four corners.
+            unsafe {
+                footprint(
+                    sub(run.start, shift),
+                    angle,
+                    width,
+                    run.len,
+                    corners.as_mut_ptr(),
+                )
+            };
+            return Some(corners.to_vec());
+        }
+        _ => {}
+    }
+    let line = r.kind() == 31;
+    let n = if line { 1 } else { r.long(272) };
+    if !(1..=8192).contains(&n) || 276 + 84 * n as i32 > r.len() {
+        return None;
+    }
+    let mut points = Vec::with_capacity(n as usize + 1);
+    let mut start = 276;
+    let mut last = V::default();
+    let mut style = r.first();
+    for i in 0..n {
+        if start + 84 > r.len() || (!line && r.word(start) != 31) {
+            return None;
+        }
+        let pos = match style.filter(|style| style.kind() == 131) {
+            Some(style) => r.offset(Some(style)) + style.len() + 25,
+            None => start + 44,
+        };
+        let run = r.run(pos)?;
+        if run.len <= 0.0 || (i != 0 && dist(run.start, last) > 0.01) {
+            return None;
+        }
+        points.push(sub(run.start, shift));
+        last = run.end();
+        if i + 1 == n {
+            break;
+        }
+        if let Some(current) = style {
+            start = pos + 47;
+            style = current.next();
+        } else {
+            start += (135..=183).step_by(16).find(|stride| {
+                let next = start + stride;
+                next + 24 <= r.len() && r.word(next) == 31 && r.byte(next + 23) == 254
+            })?;
+        }
+    }
+    if !closed {
+        points.push(sub(last, shift));
+    } else if points.len() < 3 || dist(sub(last, shift), points[0]) > 0.01 {
+        return None;
+    }
+    Some(points)
+}
+
+impl Chief<'_> {
+    fn dimension(&mut self, floor: usize, r: Record) -> bool {
+        let Some((points, dir)) = dimension_points(r, self.shift) else {
+            return false;
+        };
+        self.vertices += points.len();
+        if self.vertices > MAX_VERTICES {
+            return false;
+        }
+        let last = points.len() - 1;
+        let mut o = self
+            .plan
+            .create(c"dimensions", Some(&self.floors[floor].id));
+        o.set_text(c"kind", c"linear");
+        o.set_text(c"tool", c"manual");
+        o.set_number(c"dir", dir.y.atan2(dir.x));
+        o.set_number(c"offset", -r.real(454));
+        o.set_point(c"a", points[0]);
+        o.set_point(c"b", points[last]);
+        set_points(&mut o, c"mid", &points[1..last]);
+        true
+    }
+
+    /// Add an embedded picture to the plan's textures and return its id.
+    fn picture(&mut self, r: Record, points: &[V]) -> Option<CString> {
+        let n = self.plan.view().field(c"textures").count();
+        if r.len() < 242 || n >= 256 {
+            return None;
+        }
+        let len = r.long(226) as usize;
+        if len > MAX_IMAGE_BYTES - self.image_bytes {
+            return None;
+        }
+        let jpeg = r.slice(230, len).filter(|data| usable_jpeg(data))?;
+        let mut picture = OwnedTree::object();
+        // SAFETY: the picture is a live object of ours, and the call only
+        // reads the given length of the data.
+        let embedded =
+            unsafe { set_picture_bytes(picture.0, jpeg.as_ptr().cast_mut(), len as u32, true) };
+        if !embedded {
+            return None;
+        }
+        let id = c_string(format!("chief-image-{}", n + 1));
+        let mut edit = picture.edit();
+        edit.set_text(c"id", &id);
+        edit.set_text(c"name", &c_string(format!("Imported picture {}", n + 1)));
+        edit.set_number(c"width", dist(points[0], points[1]));
+        edit.set_number(c"height", dist(points[0], points[3]));
+        self.image_bytes += len;
+        let mut plan = self.plan.edit();
+        plan.default_array(c"textures");
+        append(&mut plan.field(c"textures"), picture);
+        Some(id)
+    }
+
+    fn cad(&mut self, floor: usize, r: Record) -> bool {
+        let closed = matches!(r.kind(), 33 | 52 | 75);
+        let Some(points) = cad_points(r, closed, self.shift) else {
+            return false;
+        };
+        self.vertices += points.len();
+        if self.vertices > MAX_VERTICES {
+            return false;
+        }
+        let mut picture = None;
+        if r.kind() == 75 {
+            picture = self.picture(r, &points);
+            if picture.is_none() {
+                return false;
+            }
+        }
+        let mut o = self.plan.create(c"cadShapes", Some(&self.floors[floor].id));
+        if let Some(picture) = picture {
+            o.set_text(c"imageId", &picture);
+            o.set_flag(c"box", true);
+        }
+        let kind = match points.len() {
+            1 => c"point",
+            2 => c"line",
+            _ => c"polyline",
+        };
+        o.set_text(c"kind", kind);
+        o.set_flag(c"closed", closed);
+        set_points(&mut o, c"pts", &points);
+        if r.kind() == 48 && r.first().is_some() {
+            o.set_text(c"arrowEnd", c"arrow");
+        }
+        true
+    }
+}
+
+/* Roofs and stairs */
+
+/// Inline segments are separate closed rings. A gap invalidates the profile.
+fn outlines(r: Record, end: i32, shift: V, vertices: &mut usize) -> Option<Vec<Vec<V>>> {
+    let mut rings: Vec<Vec<V>> = Vec::new();
+    let mut child = r.first();
+    let mut left = 0;
+    let mut last = V::default();
+    let mut i = 12;
+    while i + 84 <= end {
+        if r.word(i) != 31 {
+            i += 1;
+            continue;
+        }
+        while let Some(c) = child.filter(|&c| r.offset(Some(c)) + c.len() <= i) {
+            child = c.next();
+        }
+        if child.is_some_and(|c| r.offset(Some(c)) <= i) {
+            i += 1;
+            continue;
+        }
+        let styled = child.filter(|&c| c.kind() == 131 && r.offset(Some(c)) == i + 19);
+        let pos = if let Some(style) = styled {
+            i + 19 + style.len() + 25
+        } else if r.byte(i + 18) == 1 && r.long(i + 19) == 1 {
+            i + 56
+        } else {
+            i + 44
+        };
+        let run = if pos + 40 <= end && r.byte(pos - 21) == 254 {
+            r.run(pos)
+        } else {
+            None
+        };
+        let Some(run) = run else {
+            i += 1;
+            continue;
+        };
+        if left == 0 {
+            left = r.long(i - 4);
+            if !(3..=8192).contains(&left) {
+                left = 0;
+                i += 1;
+                continue;
+            }
+            rings.push(Vec::new());
+        } else if dist(last, run.start) > 0.01 {
+            return None;
+        }
+        last = run.end();
+        *vertices += 1;
+        if *vertices > MAX_VERTICES {
+            return None;
+        }
+        let ring = rings.last_mut()?;
+        if run.len > 0.001 {
+            ring.push(sub(run.start, shift));
+        }
+        left -= 1;
+        if left == 0 && (ring.len() < 3 || dist(sub(last, shift), ring[0]) > 0.01) {
+            return None;
+        }
+        i = pos + 40;
+    }
+    (left == 0 && !rings.is_empty()).then_some(rings)
+}
+
+/// The line a roof plane is built up from.
+struct RoofBase {
+    at: i32,
+    run: Run,
+    pitch: f64,
+}
+
+fn roof_base(r: Record, version: u32) -> Option<RoofBase> {
+    let delta = if version >= 3500 { 76 } else { 68 };
+    let stop = r.offset(r.children().find(|part| matches!(part.kind(), 50 | 93)));
+    ((stop - 1024).max(33)..=stop - delta - 8)
+        .rev()
+        .find_map(|at| {
+            if r.byte(at - 21) != 254
+                || r.long(at - 20) != u32::MAX
+                || !(1..=2).contains(&r.long(at + 64))
+            {
+                return None;
+            }
+            let run = r.run(at)?;
+            let angle = r.real(at + delta);
+            (run.len >= 0.01 && between(angle, 0.0, 4f64.atan())).then(|| RoofBase {
+                at,
+                run,
+                pitch: (angle.tan() * 12_000_000.0).round() / 1_000_000.0,
+            })
+        })
+}
+
+struct RoofPlane {
+    run: Run,
+    pitch: f64,
+    height: f64,
+    /// The outline, then any holes.
+    rings: Vec<Vec<V>>,
+}
+
+fn roof_plane(r: Record, version: u32, shift: V, vertices: &mut usize) -> Option<RoofPlane> {
+    let base = roof_base(r, version)?;
+    let mut height = r.real(base.at + 56);
+    if version >= 3500 {
+        height += r.real(base.at + 68);
+    }
+    if !(height.abs() <= 100_000.0) {
+        return None;
+    }
+    let mut rings = outlines(r, base.at - 25, shift, vertices)?;
+    let outer = &mut rings[0];
+    let next = outer.iter().cycle().skip(1);
+    let area = outer
+        .iter()
+        .zip(next)
+        .fold(0.0, |area, (&a, &b)| area + cross(a, b));
+    if area.abs() <= 0.02 {
+        return None;
+    }
+    if area < 0.0 {
+        outer.reverse();
+    }
+    Some(RoofPlane {
+        run: base.run,
+        pitch: base.pitch,
+        height,
+        rings,
+    })
+}
+
+/// A rectangular landing between flights.
+struct Landing {
+    center: V,
+    dir: V,
+    width: f64,
+    len: f64,
+    rise: f64,
+}
+
+fn landing(r: Record, shift: V, vertices: &mut usize) -> Option<Landing> {
+    let rise = r.real(r.len() - 26);
+    if !between(rise, 1.0, 600.0) {
+        return None;
+    }
+    let rings = outlines(r, r.offset(r.child(93)), shift, vertices)?;
+    let &[a, b, c, d] = rings[0].as_slice() else {
+        return None;
+    };
+    let width = dist(a, b);
+    let len = dist(a, d);
+    if !between(width, 12.0, 240.0)
+        || !between(len, 12.0, 1200.0)
+        || (width - dist(c, d)).abs() > 0.01
+        || (len - dist(b, c)).abs() > 0.01
+        || (dist(a, c) - dist(b, d)).abs() > 0.01
+    {
+        return None;
+    }
+    Some(Landing {
+        center: mul(add(a, c), 0.5),
+        dir: unit(sub(d, a)),
+        width,
+        len,
+        rise,
+    })
+}
+
+struct Flight {
+    start: V,
+    dir: V,
+    steps: i32,
+    run: f64,
+    width: f64,
+    riser: f64,
+    bottom: f64,
+}
+
+/// A flight is stored as straight runs of steps that must line up, followed by
+/// its overall size at one of a few distances.
+fn flight(r: Record) -> Option<Flight> {
+    const SEARCH: i32 = 65536;
+    let mut steps = 0;
+    let mut run = 0.0;
+    let mut start = V::default();
+    let mut dir = V::default();
+    for (lo, hi) in r.spans().take_while(|&(lo, _)| lo <= SEARCH) {
+        let mut i = lo + 25;
+        while i + 47 <= hi.min(SEARCH) {
+            let n = r.word(i + 45);
+            let part = if r.byte(i - 21) == 254
+                && r.byte(i + 40) == 1
+                && r.long(i + 41) == 4
+                && (1..=79).contains(&n)
+            {
+                r.run(i)
+                    .filter(|part| between(part.len, f64::from(4 * n), f64::from(30 * n)))
+            } else {
+                None
+            };
+            let Some(part) = part else {
+                i += 1;
+                continue;
+            };
+            if steps == 0 {
+                start = part.start;
+                dir = part.dir;
+            } else if dist(part.start, add(start, mul(dir, run))) > 0.01
+                || dist(part.dir, dir) > 1e-5
+            {
+                return None;
+            }
+            steps += n;
+            run += part.len;
+            i += 47;
+        }
+    }
+    if !(1..=79).contains(&steps) {
+        return None;
+    }
+    let count = f64::from(steps);
+    for (lo, hi) in r.spans().filter(|&(lo, _)| lo >= 100) {
+        for p in [lo + 4, lo + 17] {
+            for at in [p + 149, p + 150] {
+                if at + 26 > hi || r.word(at) != steps {
+                    continue;
+                }
+                let width = r.real(p);
+                let top = r.real(p + 8);
+                let bottom = r.real(p + 16);
+                let riser = r.real(at + 2);
+                if between(width, 12.0, 240.0)
+                    && between(riser, 1.0, 20.0)
+                    && (count + 1.0) * riser <= 600.0
+                    && bottom.abs() <= 100_000.0
+                    && (run - r.real(at - 8) * count).abs() < 0.01
+                    && (top - bottom - count * riser).abs() < 0.01
+                {
+                    return Some(Flight {
+                        start,
+                        dir,
+                        steps,
+                        run,
+                        width,
+                        riser,
+                        bottom,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+struct StairShape {
     pos: V,
     dir: V,
     width: f64,
     rise: f64,
     landing: bool,
-) -> *mut Json {
-    let o: *mut Json = create((*c).p, c"stairs".as_ptr().cast_mut(), id((*floor0).level));
-    setstr(
-        o,
-        c"type".as_ptr().cast_mut(),
-        if (landing as i32) != 0 {
-            c"landing".as_ptr().cast_mut()
-        } else {
-            c"straight".as_ptr().cast_mut()
-        },
-    );
-    setnum(o, c"tread".as_ptr().cast_mut(), 0.0f64);
-    setnum(
-        o,
-        c"nosing".as_ptr().cast_mut(),
-        (if (landing as i32) != 0 { 0 } else { 1 }) as f64,
-    );
-    setbool(o, c"railLeft".as_ptr().cast_mut(), !landing);
-    setbool(o, c"railRight".as_ptr().cast_mut(), !landing);
-    setstr(
-        o,
-        c"railStyle".as_ptr().cast_mut(),
-        c"balusters".as_ptr().cast_mut(),
-    );
-    setnum(o, c"railHeight".as_ptr().cast_mut(), 36.0f64);
-    setstr(
-        o,
-        c"stringers".as_ptr().cast_mut(),
-        c"closed".as_ptr().cast_mut(),
-    );
-    setxy(o, pos);
-    setnum(o, c"rotation".as_ptr().cast_mut(), atan2(dir.x, -dir.y));
-    setnum(o, c"width".as_ptr().cast_mut(), width);
-    setnum(o, c"rise".as_ptr().cast_mut(), rise);
-    return o;
 }
 
-unsafe fn landing(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
-    let h: f64 = real_at(r, (*r).len - 26);
-    if !between(h, 1.0f64, 600.0f64) {
-        return false;
-    }
-    let rings: *mut Json = outlines(c, r, offset(r, child_of(r, 93)));
-    let q: *mut Json = at(rings, 0);
-    if count(q) != 4 {
-        drop(rings);
-        return false;
-    }
-    let a: V = xy(at(q, 0));
-    let b: V = xy(at(q, 1));
-    let d: V = xy(at(q, 2));
-    let e: V = xy(at(q, 3));
-    drop(rings);
-    let w: f64 = dist(a, b);
-    let len: f64 = dist(a, e);
-    if !between(w, 12.0f64, 240.0f64)
-        || !between(len, 12.0f64, 1200.0f64)
-        || fabs(w - dist(d, e)) > 0.01f64
-        || fabs(len - dist(b, d)) > 0.01f64
-        || fabs(dist(a, d) - dist(b, e)) > 0.01f64
-    {
-        return false;
-    }
-    if !(*c).bounds.is_null() {
-        include((*c).bounds, mul(add(a, d), 0.5f64));
-        return true;
-    }
-    let o: *mut Json = stair(
-        c,
-        floor0,
-        mul(add(a, d), 0.5f64),
-        unit(sub(e, a)),
-        w,
-        h,
-        true,
-    );
-    setnum(o, c"length".as_ptr().cast_mut(), len);
-    return true;
-}
-
-unsafe fn flight(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
-    let mut steps: i32 = 0;
-    let mut a: V = V::default();
-    let mut dir: V = V::default();
-    let mut run: f64 = 0.0f64;
-    {
-        let mut s: Span = span(r, null_mut::<Record>());
-        'cycle1: while s.lo < (*r).len {
-            {
-                if s.lo > 65536 {
-                    break 'cycle1;
-                }
-                {
-                    let mut i: i32 = s.lo + 25;
-                    'cycle2: while i + 47 <= s.hi && i + 47 <= 65536 {
-                        {
-                            if (*(*r).p.offset((i - 21) as isize) as i32) != 254
-                                || (*(*r).p.offset((i + 40) as isize) as i32) != 1
-                                || u32(r, i + 41) != 4u32
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let n: i32 = word_at(r, i + 45) as i32;
-                            let mut p: V = V::default();
-                            let mut u: V = V::default();
-                            let mut len: f64 = 0.0;
-                            if (n < 1
-                                || n > 79
-                                || !segment(r, i, &raw mut p, &raw mut u, &raw mut len)
-                                || !between(len, (4 * n) as f64, (30 * n) as f64))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if steps == 0 {
-                                a = p;
-                                dir = u;
-                            } else if dist(p, add(a, mul(dir, run))) > 0.01f64
-                                || dist(u, dir) > 1e-05f64
-                            {
-                                return false;
-                            }
-                            steps += n;
-                            run += len;
-                            i += 46;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            s = if !s.next.is_null() {
-                span(r, s.next)
-            } else {
-                Span {
-                    lo: (*r).len,
-                    hi: 0,
-                    next: null_mut::<Record>(),
-                }
-            };
-        }
-    }
-    if steps == 0 || steps > 79 {
-        return false;
-    }
-    {
-        let mut s: Span = span(r, null_mut::<Record>());
-        'cycle3: while s.lo < (*r).len {
-            {
-                if s.lo < 100 {
-                    {
-                        s = if !s.next.is_null() {
-                            span(r, s.next)
-                        } else {
-                            Span {
-                                lo: (*r).len,
-                                hi: 0,
-                                next: null_mut::<Record>(),
-                            }
-                        };
-                        continue 'cycle3;
-                    }
-                }
-                {
-                    let mut p: i32 = s.lo + 4;
-                    while p <= s.lo + 17 {
-                        {
-                            let mut delta: i32 = 149;
-                            'cycle5: while delta <= 150 {
-                                {
-                                    let at0: i32 = p + delta;
-                                    if at0 + 26 > s.hi || word_at(r, at0) != (steps as u32) {
-                                        {
-                                            delta += 1;
-                                            continue 'cycle5;
-                                        }
-                                    }
-                                    let w: f64 = real_at(r, p);
-                                    let top: f64 = real_at(r, p + 8);
-                                    let mut bottom: f64 = real_at(r, p + 16);
-                                    let riser: f64 = real_at(r, at0 + 2);
-                                    if (!between(w, 12.0f64, 240.0f64)
-                                        || !between(riser, 1.0f64, 20.0f64)
-                                        || ((steps + 1) as f64) * riser > 600.0f64
-                                        || !(fabs(bottom) <= 100000.0f64)
-                                        || !(fabs(run - real_at(r, at0 - 8) * (steps as f64))
-                                            < 0.01f64)
-                                        || !(fabs(top - bottom - (steps as f64) * riser) < 0.01f64))
-                                    {
-                                        {
-                                            delta += 1;
-                                            continue 'cycle5;
-                                        }
-                                    }
-                                    if !(*c).bounds.is_null() {
-                                        include((*c).bounds, a);
-                                        return true;
-                                    }
-                                    let o: *mut Json = stair(
-                                        c,
-                                        floor0,
-                                        sub(a, (*c).shift),
-                                        dir,
-                                        w,
-                                        riser * ((steps + 1) as f64),
-                                        false,
-                                    );
-                                    setnum(o, c"risers".as_ptr().cast_mut(), (steps + 1) as f64);
-                                    setnum(o, c"tread".as_ptr().cast_mut(), run / (steps as f64));
-                                    if (fpclassify(2, 1, -1i32, -2i32, 0, (*floor0).z as f64) <= 0)
-                                    {
-                                        bottom +=
-                                            num((*floor0).level, c"elevation".as_ptr().cast_mut())
-                                                - (*floor0).z;
-                                    }
-                                    setnum(o, c"bottom".as_ptr().cast_mut(), bottom);
-                                    return true;
-                                }
-                                delta += 1;
-                            }
-                        }
-                        p += 13;
-                    }
-                }
-            }
-            s = if !s.next.is_null() {
-                span(r, s.next)
-            } else {
-                Span {
-                    lo: (*r).len,
-                    hi: 0,
-                    next: null_mut::<Record>(),
-                }
-            };
-        }
-    }
-    return false;
-}
-
-unsafe fn collect_floors(c: *mut Chief, file: *mut Record) -> bool {
-    let x12: bool = (*(*c).report).version == 2994u32;
-    let mut limits: Bounds = Bounds::default();
-    (*c).bounds = &raw mut limits;
-    {
-        let mut fl: *mut Record = (*file).first;
-        'cycle1: while !fl.is_null() {
-            {
-                if ((*fl).type_ == 50
-                    && !(fpclassify(2, 1, -1i32, -2i32, 0, (*c).pitch as f64) <= 0))
-                {
-                    roof(c, null_mut::<Storey>(), fl);
-                }
-                if (*fl).type_ != 30 {
-                    {
-                        fl = (*fl).next;
-                        continue 'cycle1;
-                    }
-                }
-                let mut floor0: Storey = Storey {
-                    record: fl,
-                    z: f32::NAN as f64,
-                    begin: (*c).nwalls,
-                    ..Default::default()
-                };
-                let header: i32 = if (x12 as i32) != 0 {
-                    295
-                } else {
-                    (if (*(*c).report).version == 3589u32 {
-                        477
-                    } else {
-                        0
-                    })
-                };
-                if header != 0 && offset(fl, (*fl).first) >= header + 17 {
-                    let z: f64 = real_at(fl, header);
-                    let h: f64 = real_at(fl, header + 9);
-                    if fabs(z) <= 100000.0f64 {
-                        floor0.z = z;
-                    }
-                    if between(h, 36.0f64, 600.0f64) {
-                        floor0.height = h;
-                    }
-                }
-                let mut populated: bool = false;
-                let mut heights: [i32; 4801] = [0; 4801];
-                let mut best: i32 = 0;
-                {
-                    let mut r: *mut Record = (*fl).first;
-                    'cycle2: while !r.is_null() {
-                        {
-                            if {
-                                (*c).items += 1;
-                                (*c).items
-                            } > MAX_ITEMS
-                            {
-                                return false;
-                            }
-                            if (*r).type_ == 6 {
-                                let line: *mut Record = child_of(r, 31);
-                                let mut w: Wall = Wall {
-                                    record: r,
-                                    ..Default::default()
-                                };
-                                if line.is_null()
-                                    || !segment(
-                                        line,
-                                        50,
-                                        &raw mut w.start,
-                                        &raw mut w.dir,
-                                        &raw mut w.len,
-                                    )
-                                    || w.len < 1.0f64
-                                {
-                                    skipped(c, (*r).type_);
-                                    {
-                                        r = (*r).next;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                if (*c).nwalls >= MAX_WALLS {
-                                    return false;
-                                }
-                                w.a = w.start;
-                                w.b = add(w.start, mul(w.dir, w.len));
-                                w.type_ = wall_type(c, r, line);
-                                include(&raw mut limits, w.a);
-                                include(&raw mut limits, w.b);
-                                (*(*c).walls.offset({
-                                    let old = (*c).nwalls;
-                                    (*c).nwalls += 1;
-                                    old
-                                } as isize)) = w;
-                                populated = true;
-                            } else if (*r).type_ == 23 {
-                                let h: i32 = round(8.0f64 * room_info(r, x12).height) as i32;
-                                if (h > 0
-                                    && h < ((size_of::<[i32; 4801]>() / size_of::<i32>()) as i32)
-                                    && {
-                                        let place =
-                                            (&raw mut heights as *mut i32).offset(h as isize);
-                                        *place += 1;
-                                        *place
-                                    } > heights[best as usize])
-                                {
-                                    best = h;
-                                }
-                            } else if (*r).type_ == 46 || (*r).type_ == 47 || (*r).type_ == 50 {
-                                let ok: bool = (if (*r).type_ == 46 {
-                                    (flight(c, &raw mut floor0, r) as i32)
-                                } else {
-                                    (if (*r).type_ == 47 {
-                                        (landing(c, &raw mut floor0, r) as i32)
-                                    } else {
-                                        (roof(c, &raw mut floor0, r) as i32)
-                                    })
-                                }) != 0;
-                                if (*c).vertices > MAX_VERTICES {
-                                    return false;
-                                }
-                                if ok {
-                                    populated = true;
-                                } else {
-                                    skipped(c, (*r).type_);
-                                    (*r).type_ = -1i32;
-                                }
-                            } else if (*r).type_ == 15
-                                || (*r).type_ == 123
-                                || (*r).type_ == 21
-                                || (*r).type_ == 25
-                                || ((x12 as i32) != 0
-                                    && ((*r).type_ == 24
-                                        || (*r).type_ == 31
-                                        || (*r).type_ == 33
-                                        || (*r).type_ == 48
-                                        || (*r).type_ == 52
-                                        || (*r).type_ == 67
-                                        || (*r).type_ == 75
-                                        || (*r).type_ == 320))
-                            {
-                                populated = true;
-                            }
-                        }
-                        r = (*r).next;
-                    }
-                }
-                if !populated {
-                    {
-                        fl = (*fl).next;
-                        continue 'cycle1;
-                    }
-                }
-                if ((*c).nfloors >= ((size_of::<[Storey; 256]>() / size_of::<Storey>()) as i32)) {
-                    return false;
-                }
-                floor0.end = (*c).nwalls;
-                if floor0.height == 0.0 {
-                    floor0.height = if best != 0 {
-                        ((best as f64) / 8.0f64)
-                    } else {
-                        108.0f64
-                    };
-                }
-                (*c).floors[{
-                    let old = (*c).nfloors;
-                    (*c).nfloors += 1;
-                    old
-                } as usize] = floor0;
-            }
-            fl = (*fl).next;
-        }
-    }
-    (*c).bounds = null_mut::<Bounds>();
-    (*c).vertices = 0;
-    if (*c).nfloors == 0 {
-        (*(*c).report).error = if (*(*c).report).skipped != 0 {
-            wide_ptr!("No supported drawing objects were found in this .plan file.")
-        } else {
-            wide_ptr!("No readable floors found. Choose a Chief Architect .plan file.")
+impl Chief<'_> {
+    fn roof(&mut self, floor: usize, r: Record) -> bool {
+        let version = self.report.version;
+        let Some(plane) = roof_plane(r, version, self.shift, &mut self.vertices) else {
+            return false;
         };
-        return false;
+        let pitch = plane.pitch;
+        let settings = self.plan.view().field(c"settings");
+        let thickness = settings.number(c"roofThickness", 8.0) * 1f64.hypot(pitch / 12.0);
+        let rafter = settings.number(c"rafterDepth", 7.25);
+        let material = settings
+            .text(if pitch < 2.0 {
+                c"lowSlopeMaterial"
+            } else {
+                c"roofMaterial"
+            })
+            .to_owned();
+        let storey = &self.floors[floor];
+        let mut o = self.plan.create(c"roofPlanes", Some(&storey.id));
+        set_points(&mut o, c"outline", &plane.rings[0]);
+        if plane.rings.len() > 1 {
+            o.default_array(c"cutouts");
+            let mut cutouts = o.field(c"cutouts");
+            for ring in &plane.rings[1..] {
+                push_points(&mut append(&mut cutouts, OwnedTree(node(ARRAY))), ring);
+            }
+        }
+        let a = sub(plane.run.start, self.shift);
+        o.set_point(c"baseA", a);
+        o.set_point(c"baseB", add(a, mul(plane.run.dir, plane.run.len)));
+        o.set_point(c"up", perp(plane.run.dir));
+        o.set_number(c"baseHeight", plane.height + storey.rise());
+        o.set_number(c"pitch", pitch);
+        o.set_number(c"thickness", thickness);
+        o.set_number(c"rafterDepth", rafter);
+        o.set_text(c"framing", c"rafters");
+        o.set_flag(c"auto", false);
+        o.set_text(c"material", &material);
+        true
     }
-    if (limits.valid as i32) != 0 && !within(mul(add(limits.lo, limits.hi), 0.5f64), 12000.0f64) {
-        (*c).shift = v(
-            floor(limits.lo.x / 12.0f64 + 0.5f64) * 12.0f64,
-            floor(limits.lo.y / 12.0f64 + 0.5f64) * 12.0f64,
-        );
+
+    fn add_stair(&mut self, floor: usize, s: &StairShape) -> PlanEdit<'_> {
+        let mut o = self.plan.create(c"stairs", Some(&self.floors[floor].id));
+        let type_ = if s.landing { c"landing" } else { c"straight" };
+        o.set_text(c"type", type_);
+        o.set_number(c"tread", 0.0);
+        o.set_number(c"nosing", if s.landing { 0.0 } else { 1.0 });
+        o.set_flag(c"railLeft", !s.landing);
+        o.set_flag(c"railRight", !s.landing);
+        o.set_text(c"railStyle", c"balusters");
+        o.set_number(c"railHeight", 36.0);
+        o.set_text(c"stringers", c"closed");
+        o.set_xy(s.pos);
+        o.set_number(c"rotation", s.dir.x.atan2(-s.dir.y));
+        o.set_number(c"width", s.width);
+        o.set_number(c"rise", s.rise);
+        o
     }
-    (*(*c).report).shifted = length((*c).shift) > 0.0f64;
-    return true;
+
+    fn landing(&mut self, floor: usize, r: Record) -> bool {
+        let Some(landing) = landing(r, self.shift, &mut self.vertices) else {
+            return false;
+        };
+        let shape = StairShape {
+            pos: landing.center,
+            dir: landing.dir,
+            width: landing.width,
+            rise: landing.rise,
+            landing: true,
+        };
+        self.add_stair(floor, &shape)
+            .set_number(c"length", landing.len);
+        true
+    }
+
+    fn flight(&mut self, floor: usize, r: Record) -> bool {
+        let Some(flight) = flight(r) else {
+            return false;
+        };
+        let risers = f64::from(flight.steps + 1);
+        let bottom = flight.bottom + self.floors[floor].rise();
+        let shape = StairShape {
+            pos: sub(flight.start, self.shift),
+            dir: flight.dir,
+            width: flight.width,
+            rise: flight.riser * risers,
+            landing: false,
+        };
+        let mut o = self.add_stair(floor, &shape);
+        o.set_number(c"risers", risers);
+        o.set_number(c"tread", flight.run / f64::from(flight.steps));
+        o.set_number(c"bottom", bottom);
+        true
+    }
 }
 
-unsafe fn levels(c: *mut Chief) {
-    let first: *mut Storey = &raw mut (*c).floors as *mut Storey;
-    let mut foundations: i32 = 0;
-    {
-        let mut i: i32 = (*first).begin;
-        while i < (*first).end {
-            if !(*(*c).walls.offset(i as isize)).type_.is_null()
-                && strcmp(
-                    (*(*(*c).walls.offset(i as isize)).type_).kind,
-                    c"foundation".as_ptr().cast_mut(),
-                ) == 0
-            {
-                foundations += 1;
-            }
-            i += 1;
-        }
-    }
-    let basement: bool = (*c).nfloors >= 2
-        && (((*first).z < 0.0f64 && (*first.offset(1isize)).z == 0.0f64)
-            || foundations * 2 > (*first).end - (*first).begin);
-    {
-        let mut i: i32 = 0;
-        while i < (*c).nfloors {
-            {
-                let l: *mut Storey = (&raw mut (*c).floors as *mut Storey).offset(i as isize);
-                let o: *mut Json = {
-                    let value = create((*c).p, c"levels".as_ptr().cast_mut(), null_mut::<i8>());
-                    (*l).level = value;
-                    value
-                };
-                let mut name: [i8; 48] = [0; 48];
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 48]>(),
-                    c"L%d".as_ptr().cast_mut(),
-                    i + 1,
-                );
-                setstr(o, c"id".as_ptr().cast_mut(), &raw mut name as *mut i8);
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 48]>(),
-                    c"Floor %d".as_ptr().cast_mut(),
-                    (i + 1) - (basement as i32),
-                );
-                setstr(
-                    o,
-                    c"name".as_ptr().cast_mut(),
-                    if (basement as i32) != 0 && i == 0 {
-                        c"Basement".as_ptr().cast_mut()
-                    } else {
-                        (&raw mut name as *mut i8)
-                    },
-                );
-                setstr(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    if (basement as i32) != 0 && i == 0 {
-                        c"basement".as_ptr().cast_mut()
-                    } else {
-                        c"floor".as_ptr().cast_mut()
-                    },
-                );
-                let mut gap: f64 = if i != 0 {
-                    ((*l).z - (*l.offset(-1i32 as isize)).z - (*l.offset(-1i32 as isize)).height)
-                } else {
-                    12.0f64
-                };
-                if !between(gap, 0.001f64, 100.0f64) {
-                    gap = 12.0f64;
-                }
-                setnum(o, c"floorThickness".as_ptr().cast_mut(), gap);
-                setnum(o, c"height".as_ptr().cast_mut(), (*l).height);
-                setnum(
-                    o,
-                    c"elevation".as_ptr().cast_mut(),
-                    if i != 0 {
-                        (num(
-                            (*l.offset(-1i32 as isize)).level,
-                            c"elevation".as_ptr().cast_mut(),
-                        ) + (*l.offset(-1i32 as isize)).height
-                            + gap)
-                    } else {
-                        0.0f64
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-    if basement {
-        let offset0: f64 = num(
-            (*first.offset(1isize)).level,
-            c"elevation".as_ptr().cast_mut(),
-        );
-        {
-            let mut i: i32 = 0;
-            while i < (*c).nfloors {
-                setnum(
-                    (*first.offset(i as isize)).level,
-                    c"elevation".as_ptr().cast_mut(),
-                    num(
-                        (*first.offset(i as isize)).level,
-                        c"elevation".as_ptr().cast_mut(),
-                    ) - offset0,
-                );
-                i += 1;
-            }
-        }
-    }
-    setnum(
-        settings((*c).p),
-        c"ceilingHeight".as_ptr().cast_mut(),
-        (*first.offset((if (basement as i32) != 0 { 1 } else { 0 }) as isize)).height,
-    );
+/* Floors */
+
+/// Room heights seen on a floor, counted in eighths of an inch.
+struct Heights {
+    counts: Vec<u16>,
+    best: usize,
 }
 
-unsafe fn stair_mark(mut s: *mut i8) -> i32 {
-    let mut label: [i8; 6] = [0; 6];
-    let mut n: i32 = 0;
-    'cycle1: while (*s) != 0 {
-        if strncmp(s, c"\xe2\x86\x91".as_ptr().cast_mut(), 3usize) == 0
-            || strncmp(s, c"\xe2\x86\x93".as_ptr().cast_mut(), 3usize) == 0
-        {
-            {
-                let place = &raw mut s;
-                *place = (*place).offset(3isize);
-                *place
-            };
-            {
-                continue 'cycle1;
-            }
+impl Heights {
+    fn add(&mut self, height: f64) {
+        let h = (8.0 * height).round() as usize;
+        if h == 0 || h >= self.counts.len() {
+            return;
         }
-        if (isspace((*s as u8) as i32) == 0
-            && strchr(c"/\\<>^".as_ptr().cast_mut(), *s as i32).is_null())
-        {
-            if n >= 4 {
-                return 0;
-            }
-            label[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = toupper((*s as u8) as i32) as i8;
-        }
-        s = s.add(1);
-    }
-    return if strcmp(&raw mut label as *mut i8, c"UP".as_ptr().cast_mut()) == 0 {
-        1
-    } else {
-        (if strcmp(&raw mut label as *mut i8, c"DN".as_ptr().cast_mut()) == 0
-            || strcmp(&raw mut label as *mut i8, c"DOWN".as_ptr().cast_mut()) == 0
-        {
-            (-1i32)
-        } else {
-            0
-        })
-    };
-}
-
-unsafe fn room_name_type(name: *mut i8) -> *mut i8 {
-    let rooms: *mut Json = get(app.lib.data, c"rooms".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(rooms) {
-            {
-                let room: *mut Json = at(rooms, i);
-                if _stricmp(id(room), name) == 0
-                    || _stricmp(text(room, c"label".as_ptr().cast_mut()), name) == 0
-                {
-                    return id(room);
-                }
-            }
-            i += 1;
-        }
-    }
-    return classify(
-        name,
-        &raw mut import_room_types as *mut Match,
-        null_mut::<i8>(),
-    );
-}
-
-unsafe fn room_labels(c: *mut Chief, l: *mut Storey, faces: *mut Faces) {
-    {
-        let mut priority: i32 = 2;
-        while priority >= 0 {
-            {
-                let mut r: *mut Record = (*(*l).record).first;
-                'cycle2: while !r.is_null() {
-                    {
-                        let mut name: *mut i8 = null_mut::<i8>();
-                        let mut pos: V = V::default();
-                        let mut plain: bool = false;
-                        if priority == 2 && (*r).type_ == 23 {
-                            let info: RoomInfo = room_info(r, (*(*c).report).version == 2994u32);
-                            name = info.name;
-                            pos = info.center;
-                        } else if priority < 2 && (*r).type_ == 25 {
-                            let mut strings: [i8; 2048] = [0; 2048];
-                            name = labels(r, 72, &raw mut strings as *mut i8);
-                            pos = pair_at(r, 50);
-                            let layer: i32 = u32(r, 42) as i32;
-                            plain = layer != 0 && layer != (-3i32);
-                        } else {
-                            {
-                                r = (*r).next;
-                                continue 'cycle2;
-                            }
-                        }
-                        if name.is_null() || !within(pos, 50000.0f64) {
-                            {
-                                r = (*r).next;
-                                continue 'cycle2;
-                            }
-                        }
-                        let type_: *mut i8 = room_name_type(name);
-                        if (priority < 2
-                            && priority != ((type_ != (null_mut::<c_void>() as *mut i8)) as i32))
-                        {
-                            {
-                                r = (*r).next;
-                                continue 'cycle2;
-                            }
-                        }
-                        pos = sub(pos, (*c).shift);
-                        let index: i32 = room_at(faces, pos);
-                        let existing: *mut Json = (if index >= 0 {
-                            (*(*faces).room.offset(index as isize)).tag
-                        } else {
-                            null_mut::<Json>()
-                        });
-                        if !plain
-                            && !existing.is_null()
-                            && (is(existing, c"name".as_ptr().cast_mut(), name) as i32) != 0
-                        {
-                            if priority < 2 {
-                                setpt(existing, c"at".as_ptr().cast_mut(), pos);
-                            }
-                        } else if ((plain as i32) != 0
-                            || index < 0
-                            || !existing.is_null()
-                            || (priority == 0 && strlen(name) > 22usize)
-                            || stair_mark(name) != 0)
-                        {
-                            note(c, l, pos, name, 0.0f64);
-                        } else {
-                            let tag: *mut Json = {
-                                let value =
-                                    create((*c).p, c"roomTags".as_ptr().cast_mut(), id((*l).level));
-                                (*(*faces).room.offset(index as isize)).tag = value;
-                                value
-                            };
-                            setstr(tag, c"name".as_ptr().cast_mut(), name);
-                            (*(*c).report).rooms += 1;
-                            setpt(tag, c"at".as_ptr().cast_mut(), pos);
-                            if !type_.is_null() {
-                                setstr(tag, c"type".as_ptr().cast_mut(), type_);
-                            }
-                            if !type_.is_null()
-                                && strcmp(type_, c"unspecified".as_ptr().cast_mut()) == 0
-                            {
-                                setstr(
-                                    ensure(tag, c"typeApplied".as_ptr().cast_mut(), OBJECT),
-                                    c"type".as_ptr().cast_mut(),
-                                    type_,
-                                );
-                            }
-                        }
-                    }
-                    r = (*r).next;
-                }
-            }
-            priority -= 1;
+        self.counts[h] += 1;
+        if self.counts[h] > self.counts[self.best] {
+            self.best = h;
         }
     }
 }
 
-unsafe fn base_molding(c: *mut Chief, r: *mut Record) -> bool {
-    let profile: *mut Record = child_of(r, 122);
-    let name: *mut i8 = if !profile.is_null() {
-        string_at(profile, 12, 120u32)
-    } else {
-        null_mut::<i8>()
-    };
-    let width: f64 = real_at(r, 40);
-    let height: f64 = real_at(r, 48);
-    if name.is_null()
-        || !(strcmp(name, c"Default Base Molding".as_ptr().cast_mut()) == 0)
-        || !(width > 0.0f64 && width < 12.0f64 && height > 0.0f64 && height < 48.0f64)
-    {
-        return false;
-    }
-    let m: *mut Json = get(settings((*c).p), c"moldings".as_ptr().cast_mut());
-    if !get(m, c"baseWidth".as_ptr().cast_mut()).is_null() {
-        if num(m, c"baseWidth".as_ptr().cast_mut()) != width
-            || num(m, c"baseHeight".as_ptr().cast_mut()) != height
-        {
-            (*(*c).report).molding_varies = true;
+impl<'a> Chief<'a> {
+    /// Read the elevation and ceiling height where their position is known.
+    fn floor_header(&self, r: Record) -> (f64, f64) {
+        let header = match self.report.version {
+            X12 => 295,
+            3589 => 477,
+            _ => return (f64::NAN, 0.0),
+        };
+        if r.offset(r.first()) < header + 17 {
+            return (f64::NAN, 0.0);
         }
-        return true;
+        let z = r.real(header);
+        let h = r.real(header + 9);
+        (
+            if z.abs() <= 100_000.0 { z } else { f64::NAN },
+            if between(h, 36.0, 600.0) { h } else { 0.0 },
+        )
     }
-    setstr(
-        m,
-        c"baseProfile".as_ptr().cast_mut(),
-        c"base-flat".as_ptr().cast_mut(),
-    );
-    setnum(m, c"baseWidth".as_ptr().cast_mut(), width);
-    setnum(m, c"baseHeight".as_ptr().cast_mut(), height);
-    setstr(
-        m,
-        c"chairRailIn".as_ptr().cast_mut(),
-        c"none".as_ptr().cast_mut(),
-    );
-    setstr(
-        m,
-        c"crownIn".as_ptr().cast_mut(),
-        c"none".as_ptr().cast_mut(),
-    );
-    return true;
-}
 
-unsafe fn furnishings(c: *mut Chief, l: *mut Storey) -> bool {
-    {
-        let mut i: i32 = (*l).begin;
-        while i < (*l).end {
-            {
-                let w: *mut Wall = (*c).walls.offset(i as isize);
-                {
-                    let mut r: *mut Record = (*(*w).record).first;
-                    'cycle2: while !r.is_null() {
-                        {
-                            if (*r).type_ != 9 && (*r).type_ != 10 && (*r).type_ != 55 {
-                                {
-                                    r = (*r).next;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if {
-                                (*c).items += 1;
-                                (*c).items
-                            } > MAX_ITEMS
-                            {
-                                return false;
-                            }
-                            if !opening(c, l, w, r) {
-                                skipped(c, (*r).type_);
-                            }
-                        }
-                        r = (*r).next;
-                    }
+    /// Read the geometry of a roof or stair to find the drawing's extents.
+    fn measure(&mut self, r: Record, limits: &mut Bounds) -> bool {
+        let vertices = &mut self.vertices;
+        match r.kind() {
+            46 => flight(r).map(|f| extend(limits, f.start)),
+            47 => landing(r, V::default(), vertices).map(|l| extend(limits, l.center)),
+            _ => roof_plane(r, self.report.version, V::default(), vertices).map(|plane| {
+                for &p in &plane.rings[0] {
+                    extend(limits, p);
                 }
-            }
-            i += 1;
+            }),
         }
+        .is_some()
     }
-    let x12: bool = (*(*c).report).version == 2994u32;
-    {
-        let mut r: *mut Record = (*(*l).record).first;
-        'cycle3: while !r.is_null() {
-            {
-                let mut ok: bool = false;
-                'cases4: {
-                    match (*r).type_ {
-                        (-1i32) | 6 | 23 | 25 => {
-                            r = (*r).next;
-                            continue 'cycle3;
-                        }
-                        15 | 123 => {
-                            ok = box_item(c, l, r);
-                        }
-                        21 => {
-                            ok = electrical(c, l, r);
-                        }
-                        46 => {
-                            ok = flight(c, l, r);
-                        }
-                        47 => {
-                            ok = landing(c, l, r);
-                        }
-                        50 => {
-                            ok = roof(c, l, r);
-                        }
-                        24 => {
-                            ok = (x12 as i32) != 0 && (dimension(c, l, r) as i32) != 0;
-                        }
-                        31 | 33 | 48 | 52 | 67 | 75 => {
-                            ok = (x12 as i32) != 0 && (cad(c, l, r) as i32) != 0;
-                        }
-                        93 => {
-                            ok = (x12 as i32) != 0 && (base_molding(c, r) as i32) != 0;
-                        }
-                        320 => {
-                            ok = (x12 as i32) != 0 && (rich_text(c, l, r) as i32) != 0;
-                        }
-                        _ => {
-                            ok = false;
-                        }
-                    }
-                }
-                if !ok {
-                    skipped(c, (*r).type_);
-                } else if (*r).type_ == 15 {
-                    (*(*c).report).cabinets += 1;
-                } else if (*r).type_ == 123 {
-                    (*(*c).report).fixtures += 1;
-                } else if (*r).type_ == 21 {
-                    (*(*c).report).electrical += 1;
-                } else if (*r).type_ == 46 {
-                    (*(*c).report).flights += 1;
-                } else if (*r).type_ == 47 {
-                    (*(*c).report).landings += 1;
-                }
-                if (*c).vertices > MAX_VERTICES {
-                    return false;
-                }
-            }
-            r = (*r).next;
-        }
-    }
-    return true;
-}
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct ExitWall {
-    pub wall: *mut Json,
-    pub offset: f64,
-    pub distance: f64,
-    pub beyond: i32,
-    pub filled: bool,
-}
-// Validate both sides of the landing before changing either wall.
-
-unsafe fn passages(c: *mut Chief, upper: *mut Faces, room: i32, top: V, dir: V, width: f64) {
-    let landingRoom: *mut Room = (*upper).room.offset(room as isize);
-    if (*landingRoom).n != 4
-        || (!(*landingRoom).tag.is_null()
-            && !matches(
-                text((*landingRoom).tag, c"name".as_ptr().cast_mut()),
-                c"~stairs~|~stair~|~stairwell~|~landing~|~hall~|~hallway~|~corridor~|~bridge~"
-                    .as_ptr()
-                    .cast_mut(),
-            ))
-    {
-        return;
-    }
-    let mut ends: [ExitWall; 2] = [ExitWall::default(); 2];
-    let mut n: i32 = 0;
-    let mut clear: f64 = width;
-    let ops: *mut Json = get((*c).p, c"openings".as_ptr().cast_mut());
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < (*upper).edges {
-            {
-                let e: Stretch = *(*upper).edge.offset(j as isize);
-                if e.left != room && e.right != room {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let w: *mut Json = e.wall;
-                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                let u: V = unit(vec(w));
-                let alignment: f64 = fabs(dot(u, dir));
-                let side: bool = alignment > 0.9999f64;
-                if is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) {
-                    return;
-                }
-                let mut s0: f64 = dist(a, e.a);
-                let mut s1: f64 = dist(a, e.b);
-                if s1 < s0 {
-                    let t: f64 = s0;
-                    s0 = s1;
-                    s1 = t;
-                }
-                let mut existing: *mut Json = null_mut::<Json>();
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < count(ops) {
-                        {
-                            let o: *mut Json = at(ops, k);
-                            if !is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let pos: f64 = num(o, c"offset".as_ptr().cast_mut());
-                            let half: f64 = num(o, c"width".as_ptr().cast_mut()) / 2.0f64;
-                            if pos + half <= s0 || pos - half >= s1 {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if (side as i32) != 0
-                                && (is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"window".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if ((side as i32) != 0
-                                || !existing.is_null()
-                                || (is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"window".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                || num(o, c"sill".as_ptr().cast_mut()) > 0.0f64
-                                || num(o, c"height".as_ptr().cast_mut()) < 78.0f64)
-                            {
-                                return;
-                            }
-                            existing = o;
-                        }
-                        k += 1;
-                    }
-                }
-                if side {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let type_: *mut Json = find_id(
-                    get((*c).p, c"wallTypes".as_ptr().cast_mut()),
-                    text(w, c"typeId".as_ptr().cast_mut()),
-                );
-                if alignment > 0.01f64
-                    || n >= 2
-                    || ((*text(w, c"kind".as_ptr().cast_mut()) as i32) != 0
-                        && !is(w, c"kind".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut()))
-                    || !is(
-                        type_,
-                        c"use".as_ptr().cast_mut(),
-                        c"interior".as_ptr().cast_mut(),
-                    )
-                {
-                    return;
-                }
-                let off: f64 = cross(sub(top, a), dir) / cross(u, dir);
-                if fabs(s1 - s0 - width) > 12.0f64 || fabs(off - (s0 + s1) / 2.0f64) > 4.0f64 {
-                    return;
-                }
-                if !existing.is_null() {
-                    clear = fmin(
-                        clear,
-                        num(existing, c"width".as_ptr().cast_mut())
-                            - 2.0f64 * fabs(num(existing, c"offset".as_ptr().cast_mut()) - off),
-                    );
-                } else {
-                    if num(w, c"height".as_ptr().cast_mut()) < 80.0f64 {
-                        return;
-                    }
-                    clear = fmin(
-                        clear,
-                        2.0f64 * fmin(off - s0, s1 - off)
-                            - num(w, c"thickness".as_ptr().cast_mut())
-                            - 2.0f64,
-                    );
-                }
-                ends[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = ExitWall {
-                    wall: w,
-                    offset: off,
-                    distance: dot(sub(along(w, off), top), dir),
-                    beyond: if e.left == room { e.right } else { e.left },
-                    filled: (existing != (null_mut::<c_void>() as *mut Json)),
-                };
+    fn collect_floor(&mut self, fl: Record<'a>, limits: &mut Bounds) -> Result<(), Failure> {
+        let x12 = self.report.version == X12;
+        let first_wall = self.walls.len();
+        let (z, header_height) = self.floor_header(fl);
+        let mut populated = false;
+        let mut rejected = Vec::new();
+        let mut heights = Heights {
+            counts: vec![0; 4801],
+            best: 0,
+        };
+        for r in fl.children() {
+            self.items += 1;
+            if self.items > MAX_ITEMS {
+                return Err(too_large());
             }
-            j += 1;
-        }
-    }
-    if n != 2 || clear < 32.0f64 - 1e-06f64 {
-        return;
-    }
-    if ends[0].distance > ends[1].distance {
-        let t: ExitWall = ends[0];
-        ends[0] = ends[1];
-        ends[1] = t;
-    }
-    let other: i32 = ends[1].beyond;
-    if (fabs(ends[0].distance)
-        > num(ends[0].wall, c"thickness".as_ptr().cast_mut()) / 2.0f64 + 6.0f64
-        || !between(ends[1].distance, 30.0f64, fmin(120.0f64, width * 2.5f64))
-        || other < 0
-        || other == room
-        || (is(
-            (*(*upper).room.offset(other as isize)).tag,
-            c"type".as_ptr().cast_mut(),
-            c"open-below".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-    {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            if !ends[i as usize].filled {
-                let o: *mut Json =
-                    create((*c).p, c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-                setstr(o, c"wallId".as_ptr().cast_mut(), id(ends[i as usize].wall));
-                setstr(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"opening".as_ptr().cast_mut(),
-                );
-                setstr(
-                    o,
-                    c"style".as_ptr().cast_mut(),
-                    c"opening-wrapped".as_ptr().cast_mut(),
-                );
-                setnum(o, c"offset".as_ptr().cast_mut(), ends[i as usize].offset);
-                setnum(o, c"width".as_ptr().cast_mut(), floor(clear + 1e-06f64));
-                setnum(
-                    o,
-                    c"height".as_ptr().cast_mut(),
-                    fmin(
-                        84.0f64,
-                        num(ends[i as usize].wall, c"height".as_ptr().cast_mut()),
-                    ),
-                );
-                setnum(o, c"sill".as_ptr().cast_mut(), 0.0f64);
-                (*(*c).report).passages += 1;
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn arrival_room(f: *mut Faces, p: V) -> i32 {
-    let index: i32 = room_at(f, p);
-    if index >= 0 {
-        return index;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*f).edges {
-            {
-                let e: *mut Stretch = (*f).edge.offset(i as isize);
-                if dist(p, closest(p, (*e).a, (*e).b)) < 0.01f64
-                    && ((*e).left >= 0 || (*e).right >= 0)
-                {
-                    return if (*e).left >= 0 {
-                        (*e).left
-                    } else {
-                        (*e).right
+            match r.kind() {
+                6 => {
+                    let line = r.child(31);
+                    let run = line.and_then(|line| line.run(50));
+                    let (Some(line), Some(run)) = (line, run.filter(|run| run.len >= 1.0)) else {
+                        skip(self.report, 6);
+                        continue;
                     };
+                    if self.walls.len() >= MAX_WALLS {
+                        return Err(too_large());
+                    }
+                    let ends = [run.start, run.end()];
+                    extend(limits, ends[0]);
+                    extend(limits, ends[1]);
+                    self.walls.push(Wall {
+                        record: r,
+                        run,
+                        ends,
+                        definition: find_type(&self.definitions, r, line),
+                    });
+                    populated = true;
+                }
+                23 => heights.add(room_info(r, x12).height),
+                46 | 47 | 50 => {
+                    let found = self.measure(r, limits);
+                    if self.vertices > MAX_VERTICES {
+                        return Err(too_large());
+                    }
+                    if found {
+                        populated = true;
+                    } else {
+                        skip(self.report, r.kind());
+                        rejected.push(r.index);
+                    }
+                }
+                15 | 21 | 25 | 123 => populated = true,
+                24 | 31 | 33 | 48 | 52 | 67 | 75 | 320 if x12 => populated = true,
+                _ => {}
+            }
+        }
+        if !populated {
+            return Ok(());
+        }
+        if self.floors.len() >= MAX_FLOORS {
+            return Err(too_large());
+        }
+        let height = if header_height != 0.0 {
+            header_height
+        } else if heights.best != 0 {
+            heights.best as f64 / 8.0
+        } else {
+            108.0
+        };
+        self.floors.push(Storey {
+            record: fl,
+            rejected,
+            id: CString::default(),
+            elevation: 0.0,
+            z,
+            height,
+            walls: first_wall..self.walls.len(),
+            placed: 0..0,
+        });
+        Ok(())
+    }
+
+    fn collect_floors(&mut self, file: Record<'a>) -> Result<(), Failure> {
+        let mut limits = Bounds::default();
+        for r in file.children() {
+            if r.kind() == 50 && !self.pitch.is_finite() {
+                if let Some(base) = roof_base(r, self.report.version) {
+                    self.pitch = base.pitch;
+                }
+            } else if r.kind() == 30 {
+                self.collect_floor(r, &mut limits)?;
+            }
+        }
+        self.vertices = 0;
+        if self.floors.is_empty() {
+            return Err(if self.report.skipped != 0 {
+                nothing_found()
+            } else {
+                wide_ptr!("No readable floors found. Choose a Chief Architect .plan file.")
+            });
+        }
+        if limits.valid && !within(mul(add(limits.lo, limits.hi), 0.5), 12_000.0) {
+            let foot = |x: f64| (x / 12.0 + 0.5).floor() * 12.0;
+            self.shift = v(foot(limits.lo.x), foot(limits.lo.y));
+        }
+        self.report.shifted = length(self.shift) > 0.0;
+        Ok(())
+    }
+
+    fn levels(&mut self) {
+        let first = &self.floors[0];
+        let foundations = self.walls[first.walls.clone()]
+            .iter()
+            .filter_map(|wall| wall.definition)
+            .filter(|&t| self.definitions[t].kind == c"foundation")
+            .count();
+        let basement = self.floors.len() >= 2
+            && ((first.z < 0.0 && self.floors[1].z == 0.0) || foundations * 2 > first.walls.len());
+
+        let mut gaps = vec![12.0];
+        gaps.extend(self.floors.windows(2).map(|pair| {
+            let gap = pair[1].z - pair[0].z - pair[0].height;
+            if between(gap, 0.001, 100.0) {
+                gap
+            } else {
+                12.0
+            }
+        }));
+        for i in 1..self.floors.len() {
+            let below = &self.floors[i - 1];
+            self.floors[i].elevation = below.elevation + below.height + gaps[i];
+        }
+        if basement {
+            let ground = self.floors[1].elevation;
+            for floor in &mut self.floors {
+                floor.elevation -= ground;
+            }
+        }
+        for (i, (floor, gap)) in self.floors.iter_mut().zip(gaps).enumerate() {
+            let below = basement && i == 0;
+            let name = if below {
+                c"Basement".to_owned()
+            } else {
+                c_string(format!("Floor {}", i + 1 - usize::from(basement)))
+            };
+            floor.id = c_string(format!("L{}", i + 1));
+            let mut o = self.plan.create(c"levels", None);
+            o.set_text(c"id", &floor.id);
+            o.set_text(c"name", &name);
+            o.set_text(c"kind", if below { c"basement" } else { c"floor" });
+            o.set_number(c"floorThickness", gap);
+            o.set_number(c"height", floor.height);
+            o.set_number(c"elevation", floor.elevation);
+        }
+        let ceiling = self.floors[usize::from(basement)].height;
+        self.plan.settings().set_number(c"ceilingHeight", ceiling);
+    }
+
+    fn base_molding(&mut self, r: Record) -> bool {
+        let name = r.child(122).and_then(|profile| profile.string(12, 120));
+        let width = r.real(40);
+        let height = r.real(48);
+        if name != Some(c"Default Base Molding")
+            || !(width > 0.0 && width < 12.0 && height > 0.0 && height < 48.0)
+        {
+            return false;
+        }
+        let mut settings = self.plan.settings();
+        let mut m = settings.field(c"moldings");
+        let current = m.view();
+        if !current.field(c"baseWidth").is_null() {
+            if current.num(c"baseWidth") != width || current.num(c"baseHeight") != height {
+                self.report.molding_varies = true;
+            }
+            return true;
+        }
+        m.set_text(c"baseProfile", c"base-flat");
+        m.set_number(c"baseWidth", width);
+        m.set_number(c"baseHeight", height);
+        m.set_text(c"chairRailIn", c"none");
+        m.set_text(c"crownIn", c"none");
+        true
+    }
+
+    fn furnishings(&mut self, floor: usize) -> Result<(), Failure> {
+        for i in self.floors[floor].walls.clone() {
+            let wall = self.walls[i];
+            for r in wall.record.children() {
+                if !matches!(r.kind(), 9 | 10 | 55) {
+                    continue;
+                }
+                self.items += 1;
+                if self.items > MAX_ITEMS {
+                    return Err(too_large());
+                }
+                if !self.opening(floor, wall.run, r) {
+                    skip(self.report, r.kind());
                 }
             }
-            i += 1;
         }
+        let x12 = self.report.version == X12;
+        for r in self.floors[floor].record.children() {
+            if self.floors[floor].rejected.binary_search(&r.index).is_ok() {
+                continue;
+            }
+            let ok = match r.kind() {
+                6 | 23 | 25 => continue,
+                15 | 123 => self.box_item(floor, r),
+                21 => self.electrical(floor, r),
+                46 => self.flight(floor, r),
+                47 => self.landing(floor, r),
+                50 => self.roof(floor, r),
+                24 => x12 && self.dimension(floor, r),
+                31 | 33 | 48 | 52 | 67 | 75 => x12 && self.cad(floor, r),
+                93 => x12 && self.base_molding(r),
+                320 => x12 && self.rich_text(floor, r),
+                _ => false,
+            };
+            if !ok {
+                skip(self.report, r.kind());
+            } else {
+                match r.kind() {
+                    15 => self.report.cabinets += 1,
+                    21 => self.report.electrical += 1,
+                    46 => self.report.flights += 1,
+                    47 => self.report.landings += 1,
+                    123 => self.report.fixtures += 1,
+                    _ => {}
+                }
+            }
+            if self.vertices > MAX_VERTICES {
+                return Err(too_large());
+            }
+        }
+        Ok(())
     }
-    return -1i32;
 }
 
-unsafe fn marked_stair(
-    c: *mut Chief,
-    l: *mut Storey,
-    lower: *mut Faces,
-    upper: *mut Faces,
-    index: i32,
+/* Stairs rebuilt from their marks */
+
+/// A wall across the way off a stair, with any opening that is already there.
+struct ExitWall {
+    id: CString,
+    thickness: f64,
+    height: f64,
+    offset: f64,
+    distance: f64,
+    beyond: i32,
+    filled: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Marks {
+    n: i32,
+    sign: i32,
     up: V,
     down: V,
-) {
-    let r: *mut Room = (*lower).room.offset(index as isize);
-    if (*r).n != 4 {
-        return;
-    }
-    let mut axis: V = V::default();
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let edge: V = sub(
-                    *(*r).p.offset(((i + 1) % 4) as isize),
-                    *(*r).p.offset(i as isize),
-                );
-                let next: V = sub(
-                    *(*r).p.offset(((i + 2) % 4) as isize),
-                    *(*r).p.offset(((i + 1) % 4) as isize),
-                );
-                if fabs(dot(unit(edge), unit(next))) > 0.01f64 {
-                    return;
-                }
-                if length(edge) > length(axis) {
-                    axis = edge;
-                }
-            }
-            i += 1;
-        }
-    }
-    axis = mul(
-        unit(axis),
-        ((if dot(axis, sub(down, up)) < 0.0f64 {
-            (-1i32)
-        } else {
-            1
-        }) as f64),
-    );
-    let across: V = perp(axis);
-    let mut start: f64 = f64::INFINITY;
-    let mut end: f64 = -(1e+300f64 as f32) as f64;
-    let mut left: f64 = f64::INFINITY;
-    let mut right: f64 = -(1e+300f64 as f32) as f64;
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let side: f64 = dot(*(*r).p.offset(i as isize), across);
-                left = fmin(left, side);
-                right = fmax(right, side);
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < (*lower).edges {
-            {
-                let e: *mut Stretch = (*lower).edge.offset(i as isize);
-                if (*e).left != index && (*e).right != index {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                start = fmin(start, fmin(dot((*e).a, axis), dot((*e).b, axis)));
-                end = fmax(end, fmax(dot((*e).a, axis), dot((*e).b, axis)));
-            }
-            i += 1;
-        }
-    }
-    let width: f64 = right - left;
-    let run: f64 = end - start;
-    if !between(width, 24.0f64, 96.0f64)
-        || !between(run, 1.5f64 * width, 480.0f64)
-        || dot(up, axis) > start + 0.4f64 * run
-        || dot(down, axis) < start + 0.6f64 * run
-        || fabs(dot(sub(up, down), across)) > width / 3.0f64
-    {
-        return;
-    }
-    let rise: f64 = num((*l.offset(1isize)).level, c"elevation".as_ptr().cast_mut())
-        - num((*l).level, c"elevation".as_ptr().cast_mut());
-    let minSteps: f64 = ceil(rise / 7.75f64);
-    let steps: f64 = fmin(
-        fmax(minSteps, round(rise / 6.75f64)),
-        floor(run / 10.0f64) + 1.0f64,
-    );
-    if minSteps < 2.0f64 || steps < minSteps || run / (steps - 1.0f64) > 18.0f64 {
-        return;
-    }
-    let base: V = add(mul(axis, start), mul(across, (left + right) / 2.0f64));
-    let top: V = add(base, mul(axis, run));
-    let arrival: i32 = arrival_room(upper, top);
-    if arrival < 0 {
-        return;
-    }
-    let o: *mut Json = stair(c, l, base, axis, width, rise, false);
-    unset(o, c"rise".as_ptr().cast_mut());
-    setnum(o, c"risers".as_ptr().cast_mut(), steps);
-    setnum(o, c"tread".as_ptr().cast_mut(), run / (steps - 1.0f64));
-    setbool(o, c"reconstructed".as_ptr().cast_mut(), true);
-    setbool(o, c"autoStairwell".as_ptr().cast_mut(), true);
-    setstr(
-        o,
-        c"displayAbove".as_ptr().cast_mut(),
-        c"always".as_ptr().cast_mut(),
-    );
-    (*(*c).report).rebuilt_stairs += 1;
-    passages(c, upper, arrival, top, axis, width);
-    let walls: *mut Json = get((*c).p, c"walls".as_ptr().cast_mut());
-    let ops: *mut Json = get((*c).p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = (*l.offset(1isize)).start_wall;
-        'cycle4: while i < (*l.offset(1isize)).end_wall {
-            {
-                let w: *mut Json = at(walls, i);
-                if (is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || fabs(dot(unit(vec(w)), axis)) > 0.1f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                let q: V = closest(top, a, pt(w, c"b".as_ptr().cast_mut()));
-                if dist(top, q) > num(w, c"thickness".as_ptr().cast_mut()) / 2.0f64 + 6.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let off: f64 = dist(a, q);
-                let mut exit_found: bool = false;
-                {
-                    let mut k: i32 = 0;
-                    'cycle5: while k < count(ops) {
-                        {
-                            let pass: *mut Json = at(ops, k);
-                            if ((is(pass, c"wallId".as_ptr().cast_mut(), id(w)) as i32) != 0
-                                && !is(
-                                    pass,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"window".as_ptr().cast_mut(),
-                                )
-                                && num(pass, c"sill".as_ptr().cast_mut()) == 0.0f64
-                                && fabs(num(pass, c"offset".as_ptr().cast_mut()) - off)
-                                    < num(pass, c"width".as_ptr().cast_mut()) / 2.0f64)
-                            {
-                                exit_found = true;
-                                break 'cycle5;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if !exit_found {
-                    (*(*c).report).blocked += 1;
-                    break 'cycle4;
-                }
-            }
-            i += 1;
-        }
-    }
 }
 
-unsafe fn rebuild_stairs(c: *mut Chief, l: *mut Storey, lower: *mut Faces, upper: *mut Faces) {
-    if ((*lower).limited as i32) != 0 || ((*upper).limited as i32) != 0 {
-        return;
-    }
-    let stairs: *mut Json = get((*c).p, c"stairs".as_ptr().cast_mut());
-    let notes: *mut Json = get((*c).p, c"annotations".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(stairs) {
-            if (is(
-                at(stairs, i),
-                c"levelId".as_ptr().cast_mut(),
-                id((*l).level),
-            ) as i32)
-                != 0
-                && (is(
-                    at(stairs, i),
-                    c"type".as_ptr().cast_mut(),
-                    c"straight".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
+impl Chief<'_> {
+    /// Check the walls on both sides of a landing, and how wide a passage
+    /// through them can be. Nothing has changed if either does not fit.
+    fn exit_walls(
+        &self,
+        upper: &DetectedFaces,
+        room: usize,
+        top: V,
+        dir: V,
+        width: f64,
+    ) -> Option<([ExitWall; 2], f64)> {
+        const NAMES: &str =
+            "~stairs~|~stair~|~stairwell~|~landing~|~hall~|~hallway~|~corridor~|~bridge~";
+        upper.quad(room)?;
+        let tag = upper.tag(room, &self.plan);
+        if !tag.is_null() && !matches(tag.text(c"name").to_bytes(), NAMES) {
+            return None;
+        }
+        let plan = self.plan.view();
+        let mut ends = Vec::with_capacity(2);
+        let mut clear = width;
+        for e in upper.sides(room) {
+            let walls = plan.field(c"walls");
+            let w = walls.at(walls.child_index(e.wall)?);
+            let a = w.point(c"a");
+            let u = unit(w.direction());
+            let alignment = dot(u, dir).abs();
+            let side = alignment > 0.9999;
+            if w.is(c"kind", c"divider") {
+                return None;
+            }
+            let (s0, s1) = (dist(a, e.a), dist(a, e.b));
+            let (s0, s1) = if s1 < s0 { (s1, s0) } else { (s0, s1) };
+            let mut existing = None;
+            for o in plan.field(c"openings").children() {
+                if !o.is(c"wallId", w.id()) {
+                    continue;
+                }
+                let pos = o.num(c"offset");
+                let half = o.num(c"width") / 2.0;
+                let window = o.is(c"kind", c"window");
+                if pos + half <= s0 || pos - half >= s1 || (side && window) {
+                    continue;
+                }
+                if side
+                    || existing.is_some()
+                    || window
+                    || o.num(c"sill") > 0.0
+                    || o.num(c"height") < 78.0
+                {
+                    return None;
+                }
+                existing = Some(o);
+            }
+            if side {
+                continue;
+            }
+            let type_ = plan.field(c"wallTypes").find_id(w.text(c"typeId"));
+            let kind = w.text(c"kind");
+            if alignment > 0.01
+                || ends.len() >= 2
+                || !(kind.is_empty() || kind == c"wall")
+                || !type_.is(c"use", c"interior")
             {
+                return None;
+            }
+            let off = cross(sub(top, a), dir) / cross(u, dir);
+            if (s1 - s0 - width).abs() > 12.0 || (off - (s0 + s1) / 2.0).abs() > 4.0 {
+                return None;
+            }
+            let thickness = w.num(c"thickness");
+            let height = w.num(c"height");
+            let room_here = if let Some(o) = existing {
+                o.num(c"width") - 2.0 * (o.num(c"offset") - off).abs()
+            } else if height < 80.0 {
+                return None;
+            } else {
+                2.0 * (off - s0).min(s1 - off) - thickness - 2.0
+            };
+            clear = clear.min(room_here);
+            ends.push(ExitWall {
+                id: w.id().to_owned(),
+                thickness,
+                height,
+                offset: off,
+                distance: dot(sub(w.along(off), top), dir),
+                beyond: if e.left == room as i32 {
+                    e.right
+                } else {
+                    e.left
+                },
+                filled: existing.is_some(),
+            });
+        }
+        let mut ends: [ExitWall; 2] = ends.try_into().ok()?;
+        if clear < 32.0 - 1e-6 {
+            return None;
+        }
+        if ends[0].distance > ends[1].distance {
+            ends.swap(0, 1);
+        }
+        let other = usize::try_from(ends[1].beyond).ok()?;
+        let fits = ends[0].distance.abs() <= ends[0].thickness / 2.0 + 6.0
+            && between(ends[1].distance, 30.0, (width * 2.5).min(120.0))
+            && other != room
+            && !upper.tag(other, &self.plan).is(c"type", c"open-below");
+        fits.then_some((ends, clear))
+    }
+
+    fn passages(&mut self, upper: &DetectedFaces, room: usize, top: V, dir: V, width: f64) {
+        let Some((ends, clear)) = self.exit_walls(upper, room, top, dir, width) else {
+            return;
+        };
+        for end in ends.iter().filter(|end| !end.filled) {
+            let mut o = self.plan.create(c"openings", None);
+            o.set_text(c"wallId", &end.id);
+            o.set_text(c"kind", c"opening");
+            o.set_text(c"style", c"opening-wrapped");
+            o.set_number(c"offset", end.offset);
+            o.set_number(c"width", (clear + 1e-6).floor());
+            o.set_number(c"height", end.height.min(84.0));
+            o.set_number(c"sill", 0.0);
+            self.report.passages += 1;
+        }
+    }
+
+    /// Whether a wall of the upper floor stands in the way without an opening.
+    fn exit_blocked(&self, floor: usize, top: V, axis: V) -> bool {
+        let walls = self.plan.view().field(c"walls");
+        let openings = self.plan.view().field(c"openings");
+        self.floors[floor].placed.clone().any(|i| {
+            let w = walls.at(i);
+            if w.is(c"kind", c"divider") || dot(unit(w.direction()), axis).abs() > 0.1 {
+                return false;
+            }
+            let a = w.point(c"a");
+            let q = closest(top, a, w.point(c"b"));
+            if dist(top, q) > w.num(c"thickness") / 2.0 + 6.0 {
+                return false;
+            }
+            let off = dist(a, q);
+            !openings.children().any(|o| {
+                o.is(c"wallId", w.id())
+                    && !o.is(c"kind", c"window")
+                    && o.num(c"sill") == 0.0
+                    && (o.num(c"offset") - off).abs() < o.num(c"width") / 2.0
+            })
+        })
+    }
+
+    /// Fit a straight flight to a room that holds one UP and one DN mark.
+    fn marked_stair(
+        &mut self,
+        floor: usize,
+        lower: &DetectedFaces,
+        upper: &mut DetectedFaces,
+        room: usize,
+        marks: Marks,
+    ) {
+        let (up, down) = (marks.up, marks.down);
+        let Some(p) = lower.quad(room) else {
+            return;
+        };
+        let mut axis = V::default();
+        for i in 0..4 {
+            let edge = sub(p[(i + 1) % 4], p[i]);
+            let next = sub(p[(i + 2) % 4], p[(i + 1) % 4]);
+            if dot(unit(edge), unit(next)).abs() > 0.01 {
                 return;
             }
-            i += 1;
-        }
-    }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct Marks {
-        pub n: i32,
-        pub sign: i32,
-        pub up: V,
-        pub down: V,
-    }
-    let before: i32 = (*(*c).report).rebuilt_stairs;
-    let mut up: i32 = 0;
-    let mut down: i32 = 0;
-    let marks: *mut Marks = (resize(
-        null_mut::<c_void>(),
-        ((((*lower).n as usize) + 1usize) * size_of::<Marks>()),
-    ) as *mut Marks);
-    memset(
-        marks as *mut c_void,
-        0,
-        (((*lower).n as usize) * size_of::<Marks>()),
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(notes) {
-            {
-                let note0: *mut Json = at(notes, i);
-                if !is(note0, c"levelId".as_ptr().cast_mut(), id((*l).level)) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let sign: i32 = stair_mark(text(note0, c"text".as_ptr().cast_mut()));
-                if sign == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if sign > 0 {
-                    up += 1;
-                } else {
-                    down += 1;
-                }
-                let p: V = add(
-                    pt(note0, c"at".as_ptr().cast_mut()),
-                    v(0.0f64, num(note0, c"size".as_ptr().cast_mut()) / 2.0f64),
-                );
-                let j: i32 = room_at(lower, p);
-                if j < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                (*marks.offset(j as isize)).n += 1;
-                (*marks.offset(j as isize)).sign += sign;
-                if sign > 0 {
-                    (*marks.offset(j as isize)).up = p;
-                } else {
-                    (*marks.offset(j as isize)).down = p;
-                }
+            if length(edge) > length(axis) {
+                axis = edge;
             }
-            i += 1;
         }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*lower).n {
-            if (*marks.offset(i as isize)).n == 2 && (*marks.offset(i as isize)).sign == 0 {
-                marked_stair(
-                    c,
-                    l,
-                    lower,
-                    upper,
-                    i,
-                    (*marks.offset(i as isize)).up,
-                    (*marks.offset(i as isize)).down,
-                );
-            }
-            i += 1;
-        }
-    }
-    if up != 0 && down != 0 {
-        (*(*c).report).unresolved += (up + down) - 2 * ((*(*c).report).rebuilt_stairs - before);
-    }
-    free(marks as *mut c_void);
-}
-
-unsafe fn convert_plan(c: *mut Chief, file: *mut Record, start: i32) -> bool {
-    if !index_records(c, file, start) {
-        return false;
-    }
-    (*(*c).report).error = too_large;
-    wall_types(c, file);
-    (*c).walls = (resize(
-        null_mut::<c_void>(),
-        ((MAX_WALLS as usize) * size_of::<Wall>()),
-    ) as *mut Wall);
-    let found: bool = collect_floors(c, file);
-    if (((*c).sheet as i32) != 0 && (*c).nfloors <= 1 && (*c).nwalls == 0) {
-        (*(*c).report).error = wide_ptr!("Choose a .plan drawing instead of a .layout sheet.");
-        return false;
-    }
-    if !found {
-        return false;
-    }
-    (*c).p = copy(get(
-        at(get(app.lib.data, c"templates".as_ptr().cast_mut()), 0),
-        c"plan".as_ptr().cast_mut(),
-    ));
-    if (*c).p.is_null() {
-        (*(*c).report).error = wide_ptr!("The blank drawing template is missing.");
-        return false;
-    }
-    put((*c).p, c"levels".as_ptr().cast_mut(), node(ARRAY));
-    setbool(settings((*c).p), c"autoRoof".as_ptr().cast_mut(), false);
-    if (fpclassify(2, 1, -1i32, -2i32, 0, (*c).pitch as f64) <= 0) {
-        setnum(
-            settings((*c).p),
-            c"roofPitch".as_ptr().cast_mut(),
-            (*c).pitch,
-        );
-    }
-    (*c).custom = (resize(
-        null_mut::<c_void>(),
-        ((((*c).nwalls as usize) + 1usize) * size_of::<*mut WallType>()),
-    ) as *mut *mut WallType);
-    (*c).uses = node(OBJECT);
-    setnum(
-        settings((*c).p),
-        c"floorThickness".as_ptr().cast_mut(),
-        12.0f64,
-    );
-    levels(c);
-    {
-        let mut i: i32 = 0;
-        while i < (*c).nfloors {
-            {
-                let l: *mut Storey = (&raw mut (*c).floors as *mut Storey).offset(i as isize);
-                if !build_walls(c, l) || !furnishings(c, l) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    chief_defaults(c);
-    const CONTENTS: [*mut i8; 7] = [
-        c"walls".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-        c"cadShapes".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-    ];
-    let mut any: bool = false;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            if count(get((*c).p, CONTENTS[i as usize])) != 0 {
-                any = true;
-            }
-            i += 1;
-        }
-    }
-    let mut previous: Faces = Faces::default();
-    {
-        let mut i: i32 = 0;
-        while i < (*c).nfloors {
-            {
-                let l: *mut Storey = (&raw mut (*c).floors as *mut Storey).offset(i as isize);
-                let mut current: Faces = detect((*c).p, id((*l).level));
-                room_labels(c, l, &raw mut current);
-                if i != 0 {
-                    rebuild_stairs(c, l.offset(-1isize), &raw mut previous, &raw mut current);
-                }
-                free_faces(&raw mut previous);
-                previous = current;
-            }
-            i += 1;
-        }
-    }
-    free_faces(&raw mut previous);
-    if !any && count(get((*c).p, c"annotations".as_ptr().cast_mut())) == 0 {
-        (*(*c).report).error =
-            wide_ptr!("No supported drawing objects were found in this .plan file.");
-        return false;
-    }
-    let planes: *mut Json = get((*c).p, c"roofPlanes".as_ptr().cast_mut());
-    if (count(planes) == 0
-        && fpclassify(2, 1, -1i32, -2i32, 0, (*c).pitch as f64) <= 0
-        && (*c).nwalls != 0)
-    {
-        rebuild_roofs((*c).p, null_mut::<i8>(), null_mut::<bool>());
-        (*(*c).report).rebuilt_roofs = count(planes);
-    }
-    (*(*c).report).error = null_mut::<u16>();
-    return true;
-}
-
-unsafe fn header_value(mut s: *mut i8, out: *mut u16, size: i32) {
-    while isspace((*s as u8) as i32) != 0 {
-        s = s.add(1);
-    }
-    let mut i: i32 = 0;
-    while ((*s.offset(i as isize) as i32) != 0 && i < size - 1) {
-        (*out.offset(i as isize)) = ((if (((*s.offset(i as isize) as u8) as i32) < 32) {
-            (32u16 as i32)
+        let sign = if dot(axis, sub(down, up)) < 0.0 {
+            -1.0
         } else {
-            ((*s.offset(i as isize) as u16) as i32)
-        }) as u16);
-        i += 1;
-    }
-    while i != 0 && (*out.offset((i - 1) as isize) as i32) == (32u16 as i32) {
-        i -= 1;
-    }
-    (*out.offset(i as isize)) = 0u16;
-}
-
-unsafe fn metadata(
-    file: *mut Record,
-    start: i32,
-    report: *mut ChiefReport,
-    sheet: *mut bool,
-) -> i32 {
-    let count0: u32 = u32(file, start);
-    if count0 == 0u32 || count0 > 64u32 {
-        return start;
-    }
-    let mut pos: i32 = start + 4;
-    let mut values: [*mut i8; 3] = [null_mut::<i8>(); 3];
-    let mut names: [*mut i8; 3] = [
-        c"File Path".as_ptr().cast_mut(),
-        c"Product".as_ptr().cast_mut(),
-        c"Build".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: u32 = 0u32;
-        'cycle1: while i < count0 {
-            {
-                let mut key: *mut i8 = string_at(file, pos, 128u32);
-                if key.is_null() {
-                    return start;
-                }
-                pos += 5 + (strlen(key) as i32);
-                let value: *mut i8 = string_at(file, pos, 512u32);
-                if value.is_null() {
-                    return start;
-                }
-                pos += 5 + (strlen(value) as i32);
-                while isspace((*key as u8) as i32) != 0 {
-                    key = key.add(1);
-                }
-                let last: bool = _strnicmp(key, c"Last Save ".as_ptr().cast_mut(), 10usize) == 0;
-                if !last && _strnicmp(key, c"First Save ".as_ptr().cast_mut(), 11usize) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let place = &raw mut key;
-                    *place = (*place).offset((if (last as i32) != 0 { 10 } else { 11 }) as isize);
-                    *place
-                };
-                let mut n: usize = strlen(key);
-                while n != 0
-                    && ((*key.offset((n - 1usize) as isize) as i32) == 58
-                        || isspace((*key.offset((n - 1usize) as isize) as u8) as i32) != 0)
-                {
-                    n -= 1;
-                }
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        if ((last as i32) != 0 || values[j as usize].is_null())
-                            && strlen(names[j as usize]) == n
-                            && _strnicmp(names[j as usize], key, n) == 0
-                        {
-                            values[j as usize] = value;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+            1.0
+        };
+        let axis = mul(unit(axis), sign);
+        let across = perp(axis);
+        let empty = (f64::INFINITY, f64::NEG_INFINITY);
+        let span = |(lo, hi): (f64, f64), x: f64| (lo.min(x), hi.max(x));
+        let (left, right) = p.iter().map(|&q| dot(q, across)).fold(empty, span);
+        let (start, end) = lower
+            .sides(room)
+            .flat_map(|e| [dot(e.a, axis), dot(e.b, axis)])
+            .fold(empty, span);
+        let width = right - left;
+        let run = end - start;
+        if !between(width, 24.0, 96.0)
+            || !between(run, 1.5 * width, 480.0)
+            || dot(up, axis) > start + 0.4 * run
+            || dot(down, axis) < start + 0.6 * run
+            || dot(sub(up, down), across).abs() > width / 3.0
+        {
+            return;
+        }
+        let rise = self.floors[floor + 1].elevation - self.floors[floor].elevation;
+        let fewest = (rise / 7.75).ceil();
+        let steps = fewest
+            .max((rise / 6.75).round())
+            .min((run / 10.0).floor() + 1.0);
+        if fewest < 2.0 || steps < fewest || run / (steps - 1.0) > 18.0 {
+            return;
+        }
+        let base = add(mul(axis, start), mul(across, (left + right) / 2.0));
+        let top = add(base, mul(axis, run));
+        let Some(arrival) = upper.arrival(top) else {
+            return;
+        };
+        let shape = StairShape {
+            pos: base,
+            dir: axis,
+            width,
+            rise,
+            landing: false,
+        };
+        let mut o = self.add_stair(floor, &shape);
+        o.unset(c"rise");
+        o.set_number(c"risers", steps);
+        o.set_number(c"tread", run / (steps - 1.0));
+        o.set_flag(c"reconstructed", true);
+        o.set_flag(c"autoStairwell", true);
+        o.set_text(c"displayAbove", c"always");
+        self.report.rebuilt_stairs += 1;
+        self.passages(upper, arrival, top, axis, width);
+        if self.exit_blocked(floor + 1, top, axis) {
+            self.report.blocked += 1;
         }
     }
-    if !values[0].is_null() {
-        let ext: *mut i8 = strrchr(values[0], 46);
-        (*sheet) = !ext.is_null()
-            && _strnicmp(ext, c".layout".as_ptr().cast_mut(), 7usize) == 0
-            && (*ext.offset(
-                (7usize + strspn(ext.offset(7isize), c" \r\t\n".as_ptr().cast_mut())) as isize,
-            )) == 0;
+
+    fn rebuild_stairs(
+        &mut self,
+        floor: usize,
+        lower: &mut DetectedFaces,
+        upper: &mut DetectedFaces,
+    ) {
+        if lower.limited() || upper.limited() {
+            return;
+        }
+        let level = &self.floors[floor].id;
+        let plan = self.plan.view();
+        let drawn = plan
+            .field(c"stairs")
+            .children()
+            .any(|s| s.is(c"levelId", level) && s.is(c"type", c"straight"));
+        if drawn {
+            return;
+        }
+        let before = self.report.rebuilt_stairs;
+        let (mut up, mut down) = (0, 0);
+        let mut marks = vec![Marks::default(); lower.rooms().len()];
+        for note in plan.field(c"annotations").children() {
+            if !note.is(c"levelId", level) {
+                continue;
+            }
+            let sign = stair_mark(note.text(c"text").to_bytes());
+            if sign == 0 {
+                continue;
+            }
+            if sign > 0 {
+                up += 1;
+            } else {
+                down += 1;
+            }
+            let p = add(note.point(c"at"), v(0.0, note.num(c"size") / 2.0));
+            let Some(mark) = lower.room_at(p).and_then(|room| marks.get_mut(room)) else {
+                continue;
+            };
+            mark.n += 1;
+            mark.sign += sign;
+            if sign > 0 {
+                mark.up = p;
+            } else {
+                mark.down = p;
+            }
+        }
+        for (room, &mark) in marks.iter().enumerate() {
+            if mark.n == 2 && mark.sign == 0 {
+                self.marked_stair(floor, lower, upper, room, mark);
+            }
+        }
+        if up != 0 && down != 0 {
+            self.report.unresolved += up + down - 2 * (self.report.rebuilt_stairs - before);
+        }
     }
-    if !values[1].is_null() {
-        header_value(
-            values[1],
-            &raw mut (*report).product as *mut u16,
-            ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-        );
+
+    /* The whole plan */
+
+    fn convert(&mut self, template: OwnedTree) -> Result<(), Failure> {
+        self.plan = template;
+        if self.plan.view().is_null() {
+            return Err(wide_ptr!("The blank drawing template is missing."));
+        }
+        self.plan.clear_list(c"levels");
+        let mut settings = self.plan.settings();
+        settings.set_flag(c"autoRoof", false);
+        if self.pitch.is_finite() {
+            settings.set_number(c"roofPitch", self.pitch);
+        }
+        settings.set_number(c"floorThickness", 12.0);
+        self.levels();
+        for floor in 0..self.floors.len() {
+            self.build_walls(floor)?;
+            self.furnishings(floor)?;
+        }
+        self.set_defaults();
+        let mut previous: Option<DetectedFaces> = None;
+        for floor in 0..self.floors.len() {
+            let mut current = DetectedFaces::detect_floor(&mut self.plan, &self.floors[floor].id);
+            self.room_labels(floor, &mut current);
+            if let Some(previous) = &mut previous {
+                self.rebuild_stairs(floor - 1, previous, &mut current);
+            }
+            previous = Some(current);
+        }
+        let plan = self.plan.view();
+        let contents = [
+            c"walls",
+            c"objects",
+            c"stairs",
+            c"annotations",
+            c"cadShapes",
+            c"dimensions",
+            c"roofPlanes",
+        ];
+        if contents.iter().all(|name| plan.field(name).count() == 0) {
+            return Err(nothing_found());
+        }
+        if plan.field(c"roofPlanes").count() == 0
+            && self.pitch.is_finite()
+            && !self.walls.is_empty()
+        {
+            // SAFETY: we own the plan, and both other arguments are optional.
+            unsafe { rebuild_roofs(self.plan.0, null_mut(), null_mut()) };
+            self.report.rebuilt_roofs = self.plan.view().field(c"roofPlanes").count();
+        }
+        Ok(())
     }
-    if !values[2].is_null() {
-        header_value(
-            values[2],
-            &raw mut (*report).build as *mut u16,
-            ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-        );
-    }
-    return pos;
 }
 
+/* File header */
+
+/// Copy text without surrounding spaces, or control characters, to fit `out`.
+fn header_value(s: &CStr, out: &mut [u16]) {
+    let s = s.to_bytes();
+    let s = &s[s.iter().take_while(|&&b| space(b)).count()..];
+    let s = &s[..s.len().min(out.len() - 1)];
+    let n = s.iter().rposition(|&b| b > 32).map_or(0, |i| i + 1);
+    for (unit, &b) in out.iter_mut().zip(&s[..n]) {
+        *unit = b.max(32).into();
+    }
+    out[n] = 0;
+}
+
+struct Metadata<'a> {
+    /// Where the records start.
+    end: i32,
+    path: Option<&'a CStr>,
+    product: Option<&'a CStr>,
+    build: Option<&'a CStr>,
+}
+
+/// Read the list of names and values before the records. Some versions have
+/// none. Details of the last save replace those of the first.
+fn metadata(file: Bytes<'_>, start: i32) -> Option<Metadata<'_>> {
+    let count = file.long(start);
+    if !(1..=64).contains(&count) {
+        return None;
+    }
+    let mut pos = start + 4;
+    let mut next = |limit: u32| {
+        let text = file.string(pos, limit)?;
+        pos += 5 + text.to_bytes().len() as i32;
+        Some(text)
+    };
+    let (mut path, mut product, mut build) = (None, None, None);
+    for _ in 0..count {
+        let key = next(128)?.to_bytes();
+        let value = next(512)?;
+        let key = &key[key.iter().take_while(|&&b| space(b)).count()..];
+        let last = starts(key, b"Last Save ");
+        if !last && !starts(key, b"First Save ") {
+            continue;
+        }
+        let key = &key[if last { 10 } else { 11 }..];
+        let n = key.iter().rposition(|&b| b != b':' && !space(b));
+        let key = &key[..n.map_or(0, |i| i + 1)];
+        for (name, field) in [
+            ("File Path", &mut path),
+            ("Product", &mut product),
+            ("Build", &mut build),
+        ] {
+            if (last || field.is_none()) && key.eq_ignore_ascii_case(name.as_bytes()) {
+                *field = Some(value);
+            }
+        }
+    }
+    Some(Metadata {
+        end: pos,
+        path,
+        product,
+        build,
+    })
+}
+
+fn is_layout(path: &CStr) -> bool {
+    let path = path.to_bytes();
+    let extension = path.iter().rposition(|&b| b == b'.').map(|i| &path[i..]);
+    extension
+        .is_some_and(|s| starts(s, b".layout") && s[7..].iter().all(|b| b" \r\t\n".contains(b)))
+}
+
+fn blank_report(error: Failure) -> ChiefReport {
+    // SAFETY: the report only has numbers, flags and an optional pointer.
+    let mut report: ChiefReport = unsafe { zeroed() };
+    report.error = error;
+    report
+}
+
+fn import(
+    bytes: &[u8],
+    report: &mut ChiefReport,
+    library: PlanRef<'_>,
+    template: impl FnOnce() -> OwnedTree,
+) -> Result<OwnedTree, Failure> {
+    let file = Bytes(bytes);
+    if bytes.len() < 16 || !bytes.starts_with(&[1, 0xca]) {
+        return Err(wide_ptr!("Choose a valid Chief Architect .plan file."));
+    }
+    if bytes.len() > MAX_BYTES {
+        return Err(too_large());
+    }
+    report.version = file.long(2);
+    let thumbnail = file.long(6) as usize;
+    if thumbnail > bytes.len() - 10 {
+        return Err(wide_ptr!("This .plan file is truncated."));
+    }
+    let mut start = 10 + thumbnail as i32;
+    let mut sheet = false;
+    if let Some(header) = metadata(file, start) {
+        start = header.end;
+        sheet = header.path.is_some_and(is_layout);
+        if let Some(product) = header.product {
+            header_value(product, &mut report.product);
+        }
+        if let Some(build) = header.build {
+            header_value(build, &mut report.build);
+        }
+    }
+    let items = index_records(bytes, start as usize, report.version)?;
+    let mut chief = Chief {
+        report,
+        library,
+        plan: OwnedTree(null_mut()),
+        definitions: wall_types(&items),
+        custom: Vec::new(),
+        uses: HashMap::new(),
+        walls: Vec::new(),
+        floors: Vec::new(),
+        items: 0,
+        vertices: 0,
+        image_bytes: 0,
+        shift: V::default(),
+        pitch: f64::NAN,
+    };
+    let found = chief.collect_floors(Record {
+        items: &items,
+        index: 0,
+    });
+    if sheet && chief.floors.len() <= 1 && chief.walls.is_empty() {
+        return Err(wide_ptr!(
+            "Choose a .plan drawing instead of a .layout sheet."
+        ));
+    }
+    found?;
+    chief.convert(template())?;
+    Ok(chief.plan)
+}
+
+/// # Safety
+/// `bytes` must be null or point to `size` readable bytes, and `report` must be
+/// writable. The caller owns the resulting plan, if any.
 #[no_mangle]
 pub unsafe extern "C" fn parse_chief(
     bytes: *mut u8,
     size: usize,
     report: *mut ChiefReport,
 ) -> *mut Json {
-    (*report) = ChiefReport {
-        error: wide_ptr!("Choose a valid Chief Architect .plan file."),
-        ..zeroed()
+    report.write(blank_report(null_mut()));
+    let report = &mut *report;
+    let data = if bytes.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(bytes, size)
     };
-    if (bytes.is_null()
-        || size < 16usize
-        || (*bytes.offset(0isize) as i32) != 1
-        || (*bytes.offset(1isize) as i32) != 202)
-    {
-        return null_mut::<Json>();
-    }
-    if size > ((32u32 * 1024u32 * 1024u32) as usize) {
-        (*report).error = too_large;
-        return null_mut::<Json>();
-    }
-    let mut file: Record = Record {
-        p: bytes,
-        len: size as i32,
-        ..Default::default()
+    let library = app.lib.data;
+    let template = || {
+        let templates = get(library, c"templates".as_ptr().cast_mut());
+        OwnedTree(copy(get(at(templates, 0), c"plan".as_ptr().cast_mut())))
     };
-    (*report).version = u32(&raw mut file, 2);
-    let thumbnail: u32 = u32(&raw mut file, 6);
-    if (thumbnail as usize) > size - 10usize {
-        (*report).error = wide_ptr!("This .plan file is truncated.");
-        return null_mut::<Json>();
+    match import(data, report, PlanRef::from_raw(library), template) {
+        Ok(plan) => plan.into_raw(),
+        Err(error) => {
+            report.error = error;
+            null_mut()
+        }
     }
-    let mut c: Chief = Chief {
-        report: report,
-        pitch: f32::NAN as f64,
-        ..zeroed()
-    };
-    let start: i32 = metadata(
-        &raw mut file,
-        10 + (thumbnail as i32),
-        report,
-        &raw mut c.sheet,
-    );
-    let ok: bool = convert_plan(&raw mut c, &raw mut file, start);
-    free(c.records as *mut c_void);
-    free(c.definitions as *mut c_void);
-    free(c.walls as *mut c_void);
-    free(c.custom as *mut c_void);
-    drop(c.uses);
-    if !ok {
-        drop(c.p);
-        return null_mut::<Json>();
-    }
-    return c.p;
 }
 
+/// Read a whole file, unless it is empty or too large to import.
+fn read_file(path: OsString) -> Result<Vec<u8>, Failure> {
+    let unreadable: Failure = wide_ptr!("Unable to read the .plan file.");
+    let file = std::fs::File::open(path).map_err(|_| unreadable)?;
+    let size = file.metadata().map_err(|_| unreadable)?.len();
+    if size > MAX_BYTES as u64 {
+        return Err(too_large());
+    }
+    if size == 0 {
+        return Err(unreadable);
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(size as usize)
+        .map_err(|_| unreadable)?;
+    bytes.resize(size as usize, 0);
+    file.take(size)
+        .read_exact(&mut bytes)
+        .map_err(|_| unreadable)?;
+    Ok(bytes)
+}
+
+/// # Safety
+/// `path` must be null or terminated text, and `report` must be writable. The
+/// caller owns the resulting plan, if any.
 #[no_mangle]
 pub unsafe extern "C" fn read_chief(path: *mut u16, report: *mut ChiefReport) -> *mut Json {
-    (*report) = ChiefReport {
-        error: wide_ptr!("Unable to read the .plan file."),
-        ..zeroed()
-    };
-    let f: *mut c_void = _wfopen(path, wide_ptr!("rb"));
-    if f.is_null() {
-        return null_mut::<Json>();
-    }
-    let size: i64 = _filelengthi64(_fileno(f));
-    let mut p: *mut Json = null_mut::<Json>();
-    if size > ((32u32 * 1024u32 * 1024u32) as i64) {
-        (*report).error = too_large;
-    } else if size > 0i64 {
-        let bytes: *mut u8 = (resize(null_mut::<c_void>(), size as usize) as *mut u8);
-        if fread(bytes as *mut c_void, 1usize, size as usize, f) == (size as usize) {
-            p = parse_chief(bytes, size as usize, report);
+    match read_file(OsString::from_wide(wide_text(path))) {
+        Ok(mut bytes) => parse_chief(bytes.as_mut_ptr(), bytes.len(), report),
+        Err(error) => {
+            report.write(blank_report(error));
+            null_mut()
         }
-        free(bytes as *mut c_void);
     }
-    fclose(f);
-    return p;
 }
 
-macro_rules! report_line {
-    ($out:expr,$fmt:expr $(,$arg:expr)*) => {{
-        let dst = $out;
-        let len = wcslen(dst);
-        _snwprintf_s(dst.add(len), 2048 - len, usize::MAX, $fmt $(,$arg)*);
-    }}
+/* Summary */
+
+/// # Safety
+/// `s` must be null or terminated text that outlives the result.
+unsafe fn wide_text<'a>(s: *const u16) -> &'a [u16] {
+    if s.is_null() {
+        return &[];
+    }
+    std::slice::from_raw_parts(s, wcslen(s.cast_mut()))
 }
+
+/// Text in a fixed buffer, up to its terminator.
+fn field_text(units: &[u16]) -> String {
+    let n = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..n])
+}
+
+/// Up to four significant digits without trailing zeros.
+fn short_number(x: f64) -> String {
+    let mut text = [0i8; 32];
+    // SAFETY: the buffer has the given size, and the format takes one number.
+    unsafe {
+        snprintf(
+            text.as_mut_ptr(),
+            text.len(),
+            c"%.4g".as_ptr().cast_mut(),
+            x,
+        )
+    };
+    let digits = text.iter().take_while(|&&c| c != 0);
+    digits.map(|&c| c as u8 as char).collect()
+}
+
+/// The message to show for a finished or failed import.
+fn summary(r: &ChiefReport, plan: PlanRef<'_>, error: &[u16]) -> String {
+    let mut out = String::new();
+    if plan.is_null() {
+        if r.error.is_null() {
+            out += "Unable to import this .plan drawing.";
+        } else {
+            out += &String::from_utf16_lossy(error);
+        }
+    } else {
+        let count = |name: &CStr| plan.field(name).count();
+        let kinds = |kind: &CStr| {
+            let openings = plan.field(c"openings").children();
+            openings.filter(|o| o.is(c"kind", kind)).count() as i32
+        };
+        let (doors, windows) = (kinds(c"door"), kinds(c"window"));
+        let mut product = field_text(&r.product);
+        if product.is_empty() {
+            product += "Chief Architect";
+        }
+        let build = field_text(&r.build);
+        let comma = if build.is_empty() { "" } else { ", build " };
+        out += &format!(
+            "Import as a new plan?\n\n{product}{comma}{build} (format {})\n\
+             {} floors, {} walls, {} custom wall types, {} named rooms\n\
+             {doors} doors, {windows} windows, {} other openings\n\
+             {} cabinets, {} fixtures and furnishings, {} electrical items\n\
+             {} roof planes, {} stair flights, {} landings\n\
+             {} dimensions, {} notes, {} CAD items",
+            r.version,
+            count(c"levels"),
+            r.walls,
+            r.custom_types,
+            r.rooms,
+            count(c"openings") - doors - windows - r.passages,
+            r.cabinets,
+            r.fixtures,
+            r.electrical,
+            count(c"roofPlanes") - r.rebuilt_roofs,
+            r.flights,
+            r.landings,
+            count(c"dimensions"),
+            count(c"annotations"),
+            count(c"cadShapes"),
+        );
+    }
+    if r.skipped != 0 {
+        out += &format!("\n\nSkipped {} records", r.skipped);
+        let omitted = CATEGORIES.iter().zip(r.omitted).filter(|(_, n)| *n != 0);
+        for (i, ((_, label), n)) in omitted.enumerate() {
+            out += if i % 4 != 0 { ", " } else { "\n" };
+            out += &format!("{label} ({n})");
+        }
+    }
+    if plan.is_null() {
+        return out;
+    }
+    out += "\n";
+    if r.unknown_types != 0 {
+        out += &format!("\nUsed default construction for {} walls.", r.unknown_types);
+    }
+    if r.shifted {
+        out += "\nMoved the drawing closer to the origin.";
+    }
+    if r.molding_varies {
+        out += "\nBase sizes vary. The first floor with base molding sets the default.";
+    }
+    if r.fitted != 0 {
+        out += &format!(
+            "\nAdjusted {} openings to fit. Check their sizes and positions.",
+            r.fitted
+        );
+    }
+    if r.rebuilt_roofs != 0 {
+        out += &format!(
+            "\nEstimated {} roof planes from wall outlines at {} in 12. \
+             Check overhangs and gables.",
+            r.rebuilt_roofs,
+            short_number(plan.settings().num(c"roofPitch"))
+        );
+    }
+    if r.rebuilt_stairs != 0 {
+        out += &format!(
+            "\nEstimated {} stair flights and {} landing passages from UP and DN marks.",
+            r.rebuilt_stairs, r.passages
+        );
+    }
+    if r.blocked != 0 {
+        out += "\nA wall crosses a stair exit. Check the upper landing.";
+    }
+    if r.unresolved != 0 {
+        out += &format!("\nKept {} unmatched stair marks as notes.", r.unresolved);
+    }
+    out + "\nCheck styles, dimensions, door swings and materials. Terrain is omitted."
+}
+
+/// # Safety
+/// `r` must be a report from this module, `p` null or its plan, and `out` must
+/// have room for 2048 characters.
 #[no_mangle]
 pub unsafe extern "C" fn chief_summary(r: *mut ChiefReport, p: *mut Json, out: *mut u16) {
-    (*out.offset(0isize)) = 0u16;
-    if p.is_null() {
-        report_line!(
-            out,
-            wide_ptr!("%ls"),
-            (if !((*r).error).is_null() {
-                (*r).error
-            } else {
-                wide_ptr!("Unable to import this .plan drawing.")
-            })
-        );
-    } else {
-        let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-        let mut doors: i32 = 0;
-        let mut windows: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < count(ops) {
-                {
-                    doors += is(
-                        at(ops, i),
-                        c"kind".as_ptr().cast_mut(),
-                        c"door".as_ptr().cast_mut(),
-                    ) as i32;
-                    windows += is(
-                        at(ops, i),
-                        c"kind".as_ptr().cast_mut(),
-                        c"window".as_ptr().cast_mut(),
-                    ) as i32;
-                }
-                i += 1;
-            }
-        }
-        report_line!(
-            out,
-            wide_ptr!("Import as a new plan?\n\n%ls%ls%ls (format %u)\n"),
-            (if (((*((&raw mut (*r).product) as *mut u16)) as i32) != 0) {
-                ((&raw mut (*r).product) as *mut u16)
-            } else {
-                wide_ptr!("Chief Architect")
-            }),
-            (if (((*((&raw mut (*r).build) as *mut u16)) as i32) != 0) {
-                wide_ptr!(", build ")
-            } else {
-                wide_ptr!("")
-            }),
-            ((&raw mut (*r).build) as *mut u16),
-            (*r).version
-        );
-        report_line!(
-            out,
-            wide_ptr!("%d floors, %d walls, %d custom wall types, %d named rooms\n"),
-            count(get(p, c"levels".as_ptr().cast_mut())),
-            (*r).walls,
-            (*r).custom_types,
-            (*r).rooms
-        );
-        report_line!(
-            out,
-            wide_ptr!("%d doors, %d windows, %d other openings\n"),
-            doors,
-            windows,
-            (((count(ops) - doors) - windows) - (*r).passages)
-        );
-        report_line!(
-            out,
-            wide_ptr!("%d cabinets, %d fixtures and furnishings, %d electrical items\n"),
-            (*r).cabinets,
-            (*r).fixtures,
-            (*r).electrical
-        );
-        report_line!(
-            out,
-            wide_ptr!("%d roof planes, %d stair flights, %d landings\n"),
-            (count(get(p, c"roofPlanes".as_ptr().cast_mut())) - (*r).rebuilt_roofs),
-            (*r).flights,
-            (*r).landings
-        );
-        report_line!(
-            out,
-            wide_ptr!("%d dimensions, %d notes, %d CAD items"),
-            count(get(p, c"dimensions".as_ptr().cast_mut())),
-            count(get(p, c"annotations".as_ptr().cast_mut())),
-            count(get(p, c"cadShapes".as_ptr().cast_mut()))
-        );
+    let text = summary(&*r, PlanRef::from_raw(p), wide_text((*r).error));
+    let mut units: Vec<u16> = text.encode_utf16().take(SUMMARY_CHARS - 1).collect();
+    units.push(0);
+    std::slice::from_raw_parts_mut(out, units.len()).copy_from_slice(&units);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record of `len` bytes, including its header.
+    fn record(kind: u16, len: usize) -> Vec<u8> {
+        let mut r = vec![0; len];
+        r[..2].copy_from_slice(&[0xcd, 0xab]);
+        r[2..4].copy_from_slice(&kind.to_le_bytes());
+        seal(&mut r);
+        r
     }
-    if (*r).skipped != 0 {
-        report_line!(out, wide_ptr!("\n\nSkipped %d records"), (*r).skipped);
-        let mut n: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[ChiefRecord251; 23]>() / size_of::<ChiefRecord251>()) as i32)) {
-                if (*r).omitted[i as usize] != 0 {
-                    report_line!(
-                        out,
-                        (if ((n % 4) != 0) {
-                            wide_ptr!(", %ls (%d)")
-                        } else {
-                            wide_ptr!("\n%ls (%d)")
-                        }),
-                        (*((&raw mut categories) as *mut ChiefRecord251).offset(i as isize)).label,
-                        (*((&raw mut (*r).omitted) as *mut i32).offset(i as isize))
-                    );
-                    n += 1;
-                }
-                i += 1;
-            }
+
+    fn seal(r: &mut [u8]) {
+        let size = r.len() as u32 - 4;
+        put(r, 4, size.to_le_bytes());
+    }
+
+    fn put<const N: usize>(r: &mut [u8], at: usize, value: [u8; N]) {
+        r[at..at + N].copy_from_slice(&value);
+    }
+
+    fn put_run(r: &mut [u8], at: usize, a: V, dir: V, len: f64) {
+        for (i, x) in [a.x, -a.y, dir.x, -dir.y, len].into_iter().enumerate() {
+            put(r, at + 8 * i, x.to_le_bytes());
         }
     }
-    if p.is_null() {
-        return;
+
+    fn counted(s: &str) -> Vec<u8> {
+        let mut out = (s.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+        out
     }
-    report_line!(out, wide_ptr!("\n"));
-    if (*r).unknown_types != 0 {
-        report_line!(
-            out,
-            wide_ptr!("\nUsed default construction for %d walls."),
-            (*r).unknown_types
-        );
+
+    fn index(file: &[u8]) -> Vec<Item<'_>> {
+        index_records(file, 0, 0).expect("valid records")
     }
-    if (*r).shifted {
-        report_line!(out, wide_ptr!("\nMoved the drawing closer to the origin."));
+
+    fn only<'a>(items: &'a [Item<'a>]) -> Record<'a> {
+        Record { items, index: 1 }
     }
-    if (*r).molding_varies {
-        report_line!(
-            out,
-            wide_ptr!("\nBase sizes vary. The first floor with base molding sets the default.")
-        );
+
+    fn message(text: Failure) -> String {
+        // SAFETY: every failure is static, terminated text.
+        String::from_utf16_lossy(unsafe { wide_text(text) })
     }
-    if (*r).fitted != 0 {
-        report_line!(
-            out,
-            wide_ptr!("\nAdjusted %d openings to fit. Check their sizes and positions."),
-            (*r).fitted
-        );
+
+    #[test]
+    fn reads_outside_a_record_are_harmless() {
+        let data = Bytes(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(data.long(4), 0x0807_0605);
+        assert_eq!(data.word(6), 0x0807);
+        for pos in [i32::MIN, -1, 8, i32::MAX - 64] {
+            assert_eq!((data.byte(pos), data.word(pos), data.long(pos)), (0, 0, 0));
+            assert!(data.real(pos).is_nan());
+            assert!(data.run(pos).is_none());
+            assert!(data.string(pos, 120).is_none());
+        }
+        assert_eq!(data.long(5), 0);
+        assert!(data.real(1).is_nan());
     }
-    if (*r).rebuilt_roofs != 0 {
-        report_line!(out, wide_ptr!("\nEstimated %d roof planes from wall outlines at %.4g in 12. Check overhangs and gables."), (*r).rebuilt_roofs, num(settings(p), c"roofPitch".as_ptr().cast_mut()));
+
+    #[test]
+    fn strings_need_a_length_a_terminator_and_plain_text() {
+        let text = counted("Oak\tDoor");
+        assert_eq!(Bytes(&text).string(0, 8), Some(c"Oak\tDoor"));
+        assert_eq!(Bytes(&text).string(0, 7), None);
+        assert_eq!(Bytes(&text[..text.len() - 1]).string(0, 8), None);
+        let mut open = text.clone();
+        *open.last_mut().unwrap() = b'x';
+        assert_eq!(Bytes(&open).string(0, 8), None);
+        for bad in [0, 8, 14, 127, 200] {
+            let mut text = text.clone();
+            text[5] = bad;
+            assert_eq!(Bytes(&text).string(0, 8), None);
+        }
+        assert_eq!(Bytes(&[0xff; 12]).string(0, u32::MAX), None);
     }
-    if (*r).rebuilt_stairs != 0 {
-        report_line!(
-            out,
-            wide_ptr!("\nEstimated %d stair flights and %d landing passages from UP and DN marks."),
-            (*r).rebuilt_stairs,
-            (*r).passages
-        );
+
+    #[test]
+    fn records_nest_and_leave_spans_between_them() {
+        let mut file = record(6, 20);
+        file.extend(record(31, 12));
+        file.extend([0; 5]);
+        file.extend(record(93, 10));
+        seal(&mut file);
+        // A child cannot extend past its parent.
+        file.extend([0xcd, 0xab, 10, 0, 200, 0, 0, 0]);
+        file.extend(record(10, 8));
+        let items = index(&file);
+        assert_eq!(items.len(), 5);
+        let wall = only(&items);
+        let kinds: Vec<_> = wall.children().map(Record::kind).collect();
+        assert_eq!(kinds, [31, 93]);
+        assert_eq!(wall.offset(wall.child(93)), 37);
+        assert_eq!(wall.offset(wall.child(7)), 47);
+        // Nothing follows the last child, so there is no third span.
+        assert_eq!(wall.spans().collect::<Vec<_>>(), [(8, 20), (32, 37)]);
+        assert_eq!(wall.next().map(Record::kind), Some(10));
     }
-    if (*r).blocked != 0 {
-        report_line!(
-            out,
-            wide_ptr!("\nA wall crosses a stair exit. Check the upper landing.")
-        );
+
+    #[test]
+    fn damaged_floor_records_are_reported() {
+        let mut file = record(30, 24);
+        put(&mut file, 4, 90u32.to_le_bytes());
+        let error = index_records(&file, 0, 0).err().expect("truncated");
+        assert!(message(error).contains("truncated floor"));
+        put(&mut file, 2, 31u16.to_le_bytes());
+        assert_eq!(index(&file).len(), 1);
     }
-    if (*r).unresolved != 0 {
-        report_line!(
-            out,
-            wide_ptr!("\nKept %d unmatched stair marks as notes."),
-            (*r).unresolved
-        );
+
+    #[test]
+    fn pictures_hide_record_markers_only_on_an_x12_floor() {
+        let mut picture = record(75, 24);
+        picture[10..18].copy_from_slice(&record(6, 8));
+        let mut file = record(30, 8);
+        file.extend(&picture);
+        seal(&mut file);
+        assert_eq!(index_records(&file, 0, X12).unwrap().len(), 3);
+        assert_eq!(index_records(&file, 0, 3589).unwrap().len(), 4);
     }
-    report_line!(
-        out,
-        wide_ptr!("\nCheck styles, dimensions, door swings and materials. Terrain is omitted.")
-    );
+
+    #[test]
+    fn name_patterns() {
+        assert!(matches(b"Tub and SHOWER", "bath|tub*shower"));
+        assert!(!matches(b"Shower and tub", "bath|tub*shower"));
+        assert!(matches(b"pass-through", "pass?through"));
+        assert!(!matches(b"passthrough", "pass?through"));
+        assert!(matches(b"King Bed", "~bed~"));
+        assert!(matches(b"bed", "~bed~"));
+        assert!(!matches(b"Bedroom", "~bed~"));
+        assert!(!matches(b"embed", "~bed~"));
+        assert!(!matches(b"", "~bed~|door"));
+        assert!(!matches(b"door", ""));
+    }
+
+    #[test]
+    fn labels_join_text_and_choose_a_name() {
+        let mut r = record(123, 8);
+        for s in ["Default", "36x24", "=A1", "Oak Vanity", "Chrome"] {
+            r.extend(counted(s));
+        }
+        seal(&mut r);
+        let items = index(&r);
+        let (all, name) = labels(only(&items), 8);
+        assert_eq!(all, b"36x24 Oak Vanity Chrome");
+        assert_eq!(name, Some(c"Oak Vanity"));
+        put(&mut r, 2, 25u16.to_le_bytes());
+        let items = index(&r);
+        assert_eq!(labels(only(&items), 8).1, Some(c"Chrome"));
+    }
+
+    #[test]
+    fn wall_widths_from_names() {
+        for (name, width) in [
+            ("Invisible", 0.5),
+            ("Deck Railing", 3.5),
+            ("Brick-6", 10.4475),
+            ("Siding-4", 4.5),
+            ("Custom 7.25 \" core", 7.25),
+            ("Core 1e1\"", 10.0),
+            ("Type 99\" then 12\"", 12.0),
+            ("Plain 8", 4.5),
+        ] {
+            assert_eq!(guess_width(name.as_bytes()), width, "{name}");
+        }
+        assert_eq!(decimal(b"2.x"), (2.0, 2));
+        assert_eq!(decimal(b"5e+"), (5.0, 1));
+    }
+
+    #[test]
+    fn stair_marks() {
+        for (text, sign) in [
+            ("UP", 1),
+            ("\u{2191} up", 1),
+            ("<- dn", 0),
+            ("DN \u{2193}", -1),
+            ("/down\\", -1),
+            ("UPPER", 0),
+            ("", 0),
+        ] {
+            assert_eq!(stair_mark(text.as_bytes()), sign, "{text}");
+        }
+    }
+
+    #[test]
+    fn rich_text_drops_bad_paragraphs() {
+        let paragraph = |s: &[u32]| {
+            let mut out = 1u32.to_le_bytes().to_vec();
+            out.extend((s.len() as u32).to_le_bytes());
+            out.extend(s.iter().flat_map(|c| c.to_le_bytes()));
+            out
+        };
+        let mut part = record(329, 8);
+        part.extend(paragraph(&[0x48, 0x1f600]));
+        part.extend(paragraph(&[0x41, 0xd800]));
+        part.extend(paragraph(&[0x42]));
+        part.extend([0; 4]);
+        seal(&mut part);
+        let mut r = record(320, 8);
+        r.extend(part);
+        seal(&mut r);
+        let items = index(&r);
+        assert_eq!(paragraphs(only(&items)), "H\u{1f600}\nB");
+    }
+
+    #[test]
+    fn jpeg_headers() {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0];
+        jpeg.extend([0xff, 0xc0, 0, 11, 8, 0, 16, 0, 32, 1, 1, 17, 0]);
+        jpeg.extend([0xff, 0xd9]);
+        assert!(usable_jpeg(&jpeg));
+        assert!(!usable_jpeg(&jpeg[..jpeg.len() - 1]));
+        assert!(!usable_jpeg(&[]));
+        let mut empty = jpeg.clone();
+        empty[14] = 0;
+        assert!(!usable_jpeg(&empty));
+        let mut huge = jpeg.clone();
+        huge[13..17].fill(0xff);
+        assert!(!usable_jpeg(&huge));
+        jpeg[4] = 0xff;
+        assert!(!usable_jpeg(&jpeg));
+    }
+
+    #[test]
+    fn outlines_must_close() {
+        let corners = [v(0.0, 0.0), v(40.0, 0.0), v(40.0, 60.0), v(0.0, 60.0)];
+        let mut r = record(47, 12);
+        for i in 0..4 {
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            if i == 0 {
+                put(&mut r, 8, 4u32.to_le_bytes());
+            }
+            let at = r.len();
+            r.resize(at + 84, 0);
+            r[at] = 31;
+            r[at + 23] = 254;
+            put_run(&mut r, at + 44, a, unit(sub(b, a)), dist(a, b));
+        }
+        r.extend([0; 30]);
+        let end = r.len();
+        put(&mut r, end - 26, 7.5f64.to_le_bytes());
+        seal(&mut r);
+        let items = index(&r);
+        let mut vertices = 0;
+        let found = landing(only(&items), v(10.0, 0.0), &mut vertices).expect("landing");
+        assert_eq!(vertices, 4);
+        assert_eq!((found.width, found.len, found.rise), (40.0, 60.0, 7.5));
+        assert_eq!((found.center.x, found.center.y), (10.0, 30.0));
+        // One wrong length leaves a gap.
+        put(&mut r, 12 + 44 + 32, 41f64.to_le_bytes());
+        let items = index(&r);
+        assert!(landing(only(&items), V::default(), &mut vertices).is_none());
+    }
+
+    #[test]
+    fn header_details_prefer_the_last_save() {
+        let mut file = vec![0; 4];
+        let pairs = [
+            ("First Save Product:", "Old"),
+            ("Last Save Product :", "  Chief\tX12  "),
+            ("First Save Build:", "22.1"),
+            ("Last Save File Path:", "C:\\Plans\\House.LAYOUT \n"),
+        ];
+        put(&mut file, 0, (pairs.len() as u32).to_le_bytes());
+        for (key, value) in pairs {
+            file.extend(counted(key));
+            file.extend(counted(value));
+        }
+        let found = metadata(Bytes(&file), 0).expect("metadata");
+        assert_eq!(found.end as usize, file.len());
+        assert!(found.path.is_some_and(is_layout));
+        assert!(!is_layout(c"House.layout.plan"));
+        let mut product = [7; 10];
+        header_value(found.product.unwrap(), &mut product);
+        assert_eq!(field_text(&product), "Chief X12");
+        let mut build = [7; 4];
+        header_value(found.build.unwrap(), &mut build);
+        assert_eq!(field_text(&build), "22.");
+        assert!(metadata(Bytes(&file[..file.len() - 1]), 0).is_none());
+    }
+
+    #[test]
+    fn bad_files_give_a_reason() {
+        let fail = |bytes: &[u8]| {
+            let mut report = blank_report(null_mut());
+            // SAFETY: a null library is an empty view.
+            let library = unsafe { PlanRef::from_raw(null_mut()) };
+            let empty = || OwnedTree(null_mut());
+            let error = import(bytes, &mut report, library, empty).err();
+            message(error.expect("failure"))
+        };
+        assert!(fail(&[]).contains("valid Chief"));
+        let mut file = vec![0; 20];
+        file[..2].copy_from_slice(&[1, 0xca]);
+        assert!(fail(&file).contains("No readable floors"));
+        put(&mut file, 6, 11u32.to_le_bytes());
+        assert!(fail(&file).contains("truncated"));
+        put(&mut file, 6, 0u32.to_le_bytes());
+        let mut floor = record(30, 8);
+        floor.extend(record(15, 8));
+        seal(&mut floor);
+        file.extend(floor);
+        assert!(fail(&file).contains("template is missing"));
+    }
+
+    #[test]
+    fn summary_lists_skipped_records() {
+        let mut report = blank_report(too_large());
+        for kind in [6, 9, 9, 10, 15, 999] {
+            skip(&mut report, kind);
+        }
+        // SAFETY: a null plan is an empty view.
+        let none = unsafe { PlanRef::from_raw(null_mut()) };
+        let text = summary(&report, none, &utf16::<9>("Too large"));
+        let expected = "Too large\n\nSkipped 6 records\nwalls (1), doors (2), windows (1), \
+                        cabinets (1)\nother records (1)";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn read_plan_file_with_unicode_path() {
+        use std::io::Write;
+        let name = std::env::temp_dir().join(format!(
+            "architect-ä¸»-{}-{}.plan",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut file = std::fs::File::create_new(&name).unwrap();
+        let empty = read_file(name.clone().into_os_string());
+        file.write_all(b"truncated plan").unwrap();
+        std::mem::drop(file);
+        let loaded = read_file(name.clone().into_os_string());
+        std::fs::remove_file(&name).unwrap();
+        assert!(empty.is_err());
+        assert_eq!(loaded.unwrap(), b"truncated plan");
+    }
 }

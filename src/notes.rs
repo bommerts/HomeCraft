@@ -1,4 +1,6 @@
 use crate::*;
+use core::ffi::CStr;
+use std::ffi::CString;
 #[no_mangle]
 pub unsafe extern "C" fn note_styles(p: *mut Json) -> *mut Json {
     let list: *mut Json = get(settings(p), c"textStyles".as_ptr().cast_mut());
@@ -56,209 +58,165 @@ pub unsafe extern "C" fn note_layer(o: *mut Json) -> *mut i8 {
     });
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn note_numbers(p: *mut Json) -> *mut Json {
-    let list: *mut Json = get(p, c"annotations".as_ptr().cast_mut());
-    let result: *mut Json = node(OBJECT);
-    let n: i32 = count(list);
-    if (n == 0) {
-        return result;
+/// Take the lowest unused note number at or after `current`, then step past it.
+fn next_free_number(used: &[bool], current: &mut i32, n: i32) -> i32 {
+    while *current <= n && used.get(*current as usize).copied().unwrap_or(false) {
+        *current += 1;
     }
-    let used: *mut bool = (calloc(((n as usize) + (2usize)), size_of::<bool>()) as *mut bool);
-    if (used).is_null() {
-        return result;
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < count(list)) {
-            {
-                let o: *mut Json = at(list, i);
-                let num0: f64 = num(o, c"num".as_ptr().cast_mut());
-                if (((((is(o, c"kind".as_ptr().cast_mut(), c"note".as_ptr().cast_mut()) as i32)
-                    != 0)
-                    && (num0 > 0.0f64))
-                    && (num0 <= (n as f64)))
-                    && (floor(num0) == num0))
-                {
-                    (*(used).offset((num0 as i32) as isize)) = true;
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut current: i32 = 1;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i < count(list)) {
-            {
-                let o: *mut Json = at(list, i);
-                if !is(o, c"kind".as_ptr().cast_mut(), c"note".as_ptr().cast_mut()) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut num0: f64 = num(o, c"num".as_ptr().cast_mut());
-                if ((num0 <= 0.0f64) || (floor(num0) != num0)) {
-                    while ((current <= n) && (((*(used).offset(current as isize)) as i32) != 0)) {
-                        current += 1;
-                    }
-                    num0 = ({
-                        let place = (&raw mut current);
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as f64);
-                }
-                setnum(result, id(o), num0);
-            }
-            i += 1;
-        }
-    }
-    free((used as *mut c_void));
-    return result;
+    let picked = *current;
+    *current += 1;
+    picked
 }
 
-unsafe extern "C" fn by_note(left: *mut c_void, right: *mut c_void) -> i32 {
-    let a: *mut Json = (*(left as *mut *mut Json));
-    let b: *mut Json = (*(right as *mut *mut Json));
-    let d: f64 = (num(a, c"num".as_ptr().cast_mut()) - num(b, c"num".as_ptr().cast_mut()));
-    return (if (d < 0.0f64) {
-        (-1i32)
-    } else {
-        (if (d > 0.0f64) {
-            1
-        } else {
-            ((num(a, c"index".as_ptr().cast_mut()) - num(b, c"index".as_ptr().cast_mut())) as i32)
-        })
-    });
+fn assign_numbers(list: PlanRef<'_>, mut result: PlanEdit<'_>) {
+    let n = list.count();
+    if n <= 0 {
+        return;
+    }
+    let mut used = vec![false; n as usize + 2];
+    let notes = || list.children().filter(|o| o.is(c"kind", c"note"));
+    for o in notes() {
+        let num = o.num(c"num");
+        if num > 0.0 && num <= n as f64 && num.floor() == num {
+            used[num as usize] = true;
+        }
+    }
+    let mut current = 1;
+    for o in notes() {
+        let mut num = o.num(c"num");
+        if num <= 0.0 || num.floor() != num {
+            num = next_free_number(&used, &mut current, n) as f64;
+        }
+        result.set_number(o.id(), num);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn note_numbers(p: *mut Json) -> *mut Json {
+    let result = node(OBJECT);
+    assign_numbers(
+        PlanRef::from_raw(p).field(c"annotations"),
+        PlanEdit::from_raw(result),
+    );
+    result
+}
+
+fn scheduled_note(o: PlanRef<'_>, schedule: PlanRef<'_>) -> bool {
+    let level = schedule.text(c"levelId");
+    let kind = schedule.text(c"type");
+    o.is(c"kind", c"note")
+        && (schedule.flag(c"allFloors") || level.is_empty() || o.is(c"levelId", level))
+        && (kind.is_empty() || kind == c"all" || o.is(c"type", kind))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn note_rows(
     p: *mut Json,
     schedule: *mut Json,
-    mut numbers: *mut Json,
+    numbers: *mut Json,
 ) -> *mut Json {
-    let own: *mut Json = (if !(numbers).is_null() {
-        null_mut::<Json>()
-    } else {
+    let own = if numbers.is_null() {
         note_numbers(p)
-    });
-    if (numbers).is_null() {
-        numbers = own;
-    }
-    let list: *mut Json = get(p, c"annotations".as_ptr().cast_mut());
-    let rows: *mut Json = node(ARRAY);
-    let mut budget: usize = (((32u32 * 1024u32) * 1024u32) as usize);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < count(list)) {
-            {
-                let o: *mut Json = at(list, i);
-                if ((!is(o, c"kind".as_ptr().cast_mut(), c"note".as_ptr().cast_mut())
-                    || ((!flag(schedule, c"allFloors".as_ptr().cast_mut())
-                        && (((*text(schedule, c"levelId".as_ptr().cast_mut())) as i32) != 0))
-                        && !is(
-                            o,
-                            c"levelId".as_ptr().cast_mut(),
-                            text(schedule, c"levelId".as_ptr().cast_mut()),
-                        )))
-                    || (((((*text(schedule, c"type".as_ptr().cast_mut())) as i32) != 0)
-                        && !is(
-                            schedule,
-                            c"type".as_ptr().cast_mut(),
-                            c"all".as_ptr().cast_mut(),
-                        ))
-                        && !is(
-                            o,
-                            c"type".as_ptr().cast_mut(),
-                            text(schedule, c"type".as_ptr().cast_mut()),
-                        )))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let expanded: *mut i8 = expand_text(
-                    p,
-                    text(o, c"levelId".as_ptr().cast_mut()),
-                    text(o, c"text".as_ptr().cast_mut()),
-                );
-                let bytes: usize = (strlen(expanded) + (128usize));
-                if (bytes > budget) {
-                    free((expanded as *mut c_void));
-                    break 'cycle1;
-                }
-                budget -= bytes;
-                let row: *mut Json = push(rows, node(OBJECT));
-                setnum(row, c"num".as_ptr().cast_mut(), num(numbers, id(o)));
-                setnum(row, c"index".as_ptr().cast_mut(), (i as f64));
-                setstr(row, c"id".as_ptr().cast_mut(), id(o));
-                setstr(
-                    row,
-                    c"type".as_ptr().cast_mut(),
-                    text(o, c"type".as_ptr().cast_mut()),
-                );
-                setstr(row, c"text".as_ptr().cast_mut(), expanded);
-                free((expanded as *mut c_void));
-            }
-            i += 1;
+    } else {
+        null_mut()
+    };
+    let numbers = PlanRef::from_raw(if numbers.is_null() { own } else { numbers });
+    let list = PlanRef::from_raw(p).field(c"annotations");
+    let schedule = PlanRef::from_raw(schedule);
+    let rows = node(ARRAY);
+    let mut result = PlanEdit::from_raw(rows);
+    let mut budget = 32usize * 1024 * 1024;
+    let mut out = Expansion {
+        text: Vec::new(),
+        tokens: 0,
+        macros: get(settings(p), c"textMacros".as_ptr().cast_mut()),
+    };
+    for (i, o) in list.children().enumerate() {
+        if !scheduled_note(o, schedule) {
+            continue;
         }
-    }
-    if (count(rows) > 1) {
-        qsort(
-            ((*rows).child as *mut c_void),
-            (count(rows) as usize),
-            size_of::<*mut Json>(),
-            (by_note as *mut c_void),
+        out.text.clear();
+        out.tokens = 0;
+        expand_part(
+            &mut out,
+            p,
+            o.text(c"levelId").as_ptr().cast_mut(),
+            o.text(c"text").to_bytes(),
+            0,
+        );
+        let Some(left) = budget.checked_sub(out.text.len() + 128) else {
+            break;
+        };
+        budget = left;
+        out.text.push(0);
+        let mut row = result.append_object();
+        row.set_number(c"num", numbers.num(o.id()));
+        row.set_number(c"index", i as f64);
+        row.set_text(c"id", o.id());
+        row.set_text(c"type", o.text(c"type"));
+        row.set_text(
+            c"text",
+            CStr::from_bytes_until_nul(&out.text).expect("appended terminator"),
         );
     }
+    result.sort_rows(|a, b| {
+        a.num(c"num")
+            .partial_cmp(&b.num(c"num"))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.num(c"index").total_cmp(&b.num(c"index")))
+    });
     drop(own);
-    return rows;
+    rows
 }
 
-fn macro_char(c: i8, first: bool) -> bool {
-    return (((((c as i32) == 95) || (((c as i32) >= 65) && ((c as i32) <= 90)))
-        || (((c as i32) >= 97) && ((c as i32) <= 122)))
-        || (!first && ((((c as i32) >= 48) && ((c as i32) <= 57)) || ((c as i32) == 46))));
+/// Borrow a NUL-terminated string as bytes, without the terminator.
+unsafe fn bytes_of<'a>(s: *const i8) -> &'a [u8] {
+    // SAFETY: callers pass a live NUL-terminated string that outlives the borrow.
+    CStr::from_ptr(s.cast()).to_bytes()
+}
+
+/// Copy bytes into a NUL-terminated block that the caller releases with `free`.
+unsafe fn c_copy(s: &[u8]) -> *mut i8 {
+    let out = resize(null_mut::<c_void>(), s.len() + 1) as *mut u8;
+    // SAFETY: resize never returns null and the block holds s.len() + 1 bytes.
+    core::ptr::copy_nonoverlapping(s.as_ptr(), out, s.len());
+    out.add(s.len()).write(0);
+    out.cast()
+}
+
+fn macro_char(c: u8, first: bool) -> bool {
+    c == b'_' || c.is_ascii_alphabetic() || (!first && (c.is_ascii_digit() || c == b'.'))
+}
+
+fn valid_macro_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.iter().enumerate().all(|(i, &c)| macro_char(c, i == 0))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn valid_macro(name: *mut i8) -> bool {
-    if ((name).is_null() || ((*name) == 0)) {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while ((*(name).offset(i as isize)) != 0) {
-            if ((i >= 255) || !macro_char((*(name).offset(i as isize)), (i == 0))) {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    return true;
+    !name.is_null() && valid_macro_name(bytes_of(name))
 }
 
-unsafe fn builtin_macro(p: *mut Json, level: *mut i8, name: *mut i8, buf: *mut i8) -> *mut i8 {
-    if (strcmp(name, c"degree".as_ptr().cast_mut()) == 0) {
-        return c"\xc2\xb0".as_ptr().cast_mut();
+unsafe fn builtin_macro(
+    p: *mut Json,
+    level: *mut i8,
+    name: &[u8],
+    buf: &mut [i8; 4096],
+) -> *mut i8 {
+    let symbol = match name {
+        b"degree" => Some(c"\xc2\xb0"),
+        b"plus_minus" => Some(c"\xc2\xb1"),
+        b"diameter" => Some(c"\xe2\x8c\x80"),
+        b"centerline" => Some(c"\xe2\x84\x84"),
+        b"squared" => Some(c"\xc2\xb2"),
+        _ => None,
+    };
+    if let Some(symbol) = symbol {
+        return symbol.as_ptr().cast_mut();
     }
-    if (strcmp(name, c"plus_minus".as_ptr().cast_mut()) == 0) {
-        return c"\xc2\xb1".as_ptr().cast_mut();
-    }
-    if (strcmp(name, c"diameter".as_ptr().cast_mut()) == 0) {
-        return c"\xe2\x8c\x80".as_ptr().cast_mut();
-    }
-    if (strcmp(name, c"centerline".as_ptr().cast_mut()) == 0) {
-        return c"\xe2\x84\x84".as_ptr().cast_mut();
-    }
-    if (strcmp(name, c"squared".as_ptr().cast_mut()) == 0) {
-        return c"\xc2\xb2".as_ptr().cast_mut();
-    }
-    if (strcmp(name, c"floor_name".as_ptr().cast_mut()) == 0) {
+    if name == b"floor_name" {
         return text(
             find_id(
                 get(p, c"levels".as_ptr().cast_mut()),
@@ -271,8 +229,10 @@ unsafe fn builtin_macro(p: *mut Json, level: *mut i8, name: *mut i8, buf: *mut i
             c"name".as_ptr().cast_mut(),
         );
     }
+    let buf: *mut i8 = buf.as_mut_ptr();
     let mut w: [u16; 1024] = [0; 1024];
-    if (strcmp(name, c"file".as_ptr().cast_mut()) == 0) {
+    let w_len = w.len() as i32;
+    if name == b"file" {
         let mut file: *mut u16 = wcsrchr(((&raw mut (app).path) as *mut u16), 92u16);
         file = (if !(file).is_null() {
             (file).offset((1isize))
@@ -290,56 +250,50 @@ unsafe fn builtin_macro(p: *mut Json, level: *mut i8, name: *mut i8, buf: *mut i
             null_mut::<i32>(),
         ) == 0)
         {
-            (*(buf).offset(0isize)) = (0 as i8);
+            (*buf) = (0 as i8);
         }
         return buf;
     }
-    if (strcmp(name, c"time".as_ptr().cast_mut()) == 0) {
-        GetTimeFormatEx(
-            null_mut::<u16>(),
-            (2u32),
-            null_mut::<_SYSTEMTIME>(),
-            null_mut::<u16>(),
-            ((&raw mut w) as *mut u16),
-            ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        );
-    } else if (((strcmp(name, c"date".as_ptr().cast_mut()) == 0)
-        || (strcmp(name, c"date.long".as_ptr().cast_mut()) == 0))
-        || (strcmp(name, c"date.short".as_ptr().cast_mut()) == 0))
-    {
-        let flags: u32 = ((if (strcmp(name, c"date.long".as_ptr().cast_mut()) == 0) {
-            2
-        } else {
-            1
-        }) as u32);
-        if (strcmp(name, c"date.short".as_ptr().cast_mut()) == 0) {
+    match name {
+        b"time" => {
+            GetTimeFormatEx(
+                null_mut::<u16>(),
+                (2u32),
+                null_mut::<_SYSTEMTIME>(),
+                null_mut::<u16>(),
+                w.as_mut_ptr(),
+                w_len,
+            );
+        }
+        b"date.short" => {
             GetDateFormatEx(
                 null_mut::<u16>(),
                 (0u32),
                 null_mut::<_SYSTEMTIME>(),
                 wide_ptr!("M/d/yy"),
-                ((&raw mut w) as *mut u16),
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                w.as_mut_ptr(),
+                w_len,
                 null_mut::<u16>(),
             );
-        } else {
+        }
+        b"date" | b"date.long" => {
+            let flags: u32 = if name == b"date.long" { 2 } else { 1 };
             GetDateFormatEx(
                 null_mut::<u16>(),
                 flags,
                 null_mut::<_SYSTEMTIME>(),
                 null_mut::<u16>(),
-                ((&raw mut w) as *mut u16),
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                w.as_mut_ptr(),
+                w_len,
                 null_mut::<u16>(),
             );
         }
-    } else {
-        return null_mut::<i8>();
+        _ => return null_mut::<i8>(),
     }
     if (WideCharToMultiByte(
         (65001u32),
         (0u32),
-        ((&raw mut w) as *mut u16),
+        w.as_mut_ptr(),
         (-1i32),
         buf,
         4096,
@@ -347,130 +301,92 @@ unsafe fn builtin_macro(p: *mut Json, level: *mut i8, name: *mut i8, buf: *mut i
         null_mut::<i32>(),
     ) == 0)
     {
-        (*(buf).offset(0isize)) = (0 as i8);
+        (*buf) = (0 as i8);
     }
     return buf;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// Most bytes one expanded note may hold.
+const EXPAND_LIMIT: usize = 4 * NOTE_MAX_TEXT as usize;
+/// Most macro references one expansion resolves; the rest is copied as typed.
+const EXPAND_TOKENS: i32 = 4096;
+
 struct Expansion {
-    pub s: *mut i8,
-    pub n: usize,
-    pub cap: usize,
-    pub tokens: i32,
-    pub macros: *mut Json,
-}
-unsafe fn append_text(out: *mut Expansion, s: *mut i8, mut n: usize) {
-    let limit: usize = ((4u32 * (NOTE_MAX_TEXT as u32)) as usize);
-    if (n > (limit - (*out).n)) {
-        n = (limit - (*out).n);
-        while ((n != 0) && (((((*(s).offset(n as isize)) as u8) as i32) & 192) == 128)) {
-            n -= 1;
-        }
-    }
-    let total: usize = ((n + (*out).n) + (1usize));
-    if (total > (*out).cap) {
-        let mut cap: usize = (if ((*out).cap != 0) {
-            (*out).cap
-        } else {
-            (64usize)
-        });
-        while (cap < total) {
-            cap *= (2usize);
-        }
-        (*out).s = (resize(((*out).s as *mut c_void), cap) as *mut i8);
-        (*out).cap = cap;
-    }
-    memcpy(
-        (((*out).s).offset(((*out).n as isize)) as *mut c_void),
-        (s as *mut c_void),
-        n,
-    );
-    (*out).n += n;
-    (*((*out).s).offset((*out).n as isize)) = (0 as i8);
+    text: Vec<u8>,
+    tokens: i32,
+    macros: *mut Json,
 }
 
-unsafe fn expand_part(
-    out: *mut Expansion,
-    p: *mut Json,
-    level: *mut i8,
-    mut s: *mut i8,
-    depth: i32,
-) {
-    let macros: *mut Json = (*out).macros;
-    'cycle1: while ((((*s) as i32) != 0) && ((*out).n < ((4u32 * (NOTE_MAX_TEXT as u32)) as usize)))
-    {
-        let from: *mut i8 = strchr(s, 37);
-        if ((from).is_null() || ((*out).tokens >= 4096)) {
-            append_text(out, s, strlen(s));
+/// Longest prefix of `s` that fits in `room` bytes without cutting a UTF-8 sequence.
+fn clip_utf8(s: &[u8], room: usize) -> &[u8] {
+    if s.len() <= room {
+        return s;
+    }
+    let mut n = room;
+    while n != 0 && s[n] & 0xC0 == 0x80 {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+/// Append `s`, stopping at the expansion limit.
+fn append_text(out: &mut Vec<u8>, s: &[u8]) {
+    let room = EXPAND_LIMIT.saturating_sub(out.len());
+    out.extend_from_slice(clip_utf8(s, room));
+}
+
+/// Length of the macro name after the `%` at `s[0]`, if a second `%` closes it.
+fn macro_token(s: &[u8]) -> Option<usize> {
+    let mut end = 1;
+    while end <= 255 && s.get(end).is_some_and(|&c| macro_char(c, end == 1)) {
+        end += 1;
+    }
+    (end != 1 && s.get(end) == Some(&b'%')).then_some(end - 1)
+}
+
+unsafe fn expand_part(out: &mut Expansion, p: *mut Json, level: *mut i8, mut s: &[u8], depth: i32) {
+    let macros: *mut Json = out.macros;
+    while !s.is_empty() && out.text.len() < EXPAND_LIMIT {
+        let from = s.iter().position(|&c| c == b'%');
+        let Some(from) = from.filter(|_| out.tokens < EXPAND_TOKENS) else {
+            append_text(&mut out.text, s);
             return;
-        }
-        append_text(out, s, ((from).offset_from(s) as usize));
-        let mut end: *mut i8 = (from).offset((1isize));
-        while (((end).offset_from(from) <= (255isize))
-            && ((macro_char((*end), (end == (from).offset((1isize)))) as i32) != 0))
-        {
-            end = (end).add(1);
-        }
-        if ((end == (from).offset((1isize))) || (((*end) as i32) != 37)) {
-            append_text(out, c"%".as_ptr().cast_mut(), (1usize));
-            s = (from).offset((1isize));
-            {
-                continue 'cycle1;
-            }
-        }
-        (*out).tokens += 1;
-        let mut name: [i8; 256] = [0; 256];
-        let mut buf: [i8; 4096] = [0; 4096];
-        let n: usize = (((end).offset_from(from) - (1isize)) as usize);
-        memcpy(
-            (((&raw mut name) as *mut i8) as *mut c_void),
-            ((from).offset((1isize)) as *mut c_void),
-            n,
-        );
-        (*((&raw mut name) as *mut i8).offset(n as isize)) = (0 as i8);
+        };
+        append_text(&mut out.text, &s[..from]);
+        let token = &s[from..];
+        let Some(n) = macro_token(token) else {
+            append_text(&mut out.text, b"%");
+            s = &token[1..];
+            continue;
+        };
+        out.tokens += 1;
+        let mut name = [0u8; 256];
+        name[..n].copy_from_slice(&token[1..=n]);
+        let name_ptr: *mut i8 = name.as_mut_ptr().cast();
         let mut custom: *mut Json = null_mut::<Json>();
-        {
-            let mut i: i32 = 0;
-            'cycle3: while (i < count(macros)) {
-                if is(
-                    at(macros, i),
-                    c"name".as_ptr().cast_mut(),
-                    ((&raw mut name) as *mut i8),
-                ) {
-                    custom = at(macros, i);
-                    break 'cycle3;
-                }
-                i += 1;
+        for i in 0..count(macros) {
+            if is(at(macros, i), c"name".as_ptr().cast_mut(), name_ptr) {
+                custom = at(macros, i);
+                break;
             }
         }
-        if (!(custom).is_null() && (depth < 4)) {
-            expand_part(
-                out,
-                p,
-                level,
-                text(custom, c"value".as_ptr().cast_mut()),
-                (depth + 1),
-            );
+        if !custom.is_null() && depth < 4 {
+            let value = bytes_of(text(custom, c"value".as_ptr().cast_mut()));
+            expand_part(out, p, level, value, depth + 1);
         } else {
-            let value: *mut i8 = (if !(custom).is_null() {
+            let mut buf: [i8; 4096] = [0; 4096];
+            let value: *mut i8 = if !custom.is_null() {
                 text(custom, c"value".as_ptr().cast_mut())
             } else {
-                builtin_macro(
-                    p,
-                    level,
-                    ((&raw mut name) as *mut i8),
-                    ((&raw mut buf) as *mut i8),
-                )
-            });
-            if !(value).is_null() {
-                append_text(out, value, strlen(value));
+                builtin_macro(p, level, &name[..n], &mut buf)
+            };
+            if !value.is_null() {
+                append_text(&mut out.text, bytes_of(value));
             } else {
-                append_text(out, from, (((end).offset_from(from) + (1isize)) as usize));
+                append_text(&mut out.text, &token[..n + 2]);
             }
         }
-        s = (end).offset((1isize));
+        s = &token[n + 2..];
     }
 }
 
@@ -481,25 +397,14 @@ pub unsafe extern "C" fn expand_with_macros(
     s: *mut i8,
     macros: *mut Json,
 ) -> *mut i8 {
-    let mut out: Expansion = Expansion {
-        macros: macros,
-        ..Default::default()
+    let mut out = Expansion {
+        text: Vec::new(),
+        tokens: 0,
+        macros,
     };
-    expand_part(
-        (&raw mut out),
-        p,
-        level,
-        (if !(s).is_null() {
-            s
-        } else {
-            c"".as_ptr().cast_mut()
-        }),
-        0,
-    );
-    if ((out).s).is_null() {
-        append_text((&raw mut out), c"".as_ptr().cast_mut(), (0usize));
-    }
-    return (out).s;
+    let source: &[u8] = if s.is_null() { &[] } else { bytes_of(s) };
+    expand_part(&mut out, p, level, source, 0);
+    c_copy(&out.text)
 }
 
 #[no_mangle]
@@ -512,80 +417,55 @@ pub unsafe extern "C" fn expand_text(p: *mut Json, level: *mut i8, s: *mut i8) -
     );
 }
 
+/// Plan collections a label can point at, in lookup order.
+const LABEL_SETS: [&CStr; 29] = [
+    c"walls",
+    c"objects",
+    c"openings",
+    c"roomTags",
+    c"cadShapes",
+    c"cadBlocks",
+    c"mepRuns",
+    c"stairs",
+    c"beams",
+    c"decks",
+    c"roofPlanes",
+    c"slabs",
+    c"piers",
+    c"fences",
+    c"countertops",
+    c"backsplashes",
+    c"cameras",
+    c"ceilingPlanes",
+    c"moldingPolylines",
+    c"dimensions",
+    c"terrainWalls",
+    c"siteFeatures",
+    c"gableLines",
+    c"propertyLines",
+    c"framingMembers",
+    c"framingLines",
+    c"skylights",
+    c"dormers",
+    c"cornerTrims",
+];
+
 #[no_mangle]
 pub unsafe extern "C" fn label_target(p: *mut Json, o: *mut Json) -> *mut Json {
     let ref_: *mut Json = get(o, c"target".as_ptr().cast_mut());
-    let mut sets: [*mut i8; 29] = [
-        c"walls".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-        c"openings".as_ptr().cast_mut(),
-        c"roomTags".as_ptr().cast_mut(),
-        c"cadShapes".as_ptr().cast_mut(),
-        c"cadBlocks".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-        c"piers".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-        c"countertops".as_ptr().cast_mut(),
-        c"backsplashes".as_ptr().cast_mut(),
-        c"cameras".as_ptr().cast_mut(),
-        c"ceilingPlanes".as_ptr().cast_mut(),
-        c"moldingPolylines".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"terrainWalls".as_ptr().cast_mut(),
-        c"siteFeatures".as_ptr().cast_mut(),
-        c"gableLines".as_ptr().cast_mut(),
-        c"propertyLines".as_ptr().cast_mut(),
-        c"framingMembers".as_ptr().cast_mut(),
-        c"framingLines".as_ptr().cast_mut(),
-        c"skylights".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-        c"cornerTrims".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 29]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                if ((((((*text(ref_, c"type".as_ptr().cast_mut())) as i32) != 0)
-                    && !is(
-                        ref_,
-                        c"type".as_ptr().cast_mut(),
-                        entity_type((*((&raw mut sets) as *mut *mut i8).offset(i as isize))),
-                    ))
-                    && !is(
-                        ref_,
-                        c"type".as_ptr().cast_mut(),
-                        (*((&raw mut sets) as *mut *mut i8).offset(i as isize)),
-                    ))
-                    && !((strcmp(
-                        (*((&raw mut sets) as *mut *mut i8).offset(i as isize)),
-                        c"mepRuns".as_ptr().cast_mut(),
-                    ) == 0)
-                        && ((is(
-                            ref_,
-                            c"type".as_ptr().cast_mut(),
-                            c"mepRun".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let item: *mut Json = find_id(
-                    get(p, (*((&raw mut sets) as *mut *mut i8).offset(i as isize))),
-                    id(ref_),
-                );
-                if !(item).is_null() {
-                    return item;
-                }
-            }
-            i += 1;
+    let kind: *mut i8 = c"type".as_ptr().cast_mut();
+    for set in LABEL_SETS {
+        let name: *mut i8 = set.as_ptr().cast_mut();
+        if *text(ref_, kind) != 0
+            && !is(ref_, kind, entity_type(name))
+            && !is(ref_, kind, name)
+            && !(set == c"mepRuns" && is(ref_, kind, c"mepRun".as_ptr().cast_mut()))
+        {
+            continue;
+        }
+        let item: *mut Json = find_id(get(p, name), id(ref_));
+        if !item.is_null() {
+            return item;
         }
     }
     return null_mut::<Json>();
@@ -634,7 +514,7 @@ pub unsafe extern "C" fn label_tip(p: *mut Json, o: *mut Json) -> V {
 #[no_mangle]
 pub unsafe extern "C" fn note_text(p: *mut Json, o: *mut Json) -> *mut i8 {
     let mut src: *mut i8 = text(o, c"text".as_ptr().cast_mut());
-    let mut label: [i8; 128] = [0; 128];
+    let label: String;
     if (((*src) == 0)
         && ((is(o, c"kind".as_ptr().cast_mut(), c"label".as_ptr().cast_mut()) as i32) != 0))
     {
@@ -658,16 +538,15 @@ pub unsafe extern "C" fn note_text(p: *mut Json, o: *mut Json) -> *mut i8 {
                 0.0f64,
                 100000.0f64,
             ) as i32);
-            snprintf(
-                ((&raw mut label) as *mut i8),
-                size_of::<[i8; 128]>(),
-                c"%d%d%d%d".as_ptr().cast_mut(),
-                (width / 12),
-                (width % 12),
-                (height / 12),
-                (height % 12),
+            // Feet and inches of width then height, such as 3068, with a terminator.
+            label = format!(
+                "{}{}{}{}\0",
+                width / 12,
+                width % 12,
+                height / 12,
+                height % 12
             );
-            src = ((&raw mut label) as *mut i8);
+            src = label.as_ptr().cast::<i8>().cast_mut();
         } else if (!(item).is_null()
             && ((is(
                 ref_,
@@ -716,124 +595,111 @@ pub unsafe extern "C" fn note_text(p: *mut Json, o: *mut Json) -> *mut i8 {
     return expand_text(p, text(o, c"levelId".as_ptr().cast_mut()), src);
 }
 
-unsafe fn wide_note(s: *mut i8) -> *mut u16 {
+/// Convert UTF-8 to UTF-16 without a terminator. Text that cannot be converted,
+/// or that is longer than four notes, comes back empty.
+unsafe fn wide_note(s: *mut i8) -> Vec<u16> {
     let mut n: i32 = MultiByteToWideChar((65001u32), (0u32), s, (-1i32), null_mut::<u16>(), 0);
-    if ((n <= 0) || (n > ((4 * NOTE_MAX_TEXT) + 1))) {
+    if n <= 0 || n > 4 * NOTE_MAX_TEXT + 1 {
         n = 1;
     }
-    let buf: *mut u16 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<u16>())) as *mut u16);
-    wide(buf, n, s);
-    return buf;
+    let mut buf = vec![0u16; n as usize];
+    wide(buf.as_mut_ptr(), n, s);
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    buf.truncate(len);
+    buf
 }
 
-unsafe fn note_wrap(b: *mut NoteBox, text0: *mut u16, limit: i32) {
-    let len: usize = wcslen(text0);
-    let capacity: usize = (if ((len + (2usize)) < (NOTE_MAX_LINES as usize)) {
-        (len + (2usize))
-    } else {
-        (NOTE_MAX_LINES as usize)
-    });
-    (*b).lines =
-        (resize(null_mut::<c_void>(), (capacity * size_of::<*mut u16>())) as *mut *mut u16);
-    (*b).content = (resize(
-        null_mut::<c_void>(),
-        (((len + capacity) + (2usize)) * size_of::<u16>()),
-    ) as *mut u16);
-    let mut out: *mut u16 = (*b).content;
-    let mut s: *mut u16 = text0;
+/// Split note text into display lines, each a (start, length) range of `text`.
+/// Hard breaks are CR, LF or CRLF. With a nonzero `limit`, longer lines break at
+/// the last space that fits (or mid-word when there is none), never inside a
+/// surrogate pair, and the spaces around the break are dropped.
+fn wrap_lines(
+    text: &[u16],
+    limit: usize,
+    max_lines: usize,
+    space: &dyn Fn(u16) -> bool,
+) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let mut s = 0;
     loop {
-        let mut end: *mut u16 = wcspbrk(s, wide_ptr!("\r\n"));
-        if (end).is_null() {
-            end = (text0).offset((len as isize));
-        }
+        let end = text[s..]
+            .iter()
+            .position(|&c| c == 13 || c == 10)
+            .map_or(text.len(), |i| s + i);
         loop {
-            {
-                let mut n: usize = ((end).offset_from(s) as usize);
-                let mut next: usize = n;
-                if ((limit > 0) && (n > (limit as usize))) {
-                    let mut k: usize = (limit as usize);
-                    while ((k > (0usize)) && (iswctype((*(s).offset(k as isize)), (8u16)) == 0)) {
-                        k -= 1;
-                    }
-                    if (k == 0) {
-                        k = (limit as usize);
-                    }
-                    if (((k != 0)
-                        && ((((*(s).offset((k - (1usize)) as isize)) as i32) >= 55296)
-                            && (((*(s).offset((k - (1usize)) as isize)) as i32) <= 56319)))
-                        && ((((*(s).offset(k as isize)) as i32) >= 56320)
-                            && (((*(s).offset(k as isize)) as i32) <= 57343)))
-                    {
-                        k = (if (k > (1usize)) {
-                            (k - (1usize))
-                        } else {
-                            (k + (1usize))
-                        });
-                    }
-                    n = {
-                        let value = k;
-                        next = value;
-                        value
-                    };
-                    while ((n != 0)
-                        && (iswctype((*(s).offset((n - (1usize)) as isize)), (8u16)) != 0))
-                    {
-                        n -= 1;
-                    }
-                    while (((s).offset((next as isize)) < end)
-                        && (iswctype((*(s).offset(next as isize)), (8u16)) != 0))
-                    {
-                        next += 1;
-                    }
+            let seg = &text[s..end];
+            let mut n = seg.len();
+            let mut next = n;
+            if limit > 0 && n > limit {
+                let mut k = limit;
+                while k > 0 && !space(seg[k]) {
+                    k -= 1;
                 }
-                (*((*b).lines).offset({
-                    let place = (&raw mut (*b).n);
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = out;
-                memcpy(
-                    (out as *mut c_void),
-                    (s as *mut c_void),
-                    (n * size_of::<u16>()),
-                );
-                (*(out).offset(n as isize)) = (0u16);
-                {
-                    let place = (&raw mut out);
-                    *place = (*place).offset(((n + (1usize)) as isize));
-                    *place
-                };
-                if (limit == 0) {
-                    (*b).width = fmax(
-                        (*b).width,
-                        (((((if (n != 0) { n } else { (1usize) }) as f64) * (*b).size) * 0.6f64)
-                            * (if (((*b).bold as i32) != 0) {
-                                1.05f64
-                            } else {
-                                1.0f64
-                            })),
-                    );
+                if k == 0 {
+                    k = limit;
                 }
-                if ((*b).n >= NOTE_MAX_LINES) {
-                    return;
+                if (0xD800..=0xDBFF).contains(&seg[k - 1]) && (0xDC00..=0xDFFF).contains(&seg[k]) {
+                    k = if k > 1 { k - 1 } else { k + 1 };
                 }
-                {
-                    let place = (&raw mut s);
-                    *place = (*place).offset((next as isize));
-                    *place
-                };
+                n = k;
+                next = k;
+                while n != 0 && space(seg[n - 1]) {
+                    n -= 1;
+                }
+                while next < seg.len() && space(seg[next]) {
+                    next += 1;
+                }
             }
-            if !(s < end) {
+            lines.push((s, n));
+            if lines.len() >= max_lines {
+                return lines;
+            }
+            s += next;
+            if s >= end {
                 break;
             }
         }
-        if ((*end) == 0) {
-            return;
+        if end == text.len() {
+            return lines;
         }
-        s = (end).offset((1isize));
-        if ((((*end) as i32) == (13u16 as i32)) && (((*s) as i32) == (10u16 as i32))) {
-            s = (s).add(1);
+        s = end + 1;
+        if text[end] == 13 && text.get(s) == Some(&10) {
+            s += 1;
+        }
+    }
+}
+
+unsafe fn note_wrap(b: &mut NoteBox, text0: &[u16], limit: i32) {
+    let len: usize = text0.len();
+    let capacity: usize = (len + 2).min(NOTE_MAX_LINES as usize);
+    let lines = wrap_lines(
+        text0,
+        usize::try_from(limit).unwrap_or(0),
+        NOTE_MAX_LINES as usize,
+        &|c| unsafe { iswctype(c, 8u16) != 0 },
+    );
+    b.lines = (resize(null_mut::<c_void>(), (capacity * size_of::<*mut u16>())) as *mut *mut u16);
+    b.content = (resize(
+        null_mut::<c_void>(),
+        (((len + capacity) + (2usize)) * size_of::<u16>()),
+    ) as *mut u16);
+    let mut out: *mut u16 = b.content;
+    // Every line but the last uses up a character, so there are at most len + 1.
+    for &(start, n) in lines.iter().take(capacity) {
+        let line = &text0[start..start + n];
+        // SAFETY: at most `capacity` lines are stored, and their text plus one
+        // terminator each fits in the len + capacity + 2 units of `content`.
+        *b.lines.add(b.n as usize) = out;
+        b.n += 1;
+        core::ptr::copy_nonoverlapping(line.as_ptr(), out, n);
+        out.add(n).write(0);
+        out = out.add(n + 1);
+        if limit == 0 {
+            b.width = fmax(
+                b.width,
+                (((if n != 0 { n } else { 1 }) as f64) * b.size * 0.6f64)
+                    * (if b.bold { 1.05f64 } else { 1.0f64 }),
+            );
         }
     }
 }
@@ -893,10 +759,9 @@ pub unsafe extern "C" fn note_box(p: *mut Json, o: *mut Json) -> NoteBox {
         0
     });
     let src: *mut i8 = note_text(p, o);
-    let w: *mut u16 = wide_note(src);
+    let w = wide_note(src);
     free((src as *mut c_void));
-    note_wrap((&raw mut b), w, limit);
-    free((w as *mut c_void));
+    note_wrap(&mut b, &w, limit);
     (b).height = ((((b).n as f64) * (b).size) * 1.2f64);
     (b).left = (if ((is(
         o,
@@ -949,33 +814,51 @@ pub unsafe extern "C" fn note_leader(b: *mut NoteBox, toward: V) -> V {
     });
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// Budget charged for each queued change, on top of its text.
+const CHANGE_BYTES: usize = 3 * size_of::<usize>();
+/// Total bytes of replacement text one search may queue.
+const SEARCH_BUDGET: usize = 32 * 1024 * 1024;
+
 struct TextChange {
-    pub o: *mut Json,
-    pub key: *mut i8,
-    pub text0: *mut i8,
+    o: *mut Json,
+    key: *mut i8,
+    text0: CString,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
 struct NoteSearch {
-    pub query: *mut u16,
-    pub replacement: *mut u16,
-    pub qn: i32,
-    pub rn: i32,
-    pub match_case: bool,
-    pub whole: bool,
-    pub replace: bool,
-    pub items: *mut TextChange,
-    pub budget: usize,
-    pub count: i32,
-    pub capacity: i32,
-    pub found: i32,
-    pub failed: bool,
-    pub results: *mut PlanTextResults,
-    pub owner: *mut Json,
-    pub group: *mut i8,
+    query: Vec<u16>,
+    replacement: Vec<u16>,
+    match_case: bool,
+    whole: bool,
+    replace: bool,
+    items: Vec<TextChange>,
+    budget: usize,
+    found: i32,
+    failed: bool,
+    results: *mut PlanTextResults,
+    owner: *mut Json,
+    group: *mut i8,
 }
+
+impl NoteSearch {
+    fn new(query: Vec<u16>, replacement: Vec<u16>) -> Self {
+        Self {
+            query,
+            replacement,
+            match_case: false,
+            whole: false,
+            replace: false,
+            items: Vec::new(),
+            budget: SEARCH_BUDGET,
+            found: 0,
+            failed: false,
+            results: null_mut(),
+            owner: null_mut(),
+            group: null_mut(),
+        }
+    }
+}
+
 unsafe fn word(mut c: u16) -> bool {
     let mut type_: u16 = (0u16);
     return (((c as i32) == (95u16 as i32))
@@ -983,180 +866,186 @@ unsafe fn word(mut c: u16) -> bool {
             && (((type_ as i32) & (256 | 4)) != 0)));
 }
 
-unsafe fn replace_field(f: *mut NoteSearch, o: *mut Json, key: *mut i8) -> bool {
-    let original: *mut i8 = text(o, key);
-    if (((*original) == 0) || (((*f).failed as i32) != 0)) {
-        return false;
+/// First place `query` occurs in `src`, comparing UTF-16 units exactly.
+fn find_units(src: &[u16], query: &[u16]) -> Option<usize> {
+    if query.is_empty() {
+        return None;
     }
-    let src: *mut u16 = wide_note(original);
-    let n: usize = wcslen(src);
-    let mut pos: usize = (0usize);
-    let mut taken: usize = (0usize);
-    let mut len: usize = (0usize);
-    if (((n == 0) && (((*original) as i32) != 0)) && (((*f).replace as i32) != 0)) {
-        (*f).failed = true;
-        free((src as *mut c_void));
-        return false;
-    }
-    let mut out: *mut u16 = null_mut::<u16>();
-    let mut hit: bool = false;
-    let before: i32 = (*f).found;
-    let matched: usize = ((*f).qn as usize);
-    'cycle1: while ((pos + matched) <= n) {
-        let k: i32 = FindStringOrdinal(
-            (4194304u32),
-            (src).offset((pos as isize)),
-            ((n - pos) as i32),
-            (*f).query,
-            (*f).qn,
-            (!(*f).match_case as i32),
-        );
-        if (k < 0) {
-            break 'cycle1;
-        }
-        pos += (k as usize);
-        if ((((*f).whole as i32) != 0)
-            && (((pos != 0) && ((word((*(src).offset((pos - (1usize)) as isize))) as i32) != 0))
-                || ((word((*(src).offset((pos + matched) as isize))) as i32) != 0)))
-        {
-            pos += 1;
-            {
-                continue 'cycle1;
-            }
-        }
-        hit = true;
-        (*f).found += 1;
-        if (*f).replace {
-            if ((((len + pos) - taken) + ((*f).rn as usize)) > (NOTE_MAX_TEXT as usize)) {
-                (*f).failed = true;
-                break 'cycle1;
-            }
-            if (out).is_null() {
-                out = (resize(
-                    null_mut::<c_void>(),
-                    (((NOTE_MAX_TEXT as usize) + (1usize)) * size_of::<u16>()),
-                ) as *mut u16);
-            }
-            memcpy(
-                ((out).offset((len as isize)) as *mut c_void),
-                ((src).offset((taken as isize)) as *mut c_void),
-                ((pos - taken) * size_of::<u16>()),
-            );
-            len += (pos - taken);
-            memcpy(
-                ((out).offset((len as isize)) as *mut c_void),
-                ((*f).replacement as *mut c_void),
-                (((*f).rn as usize) * size_of::<u16>()),
-            );
-            len += ((*f).rn as usize);
-        }
-        pos += matched;
-        taken = pos;
-    }
-    if (!(out).is_null() && !(*f).failed) {
-        if (((len + n) - taken) > (NOTE_MAX_TEXT as usize)) {
-            (*f).failed = true;
-        } else {
-            memcpy(
-                ((out).offset((len as isize)) as *mut c_void),
-                ((src).offset((taken as isize)) as *mut c_void),
-                (((n - taken) + (1usize)) * size_of::<u16>()),
-            );
-            let bytes: i32 = WideCharToMultiByte(
-                (65001u32),
-                (128u32),
-                out,
-                (-1i32),
-                null_mut::<i8>(),
-                0,
-                null_mut::<i8>(),
-                null_mut::<i32>(),
-            );
-            if ((bytes == 0) || ((*f).budget < ((bytes as usize) + size_of::<TextChange>()))) {
-                (*f).failed = true;
-            } else {
-                (*f).budget -= ((bytes as usize) + size_of::<TextChange>());
-                let value: *mut i8 = (resize(null_mut::<c_void>(), (bytes as usize)) as *mut i8);
-                WideCharToMultiByte(
-                    (65001u32),
-                    (128u32),
-                    out,
-                    (-1i32),
-                    value,
-                    bytes,
-                    null_mut::<i8>(),
-                    null_mut::<i32>(),
-                );
-                if ((*f).count >= (*f).capacity) {
-                    (*f).capacity = (if ((*f).capacity != 0) {
-                        ((*f).capacity * 2)
-                    } else {
-                        64
-                    });
-                    (*f).items = (resize(
-                        ((*f).items as *mut c_void),
-                        (((*f).capacity as usize) * size_of::<TextChange>()),
-                    ) as *mut TextChange);
-                }
-                (*((*f).items).offset({
-                    let place = (&raw mut (*f).count);
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = TextChange {
-                    o: o,
-                    key: key,
-                    text0: value,
-                };
-            }
-        }
-    }
-    free((out as *mut c_void));
-    free((src as *mut c_void));
-    if (((hit as i32) != 0) && !((*f).results).is_null()) {
-        let index: i32 = {
-            let place = (&raw mut (*(*f).results).fields);
-            let old = *place;
-            *place += 1;
-            old
-        };
-        if (index < ((size_of::<[PlanTextMatch; 200]>() / size_of::<PlanTextMatch>()) as i32)) {
-            (*((&raw mut (*(*f).results).entries) as *mut PlanTextMatch).offset(index as isize)) =
-                PlanTextMatch {
-                    item: (*f).owner,
-                    group: (*f).group,
-                    field: key,
-                    value: original,
-                    occurrences: ((*f).found - before),
-                };
-        }
-    }
-    return hit;
+    src.windows(query.len()).position(|w| w == query)
 }
 
-unsafe fn finish_replacements(f: *mut NoteSearch) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while (i < (*f).count) {
-            {
-                let t: *mut TextChange = ((*f).items).offset((i as isize));
-                if !(*f).failed {
-                    setstr((*t).o, (*t).key, (*t).text0);
-                }
-                free(((*t).text0 as *mut c_void));
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// What one pass over a text field found.
+struct FieldScan {
+    hits: i32,
+    failed: bool,
+    /// The rewritten text, when at least one match was replaced and it fits.
+    text: Option<Vec<u16>>,
+}
+
+/// Count the matches of a `query_len`-unit query in `src` and, given a
+/// replacement, build the rewritten text of at most `max` units. `find` returns
+/// the offset of the next match in the slice it is given, and `word` says
+/// whether a unit is part of a word (it sees 0 past the end of the text).
+fn scan_field(
+    src: &[u16],
+    query_len: usize,
+    replacement: Option<&[u16]>,
+    whole: bool,
+    max: usize,
+    find: &mut dyn FnMut(&[u16]) -> Option<usize>,
+    word: &dyn Fn(u16) -> bool,
+) -> FieldScan {
+    let n = src.len();
+    let mut scan = FieldScan {
+        hits: 0,
+        failed: false,
+        text: None,
+    };
+    let mut out: Option<Vec<u16>> = None;
+    let mut pos = 0;
+    let mut taken = 0;
+    while pos + query_len <= n {
+        let Some(k) = find(&src[pos..]) else {
+            break;
+        };
+        pos += k;
+        let after = src.get(pos + query_len).copied().unwrap_or(0);
+        if whole && ((pos != 0 && word(src[pos - 1])) || word(after)) {
+            pos += 1;
+            continue;
+        }
+        scan.hits += 1;
+        if let Some(replacement) = replacement {
+            let len = out.as_ref().map_or(0, Vec::len);
+            if len + pos - taken + replacement.len() > max {
+                scan.failed = true;
+                break;
             }
-            i += 1;
+            let out = out.get_or_insert_with(Vec::new);
+            out.extend_from_slice(&src[taken..pos]);
+            out.extend_from_slice(replacement);
+        }
+        pos += query_len;
+        taken = pos;
+    }
+    if let Some(mut out) = out.filter(|_| !scan.failed) {
+        if out.len() + n - taken > max {
+            scan.failed = true;
+        } else {
+            out.extend_from_slice(&src[taken..]);
+            scan.text = Some(out);
         }
     }
-    free(((*f).query as *mut c_void));
-    free(((*f).replacement as *mut c_void));
-    free(((*f).items as *mut c_void));
-    return (if (((*f).failed as i32) != 0) {
-        (-1i32)
-    } else {
-        (*f).found
-    });
+    scan
 }
+
+unsafe fn replace_field(f: &mut NoteSearch, o: *mut Json, key: *mut i8) -> bool {
+    let original: *mut i8 = text(o, key);
+    if *original == 0 || f.failed {
+        return false;
+    }
+    let src = wide_note(original);
+    if src.is_empty() && f.replace {
+        f.failed = true;
+        return false;
+    }
+    let scan = {
+        let query = f.query.as_slice();
+        let match_case = f.match_case;
+        let mut find = |rest: &[u16]| {
+            if match_case {
+                return find_units(rest, query);
+            }
+            // SAFETY: both pointers cover the lengths passed and are only read.
+            let k = unsafe {
+                FindStringOrdinal(
+                    (4194304u32),
+                    rest.as_ptr().cast_mut(),
+                    rest.len() as i32,
+                    query.as_ptr().cast_mut(),
+                    query.len() as i32,
+                    1,
+                )
+            };
+            usize::try_from(k).ok()
+        };
+        scan_field(
+            &src,
+            query.len(),
+            f.replace.then_some(f.replacement.as_slice()),
+            f.whole,
+            NOTE_MAX_TEXT as usize,
+            &mut find,
+            &|c| unsafe { word(c) },
+        )
+    };
+    f.found += scan.hits;
+    f.failed |= scan.failed;
+    if let Some(out) = scan.text {
+        // Unpaired surrogates cannot be stored as UTF-8, so they fail the change.
+        let value = String::from_utf16(&out)
+            .ok()
+            .and_then(|s| CString::new(s).ok());
+        match value {
+            Some(value) if f.budget >= value.as_bytes_with_nul().len() + CHANGE_BYTES => {
+                f.budget -= value.as_bytes_with_nul().len() + CHANGE_BYTES;
+                f.items.push(TextChange {
+                    o,
+                    key,
+                    text0: value,
+                });
+            }
+            _ => f.failed = true,
+        }
+    }
+    let hit = scan.hits > 0;
+    if hit && !f.results.is_null() {
+        // SAFETY: find_plan_text receives a valid results block from its caller.
+        let results = &mut *f.results;
+        let index = results.fields;
+        results.fields += 1;
+        let entry = usize::try_from(index)
+            .ok()
+            .and_then(|i| results.entries.get_mut(i));
+        if let Some(entry) = entry {
+            *entry = PlanTextMatch {
+                item: f.owner,
+                group: f.group,
+                field: key,
+                value: original,
+                occurrences: scan.hits,
+            };
+        }
+    }
+    hit
+}
+
+/// Apply the queued changes, unless anything failed. Returns the match count, or -1.
+unsafe fn finish_replacements(f: NoteSearch) -> i32 {
+    if f.failed {
+        return -1;
+    }
+    for change in &f.items {
+        setstr(change.o, change.key, change.text0.as_ptr().cast_mut());
+    }
+    f.found
+}
+
+/// The `%name%` form a macro takes inside text.
+fn macro_reference(name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(name.len() + 2);
+    out.push(b'%');
+    out.extend_from_slice(name);
+    out.push(b'%');
+    out
+}
+
+/// Fields of an annotation that may hold macro references.
+const MACRO_FIELDS: [&CStr; 4] = [c"text", c"lower", c"tag", c"title"];
 
 #[no_mangle]
 pub unsafe extern "C" fn rename_macro(
@@ -1168,116 +1057,72 @@ pub unsafe extern "C" fn rename_macro(
     if (!valid_macro(old_name) || !valid_macro(new_name)) {
         return false;
     }
-    if (strcmp(old_name, new_name) == 0) {
+    let (old, new) = (bytes_of(old_name), bytes_of(new_name));
+    if old == new {
         return true;
     }
-    let mut from: [i8; 260] = [0; 260];
-    let mut to: [i8; 260] = [0; 260];
-    snprintf(
-        ((&raw mut from) as *mut i8),
-        size_of::<[i8; 260]>(),
-        c"%%%s%%".as_ptr().cast_mut(),
-        old_name,
+    // Valid macro names are ASCII, so each byte is one UTF-16 unit.
+    let from = macro_reference(old);
+    let to = macro_reference(new);
+    let mut f = NoteSearch::new(
+        from.iter().map(|&c| u16::from(c)).collect(),
+        to.iter().map(|&c| u16::from(c)).collect(),
     );
-    snprintf(
-        ((&raw mut to) as *mut i8),
-        size_of::<[i8; 260]>(),
-        c"%%%s%%".as_ptr().cast_mut(),
-        new_name,
-    );
-    let mut f: NoteSearch = NoteSearch {
-        query: wide_note(((&raw mut from) as *mut i8)),
-        replacement: wide_note(((&raw mut to) as *mut i8)),
-        match_case: true,
-        replace: true,
-        budget: (((32u32 * 1024u32) * 1024u32) as usize),
-        ..Default::default()
-    };
-    (f).qn = (wcslen((f).query) as i32);
-    (f).rn = (wcslen((f).replacement) as i32);
-    let mut keys: [*mut i8; 4] = [
-        c"text".as_ptr().cast_mut(),
-        c"lower".as_ptr().cast_mut(),
-        c"tag".as_ptr().cast_mut(),
-        c"title".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < count(annotations)) {
-            {
-                let o: *mut Json = at(annotations, i);
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                        if !(strstr(
-                            text(o, (*((&raw mut keys) as *mut *mut i8).offset(j as isize))),
-                            ((&raw mut from) as *mut i8),
-                        ))
-                        .is_null()
-                        {
-                            replace_field(
-                                (&raw mut f),
-                                o,
-                                (*((&raw mut keys) as *mut *mut i8).offset(j as isize)),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
+    f.match_case = true;
+    f.replace = true;
+    for i in 0..count(annotations) {
+        let o: *mut Json = at(annotations, i);
+        for key in MACRO_FIELDS {
+            let key: *mut i8 = key.as_ptr().cast_mut();
+            if contains_bytes(bytes_of(text(o, key)), &from) {
+                replace_field(&mut f, o, key);
             }
-            i += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while (i < count(macros)) {
-            if !(strstr(
-                text(at(macros, i), c"value".as_ptr().cast_mut()),
-                ((&raw mut from) as *mut i8),
-            ))
-            .is_null()
-            {
-                replace_field((&raw mut f), at(macros, i), c"value".as_ptr().cast_mut());
-            }
-            i += 1;
+    let value: *mut i8 = c"value".as_ptr().cast_mut();
+    for i in 0..count(macros) {
+        if contains_bytes(bytes_of(text(at(macros, i), value)), &from) {
+            replace_field(&mut f, at(macros, i), value);
         }
     }
-    return (finish_replacements((&raw mut f)) >= 0);
+    return (finish_replacements(f) >= 0);
 }
 
-unsafe fn searched_object_group(group: *mut i8) -> bool {
-    static mut skip: [*mut i8; 15] = [
-        c"levels".as_ptr().cast_mut(),
-        c"layerSets".as_ptr().cast_mut(),
-        c"userLayers".as_ptr().cast_mut(),
-        c"textures".as_ptr().cast_mut(),
-        c"wallTypes".as_ptr().cast_mut(),
-        c"roomTypes".as_ptr().cast_mut(),
-        c"renderBackdrops".as_ptr().cast_mut(),
-        c"layoutImages".as_ptr().cast_mut(),
-        c"cadImports".as_ptr().cast_mut(),
-        c"cadData".as_ptr().cast_mut(),
-        c"framingOverview".as_ptr().cast_mut(),
-        c"layerLocks".as_ptr().cast_mut(),
-        c"rendering".as_ptr().cast_mut(),
-        c"renderViews".as_ptr().cast_mut(),
-        c"layers3d".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
-            if (strcmp(
-                group,
-                (*((&raw mut skip) as *mut *mut i8).offset(i as isize)),
-            ) == 0)
-            {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    return true;
+/// Plan collections whose names and labels are never searched.
+const UNSEARCHED_GROUPS: [&[u8]; 15] = [
+    b"levels",
+    b"layerSets",
+    b"userLayers",
+    b"textures",
+    b"wallTypes",
+    b"roomTypes",
+    b"renderBackdrops",
+    b"layoutImages",
+    b"cadImports",
+    b"cadData",
+    b"framingOverview",
+    b"layerLocks",
+    b"rendering",
+    b"renderViews",
+    b"layers3d",
+];
+
+fn searched_object_group(group: &[u8]) -> bool {
+    !UNSEARCHED_GROUPS.contains(&group)
 }
+
+/// Text fields searched on every object when names are included.
+const NAME_FIELDS: [&CStr; 9] = [
+    c"text",
+    c"label",
+    c"name",
+    c"title",
+    c"note",
+    c"notes",
+    c"caption",
+    c"description",
+    c"comment",
+];
 
 unsafe fn scan_plan_text(
     p: *mut Json,
@@ -1287,268 +1132,102 @@ unsafe fn scan_plan_text(
     select_hits: bool,
     results: *mut PlanTextResults,
 ) -> i32 {
-    if ((*text(params, c"find".as_ptr().cast_mut())) == 0) {
+    let find: *mut i8 = text(params, c"find".as_ptr().cast_mut());
+    if *find == 0 {
         return 0;
     }
-    let mut f: NoteSearch = NoteSearch {
-        query: wide_note(text(params, c"find".as_ptr().cast_mut())),
-        replacement: wide_note(text(params, c"repl".as_ptr().cast_mut())),
-        match_case: flag(params, c"matchCase".as_ptr().cast_mut()),
-        whole: flag(params, c"whole".as_ptr().cast_mut()),
-        replace: replace,
-        budget: (((32u32 * 1024u32) * 1024u32) as usize),
-        results: results,
-        ..Default::default()
-    };
-    (f).qn = (wcslen((f).query) as i32);
-    (f).rn = (wcslen((f).replacement) as i32);
-    if (((f).qn == 0)
-        || ((((replace as i32) != 0) && ((f).rn == 0))
-            && (((*text(params, c"repl".as_ptr().cast_mut())) as i32) != 0)))
-    {
-        free(((f).query as *mut c_void));
-        free(((f).replacement as *mut c_void));
-        return (if ((f).qn == 0) { 0 } else { (-1i32) });
+    let repl: *mut i8 = text(params, c"repl".as_ptr().cast_mut());
+    let mut f = NoteSearch::new(wide_note(find), wide_note(repl));
+    f.match_case = flag(params, c"matchCase".as_ptr().cast_mut());
+    f.whole = flag(params, c"whole".as_ptr().cast_mut());
+    f.replace = replace;
+    f.results = results;
+    if f.query.is_empty() {
+        return 0;
+    }
+    if replace && f.replacement.is_empty() && *repl != 0 {
+        return -1;
     }
     if select_hits {
         select_one(null_mut::<Json>());
     }
     let names: bool = flag(params, c"names".as_ptr().cast_mut());
-    let mut fields: [*mut i8; 9] = [
-        c"text".as_ptr().cast_mut(),
-        c"label".as_ptr().cast_mut(),
-        c"name".as_ptr().cast_mut(),
-        c"title".as_ptr().cast_mut(),
-        c"note".as_ptr().cast_mut(),
-        c"notes".as_ptr().cast_mut(),
-        c"caption".as_ptr().cast_mut(),
-        c"description".as_ptr().cast_mut(),
-        c"comment".as_ptr().cast_mut(),
-    ];
-    {
-        let mut index: i32 = 0;
-        'cycle1: while (index < count(p)) {
-            {
-                let list: *mut Json = at(p, index);
-                if (((*list).kind != ARRAY) || ((*list).key).is_null()) {
-                    {
-                        index += 1;
-                        continue 'cycle1;
-                    }
+    let kind: *mut i8 = c"kind".as_ptr().cast_mut();
+    let level_key: *mut i8 = c"levelId".as_ptr().cast_mut();
+    'groups: for index in 0..count(p) {
+        let list: *mut Json = at(p, index);
+        if (*list).kind != ARRAY || (*list).key.is_null() {
+            continue;
+        }
+        let group: *mut i8 = (*list).key;
+        let group_name = bytes_of(group);
+        let dims: bool = group_name == b"dimensions";
+        let notes: bool = group_name == b"annotations";
+        if !dims && !notes && (!names || !searched_object_group(group_name)) {
+            continue;
+        }
+        let drawn: bool = select_hits && entity_collection(group) && group_name != b"cadBlockDefs";
+        f.group = group;
+        for i in 0..count(list) {
+            let o: *mut Json = at(list, i);
+            if o.is_null() || (*o).kind != OBJECT || (!notes && !dims && *id(o) == 0) {
+                continue;
+            }
+            let global: bool =
+                *text(o, level_key) == 0 || is(o, kind, c"north".as_ptr().cast_mut());
+            if !level.is_null() && !global && !is(o, level_key, level) {
+                continue;
+            }
+            f.owner = o;
+            let mut hit: bool = false;
+            if names {
+                for field in NAME_FIELDS {
+                    hit |= replace_field(&mut f, o, field.as_ptr().cast_mut());
                 }
-                let group: *mut i8 = (*list).key;
-                let dims: bool = (strcmp(group, c"dimensions".as_ptr().cast_mut()) == 0);
-                let notes: bool = (strcmp(group, c"annotations".as_ptr().cast_mut()) == 0);
-                if ((!dims && !notes) && (!names || !searched_object_group(group))) {
-                    {
-                        index += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let drawn: bool = ((((select_hits as i32) != 0)
-                    && ((entity_collection(group) as i32) != 0))
-                    && !(strcmp(group, c"cadBlockDefs".as_ptr().cast_mut()) == 0));
-                (f).group = group;
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while (i < count(list)) {
-                        {
-                            let o: *mut Json = at(list, i);
-                            if (((o).is_null() || ((*o).kind != OBJECT))
-                                || ((!notes && !dims) && ((*id(o)) == 0)))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let global: bool = (((*text(o, c"levelId".as_ptr().cast_mut())) == 0)
-                                || ((is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"north".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0));
-                            if ((!(level).is_null() && !global)
-                                && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            (f).owner = o;
-                            let mut hit: bool = false;
-                            if names {
-                                {
-                                    let mut j: i32 = 0;
-                                    while (j
-                                        < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>())
-                                            as i32))
-                                    {
-                                        {
-                                            let place = (&raw mut hit);
-                                            *place = ((((*place) as i32)
-                                                | (replace_field(
-                                                    (&raw mut f),
-                                                    o,
-                                                    (*((&raw mut fields) as *mut *mut i8)
-                                                        .offset(j as isize)),
-                                                )
-                                                    as i32))
-                                                != 0);
-                                            *place
-                                        };
-                                        j += 1;
-                                    }
-                                }
-                            } else if notes {
-                                hit = replace_field((&raw mut f), o, c"text".as_ptr().cast_mut());
-                                if is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"note-schedule".as_ptr().cast_mut(),
-                                ) {
-                                    {
-                                        let place = (&raw mut hit);
-                                        *place = ((((*place) as i32)
-                                            | (replace_field(
-                                                (&raw mut f),
-                                                o,
-                                                c"title".as_ptr().cast_mut(),
-                                            )
-                                                as i32))
-                                            != 0);
-                                        *place
-                                    };
-                                }
-                            }
-                            if dims {
-                                {
-                                    let place = (&raw mut hit);
-                                    *place = ((((*place) as i32)
-                                        | (replace_field(
-                                            (&raw mut f),
-                                            o,
-                                            c"textOverride".as_ptr().cast_mut(),
-                                        ) as i32))
-                                        != 0);
-                                    *place
-                                };
-                                let exts: *mut Json = get(o, c"exts".as_ptr().cast_mut());
-                                {
-                                    let mut j: i32 = 0;
-                                    while (j < count(exts)) {
-                                        {
-                                            let seg: *mut Json =
-                                                get(at(exts, j), c"seg".as_ptr().cast_mut());
-                                            {
-                                                let place = (&raw mut hit);
-                                                *place = ((((*place) as i32)
-                                                    | (replace_field(
-                                                        (&raw mut f),
-                                                        seg,
-                                                        c"lead".as_ptr().cast_mut(),
-                                                    )
-                                                        as i32))
-                                                    != 0);
-                                                *place
-                                            };
-                                            {
-                                                let place = (&raw mut hit);
-                                                *place = ((((*place) as i32)
-                                                    | (replace_field(
-                                                        (&raw mut f),
-                                                        seg,
-                                                        c"trail".as_ptr().cast_mut(),
-                                                    )
-                                                        as i32))
-                                                    != 0);
-                                                *place
-                                            };
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            } else if notes {
-                                if (((is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"callout".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0)
-                                    || ((is(
-                                        o,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"marker".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0))
-                                {
-                                    {
-                                        let place = (&raw mut hit);
-                                        *place = ((((*place) as i32)
-                                            | (replace_field(
-                                                (&raw mut f),
-                                                o,
-                                                c"lower".as_ptr().cast_mut(),
-                                            )
-                                                as i32))
-                                            != 0);
-                                        *place
-                                    };
-                                } else if is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"cloud".as_ptr().cast_mut(),
-                                ) {
-                                    {
-                                        let place = (&raw mut hit);
-                                        *place = ((((*place) as i32)
-                                            | (replace_field(
-                                                (&raw mut f),
-                                                o,
-                                                c"tag".as_ptr().cast_mut(),
-                                            )
-                                                as i32))
-                                            != 0);
-                                        *place
-                                    };
-                                }
-                            }
-                            if ((((((hit as i32) != 0) && ((drawn as i32) != 0))
-                                && (((global as i32) != 0) || ((here(o) as i32) != 0)))
-                                && ((app).others_count
-                                    < ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>())
-                                        as i32)))
-                                && !item_locked(o))
-                            {
-                                if ((app).sel).is_null() {
-                                    select_one(o);
-                                } else {
-                                    (*((&raw mut (app).others) as *mut *mut Json).offset({
-                                        let place = (&raw mut (app).others_count);
-                                        let old = *place;
-                                        *place += 1;
-                                        old
-                                    }
-                                        as isize)) = o;
-                                }
-                            }
-                            if (f).failed {
-                                break 'cycle2;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if (f).failed {
-                    break 'cycle1;
+            } else if notes {
+                hit = replace_field(&mut f, o, c"text".as_ptr().cast_mut());
+                if is(o, kind, c"note-schedule".as_ptr().cast_mut()) {
+                    hit |= replace_field(&mut f, o, c"title".as_ptr().cast_mut());
                 }
             }
-            index += 1;
+            if dims {
+                hit |= replace_field(&mut f, o, c"textOverride".as_ptr().cast_mut());
+                let exts: *mut Json = get(o, c"exts".as_ptr().cast_mut());
+                for j in 0..count(exts) {
+                    let seg: *mut Json = get(at(exts, j), c"seg".as_ptr().cast_mut());
+                    hit |= replace_field(&mut f, seg, c"lead".as_ptr().cast_mut());
+                    hit |= replace_field(&mut f, seg, c"trail".as_ptr().cast_mut());
+                }
+            } else if notes {
+                if is(o, kind, c"callout".as_ptr().cast_mut())
+                    || is(o, kind, c"marker".as_ptr().cast_mut())
+                {
+                    hit |= replace_field(&mut f, o, c"lower".as_ptr().cast_mut());
+                } else if is(o, kind, c"cloud".as_ptr().cast_mut()) {
+                    hit |= replace_field(&mut f, o, c"tag".as_ptr().cast_mut());
+                }
+            }
+            if hit
+                && drawn
+                && (global || here(o))
+                && (app).others_count
+                    < ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32)
+                && !item_locked(o)
+            {
+                if ((app).sel).is_null() {
+                    select_one(o);
+                } else {
+                    (*((&raw mut (app).others) as *mut *mut Json)
+                        .offset((app).others_count as isize)) = o;
+                    (app).others_count += 1;
+                }
+            }
+            if f.failed {
+                break 'groups;
+            }
         }
     }
-    return finish_replacements((&raw mut f));
+    return finish_replacements(f);
 }
 
 #[no_mangle]
@@ -1901,4 +1580,193 @@ pub unsafe extern "C" fn note_example(
     target: *mut Json,
 ) -> *mut Json {
     return make_annotation(cmd, a, b, pts, target, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn units(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    fn wrapped(text: &str, limit: usize, max_lines: usize) -> Vec<String> {
+        let text = units(text);
+        wrap_lines(&text, limit, max_lines, &|c| c == 32)
+            .into_iter()
+            .map(|(start, n)| String::from_utf16(&text[start..start + n]).unwrap())
+            .collect()
+    }
+
+    fn scanned(
+        src: &str,
+        query: &str,
+        replacement: Option<&str>,
+        whole: bool,
+        max: usize,
+    ) -> FieldScan {
+        let (src, query) = (units(src), units(query));
+        let replacement = replacement.map(units);
+        scan_field(
+            &src,
+            query.len(),
+            replacement.as_deref(),
+            whole,
+            max,
+            &mut |rest| find_units(rest, &query),
+            &|c| c == 95 || u8::try_from(c).is_ok_and(|c| c.is_ascii_alphanumeric()),
+        )
+    }
+
+    fn rewritten(scan: &FieldScan) -> Option<String> {
+        scan.text.as_ref().map(|t| String::from_utf16(t).unwrap())
+    }
+
+    #[test]
+    fn macro_names_follow_identifier_rules() {
+        assert!(valid_macro_name(b"date.long"));
+        assert!(valid_macro_name(b"_a1"));
+        assert!(valid_macro_name(&[b'a'; 255]));
+        for bad in [&b""[..], b"1st", b".x", b"a b", b"a%", &[b'a'; 256]] {
+            assert!(!valid_macro_name(bad));
+        }
+    }
+
+    #[test]
+    fn macro_token_needs_a_name_and_a_closing_percent() {
+        assert_eq!(macro_token(b"%date%rest"), Some(4));
+        assert_eq!(macro_token(b"%date.long%"), Some(9));
+        for bad in [&b"%%"[..], b"%date", b"%1a%", b"% a%", b"%"] {
+            assert_eq!(macro_token(bad), None);
+        }
+        let mut long = vec![b'a'; 257];
+        long[0] = b'%';
+        long[256] = b'%';
+        assert_eq!(macro_token(&long), Some(255));
+        long.insert(1, b'a');
+        assert_eq!(macro_token(&long), None);
+    }
+
+    #[test]
+    fn expansion_stops_at_the_limit_on_a_character_boundary() {
+        let text = "a\u{b0}b".as_bytes();
+        assert_eq!(clip_utf8(text, 4), text);
+        assert_eq!(clip_utf8(text, 3), "a\u{b0}".as_bytes());
+        assert_eq!(clip_utf8(text, 2), b"a");
+        assert_eq!(clip_utf8(text, 0), b"");
+        let mut out = vec![b'x'; EXPAND_LIMIT - 1];
+        append_text(&mut out, "\u{b0}".as_bytes());
+        assert_eq!(out.len(), EXPAND_LIMIT - 1);
+        append_text(&mut out, b"ab");
+        assert_eq!(out.len(), EXPAND_LIMIT);
+        assert_eq!(out.last(), Some(&b'a'));
+        append_text(&mut out, b"c");
+        assert_eq!(out.len(), EXPAND_LIMIT);
+    }
+
+    #[test]
+    fn hard_breaks_split_lines() {
+        assert_eq!(
+            wrapped("one\r\ntwo\n\nthree\r", 0, 99),
+            ["one", "two", "", "three", ""]
+        );
+        assert_eq!(wrapped("", 0, 99), [""]);
+        assert_eq!(wrapped("a\nb\nc\nd", 0, 2), ["a", "b"]);
+    }
+
+    #[test]
+    fn long_lines_wrap_at_spaces_or_mid_word() {
+        assert_eq!(
+            wrapped("alpha beta gamma", 8, 99),
+            ["alpha", "beta", "gamma"]
+        );
+        assert_eq!(wrapped("alpha   beta", 6, 99), ["alpha", "beta"]);
+        assert_eq!(wrapped("abcdefghij", 4, 99), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrapped("abcdefghij", 4, 2), ["abcd", "efgh"]);
+    }
+
+    #[test]
+    fn wrapping_keeps_surrogate_pairs_whole() {
+        assert_eq!(wrapped("ab\u{1F600}cd", 3, 99), ["ab", "\u{1F600}c", "d"]);
+        assert_eq!(wrapped("\u{1F600}x", 1, 99), ["\u{1F600}", "x"]);
+    }
+
+    #[test]
+    fn matches_are_counted_and_replaced() {
+        let found = scanned("cat concat cat", "cat", None, false, 100);
+        assert_eq!(
+            (found.hits, found.failed, rewritten(&found)),
+            (3, false, None)
+        );
+        let all = scanned("cat concat cat", "cat", Some("lion"), false, 100);
+        assert_eq!(all.hits, 3);
+        assert_eq!(rewritten(&all).as_deref(), Some("lion conlion lion"));
+        let whole = scanned("cat concat cat_ cat", "cat", Some(""), true, 100);
+        assert_eq!(whole.hits, 2);
+        assert_eq!(rewritten(&whole).as_deref(), Some(" concat cat_ "));
+        let none = scanned("dog", "cat", Some("lion"), false, 100);
+        assert_eq!((none.hits, none.failed, rewritten(&none)), (0, false, None));
+    }
+
+    #[test]
+    fn replacements_over_the_limit_fail() {
+        let fits = scanned("aXa", "X", Some("YYY"), false, 5);
+        assert_eq!(rewritten(&fits).as_deref(), Some("aYYYa"));
+        let tail = scanned("aXa", "X", Some("YYYY"), false, 5);
+        assert_eq!((tail.hits, tail.failed, rewritten(&tail)), (1, true, None));
+        let early = scanned("aXaXa", "X", Some("YYYY"), false, 4);
+        assert_eq!(
+            (early.hits, early.failed, rewritten(&early)),
+            (1, true, None)
+        );
+    }
+
+    #[test]
+    fn plain_searches_compare_exactly() {
+        assert_eq!(find_units(&units("abcabc"), &units("ca")), Some(2));
+        assert_eq!(find_units(&units("abc"), &units("C")), None);
+        assert_eq!(find_units(&units("ab"), &units("abc")), None);
+        assert_eq!(find_units(&units("abc"), &[]), None);
+        assert_eq!(macro_reference(b"date"), b"%date%");
+        assert!(contains_bytes(b"at %date% here", b"%date%"));
+        assert!(!contains_bytes(b"at %dates% here", b"%date%"));
+        assert!(searched_object_group(b"walls"));
+        assert!(!searched_object_group(b"layerLocks"));
+    }
+
+    #[test]
+    fn free_numbers_skip_the_used_ones() {
+        let used = [false, true, true, false, false];
+        let mut current = 1;
+        assert_eq!(next_free_number(&used, &mut current, 3), 3);
+        assert_eq!(next_free_number(&used, &mut current, 3), 4);
+        assert_eq!(next_free_number(&used, &mut current, 3), 5);
+    }
+
+    #[test]
+    fn schedule_filters_floors_preserves_ties_and_expands_separate_notes() {
+        let src = br#"{
+            "filter":{"levelId":"up","type":"detail"},
+            "annotations":[
+                {"kind":"note","id":"d","num":4,"text":"First","levelId":"up","type":"detail"},
+                {"kind":"note","id":"a","text":"Auto","levelId":"up","type":"detail"},
+                {"kind":"note","id":"b","num":4,"text":"B","levelId":"up","type":"detail"},
+                {"kind":"note","id":"c","num":3,"text":"Lower","levelId":"down","type":"detail"},
+                {"kind":"note","id":"e","text":"Other","levelId":"up","type":"other"}
+            ]
+        }"#;
+        // SAFETY: both trees are private to this test and freed after their last use.
+        unsafe {
+            let plan = parse(src.as_ptr().cast_mut().cast(), src.len());
+            let rows = note_rows(plan, get(plan, c"filter".as_ptr().cast_mut()), null_mut());
+            let list = PlanRef::from_raw(rows);
+            assert_eq!(list.count(), 3);
+            assert_eq!(list.at(0).num(c"num"), 1.0);
+            assert_eq!(list.at(0).text(c"text"), c"Auto");
+            assert_eq!(list.at(1).text(c"text"), c"First");
+            assert_eq!(list.at(2).text(c"text"), c"B");
+            crate::drop(rows);
+            crate::drop(plan);
+        }
+    }
 }

@@ -1,1398 +1,950 @@
 use crate::*;
-unsafe fn rail_style(owner: *mut Json) -> *mut i8 {
-    let mut s: *mut i8 = text(owner, c"railStyle".as_ptr().cast_mut());
-    if (*s) == 0 {
-        s = text(
-            get(owner, c"railing".as_ptr().cast_mut()),
-            c"style".as_ptr().cast_mut(),
-        );
-    }
-    if (*s) == 0 {
-        s = text(owner, c"railingStyle".as_ptr().cast_mut());
-    }
-    return if (*s as i32) != 0 {
-        s
+use std::ffi::{CStr, CString};
+
+/* Most rail breaks one edge considers. */
+const SPAN_LIMIT: usize = 256;
+/* Most runs one list holds. */
+const RUN_LIMIT: i32 = 8192;
+
+/// # Safety
+/// `p` must be null or point to `n` live values that stay unchanged for `'a`.
+unsafe fn borrowed<'a, T>(p: *const T, n: i32) -> &'a [T] {
+    if p.is_null() || n <= 0 {
+        &[]
     } else {
-        c"balusters".as_ptr().cast_mut()
-    };
+        std::slice::from_raw_parts(p, n as usize)
+    }
+}
+
+fn rail_style(owner: PlanRef<'_>) -> &CStr {
+    [
+        owner.text(c"railStyle"),
+        owner.field(c"railing").text(c"style"),
+        owner.text(c"railingStyle"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or(c"balusters")
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rail_post_width(o: *mut Json) -> f64 {
-    let o = PlanRef::from_raw(o);
+    post_width(PlanRef::from_raw(o))
+}
 
-    let base: f64 = if (o.is(c"kind", c"railing") as i32) != 0 {
-        clamp(o.number(c"thickness", 3.5f64), 2.5f64, 5.5f64)
+fn post_width(o: PlanRef<'_>) -> f64 {
+    let base = if o.is(c"kind", c"railing") {
+        clamp(o.number(c"thickness", 3.5), 2.5, 5.5)
+    } else if o.is(c"type", c"spiral") {
+        2.0
     } else {
-        (if (o.is(c"type", c"spiral") as i32) != 0 {
-            2.0f64
-        } else {
-            3.5f64
-        })
+        3.5
     };
-    return clamp(o.number(c"newelWidth", base), 0.5f64, 24.0f64);
+    clamp(o.number(c"newelWidth", base), 0.5, 24.0)
 }
 
-unsafe extern "C" fn run_order(lhs: *mut c_void, rhs: *mut c_void) -> i32 {
-    let a: f64 = (*(lhs as *mut Range1)).lo;
-    let b: f64 = (*(rhs as *mut Range1)).lo;
-    return (((a > b) as i32) - ((a < b) as i32));
-}
-
-unsafe fn merge_spans(q: *mut Range1, n: i32) -> i32 {
-    qsort(
-        q as *mut c_void,
-        n as usize,
-        size_of::<Range1>(),
-        run_order as *mut c_void,
-    );
-    let mut m: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                if (m != 0
-                    && (*q.offset(i as isize)).lo <= (*q.offset((m - 1) as isize)).hi + 0.5f64)
-                {
-                    (*q.offset((m - 1) as isize)).hi =
-                        fmax((*q.offset((m - 1) as isize)).hi, (*q.offset(i as isize)).hi);
-                } else {
-                    (*q.offset({
-                        let old = m;
-                        m += 1;
-                        old
-                    } as isize)) = *q.offset(i as isize);
-                }
-            }
-            i += 1;
+/* Sort the spans and join those within half an inch of each other. */
+fn merge_spans(spans: &mut Vec<Range1>) {
+    spans.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+    spans.dedup_by(|next, last| {
+        let joined = next.lo <= last.hi + 0.5;
+        if joined {
+            last.hi = fmax(last.hi, next.hi);
         }
-    }
-    return m;
+        joined
+    });
 }
 
-unsafe fn covers(a: V, b: V, x: V, y: V, reach: f64, padding: f64, out: *mut Range1) -> bool {
-    let u: V = unit(sub(b, a));
-    if fabs(cross(unit(sub(y, x)), u)) > 0.05f64
+/* The part of edge ab that the parallel segment xy covers. */
+fn covers(a: V, b: V, x: V, y: V, reach: f64, padding: f64) -> Option<Range1> {
+    let u = unit(sub(b, a));
+    if fabs(cross(unit(sub(y, x)), u)) > 0.05
         || fabs(cross(sub(x, a), u)) > reach
         || fabs(cross(sub(y, a), u)) > reach
     {
-        return false;
+        return None;
     }
-    let s: f64 = dot(sub(x, a), u);
-    let t: f64 = dot(sub(y, a), u);
-    (*out) = Range1 {
-        lo: fmax(0.0f64, fmin(s, t) - padding),
+    let s = dot(sub(x, a), u);
+    let t = dot(sub(y, a), u);
+    let span = Range1 {
+        lo: fmax(0.0, fmin(s, t) - padding),
         hi: fmin(dist(a, b), fmax(s, t) + padding),
     };
-    return (*out).hi - (*out).lo > 0.01f64;
+    (span.hi - span.lo > 0.01).then_some(span)
 }
 
-unsafe fn guarding_wall(w: *mut Json, level: *mut i8) -> bool {
-    return (is(w, c"levelId".as_ptr().cast_mut(), level) as i32) != 0
-        && num(w, c"thickness".as_ptr().cast_mut()) >= 2.5f64
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        );
+fn guarding_wall(w: PlanRef<'_>, level: &CStr) -> bool {
+    w.is(c"levelId", level)
+        && w.num(c"thickness") >= 2.5
+        && !w.is(c"kind", c"divider")
+        && !w.is(c"kind", c"slab-footing")
 }
 
-unsafe fn wall_covers(
-    p: *mut Json,
-    level: *mut i8,
-    a: V,
-    b: V,
-    cuts: *mut Range1,
-    cap: i32,
-    outward: V,
-) -> i32 {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    let dir: V = unit(sub(b, a));
-    let well: bool = length(outward) < 1e-06f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
+/* Parts of ab already guarded by a wall. A well edge has no outward side. */
+fn wall_covers(walls: PlanRef<'_>, level: &CStr, a: V, b: V, outward: Option<V>) -> Vec<Range1> {
+    let dir = unit(sub(b, a));
+    walls
+        .children()
+        .filter(|w| guarding_wall(*w, level))
+        .filter_map(|w| {
+            let h = w.num(c"thickness") * 0.5;
+            let x = w.point(c"a");
+            let y = w.point(c"b");
+            let Some(outward) = outward else {
+                return covers(a, b, x, y, h + 2.0, h);
+            };
+            if dist(x, y) < 1e-06
+                || fabs(cross(unit(sub(y, x)), dir)) > 0.02
+                || fabs(dot(sub(x, a), outward) - h) > 2.0
             {
-                let w: *mut Json = at(walls, i);
-                if !guarding_wall(w, level) || n >= cap {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let h: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-                if well {
-                    if covers(
-                        a,
-                        b,
-                        pt(w, c"a".as_ptr().cast_mut()),
-                        pt(w, c"b".as_ptr().cast_mut()),
-                        h + 2.0f64,
-                        h,
-                        cuts.offset(n as isize),
-                    ) {
-                        n += 1;
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: V = pt(w, c"a".as_ptr().cast_mut());
-                let y: V = pt(w, c"b".as_ptr().cast_mut());
-                if dist(x, y) < 1e-06f64
-                    || fabs(cross(unit(sub(y, x)), dir)) > 0.02f64
-                    || fabs(dot(sub(x, a), outward) - h) > 2.0f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let u: f64 = dot(sub(x, a), dir);
-                let v0: f64 = dot(sub(y, a), dir);
-                let r: Range1 = Range1 {
-                    lo: fmax(0.0f64, fmin(u, v0)),
-                    hi: fmin(dist(a, b), fmax(u, v0)),
-                };
-                if r.hi - r.lo > 0.5f64 {
-                    (*cuts.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = r;
-                }
+                return None;
             }
-            i += 1;
-        }
-    }
-    return n;
+            let s = dot(sub(x, a), dir);
+            let t = dot(sub(y, a), dir);
+            let span = Range1 {
+                lo: fmax(0.0, fmin(s, t)),
+                hi: fmin(dist(a, b), fmax(s, t)),
+            };
+            (span.hi - span.lo > 0.5).then_some(span)
+        })
+        .take(SPAN_LIMIT)
+        .collect()
 }
 
-#[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct Arrival {
-    pub a: V,
-    pub b: V,
-    pub height: f64,
+    a: V,
+    b: V,
+    height: f64,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/* Most exits one spiral stair offers, leaving room for its bottom. */
+const EXIT_LIMIT: usize = 11;
+/* Where people step on and off one stair. The bottom is always last. */
 struct Doors {
-    pub e: [Arrival; 12],
-    pub n: i32,
-    pub center: V,
-    pub size: f64,
-    pub rotation: f64,
+    e: Vec<Arrival>,
+    center: V,
+    size: f64,
+    rotation: f64,
 }
-unsafe extern "C" fn spiral_exits(ctx: *mut c_void, t: *mut Tread) {
-    let doors: *mut Doors = ctx as *mut Doors;
-    if !(*t).landing {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < (*t).count
-            && (*doors).n < ((size_of::<[Arrival; 12]>() / size_of::<Arrival>()) as i32) - 1)
-        {
-            {
-                let a: V = *(*t).points.offset(i as isize);
-                let b: V = *(*t).points.offset(((i + 1) % (*t).count) as isize);
-                let u: V = rotate(sub(a, (*doors).center), -(*doors).rotation);
-                let v0: V = rotate(sub(b, (*doors).center), -(*doors).rotation);
-                if (fabs(u.x - v0.x) < 1e-06f64 && fabs(fabs(u.x) - (*doors).size) < 1e-06f64)
-                    || (fabs(u.y - v0.y) < 1e-06f64 && fabs(fabs(u.y) - (*doors).size) < 1e-06f64)
-                {
-                    (*doors).e[{
-                        let old = (*doors).n;
-                        (*doors).n += 1;
-                        old
-                    } as usize] = Arrival {
-                        a: a,
-                        b: b,
-                        height: (*t).top,
-                    };
-                }
+impl Doors {
+    /* Sides of a spiral's landing that lie on its square well. */
+    fn add_exits(&mut self, points: &[V], height: f64) {
+        let size = self.size;
+        let on_side = |s: f64, t: f64| fabs(s - t) < 1e-06 && fabs(fabs(s) - size) < 1e-06;
+        for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+            if self.e.len() >= EXIT_LIMIT {
+                break;
             }
-            i += 1;
+            let x = rotate(sub(a, self.center), -self.rotation);
+            let y = rotate(sub(b, self.center), -self.rotation);
+            if on_side(x.x, y.x) || on_side(x.y, y.y) {
+                self.e.push(Arrival { a, b, height });
+            }
         }
     }
 }
+unsafe extern "C" fn spiral_exits(ctx: *mut c_void, t: *mut Tread) {
+    // SAFETY: `passages` lends its doors, and the layout lends the tread.
+    let (doors, t) = (&mut *(ctx as *mut Doors), &*t);
+    if t.landing {
+        doors.add_exits(borrowed(t.points, t.count), t.top);
+    }
+}
 
-unsafe fn passages(p: *mut Json, o: *mut Json) -> Doors {
-    let spiral: bool = is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"spiral".as_ptr().cast_mut(),
-    );
-    let mut d: Doors = Doors {
-        center: xy(o),
+unsafe fn passages(p: *mut Json, o: *mut Json) -> Vec<Arrival> {
+    let stair = PlanRef::from_raw(o);
+    let spiral = stair.is(c"type", c"spiral");
+    let mut d = Doors {
+        e: Vec::new(),
+        center: stair.xy(),
         size: spiral_well_half(o),
-        rotation: num(o, c"rotation".as_ptr().cast_mut()),
-        ..Default::default()
+        rotation: stair.num(c"rotation"),
     };
-    let mut l: StairLayout = stair_layout(
-        p,
-        o,
-        (if (spiral as i32) != 0 {
-            Some(spiral_exits)
-        } else {
-            None
-        }),
-        &raw mut d as *mut c_void,
-    );
+    let visitor: Option<TreadVisitor> = if spiral { Some(spiral_exits) } else { None };
+    let l = stair_layout(p, o, visitor, (&raw mut d).cast());
     if !spiral {
-        d.e[{
-            let old = d.n;
-            d.n += 1;
-            old
-        } as usize] = Arrival {
+        d.e.push(Arrival {
             a: l.top[0],
             b: l.top[1],
             height: l.base + l.rise,
-        };
+        });
     }
-    d.e[{
-        let old = d.n;
-        d.n += 1;
-        old
-    } as usize] = Arrival {
+    d.e.push(Arrival {
         a: l.bottom[0],
         b: l.bottom[1],
         height: l.base,
-    };
-    return d;
+    });
+    d.e
 }
 
-unsafe fn arrival_cuts(
-    p: *mut Json,
+/* Arrivals of every stair in the plan. Guards open for all of them, railings
+only for stairs that ask for it. */
+unsafe fn plan_arrivals(p: *mut Json, guards: bool) -> Vec<Arrival> {
+    let stairs = get(p, c"stairs".as_ptr().cast_mut());
+    let mut all = Vec::new();
+    for i in 0..count(stairs) {
+        let o = at(stairs, i);
+        let stair = PlanRef::from_raw(o);
+        if !stair.is(c"type", c"landing") && (guards || stair.option(c"railOpenings", true)) {
+            all.extend(passages(p, o));
+        }
+    }
+    all
+}
+
+/* Parts of ab at height z that the arrivals open. */
+fn arrival_cuts<'a>(
+    doors: &'a [Arrival],
     a: V,
     b: V,
     z: f64,
     reach: f64,
     pad: f64,
-    cuts: *mut Range1,
-    cap: i32,
-    guards: bool,
-) -> i32 {
-    let mut n: i32 = 0;
-    let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(stairs) {
-            {
-                let o: *mut Json = at(stairs, i);
-                if (is(
-                    o,
-                    c"type".as_ptr().cast_mut(),
-                    c"landing".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (!guards && !option(o, c"railOpenings".as_ptr().cast_mut(), true))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut d: Doors = passages(p, o);
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < d.n && n < cap {
-                        {
-                            let door: Arrival = d.e[k as usize];
-                            if fabs(door.height - z) > 1.5f64 {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if (covers(a, b, door.a, door.b, reach, pad, cuts.offset(n as isize))
-                                as i32)
-                                != 0
-                                && ((guards as i32) != 0
-                                    || (*cuts.offset(n as isize)).hi
-                                        - (*cuts.offset(n as isize)).lo
-                                        >= 6.0f64)
-                            {
-                                n += 1;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+) -> impl Iterator<Item = Range1> + 'a {
+    doors
+        .iter()
+        .filter(move |door| !(fabs(door.height - z) > 1.5))
+        .filter_map(move |door| covers(a, b, door.a, door.b, reach, pad))
+}
+
+/* Gaps of at least six inches that the arrivals leave in a railing. */
+fn railing_gaps(doors: &[Arrival], w: PlanRef<'_>, z: f64, cap: usize) -> Vec<Range1> {
+    let reach = w.num(c"thickness") * 0.5 + 3.0;
+    let mut gaps = arrival_cuts(doors, w.point(c"a"), w.point(c"b"), z, reach, 0.0)
+        .filter(|span| span.hi - span.lo >= 6.0)
+        .take(cap)
+        .collect();
+    merge_spans(&mut gaps);
+    gaps
+}
+
+unsafe fn plan_gaps(p: *mut Json, w: *mut Json, cap: usize) -> Vec<Range1> {
+    let wall = PlanRef::from_raw(w);
+    let levels = PlanRef::from_raw(p).field(c"levels");
+    let level = levels.find_id(wall.text(c"levelId"));
+    if level.is_null() || length(wall.direction()) < 6.0 {
+        return Vec::new();
     }
-    return n;
+    let doors = plan_arrivals(p, false);
+    railing_gaps(&doors, wall, level.num(c"elevation"), cap)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rail_gaps(p: *mut Json, w: *mut Json, out: *mut Range1, cap: i32) -> i32 {
-    let level: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(w, c"levelId".as_ptr().cast_mut()),
-    );
-    if level.is_null() || out.is_null() || cap <= 0 || length(vec(w)) < 6.0f64 {
+    if out.is_null() || cap <= 0 {
         return 0;
     }
-    let n: i32 = arrival_cuts(
-        p,
-        pt(w, c"a".as_ptr().cast_mut()),
-        pt(w, c"b".as_ptr().cast_mut()),
-        num(level, c"elevation".as_ptr().cast_mut()),
-        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 3.0f64,
-        0.0f64,
-        out,
-        cap,
-        false,
-    );
-    return merge_spans(out, n);
+    let gaps = plan_gaps(p, w, cap as usize);
+    // SAFETY: the caller's array holds `cap` spans and there are no more here.
+    std::ptr::copy_nonoverlapping(gaps.as_ptr(), out, gaps.len());
+    gaps.len() as i32
+}
+
+/* Drop a newel that an earlier run of the same owner already has, then count
+the posts and pickets. `runs` are the runs listed so far. */
+fn finish_run(runs: &[RailRun], mut r: RailRun, owner: PlanRef<'_>, style: &CStr) -> RailRun {
+    let len = dist(r.a, r.b);
+    let spacing = owner.number(c"newelSpacing", 72.0);
+    let pitch = clamp(owner.number(c"balusterSpacing", 4.0), 1.0, 72.0);
+    if r.wall || !owner.option(c"newels", true) {
+        r.start = false;
+        r.end = false;
+    }
+    if r.start || r.end {
+        let meets = |q: V, z: f64| dist(q, r.a) < 0.01 && fabs(z - r.za) < 0.01;
+        let shared = runs
+            .iter()
+            .rev()
+            .take_while(|t| t.owner == r.owner)
+            .any(|t| (t.end && meets(t.b, t.zb)) || (t.start && meets(t.a, t.za)));
+        r.start &= !shared;
+        r.posts = if spacing > 0.0 && r.step < 0.001 {
+            clamp(ceil(len / spacing - 1e-09) - 1.0, 0.0, 1024.0) as i32
+        } else {
+            0
+        };
+    }
+    if !r.wall && (style == c"balusters" || style == c"metal") {
+        r.pickets = if r.step > 0.001 {
+            let treads = fabs(r.zb - r.za) / r.step;
+            let each = owner.number(c"balustersPerTread", 2.0);
+            clamp(round(treads * each), 1.0, 4096.0) as i32
+        } else {
+            clamp(ceil(len / pitch - 1e-09) - 1.0, 0.0, 4096.0) as i32
+        };
+    }
+    r
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn rail_add(list: *mut RailList, mut r: RailRun) {
-    let len: f64 = dist(r.a, r.b);
-    if len < 0.05f64 || (*list).n >= 8192 {
+    let list = &mut *list;
+    if dist(r.a, r.b) < 0.05 || list.n >= RUN_LIMIT {
         return;
     }
-    if (*list).n == (*list).cap {
-        (*list).cap = if (*list).cap != 0 {
-            ((*list).cap * 2)
-        } else {
-            16
-        };
-        (*list).runs = (resize(
-            (*list).runs as *mut c_void,
-            (size_of::<RailRun>() * ((*list).cap as usize)),
-        ) as *mut RailRun);
-    }
+    let owner = PlanRef::from_raw(r.owner);
     if r.style.is_null() {
-        r.style = rail_style(r.owner);
+        r.style = rail_style(owner).as_ptr().cast_mut();
     }
-    let spacing: f64 = number(r.owner, c"newelSpacing".as_ptr().cast_mut(), 72.0f64);
-    let pitch: f64 = clamp(
-        number(r.owner, c"balusterSpacing".as_ptr().cast_mut(), 4.0f64),
-        1.0f64,
-        72.0f64,
-    );
-    if (r.wall as i32) != 0 || !option(r.owner, c"newels".as_ptr().cast_mut(), true) {
-        r.start = {
-            let value = false;
-            r.end = value;
-            value
-        };
+    let style = CStr::from_ptr(r.style);
+    let r = finish_run(borrowed(list.runs, list.n), r, owner, style);
+    if list.n == list.cap {
+        // Callers release the array with `free`, so it grows in CRT memory.
+        list.cap = if list.cap != 0 { list.cap * 2 } else { 16 };
+        let bytes = size_of::<RailRun>() * list.cap as usize;
+        list.runs = resize(list.runs.cast(), bytes).cast();
     }
-    if (r.start as i32) != 0 || (r.end as i32) != 0 {
-        if r.start {
-            {
-                let mut i: i32 = (*list).n - 1;
-                'cycle1: while i >= 0 {
-                    {
-                        let t: RailRun = *(*list).runs.offset(i as isize);
-                        if t.owner != r.owner {
-                            break 'cycle1;
-                        }
-                        if (((t.end as i32) != 0
-                            && dist(t.b, r.a) < 0.01f64
-                            && fabs(t.zb - r.za) < 0.01f64)
-                            || ((t.start as i32) != 0
-                                && dist(t.a, r.a) < 0.01f64
-                                && fabs(t.za - r.za) < 0.01f64))
-                        {
-                            r.start = false;
-                            break 'cycle1;
-                        }
-                    }
-                    i -= 1;
-                }
-            }
-        }
-        r.posts = (if spacing > 0.0f64 && r.step < 0.001f64 {
-            (clamp(ceil(len / spacing - 1e-09f64) - 1.0f64, 0.0f64, 1024.0f64) as i32)
-        } else {
-            0
-        });
-    }
-    if !r.wall
-        && (strcmp(r.style, c"balusters".as_ptr().cast_mut()) == 0
-            || strcmp(r.style, c"metal".as_ptr().cast_mut()) == 0)
-    {
-        if r.step > 0.001f64 {
-            r.pickets = clamp(
-                round(
-                    (fabs(r.zb - r.za) / r.step)
-                        * number(r.owner, c"balustersPerTread".as_ptr().cast_mut(), 2.0f64),
-                ),
-                1.0f64,
-                4096.0f64,
-            ) as i32;
-        } else {
-            r.pickets = clamp(ceil(len / pitch - 1e-09f64) - 1.0f64, 0.0f64, 4096.0f64) as i32;
-        }
-    }
-    (*(*list).runs.offset({
-        let old = (*list).n;
-        (*list).n += 1;
-        old
-    } as isize)) = r;
+    list.runs.add(list.n as usize).write(r);
+    list.n += 1;
 }
 
-unsafe fn rails_below(p: *mut Json, index: i32, openings: bool, rails: *mut RailList) {
-    let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
-    let lower: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), index - 1);
+/* A rail of the flight below, with how far its owner moves it off the edge. */
+struct LowerRail {
+    run: RailRun,
+    offset: f64,
+}
+
+unsafe fn rails_below(p: *mut Json, index: i32, openings: bool) -> Vec<LowerRail> {
+    let stairs = get(p, c"stairs".as_ptr().cast_mut());
+    let lower = PlanRef::from_raw(p).field(c"levels").at(index - 1);
     if lower.is_null() {
-        return;
+        return Vec::new();
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(stairs) {
-            {
-                let s: *mut Json = at(stairs, i);
-                if is(
-                    s,
-                    c"type".as_ptr().cast_mut(),
-                    c"landing".as_ptr().cast_mut(),
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (if (openings as i32) != 0 {
-                    (through_floor(p, s, index) as i32)
-                } else {
-                    (is(s, c"levelId".as_ptr().cast_mut(), id(lower)) as i32)
-                }) != 0
-                {
-                    stair_rails(p, s, rails);
-                }
-            }
-            i += 1;
+    let mut rails = RailList::default();
+    for i in 0..count(stairs) {
+        let s = at(stairs, i);
+        let stair = PlanRef::from_raw(s);
+        if stair.is(c"type", c"landing") {
+            continue;
+        }
+        let below = if openings {
+            through_floor(p, s, index)
+        } else {
+            stair.is(c"levelId", lower.id())
+        };
+        if below {
+            stair_rails(p, s, &raw mut rails);
         }
     }
+    let below = borrowed(rails.runs, rails.n)
+        .iter()
+        .map(|&run| LowerRail {
+            run,
+            offset: PlanRef::from_raw(run.owner).num(c"railOffset"),
+        })
+        .collect();
+    free(rails.runs.cast());
+    below
 }
 
-fn rail_top_at(r: RailRun, q: V) -> f64 {
-    let d: V = sub(r.b, r.a);
-    let t: f64 = clamp(
-        dot(sub(q, r.a), d) / fmax(1e-06f64, dot(d, d)),
-        0.0f64,
-        1.0f64,
-    );
-    return r.za + (r.zb - r.za) * t + r.height;
+fn rail_top_at(r: &RailRun, q: V) -> f64 {
+    let d = sub(r.b, r.a);
+    let t = clamp(dot(sub(q, r.a), d) / fmax(1e-06, dot(d, d)), 0.0, 1.0);
+    r.za + (r.zb - r.za) * t + r.height
 }
 
 /* A loft guard above a stair follows the handrail. Keep the upper rail level
 and shorten the infill where the flight rises above the loft floor. */
 
-unsafe fn follow_flight(r: *mut RailRun, lower: *mut RailList, offset: f64) {
-    let len: f64 = dist((*r).a, (*r).b);
-    let mut best: f64 = 1.0f64;
-    let u: V = unit(sub((*r).b, (*r).a));
+fn follow_flight(r: &mut RailRun, lower: &[LowerRail], offset: f64) {
+    let len = dist(r.a, r.b);
+    let mut best = 1.0;
+    let u = unit(sub(r.b, r.a));
+    for LowerRail {
+        run: f,
+        offset: own,
+    } in lower
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*lower).n {
-            {
-                let f: RailRun = *(*lower).runs.offset(i as isize);
-                if (f.wall as i32) != 0 || fabs(cross(unit(sub(f.b, f.a)), u)) > 0.02f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let distance: f64 = fabs(cross(sub(f.a, (*r).a), u));
-                if fabs(distance - offset)
-                    > 0.8f64 + fabs(num(f.owner, c"railOffset".as_ptr().cast_mut()))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: f64 = dot(sub(f.a, (*r).a), u);
-                let y: f64 = dot(sub(f.b, (*r).a), u);
-                let span: f64 = fmin(len, fmax(x, y)) - fmax(0.0f64, fmin(x, y));
-                if span <= best || span < len * 0.45f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                best = span;
-                (*r).lower_a = rail_top_at(f, (*r).a);
-                (*r).lower_b = rail_top_at(f, (*r).b);
-                (*r).follows = fmax((*r).lower_a, (*r).lower_b) > (*r).za;
-            }
-            i += 1;
+        if f.wall || fabs(cross(unit(sub(f.b, f.a)), u)) > 0.02 {
+            continue;
         }
+        let distance = fabs(cross(sub(f.a, r.a), u));
+        if fabs(distance - offset) > 0.8 + fabs(*own) {
+            continue;
+        }
+        let x = dot(sub(f.a, r.a), u);
+        let y = dot(sub(f.b, r.a), u);
+        let span = fmin(len, fmax(x, y)) - fmax(0.0, fmin(x, y));
+        if span <= best || span < len * 0.45 {
+            continue;
+        }
+        best = span;
+        r.lower_a = rail_top_at(f, r.a);
+        r.lower_b = rail_top_at(f, r.b);
+        r.follows = fmax(r.lower_a, r.lower_b) > r.za;
     }
-    if (*r).follows {
-        if (*r).lower_a >= (*r).za + 1.0f64 {
-            (*r).start = false;
+    if r.follows {
+        if r.lower_a >= r.za + 1.0 {
+            r.start = false;
         }
-        if (*r).lower_b >= (*r).zb + 1.0f64 {
-            (*r).end = false;
+        if r.lower_b >= r.zb + 1.0 {
+            r.end = false;
         }
     }
 }
 
-unsafe fn owns_newel(walls: *mut Json, w: *mut Json, q: V) -> bool {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if o == w
-                    || !is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    )
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(w, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || strcmp(id(o), id(w)) >= 0
-                    || !option(o, c"newels".as_ptr().cast_mut(), true)
-                    || strcmp(rail_style(o), c"solid".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if dist(
-                    q,
-                    closest(
-                        q,
-                        pt(o, c"a".as_ptr().cast_mut()),
-                        pt(o, c"b".as_ptr().cast_mut()),
-                    ),
-                ) < 0.05f64
-                {
-                    return false;
-                }
+/* Where railings share a point, the one with the lowest ID draws the newel. */
+fn owns_newel(walls: PlanRef<'_>, w: PlanRef<'_>, q: V) -> bool {
+    !walls.children().any(|o| {
+        !o.same_node(w)
+            && o.is(c"kind", c"railing")
+            && o.is(c"levelId", w.text(c"levelId"))
+            && o.id().to_bytes() < w.id().to_bytes()
+            && o.option(c"newels", true)
+            && rail_style(o) != c"solid"
+            && dist(q, closest(q, o.point(c"a"), o.point(c"b"))) < 0.05
+    })
+}
+
+/* Distances along w where it starts, ends or meets the end of another wall. */
+fn rail_breaks(walls: PlanRef<'_>, w: PlanRef<'_>, level: &CStr) -> Vec<f64> {
+    let len = length(w.direction());
+    let start = w.point(c"a");
+    let dir = unit(w.direction());
+    let mut cuts = vec![0.0, len];
+    cuts.extend(
+        walls
+            .children()
+            .filter(|other| !other.same_node(w) && other.is(c"levelId", level))
+            .flat_map(|other| [other.point(c"a"), other.point(c"b")])
+            .filter_map(|q| {
+                let x = dot(sub(q, start), dir);
+                (x > 1.0 && x < len - 1.0 && dist(q, w.along(x)) < 0.05).then_some(x)
+            })
+            .take(2 * SPAN_LIMIT),
+    );
+    cuts.sort_by(f64::total_cmp);
+    cuts
+}
+
+/* What is left between the breaks once the gaps are taken out. */
+fn rail_stretches(cuts: &[f64], gaps: &[Range1], len: f64) -> Vec<Range1> {
+    let mut out = Vec::new();
+    let mut lo = 0.0;
+    for gap in gaps.iter().copied().chain([Range1 { lo: len, hi: len }]) {
+        for pair in cuts.windows(2) {
+            let part = Range1 {
+                lo: fmax(lo, pair[0]),
+                hi: fmin(gap.lo, pair[1]),
+            };
+            if !(part.hi - part.lo < 0.01) {
+                out.push(part);
             }
-            i += 1;
         }
+        lo = gap.hi;
     }
-    return true;
+    out
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut RailList) {
-    let level: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(w, c"levelId".as_ptr().cast_mut()),
-    );
-    let mut lower: RailList = RailList::default();
-    {
-        let mut i: i32 = 0;
-        while i < count(get(p, c"levels".as_ptr().cast_mut())) {
-            if level == at(get(p, c"levels".as_ptr().cast_mut()), i) {
-                rails_below(p, i, false, &raw mut lower);
-            }
-            i += 1;
+    let wall = PlanRef::from_raw(w);
+    let levels = PlanRef::from_raw(p).field(c"levels");
+    let walls = PlanRef::from_raw(p).field(c"walls");
+    let level = levels.find_id(wall.text(c"levelId"));
+    let mut lower = Vec::new();
+    for i in 0..levels.count() {
+        if level.same_node(levels.at(i)) {
+            lower.extend(rails_below(p, i, false));
         }
     }
-    let z: f64 = num(level, c"elevation".as_ptr().cast_mut());
-    let mut gaps: [Range1; 256] = [Range1::default(); 256];
-    let n: i32 = rail_gaps(
-        p,
-        w,
-        &raw mut gaps as *mut Range1,
-        ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32),
-    );
-    let len: f64 = length(vec(w));
-    let mut lo: f64 = 0.0f64;
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut cuts: [f64; 514] = [0.0; 514];
-    let mut k: i32 = 0;
-    cuts[{
-        let old = k;
-        k += 1;
-        old
-    } as usize] = 0.0f64;
-    cuts[{
-        let old = k;
-        k += 1;
-        old
-    } as usize] = len;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(walls) {
-            {
-                let other: *mut Json = at(walls, i);
-                if other == w || !is(other, c"levelId".as_ptr().cast_mut(), id(level)) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        {
-                            let point0: V = pt(
-                                other,
-                                if j != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            );
-                            let x: f64 =
-                                dot(sub(point0, pt(w, c"a".as_ptr().cast_mut())), unit(vec(w)));
-                            if (x > 1.0f64
-                                && x < len - 1.0f64
-                                && dist(point0, along(w, x)) < 0.05f64
-                                && k < ((size_of::<[f64; 514]>() / size_of::<f64>()) as i32))
-                            {
-                                cuts[{
-                                    let old = k;
-                                    k += 1;
-                                    old
-                                } as usize] = x;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    let z = level.num(c"elevation");
+    let gaps = plan_gaps(p, w, SPAN_LIMIT);
+    let cuts = rail_breaks(walls, wall, level.id());
+    for part in rail_stretches(&cuts, &gaps, length(wall.direction())) {
+        let run = RailRun {
+            a: wall.along(part.lo),
+            b: wall.along(part.hi),
+            za: z,
+            zb: z,
+            height: wall.number(c"height", 36.0),
+            owner: w,
+            start: true,
+            end: true,
+            ..Default::default()
+        };
+        let prev = (*out).n;
+        rail_add(out, run);
+        if prev < (*out).n {
+            let run = &mut *(*out).runs.add(prev as usize);
+            run.start = run.start && owns_newel(walls, wall, run.a);
+            run.end = run.end && owns_newel(walls, wall, run.b);
+            follow_flight(run, &lower, wall.num(c"thickness") * 0.5 + 1.75);
         }
     }
-    {
-        let mut i: i32 = 1;
-        while i < k {
-            {
-                let x: f64 = cuts[i as usize];
-                let mut j: i32 = i;
-                while (j > 0 && x < cuts[(j - 1) as usize]) {
-                    cuts[j as usize] = cuts[(j - 1) as usize];
-                    j -= 1;
-                }
-                cuts[j as usize] = x;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            {
-                let hi: f64 = (if i < n { gaps[i as usize].lo } else { len });
-                {
-                    let mut t: i32 = 1;
-                    'cycle7: while t < k {
-                        {
-                            let a: f64 = fmax(lo, cuts[(t - 1) as usize]);
-                            let b: f64 = fmin(hi, cuts[t as usize]);
-                            if b - a < 0.01f64 {
-                                {
-                                    t += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            let run0: RailRun = RailRun {
-                                a: along(w, a),
-                                b: along(w, b),
-                                za: z,
-                                zb: z,
-                                height: number(w, c"height".as_ptr().cast_mut(), 36.0f64),
-                                owner: w,
-                                start: true,
-                                end: true,
-                                ..Default::default()
-                            };
-                            let prev: i32 = (*out).n;
-                            rail_add(out, run0);
-                            if prev < (*out).n {
-                                let part: *mut RailRun = (*out).runs.offset(prev as isize);
-                                if ((*part).start as i32) != 0 && !owns_newel(walls, w, (*part).a) {
-                                    (*part).start = false;
-                                }
-                                if ((*part).end as i32) != 0 && !owns_newel(walls, w, (*part).b) {
-                                    (*part).end = false;
-                                }
-                                follow_flight(
-                                    part,
-                                    &raw mut lower,
-                                    num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.75f64,
-                                );
-                            }
-                        }
-                        t += 1;
-                    }
-                }
-                if i < n {
-                    lo = gaps[i as usize].hi;
-                }
-            }
-            i += 1;
-        }
-    }
-    free(lower.runs as *mut c_void);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct StairSides {
-    pub p: *mut Json,
-    pub o: *mut Json,
-    pub out: *mut RailList,
-    pub landings: i32,
-    pub start: [V; 2],
-    pub z0: f64,
-}
-unsafe fn rail_section(
-    sides: *mut StairSides,
+/* One edge of a stair that may carry a rail. A landing has no side. */
+#[derive(Copy, Clone)]
+struct Section {
     a: V,
     b: V,
     inward: V,
     za: f64,
     zb: f64,
     step: f64,
-    side: i32,
-    section: *mut i8,
+    side: Option<usize>,
+    name: &'static CStr,
     first: bool,
     last: bool,
-) {
-    let len: f64 = dist(a, b);
-    if len < 0.1f64 {
-        return;
-    }
-    let o: *mut Json = (*sides).o;
-    let p: *mut Json = (*sides).p;
-    let landing: bool = side < 0;
-    let mut key: [i8; 64] = [0; 64];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%s%s".as_ptr().cast_mut(),
-        if (landing as i32) != 0 {
-            c"".as_ptr().cast_mut()
-        } else {
-            (if side != 0 {
-                c"right:".as_ptr().cast_mut()
-            } else {
-                c"left:".as_ptr().cast_mut()
-            })
-        },
-        section,
-    );
-    let mode: *mut i8 = text(
-        get(o, c"railEdges".as_ptr().cast_mut()),
-        &raw mut key as *mut i8,
-    );
-    let force: bool = strcmp(mode, c"on".as_ptr().cast_mut()) == 0;
-    let wall: bool = !landing
-        && fabs(zb - za) > 0.01f64
-        && (flag(
-            o,
-            if side != 0 {
-                c"wallRailRight".as_ptr().cast_mut()
-            } else {
-                c"wallRailLeft".as_ptr().cast_mut()
-            },
-        ) as i32)
-            != 0;
-    let mut enabled: bool = (if (landing as i32) != 0 {
-        (((flag(o, c"railLeft".as_ptr().cast_mut()) as i32) != 0
-            || (flag(o, c"railRight".as_ptr().cast_mut()) as i32) != 0) as i32)
-    } else {
-        (option(
-            o,
-            if side != 0 {
-                c"railRight".as_ptr().cast_mut()
-            } else {
-                c"railLeft".as_ptr().cast_mut()
-            },
-            true,
-        ) as i32)
-    }) != 0;
-    if strcmp(mode, c"off".as_ptr().cast_mut()) == 0 {
-        enabled = false;
-    }
-    if !force && !enabled && !wall {
-        return;
-    }
-    let mut cuts: [Range1; 256] = [Range1::default(); 256];
-    let mut n: i32 = 0;
-    if !force {
-        n = wall_covers(
-            p,
-            text(o, c"levelId".as_ptr().cast_mut()),
+}
+impl Section {
+    fn level(a: V, b: V, inward: V, z: f64, side: Option<usize>, name: &'static CStr) -> Self {
+        Section {
             a,
             b,
-            &raw mut cuts as *mut Range1,
-            ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32),
-            mul(unit(inward), -1i32 as f64),
-        );
-        if landing {
-            n += arrival_cuts(
-                p,
-                a,
-                b,
-                za,
-                3.0f64,
-                0.0f64,
-                (&raw mut cuts as *mut Range1).offset(n as isize),
-                (((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32) - n),
-                true,
-            );
+            inward,
+            za: z,
+            zb: z,
+            step: 0.0,
+            side,
+            name,
+            first: true,
+            last: true,
         }
-        n = merge_spans(&raw mut cuts as *mut Range1, n);
     }
-    let dir: V = unit(sub(b, a));
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            {
-                {
-                    let mut cover: i32 = 0;
-                    'cycle2: while cover < 2 {
-                        {
-                            if (if cover != 0 {
-                                ((!wall || i == n) as i32)
-                            } else {
-                                ((!enabled && !force) as i32)
-                            }) != 0
-                            {
-                                {
-                                    cover += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let lo: f64 = if cover != 0 {
-                                cuts[i as usize].lo
-                            } else {
-                                (if i != 0 {
-                                    cuts[(i - 1) as usize].hi
-                                } else {
-                                    0.0f64
-                                })
-                            };
-                            let hi: f64 = (if cover != 0 {
-                                cuts[i as usize].hi
-                            } else {
-                                (if i < n { cuts[i as usize].lo } else { len })
-                            });
-                            if hi - lo < 0.1f64
-                                || (!force && (cover != 0 || n != 0) && hi - lo < 6.0f64)
-                            {
-                                {
-                                    cover += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let offset: f64 = if cover != 0 {
-                                2.75f64
-                            } else {
-                                (1.75f64 + num(o, c"railOffset".as_ptr().cast_mut()))
-                            };
-                            let origin: V = add(a, mul(unit(inward), offset));
-                            let part: RailRun = RailRun {
-                                a: add(origin, mul(dir, lo)),
-                                b: add(origin, mul(dir, hi)),
-                                za: za + ((zb - za) * lo) / len,
-                                zb: za + ((zb - za) * hi) / len,
-                                height: number(
-                                    o,
-                                    if fabs(za - zb) < 0.01f64 {
-                                        c"landingRailHeight".as_ptr().cast_mut()
-                                    } else {
-                                        c"railHeight".as_ptr().cast_mut()
-                                    },
-                                    36.0f64,
-                                ),
-                                step: step,
-                                owner: o,
-                                start: (first as i32) != 0 || lo > 0.01f64,
-                                end: ((last as i32) != 0 || hi < len - 0.01f64),
-                                wall: cover != 0,
-                                ..Default::default()
-                            };
-                            rail_add((*sides).out, part);
-                        }
-                        cover += 1;
-                    }
-                }
-            }
-            i += 1;
+
+    /* The rails this edge needs. Arrivals matter only beside a landing. */
+    fn rails(
+        &self,
+        o: PlanRef<'_>,
+        walls: PlanRef<'_>,
+        arrivals: impl FnOnce() -> Vec<Arrival>,
+    ) -> Vec<RailRun> {
+        let &Section { a, b, za, zb, .. } = self;
+        let mut out = Vec::new();
+        let len = dist(a, b);
+        if len < 0.1 {
+            return out;
         }
+        let edges = o.field(c"railEdges");
+        let mode = match self.side {
+            None => edges.text(self.name),
+            Some(side) => {
+                let prefix: &[u8] = if side != 0 { b"right:" } else { b"left:" };
+                let key = CString::new([prefix, self.name.to_bytes()].concat());
+                edges.text(&key.unwrap_or_default())
+            }
+        };
+        let force = mode == c"on";
+        let (on, wall) = match self.side {
+            None => (o.flag(c"railLeft") || o.flag(c"railRight"), false),
+            Some(0) => (o.option(c"railLeft", true), o.flag(c"wallRailLeft")),
+            Some(_) => (o.option(c"railRight", true), o.flag(c"wallRailRight")),
+        };
+        let wall = wall && fabs(zb - za) > 0.01;
+        let enabled = on && mode != c"off";
+        if !force && !enabled && !wall {
+            return out;
+        }
+        let inward = unit(self.inward);
+        let mut cuts = Vec::new();
+        if !force {
+            cuts = wall_covers(walls, o.text(c"levelId"), a, b, Some(mul(inward, -1.0)));
+            if self.side.is_none() {
+                let room = SPAN_LIMIT - cuts.len();
+                cuts.extend(arrival_cuts(&arrivals(), a, b, za, 3.0, 0.0).take(room));
+            }
+            merge_spans(&mut cuts);
+        }
+        let dir = unit(sub(b, a));
+        let height = if fabs(za - zb) < 0.01 {
+            c"landingRailHeight"
+        } else {
+            c"railHeight"
+        };
+        let height = o.number(height, 36.0);
+        let mut add_part = |lo: f64, hi: f64, cover: bool| {
+            if hi - lo < 0.1 || (!force && (cover || !cuts.is_empty()) && hi - lo < 6.0) {
+                return;
+            }
+            let offset = if cover {
+                2.75
+            } else {
+                1.75 + o.num(c"railOffset")
+            };
+            let origin = add(a, mul(inward, offset));
+            out.push(RailRun {
+                a: add(origin, mul(dir, lo)),
+                b: add(origin, mul(dir, hi)),
+                za: za + ((zb - za) * lo) / len,
+                zb: za + ((zb - za) * hi) / len,
+                height,
+                step: self.step,
+                start: self.first || lo > 0.01,
+                end: self.last || hi < len - 0.01,
+                wall: cover,
+                ..Default::default()
+            });
+        };
+        let mut lo = 0.0;
+        for i in 0..=cuts.len() {
+            let cut = cuts.get(i);
+            if enabled || force {
+                add_part(lo, cut.map_or(len, |c| c.lo), false);
+            }
+            if let Some(cut) = cut {
+                if wall {
+                    add_part(cut.lo, cut.hi, true);
+                }
+                lo = cut.hi;
+            }
+        }
+        out
     }
 }
 
-unsafe extern "C" fn stair_sides(ctx: *mut c_void, t: *mut Tread) {
-    let st: *mut StairSides = ctx as *mut StairSides;
-    let o: *mut Json = (*st).o;
-    let left: bool = is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut());
-    let q: *mut V = (*t).points;
-    if (*t).landing {
-        if is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"spiral".as_ptr().cast_mut(),
-        ) {
-            return;
+/* What the edges of one stair need to know about its earlier treads. */
+#[derive(Default)]
+struct SideWalk {
+    landings: i32,
+    start: [V; 2],
+    z0: f64,
+}
+impl SideWalk {
+    /* The edges to rail once this tread is known. */
+    fn sections(&mut self, o: PlanRef<'_>, t: &Tread, q: &[V]) -> Vec<Section> {
+        let outer = usize::from(o.is(c"turn", c"left"));
+        if t.landing {
+            return self.landing_sections(o, t.top, q, outer);
         }
-        if is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) {
-            {
-                let mut i: i32 = 0;
-                while i < 4 {
-                    {
-                        let a: V = *q.offset(i as isize);
-                        let b: V = *q.offset(((i + 1) % 4) as isize);
-                        let mut name: [i8; 32] = [0; 32];
-                        snprintf(
-                            &raw mut name as *mut i8,
-                            size_of::<[i8; 32]>(),
-                            c"edge:%d".as_ptr().cast_mut(),
-                            i,
-                        );
-                        rail_section(
-                            st,
-                            a,
-                            b,
-                            sub(xy(o), mul(add(a, b), 0.5f64)),
-                            (*t).top,
-                            (*t).top,
-                            0.0f64,
-                            -1i32,
-                            &raw mut name as *mut i8,
-                            true,
-                            true,
-                        );
-                    }
-                    i += 1;
-                }
+        if t.flight != 0 || t.ramp {
+            if t.first_step || t.ramp {
+                self.start = t.front;
+                self.z0 = t.top - if t.ramp { t.step } else { 0.0 };
             }
-            return;
+            if !t.last_step && !t.ramp {
+                return Vec::new();
+            }
+            let step = if t.ramp { 0.0 } else { t.step };
+            return [0, 1]
+                .map(|side| Section {
+                    a: self.start[side],
+                    b: t.back[side],
+                    inward: sub(t.front[1 - side], t.front[side]),
+                    za: self.z0,
+                    zb: t.top + step,
+                    step,
+                    side: Some(side),
+                    name: if t.flight == 2 { c"f2" } else { c"f1" },
+                    first: true,
+                    last: true,
+                })
+                .to_vec();
         }
-        let u: bool = is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut());
-        let split: bool =
-            (u as i32) != 0 && (flag(o, c"splitLanding".as_ptr().cast_mut()) as i32) != 0;
-        let second: bool = {
-            let old = (*st).landings;
-            (*st).landings += 1;
-            old
-        } > 0;
-        let across: V = unit(sub(*q.offset(1isize), *q.offset(0isize)));
-        let up: V = unit(sub(*q.offset(3isize), *q.offset(0isize)));
-        let z: f64 = (*t).top;
-        let gap: f64 = number(o, c"gap".as_ptr().cast_mut(), 4.0f64);
-        let width: f64 = num(o, c"width".as_ptr().cast_mut());
-        let side: i32 = if (left as i32) != 0 { 1 } else { 0 };
-        if !second {
-            rail_section(
-                st,
-                *q.offset(0isize),
-                *q.offset(3isize),
-                across,
-                z,
-                z,
-                0.0f64,
-                side,
-                c"land-side".as_ptr().cast_mut(),
-                true,
-                true,
-            );
-        }
-        rail_section(
-            st,
-            *q.offset(3isize),
-            *q.offset(2isize),
-            mul(up, -1i32 as f64),
-            z,
-            z,
-            0.0f64,
-            side,
-            c"land-back".as_ptr().cast_mut(),
-            true,
-            true,
-        );
-        if !u {
-            return;
-        }
-        if !split || (second as i32) != 0 {
-            rail_section(
-                st,
-                *q.offset(2isize),
-                *q.offset(1isize),
-                mul(across, -1i32 as f64),
-                z,
-                z,
-                0.0f64,
-                side,
-                c"land-far".as_ptr().cast_mut(),
-                true,
-                true,
-            );
-        }
-        if gap > 0.5f64 {
-            let start: V = if (second as i32) != 0 {
-                (*q.offset(0isize))
-            } else {
-                add(*q.offset(0isize), mul(across, width))
+        if o.is(c"type", c"winder") {
+            let Some((&pivot, rim)) = q.split_first() else {
+                return Vec::new();
             };
-            rail_section(
-                st,
-                start,
-                add(
-                    start,
-                    mul(
-                        across,
-                        if (split as i32) != 0 {
-                            (gap * 0.5f64)
-                        } else {
-                            gap
-                        },
-                    ),
-                ),
-                up,
-                z,
-                z,
-                0.0f64,
-                1 - side,
-                c"gap".as_ptr().cast_mut(),
-                true,
-                true,
-            );
-        }
-        return;
-    }
-    if (*t).flight != 0 || ((*t).ramp as i32) != 0 {
-        if ((*t).first_step as i32) != 0 || ((*t).ramp as i32) != 0 {
-            (*st).start[0] = (*t).front[0];
-            (*st).start[1] = (*t).front[1];
-            (*st).z0 = (*t).top
-                - (if ((*t).ramp as i32) != 0 {
-                    (*t).step
-                } else {
-                    0.0f64
-                });
-        }
-        if !(*t).last_step && !(*t).ramp {
-            return;
-        }
-        {
-            let mut side: i32 = 0;
-            while side < 2 {
-                rail_section(
-                    st,
-                    (*st).start[side as usize],
-                    (*t).back[side as usize],
-                    sub((*t).front[(1 - side) as usize], (*t).front[side as usize]),
-                    (*st).z0,
-                    (*t).top
-                        + (if ((*t).ramp as i32) != 0 {
-                            0.0f64
-                        } else {
-                            (*t).step
-                        }),
-                    if ((*t).ramp as i32) != 0 {
-                        0.0f64
-                    } else {
-                        (*t).step
-                    },
-                    side,
-                    if (*t).flight == 2 {
-                        c"f2".as_ptr().cast_mut()
-                    } else {
-                        c"f1".as_ptr().cast_mut()
-                    },
-                    true,
-                    true,
-                );
-                side += 1;
-            }
-        }
-        return;
-    }
-    if is(
-        o,
-        c"type".as_ptr().cast_mut(),
-        c"winder".as_ptr().cast_mut(),
-    ) {
-        let pivot: V = *q.offset(0isize);
-        let step: f64 = (*t).step / (((*t).count - 2) as f64);
-        {
-            let mut i: i32 = 1;
-            while i < (*t).count - 1 {
-                {
-                    let a: V = *q.offset(i as isize);
-                    let b: V = *q.offset((i + 1) as isize);
-                    let mut inward: V = perp(unit(sub(b, a)));
-                    if dot(inward, sub(pivot, a)) < 0.0f64 {
-                        inward = mul(inward, -1i32 as f64);
+            let step = t.step / f64::from(t.count - 2);
+            return rim
+                .windows(2)
+                .enumerate()
+                .map(|(i, pair)| {
+                    let (a, b) = (pair[0], pair[1]);
+                    let mut inward = perp(unit(sub(b, a)));
+                    if dot(inward, sub(pivot, a)) < 0.0 {
+                        inward = mul(inward, -1.0);
                     }
-                    rail_section(
-                        st,
+                    Section {
                         a,
                         b,
                         inward,
-                        (*t).top + ((i - 1) as f64) * step,
-                        (*t).top + (i as f64) * step,
-                        (*t).step,
-                        if (left as i32) != 0 { 1 } else { 0 },
-                        c"winders".as_ptr().cast_mut(),
-                        i == 1,
-                        i == (*t).count - 2,
-                    );
-                }
-                i += 1;
-            }
-        }
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < 2 {
-            {
-                if (is(
-                    o,
-                    c"type".as_ptr().cast_mut(),
-                    c"spiral".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && i != (if (left as i32) != 0 { 1 } else { 0 })
-                {
-                    {
-                        i += 1;
-                        continue 'cycle4;
+                        za: t.top + i as f64 * step,
+                        zb: t.top + (i + 1) as f64 * step,
+                        step: t.step,
+                        side: Some(outer),
+                        name: c"winders",
+                        first: i == 0,
+                        last: i + 2 == rim.len(),
                     }
-                }
-                let a: V = (*t).front[i as usize];
-                let b: V = (*t).back[i as usize];
-                let mid: V = mul(add(a, b), 0.5f64);
-                let mut inside0: V = sub(xy(o), mid);
-                if i != (if (left as i32) != 0 { 1 } else { 0 }) {
-                    inside0 = mul(inside0, -1i32 as f64);
-                }
-                rail_section(
-                    st,
+                })
+                .collect();
+        }
+        let spiral = o.is(c"type", c"spiral");
+        (0..2)
+            .filter(|&side| !spiral || side == outer)
+            .map(|side| {
+                let (a, b) = (t.front[side], t.back[side]);
+                let inward = sub(o.xy(), mul(add(a, b), 0.5));
+                Section {
                     a,
                     b,
-                    inside0,
-                    (*t).top,
-                    (*t).top + (*t).step,
-                    (*t).step,
-                    i,
-                    c"arc".as_ptr().cast_mut(),
-                    (*t).index == 0,
-                    (*t).last,
-                );
-            }
-            i += 1;
+                    inward: mul(inward, if side == outer { 1.0 } else { -1.0 }),
+                    za: t.top,
+                    zb: t.top + t.step,
+                    step: t.step,
+                    side: Some(side),
+                    name: c"arc",
+                    first: t.index == 0,
+                    last: t.last,
+                }
+            })
+            .collect()
+    }
+
+    fn landing_sections(&mut self, o: PlanRef<'_>, z: f64, q: &[V], outer: usize) -> Vec<Section> {
+        let &[q0, q1, q2, q3, ..] = q else {
+            return Vec::new();
+        };
+        if o.is(c"type", c"spiral") {
+            return Vec::new();
+        }
+        if o.is(c"type", c"landing") {
+            return [
+                (q0, q1, c"edge:0"),
+                (q1, q2, c"edge:1"),
+                (q2, q3, c"edge:2"),
+                (q3, q0, c"edge:3"),
+            ]
+            .map(|(a, b, name)| {
+                let inward = sub(o.xy(), mul(add(a, b), 0.5));
+                Section::level(a, b, inward, z, None, name)
+            })
+            .to_vec();
+        }
+        let u = o.is(c"type", c"u");
+        let split = u && o.flag(c"splitLanding");
+        let second = self.landings > 0;
+        self.landings += 1;
+        let across = unit(sub(q1, q0));
+        let up = unit(sub(q3, q0));
+        let gap = o.number(c"gap", 4.0);
+        let side = Some(outer);
+        let mut out = Vec::new();
+        if !second {
+            out.push(Section::level(q0, q3, across, z, side, c"land-side"));
+        }
+        let back = mul(up, -1.0);
+        out.push(Section::level(q3, q2, back, z, side, c"land-back"));
+        if !u {
+            return out;
+        }
+        if !split || second {
+            let inward = mul(across, -1.0);
+            out.push(Section::level(q2, q1, inward, z, side, c"land-far"));
+        }
+        if gap > 0.5 {
+            let start = if second {
+                q0
+            } else {
+                add(q0, mul(across, o.num(c"width")))
+            };
+            let end = add(start, mul(across, if split { gap * 0.5 } else { gap }));
+            out.push(Section::level(start, end, up, z, Some(1 - outer), c"gap"));
+        }
+        out
+    }
+}
+
+struct StairSides {
+    p: *mut Json,
+    o: *mut Json,
+    out: *mut RailList,
+    walk: SideWalk,
+}
+unsafe extern "C" fn stair_sides(ctx: *mut c_void, t: *mut Tread) {
+    // SAFETY: `stair_rails` lends its state, and the layout lends the tread.
+    let (st, t) = (&mut *(ctx as *mut StairSides), &*t);
+    let o = PlanRef::from_raw(st.o);
+    let walls = PlanRef::from_raw(st.p).field(c"walls");
+    for section in st.walk.sections(o, t, borrowed(t.points, t.count)) {
+        for mut run in section.rails(o, walls, || plan_arrivals(st.p, true)) {
+            run.owner = st.o;
+            rail_add(st.out, run);
         }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn stair_rails(p: *mut Json, o: *mut Json, out: *mut RailList) {
-    let mut sides: StairSides = StairSides {
-        p: p,
-        o: o,
-        out: out,
-        ..Default::default()
+    let mut sides = StairSides {
+        p,
+        o,
+        out,
+        walk: SideWalk::default(),
     };
-    stair_layout(p, o, Some(stair_sides), &raw mut sides as *mut c_void);
+    stair_layout(p, o, Some(stair_sides), (&raw mut sides).cast());
 }
 
 unsafe fn floor_there(p: *mut Json, f: *mut Faces, test: V) -> bool {
-    if f.is_null() {
-        return true;
-    }
-    let i: i32 = room_at(f, test);
-    return i >= 0
-        && !(strcmp(
-            room_kind(app.lib, p, (*(*f).room.offset(i as isize)).tag),
-            c"open-below".as_ptr().cast_mut(),
-        ) == 0);
+    let i = usize::try_from(room_at(f, test)).ok();
+    let room = i.and_then(|i| borrowed((*f).room, (*f).n).get(i));
+    room.is_some_and(|r| CStr::from_ptr(room_kind(app.lib, p, r.tag)) != c"open-below")
 }
 
-unsafe fn guard_owner(p: *mut Json, sources: *mut Json, ring: *mut Json) -> *mut Json {
-    let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
-    let mut owner: *mut Json = null_mut::<Json>();
-    let mut best: f64 = 0.0f64;
-    let mut area: f64 = 0.0f64;
-    let mut nearest: f64 = f64::INFINITY;
-    let mut previous: i32 = -1i32;
-    let q: V = xy(at(ring, 0));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(sources) {
-            {
-                let item: *mut Json = at(sources, i);
-                let k: i32 = num(item, c"index".as_ptr().cast_mut()) as i32;
-                if previous != k {
-                    area = 0.0f64;
-                }
-                previous = k;
-                let d: f64 = dist(q, xy(item));
-                if best == 0.0 && d < nearest {
-                    nearest = d;
-                    owner = at(stairs, k);
-                }
-                if !in_outline(ring, xy(item)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                area += num(item, c"area".as_ptr().cast_mut());
-                if area > best {
-                    best = area;
-                    owner = at(stairs, k);
-                }
-            }
-            i += 1;
+/* Index of the stair with the most outline inside the ring, or the nearest
+one when none is. `within` tells whether a point lies in the ring. */
+fn guard_owner(sources: PlanRef<'_>, corner: V, within: impl Fn(V) -> bool) -> Option<i32> {
+    let mut owner = None;
+    let mut best = 0.0;
+    let mut area = 0.0;
+    let mut nearest = f64::INFINITY;
+    let mut previous = -1;
+    for item in sources.children() {
+        let k = item.num(c"index") as i32;
+        if previous != k {
+            area = 0.0;
+        }
+        previous = k;
+        let d = dist(corner, item.xy());
+        if best == 0.0 && d < nearest {
+            nearest = d;
+            owner = Some(k);
+        }
+        if !within(item.xy()) {
+            continue;
+        }
+        area += item.num(c"area");
+        if area > best {
+            best = area;
+            owner = Some(k);
         }
     }
-    return owner;
+    owner
 }
 
-unsafe fn floor_limit(
-    p: *mut Json,
-    f: *mut Faces,
-    start: V,
-    axis: V,
-    mut yes: f64,
-    mut no: f64,
-) -> f64 {
-    {
-        let mut i: i32 = 0;
-        while i < 28 {
-            {
-                let mid: f64 = (yes + no) * 0.5f64;
-                if floor_there(p, f, add(start, mul(axis, mid))) {
-                    yes = mid;
-                } else {
-                    no = mid;
-                }
-            }
-            i += 1;
+/* Halve the distance between a spot with floor and one without. */
+fn floor_limit(floor_at: impl Fn(f64) -> bool, mut yes: f64, mut no: f64) -> f64 {
+    for _ in 0..28 {
+        let mid = (yes + no) * 0.5;
+        if floor_at(mid) {
+            yes = mid;
+        } else {
+            no = mid;
         }
     }
-    return yes;
+    yes
 }
 
-unsafe fn guard_spans(
-    p: *mut Json,
-    o: *mut Json,
-    floor0: *mut Faces,
-    lower: *mut RailList,
-    out: *mut RailList,
+/* Parts of lo..hi, at least two inches long, that have floor beside them. */
+fn floor_spans(lo: f64, hi: f64, steps: i32, floor_at: impl Fn(f64) -> bool) -> Vec<Range1> {
+    let mut out = Vec::new();
+    let place = |i: f64| lo + ((hi - lo) * i) / f64::from(steps);
+    let radius = ((hi - lo) / f64::from(steps)) * 0.5;
+    let mut first = None;
+    for i in 0..=steps {
+        if i < steps && floor_at(place(f64::from(i) + 0.5)) {
+            first.get_or_insert(i);
+            continue;
+        }
+        let Some(from) = first.take() else {
+            continue;
+        };
+        let mut left = place(f64::from(from));
+        let mut right = place(f64::from(i));
+        if from != 0 {
+            left = floor_limit(&floor_at, left + radius, left - radius);
+        }
+        if i < steps {
+            right = floor_limit(&floor_at, right - radius, right + radius);
+        }
+        if !(right - left < 2.0) {
+            out.push(Range1 {
+                lo: left,
+                hi: right,
+            });
+        }
+    }
+    out
+}
+
+/* One side of a floor opening, with the rail corners at both ends. */
+struct WellSide {
     a: V,
+    b: V,
     axis: V,
     normal: V,
-    len: f64,
-    lo: f64,
-    hi: f64,
     start: V,
     end: V,
-    z: f64,
-) {
-    if hi - lo < 2.0f64 {
-        return;
-    }
-    let steps: i32 = if !floor0.is_null() {
-        (clamp(ceil((hi - lo) / 2.0f64), 1.0f64, 8192.0f64) as i32)
-    } else {
-        1
-    };
-    let mut first: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i <= steps {
-            {
-                let mid: V = add(
-                    a,
-                    mul(
-                        axis,
-                        lo + ((hi - lo) * ((i as f64) + 0.5f64)) / (steps as f64),
-                    ),
-                );
-                if (i < steps
-                    && (floor_there(p, floor0, sub(mid, mul(normal, 4.0f64))) as i32) != 0)
-                {
-                    if first < 0 {
-                        first = i;
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if first < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut left: f64 = lo + ((hi - lo) * (first as f64)) / (steps as f64);
-                let mut right: f64 = lo + ((hi - lo) * (i as f64)) / (steps as f64);
-                let radius: f64 = ((hi - lo) / (steps as f64)) * 0.5f64;
-                let outside: V = sub(a, mul(normal, 4.0f64));
-                if first != 0 {
-                    left = floor_limit(p, floor0, outside, axis, left + radius, left - radius);
-                }
-                if i < steps {
-                    right = floor_limit(p, floor0, outside, axis, right - radius, right + radius);
-                }
-                first = -1i32;
-                if right - left < 2.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: V = if left < 0.01f64 {
-                    start
-                } else {
-                    add(add(a, mul(axis, left)), mul(normal, 1.75f64))
-                };
-                let y: V = if right > len - 0.01f64 {
-                    end
-                } else {
-                    add(add(a, mul(axis, right)), mul(normal, 1.75f64))
-                };
-                let mut r: RailRun = RailRun {
-                    a: x,
-                    b: y,
-                    za: z,
-                    zb: z,
-                    height: number(
-                        o,
-                        c"landingRailHeight".as_ptr().cast_mut(),
-                        number(o, c"railHeight".as_ptr().cast_mut(), 36.0f64),
-                    ),
-                    owner: o,
-                    start: true,
-                    end: true,
-                    guard: true,
-                    ..Default::default()
-                };
-                follow_flight(&raw mut r, lower, 0.0f64);
-                rail_add(out, r);
-            }
-            i += 1;
+}
+impl WellSide {
+    /* Guards for the parts of `open` that have floor. Without `floor` the
+    whole surrounding level counts as floor. */
+    fn guards(
+        &self,
+        o: PlanRef<'_>,
+        lower: &[LowerRail],
+        floor: Option<&dyn Fn(V) -> bool>,
+        open: Range1,
+        z: f64,
+    ) -> Vec<RailRun> {
+        let Range1 { lo, hi } = open;
+        if hi - lo < 2.0 {
+            return Vec::new();
         }
+        let len = dist(self.a, self.b);
+        let outside = sub(self.a, mul(self.normal, 4.0));
+        let spans = match floor {
+            Some(floor) => {
+                let steps = clamp(ceil((hi - lo) / 2.0), 1.0, 8192.0) as i32;
+                floor_spans(lo, hi, steps, |t| floor(add(outside, mul(self.axis, t))))
+            }
+            None => floor_spans(lo, hi, 1, |_| true),
+        };
+        let rail = |t: f64| add(add(self.a, mul(self.axis, t)), mul(self.normal, 1.75));
+        let height = o.number(c"landingRailHeight", o.number(c"railHeight", 36.0));
+        let guard = |span: Range1| {
+            let mut r = RailRun {
+                a: if span.lo < 0.01 {
+                    self.start
+                } else {
+                    rail(span.lo)
+                },
+                b: if span.hi > len - 0.01 {
+                    self.end
+                } else {
+                    rail(span.hi)
+                },
+                za: z,
+                zb: z,
+                height,
+                start: true,
+                end: true,
+                guard: true,
+                ..Default::default()
+            };
+            follow_flight(&mut r, lower, 0.0);
+            r
+        };
+        spans.into_iter().map(guard).collect()
     }
+}
+
+/* The sides of an opening. `inner` is the ring moved in by the rail offset,
+if that worked. `sign` is negative for a clockwise ring. */
+fn well_sides(q: &[V], inner: Option<&[V]>, sign: f64) -> Vec<WellSide> {
+    let side = |j: usize| {
+        let next = (j + 1) % q.len();
+        let (a, b) = (q[j], q[next]);
+        let axis = unit(sub(b, a));
+        let normal = mul(perp(axis), sign);
+        let corner = |i: usize| {
+            inner
+                .map(|ring| ring[i])
+                .filter(|&c| dist(c, q[i]) < 6.0)
+                .unwrap_or_else(|| add(q[i], mul(normal, 1.75)))
+        };
+        WellSide {
+            a,
+            b,
+            axis,
+            normal,
+            start: corner(j),
+            end: corner(next),
+        }
+    };
+    (0..q.len())
+        .map(side)
+        .filter(|s| !(dist(s.a, s.b) < 2.0))
+        .collect()
+}
+
+/* What is left of 0..len between merged cuts. */
+fn open_spans(cuts: &[Range1], len: f64) -> impl Iterator<Item = Range1> + '_ {
+    let starts = [0.0].into_iter().chain(cuts.iter().map(|c| c.hi));
+    let ends = cuts.iter().map(|c| c.lo).chain([len]);
+    starts.zip(ends).map(|(lo, hi)| Range1 { lo, hi })
 }
 
 #[no_mangle]
@@ -1402,154 +954,65 @@ pub unsafe extern "C" fn well_guards(
     floor0: *mut Faces,
     out: *mut RailList,
 ) {
-    let level: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), index);
-    let sources: *mut Json = node(ARRAY);
-    let open: *mut Json = stair_outlines(p, index, sources);
-    let z: f64 = num(level, c"elevation".as_ptr().cast_mut());
-    let mut lower: RailList = RailList::default();
+    let level = PlanRef::from_raw(p).field(c"levels").at(index);
+    let walls = PlanRef::from_raw(p).field(c"walls");
+    let stairs = get(p, c"stairs".as_ptr().cast_mut());
+    let sources = node(ARRAY);
+    let open = stair_outlines(p, index, sources);
+    let z = level.num(c"elevation");
+    let (mut lower, mut doors) = (Vec::new(), Vec::new());
     if count(open) != 0 {
-        rails_below(p, index, true, &raw mut lower);
+        lower = rails_below(p, index, true);
+        doors = plan_arrivals(p, true);
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(open) {
-            {
-                let ring: *mut Json = at(open, i);
-                let m: i32 = count(ring);
-                if m < 3 || m > 4096 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+    let floor_at = |q: V| unsafe { floor_there(p, floor0, q) };
+    let floor: Option<&dyn Fn(V) -> bool> = if floor0.is_null() {
+        None
+    } else {
+        Some(&floor_at)
+    };
+    for i in 0..count(open) {
+        let ring = at(open, i);
+        let outline = PlanRef::from_raw(ring);
+        let m = outline.count();
+        if !(3..=4096).contains(&m) {
+            continue;
+        }
+        let mut q: Vec<V> = (0..m).map(|j| outline.at(j).xy()).collect();
+        let within = |spot: V| unsafe { in_outline(ring, spot) };
+        let owner = guard_owner(PlanRef::from_raw(sources), q[0], within);
+        let o = owner.map_or(null_mut(), |k| at(stairs, k));
+        if o.is_null() {
+            continue;
+        }
+        let clockwise = polygon_signed_area(ring) < 0.0;
+        let mut inner = vec![V::default(); q.len()];
+        let inset = offset_ring(q.as_mut_ptr(), m, 1.75, inner.as_mut_ptr());
+        let inner = inset.then_some(inner.as_slice());
+        let first = (*out).n;
+        for side in well_sides(&q, inner, if clockwise { -1.0 } else { 1.0 }) {
+            let (a, b) = (side.a, side.b);
+            let mut cuts = wall_covers(walls, level.id(), a, b, None);
+            let room = SPAN_LIMIT - cuts.len();
+            cuts.extend(arrival_cuts(&doors, a, b, z, 1.0, 0.5).take(room));
+            merge_spans(&mut cuts);
+            for span in open_spans(&cuts, dist(a, b)) {
+                for mut r in side.guards(PlanRef::from_raw(o), &lower, floor, span, z) {
+                    r.owner = o;
+                    rail_add(out, r);
                 }
-                let o: *mut Json = guard_owner(p, sources, ring);
-                if o.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let sign: f64 = ((if polygon_signed_area(ring) < 0.0f64 {
-                    (-1i32)
-                } else {
-                    1
-                }) as f64);
-                let q: *mut V =
-                    (resize(null_mut::<c_void>(), (size_of::<V>() * (m as usize))) as *mut V);
-                let inner: *mut V =
-                    (resize(null_mut::<c_void>(), (size_of::<V>() * (m as usize))) as *mut V);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ring) {
-                        (*q.offset(j as isize)) = xy(at(ring, j));
-                        j += 1;
-                    }
-                }
-                let inset: bool = offset_ring(q, m, 1.75f64, inner);
-                let first: i32 = (*out).n;
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(ring) {
-                        {
-                            let next: i32 = (j + 1) % m;
-                            let a: V = *q.offset(j as isize);
-                            let b: V = *q.offset(next as isize);
-                            let axis: V = unit(sub(b, a));
-                            let normal: V = mul(perp(axis), sign);
-                            let len: f64 = dist(a, b);
-                            if len < 2.0f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let mut cuts: [Range1; 256] = [Range1::default(); 256];
-                            let mut n: i32 = wall_covers(
-                                p,
-                                id(level),
-                                a,
-                                b,
-                                &raw mut cuts as *mut Range1,
-                                ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32),
-                                v(0.0f64, 0.0f64),
-                            );
-                            n += arrival_cuts(
-                                p,
-                                a,
-                                b,
-                                z,
-                                1.0f64,
-                                0.5f64,
-                                (&raw mut cuts as *mut Range1).offset(n as isize),
-                                (((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32) - n),
-                                true,
-                            );
-                            n = merge_spans(&raw mut cuts as *mut Range1, n);
-                            let x: V = (if ((inset as i32) != 0
-                                && dist(*inner.offset(j as isize), a) < 6.0f64)
-                            {
-                                (*inner.offset(j as isize))
-                            } else {
-                                add(a, mul(normal, 1.75f64))
-                            });
-                            let y: V = (if ((inset as i32) != 0
-                                && dist(*inner.offset(next as isize), b) < 6.0f64)
-                            {
-                                (*inner.offset(next as isize))
-                            } else {
-                                add(b, mul(normal, 1.75f64))
-                            });
-                            {
-                                let mut k: i32 = 0;
-                                while k <= n {
-                                    {
-                                        let lo: f64 = if k != 0 {
-                                            cuts[(k - 1) as usize].hi
-                                        } else {
-                                            0.0f64
-                                        };
-                                        let hi: f64 =
-                                            (if k < n { cuts[k as usize].lo } else { len });
-                                        guard_spans(
-                                            p,
-                                            o,
-                                            floor0,
-                                            &raw mut lower,
-                                            out,
-                                            a,
-                                            axis,
-                                            normal,
-                                            len,
-                                            lo,
-                                            hi,
-                                            x,
-                                            y,
-                                            z,
-                                        );
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if ((*out).n > first + 1
-                    && ((*(*out).runs.offset(first as isize)).start as i32) != 0
-                    && dist(
-                        (*(*out).runs.offset(first as isize)).a,
-                        (*(*out).runs.offset(((*out).n - 1) as isize)).b,
-                    ) < 0.01f64)
-                {
-                    (*(*out).runs.offset(((*out).n - 1) as isize)).end = false;
-                }
-                free(inner as *mut c_void);
-                free(q as *mut c_void);
             }
-            i += 1;
+        }
+        // A guard all the way round needs one newel where it closes.
+        if (*out).n > first + 1 {
+            let runs = std::slice::from_raw_parts_mut((*out).runs, (*out).n as usize);
+            if let [head, .., tail] = &mut runs[first as usize..] {
+                if head.start && dist(head.a, tail.b) < 0.01 {
+                    tail.end = false;
+                }
+            }
         }
     }
-    free(lower.runs as *mut c_void);
     drop(sources);
     drop(open);
 }
@@ -1575,7 +1038,7 @@ pub unsafe extern "C" fn railing_options() -> *mut Json {
         if (*(&raw mut (*preset).style as *mut i8) as i32) != 0 {
             (&raw mut (*preset).style as *mut i8)
         } else {
-            rail_style(cfg)
+            rail_style(PlanRef::from_raw(cfg)).as_ptr().cast_mut()
         },
     );
     return o;
@@ -1699,13 +1162,168 @@ pub unsafe extern "C" fn stair_draw(a: V, b: V) -> bool {
     return true;
 }
 
-#[repr(C)]
+/* What a stairwell edge becomes. */
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum WellKind {
+    /* An existing wall already closes it. */
+    Wall,
+    Railing,
+    /* The stair arrives here, so it stays open. */
+    Passage,
+}
 #[derive(Copy, Clone)]
 struct WellEdge {
-    pub p: V,
-    pub dir: V,
-    pub kind: i32,
+    p: V,
+    dir: V,
+    kind: WellKind,
 }
+
+/* Plan each side of a counterclockwise ring. `doors` are the upper arrivals. */
+fn well_edges(walls: PlanRef<'_>, level: &CStr, q: &[V], doors: &[Arrival]) -> Vec<WellEdge> {
+    let edge = |(&a, &b): (&V, &V)| {
+        let dir = unit(sub(b, a));
+        let out = mul(perp(dir), -1.0);
+        let len = dist(a, b);
+        let closes = |w: &PlanRef<'_>| {
+            let reach = w.num(c"thickness") * 0.5 + 2.0;
+            w.is(c"levelId", level)
+                && !w.is(c"kind", c"slab-footing")
+                && !w.is(c"kind", c"divider")
+                && !w.flag(c"noRoomDef")
+                && covers(a, b, w.point(c"a"), w.point(c"b"), reach, 1.0)
+                    .is_some_and(|span| span.hi - span.lo > len * 0.8)
+        };
+        let arrives = |door: &Arrival| {
+            covers(a, b, door.a, door.b, 1.0, 0.5)
+                .is_some_and(|span| span.hi - span.lo >= len * 0.49)
+        };
+        let (p, kind) = if let Some(w) = walls.children().find(closes) {
+            let shift = dot(sub(w.point(c"a"), a), out);
+            (add(a, mul(out, shift)), WellKind::Wall)
+        } else if doors.iter().any(arrives) {
+            (a, WellKind::Passage)
+        } else {
+            (add(a, mul(out, 1.75)), WellKind::Railing)
+        };
+        WellEdge { p, dir, kind }
+    };
+    q.iter().zip(q.iter().cycle().skip(1)).map(edge).collect()
+}
+
+/* Where the moved edges meet, kept within 48 inches of the old corners. */
+fn well_corners(q: &[V], edges: &[WellEdge]) -> Vec<V> {
+    let before = edges.iter().cycle().skip(edges.len().saturating_sub(1));
+    q.iter()
+        .zip(edges)
+        .zip(before)
+        .map(|((&old, cur), prev)| {
+            let det = cross(prev.dir, cur.dir);
+            if fabs(det) < 1e-09 {
+                return cur.p;
+            }
+            let t = cross(sub(cur.p, prev.p), cur.dir) / det;
+            let corner = add(prev.p, mul(prev.dir, t));
+            if dist(corner, old) > 48.0 {
+                cur.p
+            } else {
+                corner
+            }
+        })
+        .collect()
+}
+
+/* A free-standing well needs a line to the nearest of the first `limit` walls
+to become a room of its own. None when a wall touches it or none is near. */
+fn well_link(walls: PlanRef<'_>, limit: i32, level: &CStr, q: &[V]) -> Option<(V, V)> {
+    let mut nearest = f64::INFINITY;
+    let mut link = None;
+    for &a in q {
+        for w in (0..limit.min(walls.count())).map(|j| walls.at(j)) {
+            if !w.is(c"levelId", level)
+                || w.flag(c"noRoomDef")
+                || !w.field(c"stairwellOf").is_null()
+            {
+                continue;
+            }
+            let b = closest(a, w.point(c"a"), w.point(c"b"));
+            let d = dist(a, b);
+            if d < 0.5 {
+                return None;
+            }
+            if d < nearest && d >= 1.0 && !within_ring(q, add(a, unit(sub(b, a)))) {
+                nearest = d;
+                link = Some((a, b));
+            }
+        }
+    }
+    link
+}
+
+fn within_ring(ring: &[V], p: V) -> bool {
+    crate::geometry::contains(ring, p)
+}
+
+/* A copy of a detected room that outlives plan edits. */
+struct RoomShape {
+    points: Vec<V>,
+    label: V,
+    area: f64,
+}
+unsafe fn room_shapes(f: &Faces) -> Vec<RoomShape> {
+    borrowed(f.room, f.n)
+        .iter()
+        .map(|r| RoomShape {
+            points: borrowed(r.p, r.n).to_vec(),
+            label: r.label,
+            area: r.area,
+        })
+        .collect()
+}
+
+/* The largest room that passes the test, or the first of equals. */
+fn largest_room(rooms: &[RoomShape], test: impl Fn(&RoomShape) -> bool) -> Option<&RoomShape> {
+    rooms
+        .iter()
+        .filter(|r| test(r))
+        .reduce(|best, r| if best.area < r.area { r } else { best })
+}
+
+/* Pick the tag the well takes over and move the rest out to what remains of
+their rooms. `before` holds the old rooms and `room` finds one of them. */
+fn well_tags(
+    tags: PlanRef<'_>,
+    level: &CStr,
+    q: &[V],
+    area: f64,
+    before: &[RoomShape],
+    after: &[RoomShape],
+    room: impl Fn(V) -> i32,
+) -> (Option<i32>, Vec<(i32, V)>) {
+    let mut chosen = None;
+    let mut moves = Vec::new();
+    for i in 0..tags.count() {
+        let t = tags.at(i);
+        let spot = t.point(c"at");
+        if !t.is(c"levelId", level) || !within_ring(q, spot) {
+            continue;
+        }
+        let old = usize::try_from(room(spot)).ok().and_then(|k| before.get(k));
+        if chosen.is_none() && old.map_or(true, |r| r.area <= area * 1.5) {
+            chosen = Some(i);
+            continue;
+        }
+        let rest = old.and_then(|old| {
+            largest_room(after, |r| {
+                !within_ring(q, r.label) && within_ring(&old.points, r.label)
+            })
+        });
+        if let Some(rest) = rest {
+            moves.push((i, rest.label));
+        }
+    }
+    (chosen, moves)
+}
+
 unsafe fn outline_stairwell(
     p: *mut Json,
     o: *mut Json,
@@ -1713,838 +1331,425 @@ unsafe fn outline_stairwell(
     ring: *mut Json,
     layout: StairLayout,
 ) -> bool {
-    let n: i32 = count(ring);
-    if n < 3 || n > 512 {
+    let outline = PlanRef::from_raw(ring);
+    let n = outline.count();
+    if !(3..=512).contains(&n) {
         return false;
     }
-    let q: *mut V = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
-    let edges: *mut WellEdge =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<WellEdge>())) as *mut WellEdge);
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
-    let wall_count: i32 = count(walls);
-    let mut attached: bool = false;
-    let area: f64 = polygon_signed_area(ring);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*q.offset(i as isize)) = xy(at(ring, if area < 0.0f64 { (n - 1 - i) } else { i }));
-            i += 1;
+    let area = polygon_signed_area(ring);
+    let mut q: Vec<V> = (0..n).map(|i| outline.at(i).xy()).collect();
+    if area < 0.0 {
+        q.reverse();
+    }
+    let area = fabs(area);
+    let walls = get(p, c"walls".as_ptr().cast_mut());
+    let tags = get(p, c"roomTags".as_ptr().cast_mut());
+    let wall_count = count(walls);
+    let level_name = PlanRef::from_raw(level).id().to_owned();
+    // The last arrival is the bottom of the stair, which is below this floor.
+    let mut doors = passages(p, o);
+    doors.pop();
+    if !layout.reaches_above {
+        doors.clear();
+    }
+    let edges = well_edges(PlanRef::from_raw(walls), &level_name, &q, &doors);
+    let q = well_corners(&q, &edges);
+    let mut before = detect(p, id(level));
+    // Every plan view below ends before the next edit.
+    let divider = |a: V, b: V| unsafe {
+        let w = wall_add(p, id(level), a, b, 2.0, c"divider".as_ptr().cast_mut());
+        if !w.is_null() {
+            PlanEdit::from_raw(w).set_text(c"stairwellOf", PlanRef::from_raw(o).id());
+        }
+    };
+    for (edge, (&a, &b)) in edges.iter().zip(q.iter().zip(q.iter().cycle().skip(1))) {
+        if edge.kind == WellKind::Wall || dist(a, b) < 1.0 {
+            continue;
+        }
+        if edge.kind == WellKind::Passage {
+            divider(a, b);
+            continue;
+        }
+        let w = draw_railing(p, level, a, b, false);
+        if !w.is_null() {
+            let stair = PlanRef::from_raw(o);
+            let mut w = PlanEdit::from_raw(w);
+            w.set_text(c"railStyle", rail_style(stair));
+            w.set_number(c"height", stair.number(c"landingRailHeight", 36.0));
+            w.set_text(c"stairwellOf", stair.id());
         }
     }
-    let mut doors: Doors = passages(p, o);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: V = *q.offset(i as isize);
-                let b: V = *q.offset(((i + 1) % n) as isize);
-                let u: V = unit(sub(b, a));
-                let out: V = mul(perp(u), -1i32 as f64);
-                let len: f64 = dist(a, b);
-                (*edges.offset(i as isize)) = WellEdge {
-                    p: add(a, mul(out, 1.75f64)),
-                    dir: u,
-                    kind: 1,
-                };
-                let mut span: Range1 = Range1::default();
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, j);
-                            if !is(w, c"levelId".as_ptr().cast_mut(), id(level))
-                                || (is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"slab-footing".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                || (is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"divider".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                || (flag(w, c"noRoomDef".as_ptr().cast_mut()) as i32) != 0
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if (covers(
-                                a,
-                                b,
-                                pt(w, c"a".as_ptr().cast_mut()),
-                                pt(w, c"b".as_ptr().cast_mut()),
-                                num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 2.0f64,
-                                1.0f64,
-                                &raw mut span,
-                            ) as i32)
-                                != 0
-                                && span.hi - span.lo > len * 0.8f64
-                            {
-                                (*edges.offset(i as isize)).p = add(
-                                    a,
-                                    mul(out, dot(sub(pt(w, c"a".as_ptr().cast_mut()), a), out)),
-                                );
-                                (*edges.offset(i as isize)).kind = 0;
-                                attached = true;
-                                break 'cycle3;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if (*edges.offset(i as isize)).kind != 0 && (layout.reaches_above as i32) != 0 {
-                    {
-                        let mut j: i32 = 0;
-                        'cycle4: while j < doors.n - 1 {
-                            {
-                                let door: Arrival = doors.e[j as usize];
-                                if (covers(a, b, door.a, door.b, 1.0f64, 0.5f64, &raw mut span)
-                                    as i32)
-                                    != 0
-                                    && span.hi - span.lo >= len * 0.49f64
-                                {
-                                    (*edges.offset(i as isize)).kind = 2;
-                                    (*edges.offset(i as isize)).p = a;
-                                    break 'cycle4;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-            }
-            i += 1;
+    if edges.iter().all(|e| e.kind != WellKind::Wall) {
+        let link = well_link(PlanRef::from_raw(walls), wall_count, &level_name, &q);
+        if let Some((a, b)) = link {
+            divider(a, b);
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let prev: WellEdge = *edges.offset((((i + n) - 1) % n) as isize);
-                let cur: WellEdge = *edges.offset(i as isize);
-                let det: f64 = cross(prev.dir, cur.dir);
-                let mut corner: V = if fabs(det) < 1e-09f64 {
-                    cur.p
-                } else {
-                    add(
-                        prev.p,
-                        mul(prev.dir, cross(sub(cur.p, prev.p), cur.dir) / det),
-                    )
-                };
-                if dist(corner, *q.offset(i as isize)) > 48.0f64 {
-                    corner = cur.p;
-                }
-                (*q.offset(i as isize)) = corner;
-            }
-            i += 1;
-        }
-    }
-    let mut before: Faces = detect(p, id(level));
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < n {
-            {
-                let a: V = *q.offset(i as isize);
-                let b: V = *q.offset(((i + 1) % n) as isize);
-                if ((*edges.offset(i as isize)).kind == 0 || dist(a, b) < 1.0f64) {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                let mut w: *mut Json = null_mut::<Json>();
-                if (*edges.offset(i as isize)).kind == 2 {
-                    w = wall_add(p, id(level), a, b, 2.0f64, c"divider".as_ptr().cast_mut());
-                } else {
-                    w = draw_railing(p, level, a, b, false);
-                    if !w.is_null() {
-                        setstr(w, c"railStyle".as_ptr().cast_mut(), rail_style(o));
-                        setnum(
-                            w,
-                            c"height".as_ptr().cast_mut(),
-                            number(o, c"landingRailHeight".as_ptr().cast_mut(), 36.0f64),
-                        );
-                    }
-                }
-                if !w.is_null() {
-                    setstr(w, c"stairwellOf".as_ptr().cast_mut(), id(o));
-                }
-            }
-            i += 1;
-        }
-    }
-    if !attached {
-        let mut from: V = V::default();
-        let mut to: V = V::default();
-        let mut nearest: f64 = f64::INFINITY;
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    {
-                        let mut j: i32 = 0;
-                        'cycle8: while j < wall_count && j < count(walls) {
-                            {
-                                let w: *mut Json = at(walls, j);
-                                if !is(w, c"levelId".as_ptr().cast_mut(), id(level))
-                                    || (flag(w, c"noRoomDef".as_ptr().cast_mut()) as i32) != 0
-                                    || !get(w, c"stairwellOf".as_ptr().cast_mut()).is_null()
-                                {
-                                    {
-                                        j += 1;
-                                        continue 'cycle8;
-                                    }
-                                }
-                                let a: V = *q.offset(i as isize);
-                                let b: V = closest(
-                                    a,
-                                    pt(w, c"a".as_ptr().cast_mut()),
-                                    pt(w, c"b".as_ptr().cast_mut()),
-                                );
-                                let d: f64 = dist(a, b);
-                                if d < 0.5f64 {
-                                    attached = true;
-                                } else if d < nearest
-                                    && d >= 1.0f64
-                                    && !inside(add(a, unit(sub(b, a))), q, n)
-                                {
-                                    nearest = d;
-                                    from = a;
-                                    to = b;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        if (!attached && fpclassify(2, 1, -1i32, -2i32, 0, nearest as f64) <= 0) {
-            let w: *mut Json = wall_add(
-                p,
-                id(level),
-                from,
-                to,
-                2.0f64,
-                c"divider".as_ptr().cast_mut(),
-            );
-            if !w.is_null() {
-                setstr(w, c"stairwellOf".as_ptr().cast_mut(), id(o));
-            }
-        }
-    }
-    let mut after: Faces = detect(p, id(level));
-    let mut target: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while i < after.n {
-            {
-                let r: Room = *after.room.offset(i as isize);
-                if ((inside(r.label, q, n) as i32) != 0
-                    && r.area < fabs(area) * 1.5f64
-                    && (target < 0 || (*after.room.offset(target as isize)).area < r.area))
-                {
-                    target = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    if target >= 0 {
-        let mut tag: *mut Json = null_mut::<Json>();
-        {
-            let mut i: i32 = 0;
-            'cycle10: while i < count(tags) {
-                {
-                    let t: *mut Json = at(tags, i);
-                    let point0: V = pt(t, c"at".as_ptr().cast_mut());
-                    if !is(t, c"levelId".as_ptr().cast_mut(), id(level)) || !inside(point0, q, n) {
-                        {
-                            i += 1;
-                            continue 'cycle10;
-                        }
-                    }
-                    let old: i32 = room_at(&raw mut before, point0);
-                    if (tag.is_null()
-                        && (old < 0
-                            || (*before.room.offset(old as isize)).area <= fabs(area) * 1.5f64))
-                    {
-                        tag = t;
-                        {
-                            i += 1;
-                            continue 'cycle10;
-                        }
-                    }
-                    let mut dest: i32 = -1i32;
-                    if old >= 0 {
-                        {
-                            let mut j: i32 = 0;
-                            while j < after.n {
-                                {
-                                    let c: V = (*after.room.offset(j as isize)).label;
-                                    if (!inside(c, q, n)
-                                        && (inside(
-                                            c,
-                                            (*before.room.offset(old as isize)).p,
-                                            (*before.room.offset(old as isize)).n,
-                                        ) as i32)
-                                            != 0
-                                        && (dest < 0
-                                            || (*after.room.offset(j as isize)).area
-                                                > (*after.room.offset(dest as isize)).area))
-                                    {
-                                        dest = j;
-                                    }
-                                }
-                                j += 1;
-                            }
-                        }
-                    }
-                    if dest >= 0 {
-                        setpt(
-                            t,
-                            c"at".as_ptr().cast_mut(),
-                            (*after.room.offset(dest as isize)).label,
-                        );
-                    }
-                }
-                i += 1;
-            }
-        }
-        if tag.is_null() {
-            tag = create(p, c"roomTags".as_ptr().cast_mut(), id(level));
-        }
-        setpt(
-            tag,
-            c"at".as_ptr().cast_mut(),
-            (*after.room.offset(target as isize)).label,
+    let mut after = detect(p, id(level));
+    let rooms = room_shapes(&after);
+    let target = largest_room(&rooms, |r| within_ring(&q, r.label) && r.area < area * 1.5);
+    if let Some(target) = target {
+        let old_rooms = room_shapes(&before);
+        let faces = &raw mut before;
+        let (chosen, moves) = well_tags(
+            PlanRef::from_raw(tags),
+            &level_name,
+            &q,
+            area,
+            &old_rooms,
+            &rooms,
+            |spot| unsafe { room_at(faces, spot) },
         );
-        setstr(
-            tag,
-            c"name".as_ptr().cast_mut(),
-            c"Stairwell".as_ptr().cast_mut(),
-        );
-        setstr(
-            tag,
-            c"type".as_ptr().cast_mut(),
-            c"open-below".as_ptr().cast_mut(),
-        );
-        setstr(tag, c"stairwellOf".as_ptr().cast_mut(), id(o));
-        setbool(o, c"autoStairwell".as_ptr().cast_mut(), false);
-        if !layout.bottom_landing.is_null() {
-            setbool(
-                layout.bottom_landing,
-                c"autoStairwell".as_ptr().cast_mut(),
-                false,
-            );
+        for (i, spot) in moves {
+            PlanEdit::from_raw(tags).at(i).set_point(c"at", spot);
         }
-        if !layout.top_landing.is_null() {
-            setbool(
-                layout.top_landing,
-                c"autoStairwell".as_ptr().cast_mut(),
-                false,
-            );
+        let tag = match chosen {
+            Some(i) => at(tags, i),
+            None => create(p, c"roomTags".as_ptr().cast_mut(), id(level)),
+        };
+        let mut tag = PlanEdit::from_raw(tag);
+        tag.set_point(c"at", target.label);
+        tag.set_text(c"name", c"Stairwell");
+        tag.set_text(c"type", c"open-below");
+        tag.set_text(c"stairwellOf", PlanRef::from_raw(o).id());
+        for stair in [o, layout.bottom_landing, layout.top_landing] {
+            if !stair.is_null() {
+                PlanEdit::from_raw(stair).set_flag(c"autoStairwell", false);
+            }
         }
     }
     free_faces(&raw mut before);
     free_faces(&raw mut after);
-    free(q as *mut c_void);
-    free(edges as *mut c_void);
-    return target >= 0;
+    target.is_some()
+}
+
+/* Only stairs that climb through a floor get a stairwell. */
+fn opens_floor(o: PlanRef<'_>) -> bool {
+    !o.is_null() && !o.flag(c"down") && !o.is(c"type", c"landing") && !o.is(c"type", c"ramp")
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn needs_stairwell(p: *mut Json, o: *mut Json, l: StairLayout) -> bool {
-    if o.is_null()
+    let stair = PlanRef::from_raw(o);
+    if !opens_floor(stair)
         || l.upper.is_null()
-        || (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0
-        || !option(o, c"autoStairwell".as_ptr().cast_mut(), true)
-        || (item_locked(o) as i32) != 0
+        || !stair.option(c"autoStairwell", true)
+        || item_locked(o)
     {
         return false;
     }
-    let rings: *mut Json = stair_well(p, o, l.upper);
-    let needed: bool = count(rings) > 0;
+    let rings = stair_well(p, o, l.upper);
+    let needed = count(rings) > 0;
     drop(rings);
-    return needed;
+    needed
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn create_stairwell(p: *mut Json, o: *mut Json) -> bool {
-    if o.is_null()
-        || (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0
-    {
+    if !opens_floor(PlanRef::from_raw(o)) {
         return false;
     }
-    let l: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
+    let l = stair_layout(p, o, None, null_mut());
     if l.upper.is_null() {
         return false;
     }
-    let rings: *mut Json = stair_well(p, o, l.upper);
-    let mut land: [*mut Json; 2] = [l.bottom_landing, l.top_landing];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < 2 {
-            {
-                if land[i as usize].is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let other: *mut Json = stair_well(p, land[i as usize], l.upper);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(other) {
-                        push(rings, copy(at(other, j)));
-                        j += 1;
-                    }
-                }
-                drop(other);
-            }
-            i += 1;
+    let rings = stair_well(p, o, l.upper);
+    for land in [l.bottom_landing, l.top_landing] {
+        if land.is_null() {
+            continue;
+        }
+        let other = stair_well(p, land, l.upper);
+        for j in 0..count(other) {
+            push(rings, copy(at(other, j)));
+        }
+        drop(other);
+    }
+    let merged = shape_boolean(rings, null_mut(), SHAPE_UNION);
+    let mut big = null_mut();
+    let mut area = 0.0;
+    for k in 0..count(merged) {
+        let ring = at(merged, k);
+        let size = polygon_signed_area(ring);
+        if size > area {
+            area = size;
+            big = ring;
         }
     }
-    let merged: *mut Json = shape_boolean(rings, null_mut::<Json>(), SHAPE_UNION);
-    let mut big: *mut Json = null_mut::<Json>();
-    let mut area: f64 = 0.0f64;
-    {
-        let mut k: i32 = 0;
-        while k < count(merged) {
-            {
-                let ring: *mut Json = at(merged, k);
-                let size: f64 = polygon_signed_area(ring);
-                if size > area {
-                    area = size;
-                    big = ring;
-                }
-            }
-            k += 1;
-        }
-    }
-    let ok: bool = !big.is_null() && (outline_stairwell(p, o, l.upper, big, l) as i32) != 0;
+    let ok = !big.is_null() && outline_stairwell(p, o, l.upper, big, l);
     drop(rings);
     drop(merged);
-    return ok;
+    ok
 }
 
-#[repr(C)]
+/* Most wall faces considered when a stair looks for a corner. */
+const FACE_LIMIT: usize = 64;
 #[derive(Copy, Clone, Default)]
 struct NearbyFace {
-    pub toward: V,
-    pub d: f64,
+    toward: V,
+    d: f64,
 }
-unsafe fn flight_angle(d: V) -> f64 {
-    return remainder(
-        atan2(d.y, d.x) + 3.141592653589793f64 / 2.0f64,
-        2.0f64 * 3.141592653589793f64,
-    );
+fn flight_angle(d: V) -> f64 {
+    use std::f64::consts::PI;
+    // SAFETY: a C math call on plain numbers.
+    unsafe { remainder(atan2(d.y, d.x) + PI / 2.0, 2.0 * PI) }
 }
 
 unsafe fn set_stair_position(o: *mut Json, q: V) {
-    setxy(
-        o,
-        v(
-            round(q.x * 1000.0f64) / 1000.0f64,
-            round(q.y * 1000.0f64) / 1000.0f64,
-        ),
-    );
+    PlanEdit::from_raw(o).set_xy(v(
+        round(q.x * 1000.0) / 1000.0,
+        round(q.y * 1000.0) / 1000.0,
+    ));
+}
+
+/* Wall faces within range of q, the nearest ones when there are too many. */
+fn nearby_faces(walls: PlanRef<'_>, level: &CStr, q: V, range: f64) -> Vec<NearbyFace> {
+    let mut faces: Vec<NearbyFace> = Vec::new();
+    for w in walls.children().filter(|w| guarding_wall(*w, level)) {
+        let a = w.point(c"a");
+        let u = unit(w.direction());
+        let normal = perp(u);
+        let len = dist(a, w.point(c"b"));
+        let t = dot(sub(q, a), u);
+        let sd = dot(sub(q, a), normal);
+        let d = fabs(sd) - w.num(c"thickness") * 0.5;
+        if len < 1.0 || t < -6.0 || t > len + 6.0 || d < 0.0 || d > range {
+            continue;
+        }
+        let face = NearbyFace {
+            toward: mul(normal, if sd >= 0.0 { -1.0 } else { 1.0 }),
+            d,
+        };
+        if faces.len() < FACE_LIMIT {
+            faces.push(face);
+            continue;
+        }
+        let far = faces
+            .iter_mut()
+            .reduce(|far, f| if f.d > far.d { f } else { far });
+        if let Some(far) = far.filter(|far| far.d > d) {
+            *far = face;
+        }
+    }
+    faces
+}
+
+/* The closest two faces that meet squarely: beside the stair, then ahead. */
+fn nearest_corner(faces: &[NearbyFace], left: bool) -> Option<(NearbyFace, NearbyFace)> {
+    let mut best = f64::INFINITY;
+    let mut corner = None;
+    for (i, &x) in faces.iter().enumerate() {
+        for &y in &faces[i + 1..] {
+            if fabs(dot(x.toward, y.toward)) > 0.02 || x.d + y.d >= best {
+                continue;
+            }
+            best = x.d + y.d;
+            let swap = (dot(perp(y.toward), x.toward) > 0.0) != left;
+            corner = Some(if swap { (y, x) } else { (x, y) });
+        }
+    }
+    corner
 }
 
 unsafe fn align_corner(o: *mut Json, q: V) -> bool {
-    let mut faces: [NearbyFace; 64] = [NearbyFace::default(); 64];
-    let mut n: i32 = 0;
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let range: f64 = fmax(24.0f64, num(o, c"width".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !guarding_wall(w, level_id()) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                let u: V = unit(vec(w));
-                let normal: V = perp(u);
-                let len: f64 = dist(a, pt(w, c"b".as_ptr().cast_mut()));
-                let t: f64 = dot(sub(q, a), u);
-                let sd: f64 = dot(sub(q, a), normal);
-                let d: f64 = fabs(sd) - num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-                if (len < 1.0f64
-                    || t < (-6i32 as f64)
-                    || t > len + 6.0f64
-                    || d < 0.0f64
-                    || d > range)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut k: i32 = n;
-                if (k == ((size_of::<[NearbyFace; 64]>() / size_of::<NearbyFace>()) as i32)) {
-                    k = 0;
-                    {
-                        let mut j: i32 = 1;
-                        while j < n {
-                            if faces[j as usize].d > faces[k as usize].d {
-                                k = j;
-                            }
-                            j += 1;
-                        }
-                    }
-                    if (faces[k as usize].d <= d) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                } else {
-                    n += 1;
-                }
-                faces[k as usize] = NearbyFace {
-                    toward: mul(normal, (if sd >= 0.0f64 { (-1i32) } else { 1 }) as f64),
-                    d: d,
-                };
-            }
-            i += 1;
-        }
-    }
-    let mut side: NearbyFace = NearbyFace::default();
-    let mut ahead: NearbyFace = NearbyFace::default();
-    let mut best: f64 = f64::INFINITY;
-    let left: bool = is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let mut j: i32 = i + 1;
-                'cycle4: while j < n {
-                    {
-                        let x: NearbyFace = faces[i as usize];
-                        let y: NearbyFace = faces[j as usize];
-                        if fabs(dot(x.toward, y.toward)) > 0.02f64 || x.d + y.d >= best {
-                            {
-                                j += 1;
-                                continue 'cycle4;
-                            }
-                        }
-                        best = x.d + y.d;
-                        let swap: bool =
-                            ((dot(perp(y.toward), x.toward) > 0.0f64) as i32) != (left as i32);
-                        side = if (swap as i32) != 0 { y } else { x };
-                        ahead = if (swap as i32) != 0 { x } else { y };
-                    }
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, best as f64) <= 0) {
+    let stair = PlanRef::from_raw(o);
+    let left = stair.is(c"turn", c"left");
+    let range = fmax(24.0, stair.num(c"width"));
+    let walls = PlanRef::from_raw(plan()).field(c"walls");
+    let faces = nearby_faces(walls, CStr::from_ptr(level_id()), q, range);
+    let Some((side, ahead)) = nearest_corner(&faces, left) else {
         return false;
+    };
+    let corner = add(q, add(mul(side.toward, side.d), mul(ahead.toward, ahead.d)));
+    let rotation = flight_angle(ahead.toward);
+    PlanEdit::from_raw(o).set_xy(v(0.0, 0.0));
+    PlanEdit::from_raw(o).set_number(c"rotation", 0.0);
+    let box_ = stair_layout(plan(), o, None, null_mut()).box_;
+    PlanEdit::from_raw(o).set_number(c"rotation", rotation);
+    let near = v(if left { box_.hi.x } else { box_.lo.x }, box_.lo.y);
+    set_stair_position(o, sub(corner, rotate(near, rotation)));
+    true
+}
+
+/* Where a flight meets the side of landing number `index`. */
+#[derive(Copy, Clone)]
+struct LandingSpot {
+    index: i32,
+    top: V,
+    inward: V,
+}
+/* The landing side nearest to q, with room for a flight of this width. */
+fn landing_spot(stairs: PlanRef<'_>, level: &CStr, width: f64, q: V) -> Option<LandingSpot> {
+    let mut best = f64::INFINITY;
+    let mut spot = None;
+    for index in 0..stairs.count() {
+        let l = stairs.at(index);
+        if !l.is(c"levelId", level) || !l.is(c"type", c"landing") {
+            continue;
+        }
+        let angle = l.num(c"rotation");
+        let w = l.num(c"width") * 0.5;
+        let h = l.number(c"length", w * 2.0) * 0.5;
+        let local = rotate(sub(q, l.xy()), -angle);
+        if fabs(local.x) <= w && fabs(local.y) <= h {
+            continue;
+        }
+        for sideways in [false, true] {
+            let (u, along, half, depth) = if sideways {
+                (local.x, local.y, h, w)
+            } else {
+                (local.y, local.x, w, h)
+            };
+            let d = fabs(u) - depth;
+            if d < 0.0 || d > 60.0 || d >= best || fabs(along) > half {
+                continue;
+            }
+            best = d;
+            let room = fmax(0.0, half - width * 0.5);
+            let along = clamp(along, -room, room);
+            let out = 1f64.copysign(u);
+            let (normal, shift) = if sideways {
+                (v(out, 0.0), v(0.0, along))
+            } else {
+                (v(0.0, out), v(along, 0.0))
+            };
+            spot = Some(LandingSpot {
+                index,
+                top: add(l.xy(), rotate(add(mul(normal, depth), shift), angle)),
+                inward: rotate(mul(normal, -1.0), angle),
+            });
+        }
     }
-    let corner: V = add(q, add(mul(side.toward, side.d), mul(ahead.toward, ahead.d)));
-    let rotation: f64 = flight_angle(ahead.toward);
-    setxy(o, v(0.0f64, 0.0f64));
-    setnum(o, c"rotation".as_ptr().cast_mut(), 0.0f64);
-    let box_: Bounds = stair_layout(plan(), o, None, null_mut::<c_void>()).box_;
-    setnum(o, c"rotation".as_ptr().cast_mut(), rotation);
-    set_stair_position(
-        o,
-        sub(
-            corner,
-            rotate(
-                v(
-                    if (left as i32) != 0 {
-                        box_.hi.x
-                    } else {
-                        box_.lo.x
-                    },
-                    box_.lo.y,
-                ),
-                rotation,
-            ),
-        ),
-    );
-    return true;
+    spot
 }
 
 unsafe fn follow_landing(o: *mut Json, q: V) -> bool {
-    let all: *mut Json = get(plan(), c"stairs".as_ptr().cast_mut());
-    let mut landing: *mut Json = null_mut::<Json>();
-    let mut best: f64 = f64::INFINITY;
-    let mut top: V = V::default();
-    let mut inward: V = V::default();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(all) {
-            {
-                let l: *mut Json = at(all, i);
-                if !is(l, c"levelId".as_ptr().cast_mut(), level_id())
-                    || !is(
-                        l,
-                        c"type".as_ptr().cast_mut(),
-                        c"landing".as_ptr().cast_mut(),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let angle: f64 = num(l, c"rotation".as_ptr().cast_mut());
-                let w: f64 = num(l, c"width".as_ptr().cast_mut()) * 0.5f64;
-                let h: f64 = number(l, c"length".as_ptr().cast_mut(), w * 2.0f64) * 0.5f64;
-                let local: V = rotate(sub(q, xy(l)), -angle);
-                if fabs(local.x) <= w && fabs(local.y) <= h {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < 2 {
-                        {
-                            let u: f64 = if k != 0 { local.x } else { local.y };
-                            let mut along: f64 = if k != 0 { local.y } else { local.x };
-                            let half: f64 = if k != 0 { h } else { w };
-                            let d: f64 = fabs(u) - (if k != 0 { w } else { h });
-                            if d < 0.0f64 || d > 60.0f64 || d >= best || fabs(along) > half {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            best = d;
-                            landing = l;
-                            let room: f64 =
-                                fmax(0.0f64, half - num(o, c"width".as_ptr().cast_mut()) * 0.5f64);
-                            along = clamp(along, -room, room);
-                            let normal: V = if k != 0 {
-                                v(copysign(1.0f64, u), 0.0f64)
-                            } else {
-                                v(0.0f64, copysign(1.0f64, u))
-                            };
-                            top = add(
-                                xy(l),
-                                rotate(
-                                    add(
-                                        mul(normal, if k != 0 { w } else { h }),
-                                        if k != 0 {
-                                            v(0.0f64, along)
-                                        } else {
-                                            v(along, 0.0f64)
-                                        },
-                                    ),
-                                    angle,
-                                ),
-                            );
-                            inward = rotate(mul(normal, -1i32 as f64), angle);
-                        }
-                        k += 1;
-                    }
-                }
+    let all = get(plan(), c"stairs".as_ptr().cast_mut());
+    let width = PlanRef::from_raw(o).num(c"width");
+    let level = CStr::from_ptr(level_id());
+    let Some(spot) = landing_spot(PlanRef::from_raw(all), level, width, q) else {
+        return false;
+    };
+    let landing = at(all, spot.index);
+    PlanEdit::from_raw(o).set_number(c"rotation", flight_angle(spot.inward));
+    let rise = stair_layout(plan(), landing, None, null_mut()).rise;
+    PlanEdit::from_raw(o).set_number(c"rise", rise);
+    let l = stair_layout(plan(), o, None, null_mut());
+    PlanEdit::from_raw(o).unset(c"rise");
+    let run = f64::from(l.treads) * l.tread;
+    set_stair_position(o, sub(spot.top, mul(spot.inward, run)));
+    true
+}
+
+/* The smallest move along each axis that puts a stair edge on a wall face. */
+struct StairSnap<'a> {
+    walls: PlanRef<'a>,
+    level: &'a CStr,
+    bottom: [V; 2],
+    top: [V; 2],
+    axis: [V; 2],
+    center: V,
+    start: [V; 2],
+    best: [f64; 2],
+    reach: f64,
+    both: bool,
+    spiral: bool,
+}
+fn on_cap(a: V, b: V, cap: [V; 2]) -> bool {
+    let u = unit(sub(cap[1], cap[0]));
+    fabs(cross(u, sub(a, cap[0]))) < 0.5 && fabs(cross(u, sub(b, cap[0]))) < 0.5
+}
+
+impl StairSnap<'_> {
+    fn edge(&mut self, a: V, b: V) {
+        if dist(a, b) < 6.0
+            || (!self.spiral && (on_cap(a, b, self.bottom) || on_cap(a, b, self.top)))
+        {
+            return;
+        }
+        let u = unit(sub(b, a));
+        let j = usize::from(!(fabs(dot(self.axis[0], perp(u))) > 0.98));
+        if j != 0 && !self.both {
+            return;
+        }
+        let level = self.level;
+        for w in self.walls.children().filter(|w| guarding_wall(*w, level)) {
+            let x = w.point(c"a");
+            let dir = unit(w.direction());
+            let normal = perp(dir);
+            let local = dot(normal, self.axis[j]);
+            if fabs(cross(dir, u)) > 0.01 || fabs(local) <= 0.99 {
+                continue;
             }
-            i += 1;
+            let side = if dot(sub(self.center, x), normal) >= 0.0 {
+                0.5
+            } else {
+                -0.5
+            };
+            let off = side * w.num(c"thickness") - dot(sub(a, x), normal);
+            if fabs(off) > self.reach || fabs(off * local) >= fabs(self.best[j]) {
+                continue;
+            }
+            let start = dot(sub(a, x), dir);
+            let end = dot(sub(b, x), dir);
+            let len = dist(x, w.point(c"b"));
+            if fmin(len, fmax(start, end)) - fmax(0.0, fmin(start, end)) >= 6.0 {
+                self.best[j] = off * local;
+            }
         }
     }
-    if landing.is_null() {
-        return false;
-    }
-    setnum(o, c"rotation".as_ptr().cast_mut(), flight_angle(inward));
-    setnum(
-        o,
-        c"rise".as_ptr().cast_mut(),
-        stair_layout(plan(), landing, None, null_mut::<c_void>()).rise,
-    );
-    let l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
-    unset(o, c"rise".as_ptr().cast_mut());
-    set_stair_position(o, sub(top, mul(inward, (l.treads as f64) * l.tread)));
-    return true;
-}
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct StairSnap {
-    pub layout: StairLayout,
-    pub axis: [V; 2],
-    pub center: V,
-    pub start: [V; 2],
-    pub best: [f64; 2],
-    pub reach: f64,
-    pub both: bool,
-    pub spiral: bool,
-}
-unsafe fn on_cap(a: V, b: V, cap: *mut V) -> bool {
-    let u: V = unit(sub(*cap.offset(1isize), *cap.offset(0isize)));
-    return fabs(cross(u, sub(a, *cap.offset(0isize)))) < 0.5f64
-        && fabs(cross(u, sub(b, *cap.offset(0isize)))) < 0.5f64;
-}
-
-unsafe fn align_stair_edge(s: *mut StairSnap, a: V, b: V) {
-    if (dist(a, b) < 6.0f64
-        || (!(*s).spiral
-            && ((on_cap(a, b, &raw mut (*s).layout.bottom as *mut V) as i32) != 0
-                || (on_cap(a, b, &raw mut (*s).layout.top as *mut V) as i32) != 0)))
-    {
-        return;
-    }
-    let u: V = unit(sub(b, a));
-    let j: i32 = if fabs(dot((*s).axis[0], perp(u))) > 0.98f64 {
-        0
-    } else {
-        1
-    };
-    if j != 0 && !(*s).both {
-        return;
-    }
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !guarding_wall(w, level_id()) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: V = pt(w, c"a".as_ptr().cast_mut());
-                let dir: V = unit(vec(w));
-                let normal: V = perp(dir);
-                let local: f64 = dot(normal, (*s).axis[j as usize]);
-                if fabs(cross(dir, u)) > 0.01f64 || fabs(local) <= 0.99f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let target: f64 = (if dot(sub((*s).center, x), normal) >= 0.0f64 {
-                    0.5f64
-                } else {
-                    (-0.5f64)
-                }) * num(w, c"thickness".as_ptr().cast_mut());
-                let off: f64 = target - dot(sub(a, x), normal);
-                if fabs(off) > (*s).reach || fabs(off * local) >= fabs((*s).best[j as usize]) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let start: f64 = dot(sub(a, x), dir);
-                let end: f64 = dot(sub(b, x), dir);
-                if fmin(dist(x, pt(w, c"b".as_ptr().cast_mut())), fmax(start, end))
-                    - fmax(0.0f64, fmin(start, end))
-                    >= 6.0f64
-                {
-                    (*s).best[j as usize] = off * local;
-                }
+    fn piece(&mut self, t: &Tread, points: &[V]) {
+        if t.flight == 0 {
+            for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                self.edge(a, b);
             }
-            i += 1;
+            return;
+        }
+        if t.first_step {
+            self.start = t.front;
+        }
+        if t.last_step {
+            let start = self.start;
+            self.edge(start[0], start[1]);
+            self.edge(start[0], t.back[0]);
+            self.edge(start[1], t.back[1]);
+            self.edge(t.back[0], t.back[1]);
         }
     }
 }
 
 unsafe extern "C" fn align_piece(ctx: *mut c_void, t: *mut Tread) {
-    let s: *mut StairSnap = ctx as *mut StairSnap;
-    if (*t).flight != 0 {
-        if (*t).first_step {
-            memcpy(
-                (&raw mut (*s).start as *mut V) as *mut c_void,
-                (&raw mut (*t).front as *mut V) as *mut c_void,
-                size_of::<[V; 2]>(),
-            );
-        }
-        if (*t).last_step {
-            align_stair_edge(s, (*s).start[0], (*s).start[1]);
-            {
-                let mut i: i32 = 0;
-                while i < 2 {
-                    align_stair_edge(s, (*s).start[i as usize], (*t).back[i as usize]);
-                    i += 1;
-                }
-            }
-            align_stair_edge(s, (*t).back[0], (*t).back[1]);
-        }
-    } else {
-        {
-            let mut i: i32 = 0;
-            while i < (*t).count {
-                align_stair_edge(
-                    s,
-                    *(*t).points.offset(i as isize),
-                    *(*t).points.offset(((i + 1) % (*t).count) as isize),
-                );
-                i += 1;
-            }
-        }
-    }
+    // SAFETY: `align_stair_walls` lends its state, and the layout the tread.
+    let (s, t) = (&mut *(ctx as *mut StairSnap), &*t);
+    s.piece(t, borrowed(t.points, t.count));
 }
 
 unsafe fn align_stair_walls(o: *mut Json) {
-    if count(get(plan(), c"walls".as_ptr().cast_mut())) == 0 {
+    let walls = PlanRef::from_raw(plan()).field(c"walls");
+    if walls.count() == 0 {
         return;
     }
-    let angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
-    let mut snap0: StairSnap = StairSnap {
-        layout: stair_layout(plan(), o, None, null_mut::<c_void>()),
-        axis: [
-            rotate(v(1.0f64, 0.0f64), angle),
-            rotate(v(0.0f64, -1i32 as f64), angle),
-        ],
-        best: [f64::INFINITY, f64::INFINITY],
-        reach: clamp(14.0f64 / fmax(tool_zoom(), 0.01f64), 2.0f64, 18.0f64),
-        both: !is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"straight".as_ptr().cast_mut(),
-        ) && !is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()),
-        spiral: is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"spiral".as_ptr().cast_mut(),
-        ),
-        ..Default::default()
+    let stair = PlanRef::from_raw(o);
+    let angle = stair.num(c"rotation");
+    let layout = stair_layout(plan(), o, None, null_mut());
+    let mut snap0 = StairSnap {
+        walls,
+        level: CStr::from_ptr(level_id()),
+        bottom: layout.bottom,
+        top: layout.top,
+        axis: [rotate(v(1.0, 0.0), angle), rotate(v(0.0, -1.0), angle)],
+        center: mul(add(layout.box_.lo, layout.box_.hi), 0.5),
+        start: [V::default(); 2],
+        best: [f64::INFINITY; 2],
+        reach: clamp(14.0 / fmax(tool_zoom(), 0.01), 2.0, 18.0),
+        both: !stair.is(c"type", c"straight") && !stair.is(c"type", c"ramp"),
+        spiral: stair.is(c"type", c"spiral"),
     };
-    snap0.center = mul(add(snap0.layout.box_.lo, snap0.layout.box_.hi), 0.5f64);
-    stair_layout(plan(), o, Some(align_piece), &raw mut snap0 as *mut c_void);
-    let mut q: V = xy(o);
-    {
-        let mut j: i32 = 0;
-        while j < 2 {
-            if (fpclassify(2, 1, -1i32, -2i32, 0, snap0.best[j as usize] as f64) <= 0) {
-                q = add(q, mul(snap0.axis[j as usize], snap0.best[j as usize]));
-            }
-            j += 1;
-        }
-    }
+    stair_layout(plan(), o, Some(align_piece), (&raw mut snap0).cast());
+    let moves = snap0.axis.into_iter().zip(snap0.best);
+    let q = moves
+        .filter(|(_, d)| d.is_finite())
+        .fold(stair.xy(), |q, (axis, d)| add(q, mul(axis, d)));
     set_stair_position(o, q);
 }
 
@@ -3606,7 +2811,11 @@ static mut rail_finishes: [Setting; 5] = unsafe {
 unsafe fn railing_dialog(o: *mut Json) {
     let mut f: [Setting; 12] = [Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 300.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 3.5f64, min: 0.5f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"newelSpacing".as_ptr().cast_mut(), label: wide_ptr!("Post spacing (0 for ends)"), type_: DISTANCE, initial: 72.0f64, min: 0.0f64, max: 480.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"balusterSpacing".as_ptr().cast_mut(), label: wide_ptr!("Baluster spacing"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"noRoomDef".as_ptr().cast_mut(), label: wide_ptr!("Ignore for room detection"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"newels".as_ptr().cast_mut(), label: wide_ptr!("Newel posts"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"newelWidth".as_ptr().cast_mut(), label: wide_ptr!("Newel width"), type_: POSITIVE, initial: rail_post_width(o), min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"balusterWidth".as_ptr().cast_mut(), label: wide_ptr!("Baluster width"), type_: POSITIVE, initial: 1.25f64, min: 0.5f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"handrailWidth".as_ptr().cast_mut(), label: wide_ptr!("Handrail width"), type_: POSITIVE, initial: 2.5f64, min: 1.0f64, max: 8.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"handrailHeight".as_ptr().cast_mut(), label: wide_ptr!("Handrail height"), type_: POSITIVE, initial: 1.75f64, min: 0.75f64, max: 8.0f64, ..Default::default() }];
     let t: *mut Json = copy(o);
-    setstr(t, c"railStyle".as_ptr().cast_mut(), rail_style(o));
+    setstr(
+        t,
+        c"railStyle".as_ptr().cast_mut(),
+        rail_style(PlanRef::from_raw(o)).as_ptr().cast_mut(),
+    );
     let mut fields: [Setting; 18] = [Setting::default(); 18];
     memcpy(
         (&raw mut fields as *mut Setting) as *mut c_void,
@@ -4972,4 +4181,325 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
     }
     drop(t);
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plan(*mut Json);
+
+    impl Plan {
+        fn new(source: &str) -> Self {
+            let root = unsafe { parse(source.as_ptr().cast_mut().cast(), source.len()) };
+            assert!(!root.is_null());
+            Self(root)
+        }
+
+        fn view(&self) -> PlanRef<'_> {
+            unsafe { PlanRef::from_raw(self.0) }
+        }
+    }
+
+    impl Drop for Plan {
+        fn drop(&mut self) {
+            unsafe { crate::drop(self.0) }
+        }
+    }
+
+    fn wall(id: &str, kind: &str, a: (f64, f64), b: (f64, f64)) -> String {
+        format!(
+            r#"{{"id":"{id}","levelId":"L","kind":"{kind}","thickness":4,"a":{{"x":{},"y":{}}},"b":{{"x":{},"y":{}}}}}"#,
+            a.0, a.1, b.0, b.1
+        )
+    }
+
+    fn list(items: &[String]) -> Plan {
+        Plan::new(&format!("[{}]", items.join(",")))
+    }
+
+    fn pairs(spans: impl IntoIterator<Item = Range1>) -> Vec<(f64, f64)> {
+        spans.into_iter().map(|r| (r.lo, r.hi)).collect()
+    }
+
+    fn span(lo: f64, hi: f64) -> Range1 {
+        Range1 { lo, hi }
+    }
+
+    fn near(a: V, b: V) -> bool {
+        dist(a, b) < 1e-6
+    }
+
+    const SQUARE: [V; 4] = [
+        V { x: 0.0, y: 0.0 },
+        V { x: 100.0, y: 0.0 },
+        V { x: 100.0, y: 50.0 },
+        V { x: 0.0, y: 50.0 },
+    ];
+
+    #[test]
+    fn spans_merge_and_leave_the_rest_open() {
+        let mut spans = vec![
+            span(50.0, 60.0),
+            span(0.0, 10.0),
+            span(10.5, 12.0),
+            span(2.0, 4.0),
+        ];
+        merge_spans(&mut spans);
+        assert_eq!(pairs(spans.clone()), [(0.0, 12.0), (50.0, 60.0)]);
+        assert_eq!(
+            pairs(open_spans(&spans, 100.0)),
+            [(0.0, 0.0), (12.0, 50.0), (60.0, 100.0)]
+        );
+        assert_eq!(
+            pairs(rail_stretches(&[0.0, 80.0, 100.0], &spans, 100.0)),
+            [(12.0, 50.0), (60.0, 80.0), (80.0, 100.0)]
+        );
+    }
+
+    #[test]
+    fn only_guarding_walls_cover_a_well_edge() {
+        let walls = list(&[
+            wall("w", "", (20.0, 1.0), (60.0, 1.0)),
+            wall("d", "divider", (0.0, 0.0), (100.0, 0.0)),
+            wall("x", "", (0.0, -50.0), (0.0, 50.0)),
+        ]);
+        let (a, b) = (v(0.0, 0.0), v(100.0, 0.0));
+        let found = wall_covers(walls.view(), c"L", a, b, None);
+        assert_eq!(pairs(found), [(18.0, 62.0)]);
+        assert!(wall_covers(walls.view(), c"M", a, b, None).is_empty());
+
+        let many = vec![wall("w", "", (0.0, 0.0), (9.0, 0.0)); SPAN_LIMIT + 4];
+        let found = wall_covers(list(&many).view(), c"L", a, b, None);
+        assert_eq!(found.len(), SPAN_LIMIT);
+    }
+
+    #[test]
+    fn gaps_need_matching_height_and_width() {
+        let rail = Plan::new(&wall("r", "railing", (0.0, 0.0), (100.0, 0.0)));
+        let door = |lo, hi, height| Arrival {
+            a: v(lo, 2.0),
+            b: v(hi, 2.0),
+            height,
+        };
+        let doors = [
+            door(10.0, 46.0, 109.0),
+            door(60.0, 64.0, 108.0),
+            door(70.0, 90.0, 0.0),
+        ];
+        let gaps = railing_gaps(&doors, rail.view(), 108.0, 8);
+        assert_eq!(pairs(gaps), [(10.0, 46.0)]);
+        assert!(railing_gaps(&doors, rail.view(), 108.0, 0).is_empty());
+    }
+
+    #[test]
+    fn spiral_exits_stop_at_the_limit() {
+        let mut doors = Doors {
+            e: Vec::new(),
+            center: v(0.0, 0.0),
+            size: 10.0,
+            rotation: 0.0,
+        };
+        let q = [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0)];
+        doors.add_exits(&q, 5.0);
+        assert_eq!(doors.e.len(), 1);
+        for _ in 0..20 {
+            doors.add_exits(&q, 5.0);
+        }
+        assert_eq!(doors.e.len(), EXIT_LIMIT);
+    }
+
+    #[test]
+    fn rail_list_shares_newels_and_stops_at_its_limit() {
+        let owner = Plan::new(r#"{"newelSpacing":40,"balusterSpacing":5}"#);
+        let mut list = RailList::default();
+        let run = |lo: f64, hi: f64| RailRun {
+            a: v(lo, 0.0),
+            b: v(hi, 0.0),
+            owner: owner.0,
+            start: true,
+            end: true,
+            ..Default::default()
+        };
+        unsafe {
+            rail_add(&raw mut list, run(0.0, 0.01));
+            assert_eq!(list.n, 0);
+            rail_add(&raw mut list, run(0.0, 100.0));
+            rail_add(&raw mut list, run(100.0, 150.0));
+            for _ in 0..RUN_LIMIT {
+                rail_add(&raw mut list, run(200.0, 210.0));
+            }
+            let runs = borrowed(list.runs, list.n);
+            assert_eq!(runs.len(), RUN_LIMIT as usize);
+            assert_eq!(
+                (runs[0].start, runs[0].posts, runs[0].pickets),
+                (true, 2, 19)
+            );
+            assert_eq!(
+                (runs[1].start, runs[1].end, runs[1].posts),
+                (false, true, 1)
+            );
+            assert_eq!(CStr::from_ptr(runs[0].style), c"balusters");
+            free(list.runs.cast());
+        }
+    }
+
+    #[test]
+    fn railings_break_at_walls_and_share_one_newel() {
+        let walls = list(&[
+            wall("b", "railing", (0.0, 0.0), (100.0, 0.0)),
+            wall("a", "railing", (40.0, 0.0), (40.0, 60.0)),
+        ]);
+        let (first, second) = (walls.view().at(0), walls.view().at(1));
+        assert_eq!(rail_breaks(walls.view(), first, c"L"), [0.0, 40.0, 100.0]);
+        assert!(!owns_newel(walls.view(), first, v(40.0, 0.0)));
+        assert!(owns_newel(walls.view(), second, v(40.0, 0.0)));
+    }
+
+    #[test]
+    fn upper_guard_follows_the_flight_below() {
+        let mut upper = RailRun {
+            b: v(100.0, 0.0),
+            za: 100.0,
+            zb: 100.0,
+            height: 36.0,
+            start: true,
+            end: true,
+            ..Default::default()
+        };
+        let flight = |offset| LowerRail {
+            run: RailRun {
+                a: v(0.0, 3.0),
+                b: v(100.0, 3.0),
+                zb: 100.0,
+                height: 36.0,
+                ..Default::default()
+            },
+            offset,
+        };
+        follow_flight(&mut upper, &[flight(0.0)], 0.0);
+        assert!(!upper.follows);
+        follow_flight(&mut upper, &[flight(3.0)], 0.0);
+        assert!(upper.follows && upper.start && !upper.end);
+        assert_eq!((upper.lower_a, upper.lower_b), (36.0, 136.0));
+    }
+
+    #[test]
+    fn edge_settings_override_walls_and_sides() {
+        let walls = list(&[wall("w", "", (0.0, -2.0), (50.0, -2.0))]);
+        let edge = Section::level(v(0.0, 0.0), v(100.0, 0.0), v(0.0, 1.0), 9.0, Some(1), c"f1");
+        let rails = |stair: &str| {
+            let o = Plan::new(stair);
+            edge.rails(o.view(), walls.view(), Vec::new)
+                .iter()
+                .map(|r| (r.a.x, r.b.x))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rails(r#"{"levelId":"L"}"#), [(50.0, 100.0)]);
+        assert!(rails(r#"{"levelId":"L","railRight":false}"#).is_empty());
+        assert!(rails(r#"{"levelId":"L","railEdges":{"right:f1":"off"}}"#).is_empty());
+        assert_eq!(
+            rails(r#"{"levelId":"L","railRight":false,"railEdges":{"right:f1":"on"}}"#),
+            [(0.0, 100.0)]
+        );
+    }
+
+    #[test]
+    fn guards_stop_where_the_floor_does() {
+        let found = floor_spans(0.0, 100.0, 50, |t| t < 30.5 || t > 70.25);
+        assert_eq!(found.len(), 2);
+        assert!(found[0].lo == 0.0 && (found[0].hi - 30.5).abs() < 1e-6);
+        assert!((found[1].lo - 70.25).abs() < 1e-6 && found[1].hi == 100.0);
+
+        let o = Plan::new(r#"{"railHeight":40}"#);
+        let sides = well_sides(&SQUARE, None, 1.0);
+        assert_eq!(sides.len(), 4);
+        let guards = sides[0].guards(o.view(), &[], None, span(10.0, 100.0), 9.0);
+        assert_eq!(guards.len(), 1);
+        assert!(near(guards[0].a, v(10.0, 1.75)) && near(guards[0].b, v(100.0, 1.75)));
+        assert_eq!((guards[0].height, guards[0].guard), (40.0, true));
+        let short = sides[0].guards(o.view(), &[], None, span(0.0, 1.9), 9.0);
+        assert!(short.is_empty());
+    }
+
+    #[test]
+    fn guard_belongs_to_the_largest_stair_inside() {
+        let sources = Plan::new(
+            r#"[{"index":0,"x":1,"y":1,"area":5},{"index":1,"x":9,"y":9,"area":4},
+                {"index":1,"x":8,"y":8,"area":4},{"index":2,"x":99,"y":9,"area":50}]"#,
+        );
+        let corner = v(0.0, 0.0);
+        assert_eq!(guard_owner(sources.view(), corner, |q| q.x < 10.0), Some(1));
+        assert_eq!(guard_owner(sources.view(), corner, |_| false), Some(0));
+    }
+
+    #[test]
+    fn stairwell_reuses_walls_and_leaves_the_arrival_open() {
+        let walls = list(&[wall("w", "", (0.0, -3.0), (100.0, -3.0))]);
+        let door = Arrival {
+            a: SQUARE[1],
+            b: SQUARE[2],
+            height: 0.0,
+        };
+        let edges = well_edges(walls.view(), c"L", &SQUARE, &[door]);
+        let kinds: Vec<_> = edges.iter().map(|e| e.kind).collect();
+        use WellKind::*;
+        assert_eq!(kinds, [Wall, Passage, Railing, Railing]);
+        let want = [
+            v(-1.75, -3.0),
+            v(100.0, -3.0),
+            v(100.0, 51.75),
+            v(-1.75, 51.75),
+        ];
+        let corners = well_corners(&SQUARE, &edges);
+        assert!(corners.iter().zip(want).all(|(&a, b)| near(a, b)));
+    }
+
+    #[test]
+    fn free_standing_well_links_to_the_nearest_wall() {
+        let walls = list(&[
+            wall("far", "", (-90.0, -50.0), (-90.0, 90.0)),
+            wall("near", "", (130.0, -50.0), (130.0, 90.0)),
+        ]);
+        let link = well_link(walls.view(), 2, c"L", &SQUARE).unwrap();
+        assert!(near(link.0, SQUARE[1]) && near(link.1, v(130.0, 0.0)));
+        let link = well_link(walls.view(), 1, c"L", &SQUARE).unwrap();
+        assert!(near(link.1, v(-90.0, 0.0)));
+        let touching = list(&[wall("t", "", (100.2, -50.0), (100.2, 90.0))]);
+        assert!(well_link(touching.view(), 1, c"L", &SQUARE).is_none());
+    }
+
+    #[test]
+    fn corner_search_keeps_the_nearest_faces() {
+        let mut items: Vec<_> = (0..FACE_LIMIT + 6)
+            .map(|i| {
+                wall(
+                    "w",
+                    "",
+                    (0.0, 30.0 - i as f64 * 0.25),
+                    (99.0, 30.0 - i as f64 * 0.25),
+                )
+            })
+            .collect();
+        items.push(wall("s", "", (-5.0, -50.0), (-5.0, 90.0)));
+        let faces = nearby_faces(list(&items).view(), c"L", v(0.0, 0.0), 60.0);
+        assert_eq!(faces.len(), FACE_LIMIT);
+        let (right, ahead) = nearest_corner(&faces, false).unwrap();
+        let (left_side, left_ahead) = nearest_corner(&faces, true).unwrap();
+        assert!(near(right.toward, left_ahead.toward) && near(ahead.toward, left_side.toward));
+        assert!((right.d + ahead.d - 13.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flight_lands_on_the_nearest_landing_side() {
+        let stairs = Plan::new(
+            r#"[{"type":"straight","levelId":"L"},
+                {"type":"landing","levelId":"L","x":0,"y":0,"width":80,"length":40}]"#,
+        );
+        let find = |q| landing_spot(stairs.view(), c"L", 36.0, q);
+        let spot = find(v(35.0, 30.0)).unwrap();
+        assert_eq!(spot.index, 1);
+        assert!(near(spot.top, v(22.0, 20.0)) && near(spot.inward, v(0.0, -1.0)));
+        assert!(find(v(5.0, 5.0)).is_none() && find(v(0.0, 90.0)).is_none());
+    }
 }

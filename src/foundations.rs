@@ -1,7 +1,10 @@
 use crate::*;
+use std::ffi::CStr;
 const BASE_SEGMENTS: i32 = 8192;
 const BASE_PIERS: i32 = 8192;
-#[repr(C)]
+const OUTSIDE: i32 = 0;
+const ROOM: i32 = 1;
+const GARAGE: i32 = 2;
 #[derive(Copy, Clone, Default)]
 struct Support {
     pub a: V,
@@ -9,7 +12,7 @@ struct Support {
     pub dir: V,
     pub shift: V,
     pub ends: [V; 2],
-    pub group: i32,
+    pub group: usize,
     pub exterior: bool,
     pub garage: bool,
     pub used: bool,
@@ -23,23 +26,73 @@ fn precise(p: V) -> V {
     return v(rounded(p.x), rounded(p.y));
 }
 
-unsafe fn side_kind(p: *mut Json, f: *mut Faces, i: i32) -> i32 {
-    if (i < 0 || !building_room(p, (*f).room.offset(i as isize))) {
-        return 0;
+/// One room boundary, reduced to the facts the support layout needs.
+/// Sides are OUTSIDE, ROOM or GARAGE.
+#[derive(Copy, Clone)]
+struct BoundaryEdge {
+    a: V,
+    b: V,
+    left: i32,
+    right: i32,
+    bearing: bool,
+    thickness: f64,
+}
+
+unsafe fn side_kind(p: *mut Json, f: &Faces, i: i32) -> i32 {
+    if i < 0 || i >= f.n || f.room.is_null() {
+        return OUTSIDE;
     }
-    let t: *mut Json = (*(*f).room.offset(i as isize)).tag;
-    return if strcmp(room_kind(app.lib, p, t), c"garage".as_ptr().cast_mut()) == 0 {
-        2
+    let room: *mut Room = f.room.offset(i as isize);
+    if !building_room(p, room) {
+        return OUTSIDE;
+    }
+    return if strcmp(
+        room_kind(app.lib, p, (*room).tag),
+        c"garage".as_ptr().cast_mut(),
+    ) == 0
+    {
+        GARAGE
     } else {
-        1
+        ROOM
     };
 }
 
-unsafe fn root_segment(lines: *mut Support, mut i: i32) -> i32 {
-    while (*lines.offset(i as isize)).group != i {
-        (*lines.offset(i as isize)).group =
-            (*lines.offset((*lines.offset(i as isize)).group as isize)).group;
-        i = (*lines.offset(i as isize)).group;
+/// Reads the detected room edges once so the layout itself needs no pointers.
+unsafe fn boundary_edges(p: *mut Json, f: *mut Faces) -> Vec<BoundaryEdge> {
+    let f: &Faces = &*f;
+    let stretches: &[Stretch] = if f.edge.is_null() || f.edges <= 0 {
+        &[]
+    } else {
+        // SAFETY: detect owns `edges` entries until free_faces.
+        std::slice::from_raw_parts(f.edge, f.edges as usize)
+    };
+    let mut edges: Vec<BoundaryEdge> = Vec::with_capacity(stretches.len());
+    for e in stretches {
+        let left: i32 = side_kind(p, f, e.left);
+        let right: i32 = side_kind(p, f, e.right);
+        let outside: bool = left == OUTSIDE || right == OUTSIDE;
+        edges.push(BoundaryEdge {
+            a: e.a,
+            b: e.b,
+            left,
+            right,
+            bearing: left == ROOM
+                && right == ROOM
+                && flag(e.wall, c"bearingFooting".as_ptr().cast_mut()),
+            thickness: if outside {
+                num(e.wall, c"thickness".as_ptr().cast_mut())
+            } else {
+                0.0f64
+            },
+        });
+    }
+    return edges;
+}
+
+fn root_segment(lines: &mut [Support], mut i: usize) -> usize {
+    while lines[i].group != i {
+        lines[i].group = lines[lines[i].group].group;
+        i = lines[i].group;
     }
     return i;
 }
@@ -48,788 +101,495 @@ fn touch(a: V, b: V) -> bool {
     return dist(a, b) < 0.05f64;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// Finds the lines ending near a point. Small sets skip the hash and list
+/// every line, larger sets list the lines in the surrounding cells.
+#[derive(Default)]
 struct Endpoints {
-    pub heads: *mut i32,
-    pub next: *mut i32,
-    pub items: *mut i32,
-    pub seen: *mut bool,
-    pub mask: i32,
-    pub count: i32,
+    heads: Vec<i32>,
+    next: Vec<i32>,
+    items: Vec<usize>,
+    seen: Vec<bool>,
+    mask: u32,
 }
 fn endpoint_cell(value: f64) -> i32 {
     return floor(clamp(value, -1000000000.0f64, 1000000000.0f64)) as i32;
 }
 
-unsafe fn endpoint_bin(e: *mut Endpoints, x: i32, y: i32) -> i32 {
-    return ((((x as u32) * 73856093u32) ^ ((y as u32) * 19349663u32)) & ((*e).mask as u32)) as i32;
-}
-
-unsafe fn link_endpoint(e: *mut Endpoints, slot: i32, q: V) {
-    let key: i32 = endpoint_bin(e, endpoint_cell(q.x), endpoint_cell(q.y));
-    (*(*e).next.offset(slot as isize)) = *(*e).heads.offset(key as isize);
-    (*(*e).heads.offset(key as isize)) = slot;
-}
-
-unsafe fn move_endpoint(e: *mut Endpoints, slot: i32, old: V, q: V) {
-    if (*e).heads.is_null() {
-        return;
-    }
-    let key: i32 = endpoint_bin(e, endpoint_cell(old.x), endpoint_cell(old.y));
-    let mut link: *mut i32 = (*e).heads.offset(key as isize);
-    while (*link) >= 0 && (*link) != slot {
-        link = (*e).next.offset(*link as isize);
-    }
-    if (*link) >= 0 {
-        (*link) = *(*e).next.offset(slot as isize);
-    }
-    link_endpoint(e, slot, q);
-}
-
-unsafe fn index_ends(lines: *mut Support, n: i32) -> Endpoints {
-    if n <= 0 {
-        return Endpoints::default();
-    }
-    let mut e: Endpoints = Endpoints {
-        items: (resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>())) as *mut i32),
-        ..Default::default()
-    };
-    if n < 32 {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                (*e.items.offset(i as isize)) = i;
-                i += 1;
-            }
+impl Endpoints {
+    fn new(lines: &[Support]) -> Self {
+        let n: usize = lines.len();
+        if n < 32 {
+            return Self {
+                items: (0..n).collect(),
+                ..Default::default()
+            };
         }
-        e.count = n;
+        let mut bins: usize = 64;
+        while bins < 4 * n {
+            bins *= 2;
+        }
+        let mut e = Self {
+            heads: vec![-1i32; bins],
+            next: vec![-1i32; n * 2],
+            items: Vec::with_capacity(n),
+            seen: vec![false; n],
+            mask: (bins - 1) as u32,
+        };
+        for (i, s) in lines.iter().enumerate() {
+            e.link(i * 2, s.a);
+            e.link(i * 2 + 1, s.b);
+        }
         return e;
     }
-    let mut bins: i32 = 64;
-    while bins < 4 * n {
-        bins *= 2;
+
+    fn hashed(&self) -> bool {
+        return !self.heads.is_empty();
     }
-    e.mask = bins - 1;
-    e.heads = (resize(null_mut::<c_void>(), ((bins as usize) * size_of::<i32>())) as *mut i32);
-    e.next = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * 2usize * size_of::<i32>()),
-    ) as *mut i32);
-    e.seen = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<bool>())) as *mut bool);
-    {
-        let mut i: i32 = 0;
-        while i < bins {
-            (*e.heads.offset(i as isize)) = -1i32;
-            i += 1;
+
+    fn bin(&self, x: i32, y: i32) -> usize {
+        return (((x as u32).wrapping_mul(73856093u32) ^ (y as u32).wrapping_mul(19349663u32))
+            & self.mask) as usize;
+    }
+
+    fn link(&mut self, slot: usize, q: V) {
+        let key: usize = self.bin(endpoint_cell(q.x), endpoint_cell(q.y));
+        self.next[slot] = self.heads[key];
+        self.heads[key] = slot as i32;
+    }
+
+    /// Moves one end of a line (slot = line * 2 + end) to a new position.
+    fn relink(&mut self, slot: usize, old: V, q: V) {
+        if !self.hashed() {
+            return;
         }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                link_endpoint(&raw mut e, i * 2, (*lines.offset(i as isize)).a);
-                link_endpoint(&raw mut e, i * 2 + 1, (*lines.offset(i as isize)).b);
-                (*e.seen.offset(i as isize)) = false;
+        let key: usize = self.bin(endpoint_cell(old.x), endpoint_cell(old.y));
+        if self.heads[key] == slot as i32 {
+            self.heads[key] = self.next[slot];
+        } else {
+            let mut k: i32 = self.heads[key];
+            while k >= 0 {
+                let following: i32 = self.next[k as usize];
+                if following == slot as i32 {
+                    self.next[k as usize] = self.next[slot];
+                    break;
+                }
+                k = following;
             }
-            i += 1;
         }
+        self.link(slot, q);
     }
-    return e;
-}
 
-unsafe fn release_ends(e: *mut Endpoints) {
-    free((*e).heads as *mut c_void);
-    free((*e).next as *mut c_void);
-    free((*e).items as *mut c_void);
-    free((*e).seen as *mut c_void);
-}
-
-unsafe extern "C" fn endpoint_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    return (*(a as *mut i32)) - (*(b as *mut i32));
-}
-
-unsafe fn near_end(e: *mut Endpoints, p: V, other: *mut V) {
-    if (*e).heads.is_null() {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*e).count {
-            (*(*e).seen.offset(*(*e).items.offset(i as isize) as isize)) = false;
-            i += 1;
+    /// Leaves the candidate lines in `items`, in ascending order.
+    fn near(&mut self, p: V, other: Option<V>) {
+        if !self.hashed() {
+            return;
         }
-    }
-    (*e).count = 0;
-    {
-        let mut pass: i32 = 0;
-        while (pass <= ((other != (null_mut::<c_void>() as *mut V)) as i32)) {
-            {
-                let q: V = if pass != 0 { (*other) } else { p };
-                let x0: i32 = endpoint_cell(q.x - 0.051f64);
-                let x1: i32 = endpoint_cell(q.x + 0.051f64);
-                let y0: i32 = endpoint_cell(q.y - 0.051f64);
-                let y1: i32 = endpoint_cell(q.y + 0.051f64);
-                {
-                    let mut x: i32 = x0;
-                    while x <= x1 {
-                        {
-                            let mut y: i32 = y0;
-                            while y <= y1 {
-                                {
-                                    let mut k: i32 =
-                                        *(*e).heads.offset(endpoint_bin(e, x, y) as isize);
-                                    while k >= 0 {
-                                        {
-                                            let i: i32 = k / 2;
-                                            if !(*(*e).seen.offset(i as isize)) {
-                                                (*(*e).seen.offset(i as isize)) = true;
-                                                (*(*e).items.offset({
-                                                    let old = (*e).count;
-                                                    (*e).count += 1;
-                                                    old
-                                                }
-                                                    as isize)) = i;
-                                            }
-                                        }
-                                        k = *(*e).next.offset(k as isize);
-                                    }
-                                }
-                                y += 1;
-                            }
+        for &i in &self.items {
+            self.seen[i] = false;
+        }
+        self.items.clear();
+        for q in std::iter::once(p).chain(other) {
+            let x0: i32 = endpoint_cell(q.x - 0.051f64);
+            let x1: i32 = endpoint_cell(q.x + 0.051f64);
+            let y0: i32 = endpoint_cell(q.y - 0.051f64);
+            let y1: i32 = endpoint_cell(q.y + 0.051f64);
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    let mut k: i32 = self.heads[self.bin(x, y)];
+                    while k >= 0 {
+                        let i: usize = (k / 2) as usize;
+                        if !self.seen[i] {
+                            self.seen[i] = true;
+                            self.items.push(i);
                         }
-                        x += 1;
+                        k = self.next[k as usize];
                     }
                 }
             }
-            pass += 1;
         }
-    }
-    if (*e).count > 1 {
-        qsort(
-            (*e).items as *mut c_void,
-            (*e).count as usize,
-            size_of::<i32>(),
-            endpoint_order as *mut c_void,
-        );
+        self.items.sort_unstable();
     }
 }
 
-unsafe fn connect(s: *mut Support, t: *mut Support) -> bool {
-    return (touch((*s).a, (*t).a) as i32) != 0
-        || (touch((*s).a, (*t).b) as i32) != 0
-        || (touch((*s).b, (*t).a) as i32) != 0
-        || (touch((*s).b, (*t).b) as i32) != 0;
+fn connect(s: &Support, t: &Support) -> bool {
+    return touch(s.a, t.a) || touch(s.a, t.b) || touch(s.b, t.a) || touch(s.b, t.b);
 }
 
-unsafe fn compact_lines(lines: *mut Support, n: i32) -> i32 {
-    let mut m: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if !(*lines.offset(i as isize)).used
-                && dist((*lines.offset(i as isize)).a, (*lines.offset(i as isize)).b) >= 1.0f64
-            {
-                (*lines.offset({
-                    let old = m;
-                    m += 1;
-                    old
-                } as isize)) = *lines.offset(i as isize);
-            }
-            i += 1;
-        }
-    }
-    return m;
+/// A generated wall. A straight run is not merged across one of its ends.
+#[derive(Copy, Clone)]
+struct Break {
+    a: V,
+    b: V,
+    axis: V,
 }
 
-unsafe fn has_break(p: *mut Json, level: *mut Json, q: V, axis: V) -> bool {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if ((is(w, c"levelId".as_ptr().cast_mut(), id(level)) as i32) != 0
-                    && (flag(w, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
-                    && fabs(cross(unit(vec(w)), axis)) < 0.001f64
-                    && ((touch(pt(w, c"a".as_ptr().cast_mut()), q) as i32) != 0
-                        || (touch(pt(w, c"b".as_ptr().cast_mut()), q) as i32) != 0))
-                {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
+fn has_break(breaks: &[Break], q: V, axis: V) -> bool {
+    return breaks
+        .iter()
+        .any(|w| fabs(cross(w.axis, axis)) < 0.001f64 && (touch(w.a, q) || touch(w.b, q)));
+}
+
+/// Every slot of a list in order. Empty slots read as missing nodes.
+fn items<'a>(list: PlanRef<'a>) -> impl Iterator<Item = PlanRef<'a>> {
+    return (0..list.count()).map(move |i| list.at(i));
+}
+
+fn ring_points(pts: PlanRef<'_>) -> Vec<V> {
+    return items(pts).map(PlanRef::xy).collect();
+}
+
+fn level_breaks(p: PlanRef<'_>, level: PlanRef<'_>) -> Vec<Break> {
+    return items(p.field(c"walls"))
+        .filter(|w| w.is(c"levelId", level.id()) && w.flag(c"foundationAuto"))
+        .map(|w| Break {
+            a: w.point(c"a"),
+            b: w.point(c"b"),
+            axis: unit(w.direction()),
+        })
+        .collect();
 }
 
 // Plain joints are removed from the calculation itself. For generated walls
-// only, a straight line may also continue past branches on one side.
+// only (`breaks` given), a straight line may also continue past branches on
+// one side.
 
-unsafe fn join_lines(p: *mut Json, level: *mut Json, lines: *mut Support, n: i32) -> i32 {
-    let mut ends: Endpoints = index_ends(lines, n);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let s: *mut Support = lines.offset(i as isize);
-                if (*s).used {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut end: i32 = 0;
-                    while end < 2 {
-                        'cycle3: loop {
-                            let q: V = if end != 0 { (*s).b } else { (*s).a };
-                            let mut other_end: V = V::default();
-                            let mut continuation: i32 = -1i32;
-                            let mut sides: i32 = 0;
-                            near_end(&raw mut ends, q, null_mut::<V>());
-                            {
-                                let mut k: i32 = 0;
-                                'cycle4: while k < ends.count {
-                                    {
-                                        let j: i32 = *ends.items.offset(k as isize);
-                                        let t: *mut Support = lines.offset(j as isize);
-                                        if j == i
-                                            || ((*t).used as i32) != 0
-                                            || (!touch((*t).a, q) && !touch((*t).b, q))
-                                        {
-                                            {
-                                                k += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        let other: V = if (touch((*t).a, q) as i32) != 0 {
-                                            (*t).b
-                                        } else {
-                                            (*t).a
-                                        };
-                                        let side: f64 = cross((*s).dir, sub(other, q));
-                                        if fabs(cross((*s).dir, (*t).dir)) < 0.001f64
-                                            && fabs(side) < 0.01f64
-                                        {
-                                            if (continuation >= 0
-                                                || dot(sub(other, q), (*s).dir)
-                                                    * ((if end != 0 { 1 } else { (-1i32) }) as f64)
-                                                    <= 0.0f64)
-                                            {
-                                                continuation = -1i32;
-                                                break 'cycle4;
-                                            }
-                                            other_end = other;
-                                            continuation = j;
-                                        } else {
-                                            sides |= if side > 0.0f64 { 1 } else { 2 };
-                                        }
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            if (continuation < 0
-                                || sides == 3
-                                || (if !level.is_null() {
-                                    ((sides == 0) as i32)
-                                } else {
-                                    sides
-                                }) != 0)
-                            {
-                                break 'cycle3;
-                            }
-                            let t: *mut Support = lines.offset(continuation as isize);
-                            if level.is_null() && ((*t).exterior as i32) != ((*s).exterior as i32) {
-                                break 'cycle3;
-                            }
-                            if !level.is_null() && (has_break(p, level, q, (*s).dir) as i32) != 0 {
-                                break 'cycle3;
-                            }
-                            move_endpoint(&raw mut ends, i * 2 + end, q, other_end);
-                            if end != 0 {
-                                (*s).b = other_end;
-                            } else {
-                                (*s).a = other_end;
-                            }
-                            {
-                                let place = &raw mut (*s).garage;
-                                *place = ((*place as i32) | ((*t).garage as i32)) != 0;
-                                *place
-                            };
-                            {
-                                let place = &raw mut (*s).exterior;
-                                *place = ((*place as i32) | ((*t).exterior as i32)) != 0;
-                                *place
-                            };
-                            (*t).used = true;
-                        }
-                        end += 1;
-                    }
-                }
-            }
-            i += 1;
+fn join_lines(lines: &mut Vec<Support>, breaks: Option<&[Break]>) {
+    let mut ends: Endpoints = Endpoints::new(lines);
+    for i in 0..lines.len() {
+        if lines[i].used {
+            continue;
         }
-    }
-    release_ends(&raw mut ends);
-    return compact_lines(lines, n);
-}
-
-unsafe fn support_lines(
-    p: *mut Json,
-    f: *mut Faces,
-    width: f64,
-    lines: *mut Support,
-    perimeter: bool,
-) -> i32 {
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*f).edges {
-            {
-                let e: Stretch = *(*f).edge.offset(i as isize);
-                let left: i32 = side_kind(p, f, e.left);
-                let right: i32 = side_kind(p, f, e.right);
-                if left == right
-                    && !(left == 1
-                        && (flag(e.wall, c"bearingFooting".as_ptr().cast_mut()) as i32) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
+        for end in 0..2usize {
+            loop {
+                let s: Support = lines[i];
+                let q: V = if end != 0 { s.b } else { s.a };
+                let mut other_end: V = V::default();
+                let mut continuation: Option<usize> = None;
+                let mut sides: i32 = 0;
+                ends.near(q, None);
+                for k in 0..ends.items.len() {
+                    let j: usize = ends.items[k];
+                    let t: Support = lines[j];
+                    if j == i || t.used || (!touch(t.a, q) && !touch(t.b, q)) {
+                        continue;
                     }
-                }
-                if left != 0 && right != 0 && (perimeter as i32) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let outside: bool = left == 0 || right == 0;
-                let mut a: V = e.a;
-                let mut b: V = e.b;
-                if left == 0 {
-                    a = e.b;
-                    b = e.a;
-                }
-                let d: V = unit(sub(b, a));
-                (*lines.offset(n as isize)) = Support {
-                    a: a,
-                    b: b,
-                    dir: d,
-                    shift: if (outside as i32) != 0 {
-                        mul(
-                            perp(d),
-                            (width - num(e.wall, c"thickness".as_ptr().cast_mut())) * 0.5f64,
-                        )
+                    let other: V = if touch(t.a, q) { t.b } else { t.a };
+                    let side: f64 = cross(s.dir, sub(other, q));
+                    if fabs(cross(s.dir, t.dir)) < 0.001f64 && fabs(side) < 0.01f64 {
+                        if continuation.is_some()
+                            || dot(sub(other, q), s.dir) * (if end != 0 { 1.0f64 } else { -1.0f64 })
+                                <= 0.0f64
+                        {
+                            continuation = None;
+                            break;
+                        }
+                        other_end = other;
+                        continuation = Some(j);
                     } else {
-                        v(0.0f64, 0.0f64)
-                    },
-                    group: n,
-                    exterior: outside,
-                    garage: left == 2 || right == 2,
-                    ..Default::default()
+                        sides |= if side > 0.0f64 { 1 } else { 2 };
+                    }
+                }
+                let Some(j) = continuation else {
+                    break;
                 };
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    let mut ends: Endpoints = index_ends(lines, n);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                near_end(
-                    &raw mut ends,
-                    (*lines.offset(i as isize)).a,
-                    &raw mut (*lines.offset(i as isize)).b,
-                );
+                if sides == 3
+                    || (if breaks.is_some() {
+                        sides == 0
+                    } else {
+                        sides != 0
+                    })
                 {
-                    let mut k: i32 = 0;
-                    'cycle3: while (k < ends.count && (*ends.items.offset(k as isize)) < i) {
-                        {
-                            let j: i32 = *ends.items.offset(k as isize);
-                            let s: *mut Support = lines.offset(i as isize);
-                            let t: *mut Support = lines.offset(j as isize);
-                            if fabs(cross((*s).dir, (*t).dir)) > 0.001f64
-                                || !connect(s, t)
-                                || fabs(cross((*s).dir, sub((*t).a, (*s).a))) > 0.5f64
-                                || fabs(cross((*s).dir, sub((*t).b, (*s).a))) > 0.5f64
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            (*s).through[(((touch((*s).b, (*t).a) as i32) != 0
-                                || (touch((*s).b, (*t).b) as i32) != 0)
-                                as i32) as usize] = true;
-                            (*t).through[(((touch((*t).b, (*s).a) as i32) != 0
-                                || (touch((*t).b, (*s).b) as i32) != 0)
-                                as i32) as usize] = true;
-                            let a: i32 = root_segment(lines, i);
-                            let b: i32 = root_segment(lines, j);
-                            if a == b {
-                                {
-                                    k += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let first: bool = (if ((*lines.offset(a as isize)).exterior as i32)
-                                != ((*lines.offset(b as isize)).exterior as i32)
-                            {
-                                ((*lines.offset(a as isize)).exterior as i32)
-                            } else {
-                                ((dist(
-                                    (*lines.offset(a as isize)).a,
-                                    (*lines.offset(a as isize)).b,
-                                ) > dist(
-                                    (*lines.offset(b as isize)).a,
-                                    (*lines.offset(b as isize)).b,
-                                )) as i32)
-                            }) != 0;
-                            (*lines.offset((if (first as i32) != 0 { b } else { a }) as isize))
-                                .group = if (first as i32) != 0 { a } else { b };
-                        }
-                        k += 1;
-                    }
+                    break;
                 }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let ref_: *mut Support = lines.offset(root_segment(lines, i) as isize);
-                let normal: V = perp((*lines.offset(i as isize)).dir);
-                (*lines.offset(i as isize)).shift = mul(
-                    normal,
-                    dot(
-                        normal,
-                        sub(add((*ref_).a, (*ref_).shift), (*lines.offset(i as isize)).a),
-                    ),
-                );
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let s: *mut Support = lines.offset(i as isize);
-                {
-                    let mut end: i32 = 0;
-                    while end < 2 {
-                        {
-                            let q: V = if end != 0 { (*s).b } else { (*s).a };
-                            let origin: V = add(q, (*s).shift);
-                            let mut best: V = origin;
-                            let mut confidence: f64 = 0.0f64;
-                            near_end(&raw mut ends, q, null_mut::<V>());
-                            {
-                                let mut k: i32 = 0;
-                                'cycle7: while k < ends.count {
-                                    {
-                                        let j: i32 = *ends.items.offset(k as isize);
-                                        let t: *mut Support = lines.offset(j as isize);
-                                        if i == j || (!touch(q, (*t).a) && !touch(q, (*t).b)) {
-                                            {
-                                                k += 1;
-                                                continue 'cycle7;
-                                            }
-                                        }
-                                        let det: f64 = cross((*s).dir, (*t).dir);
-                                        if fabs(det) < 0.001f64 {
-                                            {
-                                                k += 1;
-                                                continue 'cycle7;
-                                            }
-                                        }
-                                        let d: f64 =
-                                            cross(sub(add(q, (*t).shift), origin), (*t).dir) / det;
-                                        let score: f64 = fabs(det)
-                                            + ((if !(*s).through[end as usize]
-                                                && ((*t).through[touch(q, (*t).b) as usize] as i32)
-                                                    != 0
-                                            {
-                                                2
-                                            } else {
-                                                0
-                                            })
-                                                as f64);
-                                        let limit: f64 = 4.0f64
-                                            * fmax(
-                                                width,
-                                                fmax(length((*s).shift), length((*t).shift)),
-                                            )
-                                            + 2.0f64;
-                                        if score > confidence
-                                            && hypot(d, length((*s).shift)) <= limit
-                                        {
-                                            best = add(origin, mul((*s).dir, d));
-                                            confidence = score;
-                                        }
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            (*s).ends[end as usize] = precise(best);
-                        }
-                        end += 1;
-                    }
+                let t: Support = lines[j];
+                match breaks {
+                    None if t.exterior != s.exterior => break,
+                    Some(walls) if has_break(walls, q, s.dir) => break,
+                    _ => {}
                 }
+                ends.relink(i * 2 + end, q, other_end);
+                let s: &mut Support = &mut lines[i];
+                if end != 0 {
+                    s.b = other_end;
+                } else {
+                    s.a = other_end;
+                }
+                s.garage |= t.garage;
+                s.exterior |= t.exterior;
+                lines[j].used = true;
             }
-            i += 1;
         }
     }
-    release_ends(&raw mut ends);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*lines.offset(i as isize)).a = (*lines.offset(i as isize)).ends[0];
-                (*lines.offset(i as isize)).b = (*lines.offset(i as isize)).ends[1];
-            }
-            i += 1;
-        }
-    }
-    return join_lines(p, null_mut::<Json>(), lines, n);
+    lines.retain(|s| !s.used && dist(s.a, s.b) >= 1.0f64);
 }
 
-unsafe fn loops_from_lines(lines: *mut Support, n: i32) -> *mut Json {
-    let mut ends: Endpoints = index_ends(lines, n);
-    let rings: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                if ((*lines.offset(i as isize)).used as i32) != 0
-                    || !(*lines.offset(i as isize)).exterior
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut k: i32 = i;
-                let ring: *mut Json = node(ARRAY);
-                let mut closed: bool = false;
-                'cycle2: while k >= 0 && !(*lines.offset(k as isize)).used {
-                    let s: *mut Support = lines.offset(k as isize);
-                    (*s).used = true;
-                    push(ring, point((*s).a));
-                    if touch((*s).b, (*lines.offset(i as isize)).a) {
-                        closed = true;
-                        break 'cycle2;
-                    }
-                    k = -1i32;
-                    let mut best: f64 = -1000000000.0f64;
-                    near_end(&raw mut ends, (*s).b, null_mut::<V>());
-                    {
-                        let mut z: i32 = 0;
-                        'cycle3: while z < ends.count {
-                            {
-                                let j: i32 = *ends.items.offset(z as isize);
-                                if ((*lines.offset(j as isize)).used as i32) != 0
-                                    || !(*lines.offset(j as isize)).exterior
-                                    || !touch((*s).b, (*lines.offset(j as isize)).a)
-                                {
-                                    {
-                                        z += 1;
-                                        continue 'cycle3;
-                                    }
-                                }
-                                let angle: f64 = atan2(
-                                    cross((*s).dir, (*lines.offset(j as isize)).dir),
-                                    dot((*s).dir, (*lines.offset(j as isize)).dir),
-                                );
-                                if angle > best {
-                                    best = angle;
-                                    k = j;
-                                }
-                            }
-                            z += 1;
-                        }
-                    }
-                }
-                if (closed as i32) != 0 && (normalize_outline(ring) as i32) != 0 {
-                    push(rings, ring);
-                } else {
-                    drop(ring);
-                }
+fn support_lines_from(edges: &[BoundaryEdge], width: f64, perimeter: bool) -> Vec<Support> {
+    let mut lines: Vec<Support> = Vec::with_capacity(edges.len());
+    for e in edges {
+        if e.left == e.right && !(e.left == ROOM && e.bearing) {
+            continue;
+        }
+        if e.left != OUTSIDE && e.right != OUTSIDE && perimeter {
+            continue;
+        }
+        let outside: bool = e.left == OUTSIDE || e.right == OUTSIDE;
+        let (a, b): (V, V) = if e.left == OUTSIDE {
+            (e.b, e.a)
+        } else {
+            (e.a, e.b)
+        };
+        let d: V = unit(sub(b, a));
+        let group: usize = lines.len();
+        lines.push(Support {
+            a,
+            b,
+            dir: d,
+            shift: if outside {
+                mul(perp(d), (width - e.thickness) * 0.5f64)
+            } else {
+                v(0.0f64, 0.0f64)
+            },
+            group,
+            exterior: outside,
+            garage: e.left == GARAGE || e.right == GARAGE,
+            ..Default::default()
+        });
+    }
+    let mut ends: Endpoints = Endpoints::new(&lines);
+    for i in 0..lines.len() {
+        ends.near(lines[i].a, Some(lines[i].b));
+        for k in 0..ends.items.len() {
+            let j: usize = ends.items[k];
+            if j >= i {
+                break;
             }
-            i += 1;
+            let s: Support = lines[i];
+            let t: Support = lines[j];
+            if fabs(cross(s.dir, t.dir)) > 0.001f64
+                || !connect(&s, &t)
+                || fabs(cross(s.dir, sub(t.a, s.a))) > 0.5f64
+                || fabs(cross(s.dir, sub(t.b, s.a))) > 0.5f64
+            {
+                continue;
+            }
+            lines[i].through[(touch(s.b, t.a) || touch(s.b, t.b)) as usize] = true;
+            lines[j].through[(touch(t.b, s.a) || touch(t.b, s.b)) as usize] = true;
+            let a: usize = root_segment(&mut lines, i);
+            let b: usize = root_segment(&mut lines, j);
+            if a == b {
+                continue;
+            }
+            let first: bool = if lines[a].exterior != lines[b].exterior {
+                lines[a].exterior
+            } else {
+                dist(lines[a].a, lines[a].b) > dist(lines[b].a, lines[b].b)
+            };
+            let (keep, merged): (usize, usize) = if first { (a, b) } else { (b, a) };
+            lines[merged].group = keep;
         }
     }
-    release_ends(&raw mut ends);
+    for i in 0..lines.len() {
+        let root: usize = root_segment(&mut lines, i);
+        let reference: Support = lines[root];
+        let normal: V = perp(lines[i].dir);
+        lines[i].shift = mul(
+            normal,
+            dot(normal, sub(add(reference.a, reference.shift), lines[i].a)),
+        );
+    }
+    for i in 0..lines.len() {
+        for end in 0..2usize {
+            let s: Support = lines[i];
+            let q: V = if end != 0 { s.b } else { s.a };
+            let origin: V = add(q, s.shift);
+            let mut best: V = origin;
+            let mut confidence: f64 = 0.0f64;
+            ends.near(q, None);
+            for k in 0..ends.items.len() {
+                let j: usize = ends.items[k];
+                let t: Support = lines[j];
+                if i == j || (!touch(q, t.a) && !touch(q, t.b)) {
+                    continue;
+                }
+                let det: f64 = cross(s.dir, t.dir);
+                if fabs(det) < 0.001f64 {
+                    continue;
+                }
+                let d: f64 = cross(sub(add(q, t.shift), origin), t.dir) / det;
+                let score: f64 = fabs(det)
+                    + if !s.through[end] && t.through[touch(q, t.b) as usize] {
+                        2.0f64
+                    } else {
+                        0.0f64
+                    };
+                let limit: f64 =
+                    4.0f64 * fmax(width, fmax(length(s.shift), length(t.shift))) + 2.0f64;
+                if score > confidence && hypot(d, length(s.shift)) <= limit {
+                    best = add(origin, mul(s.dir, d));
+                    confidence = score;
+                }
+            }
+            lines[i].ends[end] = precise(best);
+        }
+    }
+    for s in &mut lines {
+        s.a = s.ends[0];
+        s.b = s.ends[1];
+    }
+    join_lines(&mut lines, None);
+    return lines;
+}
+
+unsafe fn support_lines(p: *mut Json, f: *mut Faces, width: f64, perimeter: bool) -> Vec<Support> {
+    return support_lines_from(&boundary_edges(p, f), width, perimeter);
+}
+
+/// Walks the exterior lines into closed rings, always taking the sharpest
+/// left turn. Marks the lines it visits as used.
+fn ring_loops(lines: &mut [Support]) -> Vec<Vec<V>> {
+    let mut ends: Endpoints = Endpoints::new(lines);
+    let mut rings: Vec<Vec<V>> = Vec::new();
+    for i in 0..lines.len() {
+        if lines[i].used || !lines[i].exterior {
+            continue;
+        }
+        let mut next: Option<usize> = Some(i);
+        let mut ring: Vec<V> = Vec::new();
+        let mut closed: bool = false;
+        while let Some(k) = next.filter(|&k| !lines[k].used) {
+            lines[k].used = true;
+            let s: Support = lines[k];
+            ring.push(s.a);
+            if touch(s.b, lines[i].a) {
+                closed = true;
+                break;
+            }
+            next = None;
+            let mut best: f64 = -1000000000.0f64;
+            ends.near(s.b, None);
+            for z in 0..ends.items.len() {
+                let j: usize = ends.items[z];
+                let t: Support = lines[j];
+                if t.used || !t.exterior || !touch(s.b, t.a) {
+                    continue;
+                }
+                let angle: f64 = atan2(cross(s.dir, t.dir), dot(s.dir, t.dir));
+                if angle > best {
+                    best = angle;
+                    next = Some(j);
+                }
+            }
+        }
+        if closed {
+            rings.push(ring);
+        }
+    }
     return rings;
 }
 
-unsafe extern "C" fn order_span(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
+unsafe fn loops_from_lines(lines: &mut [Support]) -> *mut Json {
+    let rings: *mut Json = node(ARRAY);
+    for points in ring_loops(lines) {
+        let ring: *mut Json = node(ARRAY);
+        for q in points {
+            push(ring, point(q));
+        }
+        if normalize_outline(ring) {
+            push(rings, ring);
+        } else {
+            drop(ring);
+        }
+    }
+    return rings;
 }
 
-unsafe fn add_girder(beams: *mut Json, a: V, b: V) {
-    if dist(a, b) < 1.0f64 || count(beams) >= BASE_SEGMENTS {
+type Girder = [V; 2];
+
+fn add_girder(beams: &mut Vec<Girder>, a: V, b: V) {
+    if dist(a, b) < 1.0f64 || beams.len() >= BASE_SEGMENTS as usize {
         return;
     }
-    let item: *mut Json = push(beams, node(OBJECT));
-    setpt(item, c"a".as_ptr().cast_mut(), precise(a));
-    setpt(item, c"b".as_ptr().cast_mut(), precise(b));
+    beams.push([precise(a), precise(b)]);
 }
 
-unsafe fn pier_girders(
-    beams: *mut Json,
-    piers: *mut Json,
-    rings: *mut Json,
-    axis: V,
-    spacing: f64,
-) {
+/// Adds the interior girders across each ring and returns the pier spots
+/// under every girder. `beams` already holds the perimeter girders.
+fn pier_girders(beams: &mut Vec<Girder>, rings: &[Vec<V>], axis: V, spacing: f64) -> Vec<V> {
     let normal: V = perp(axis);
-    {
-        let mut k: i32 = 0;
-        while k < count(rings) {
-            {
-                let ring: *mut Json = at(rings, k);
-                let mut lo: f64 = 1e+20f64;
-                let mut hi: f64 = -1e+20f64;
-                {
-                    let mut i: i32 = 0;
-                    while i < count(ring) {
-                        {
-                            let d: f64 = dot(normal, xy(at(ring, i)));
-                            lo = fmin(d, lo);
-                            hi = fmax(d, hi);
-                        }
-                        i += 1;
-                    }
-                }
-                lo += 2.25f64;
-                hi -= 2.25f64;
-                let spans: i32 = clamp(
-                    ceil((hi - lo) / spacing - 1e-09f64),
-                    1.0f64,
-                    BASE_SEGMENTS as f64,
-                ) as i32;
-                let cuts: *mut f64 = (resize(
-                    null_mut::<c_void>(),
-                    ((count(ring) as usize) * size_of::<f64>()),
-                ) as *mut f64);
-                {
-                    let mut j: i32 = 1;
-                    while j < spans && count(beams) < BASE_SEGMENTS {
-                        {
-                            let d: f64 = lo + ((hi - lo) * (j as f64)) / (spans as f64);
-                            let mut m: i32 = 0;
-                            {
-                                let mut i: i32 = 0;
-                                'cycle4: while i < count(ring) {
-                                    {
-                                        let a: V = xy(at(ring, i));
-                                        let b: V = xy(at(ring, (i + 1) % count(ring)));
-                                        let h: f64 = dot(normal, a);
-                                        let h1: f64 = dot(normal, b);
-                                        if ((h > d) as i32) == ((h1 > d) as i32) {
-                                            {
-                                                i += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        (*cuts.offset({
-                                            let old = m;
-                                            m += 1;
-                                            old
-                                        }
-                                            as isize)) =
-                                            dot(axis, add(a, mul(sub(b, a), (d - h) / (h1 - h))));
-                                    }
-                                    i += 1;
-                                }
-                            }
-                            qsort(
-                                cuts as *mut c_void,
-                                m as usize,
-                                size_of::<f64>(),
-                                order_span as *mut c_void,
-                            );
-                            {
-                                let mut i: i32 = 0;
-                                'cycle5: while i + 1 < m {
-                                    {
-                                        let a: f64 = (*cuts.offset(i as isize)) + 2.25f64;
-                                        let b: f64 = (*cuts.offset((i + 1) as isize)) - 2.25f64;
-                                        if b - a <= 12.0f64 {
-                                            {
-                                                i += 2;
-                                                continue 'cycle5;
-                                            }
-                                        }
-                                        add_girder(
-                                            beams,
-                                            add(mul(axis, a), mul(normal, d)),
-                                            add(mul(axis, b), mul(normal, d)),
-                                        );
-                                    }
-                                    i += 2;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                free(cuts as *mut c_void);
+    let mut cuts: Vec<f64> = Vec::new();
+    for ring in rings {
+        let mut lo: f64 = 1e+20f64;
+        let mut hi: f64 = -1e+20f64;
+        for &q in ring {
+            let d: f64 = dot(normal, q);
+            lo = fmin(d, lo);
+            hi = fmax(d, hi);
+        }
+        lo += 2.25f64;
+        hi -= 2.25f64;
+        let spans: i32 = clamp(
+            ceil((hi - lo) / spacing - 1e-09f64),
+            1.0f64,
+            BASE_SEGMENTS as f64,
+        ) as i32;
+        for j in 1..spans {
+            if beams.len() >= BASE_SEGMENTS as usize {
+                break;
             }
-            k += 1;
+            let d: f64 = lo + ((hi - lo) * (j as f64)) / (spans as f64);
+            cuts.clear();
+            for (i, &a) in ring.iter().enumerate() {
+                let b: V = ring[(i + 1) % ring.len()];
+                let h: f64 = dot(normal, a);
+                let h1: f64 = dot(normal, b);
+                if (h > d) == (h1 > d) {
+                    continue;
+                }
+                cuts.push(dot(axis, add(a, mul(sub(b, a), (d - h) / (h1 - h)))));
+            }
+            cuts.sort_by(f64::total_cmp);
+            for pair in cuts.chunks_exact(2) {
+                let a: f64 = pair[0] + 2.25f64;
+                let b: f64 = pair[1] - 2.25f64;
+                if b - a <= 12.0f64 {
+                    continue;
+                }
+                add_girder(
+                    beams,
+                    add(mul(axis, a), mul(normal, d)),
+                    add(mul(axis, b), mul(normal, d)),
+                );
+            }
         }
     }
-    {
-        let mut k: i32 = 0;
-        while k < count(beams) {
-            {
-                let beam: *mut Json = at(beams, k);
-                let a: V = pt(beam, c"a".as_ptr().cast_mut());
-                let b: V = pt(beam, c"b".as_ptr().cast_mut());
-                let n: i32 = clamp(
-                    ceil(dist(a, b) / spacing - 1e-09f64),
-                    1.0f64,
-                    BASE_PIERS as f64,
-                ) as i32;
-                {
-                    let mut j: i32 = 0;
-                    while j <= n {
-                        {
-                            if count(piers) >= BASE_PIERS {
-                                return;
-                            }
-                            let q: V = precise(add(a, mul(sub(b, a), (j as f64) / (n as f64))));
-                            let mut found: bool = false;
-                            {
-                                let mut i: i32 = 0;
-                                'cycle8: while i < count(piers) {
-                                    if dist(q, xy(at(piers, i))) < 12.0f64 {
-                                        found = true;
-                                        break 'cycle8;
-                                    }
-                                    i += 1;
-                                }
-                            }
-                            if !found {
-                                push(piers, point(q));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
+    let mut piers: Vec<V> = Vec::new();
+    for &[a, b] in beams.iter() {
+        let n: i32 = clamp(
+            ceil(dist(a, b) / spacing - 1e-09f64),
+            1.0f64,
+            BASE_PIERS as f64,
+        ) as i32;
+        for j in 0..=n {
+            if piers.len() >= BASE_PIERS as usize {
+                return piers;
             }
-            k += 1;
+            let q: V = precise(add(a, mul(sub(b, a), (j as f64) / (n as f64))));
+            if !piers.iter().any(|&x| dist(q, x) < 12.0f64) {
+                piers.push(q);
+            }
         }
+    }
+    return piers;
+}
+
+unsafe fn put_girders(result: *mut Json, key: &CStr, beams: &[Girder]) {
+    let list: *mut Json = put(result, key.as_ptr().cast_mut(), node(ARRAY));
+    // SAFETY: the list was just created and is only reachable from here.
+    let mut list = PlanEdit::from_raw(list);
+    for &[a, b] in beams {
+        let mut item = list.append_object();
+        item.set_point(c"a", a);
+        item.set_point(c"b", b);
     }
 }
 
@@ -838,14 +598,8 @@ pub unsafe extern "C" fn level_footprints(p: *mut Json, faces: *mut Faces) -> *m
     if (*faces).limited {
         return null_mut::<Json>();
     }
-    let lines: *mut Support = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Support>() * ((*faces).edges as usize)),
-    ) as *mut Support);
-    let n: i32 = support_lines(p, faces, 0.0f64, lines, true);
-    let rings: *mut Json = loops_from_lines(lines, n);
-    free(lines as *mut c_void);
-    return rings;
+    let mut lines: Vec<Support> = support_lines(p, faces, 0.0f64, true);
+    return loops_from_lines(&mut lines);
 }
 
 #[no_mangle]
@@ -854,10 +608,13 @@ pub unsafe extern "C" fn site_footprints(p: *mut Json) -> *mut Json {
     if l.is_null() {
         return node(ARRAY);
     }
-    let mut f: Faces = detect(p, id(l));
-    let rings: *mut Json = level_footprints(p, &raw mut f);
-    free_faces(&raw mut f);
-    return if !rings.is_null() { rings } else { node(ARRAY) };
+    let mut faces = DetectedFaces::new(p, id(l));
+    let rings = level_footprints(p, faces.as_ptr_for_read());
+    if rings.is_null() {
+        node(ARRAY)
+    } else {
+        rings
+    }
 }
 
 #[no_mangle]
@@ -869,74 +626,52 @@ pub unsafe extern "C" fn foundation_layout(p: *mut Json) -> *mut Json {
         return result;
     }
     let piers: bool = is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut());
-    let mut faces: Faces = detect(p, id(l));
-    let lines: *mut Support = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Support>() * (faces.edges as usize)),
-    ) as *mut Support);
-    let mut n: i32 = support_lines(p, &raw mut faces, 0.0f64, lines, true);
+    let edges = {
+        let mut faces = DetectedFaces::new(p, id(l));
+        boundary_edges(p, faces.as_ptr_for_read())
+    };
+
+    let mut outline: Vec<Support> = support_lines_from(&edges, 0.0f64, true);
     let rings: *mut Json = put(
         result,
         c"loops".as_ptr().cast_mut(),
-        loops_from_lines(lines, n),
+        loops_from_lines(&mut outline),
     );
     if is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) {
-        let bearing: *mut Json = put(result, c"bearing".as_ptr().cast_mut(), node(ARRAY));
-        n = support_lines(
-            p,
-            &raw mut faces,
-            number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64),
-            lines,
-            false,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                if !(*lines.offset(i as isize)).exterior && !(*lines.offset(i as isize)).garage {
-                    add_girder(
-                        bearing,
-                        (*lines.offset(i as isize)).a,
-                        (*lines.offset(i as isize)).b,
-                    );
-                }
-                i += 1;
+        let width: f64 = number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64);
+        let mut bearing: Vec<Girder> = Vec::new();
+        for s in support_lines_from(&edges, width, false) {
+            if !s.exterior && !s.garage {
+                add_girder(&mut bearing, s.a, s.b);
             }
         }
+        put_girders(result, c"bearing", &bearing);
     }
     if piers {
-        let beams: *mut Json = put(result, c"beams".as_ptr().cast_mut(), node(ARRAY));
-        let posts: *mut Json = put(result, c"piers".as_ptr().cast_mut(), node(ARRAY));
-        n = support_lines(p, &raw mut faces, 4.5f64, lines, false);
+        let mut beams: Vec<Girder> = Vec::new();
         let mut axis: V = v(1.0f64, 0.0f64);
         let mut longest: f64 = 0.0f64;
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let s: Support = *lines.offset(i as isize);
-                    add_girder(beams, s.a, s.b);
-                    if dist(s.a, s.b) > longest {
-                        longest = dist(s.a, s.b);
-                        axis = s.dir;
-                    }
-                }
-                i += 1;
+        for s in support_lines_from(&edges, 4.5f64, false) {
+            add_girder(&mut beams, s.a, s.b);
+            if dist(s.a, s.b) > longest {
+                longest = dist(s.a, s.b);
+                axis = s.dir;
             }
         }
-        pier_girders(
-            beams,
-            posts,
-            rings,
-            axis,
-            clamp(
-                number(f, c"pierSpacing".as_ptr().cast_mut(), 96.0f64),
-                24.0f64,
-                12000.0f64,
-            ),
+        // SAFETY: the rings belong to `result` and are not edited while read.
+        let outlines: Vec<Vec<V>> = items(PlanRef::from_raw(rings)).map(ring_points).collect();
+        let spacing: f64 = clamp(
+            number(f, c"pierSpacing".as_ptr().cast_mut(), 96.0f64),
+            24.0f64,
+            12000.0f64,
         );
+        let posts: Vec<V> = pier_girders(&mut beams, &outlines, axis, spacing);
+        put_girders(result, c"beams", &beams);
+        let list: *mut Json = put(result, c"piers".as_ptr().cast_mut(), node(ARRAY));
+        for q in posts {
+            push(list, point(q));
+        }
     }
-    free(lines as *mut c_void);
-    free_faces(&raw mut faces);
     return result;
 }
 
@@ -1002,197 +737,118 @@ unsafe fn foundation_tags(p: *mut Json, level: *mut Json, above: *mut Faces) -> 
     let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
     let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
     let m: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let mut rooms: Faces = detect(p, id(level));
-    if rooms.limited {
-        free_faces(&raw mut rooms);
+    let rooms = DetectedFaces::new(p, id(level));
+    if rooms.limited() {
         return false;
     }
-    {
-        let mut i: i32 = count(tags) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let tag: *mut Json = at(tags, i);
-                if !is(tag, c"levelId".as_ptr().cast_mut(), id(level))
-                    || !flag(tag, c"foundationAuto".as_ptr().cast_mut())
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut k: i32 = 0;
-                while (k < rooms.n && (*rooms.room.offset(k as isize)).tag != tag) {
-                    k += 1;
-                }
-                if k == rooms.n {
-                    erase(p, tag);
-                }
-            }
-            i -= 1;
+    for i in (0..count(tags)).rev() {
+        let tag = at(tags, i);
+        let view = PlanRef::from_raw(tag);
+        if view.is(c"levelId", PlanRef::from_raw(level).id())
+            && view.flag(c"foundationAuto")
+            && !rooms.rooms().iter().any(|r| r.tag == tag)
+        {
+            erase(p, tag);
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < rooms.n {
-            {
-                let r: *mut Room = rooms.room.offset(i as isize);
-                let mut tag: *mut Json = (*r).tag;
-                if !tag.is_null() && !flag(tag, c"foundationAuto".as_ptr().cast_mut()) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if tag.is_null() {
-                    tag = create(p, c"roomTags".as_ptr().cast_mut(), id(level));
-                    setbool(tag, c"foundationAuto".as_ptr().cast_mut(), true);
-                }
-                setpt(
-                    tag,
-                    c"at".as_ptr().cast_mut(),
-                    v(
-                        round((*r).label.x * 100.0f64) / 100.0f64,
-                        round((*r).label.y * 100.0f64) / 100.0f64,
-                    ),
-                );
-                let garage: bool = side_kind(p, above, room_at(above, (*r).label)) == 2;
-                if (garage as i32) != 0
-                    || (is(
-                        f,
-                        c"type".as_ptr().cast_mut(),
-                        c"basement".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    setstr(
-                        tag,
-                        c"name".as_ptr().cast_mut(),
-                        if (garage as i32) != 0 {
-                            c"Garage Slab".as_ptr().cast_mut()
-                        } else {
-                            c"Basement".as_ptr().cast_mut()
-                        },
-                    );
-                    unset(tag, c"type".as_ptr().cast_mut());
+    let basement = PlanRef::from_raw(f).is(c"type", c"basement");
+    for room in rooms.rooms() {
+        let mut tag = room.tag;
+        if tag.is_null() {
+            tag = create(p, c"roomTags".as_ptr().cast_mut(), id(level));
+            PlanEdit::from_raw(tag).set_flag(c"foundationAuto", true);
+        } else if !PlanRef::from_raw(tag).flag(c"foundationAuto") {
+            continue;
+        }
+        let garage = side_kind(p, &*above, room_at(above, room.label)) == GARAGE;
+        let mut tag = PlanEdit::from_raw(tag);
+        tag.set_point(
+            c"at",
+            v(
+                (room.label.x * 100.0).round() / 100.0,
+                (room.label.y * 100.0).round() / 100.0,
+            ),
+        );
+        if garage || basement {
+            tag.set_text(c"name", if garage { c"Garage Slab" } else { c"Basement" });
+            tag.unset(c"type");
+        } else {
+            tag.unset(c"name");
+            tag.set_text(c"type", c"crawlspace");
+        }
+        let key = tag.view().id();
+        // Include the suffix and terminator in the original 512-byte limit.
+        if key.to_bytes().len() > 505 {
+            continue;
+        }
+        let mut slot = key.to_bytes().to_vec();
+        slot.extend_from_slice(b":floor\0");
+        let slot = std::ffi::CStr::from_bytes_with_nul(&slot).expect("terminated floor key");
+        let mut materials = PlanEdit::from_raw(m);
+        let prior = materials.view().text(slot);
+        if prior.is_empty() || prior == c"gravel" || prior == c"concrete" {
+            materials.set_text(
+                slot,
+                if !garage && basement {
+                    c"concrete"
                 } else {
-                    unset(tag, c"name".as_ptr().cast_mut());
-                    setstr(
-                        tag,
-                        c"type".as_ptr().cast_mut(),
-                        c"crawlspace".as_ptr().cast_mut(),
-                    );
-                }
-                let mut slot: [i8; 512] = [0; 512];
-                snprintf(
-                    &raw mut slot as *mut i8,
-                    size_of::<[i8; 512]>(),
-                    c"%s:floor".as_ptr().cast_mut(),
-                    id(tag),
-                );
-                let prior: *mut i8 = text(m, &raw mut slot as *mut i8);
-                if (*prior) == 0
-                    || strcmp(prior, c"gravel".as_ptr().cast_mut()) == 0
-                    || strcmp(prior, c"concrete".as_ptr().cast_mut()) == 0
-                {
-                    setstr(
-                        m,
-                        &raw mut slot as *mut i8,
-                        if !garage
-                            && (is(
-                                f,
-                                c"type".as_ptr().cast_mut(),
-                                c"basement".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                        {
-                            c"concrete".as_ptr().cast_mut()
-                        } else {
-                            c"gravel".as_ptr().cast_mut()
-                        },
-                    );
-                }
-            }
-            i += 1;
+                    c"gravel"
+                },
+            );
         }
     }
-    free_faces(&raw mut rooms);
     return true;
 }
 
-unsafe fn layout_supports(p: *mut Json, level: *mut Json, lines: *mut Support, mut n: i32) -> i32 {
-    n = join_lines(p, level, lines, n);
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut manual: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            if (is(at(walls, i), c"levelId".as_ptr().cast_mut(), id(level)) as i32) != 0
-                && !flag(at(walls, i), c"foundationAuto".as_ptr().cast_mut())
-            {
-                manual = true;
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
+/// Joins the lines for a foundation level, then cuts them around walls the
+/// user drew by hand. Returns false when the pieces exceed the segment limit.
+unsafe fn layout_supports(p: *mut Json, level: *mut Json, lines: &mut Vec<Support>) -> bool {
+    let manual: bool = {
+        // SAFETY: nothing edits the plan while these views are in use.
+        let plan = PlanRef::from_raw(p);
+        let floor = PlanRef::from_raw(level);
+        join_lines(lines, Some(&level_breaks(plan, floor)));
+        items(plan.field(c"walls"))
+            .any(|w| w.is(c"levelId", floor.id()) && !w.flag(c"foundationAuto"))
+    };
     if !manual {
-        return n;
+        return true;
     }
-    let pieces: *mut Support = (resize(
-        null_mut::<c_void>(),
-        ((BASE_SEGMENTS as usize) * size_of::<Support>()),
-    ) as *mut Support);
-    let mut m: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let s: Support = *lines.offset(i as isize);
-                let mut size: i32 = 0;
-                let spans: *mut FreeWallInterval = wall_spans(
-                    p,
-                    id(level),
-                    s.a,
-                    s.b,
-                    true,
-                    null_mut::<*mut Json>(),
-                    &raw mut size,
-                );
-                if size > BASE_SEGMENTS - m {
-                    free(spans as *mut c_void);
-                    free(pieces as *mut c_void);
-                    return -1i32;
-                }
-                let axis: V = unit(sub(s.b, s.a));
-                {
-                    let mut j: i32 = 0;
-                    while j < size {
-                        {
-                            (*pieces.offset(m as isize)) = s;
-                            (*pieces.offset(m as isize)).a =
-                                precise(add(s.a, mul(axis, (*spans.offset(j as isize)).start)));
-                            (*pieces.offset(m as isize)).b =
-                                precise(add(s.a, mul(axis, (*spans.offset(j as isize)).end)));
-                            m += 1;
-                        }
-                        j += 1;
-                    }
-                }
-                free(spans as *mut c_void);
-            }
-            i += 1;
+    let mut pieces: Vec<Support> = Vec::new();
+    for s in lines.iter() {
+        let mut size: i32 = 0;
+        let spans: *mut FreeWallInterval = wall_spans(
+            p,
+            id(level),
+            s.a,
+            s.b,
+            true,
+            null_mut::<*mut Json>(),
+            &raw mut size,
+        );
+        let open: Vec<FreeWallInterval> = if spans.is_null() || size <= 0 {
+            Vec::new()
+        } else {
+            // SAFETY: wall_spans returns `size` entries which the caller frees.
+            std::slice::from_raw_parts(spans, size as usize).to_vec()
+        };
+        free(spans as *mut c_void);
+        if open.len() > BASE_SEGMENTS as usize - pieces.len() {
+            return false;
+        }
+        let axis: V = unit(sub(s.b, s.a));
+        for span in &open {
+            pieces.push(Support {
+                a: precise(add(s.a, mul(axis, span.start))),
+                b: precise(add(s.a, mul(axis, span.end))),
+                ..*s
+            });
         }
     }
-    memcpy(
-        lines as *mut c_void,
-        pieces as *mut c_void,
-        ((m as usize) * size_of::<Support>()),
-    );
-    free(pieces as *mut c_void);
-    return m;
+    *lines = pieces;
+    return true;
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct OldSupport {
     pub wall: *mut Json,
@@ -1201,375 +857,248 @@ struct OldSupport {
     pub axis: V,
     pub used: bool,
 }
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct SupportedOpening {
     pub opening: *mut Json,
     pub center: V,
     pub axis: V,
 }
-unsafe fn inherit_footing(w: *mut Json, old: *mut OldSupport, n: i32, axis: V, mid: V) {
-    const KEYS: [*mut i8; 9] = [
-        c"footing".as_ptr().cast_mut(),
-        c"footingWidth".as_ptr().cast_mut(),
-        c"footingDepth".as_ptr().cast_mut(),
-        c"footingOffset".as_ptr().cast_mut(),
-        c"footingAlign".as_ptr().cast_mut(),
-        c"sillPlate".as_ptr().cast_mut(),
-        c"sillWidth".as_ptr().cast_mut(),
-        c"sillHeight".as_ptr().cast_mut(),
-        c"sillCount".as_ptr().cast_mut(),
-    ];
+
+/// The nearest parallel old wall alongside `mid`, within 60 inches.
+fn footing_source(old: &[OldSupport], axis: V, mid: V) -> Option<usize> {
     let mut best: f64 = 60.0f64;
-    let mut src: *mut Json = null_mut::<Json>();
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < n {
-            {
-                let x: OldSupport = *old.offset(j as isize);
-                if fabs(cross(axis, x.axis)) > 0.001f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = dot(sub(mid, x.a), x.axis);
-                let off: f64 = fabs(cross(sub(mid, x.a), x.axis));
-                if t < (-0.5f64) || t > dist(x.a, x.b) + 0.5f64 || off >= best {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                best = off;
-                src = x.wall;
-            }
-            j += 1;
+    let mut src: Option<usize> = None;
+    for (j, x) in old.iter().enumerate() {
+        if fabs(cross(axis, x.axis)) > 0.001f64 {
+            continue;
         }
+        let t: f64 = dot(sub(mid, x.a), x.axis);
+        let off: f64 = fabs(cross(sub(mid, x.a), x.axis));
+        if t < (-0.5f64) || t > dist(x.a, x.b) + 0.5f64 || off >= best {
+            continue;
+        }
+        best = off;
+        src = Some(j);
     }
-    if !src.is_null() {
-        {
-            let mut j: i32 = 0;
-            while (j < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let value: *mut Json = get(src, KEYS[j as usize]);
-                    if !value.is_null() {
-                        put(w, KEYS[j as usize], copy(value));
-                    }
-                }
-                j += 1;
-            }
+    return src;
+}
+
+unsafe fn inherit_footing(w: *mut Json, old: &[OldSupport], axis: V, mid: V) {
+    const KEYS: [&CStr; 9] = [
+        c"footing",
+        c"footingWidth",
+        c"footingDepth",
+        c"footingOffset",
+        c"footingAlign",
+        c"sillPlate",
+        c"sillWidth",
+        c"sillHeight",
+        c"sillCount",
+    ];
+    let Some(j) = footing_source(old, axis, mid) else {
+        return;
+    };
+    let src: *mut Json = old[j].wall;
+    for key in KEYS {
+        let value: *mut Json = get(src, key.as_ptr().cast_mut());
+        if !value.is_null() {
+            put(w, key.as_ptr().cast_mut(), copy(value));
         }
     }
 }
 
-unsafe fn support_match(old: *mut OldSupport, count0: i32, s: *mut Support, exact: bool) -> i32 {
-    let mut match_: i32 = -1i32;
+/// The unused old wall this line replaces: one with the same ends, or (unless
+/// `exact`) the collinear one sharing the most length, over one inch.
+fn support_match(old: &[OldSupport], s: &Support, exact: bool) -> Option<usize> {
+    let mut found: Option<usize> = None;
     let mut best: f64 = 1.0f64;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < count0 {
-            {
-                let x: OldSupport = *old.offset(j as isize);
-                if x.used {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((touch(x.a, (*s).a) as i32) != 0 && (touch(x.b, (*s).b) as i32) != 0)
-                    || ((touch(x.a, (*s).b) as i32) != 0 && (touch(x.b, (*s).a) as i32) != 0)
-                {
-                    return j;
-                }
-                if (exact as i32) != 0 || fabs(cross((*s).dir, x.axis)) > 0.001f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let off: f64 = fabs(cross((*s).dir, sub(x.a, (*s).a)));
-                if off > 0.05f64 || fabs(cross((*s).dir, sub(x.b, (*s).a))) > 0.05f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: f64 = dot((*s).dir, sub(x.a, (*s).a));
-                let b: f64 = dot((*s).dir, sub(x.b, (*s).a));
-                let common: f64 = fmin(fmax(a, b), dist((*s).a, (*s).b)) - fmax(0.0f64, fmin(a, b));
-                if common > best {
-                    best = common;
-                    match_ = j;
-                }
-            }
-            j += 1;
+    for (j, x) in old.iter().enumerate() {
+        if x.used {
+            continue;
+        }
+        if (touch(x.a, s.a) && touch(x.b, s.b)) || (touch(x.a, s.b) && touch(x.b, s.a)) {
+            return Some(j);
+        }
+        if exact || fabs(cross(s.dir, x.axis)) > 0.001f64 {
+            continue;
+        }
+        let off: f64 = fabs(cross(s.dir, sub(x.a, s.a)));
+        if off > 0.05f64 || fabs(cross(s.dir, sub(x.b, s.a))) > 0.05f64 {
+            continue;
+        }
+        let a: f64 = dot(s.dir, sub(x.a, s.a));
+        let b: f64 = dot(s.dir, sub(x.b, s.a));
+        let common: f64 = fmin(fmax(a, b), dist(s.a, s.b)) - fmax(0.0f64, fmin(a, b));
+        if common > best {
+            best = common;
+            found = Some(j);
         }
     }
-    return match_;
+    return found;
 }
 
-unsafe fn restore_openings(p: *mut Json, level: *mut Json, open: *mut SupportedOpening, n: i32) {
+/// The wall on the level nearest to `center` (within 12 inches of its line),
+/// as an index into `walls` and a distance along the wall.
+fn opening_host(walls: PlanRef<'_>, level: &CStr, center: V) -> Option<(i32, f64)> {
+    let mut to: Option<(i32, f64)> = None;
+    let mut best: f64 = 12.0f64;
+    for (j, w) in items(walls).enumerate() {
+        if !w.is(c"levelId", level) || w.is(c"kind", c"divider") {
+            continue;
+        }
+        let u: V = unit(w.direction());
+        let rel: V = sub(center, w.point(c"a"));
+        let x: f64 = dot(rel, u);
+        let off: f64 = fabs(cross(rel, u));
+        if x < 0.0f64 || x > length(w.direction()) || off >= best {
+            continue;
+        }
+        to = Some((j as i32, x));
+        best = off;
+    }
+    return to;
+}
+
+unsafe fn restore_openings(p: *mut Json, level: *mut Json, open: &[SupportedOpening]) {
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < n {
-            {
-                let op: *mut Json = (*open.offset(k as isize)).opening;
-                let mut to: *mut Json = null_mut::<Json>();
-                let mut offset: f64 = 0.0f64;
-                let mut best: f64 = 12.0f64;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, j);
-                            if !is(w, c"levelId".as_ptr().cast_mut(), id(level))
-                                || (is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"divider".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let u: V = unit(vec(w));
-                            let rel: V = sub(
-                                (*open.offset(k as isize)).center,
-                                pt(w, c"a".as_ptr().cast_mut()),
-                            );
-                            let x: f64 = dot(rel, u);
-                            let off: f64 = fabs(cross(rel, u));
-                            if x < 0.0f64 || x > length(vec(w)) || off >= best {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            to = w;
-                            best = off;
-                            offset = x;
-                        }
-                        j += 1;
-                    }
-                }
-                if to.is_null() {
-                    erase(p, op);
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (dot((*open.offset(k as isize)).axis, vec(to)) < 0.0f64) {
-                    turn_opening(p, op);
-                }
-                if !is(op, c"wallId".as_ptr().cast_mut(), id(to)) {
-                    setstr(op, c"wallId".as_ptr().cast_mut(), id(to));
-                }
-                if fabs(num(op, c"offset".as_ptr().cast_mut()) - offset) > 1e-06f64 {
-                    setnum(op, c"offset".as_ptr().cast_mut(), offset);
-                }
-            }
-            k += 1;
+    for item in open {
+        let op: *mut Json = item.opening;
+        // SAFETY: the views end before the plan is edited below.
+        let found: Option<(i32, f64)> = opening_host(
+            PlanRef::from_raw(walls),
+            PlanRef::from_raw(level).id(),
+            item.center,
+        );
+        let Some((index, offset)) = found else {
+            erase(p, op);
+            continue;
+        };
+        let to: *mut Json = at(walls, index);
+        if dot(item.axis, vec(to)) < 0.0f64 {
+            turn_opening(p, op);
+        }
+        if !is(op, c"wallId".as_ptr().cast_mut(), id(to)) {
+            setstr(op, c"wallId".as_ptr().cast_mut(), id(to));
+        }
+        if fabs(num(op, c"offset".as_ptr().cast_mut()) - offset) > 1e-06f64 {
+            setnum(op, c"offset".as_ptr().cast_mut(), offset);
         }
     }
-    if n != 0 {
+    if !open.is_empty() {
         refit_openings(p);
     }
 }
 
-unsafe fn match_supports(p: *mut Json, level: *mut Json, lines: *mut Support, mut n: i32) -> bool {
-    n = layout_supports(p, level, lines, n);
-    if n < 0 {
+unsafe fn match_supports(p: *mut Json, level: *mut Json, lines: &mut Vec<Support>) -> bool {
+    if !layout_supports(p, level, lines) {
         return false;
     }
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
     let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let mut old_count: i32 = 0;
-    let mut op_count: i32 = 0;
-    let old: *mut OldSupport = (resize(
-        null_mut::<c_void>(),
-        (((count(walls) as usize) + 1usize) * size_of::<OldSupport>()),
-    ) as *mut OldSupport);
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if (is(w, c"levelId".as_ptr().cast_mut(), id(level)) as i32) != 0
-                    && (flag(w, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
-                {
-                    (*old.offset({
-                        let old = old_count;
-                        old_count += 1;
-                        old
-                    } as isize)) = OldSupport {
-                        wall: w,
-                        a: pt(w, c"a".as_ptr().cast_mut()),
-                        b: pt(w, c"b".as_ptr().cast_mut()),
-                        axis: unit(vec(w)),
-                        used: false,
-                    };
-                }
-            }
-            i += 1;
-        }
-    }
-    let matches: *mut i32 = (resize(
-        null_mut::<c_void>(),
-        (((n as usize) + 1usize) * size_of::<i32>()),
-    ) as *mut i32);
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                let mut i: i32 = 0;
-                'cycle3: while i < n {
-                    {
-                        if pass != 0 && (*matches.offset(i as isize)) >= 0 {
-                            {
-                                i += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        let j: i32 = {
-                            let value =
-                                support_match(old, old_count, lines.offset(i as isize), pass == 0);
-                            (*matches.offset(i as isize)) = value;
-                            value
-                        };
-                        if j >= 0 {
-                            (*old.offset(j as isize)).used = true;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            pass += 1;
-        }
-    }
-    let pending: *mut SupportedOpening = (resize(
-        null_mut::<c_void>(),
-        (((count(ops) as usize) + 1usize) * size_of::<SupportedOpening>()),
-    ) as *mut SupportedOpening);
-    if old_count != 0 {
+    let mut old: Vec<OldSupport> = Vec::new();
+    for i in 0..count(walls) {
+        let w: *mut Json = at(walls, i);
+        if is(w, c"levelId".as_ptr().cast_mut(), id(level))
+            && flag(w, c"foundationAuto".as_ptr().cast_mut())
         {
-            let mut k: i32 = 0;
-            while k < count(ops) {
-                {
-                    let o: *mut Json = at(ops, k);
-                    let w: *mut Json = host(p, o);
-                    if (is(w, c"levelId".as_ptr().cast_mut(), id(level)) as i32) != 0
-                        && (flag(w, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        (*pending.offset({
-                            let old = op_count;
-                            op_count += 1;
-                            old
-                        } as isize)) = SupportedOpening {
-                            opening: o,
-                            center: along(w, num(o, c"offset".as_ptr().cast_mut())),
-                            axis: unit(vec(w)),
-                        };
-                    }
-                }
-                k += 1;
+            old.push(OldSupport {
+                wall: w,
+                a: pt(w, c"a".as_ptr().cast_mut()),
+                b: pt(w, c"b".as_ptr().cast_mut()),
+                axis: unit(vec(w)),
+                used: false,
+            });
+        }
+    }
+    let mut matches: Vec<Option<usize>> = vec![None; lines.len()];
+    for exact in [true, false] {
+        for (i, s) in lines.iter().enumerate() {
+            if !exact && matches[i].is_some() {
+                continue;
+            }
+            matches[i] = support_match(&old, s, exact);
+            if let Some(j) = matches[i] {
+                old[j].used = true;
+            }
+        }
+    }
+    let mut pending: Vec<SupportedOpening> = Vec::new();
+    if !old.is_empty() {
+        for k in 0..count(ops) {
+            let o: *mut Json = at(ops, k);
+            let w: *mut Json = host(p, o);
+            if is(w, c"levelId".as_ptr().cast_mut(), id(level))
+                && flag(w, c"foundationAuto".as_ptr().cast_mut())
+            {
+                pending.push(SupportedOpening {
+                    opening: o,
+                    center: along(w, num(o, c"offset".as_ptr().cast_mut())),
+                    axis: unit(vec(w)),
+                });
             }
         }
     }
     let width: f64 = number(f, c"wallThickness".as_ptr().cast_mut(), 8.0f64);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let s: *mut Support = lines.offset(i as isize);
-                let j: i32 = *matches.offset(i as isize);
-                let mut w: *mut Json = null_mut::<Json>();
-                if j >= 0 {
-                    w = (*old.offset(j as isize)).wall;
-                } else {
-                    w = create(p, c"walls".as_ptr().cast_mut(), id(level));
-                    setbool(w, c"foundationAuto".as_ptr().cast_mut(), true);
-                    inherit_footing(
-                        w,
-                        old,
-                        old_count,
-                        (*s).dir,
-                        mul(add((*s).a, (*s).b), 0.5f64),
-                    );
-                }
-                let rev: bool = (j >= 0 && dot((*old.offset(j as isize)).axis, (*s).dir) < 0.0f64);
-                let a: V = if (rev as i32) != 0 { (*s).b } else { (*s).a };
-                let b: V = if (rev as i32) != 0 { (*s).a } else { (*s).b };
-                if j >= 0 && dist((*old.offset(j as isize)).a, a) > 1e-05f64 {
-                    slide_wall_references(p, w, a, b);
-                }
-                if !is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"foundation".as_ptr().cast_mut(),
-                ) {
-                    setstr(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"foundation".as_ptr().cast_mut(),
-                    );
-                }
-                if (j < 0 || dist((*old.offset(j as isize)).a, a) > 1e-05f64) {
-                    setpt(w, c"a".as_ptr().cast_mut(), a);
-                }
-                if (j < 0 || dist((*old.offset(j as isize)).b, b) > 1e-05f64) {
-                    setpt(w, c"b".as_ptr().cast_mut(), b);
-                }
-                if num(w, c"height".as_ptr().cast_mut())
-                    != num(level, c"height".as_ptr().cast_mut())
-                {
-                    setnum(
-                        w,
-                        c"height".as_ptr().cast_mut(),
-                        num(level, c"height".as_ptr().cast_mut()),
-                    );
-                }
-                if num(w, c"thickness".as_ptr().cast_mut()) != width {
-                    setnum(w, c"thickness".as_ptr().cast_mut(), width);
-                }
-                if ((*s).exterior as i32) != 0 && (rev as i32) != 0 {
-                    setbool(w, c"reverseLayers".as_ptr().cast_mut(), true);
-                }
+    for (s, found) in lines.iter().zip(&matches) {
+        let prior: Option<OldSupport> = found.map(|j| old[j]);
+        let w: *mut Json = match prior {
+            Some(x) => x.wall,
+            None => {
+                let w: *mut Json = create(p, c"walls".as_ptr().cast_mut(), id(level));
+                setbool(w, c"foundationAuto".as_ptr().cast_mut(), true);
+                inherit_footing(w, &old, s.dir, mul(add(s.a, s.b), 0.5f64));
+                w
             }
-            i += 1;
+        };
+        let rev: bool = prior.is_some_and(|x| dot(x.axis, s.dir) < 0.0f64);
+        let a: V = if rev { s.b } else { s.a };
+        let b: V = if rev { s.a } else { s.b };
+        if prior.is_some_and(|x| dist(x.a, a) > 1e-05f64) {
+            slide_wall_references(p, w, a, b);
+        }
+        if !is(
+            w,
+            c"kind".as_ptr().cast_mut(),
+            c"foundation".as_ptr().cast_mut(),
+        ) {
+            setstr(
+                w,
+                c"kind".as_ptr().cast_mut(),
+                c"foundation".as_ptr().cast_mut(),
+            );
+        }
+        if prior.map_or(true, |x| dist(x.a, a) > 1e-05f64) {
+            setpt(w, c"a".as_ptr().cast_mut(), a);
+        }
+        if prior.map_or(true, |x| dist(x.b, b) > 1e-05f64) {
+            setpt(w, c"b".as_ptr().cast_mut(), b);
+        }
+        if num(w, c"height".as_ptr().cast_mut()) != num(level, c"height".as_ptr().cast_mut()) {
+            setnum(
+                w,
+                c"height".as_ptr().cast_mut(),
+                num(level, c"height".as_ptr().cast_mut()),
+            );
+        }
+        if num(w, c"thickness".as_ptr().cast_mut()) != width {
+            setnum(w, c"thickness".as_ptr().cast_mut(), width);
+        }
+        if s.exterior && rev {
+            setbool(w, c"reverseLayers".as_ptr().cast_mut(), true);
         }
     }
-    {
-        let mut j: i32 = 0;
-        while j < old_count {
-            if !(*old.offset(j as isize)).used {
-                unset(
-                    (*old.offset(j as isize)).wall,
-                    c"levelId".as_ptr().cast_mut(),
-                );
-            }
-            j += 1;
+    for x in &old {
+        if !x.used {
+            unset(x.wall, c"levelId".as_ptr().cast_mut());
         }
     }
-    restore_openings(p, level, pending, op_count);
-    {
-        let mut j: i32 = 0;
-        while j < old_count {
-            if !(*old.offset(j as isize)).used {
-                erase(p, (*old.offset(j as isize)).wall);
-            }
-            j += 1;
+    restore_openings(p, level, &pending);
+    for x in &old {
+        if !x.used {
+            erase(p, x.wall);
         }
     }
-    free(pending as *mut c_void);
-    free(matches as *mut c_void);
-    free(old as *mut c_void);
     return true;
 }
 
@@ -1880,38 +1409,29 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
         }
         return true;
     }
-    let mut faces: Faces = detect(p, id(l));
-    if faces.limited {
-        free_faces(&raw mut faces);
+    let mut faces = DetectedFaces::new(p, id(l));
+    if faces.limited() {
         return false;
     }
-    let mut occupied: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < faces.n {
-            if building_room(p, faces.room.offset(i as isize)) {
-                occupied = true;
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
+    let occupied = faces
+        .rooms()
+        .iter()
+        .any(|room| building_room(p, std::ptr::from_ref(room).cast_mut()));
     let mut level: *mut Json = find_id(levels, text(f, c"levelId".as_ptr().cast_mut()));
     if !is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut())
         && (!level.is_null() || (occupied as i32) != 0)
     {
         if level.is_null() {
             if count(levels) >= 256 {
-                free_faces(&raw mut faces);
                 return false;
             }
             level = create(p, c"levels".as_ptr().cast_mut(), null_mut::<i8>());
-            memmove(
-                (*levels).child.offset(1isize) as *mut c_void,
-                (*levels).child as *mut c_void,
-                (((count(levels) - 1) as usize) * size_of::<*mut Json>()),
-            );
-            (*(*levels).child.offset(0isize)) = level;
+            // SAFETY: create appended the level, so `levels` owns count(levels)
+            // child slots. Shift the others up and put the new level first.
+            let slots: &mut [*mut Json] =
+                std::slice::from_raw_parts_mut((*levels).child, count(levels) as usize);
+            slots.copy_within(..slots.len() - 1, 1);
+            slots[0] = level;
             setstr(
                 level,
                 c"name".as_ptr().cast_mut(),
@@ -1939,29 +1459,20 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
             number(f, c"slabThickness".as_ptr().cast_mut(), 4.0f64),
         );
         restack(p);
-        let capacity: usize = (if faces.edges > BASE_SEGMENTS {
-            faces.edges
-        } else {
-            BASE_SEGMENTS
-        }) as usize;
-        let lines: *mut Support =
-            (resize(null_mut::<c_void>(), size_of::<Support>() * capacity) as *mut Support);
-        let n: i32 =
-            if (is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()) as i32) != 0 {
-                0
+        let mut lines: Vec<Support> =
+            if is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()) {
+                Vec::new()
             } else {
                 support_lines(
                     p,
-                    &raw mut faces,
+                    faces.as_ptr_for_read(),
                     number(f, c"wallThickness".as_ptr().cast_mut(), 8.0f64),
-                    lines,
                     false,
                 )
             };
-        let ok: bool = (n <= BASE_SEGMENTS && (match_supports(p, level, lines, n) as i32) != 0);
-        free(lines as *mut c_void);
-        if !ok || !foundation_tags(p, level, &raw mut faces) {
-            free_faces(&raw mut faces);
+        let ok: bool =
+            lines.len() <= BASE_SEGMENTS as usize && match_supports(p, level, &mut lines);
+        if !ok || !foundation_tags(p, level, faces.as_ptr_for_read()) {
             return false;
         }
     }
@@ -1977,7 +1488,6 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
     } else {
         unset(settings(p), c"grade".as_ptr().cast_mut());
     }
-    free_faces(&raw mut faces);
     return true;
 }
 
@@ -2338,20 +1848,10 @@ pub unsafe extern "C" fn pier_outline(pier: *mut Json, q: *mut V) -> i32 {
 }
 
 unsafe fn slab_anchor(pts: *mut Json) -> V {
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        ((count(pts) as usize) * size_of::<V>()),
-    ) as *mut V);
-    {
-        let mut j: i32 = 0;
-        while j < count(pts) {
-            (*q.offset(j as isize)) = xy(at(pts, j));
-            j += 1;
-        }
-    }
-    let center: V = polygon_label(q, count(pts), ring_area(q, count(pts)));
-    free(q as *mut c_void);
-    return center;
+    // SAFETY: the ring is only read here.
+    let mut q: Vec<V> = ring_points(PlanRef::from_raw(pts));
+    let n: i32 = q.len() as i32;
+    return polygon_label(q.as_mut_ptr(), n, ring_area(q.as_mut_ptr(), n));
 }
 
 unsafe fn slab_target(pts: *mut Json, exclude: *mut Json) -> bool {
@@ -2412,17 +1912,8 @@ pub unsafe extern "C" fn slab_cuts(p: *mut Json, slab: *mut Json) -> *mut Json {
         return rings;
     }
     let mut vertices: i32 = count(poly);
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        ((count(poly) as usize) * size_of::<V>()),
-    ) as *mut V);
-    {
-        let mut i: i32 = 0;
-        while i < count(poly) {
-            (*q.offset(i as isize)) = xy(at(poly, i));
-            i += 1;
-        }
-    }
+    // SAFETY: the outline is only read here.
+    let mut q: Vec<V> = ring_points(PlanRef::from_raw(poly));
     {
         let mut i: i32 = 0;
         'cycle2: while i < count(slabs) {
@@ -2443,7 +1934,7 @@ pub unsafe extern "C" fn slab_cuts(p: *mut Json, slab: *mut Json) -> *mut Json {
                         continue 'cycle2;
                     }
                 }
-                if inside(slab_anchor(pts), q, count(poly)) {
+                if inside(slab_anchor(pts), q.as_mut_ptr(), count(poly)) {
                     push(rings, copy(pts));
                     vertices += count(pts);
                 }
@@ -2451,7 +1942,6 @@ pub unsafe extern "C" fn slab_cuts(p: *mut Json, slab: *mut Json) -> *mut Json {
             i += 1;
         }
     }
-    free(q as *mut c_void);
     return rings;
 }
 
@@ -2508,53 +1998,37 @@ pub unsafe extern "C" fn slab_volume(p: *mut Json, slab: *mut Json) -> f64 {
     if depth <= 0.0f64 || num(f, c"width".as_ptr().cast_mut()) <= 0.0f64 {
         return volume;
     }
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * 3usize * size_of::<V>()),
-    ) as *mut V);
-    let outer: *mut V = q.offset(n as isize);
-    let inner: *mut V = outer.offset(n as isize);
-    {
-        let mut i: i32 = 0;
-        while i < count(pts) {
-            (*q.offset(i as isize)) = xy(at(pts, i));
-            i += 1;
-        }
-    }
-    if !offset_ring(q, n, -num(f, c"offset".as_ptr().cast_mut()), outer) {
-        memcpy(
-            outer as *mut c_void,
-            q as *mut c_void,
-            (size_of::<V>() * (n as usize)),
-        );
+    // SAFETY: the outline is only read here. Each ring below has n points.
+    let mut q: Vec<V> = ring_points(PlanRef::from_raw(pts));
+    let mut outer: Vec<V> = vec![V::default(); q.len()];
+    let mut inner: Vec<V> = vec![V::default(); q.len()];
+    if !offset_ring(
+        q.as_mut_ptr(),
+        n,
+        -num(f, c"offset".as_ptr().cast_mut()),
+        outer.as_mut_ptr(),
+    ) {
+        outer.copy_from_slice(&q);
     }
     let hollow: bool = offset_ring(
-        q,
+        q.as_mut_ptr(),
         n,
         num(f, c"width".as_ptr().cast_mut()) - num(f, c"offset".as_ptr().cast_mut()),
-        inner,
+        inner.as_mut_ptr(),
     );
-    let inside_area: f64 = if (hollow as i32) != 0 {
-        fabs(ring_area(inner, n))
+    let inside_area: f64 = if hollow {
+        fabs(ring_area(inner.as_mut_ptr(), n))
     } else {
         0.0f64
     };
-    volume += fmax(0.0f64, fabs(ring_area(outer, n)) - inside_area) * depth;
+    volume += fmax(0.0f64, fabs(ring_area(outer.as_mut_ptr(), n)) - inside_area) * depth;
     if hollow {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                volume += dist(
-                    *inner.offset(i as isize),
-                    *inner.offset(((i + 1) % n) as isize),
-                ) * fmax(0.0f64, num(f, c"chamferWidth".as_ptr().cast_mut()))
-                    * clamp(num(f, c"chamferHeight".as_ptr().cast_mut()), 0.0f64, depth)
-                    * 0.5f64;
-                i += 1;
-            }
+        let run: f64 = fmax(0.0f64, num(f, c"chamferWidth".as_ptr().cast_mut()));
+        let rise: f64 = clamp(num(f, c"chamferHeight".as_ptr().cast_mut()), 0.0f64, depth);
+        for (i, &a) in inner.iter().enumerate() {
+            volume += dist(a, inner[(i + 1) % inner.len()]) * run * rise * 0.5f64;
         }
     }
-    free(q as *mut c_void);
     return volume;
 }
 
@@ -3117,4 +2591,243 @@ pub unsafe extern "C" fn foundation_command(cmd: i32) -> bool {
         }
     }
     return true;
+}
+
+#[cfg(test)]
+mod support_tests {
+    use super::*;
+
+    fn same(a: V, b: V) -> bool {
+        dist(a, b) < 1e-9
+    }
+
+    fn edge(a: (f64, f64), b: (f64, f64), left: i32, right: i32) -> BoundaryEdge {
+        BoundaryEdge {
+            a: v(a.0, a.1),
+            b: v(b.0, b.1),
+            left,
+            right,
+            bearing: left == ROOM && right == ROOM,
+            thickness: 6.0,
+        }
+    }
+
+    /// A counter-clockwise room outline, with the room on the left of each edge.
+    fn outline(corners: &[(f64, f64)]) -> Vec<BoundaryEdge> {
+        (0..corners.len())
+            .map(|i| edge(corners[i], corners[(i + 1) % corners.len()], ROOM, OUTSIDE))
+            .collect()
+    }
+
+    const SQUARE: [(f64, f64); 4] = [(0., 0.), (100., 0.), (100., 100.), (0., 100.)];
+
+    #[test]
+    fn exterior_lines_move_to_the_support_centre_and_meet_at_corners() {
+        let lines = support_lines_from(&outline(&SQUARE), 8.0, false);
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|s| s.exterior && !s.garage));
+        assert!(same(lines[0].a, v(1., 1.)) && same(lines[0].b, v(99., 1.)));
+        assert!(same(lines[2].a, v(99., 99.)) && same(lines[2].b, v(1., 99.)));
+    }
+
+    #[test]
+    fn split_walls_join_into_one_closed_ring() {
+        let corners = [
+            (0., 0.),
+            (50., 0.),
+            (100., 0.),
+            (100., 100.),
+            (50., 100.),
+            (0., 100.),
+        ];
+        let mut lines = support_lines_from(&outline(&corners), 6.0, true);
+        assert_eq!(lines.len(), 4);
+        assert!(same(lines[0].a, v(0., 0.)) && same(lines[0].b, v(100., 0.)));
+        let rings = ring_loops(&mut lines);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].len(), 4);
+        assert!(lines.iter().all(|s| s.used));
+    }
+
+    #[test]
+    fn a_bearing_wall_stops_the_join_and_is_left_out_of_the_perimeter() {
+        let corners = [
+            (0., 0.),
+            (50., 0.),
+            (100., 0.),
+            (100., 100.),
+            (50., 100.),
+            (0., 100.),
+        ];
+        let mut edges = outline(&corners);
+        edges.push(edge((50., 0.), (50., 100.), ROOM, ROOM));
+        let all = support_lines_from(&edges, 6.0, false);
+        assert_eq!(all.len(), 7);
+        assert_eq!(all.iter().filter(|s| !s.exterior).count(), 1);
+        assert_eq!(support_lines_from(&edges, 6.0, true).len(), 4);
+        edges[6].bearing = false;
+        assert_eq!(support_lines_from(&edges, 6.0, false).len(), 4);
+    }
+
+    #[test]
+    fn garage_sides_are_kept_through_a_join() {
+        let mut edges = outline(&[(0., 0.), (50., 0.), (100., 0.), (100., 100.), (0., 100.)]);
+        edges[1].left = GARAGE;
+        let lines = support_lines_from(&edges, 6.0, true);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.iter().filter(|s| s.garage).count(), 1);
+        assert!(lines[0].garage && same(lines[0].b, v(100., 0.)));
+    }
+
+    #[test]
+    fn large_outlines_use_the_hashed_index_with_the_same_result() {
+        let mut corners: Vec<(f64, f64)> = (0..40).map(|i| (i as f64 * 10.0, 0.0)).collect();
+        corners.extend([(400., 0.), (400., 100.), (0., 100.)]);
+        let edges = outline(&corners);
+        assert!(edges.len() >= 32);
+        let mut lines = support_lines_from(&edges, 6.0, true);
+        assert_eq!(lines.len(), 4);
+        assert!(same(lines[0].a, v(0., 0.)) && same(lines[0].b, v(400., 0.)));
+        let rings = ring_loops(&mut lines);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].len(), 4);
+    }
+
+    #[test]
+    fn the_index_finds_moved_ends_and_lists_lines_in_order() {
+        // Cells may collide, so a lookup can list extra lines. It must never
+        // miss one, and callers rely on ascending order without repeats.
+        let lines: Vec<Support> = (0..40)
+            .map(|i| Support {
+                a: v(i as f64 * 10.0, 0.0),
+                b: v(i as f64 * 10.0 + 10.0, 0.0),
+                ..Default::default()
+            })
+            .collect();
+        let mut ends = Endpoints::new(&lines);
+        assert!(ends.hashed());
+        ends.near(v(100., 0.), Some(v(200., 0.)));
+        assert!([9, 10, 19, 20].iter().all(|i| ends.items.contains(i)));
+        assert!(ends.items.windows(2).all(|pair| pair[0] < pair[1]));
+        let moved = v(-500.5, 7.5);
+        ends.near(moved, None);
+        assert!(!ends.items.contains(&10));
+        ends.relink(10 * 2, v(100., 0.), moved);
+        ends.near(moved, None);
+        assert!(ends.items.contains(&10));
+        ends.near(v(110., 0.), None);
+        assert!(ends.items.contains(&10) && ends.items.contains(&11));
+        let mut few = Endpoints::new(&lines[..3]);
+        assert!(!few.hashed());
+        few.near(v(900., 900.), None);
+        assert_eq!(few.items, [0, 1, 2]);
+    }
+
+    #[test]
+    fn open_runs_make_no_ring() {
+        let mut edges = outline(&SQUARE);
+        edges.pop();
+        let mut lines = support_lines_from(&edges, 6.0, true);
+        assert!(ring_loops(&mut lines).is_empty());
+    }
+
+    #[test]
+    fn generated_wall_ends_keep_a_run_split() {
+        let run = |a: f64, b: f64| Support {
+            a: v(a, 0.),
+            b: v(b, 0.),
+            dir: v(1., 0.),
+            ..Default::default()
+        };
+        let branch = Support {
+            a: v(50., 0.),
+            b: v(50., 40.),
+            dir: v(0., 1.),
+            ..Default::default()
+        };
+        let mut joined = vec![run(0., 50.), run(50., 100.), branch];
+        join_lines(&mut joined, Some(&[]));
+        assert_eq!(joined.len(), 2);
+        assert!(same(joined[0].b, v(100., 0.)));
+        let wall = Break {
+            a: v(0., 0.),
+            b: v(50., 0.),
+            axis: v(1., 0.),
+        };
+        let mut kept = vec![run(0., 50.), run(50., 100.), branch];
+        join_lines(&mut kept, Some(&[wall]));
+        assert_eq!(kept.len(), 3);
+        let mut plain = vec![run(0., 50.), run(50., 100.), branch];
+        join_lines(&mut plain, None);
+        assert_eq!(plain.len(), 3);
+    }
+
+    #[test]
+    fn girders_cross_the_ring_and_piers_share_their_ends() {
+        let ring = vec![v(0., 0.), v(200., 0.), v(200., 100.), v(0., 100.)];
+        let mut beams: Vec<Girder> = Vec::new();
+        add_girder(&mut beams, v(0., 0.), v(0.5, 0.));
+        assert!(beams.is_empty());
+        let piers = pier_girders(&mut beams, &[ring], v(1., 0.), 48.0);
+        assert_eq!(beams.len(), 1);
+        assert!(same(beams[0][0], v(2.25, 50.)) && same(beams[0][1], v(197.75, 50.)));
+        assert_eq!(piers.len(), 6);
+        assert!(same(piers[0], v(2.25, 50.)) && same(piers[5], v(197.75, 50.)));
+    }
+
+    #[test]
+    fn girders_stop_at_the_segment_limit() {
+        let mut beams: Vec<Girder> = vec![[v(0., 0.), v(10., 0.)]; BASE_SEGMENTS as usize];
+        add_girder(&mut beams, v(0., 0.), v(10., 0.));
+        assert_eq!(beams.len(), BASE_SEGMENTS as usize);
+    }
+
+    #[test]
+    fn old_walls_match_by_ends_first_and_then_by_overlap() {
+        let wall = |a: f64, b: f64, used: bool| OldSupport {
+            wall: null_mut(),
+            a: v(a, 0.),
+            b: v(b, 0.),
+            axis: v(1., 0.),
+            used,
+        };
+        let s = Support {
+            a: v(0., 0.),
+            b: v(100., 0.),
+            dir: v(1., 0.),
+            ..Default::default()
+        };
+        let old = [wall(0., 60., false), wall(100., 0., false)];
+        assert_eq!(support_match(&old, &s, true), Some(1));
+        let old = [
+            wall(0., 30., false),
+            wall(20., 90., false),
+            wall(100., 0., true),
+        ];
+        assert_eq!(support_match(&old, &s, true), None);
+        assert_eq!(support_match(&old, &s, false), Some(1));
+        assert_eq!(footing_source(&old, v(1., 0.), v(25., 10.)), Some(0));
+        assert_eq!(footing_source(&old, v(1., 0.), v(25., 70.)), None);
+        assert_eq!(footing_source(&old, v(0., 1.), v(25., 10.)), None);
+    }
+
+    #[test]
+    fn openings_return_to_the_nearest_wall_on_the_level() {
+        let source = br#"{"walls":[{"levelId":"b","a":{"x":0,"y":0},"b":{"x":100,"y":0}},{"levelId":"f","kind":"divider","a":{"x":0,"y":3},"b":{"x":100,"y":3}},{"levelId":"f","a":{"x":0,"y":5},"b":{"x":100,"y":5}},{"levelId":"f","a":{"x":0,"y":40},"b":{"x":100,"y":40}}]}"#;
+        // SAFETY: this is a private tree. All views end before release.
+        unsafe {
+            let p = parse(source.as_ptr().cast_mut().cast(), source.len());
+            assert!(!p.is_null());
+            let plan = PlanRef::from_raw(p);
+            let walls = plan.field(c"walls");
+            let (index, offset) = opening_host(walls, c"f", v(30., 2.)).unwrap();
+            assert_eq!((index, offset), (2, 30.));
+            assert!(opening_host(walls, c"f", v(30., 20.)).is_none());
+            assert!(opening_host(walls, c"f", v(130., 5.)).is_none());
+            let breaks = level_breaks(plan, walls.at(2));
+            assert!(breaks.is_empty());
+            assert_eq!(ring_points(walls).len(), 4);
+            drop(p);
+        }
+    }
 }

@@ -748,18 +748,8 @@ unsafe fn migrate_electrical(p: *mut Json) {
             text(d, c"lineStyle".as_ptr().cast_mut()),
         );
     }
-    let color0: *mut i8 = text(cfg, c"lineColor".as_ptr().cast_mut());
-    let digits: usize = if (*color0.offset(0isize) as i32) == 35 {
-        strspn(
-            color0.offset(1isize),
-            c"0123456789abcdefABCDEF".as_ptr().cast_mut(),
-        )
-    } else {
-        0usize
-    };
-    if (digits < 3usize
-        || digits > 8usize
-        || (*color0.offset((digits + 1usize) as isize) as i32) != 0)
+    let color = PlanRef::from_raw(cfg).text(c"lineColor").to_bytes();
+    if !matches!(color,[b'#',digits @ ..] if (3..=8).contains(&digits.len()) && digits.iter().all(u8::is_ascii_hexdigit))
     {
         setstr(
             cfg,
@@ -811,94 +801,39 @@ unsafe fn migrate_electrical(p: *mut Json) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Device {
-    pub object: *mut Json,
-    pub group: i32,
-    pub load: i32,
-    pub is_switch: bool,
-    pub source: bool,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Lookup {
-    pub id: *mut i8,
-    pub i: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Connection {
-    pub a: i32,
-    pub b: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Circuit {
-    pub device: *mut Device,
-    pub index: *mut Lookup,
-    pub edge: *mut Connection,
-    pub n: i32,
-    pub m: i32,
-}
-unsafe extern "C" fn index_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    return strcmp((*(a as *mut Lookup)).id, (*(b as *mut Lookup)).id);
-}
+use std::ffi::CStr;
 
-unsafe fn device_index(c: *mut Circuit, key: *mut i8) -> i32 {
-    let mut probe: Lookup = Lookup { id: key, i: 0 };
-    let result: *mut Lookup = ((if (*c).n != 0 {
-        bsearch(
-            &raw mut probe as *mut c_void,
-            (*c).index as *mut c_void,
-            (*c).n as usize,
-            size_of::<Lookup>(),
-            index_order as *mut c_void,
-        )
-    } else {
-        null_mut::<c_void>()
-    }) as *mut Lookup);
-    return if !result.is_null() {
-        (*result).i
-    } else {
-        (-1i32)
-    };
-}
+struct DeviceIndex<'a>(Vec<(&'a CStr, usize)>);
 
-// The clipboard holds only the selected fixtures' states. A cut also remembers
-// wires to stationary devices, which can be restored only in the source plan.
+impl<'a> DeviceIndex<'a> {
+    fn new(ids: impl Iterator<Item = &'a CStr>, skip_empty: bool) -> Self {
+        let mut index: Vec<_> = ids
+            .enumerate()
+            .filter_map(|(i, key)| (!skip_empty || !key.is_empty()).then_some((key, i)))
+            .collect();
+        crt_sort(&mut index, |a, b| a.0.cmp(b.0));
+        Self(index)
+    }
 
-unsafe fn index_devices(items: *mut Json) -> Circuit {
-    let mut index: Circuit = Circuit::default();
-    index.index = (resize(
-        null_mut::<c_void>(),
-        ((count(items) as usize) * size_of::<Lookup>()),
-    ) as *mut Lookup);
-    {
-        let mut i: i32 = 0;
-        while i < count(items) {
-            {
-                let key: *mut i8 = id(at(items, i));
-                if (*key) != 0 {
-                    (*index.index.offset({
-                        let old = index.n;
-                        index.n += 1;
-                        old
-                    } as isize)) = Lookup { id: key, i: i };
-                }
+    fn find(&self, key: &CStr) -> Option<usize> {
+        // The original search picks the lower midpoint on even-length ranges.
+        let mut entries = &self.0[..];
+        while !entries.is_empty() {
+            let mid = (entries.len() - 1) / 2;
+            match key.cmp(entries[mid].0) {
+                std::cmp::Ordering::Equal => return Some(entries[mid].1),
+                std::cmp::Ordering::Less => entries = &entries[..mid],
+                std::cmp::Ordering::Greater => entries = &entries[mid + 1..],
             }
-            i += 1;
         }
+        None
     }
-    if index.n > 1 {
-        qsort(
-            index.index as *mut c_void,
-            index.n as usize,
-            size_of::<Lookup>(),
-            index_order as *mut c_void,
-        );
+
+    fn endpoints(&self, wire: PlanRef<'_>) -> Option<(usize, usize)> {
+        let a = self.find(wire.text(c"from"))?;
+        let b = self.find(wire.text(c"to"))?;
+        (a != b).then_some((a, b))
     }
-    return index;
 }
 
 #[no_mangle]
@@ -907,7 +842,7 @@ pub unsafe extern "C" fn clip_devices(clip: *mut Json, p: *mut Json, cutting: bo
     if count(items) == 0 {
         return;
     }
-    let mut index: Circuit = index_devices(items);
+    let index = DeviceIndex::new(PlanRef::from_raw(items).children().map(PlanRef::id), true);
     let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
     let out: *mut Json = get(clip, c"wires".as_ptr().cast_mut());
     {
@@ -915,10 +850,8 @@ pub unsafe extern "C" fn clip_devices(clip: *mut Json, p: *mut Json, cutting: bo
         'cycle1: while i < count(wires) {
             {
                 let wire: *mut Json = at(wires, i);
-                let a: bool =
-                    device_index(&raw mut index, text(wire, c"from".as_ptr().cast_mut())) >= 0;
-                let b: bool =
-                    device_index(&raw mut index, text(wire, c"to".as_ptr().cast_mut())) >= 0;
+                let a: bool = index.find(PlanRef::from_raw(wire).text(c"from")).is_some();
+                let b: bool = index.find(PlanRef::from_raw(wire).text(c"to")).is_some();
                 if (if (cutting as i32) != 0 {
                     (((a as i32) != 0 || (b as i32) != 0) as i32)
                 } else {
@@ -973,7 +906,7 @@ pub unsafe extern "C" fn clip_devices(clip: *mut Json, p: *mut Json, cutting: bo
                                     {
                                         let state: *mut Json = at(list, j);
                                         if (*state).key.is_null()
-                                            || device_index(&raw mut index, (*state).key) < 0
+                                            || index.find(CStr::from_ptr((*state).key)).is_none()
                                         {
                                             {
                                                 j += 1;
@@ -1004,7 +937,6 @@ pub unsafe extern "C" fn clip_devices(clip: *mut Json, p: *mut Json, cutting: bo
             i += 1;
         }
     }
-    free(index.index as *mut c_void);
 }
 
 #[no_mangle]
@@ -1056,166 +988,76 @@ pub unsafe extern "C" fn paste_light_states(p: *mut Json, clip: *mut Json, ids: 
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct DevicePair {
-    pub a: i32,
-    pub b: i32,
-    pub order: i32,
+unsafe fn compact_connections(p: *mut Json, wires: *mut Json, keep: &[bool], removed: bool) {
+    if keep.is_empty() || keep.len() != count(wires) as usize {
+        return;
+    }
+    let clear = removed || count(get(p, c"objectLayers".as_ptr().cast_mut())) != 0;
+    for (i, &retain) in keep.iter().enumerate() {
+        if retain {
+            continue;
+        }
+        let wire = at(wires, i as i32);
+        if clear && !PlanRef::from_raw(wire).id().is_empty() {
+            if removed {
+                clear_entity_bindings(p, wire);
+            } else {
+                clear_layer(p, wire);
+            }
+        }
+    }
+    for (i, &retain) in keep.iter().enumerate() {
+        if !retain && p == plan() {
+            let wire = at(wires, i as i32);
+            if selected(wire) {
+                toggle_selection(wire);
+            }
+        }
+    }
+    PlanEdit::from_raw(wires).retain_slots(keep);
 }
-unsafe extern "C" fn pair_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut DevicePair = a as *mut DevicePair;
-    let y: *mut DevicePair = b as *mut DevicePair;
-    return if (*x).a != (*y).a {
-        ((*x).a - (*y).a)
-    } else {
-        (if (*x).b != (*y).b {
-            ((*x).b - (*y).b)
-        } else {
-            ((*x).order - (*y).order)
+
+fn unique_wires(
+    wires: PlanRef<'_>,
+    items: PlanRef<'_>,
+    index: &DeviceIndex<'_>,
+) -> Vec<(usize, usize, usize)> {
+    let mut pairs: Vec<_> = wires
+        .children()
+        .enumerate()
+        .filter_map(|(i, w)| {
+            let (a, b) = index.endpoints(w)?;
+            items
+                .at(a as i32)
+                .is(c"levelId", items.at(b as i32).text(c"levelId"))
+                .then_some((a.min(b), a.max(b), i))
         })
-    };
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup_by_key(|pair| (pair.0, pair.1));
+    pairs
 }
 
-unsafe fn compact_connections(p: *mut Json, wires: *mut Json, keep: *mut bool, removed: bool) {
-    let n: i32 = count(wires);
-    if n == 0 {
-        return;
-    }
-    if (removed as i32) != 0 || count(get(p, c"objectLayers".as_ptr().cast_mut())) != 0 {
-        {
-            let mut i: i32 = 0;
-            while i < count(wires) {
-                if !(*keep.offset(i as isize)) && (*id(at(wires, i)) as i32) != 0 {
-                    if removed {
-                        clear_entity_bindings(p, at(wires, i));
-                    } else {
-                        clear_layer(p, at(wires, i));
-                    }
-                }
-                i += 1;
-            }
+unsafe fn clean_connections(p: *mut Json, index: &DeviceIndex<'_>) {
+    let wires = get(p, c"wires".as_ptr().cast_mut());
+    let items = PlanRef::from_raw(p).field(c"objects");
+    let mut keep = vec![false; count(wires) as usize];
+    for (a, _, i) in unique_wires(PlanRef::from_raw(wires), items, index) {
+        keep[i] = true;
+        let wire = at(wires, i as i32);
+        if PlanRef::from_raw(wire).id().is_empty() {
+            assign_entity_id(wire, c"wires".as_ptr().cast_mut());
+        }
+        let mut edit = PlanEdit::from_raw(wire);
+        let level = items.at(a as i32).text(c"levelId");
+        if !edit.view().is(c"levelId", level) {
+            edit.set_text(c"levelId", level);
+        }
+        if !edit.view().field(c"bow").is_null() {
+            edit.set_number(c"bow", clamp(edit.view().num(c"bow"), -1., 1.));
         }
     }
-    let mut dest: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let w: *mut Json = at(wires, i);
-                if *keep.offset(i as isize) {
-                    (*(*wires).child.offset({
-                        let old = dest;
-                        dest += 1;
-                        old
-                    } as isize)) = w;
-                } else {
-                    if p == plan() && (selected(w) as i32) != 0 {
-                        toggle_selection(w);
-                    }
-                    drop(w);
-                }
-            }
-            i += 1;
-        }
-    }
-    (*wires).n = dest;
-}
-
-unsafe fn clean_connections(p: *mut Json, index: *mut Circuit) {
-    let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let n: i32 = count(wires);
-    if n == 0 {
-        return;
-    }
-    let pairs: *mut DevicePair = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * size_of::<DevicePair>()),
-    ) as *mut DevicePair);
-    let keep: *mut bool =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<bool>())) as *mut bool);
-    let mut m: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(wires) {
-            {
-                let w: *mut Json = at(wires, i);
-                let a: i32 = device_index(index, text(w, c"from".as_ptr().cast_mut()));
-                let b: i32 = device_index(index, text(w, c"to".as_ptr().cast_mut()));
-                (*keep.offset(i as isize)) = false;
-                if a < 0
-                    || b < 0
-                    || a == b
-                    || !is(
-                        at(items, a),
-                        c"levelId".as_ptr().cast_mut(),
-                        text(at(items, b), c"levelId".as_ptr().cast_mut()),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*pairs.offset({
-                    let old = m;
-                    m += 1;
-                    old
-                } as isize)) = DevicePair {
-                    a: if a < b { a } else { b },
-                    b: if a < b { b } else { a },
-                    order: i,
-                };
-            }
-            i += 1;
-        }
-    }
-    if m > 1 {
-        qsort(
-            pairs as *mut c_void,
-            m as usize,
-            size_of::<DevicePair>(),
-            pair_order as *mut c_void,
-        );
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < m {
-            {
-                let pair: DevicePair = *pairs.offset(i as isize);
-                if i != 0
-                    && (*pairs.offset((i - 1) as isize)).a == pair.a
-                    && (*pairs.offset((i - 1) as isize)).b == pair.b
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                (*keep.offset(pair.order as isize)) = true;
-                let w: *mut Json = at(wires, pair.order);
-                if (*id(w)) == 0 {
-                    assign_entity_id(w, c"wires".as_ptr().cast_mut());
-                }
-                let level: *mut i8 = text(at(items, pair.a), c"levelId".as_ptr().cast_mut());
-                if !is(w, c"levelId".as_ptr().cast_mut(), level) {
-                    setstr(w, c"levelId".as_ptr().cast_mut(), level);
-                }
-                if !get(w, c"bow".as_ptr().cast_mut()).is_null() {
-                    setnum(
-                        w,
-                        c"bow".as_ptr().cast_mut(),
-                        clamp(num(w, c"bow".as_ptr().cast_mut()), -1i32 as f64, 1.0f64),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    compact_connections(p, wires, keep, false);
-    free(keep as *mut c_void);
-    free(pairs as *mut c_void);
+    compact_connections(p, wires, &keep, false);
 }
 
 #[no_mangle]
@@ -1252,8 +1094,8 @@ pub unsafe extern "C" fn normalize_electrical(p: *mut Json, migration: bool) {
     if count(wires) == 0 && count(sets) == 0 && (*text(cfg, c"lightSet".as_ptr().cast_mut())) == 0 {
         return;
     }
-    let mut index: Circuit = index_devices(items);
-    clean_connections(p, &raw mut index);
+    let index = DeviceIndex::new(PlanRef::from_raw(items).children().map(PlanRef::id), true);
+    clean_connections(p, &index);
     {
         let mut i: i32 = count(sets) - 1;
         'cycle2: while i >= 0 {
@@ -1294,7 +1136,7 @@ pub unsafe extern "C" fn normalize_electrical(p: *mut Json, migration: bool) {
                                         if key.is_null()
                                             || (*at(list, k)).kind
                                                 != (if j != 0 { NUMBER } else { J_BOOL })
-                                            || device_index(&raw mut index, key) < 0
+                                            || index.find(CStr::from_ptr(key)).is_none()
                                         {
                                             remove_at(list, k);
                                         }
@@ -1310,7 +1152,6 @@ pub unsafe extern "C" fn normalize_electrical(p: *mut Json, migration: bool) {
             i -= 1;
         }
     }
-    free(index.index as *mut c_void);
     if (*text(cfg, c"lightSet".as_ptr().cast_mut()) as i32) != 0
         && find_id(sets, text(cfg, c"lightSet".as_ptr().cast_mut())).is_null()
     {
@@ -1398,79 +1239,76 @@ fn curve_axis(a: V, b: V) -> V {
     });
 }
 
+fn wire_path(a: V, b: V, bow: f64) -> [V; 25] {
+    let axis = mul(curve_axis(a, b), clamp(bow, -1.0, 1.0));
+    let delta = sub(b, a);
+    std::array::from_fn(|i| {
+        let t = i as f64 / 24.0;
+        add(add(a, mul(delta, t)), mul(axis, 4.0 * t * (1.0 - t)))
+    })
+}
+
+fn trim_path(q: &mut [V; 25], a: V, b: V, ra: f64, rb: f64) -> usize {
+    let mut first = 0;
+    let mut last = q.len() - 1;
+    while first < q.len() - 1 && dist(q[first], a) < ra {
+        first += 1;
+    }
+    while last > 0 && dist(q[last], b) < rb {
+        last -= 1;
+    }
+    if first >= last {
+        return q.len();
+    }
+    q.copy_within(first..=last, 0);
+    last - first + 1
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wire_points(a: V, b: V, bow: f64, q: *mut V) {
-    let axis: V = mul(curve_axis(a, b), clamp(bow, -1i32 as f64, 1.0f64));
-    {
-        let mut i: i32 = 0;
-        while i <= 24 {
-            {
-                let t: f64 = (i as f64) / 24.0f64;
-                (*q.offset(i as isize)) = add(
-                    add(a, mul(sub(b, a), t)),
-                    mul(axis, 4.0f64 * t * (1.0f64 - t)),
-                );
-            }
-            i += 1;
-        }
+    // SAFETY: the caller provides space for all 25 samples.
+    q.cast::<[V; 25]>().write(wire_path(a, b, bow));
+}
+
+unsafe fn sample_wire(p: *mut Json, o: *mut Json, trim: bool) -> Option<([V; 25], usize)> {
+    let (mut from, mut to) = (null_mut(), null_mut());
+    if !endpoints(p, o, &raw mut from, &raw mut to) {
+        return None;
     }
+    let default = PlanRef::from_raw(p)
+        .settings()
+        .field(c"electrical")
+        .number(c"curvature", 0.2);
+    let bow = PlanRef::from_raw(o).number(c"bow", default);
+    let a = device_anchor(from);
+    let b = device_anchor(to);
+    let mut points = wire_path(a, b, bow);
+    let n = if trim {
+        trim_path(&mut points, a, b, wire_radius(from), wire_radius(to))
+    } else {
+        points.len()
+    };
+    Some((points, n))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wire_curve(p: *mut Json, o: *mut Json, q: *mut V, trim: bool) -> i32 {
-    let mut from: *mut Json = null_mut::<Json>();
-    let mut to: *mut Json = null_mut::<Json>();
-    if !endpoints(p, o, &raw mut from, &raw mut to) {
+    let Some((points, n)) = sample_wire(p, o, trim) else {
         return 0;
-    }
-    let bow: f64 = clamp(
-        number(
-            o,
-            c"bow".as_ptr().cast_mut(),
-            number(electrical(p), c"curvature".as_ptr().cast_mut(), 0.2f64),
-        ),
-        -1i32 as f64,
-        1.0f64,
-    );
-    let a: V = device_anchor(from);
-    let b: V = device_anchor(to);
-    wire_points(a, b, bow, q);
-    if trim {
-        let ra: f64 = wire_radius(from);
-        let rb: f64 = wire_radius(to);
-        let mut i: i32 = 0;
-        let mut j: i32 = 24;
-        while (i < 24 && dist(*q.offset(i as isize), a) < ra) {
-            i += 1;
-        }
-        while (j > 0 && dist(*q.offset(j as isize), b) < rb) {
-            j -= 1;
-        }
-        if j > i {
-            memmove(
-                q as *mut c_void,
-                q.offset(i as isize) as *mut c_void,
-                ((((j - i) + 1) as usize) * size_of::<V>()),
-            );
-            return (j - i) + 1;
-        }
-    }
-    return 25;
+    };
+    // SAFETY: as for wire_points, the output holds all 25 samples.
+    q.cast::<[V; 25]>().write(points);
+    n as i32
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wire_length(p: *mut Json, o: *mut Json) -> f64 {
-    let mut q: [V; 25] = [V::default(); 25];
-    let n: i32 = wire_curve(p, o, &raw mut q as *mut V, false);
-    let mut len: f64 = 0.0f64;
-    {
-        let mut j: i32 = 1;
-        while j < n {
-            len += dist(q[j as usize], q[(j - 1) as usize]);
-            j += 1;
-        }
-    }
-    return len;
+    let Some((points, _)) = sample_wire(p, o, false) else {
+        return 0.0;
+    };
+    points
+        .windows(2)
+        .fold(0.0, |length, pair| length + dist(pair[1], pair[0]))
 }
 
 #[no_mangle]
@@ -1658,248 +1496,200 @@ pub unsafe extern "C" fn wire_release(q: V, star: bool, grip: bool) {
     redraw();
 }
 
-unsafe fn root(d: *mut Device, mut i: i32, loads: bool) -> i32 {
-    if loads {
-        while i != (*d.offset(i as isize)).load {
-            (*d.offset(i as isize)).load = (*d.offset((*d.offset(i as isize)).load as isize)).load;
-            i = (*d.offset(i as isize)).load;
-        }
-    } else {
-        while i != (*d.offset(i as isize)).group {
-            (*d.offset(i as isize)).group =
-                (*d.offset((*d.offset(i as isize)).group as isize)).group;
-            i = (*d.offset(i as isize)).group;
-        }
-    }
-    return i;
+struct Circuit {
+    switches: Vec<bool>,
+    groups: Vec<usize>,
+    loads: Vec<usize>,
+    // Each entry is a switch and the load it controls.
+    links: Vec<(usize, usize)>,
 }
 
-/* Loads can daisy-chain, while a second switch starts a separate control path.
-Maintain the group including switches as well for 3-way and 4-way labels. */
-
-unsafe fn circuit(p: *mut Json, level: *mut i8) -> Circuit {
-    let mut c: Circuit = Circuit::default();
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
-    c.device = (resize(
-        null_mut::<c_void>(),
-        ((count(items) as usize) * size_of::<Device>()),
-    ) as *mut Device);
-    c.index = (resize(
-        null_mut::<c_void>(),
-        ((count(items) as usize) * size_of::<Lookup>()),
-    ) as *mut Lookup);
-    c.edge = (resize(
-        null_mut::<c_void>(),
-        ((count(wires) as usize) * size_of::<Connection>()),
-    ) as *mut Connection);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                if !level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let m: *mut Json = device_meta(o);
-                let load: bool = (flag(m, c"load".as_ptr().cast_mut()) as i32) != 0
-                    || (has_lights(o) as i32) != 0;
-                let sw: bool = is(
-                    m,
-                    c"kind".as_ptr().cast_mut(),
-                    c"switch".as_ptr().cast_mut(),
-                );
-                if (!load && !sw)
-                    || (is(
-                        o,
-                        c"catalogId".as_ptr().cast_mut(),
-                        c"el-added-light".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*c.device.offset(c.n as isize)) = Device {
-                    object: o,
-                    group: c.n,
-                    load: c.n,
-                    is_switch: sw,
-                    source: load,
-                };
-                (*c.index.offset(c.n as isize)) = Lookup { id: id(o), i: c.n };
-                c.n += 1;
-            }
-            i += 1;
-        }
+fn root(group: &mut [usize], mut i: usize) -> usize {
+    while group[i] != i {
+        group[i] = group[group[i]];
+        i = group[i];
     }
-    if c.n > 1 {
-        qsort(
-            c.index as *mut c_void,
-            c.n as usize,
-            size_of::<Lookup>(),
-            index_order as *mut c_void,
-        );
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(wires) {
-            {
-                let w: *mut Json = at(wires, i);
-                let a: i32 = device_index(&raw mut c, text(w, c"from".as_ptr().cast_mut()));
-                let b: i32 = device_index(&raw mut c, text(w, c"to".as_ptr().cast_mut()));
-                if a < 0 || b < 0 || a == b {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                (*c.edge.offset({
-                    let old = c.m;
-                    c.m += 1;
-                    old
-                } as isize)) = Connection { a: a, b: b };
-                let d: *mut Device = c.device;
-                let mut x: i32 = root(d, a, false);
-                let mut y: i32 = root(d, b, false);
-                (*d.offset(y as isize)).group = x;
-                if !(*d.offset(a as isize)).is_switch && !(*d.offset(b as isize)).is_switch {
-                    x = root(d, a, true);
-                    y = root(d, b, true);
-                    (*d.offset(y as isize)).load = x;
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < c.n {
-            {
-                (*c.device.offset(i as isize)).load = root(c.device, i, true);
-                (*c.device.offset(i as isize)).group = root(c.device, i, false);
-            }
-            i += 1;
-        }
-    }
-    return c;
+    i
 }
 
-unsafe fn free_circuit(c: *mut Circuit) {
-    free((*c).device as *mut c_void);
-    free((*c).index as *mut c_void);
-    free((*c).edge as *mut c_void);
+impl Circuit {
+    fn build(switches: Vec<bool>, edges: impl Iterator<Item = (usize, usize)>) -> Self {
+        let mut groups: Vec<_> = (0..switches.len()).collect();
+        let mut loads = groups.clone();
+        let mut links = Vec::new();
+        for (a, b) in edges {
+            let x = root(&mut groups, a);
+            let y = root(&mut groups, b);
+            groups[y] = x;
+            match (switches[a], switches[b]) {
+                (false, false) => {
+                    let x = root(&mut loads, a);
+                    let y = root(&mut loads, b);
+                    loads[y] = x;
+                }
+                (true, false) => links.push((a, b)),
+                (false, true) => links.push((b, a)),
+                (true, true) => {}
+            }
+        }
+        for i in 0..switches.len() {
+            groups[i] = root(&mut groups, i);
+            loads[i] = root(&mut loads, i);
+        }
+        Self {
+            switches,
+            groups,
+            loads,
+            links,
+        }
+    }
+
+    fn targets(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
+        let switch = self.switches[k];
+        let mut seen = vec![false; self.switches.len()];
+        for &(s, load) in &self.links {
+            if switch && s == k {
+                seen[self.loads[load]] = true;
+            }
+            if !switch && self.loads[load] == self.loads[k] {
+                seen[s] = true;
+            }
+        }
+        (0..self.switches.len()).filter(move |&i| {
+            self.switches[i] != switch && seen[if switch { self.loads[i] } else { i }]
+        })
+    }
+
+    /// End switches in each connected group are the farthest pair.
+    fn ways(&self, positions: &[V]) -> Vec<Option<i32>> {
+        #[derive(Clone, Default)]
+        struct Pair {
+            first: usize,
+            last: usize,
+            d: f64,
+            n: usize,
+        }
+        let mut pairs = vec![Pair::default(); self.switches.len()];
+        for (i, &pos) in positions.iter().enumerate() {
+            if !self.switches[i] {
+                continue;
+            }
+            let pair = &mut pairs[self.groups[i]];
+            pair.n += 1;
+            for (j, &other) in positions[..i].iter().enumerate() {
+                if self.switches[j] && self.groups[i] == self.groups[j] {
+                    let distance = dist(pos, other);
+                    if distance > pair.d + 1e-9 || pair.first == pair.last {
+                        pair.d = distance;
+                        pair.first = j;
+                        pair.last = i;
+                    }
+                }
+            }
+        }
+        self.groups
+            .iter()
+            .enumerate()
+            .map(|(i, &group)| {
+                let pair = &pairs[group];
+                (self.switches[i] && pair.n >= 2).then_some(if i == pair.first || i == pair.last {
+                    3
+                } else {
+                    4
+                })
+            })
+            .collect()
+    }
+}
+
+// Keep the pointers into the editor separate from the connectivity calculation.
+unsafe fn circuit(
+    p: *mut Json,
+    level: *mut i8,
+    key: Option<&CStr>,
+) -> (Circuit, Vec<*mut Json>, Option<usize>) {
+    let items = get(p, c"objects".as_ptr().cast_mut());
+    let mut objects = Vec::new();
+    let mut switches = Vec::new();
+    for i in 0..count(items) {
+        let o = at(items, i);
+        if !level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level) {
+            continue;
+        }
+        let meta = PlanRef::from_raw(device_meta(o));
+        let switch = meta.is(c"kind", c"switch");
+        if (!switch && !meta.flag(c"load") && !has_lights(o))
+            || PlanRef::from_raw(o).is(c"catalogId", c"el-added-light")
+        {
+            continue;
+        }
+        objects.push(o);
+        switches.push(switch);
+    }
+    let index = DeviceIndex::new(objects.iter().map(|&o| PlanRef::from_raw(o).id()), false);
+    let wires = PlanRef::from_raw(p).field(c"wires");
+    let edges = wires.children().filter_map(|w| index.endpoints(w));
+    (
+        Circuit::build(switches, edges),
+        objects,
+        key.and_then(|k| index.find(k)),
+    )
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn switch_labels(p: *mut Json, level: *mut i8) -> *mut Json {
-    let mut c: Circuit = circuit(p, level);
-    let out: *mut Json = node(OBJECT);
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct Pair {
-        pub first: i32,
-        pub last: i32,
-        pub n: i32,
-        pub d: f64,
-    }
-    let groups: *mut Pair = (calloc(c.n as usize, size_of::<Pair>()) as *mut Pair);
-    if groups.is_null() {
-        free_circuit(&raw mut c);
-        return out;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < c.n {
-            {
-                let a: Device = *c.device.offset(i as isize);
-                if !a.is_switch {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let g: *mut Pair = groups.offset(a.group as isize);
-                (*g).n += 1;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < i {
-                        {
-                            let b: Device = *c.device.offset(j as isize);
-                            if !b.is_switch || b.group != a.group {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let length0: f64 = dist(xy(a.object), xy(b.object));
-                            if length0 > (*g).d + 1e-09f64 || (*g).first == (*g).last {
-                                (*g).d = length0;
-                                (*g).first = j;
-                                (*g).last = i;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    let (c, objects, _) = circuit(p, level, None);
+    let positions: Vec<_> = objects.iter().map(|&o| xy(o)).collect();
+    let out = node(OBJECT);
+    for (i, auto) in c.ways(&positions).into_iter().enumerate() {
+        if !c.switches[i] {
+            continue;
         }
+        let o = objects[i];
+        let meta = PlanRef::from_raw(device_meta(o));
+        let obj = PlanRef::from_raw(o);
+        let ways = auto
+            .filter(|_| obj.field(c"props").option(c"autoType", true))
+            .unwrap_or_else(|| meta.number(c"ways", 1.) as i32);
+        let code = match ways {
+            3 => "S3",
+            4 => "S4",
+            _ => "S",
+        };
+        let mut label = [0u8; 16];
+        label[..code.len()].copy_from_slice(code.as_bytes());
+        let suffix = meta.text(c"mod").to_bytes();
+        let n = suffix.len().min(15 - code.len());
+        label[code.len()..code.len() + n].copy_from_slice(&suffix[..n]);
+        setstr(out, id(o), label.as_mut_ptr().cast());
     }
+    out
+}
+
+unsafe fn related_devices(p: *mut Json, o: *mut Json) -> Vec<*mut Json> {
+    if o.is_null() || count(get(p, c"wires".as_ptr().cast_mut())) == 0 {
+        return Vec::new();
+    }
+    let view = PlanRef::from_raw(o);
+    if !view.field(c"from").is_null()
+        && !view.field(c"to").is_null()
+        && CStr::from_ptr(entity_group(p, o)) == c"wires"
     {
-        let mut i: i32 = 0;
-        'cycle3: while i < c.n {
-            {
-                let a: Device = *c.device.offset(i as isize);
-                if !a.is_switch {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let g: Pair = *groups.offset(a.group as isize);
-                let o: *mut Json = a.object;
-                let meta: *mut Json = device_meta(o);
-                let mut ways: i32 = number(meta, c"ways".as_ptr().cast_mut(), 1.0f64) as i32;
-                if g.n >= 2
-                    && (option(
-                        get(o, c"props".as_ptr().cast_mut()),
-                        c"autoType".as_ptr().cast_mut(),
-                        true,
-                    ) as i32)
-                        != 0
-                {
-                    ways = if i == g.first || i == g.last { 3 } else { 4 };
-                }
-                let mut str0: [i8; 16] = [0; 16];
-                snprintf(
-                    &raw mut str0 as *mut i8,
-                    size_of::<[i8; 16]>(),
-                    c"S%s%s".as_ptr().cast_mut(),
-                    if ways == 3 {
-                        c"3".as_ptr().cast_mut()
-                    } else {
-                        (if ways == 4 {
-                            c"4".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        })
-                    },
-                    text(meta, c"mod".as_ptr().cast_mut()),
-                );
-                setstr(out, id(o), &raw mut str0 as *mut i8);
-            }
-            i += 1;
-        }
+        let (mut a, mut b) = (null_mut(), null_mut());
+        return if endpoints(p, o, &mut a, &mut b) {
+            vec![a, b]
+        } else {
+            Vec::new()
+        };
     }
-    free(groups as *mut c_void);
-    free_circuit(&raw mut c);
-    return out;
+    if !device_connectable(o) {
+        return Vec::new();
+    }
+    let (c, objects, k) = circuit(p, text(o, c"levelId".as_ptr().cast_mut()), Some(view.id()));
+    let Some(k) = k else {
+        return Vec::new();
+    };
+    c.targets(k).map(|i| objects[i]).collect()
 }
 
 #[no_mangle]
@@ -1908,145 +1698,31 @@ pub unsafe extern "C" fn circuit_targets(
     o: *mut Json,
     targets: *mut *mut *mut Json,
 ) -> i32 {
-    (*targets) = null_mut::<*mut Json>();
-    if o.is_null() || count(get(p, c"wires".as_ptr().cast_mut())) == 0 {
+    let items = related_devices(p, o);
+    if items.is_empty() {
+        targets.write(null_mut());
         return 0;
     }
-    if !get(o, c"from".as_ptr().cast_mut()).is_null()
-        && !get(o, c"to".as_ptr().cast_mut()).is_null()
-        && strcmp(entity_group(p, o), c"wires".as_ptr().cast_mut()) == 0
-    {
-        let mut a: *mut Json = null_mut::<Json>();
-        let mut b: *mut Json = null_mut::<Json>();
-        if !endpoints(p, o, &raw mut a, &raw mut b) {
-            return 0;
-        }
-        (*targets) =
-            (resize(null_mut::<c_void>(), 2usize * size_of::<*mut Json>()) as *mut *mut Json);
-        (*(*targets).offset(0isize)) = a;
-        (*(*targets).offset(1isize)) = b;
-        return 2;
-    }
-    if !device_connectable(o) {
-        return 0;
-    }
-    let mut c: Circuit = circuit(p, text(o, c"levelId".as_ptr().cast_mut()));
-    let k: i32 = device_index(&raw mut c, id(o));
-    let mut n: i32 = 0;
-    if k >= 0 {
-        let seen: *mut bool = (calloc(c.n as usize, size_of::<bool>()) as *mut bool);
-        let sw: bool = (*c.device.offset(k as isize)).is_switch;
-        if !seen.is_null() {
-            {
-                let mut j: i32 = 0;
-                'cycle1: while j < c.m {
-                    {
-                        let e: Connection = *c.edge.offset(j as isize);
-                        if ((*c.device.offset(e.a as isize)).is_switch as i32)
-                            == ((*c.device.offset(e.b as isize)).is_switch as i32)
-                        {
-                            {
-                                j += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        let s: i32 = if ((*c.device.offset(e.a as isize)).is_switch as i32) != 0 {
-                            e.a
-                        } else {
-                            e.b
-                        };
-                        let load: i32 = if ((*c.device.offset(e.a as isize)).is_switch as i32) != 0
-                        {
-                            e.b
-                        } else {
-                            e.a
-                        };
-                        if (sw as i32) != 0 && s == k {
-                            (*seen.offset((*c.device.offset(load as isize)).load as isize)) = true;
-                        }
-                        if !sw
-                            && (*c.device.offset(load as isize)).load
-                                == (*c.device.offset(k as isize)).load
-                        {
-                            (*seen.offset(s as isize)) = true;
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            (*targets) = (resize(
-                null_mut::<c_void>(),
-                ((c.n as usize) * size_of::<*mut Json>()),
-            ) as *mut *mut Json);
-            {
-                let mut j: i32 = 0;
-                while j < c.n {
-                    {
-                        let d: Device = *c.device.offset(j as isize);
-                        if (d.is_switch as i32) != (sw as i32)
-                            && (*seen.offset((if (sw as i32) != 0 { d.load } else { j }) as isize)
-                                as i32)
-                                != 0
-                        {
-                            (*(*targets).offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = d.object;
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            free(seen as *mut c_void);
-        }
-    }
-    free_circuit(&raw mut c);
-    return n;
+    // SAFETY: callers free this result through the CRT. The new allocation
+    // has room for exactly the initialized pointer slots being copied.
+    let data = resize(null_mut(), size_of_val(items.as_slice())).cast::<*mut Json>();
+    data.copy_from_nonoverlapping(items.as_ptr(), items.len());
+    targets.write(data);
+    items.len() as i32
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn flip_switch(p: *mut Json, o: *mut Json) -> bool {
-    if !is(
-        device_meta(o),
-        c"kind".as_ptr().cast_mut(),
-        c"switch".as_ptr().cast_mut(),
-    ) {
+    if !PlanRef::from_raw(device_meta(o)).is(c"kind", c"switch") {
         return false;
     }
-    let mut list: *mut *mut Json = null_mut::<*mut Json>();
-    let n: i32 = circuit_targets(p, o, &raw mut list);
-    let mut enabled: bool = false;
-    let mut any: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if has_lights(*list.offset(i as isize)) {
-                any = true;
-                {
-                    let place = &raw mut enabled;
-                    *place = (((*place as i32)
-                        | (light_state(p, *list.offset(i as isize), null_mut::<f64>()) as i32))
-                        != 0);
-                    *place
-                };
-            }
-            i += 1;
-        }
+    let mut targets = related_devices(p, o);
+    targets.retain(|&item| has_lights(item));
+    let enabled = targets.iter().any(|&item| light_state(p, item, null_mut()));
+    for &item in &targets {
+        set_light_state(p, item, i32::from(!enabled), -1.);
     }
-    if any {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                if has_lights(*list.offset(i as isize)) {
-                    set_light_state(p, *list.offset(i as isize), !enabled as i32, -1i32 as f64);
-                }
-                i += 1;
-            }
-        }
-    }
-    free(list as *mut c_void);
-    return any;
+    !targets.is_empty()
 }
 
 fn schedule_device_kind(o: PlanRef<'_>) -> i32 {
@@ -2056,21 +1732,6 @@ fn schedule_device_kind(o: PlanRef<'_>) -> i32 {
         .iter()
         .position(|&name| kind == name)
         .unwrap_or(names.len()) as i32
-}
-
-unsafe extern "C" fn by_device(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Json = *(a as *mut *mut Json);
-    let y: *mut Json = *(b as *mut *mut Json);
-    let difference: i32 =
-        schedule_device_kind(PlanRef::from_raw(x)) - schedule_device_kind(PlanRef::from_raw(y));
-    return if difference != 0 {
-        difference
-    } else {
-        _stricmp(
-            text(x, c"description".as_ptr().cast_mut()),
-            text(y, c"description".as_ptr().cast_mut()),
-        )
-    };
 }
 
 #[no_mangle]
@@ -2140,15 +1801,13 @@ pub unsafe extern "C" fn electrical_schedule(p: *mut Json, level: *mut i8) -> *m
                     let mut symbol: [i8; 128] = [0; 128];
                     let mut detail: [i8; 320] = [0; 320];
                     if sw {
-                        let ways: *mut i8 = if (*code.offset(1isize) as i32) == 52 {
-                            c"4-way switch".as_ptr().cast_mut()
-                        } else {
-                            (if (*code.offset(1isize) as i32) == 51 {
-                                c"3-way switch".as_ptr().cast_mut()
-                            } else {
-                                c"Single-pole switch".as_ptr().cast_mut()
-                            })
-                        };
+                        let ways = match CStr::from_ptr(code).to_bytes().get(1) {
+                            Some(b'4') => c"4-way switch",
+                            Some(b'3') => c"3-way switch",
+                            _ => c"Single-pole switch",
+                        }
+                        .as_ptr()
+                        .cast_mut();
                         let extra: *mut i8 =
                             if (is(m, c"mod".as_ptr().cast_mut(), c"D".as_ptr().cast_mut()) as i32)
                                 != 0
@@ -2231,64 +1890,28 @@ pub unsafe extern "C" fn electrical_schedule(p: *mut Json, level: *mut i8) -> *m
             i += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                let by_level: *mut Json = get(r, c"levels".as_ptr().cast_mut());
-                let mut hint: [i8; 640] = [0; 640];
-                snprintf(
-                    &raw mut hint as *mut i8,
-                    size_of::<[i8; 640]>(),
-                    c"Total %.0f".as_ptr().cast_mut(),
-                    num(r, c"total".as_ptr().cast_mut()),
-                );
-                {
-                    let mut k: i32 = 0;
-                    'cycle3: while k < count(levels) {
-                        {
-                            let l: *mut Json = at(levels, k);
-                            if num(by_level, id(l)) <= 0.0f64 {
-                                {
-                                    k += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let n: usize = strlen(&raw mut hint as *mut i8);
-                            snprintf(
-                                (&raw mut hint as *mut i8).offset(n as isize),
-                                size_of::<[i8; 640]>() - n,
-                                c"    %s %.0f".as_ptr().cast_mut(),
-                                text(l, c"name".as_ptr().cast_mut()),
-                                num(by_level, id(l)),
-                            );
-                        }
-                        k += 1;
-                    }
-                }
-                if num(r, c"lumens".as_ptr().cast_mut()) > 0.0f64 {
-                    let n: usize = strlen(&raw mut hint as *mut i8);
-                    snprintf(
-                        (&raw mut hint as *mut i8).offset(n as isize),
-                        size_of::<[i8; 640]>() - n,
-                        c"    %.0f lm".as_ptr().cast_mut(),
-                        num(r, c"lumens".as_ptr().cast_mut()),
-                    );
-                }
-                setstr(r, c"hint".as_ptr().cast_mut(), &raw mut hint as *mut i8);
-            }
-            i += 1;
-        }
-    }
-    if count(rows) > 1 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            by_device as *mut c_void,
+    let levels = PlanRef::from_raw(levels);
+    let mut schedule = PlanEdit::from_raw(rows);
+    for i in 0..schedule.view().count() {
+        let mut row = schedule.at(i);
+        let hint = schedule_hint(row.view(), levels);
+        row.set_text(
+            c"hint",
+            CStr::from_bytes_until_nul(&hint).expect("reserved terminator"),
         );
     }
+    schedule.sort_rows(|a, b| {
+        schedule_device_kind(a)
+            .cmp(&schedule_device_kind(b))
+            .then_with(|| {
+                // Preserve the Windows case-insensitive order of device names.
+                _stricmp(
+                    a.text(c"description").as_ptr().cast_mut(),
+                    b.text(c"description").as_ptr().cast_mut(),
+                )
+                .cmp(&0)
+            })
+    });
     drop(labels);
     return rows;
 }
@@ -2336,31 +1959,20 @@ pub unsafe extern "C" fn wiring_available() -> bool {
 unsafe fn remove_connections(p: *mut Json, o: *mut Json, level: *mut i8) -> i32 {
     let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
     let total: i32 = count(wires);
-    let mut removed: i32 = 0;
     if total == 0 {
         return 0;
     }
-    let keep: *mut bool =
-        (resize(null_mut::<c_void>(), ((total as usize) * size_of::<bool>())) as *mut bool);
-    {
-        let mut i: i32 = 0;
-        while i < count(wires) {
-            {
-                let w: *mut Json = at(wires, i);
-                (*keep.offset(i as isize)) =
-                    !connection_matches(w, o, level) || !unlocked_connection(p, w);
-                if !(*keep.offset(i as isize)) {
-                    removed += 1;
-                }
-            }
-            i += 1;
-        }
-    }
+    let keep: Vec<_> = (0..total)
+        .map(|i| {
+            let w = at(wires, i);
+            !connection_matches(w, o, level) || !unlocked_connection(p, w)
+        })
+        .collect();
+    let removed = keep.iter().filter(|&&k| !k).count();
     if removed != 0 {
-        compact_connections(p, wires, keep, true);
+        compact_connections(p, wires, &keep, true);
     }
-    free(keep as *mut c_void);
-    return removed;
+    removed as i32
 }
 
 unsafe fn convert_outlet(p: *mut Json, o: *mut Json, gfci: bool) -> bool {
@@ -2449,96 +2061,82 @@ unsafe fn device_name(o: *mut Json, labels: *mut Json, out: *mut i8, cap: i32) -
     return text(definition(app.lib, o), c"name".as_ptr().cast_mut());
 }
 
+// Keep the dialog's fixed byte limits, including the final zero.
+fn append_label(buffer: &mut [i8], part: &[u8]) {
+    let Some(terminator) = buffer.iter().position(|&b| b == 0) else {
+        return;
+    };
+    let n = part.len().min(buffer.len() - terminator - 1);
+    for (to, &from) in buffer[terminator..].iter_mut().zip(&part[..n]) {
+        *to = from as i8;
+    }
+    buffer[terminator + n] = 0;
+}
+
+fn schedule_hint(row: PlanRef<'_>, levels: PlanRef<'_>) -> [u8; 640] {
+    let mut buf = [0; 640];
+    append_label(
+        &mut buf,
+        format!("Total {:.0}", row.num(c"total")).as_bytes(),
+    );
+    let counts = row.field(c"levels");
+    for level in levels.children() {
+        let count = counts.num(level.id());
+        if count > 0.0 {
+            append_label(&mut buf, b"    ");
+            append_label(&mut buf, level.text(c"name").to_bytes());
+            append_label(&mut buf, format!(" {count:.0}").as_bytes());
+        }
+    }
+    let lumens = row.num(c"lumens");
+    if lumens > 0.0 {
+        append_label(&mut buf, format!("    {lumens:.0} lm").as_bytes());
+    }
+    buf.map(|b| b as u8)
+}
+
 unsafe fn describe_circuit(
     o: *mut Json,
-    targets: *mut i8,
-    size0: usize,
-    connections: *mut i8,
-    type_: *mut i8,
+    targets: &mut [i8; 512],
+    connections: &mut [i8; 32],
+    type_: &mut [i8; 96],
 ) {
-    let p: *mut Json = plan();
-    let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
-    let labels: *mut Json = switch_labels(p, text(o, c"levelId".as_ptr().cast_mut()));
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(wires) {
-            {
-                let w: *mut Json = at(wires, i);
-                if (is(w, c"from".as_ptr().cast_mut(), id(o)) as i32) != 0
-                    || (is(w, c"to".as_ptr().cast_mut(), id(o)) as i32) != 0
-                {
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    snprintf(connections, 32usize, c"%d".as_ptr().cast_mut(), n);
-    let code: *mut i8 = text(labels, id(o));
-    snprintf(
+    let p = plan();
+    let labels = switch_labels(p, text(o, c"levelId".as_ptr().cast_mut()));
+    let key = PlanRef::from_raw(o).id();
+    let n = PlanRef::from_raw(p)
+        .field(c"wires")
+        .children()
+        .filter(|w| w.is(c"from", key) || w.is(c"to", key))
+        .count();
+    append_label(connections, n.to_string().as_bytes());
+    let code = PlanRef::from_raw(labels).field(key).as_text().to_bytes();
+    append_label(type_, code);
+    append_label(
         type_,
-        96usize,
-        c"%s (%s)".as_ptr().cast_mut(),
-        code,
-        if (*code.offset(0isize) as i32) != 0 && (*code.offset(1isize) as i32) == 51 {
-            c"3-way".as_ptr().cast_mut()
-        } else {
-            (if (*code.offset(0isize) as i32) != 0 && (*code.offset(1isize) as i32) == 52 {
-                c"4-way".as_ptr().cast_mut()
-            } else {
-                c"Single-pole".as_ptr().cast_mut()
-            })
+        match code.get(1) {
+            Some(b'3') => b" (3-way)",
+            Some(b'4') => b" (4-way)",
+            _ => b" (Single-pole)",
         },
     );
-    let mut list: *mut *mut Json = null_mut::<*mut Json>();
-    n = circuit_targets(p, o, &raw mut list);
-    snprintf(
-        targets,
-        size0,
-        if n != 0 {
-            c"%d: ".as_ptr().cast_mut()
-        } else {
-            c"None".as_ptr().cast_mut()
-        },
-        n,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n && i < 6 {
-            {
-                let mut name: [i8; 64] = [0; 64];
-                let used: usize = strlen(targets);
-                snprintf(
-                    targets.offset(used as isize),
-                    size0 - used,
-                    c"%s%s".as_ptr().cast_mut(),
-                    if i != 0 {
-                        c", ".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    device_name(
-                        *list.offset(i as isize),
-                        labels,
-                        &raw mut name as *mut i8,
-                        ((size_of::<[i8; 64]>() / size_of::<i8>()) as i32),
-                    ),
-                );
-            }
-            i += 1;
+    let list = related_devices(p, o);
+    if list.is_empty() {
+        append_label(targets, b"None");
+    } else {
+        append_label(targets, format!("{}: ", list.len()).as_bytes());
+    }
+    for (i, &item) in list.iter().take(6).enumerate() {
+        if i > 0 {
+            append_label(targets, b", ");
         }
+        let mut name = [0i8; 64];
+        let label = device_name(item, labels, name.as_mut_ptr(), name.len() as i32);
+        append_label(targets, CStr::from_ptr(label).to_bytes());
     }
-    if n > 6 {
-        let used: usize = strlen(targets);
-        snprintf(
-            targets.offset(used as isize),
-            size0 - used,
-            c" and %d more".as_ptr().cast_mut(),
-            n - 6,
-        );
+    if list.len() > 6 {
+        append_label(targets, format!(" and {} more", list.len() - 6).as_bytes());
     }
-    free(list as *mut c_void);
     drop(labels);
 }
 
@@ -2685,13 +2283,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
     let mut targets: [i8; 512] = [0; 512];
     let mut connections: [i8; 32] = [0; 32];
     let mut type_: [i8; 96] = [0; 96];
-    describe_circuit(
-        o,
-        &raw mut targets as *mut i8,
-        size_of::<[i8; 512]>(),
-        &raw mut connections as *mut i8,
-        &raw mut type_ as *mut i8,
-    );
+    describe_circuit(o, &mut targets, &mut connections, &mut type_);
     let mut f: [Setting; 32] = {
         let mut values = [Setting::default(); 32];
         values[0] = Setting {
@@ -3240,4 +2832,74 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
         return true;
     }
     return false;
+}
+
+#[cfg(test)]
+mod circuit_tests {
+    use super::*;
+    #[test]
+    fn loads_share_switches_without_bridging_other_loads() {
+        let c = Circuit::build(
+            vec![true, false, false, true, false],
+            [(0, 1), (1, 2), (2, 3), (3, 4), (1, 0)].into_iter(),
+        );
+        assert_eq!(c.targets(0).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(c.targets(2).collect::<Vec<_>>(), [0, 3]);
+        assert_eq!(c.targets(3).collect::<Vec<_>>(), [1, 2, 4]);
+        assert_eq!(c.targets(4).collect::<Vec<_>>(), [3]);
+    }
+    #[test]
+    fn three_way_switches_are_the_distant_pair() {
+        let c = Circuit::build(
+            vec![true, true, false, true, true],
+            [(1, 2), (2, 0), (0, 3)].into_iter(),
+        );
+        let positions = [0., 4., 3., 1., 9.].map(|x| v(x, 0.));
+        assert_eq!(c.ways(&positions), [Some(3), Some(3), None, Some(4), None]);
+        assert_eq!(c.targets(4).count(), 0);
+    }
+    #[test]
+    fn keep_first_wire_on_the_same_level() {
+        let src = br#"{
+            "objects":[{"id":"b"},{"id":"a"},{"id":"c","levelId":"up"}],
+            "wires":[{"id":"wire1","from":"a","to":"b"},{"from":"b","to":"a"},
+                     {"from":"a","to":"a"},{"from":"a","to":"c"},{"from":"a","to":"missing"}]
+        }"#;
+        // SAFETY: all views borrow this private tree until the explicit drop.
+        unsafe {
+            let p = parse(src.as_ptr().cast_mut().cast(), src.len());
+            let items = PlanRef::from_raw(p).field(c"objects");
+            let index = DeviceIndex::new(items.children().map(PlanRef::id), true);
+            assert_eq!(
+                unique_wires(PlanRef::from_raw(p).field(c"wires"), items, &index),
+                [(0, 1, 0)]
+            );
+            clean_connections(p, &index);
+            let wires = PlanRef::from_raw(p).field(c"wires");
+            assert_eq!(wires.count(), 1);
+            assert!(wires.at(0).is(c"from", c"a"));
+            drop(p);
+        }
+    }
+
+    #[test]
+    fn wire_trimming_keeps_endpoints_when_symbols_overlap() {
+        let (a, b) = (v(0.0, 0.0), v(24.0, 0.0));
+        let mut line = wire_path(a, b, 0.0);
+        assert_eq!(trim_path(&mut line, a, b, 2.0, 3.0), 20);
+        assert_eq!((line[0].x, line[19].x), (2.0, 21.0));
+        let mut curve = wire_path(a, b, 2.0);
+        assert_eq!(curve[12].y, 24.0);
+        assert_eq!(trim_path(&mut curve, a, b, 100.0, 100.0), 25);
+        assert_eq!((curve[0].x, curve[24].x), (0.0, 24.0));
+    }
+
+    #[test]
+    fn full_circuit_label_stays_terminated() {
+        let mut label = [0; 6];
+        append_label(&mut label, b"1: ");
+        append_label(&mut label, b"Light");
+        append_label(&mut label, b" more");
+        assert_eq!(label, [49, 58, 32, 76, 105, 0]);
+    }
 }

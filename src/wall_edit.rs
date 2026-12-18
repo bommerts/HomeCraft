@@ -1,183 +1,180 @@
 use crate::*;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+use core::cmp::Ordering;
+use core::ffi::CStr;
+
+/// One wall in the edit index. `wall` is a handle for plan calls; the search
+/// and joint code reads only the values copied here when the index is built.
+#[derive(Clone, Default)]
 struct SegmentEdit {
-    pub wall: *mut Json,
-    pub was: [V; 2],
-    pub requested: [V; 2],
-    pub to: [V; 2],
-    pub anchors: [V; 2],
-    pub moving: bool,
-    pub held: [bool; 2],
-    pub followed: [bool; 2],
-    pub first_cut: i32,
-    pub after_cut: i32,
+    wall: *mut Json,
+    id: Vec<u8>,
+    level: Vec<u8>,
+    curved: bool,
+    was: [V; 2],
+    requested: [V; 2],
+    to: [V; 2],
+    anchors: [V; 2],
+    moving: bool,
+    held: [bool; 2],
+    followed: [bool; 2],
+    first_cut: usize,
+    after_cut: usize,
 }
-#[repr(C)]
+
+/// A node of the search tree over `order`. Leaves have no children, and the
+/// root is node zero, so `left == 0` marks a leaf.
 #[derive(Copy, Clone, Default)]
 struct SearchBox {
-    pub box_: Bounds,
-    pub start: i32,
-    pub end: i32,
-    pub left: i32,
-    pub right: i32,
+    box_: Bounds,
+    start: usize,
+    end: usize,
+    left: usize,
+    right: usize,
 }
-#[repr(C)]
+
+/// A wall touching a point: at one of its ends, or along its run (`end < 0`).
 #[derive(Copy, Clone)]
 struct Contact {
-    pub segment: *mut SegmentEdit,
-    pub end: i32,
+    segment: usize,
+    end: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+#[derive(Default)]
 struct WallEdit {
-    pub p: *mut Json,
-    pub segments: *mut SegmentEdit,
-    pub order: *mut *mut SegmentEdit,
-    pub n: i32,
-    pub tree: *mut SearchBox,
-    pub nodes: i32,
-    pub hits: *mut Contact,
-    pub count: i32,
-    pub motion: Transform,
-    pub stretch: bool,
-    pub merge: bool,
-    pub selection: bool,
+    p: *mut Json,
+    segments: Vec<SegmentEdit>,
+    order: Vec<usize>,
+    tree: Vec<SearchBox>,
+    hits: Vec<Contact>,
+    by_id: Vec<usize>,
+    motion: Transform,
+    stretch: bool,
+    merge: bool,
+    selection: bool,
 }
-unsafe fn by_center(a: *mut SegmentEdit, b: *mut SegmentEdit, vertical: bool) -> i32 {
-    let p: V = add((*a).was[0], (*a).was[1]);
-    let q: V = add((*b).was[0], (*b).was[1]);
-    let delta: f64 = if (vertical as i32) != 0 {
-        (p.y - q.y)
+
+/// Widths and offsets of one opening in a run sharing the same limits.
+#[derive(Copy, Clone)]
+struct Spaced {
+    width: f64,
+    saved: f64,
+    wanted: f64,
+}
+
+#[derive(Copy, Clone)]
+struct OpeningRange {
+    o: *mut Json,
+    owner: usize,
+    offset: f64,
+    first: f64,
+    last: f64,
+}
+
+fn key(name: &'static CStr) -> *mut i8 {
+    name.as_ptr().cast_mut()
+}
+
+/// Bytes of a plan string. Missing values read as empty, never null.
+unsafe fn name<'a>(s: *mut i8) -> &'a [u8] {
+    CStr::from_ptr(s).to_bytes()
+}
+
+/// Three-way result of a C comparison, where NaN compares equal.
+fn sign(above: bool, below: bool) -> Ordering {
+    if above {
+        Ordering::Greater
+    } else if below {
+        Ordering::Less
     } else {
-        (p.x - q.x)
-    };
-    return (((delta > 0.0f64) as i32) - ((delta < 0.0f64) as i32));
+        Ordering::Equal
+    }
 }
 
-unsafe extern "C" fn center_x(a: *mut c_void, b: *mut c_void) -> i32 {
-    return by_center(
-        *(a as *mut *mut SegmentEdit),
-        *(b as *mut *mut SegmentEdit),
-        false,
-    );
+fn by_center(a: &SegmentEdit, b: &SegmentEdit, vertical: bool) -> Ordering {
+    let p: V = add(a.was[0], a.was[1]);
+    let q: V = add(b.was[0], b.was[1]);
+    let delta: f64 = if vertical { p.y - q.y } else { p.x - q.x };
+    sign(delta > 0.0, delta < 0.0)
 }
 
-unsafe extern "C" fn center_y(a: *mut c_void, b: *mut c_void) -> i32 {
-    return by_center(
-        *(a as *mut *mut SegmentEdit),
-        *(b as *mut *mut SegmentEdit),
-        true,
-    );
+fn opening_order(a: &OpeningRange, b: &OpeningRange) -> Ordering {
+    a.owner
+        .cmp(&b.owner)
+        .then(sign(a.offset > b.offset, a.offset < b.offset))
 }
 
-unsafe fn make_tree(edit: *mut WallEdit, begin: i32, end: i32) -> i32 {
-    let r: i32 = {
-        let old = (*edit).nodes;
-        (*edit).nodes += 1;
-        old
-    };
-    let b: *mut SearchBox = (*edit).tree.offset(r as isize);
-    (*b) = SearchBox {
+fn make_tree(
+    tree: &mut Vec<SearchBox>,
+    order: &mut [usize],
+    segments: &[SegmentEdit],
+    begin: usize,
+    end: usize,
+) -> usize {
+    let r = tree.len();
+    let mut node = SearchBox {
         start: begin,
-        end: end,
+        end,
         ..Default::default()
     };
-    {
-        let mut i: i32 = begin;
-        while i < end {
-            {
-                include(
-                    &raw mut (*b).box_,
-                    (*(*(*edit).order.offset(i as isize))).was[0],
-                );
-                include(
-                    &raw mut (*b).box_,
-                    (*(*(*edit).order.offset(i as isize))).was[1],
-                );
-            }
-            i += 1;
-        }
+    for &i in &order[begin..end] {
+        grow(&mut node.box_, segments[i].was[0]);
+        grow(&mut node.box_, segments[i].was[1]);
     }
+    tree.push(node);
     if end - begin > 8 {
-        let size: V = sub((*b).box_.hi, (*b).box_.lo);
-        qsort(
-            (*edit).order.offset(begin as isize) as *mut c_void,
-            (end - begin) as usize,
-            size_of::<*mut SegmentEdit>(),
-            if size.x >= size.y {
-                (center_x as *mut c_void)
-            } else {
-                (center_y as *mut c_void)
-            },
-        );
-        let mid: i32 = begin + (end - begin) / 2;
-        (*b).left = make_tree(edit, begin, mid);
-        (*b).right = make_tree(edit, mid, end);
+        let size: V = sub(node.box_.hi, node.box_.lo);
+        let vertical = !(size.x >= size.y);
+        crt_sort(&mut order[begin..end], |&a, &b| {
+            by_center(&segments[a], &segments[b], vertical)
+        });
+        let mid = begin + (end - begin) / 2;
+        let left = make_tree(tree, order, segments, begin, mid);
+        let right = make_tree(tree, order, segments, mid, end);
+        tree[r].left = left;
+        tree[r].right = right;
     }
-    return r;
+    r
 }
 
-unsafe fn find_contacts(edit: *mut WallEdit, root: i32, owner: *mut SegmentEdit, at0: V) {
-    let b: *mut SearchBox = (*edit).tree.offset(root as isize);
-    let a: V = (*b).box_.lo;
-    let z: V = (*b).box_.hi;
+fn search(
+    tree: &[SearchBox],
+    order: &[usize],
+    segments: &[SegmentEdit],
+    hits: &mut Vec<Contact>,
+    root: usize,
+    owner: usize,
+    at0: V,
+) {
+    let Some(b) = tree.get(root) else {
+        return;
+    };
+    let a: V = b.box_.lo;
+    let z: V = b.box_.hi;
     if at0.x < a.x - 0.5f64 || at0.y < a.y - 0.5f64 || at0.x > z.x + 0.5f64 || at0.y > z.y + 0.5f64
     {
         return;
     }
-    if (*b).left != 0 {
-        find_contacts(edit, (*b).left, owner, at0);
-        find_contacts(edit, (*b).right, owner, at0);
-    } else {
-        {
-            let mut i: i32 = (*b).start;
-            'cycle1: while i < (*b).end {
-                {
-                    let o: *mut SegmentEdit = *(*edit).order.offset(i as isize);
-                    if (*o).wall.is_null()
-                        || owner == o
-                        || !is(
-                            (*o).wall,
-                            c"levelId".as_ptr().cast_mut(),
-                            text((*owner).wall, c"levelId".as_ptr().cast_mut()),
-                        )
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let end: i32 = (if (dist(at0, (*o).was[0]) < 0.5f64) {
-                        0
-                    } else {
-                        (if (dist(at0, (*o).was[1]) < 0.5f64) {
-                            1
-                        } else {
-                            (-1i32)
-                        })
-                    });
-                    if (end >= 0 || dist(at0, closest(at0, (*o).was[0], (*o).was[1])) < 0.5f64) {
-                        (*(*edit).hits.offset({
-                            let old = (*edit).count;
-                            (*edit).count += 1;
-                            old
-                        } as isize)) = Contact {
-                            segment: o,
-                            end: end,
-                        };
-                    }
-                }
-                i += 1;
-            }
+    if b.left != 0 {
+        search(tree, order, segments, hits, b.left, owner, at0);
+        search(tree, order, segments, hits, b.right, owner, at0);
+        return;
+    }
+    for &i in &order[b.start..b.end] {
+        let o = &segments[i];
+        if o.wall.is_null() || i == owner || o.level != segments[owner].level {
+            continue;
+        }
+        let end: i32 = if dist(at0, o.was[0]) < 0.5f64 {
+            0
+        } else if dist(at0, o.was[1]) < 0.5f64 {
+            1
+        } else {
+            -1
+        };
+        if end >= 0 || dist(at0, closest(at0, o.was[0], o.was[1])) < 0.5f64 {
+            hits.push(Contact { segment: i, end });
         }
     }
-}
-
-unsafe extern "C" fn pointer_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: usize = *(a as *mut *mut Json) as usize;
-    let y: usize = *(b as *mut *mut Json) as usize;
-    return (((x > y) as i32) - ((x < y) as i32));
 }
 
 fn precise_point(q: V) -> V {
@@ -187,508 +184,473 @@ fn precise_point(q: V) -> V {
     );
 }
 
-unsafe fn set_target(segment: *mut SegmentEdit, end: i32, to: V) -> bool {
-    if ((*segment).followed[end as usize] as i32) != 0
-        && dist((*segment).to[end as usize], to) > 0.01f64
-    {
+fn set_target(segment: &mut SegmentEdit, end: usize, to: V) -> bool {
+    if segment.followed[end] && dist(segment.to[end], to) > 0.01f64 {
         return false;
     }
-    (*segment).to[end as usize] = to;
-    (*segment).followed[end as usize] = true;
-    return true;
+    segment.to[end] = to;
+    segment.followed[end] = true;
+    true
 }
 
-unsafe fn line_direction(ends: *mut V) -> V {
-    return unit(sub(*ends.offset(1isize), *ends.offset(0isize)));
+fn line_direction(ends: &[V; 2]) -> V {
+    unit(sub(ends[1], ends[0]))
 }
 
-unsafe fn place_corner(edit: *mut WallEdit, own: *mut SegmentEdit, end: i32, slack: bool) -> bool {
-    let from: V = (*own).was[end as usize];
-    let mut q: V = (*own).requested[end as usize];
-    let u: V = line_direction(&raw mut (*own).requested as *mut V);
-    let old: V = line_direction(&raw mut (*own).was as *mut V);
-    (*edit).count = 0;
-    find_contacts(edit, 0, own, from);
-    let mut held: bool = (((*edit).stretch as i32) != 0
-        || ((*edit).motion.reflect as i32) != 0
-        || get((*own).wall, c"curve".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    {
-        let mut i: i32 = 0;
-        while i < (*edit).count {
-            {
-                let c: Contact = *(*edit).hits.offset(i as isize);
-                let o: *mut SegmentEdit = c.segment;
-                if ((c.end >= 0 && !get((*o).wall, c"curve".as_ptr().cast_mut()).is_null())
-                    || (((*o).moving as i32) != 0
-                        && (c.end < 0
-                            || fabs(cross(line_direction(&raw mut (*o).was as *mut V), old))
-                                > 0.009f64
-                            || (*edit).motion.angle != 0.0f64)))
-                {
-                    held = true;
-                }
-            }
-            i += 1;
-        }
-    }
-    if !held {
-        let mut found: bool = false;
-        let mut conflict: bool = false;
-        let mut chosen: V = V::default();
-        let normal: f64 = fabs(cross(u, sub(from, q)));
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < (*edit).count {
-                {
-                    let c: Contact = *(*edit).hits.offset(i as isize);
-                    let o: *mut SegmentEdit = c.segment;
-                    if (*o).moving {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let mut d: V = line_direction(&raw mut (*o).was as *mut V);
-                    if c.end == 0 {
-                        d = mul(d, -1i32 as f64);
-                    }
-                    let det: f64 = cross(d, u);
-                    if fabs(det) < 0.0871557f64 || fabs(cross(d, old)) < 0.0871557f64 {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let pivot0: V = (*o).was[(if c.end == 0 { 1 } else { 0 }) as usize];
-                    let s: f64 = cross(sub(q, pivot0), u) / det;
-                    let candidate: V = add(pivot0, mul(d, s));
-                    if (slack as i32) != 0 && dist(candidate, from) > 4.0f64 * normal + 0.01f64 {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    if c.end < 0 {
-                        if (s < (-0.001f64) || s > dist((*o).was[0], (*o).was[1]) + 0.001f64) {
-                            return false;
-                        }
-                    } else if s < 1.0f64 {
-                        return false;
-                    }
-                    if !found {
-                        chosen = candidate;
-                    } else if dist(chosen, candidate) > 0.01f64 {
-                        conflict = true;
-                    }
-                    found = true;
-                }
-                i += 1;
-            }
-        }
-        if (found as i32) != 0 && !conflict {
-            q = precise_point(chosen);
-            (*own).held[end as usize] = dist(q, (*own).requested[end as usize]) > 0.001f64;
-        }
-    }
-    (*own).to[end as usize] = q;
-    {
-        let mut i: i32 = 0;
-        while i < (*edit).count {
-            {
-                let c: Contact = *(*edit).hits.offset(i as isize);
-                if !(*c.segment).moving && c.end >= 0 && !set_target(c.segment, c.end, q) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
+fn affected(s: &SegmentEdit) -> bool {
+    s.moving || s.followed[0] || s.followed[1]
 }
 
-unsafe fn place_branch(
-    edit: *mut WallEdit,
-    branch: *mut SegmentEdit,
-    end: i32,
-    slack: bool,
-) -> bool {
-    if (*branch).followed[end as usize] {
-        return true;
-    }
-    let from: V = (*branch).was[end as usize];
-    let pivot0: V = (*branch).was[(1 - end) as usize];
-    let d: V = unit(sub(from, pivot0));
-    (*edit).count = 0;
-    find_contacts(edit, 0, branch, from);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*edit).count {
-            {
-                let c: Contact = *(*edit).hits.offset(i as isize);
-                let o: *mut SegmentEdit = c.segment;
-                if c.end >= 0 || (!(*o).moving && !(*o).followed[0] && !(*o).followed[1]) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let u: V = line_direction(&raw mut (*o).to as *mut V);
-                let den: f64 = cross(d, u);
-                if (fabs(den) < 0.0871557f64
-                    || fabs(cross(d, line_direction(&raw mut (*o).was as *mut V))) < 0.0871557f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let run: f64 = cross(sub((*o).to[0], pivot0), u) / den;
-                let mut x: V = add(pivot0, mul(d, run));
-                let pos: f64 = dot(sub(x, (*o).to[0]), u);
-                if (pos < (-0.5f64) || pos > dist((*o).to[0], (*o).to[1]) + 0.5f64) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (slack as i32) != 0
-                    && dist(x, from) > 4.0f64 * fabs(cross(u, sub((*o).to[0], from))) + 0.01f64
-                {
-                    x = add(
-                        (*o).to[0],
-                        mul(
-                            sub((*o).to[1], (*o).to[0]),
-                            dist((*o).was[0], from)
-                                / fmax(0.001f64, dist((*o).was[0], (*o).was[1])),
-                        ),
-                    );
-                } else if run < 1.0f64 {
-                    return false;
-                }
-                if !set_target(branch, end, precise_point(x)) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn resolve_joints(edit: *mut WallEdit, slack: bool) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < (*edit).n {
-            {
-                let s: *mut SegmentEdit = (*edit).segments.offset(i as isize);
-                {
-                    let mut k: i32 = 0;
-                    while k < 2 {
-                        {
-                            (*s).to[k as usize] = (*s).requested[k as usize];
-                            (*s).held[k as usize] = {
-                                let value = false;
-                                (*s).followed[k as usize] = value;
-                                value
-                            };
-                            (*s).anchors[k as usize] =
-                                if ((*s).moving as i32) != 0 && !(*edit).stretch {
-                                    (*s).requested[k as usize]
-                                } else {
-                                    (*s).was[k as usize]
-                                };
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < (*edit).n {
-            {
-                let s: *mut SegmentEdit = (*edit).segments.offset(i as isize);
-                if !(*s).moving {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if !place_corner(edit, s, 0, slack) || !place_corner(edit, s, 1, slack) {
-                    return false;
-                }
-                if (dot(
-                    sub((*s).to[1], (*s).to[0]),
-                    line_direction(&raw mut (*s).requested as *mut V),
-                ) < 1.0f64 - 1e-06f64)
-                {
-                    return false;
-                }
-                if ((*s).held[0] as i32) != 0
-                    && ((*s).held[1] as i32) != 0
-                    && (*edit).motion.angle == 0.0
-                {
-                    let n: V = perp(line_direction(&raw mut (*s).was as *mut V));
-                    let delta: V = mul(n, dot(n, (*edit).motion.delta));
-                    {
-                        let mut k: i32 = 0;
-                        while k < 2 {
-                            (*s).anchors[k as usize] = add((*s).was[k as usize], delta);
-                            k += 1;
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < (*edit).n {
-            {
-                let s: *mut SegmentEdit = (*edit).segments.offset(i as isize);
-                if (*s).moving {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                if !place_branch(edit, s, 0, slack) || !place_branch(edit, s, 1, slack) {
-                    return false;
-                }
-                if ((((*s).followed[0] as i32) != 0 || ((*s).followed[1] as i32) != 0)
-                    && dist((*s).to[0], (*s).to[1]) < 1.0f64 - 1e-06f64)
-                {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
-}
-
-unsafe extern "C" fn by_identifier(a: *mut c_void, b: *mut c_void) -> i32 {
-    return strcmp(
-        id((*(*(a as *mut *mut SegmentEdit))).wall),
-        id((*(*(b as *mut *mut SegmentEdit))).wall),
-    );
-}
-
-unsafe fn host_edit(by_id: *mut *mut SegmentEdit, n: i32, key: *mut i8) -> *mut SegmentEdit {
-    let mut lo: i32 = 0;
-    let mut hi: i32 = n;
-    while lo < hi {
-        let mid: i32 = lo + (hi - lo) / 2;
-        let cmp: i32 = strcmp(key, id((*(*by_id.offset(mid as isize))).wall));
-        if cmp == 0 {
-            return *by_id.offset(mid as isize);
-        }
-        if cmp < 0 {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    return null_mut::<SegmentEdit>();
-}
-
-unsafe fn affected(s: *mut SegmentEdit) -> bool {
-    return !s.is_null()
-        && (((*s).moving as i32) != 0
-            || ((*s).followed[0] as i32) != 0
-            || ((*s).followed[1] as i32) != 0);
-}
-
-unsafe fn station(s: *mut SegmentEdit, pos: f64) -> f64 {
-    if (dist((*s).anchors[0], (*s).to[0]) < 1e-08f64
-        && dist((*s).anchors[1], (*s).to[1]) < 1e-08f64)
-    {
+fn station(s: &SegmentEdit, pos: f64) -> f64 {
+    if dist(s.anchors[0], s.to[0]) < 1e-08f64 && dist(s.anchors[1], s.to[1]) < 1e-08f64 {
         return pos;
     }
-    let at0: V = add(
-        (*s).anchors[0],
-        mul(line_direction(&raw mut (*s).anchors as *mut V), pos),
-    );
-    return round(
-        1000.0f64
-            * dot(
-                sub(at0, (*s).to[0]),
-                line_direction(&raw mut (*s).to as *mut V),
-            ),
-    ) / 1000.0f64;
+    let at0: V = add(s.anchors[0], mul(line_direction(&s.anchors), pos));
+    round(1000.0f64 * dot(sub(at0, s.to[0]), line_direction(&s.to))) / 1000.0f64
 }
 
-unsafe fn openings_fit(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit, apply: bool) -> bool {
-    let ops: *mut Json = get((*edit).p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                let s: *mut SegmentEdit =
-                    host_edit(by_id, (*edit).n, text(o, c"wallId".as_ptr().cast_mut()));
-                if !affected(s) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+/// New centers for a run of openings pushed together by a moved limit. The
+/// order and nominal widths stay; `None` leaves an opening where it is.
+fn spaced_centers(first: f64, last: f64, thickness: f64, run: &[Spaced]) -> Vec<Option<f64>> {
+    let mut moved: Vec<Option<f64>> = vec![None; run.len()];
+    if run.len() < 2 {
+        return moved;
+    }
+    let span: f64 = last - first;
+    let margin: f64 = fmin(thickness * 0.5f64 + 1.0f64, span * 0.25f64);
+    let mut required: f64 = ((2 * (run.len() - 1)) as f64) + margin * 2.0f64;
+    let mut adjusted: bool = false;
+    for c in run {
+        required += c.width;
+        adjusted |= fabs(c.wanted - c.saved) > 1e-06f64;
+    }
+    if !adjusted || required > span + 1e-06f64 {
+        return moved;
+    }
+    let mut limit: f64 = first + margin;
+    let mut centers: Vec<f64> = Vec::with_capacity(run.len());
+    for c in run {
+        let r: f64 = c.width * 0.5f64;
+        let center: f64 = fmax(limit + r, c.saved);
+        centers.push(center);
+        limit = center + r + 2.0f64;
+    }
+    limit = last - margin;
+    for i in (0..run.len()).rev() {
+        let r: f64 = run[i].width * 0.5f64;
+        let center: f64 = fmin(limit - r, centers[i]);
+        if fabs(center - run[i].saved) > 1e-06f64 {
+            moved[i] = Some(center);
+        }
+        limit = center - r - 2.0f64;
+    }
+    moved
+}
+
+/// The probe order of the Windows CRT `bsearch`, which picks the match among
+/// equal keys. `compare` orders the key against an item.
+fn crt_search<T>(items: &[T], compare: impl Fn(&T) -> Ordering) -> Option<&T> {
+    let mut lo = 0;
+    let mut num = items.len();
+    while num != 0 {
+        let half = num / 2;
+        if half == 0 {
+            return compare(&items[lo]).is_eq().then(|| &items[lo]);
+        }
+        let below = if num & 1 != 0 { half } else { half - 1 };
+        let mid = lo + below;
+        match compare(&items[mid]) {
+            Ordering::Equal => return Some(&items[mid]),
+            Ordering::Less => num = below,
+            Ordering::Greater => {
+                lo = mid + 1;
+                num = half;
+            }
+        }
+    }
+    None
+}
+
+impl WallEdit {
+    /// Build the search tree and the id order over `segments`.
+    fn build(&mut self) {
+        let n = self.segments.len();
+        self.order = (0..n).collect();
+        self.tree = Vec::with_capacity(n * 2);
+        self.hits = Vec::with_capacity(n);
+        make_tree(&mut self.tree, &mut self.order, &self.segments, 0, n);
+        self.by_id = (0..n).collect();
+        let segments = &self.segments;
+        crt_sort(&mut self.by_id, |&a, &b| {
+            segments[a].id.cmp(&segments[b].id)
+        });
+    }
+
+    /// Collect in `hits` the walls on the owner's level that touch `at0`.
+    fn find_contacts(&mut self, owner: usize, at0: V) {
+        self.hits.clear();
+        search(
+            &self.tree,
+            &self.order,
+            &self.segments,
+            &mut self.hits,
+            0,
+            owner,
+            at0,
+        );
+    }
+
+    fn host(&self, id: &[u8]) -> Option<usize> {
+        let mut lo = 0;
+        let mut hi = self.by_id.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let i = self.by_id[mid];
+            match id.cmp(self.segments[i].id.as_slice()) {
+                Ordering::Equal => return Some(i),
+                Ordering::Less => hi = mid,
+                Ordering::Greater => lo = mid + 1,
+            }
+        }
+        None
+    }
+
+    fn affected_host(&self, id: &[u8]) -> Option<&SegmentEdit> {
+        let s = &self.segments[self.host(id)?];
+        affected(s).then_some(s)
+    }
+
+    /// Mark the walls in `items` as moving and set every requested end.
+    /// Returns whether all ends are finite, and how many walls move.
+    fn request(&mut self, items: &[*mut Json], ends: Option<[V; 2]>) -> (bool, usize) {
+        let mut sorted: Vec<usize> = items.iter().map(|&w| w as usize).collect();
+        sorted.sort_unstable();
+        let motion = self.motion;
+        let mut moved = 0;
+        let mut ok = true;
+        for s in &mut self.segments {
+            s.moving = sorted.binary_search(&(s.wall as usize)).is_ok();
+            if s.moving {
+                moved += 1;
+            }
+            for j in 0..2 {
+                let value: V = if !s.moving {
+                    s.was[j]
+                } else if let Some(ends) = ends {
+                    ends[j]
+                } else {
+                    mapped(s.was[j], motion)
+                };
+                s.requested[j] = value;
+                s.to[j] = value;
+                if !(value.x + value.y).is_finite() {
+                    ok = false;
                 }
-                let pos: f64 = station(s, num(o, c"offset".as_ptr().cast_mut()));
-                let r: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-                if (pos < r - 0.01f64 || pos + r > dist((*s).to[0], (*s).to[1]) + 0.01f64) {
+            }
+        }
+        (ok, moved)
+    }
+
+    fn place_corner(&mut self, own: usize, end: usize, slack: bool) -> bool {
+        let from: V = self.segments[own].was[end];
+        let requested: V = self.segments[own].requested[end];
+        let mut q: V = requested;
+        let u: V = line_direction(&self.segments[own].requested);
+        let old: V = line_direction(&self.segments[own].was);
+        self.find_contacts(own, from);
+        let mut held: bool = self.stretch || self.motion.reflect || self.segments[own].curved;
+        for c in &self.hits {
+            let o = &self.segments[c.segment];
+            if (c.end >= 0 && o.curved)
+                || (o.moving
+                    && (c.end < 0
+                        || fabs(cross(line_direction(&o.was), old)) > 0.009f64
+                        || self.motion.angle != 0.0f64))
+            {
+                held = true;
+            }
+        }
+        if !held {
+            let mut found: bool = false;
+            let mut conflict: bool = false;
+            let mut chosen: V = V::default();
+            let normal: f64 = fabs(cross(u, sub(from, q)));
+            for c in &self.hits {
+                let o = &self.segments[c.segment];
+                if o.moving {
+                    continue;
+                }
+                let mut d: V = line_direction(&o.was);
+                if c.end == 0 {
+                    d = mul(d, -1.0f64);
+                }
+                let det: f64 = cross(d, u);
+                if fabs(det) < 0.0871557f64 || fabs(cross(d, old)) < 0.0871557f64 {
+                    continue;
+                }
+                let pivot0: V = o.was[if c.end == 0 { 1 } else { 0 }];
+                let s: f64 = cross(sub(q, pivot0), u) / det;
+                let candidate: V = add(pivot0, mul(d, s));
+                if slack && dist(candidate, from) > 4.0f64 * normal + 0.01f64 {
+                    continue;
+                }
+                if c.end < 0 {
+                    if s < -0.001f64 || s > dist(o.was[0], o.was[1]) + 0.001f64 {
+                        return false;
+                    }
+                } else if s < 1.0f64 {
                     return false;
                 }
-                if (apply as i32) != 0
-                    && fabs(num(o, c"offset".as_ptr().cast_mut()) - pos) > 1e-08f64
-                {
-                    setnum(o, c"offset".as_ptr().cast_mut(), pos);
+                if !found {
+                    chosen = candidate;
+                } else if dist(chosen, candidate) > 0.01f64 {
+                    conflict = true;
                 }
+                found = true;
             }
-            i += 1;
+            if found && !conflict {
+                q = precise_point(chosen);
+                self.segments[own].held[end] = dist(q, requested) > 0.001f64;
+            }
         }
+        self.segments[own].to[end] = q;
+        for i in 0..self.hits.len() {
+            let c = self.hits[i];
+            let o = &mut self.segments[c.segment];
+            if !o.moving && c.end >= 0 && !set_target(o, c.end as usize, q) {
+                return false;
+            }
+        }
+        true
     }
-    return true;
-}
 
-unsafe fn shift_stops(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) {
-    let regions: *mut Json = get((*edit).p, c"wallRegions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(regions) {
-            {
-                let r: *mut Json = at(regions, i);
-                let s: *mut SegmentEdit =
-                    host_edit(by_id, (*edit).n, text(r, c"wallId".as_ptr().cast_mut()));
-                if !affected(s) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !flag(r, c"full".as_ptr().cast_mut())
-                    || !get(r, c"from".as_ptr().cast_mut()).is_null()
-                {
-                    setnum(
-                        r,
-                        c"s0".as_ptr().cast_mut(),
-                        station(s, num(r, c"s0".as_ptr().cast_mut())),
-                    );
-                }
-                if !flag(r, c"full".as_ptr().cast_mut())
-                    || !get(r, c"to".as_ptr().cast_mut()).is_null()
-                {
-                    setnum(
-                        r,
-                        c"s1".as_ptr().cast_mut(),
-                        station(s, num(r, c"s1".as_ptr().cast_mut())),
-                    );
+    fn place_branch(&mut self, branch: usize, end: usize, slack: bool) -> bool {
+        if self.segments[branch].followed[end] {
+            return true;
+        }
+        let from: V = self.segments[branch].was[end];
+        let pivot0: V = self.segments[branch].was[1 - end];
+        let d: V = unit(sub(from, pivot0));
+        self.find_contacts(branch, from);
+        for i in 0..self.hits.len() {
+            let c = self.hits[i];
+            let o = &self.segments[c.segment];
+            if c.end >= 0 || (!o.moving && !o.followed[0] && !o.followed[1]) {
+                continue;
+            }
+            let (was, to) = (o.was, o.to);
+            let u: V = line_direction(&to);
+            let den: f64 = cross(d, u);
+            if fabs(den) < 0.0871557f64 || fabs(cross(d, line_direction(&was))) < 0.0871557f64 {
+                continue;
+            }
+            let run: f64 = cross(sub(to[0], pivot0), u) / den;
+            let mut x: V = add(pivot0, mul(d, run));
+            let pos: f64 = dot(sub(x, to[0]), u);
+            if pos < -0.5f64 || pos > dist(to[0], to[1]) + 0.5f64 {
+                continue;
+            }
+            if slack && dist(x, from) > 4.0f64 * fabs(cross(u, sub(to[0], from))) + 0.01f64 {
+                x = add(
+                    to[0],
+                    mul(
+                        sub(to[1], to[0]),
+                        dist(was[0], from) / fmax(0.001f64, dist(was[0], was[1])),
+                    ),
+                );
+            } else if run < 1.0f64 {
+                return false;
+            }
+            if !set_target(&mut self.segments[branch], end, precise_point(x)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn resolve_joints(&mut self, slack: bool) -> bool {
+        let stretch = self.stretch;
+        let motion = self.motion;
+        for s in &mut self.segments {
+            for k in 0..2 {
+                s.to[k] = s.requested[k];
+                s.held[k] = false;
+                s.followed[k] = false;
+                s.anchors[k] = if s.moving && !stretch {
+                    s.requested[k]
+                } else {
+                    s.was[k]
+                };
+            }
+        }
+        for i in 0..self.segments.len() {
+            if !self.segments[i].moving {
+                continue;
+            }
+            if !self.place_corner(i, 0, slack) || !self.place_corner(i, 1, slack) {
+                return false;
+            }
+            let s = &mut self.segments[i];
+            if dot(sub(s.to[1], s.to[0]), line_direction(&s.requested)) < 1.0f64 - 1e-06f64 {
+                return false;
+            }
+            if s.held[0] && s.held[1] && motion.angle == 0.0f64 {
+                let n: V = perp(line_direction(&s.was));
+                let delta: V = mul(n, dot(n, motion.delta));
+                for k in 0..2 {
+                    s.anchors[k] = add(s.was[k], delta);
                 }
             }
-            i += 1;
         }
+        for i in 0..self.segments.len() {
+            if self.segments[i].moving {
+                continue;
+            }
+            if !self.place_branch(i, 0, slack) || !self.place_branch(i, 1, slack) {
+                return false;
+            }
+            let s = &self.segments[i];
+            if (s.followed[0] || s.followed[1]) && dist(s.to[0], s.to[1]) < 1.0f64 - 1e-06f64 {
+                return false;
+            }
+        }
+        true
     }
-    let dims: *mut Json = get((*edit).p, c"dimensions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(dims) {
-            {
-                let anchors: *mut Json = get(at(dims, i), c"anchors".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(anchors) {
-                        {
-                            let a: *mut Json = at(anchors, j);
-                            if !is(a, c"k".as_ptr().cast_mut(), c"wpt".as_ptr().cast_mut()) {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let s: *mut SegmentEdit =
-                                host_edit(by_id, (*edit).n, text(a, c"w".as_ptr().cast_mut()));
-                            if affected(s) {
-                                setnum(
-                                    a,
-                                    c"s".as_ptr().cast_mut(),
-                                    station(s, num(a, c"s".as_ptr().cast_mut())),
-                                );
-                            }
+
+    /// Sort the openings along their walls and narrow each range to the
+    /// stretch between the T joints around it. The sorted openings just
+    /// before and after each T inherit its station, and two linear passes
+    /// carry those limits along each wall.
+    fn limit_openings(&mut self, cuts: &mut [OpeningRange]) {
+        crt_sort(cuts, opening_order);
+        for (i, c) in cuts.iter().enumerate() {
+            let s = &mut self.segments[c.owner];
+            if s.after_cut == 0 {
+                s.first_cut = i;
+            }
+            s.after_cut = i + 1;
+        }
+        for i in 0..self.segments.len() {
+            for j in 0..2 {
+                let q: V = self.segments[i].was[j];
+                self.find_contacts(i, q);
+                for c in &self.hits {
+                    let s = &self.segments[c.segment];
+                    if c.end >= 0 || s.after_cut == 0 {
+                        continue;
+                    }
+                    let offset: f64 = dot(sub(q, s.was[0]), line_direction(&s.was));
+                    if offset <= 0.5f64 || offset >= dist(s.was[0], s.was[1]) - 0.5f64 {
+                        continue;
+                    }
+                    let mut lo = s.first_cut;
+                    let mut hi = s.after_cut;
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if cuts[mid].offset <= offset {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
                         }
-                        j += 1;
+                    }
+                    if lo > s.first_cut {
+                        cuts[lo - 1].last = fmin(cuts[lo - 1].last, offset);
+                    }
+                    if lo < s.after_cut {
+                        cuts[lo].first = fmax(cuts[lo].first, offset);
                     }
                 }
             }
-            i += 1;
+        }
+        for i in (1..cuts.len()).rev() {
+            if cuts[i].owner == cuts[i - 1].owner {
+                cuts[i - 1].last = fmin(cuts[i - 1].last, cuts[i].last);
+            }
+        }
+        for i in 1..cuts.len() {
+            if cuts[i - 1].owner == cuts[i].owner {
+                cuts[i].first = fmax(cuts[i].first, cuts[i - 1].first);
+            }
         }
     }
 }
 
-unsafe fn merge_ends(edit: *mut WallEdit, paste: bool) {
-    if !(*edit).merge
-        || !option(
-            settings((*edit).p),
-            c"autoMergeCollinearWalls".as_ptr().cast_mut(),
-            true,
-        )
-    {
+unsafe fn openings_fit(edit: &WallEdit, apply: bool) -> bool {
+    let ops: *mut Json = get(edit.p, key(c"openings"));
+    for i in 0..count(ops) {
+        let o: *mut Json = at(ops, i);
+        let Some(s) = edit.affected_host(name(text(o, key(c"wallId")))) else {
+            continue;
+        };
+        let pos: f64 = station(s, num(o, key(c"offset")));
+        let r: f64 = num(o, key(c"width")) * 0.5f64;
+        if pos < r - 0.01f64 || pos + r > dist(s.to[0], s.to[1]) + 0.01f64 {
+            return false;
+        }
+        if apply && fabs(num(o, key(c"offset")) - pos) > 1e-08f64 {
+            setnum(o, key(c"offset"), pos);
+        }
+    }
+    true
+}
+
+unsafe fn shift_stops(edit: &WallEdit) {
+    let regions: *mut Json = get(edit.p, key(c"wallRegions"));
+    for i in 0..count(regions) {
+        let r: *mut Json = at(regions, i);
+        let Some(s) = edit.affected_host(name(text(r, key(c"wallId")))) else {
+            continue;
+        };
+        if !flag(r, key(c"full")) || !get(r, key(c"from")).is_null() {
+            setnum(r, key(c"s0"), station(s, num(r, key(c"s0"))));
+        }
+        if !flag(r, key(c"full")) || !get(r, key(c"to")).is_null() {
+            setnum(r, key(c"s1"), station(s, num(r, key(c"s1"))));
+        }
+    }
+    let dims: *mut Json = get(edit.p, key(c"dimensions"));
+    for i in 0..count(dims) {
+        let anchors: *mut Json = get(at(dims, i), key(c"anchors"));
+        for j in 0..count(anchors) {
+            let a: *mut Json = at(anchors, j);
+            if !is(a, key(c"k"), key(c"wpt")) {
+                continue;
+            }
+            if let Some(s) = edit.affected_host(name(text(a, key(c"w")))) {
+                setnum(a, key(c"s"), station(s, num(a, key(c"s"))));
+            }
+        }
+    }
+}
+
+unsafe fn merge_ends(edit: &mut WallEdit, paste: bool) {
+    if !edit.merge || !option(settings(edit.p), key(c"autoMergeCollinearWalls"), true) {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*edit).n {
-            {
-                let s: *mut SegmentEdit = (*edit).segments.offset(i as isize);
-                if !(*s).moving || !get((*s).wall, c"curve".as_ptr().cast_mut()).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+    for i in 0..edit.segments.len() {
+        let s = &edit.segments[i];
+        let wall: *mut Json = s.wall;
+        if !s.moving || !get(wall, key(c"curve")).is_null() {
+            continue;
+        }
+        for end in 0..2 {
+            let s = &edit.segments[i];
+            let to: V = s.to[end];
+            if !paste && dist(s.was[end], to) < 0.001f64 {
+                continue;
+            }
+            edit.find_contacts(i, to);
+            for k in 0..edit.hits.len() {
+                let c = edit.hits[k];
+                let o = &mut edit.segments[c.segment];
+                if o.wall.is_null() || affected(o) || c.end < 0 {
+                    continue;
                 }
-                {
-                    let mut end: i32 = 0;
-                    'cycle2: while end < 2 {
-                        {
-                            if (!paste
-                                && dist((*s).was[end as usize], (*s).to[end as usize]) < 0.001f64)
-                            {
-                                {
-                                    end += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            (*edit).count = 0;
-                            find_contacts(edit, 0, s, (*s).to[end as usize]);
-                            {
-                                let mut k: i32 = 0;
-                                'cycle3: while k < (*edit).count {
-                                    {
-                                        let c: Contact = *(*edit).hits.offset(k as isize);
-                                        if ((*c.segment).wall.is_null()
-                                            || (affected(c.segment) as i32) != 0
-                                            || c.end < 0)
-                                        {
-                                            {
-                                                k += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        if join_wall((*edit).p, (*s).wall, (*c.segment).wall) {
-                                            (*c.segment).wall = null_mut::<Json>();
-                                            break 'cycle3;
-                                        }
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        end += 1;
-                    }
+                if join_wall(edit.p, wall, o.wall) {
+                    o.wall = null_mut::<Json>();
+                    break;
                 }
             }
-            i += 1;
         }
     }
 }
@@ -697,7 +659,7 @@ unsafe fn merge_ends(edit: *mut WallEdit, paste: bool) {
 A rectangular finish stays at its world position even when the
 wall segment under it changes. */
 
-unsafe fn next_segment(p: *mut Json, w: *mut Json, end: i32, forward: *mut bool) -> *mut Json {
+unsafe fn next_segment(p: *mut Json, w: *mut Json, end: i32, forward: &mut bool) -> *mut Json {
     let mut result: *mut Json = null_mut::<Json>();
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let joint: V = pt(
@@ -760,7 +722,7 @@ unsafe fn next_segment(p: *mut Json, w: *mut Json, end: i32, forward: *mut bool)
                     return null_mut::<Json>();
                 }
                 result = o;
-                (*forward) = first;
+                *forward = first;
             }
             i += 1;
         }
@@ -837,7 +799,7 @@ unsafe fn pass_rectangle(p: *mut Json, w: *mut Json, r: *mut Json, end: i32) -> 
         return null_mut::<Json>();
     }
     let mut forward: bool = false;
-    let next: *mut Json = next_segment(p, w, end, &raw mut forward);
+    let next: *mut Json = next_segment(p, w, end, &mut forward);
     if next.is_null() {
         return null_mut::<Json>();
     }
@@ -908,474 +870,224 @@ unsafe fn pass_rectangle(p: *mut Json, w: *mut Json, r: *mut Json, end: i32) -> 
     return target;
 }
 
-unsafe fn carry_rectangles(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) {
-    let p: *mut Json = (*edit).p;
-    let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-    let mut queue: [*mut Json; 1000] = [null_mut::<Json>(); 1000];
-    let n: i32 = count(regions);
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < n + used
-            && used < ((size_of::<[*mut Json; 1000]>() / size_of::<*mut Json>()) as i32))
-        {
-            {
-                let r: *mut Json = (if i < n {
-                    at(regions, i)
-                } else {
-                    queue[(i - n) as usize]
-                });
-                if flag(r, c"full".as_ptr().cast_mut()) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let s: *mut SegmentEdit =
-                    host_edit(by_id, (*edit).n, text(r, c"wallId".as_ptr().cast_mut()));
-                if s.is_null()
-                    || (i < n && !affected(s))
-                    || !get((*s).wall, c"curve".as_ptr().cast_mut()).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut end: i32 = 0;
-                    'cycle2: while (end < 2
-                        && used
-                            < ((size_of::<[*mut Json; 1000]>() / size_of::<*mut Json>()) as i32))
-                    {
-                        {
-                            let next: *mut Json = pass_rectangle(p, (*s).wall, r, end);
-                            if !next.is_null() {
-                                queue[{
-                                    let old = used;
-                                    used += 1;
-                                    old
-                                } as usize] = next;
-                            }
-                            if next == r {
-                                break 'cycle2;
-                            }
-                        }
-                        end += 1;
-                    }
-                }
+unsafe fn carry_rectangles(edit: &WallEdit) {
+    const LIMIT: usize = 1000;
+    let p: *mut Json = edit.p;
+    let regions: *mut Json = get(p, key(c"wallRegions"));
+    let mut queue: Vec<*mut Json> = Vec::new();
+    let n = count(regions) as usize;
+    let mut i = 0;
+    while i < n + queue.len() && queue.len() < LIMIT {
+        let r: *mut Json = if i < n {
+            at(regions, i as i32)
+        } else {
+            queue[i - n]
+        };
+        let fresh = i < n;
+        i += 1;
+        if flag(r, key(c"full")) {
+            continue;
+        }
+        let Some(s) = edit.host(name(text(r, key(c"wallId")))) else {
+            continue;
+        };
+        let s = &edit.segments[s];
+        if (fresh && !affected(s)) || !get(s.wall, key(c"curve")).is_null() {
+            continue;
+        }
+        for end in 0..2 {
+            if queue.len() >= LIMIT {
+                break;
             }
-            i += 1;
+            let next: *mut Json = pass_rectangle(p, s.wall, r, end);
+            if !next.is_null() {
+                queue.push(next);
+            }
+            if next == r {
+                break;
+            }
         }
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// The wall sides around a room, sorted, with the tag that names it.
 struct RoomBoundary {
-    pub sides: *mut i32,
-    pub n: i32,
-    pub tag: *mut Json,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct RoomChanges {
-    pub items: *mut RoomBoundary,
-    pub n: i32,
-}
-unsafe extern "C" fn side_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    return (*(a as *mut i32)) - (*(b as *mut i32));
+    sides: Vec<i32>,
+    tag: *mut Json,
 }
 
-unsafe extern "C" fn boundary_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut RoomBoundary = a as *mut RoomBoundary;
-    let y: *mut RoomBoundary = b as *mut RoomBoundary;
-    return (if (*x).n != (*y).n {
-        ((*x).n - (*y).n)
-    } else {
-        memcmp(
-            (*x).sides as *mut c_void,
-            (*y).sides as *mut c_void,
-            (((*x).n as usize) * size_of::<i32>()),
-        )
-    });
+/// Shorter boundaries first, then the byte order `memcmp` gave the sides.
+fn boundary_order(a: &RoomBoundary, b: &RoomBoundary) -> Ordering {
+    fn bytes(sides: &[i32]) -> impl Iterator<Item = u8> + '_ {
+        sides.iter().flat_map(|side| side.to_ne_bytes())
+    }
+    a.sides
+        .len()
+        .cmp(&b.sides.len())
+        .then_with(|| bytes(&a.sides).cmp(bytes(&b.sides)))
 }
 
 unsafe fn room_boundary(
-    edit: *mut WallEdit,
-    by_id: *mut *mut SegmentEdit,
-    faces: *mut Faces,
-    r: *mut Room,
+    edit: &WallEdit,
+    faces: &DetectedFaces,
+    index: usize,
     prior: bool,
-) -> RoomBoundary {
-    if (prior as i32) != 0
-        && ((*r).tag.is_null()
-            || (((*edit).selection as i32) != 0 && (selected((*r).tag) as i32) != 0))
-    {
-        return RoomBoundary::default();
+) -> Option<RoomBoundary> {
+    let r = faces.rooms().get(index)?;
+    if prior && (r.tag.is_null() || (edit.selection && selected(r.tag))) {
+        return None;
     }
-    let key: RoomBoundary = RoomBoundary {
-        sides: (resize(null_mut::<c_void>(), (((*r).n as usize) * size_of::<i32>())) as *mut i32),
-        n: (*r).n,
-        tag: (*r).tag,
-    };
+    let edges = faces.boundary(index);
+    if edges.is_empty() {
+        return None;
+    }
+    let mut sides: Vec<i32> = Vec::with_capacity(edges.len());
     let mut changed: bool = false;
     let mut all_moving: bool = true;
-    {
-        let mut i: i32 = 0;
-        while i < (*r).n {
-            {
-                let edge: i32 = *(*r).edges.offset(i as isize);
-                let w: *mut Json = (*(*faces).edge.offset((edge / 2) as isize)).wall;
-                let s: *mut SegmentEdit = host_edit(by_id, (*edit).n, id(w));
-                if s.is_null() || (*s).wall != w {
-                    free(key.sides as *mut c_void);
-                    return RoomBoundary::default();
-                }
-                {
-                    let place = &raw mut changed;
-                    *place = ((*place as i32) | (affected(s) as i32)) != 0;
-                    *place
-                };
-                {
-                    let place = &raw mut all_moving;
-                    *place = ((*place as i32) & ((*s).moving as i32)) != 0;
-                    *place
-                };
-                (*key.sides.offset(i as isize)) =
-                    2 * (s.offset_from((*edit).segments) as i32) + (edge & 1);
-            }
-            i += 1;
+    for &edge in edges {
+        let w = faces.edges().get(usize::try_from(edge).ok()? / 2)?.wall;
+        let i = edit.host(name(id(w)))?;
+        let s = &edit.segments[i];
+        if s.wall != w {
+            return None;
         }
+        changed |= affected(s);
+        all_moving &= s.moving;
+        sides.push(2 * (i as i32) + (edge & 1));
     }
-    if !changed || (((*edit).selection as i32) != 0 && (all_moving as i32) != 0) {
-        free(key.sides as *mut c_void);
-        return RoomBoundary::default();
+    if !changed || (edit.selection && all_moving) {
+        return None;
     }
-    qsort(
-        key.sides as *mut c_void,
-        key.n as usize,
-        size_of::<i32>(),
-        side_order as *mut c_void,
-    );
-    return key;
+    sides.sort_unstable();
+    Some(RoomBoundary { sides, tag: r.tag })
 }
 
-unsafe fn affected_rooms(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) -> *mut RoomChanges {
-    let tags: *mut Json = get((*edit).p, c"roomTags".as_ptr().cast_mut());
-    let levels: *mut Json = get((*edit).p, c"levels".as_ptr().cast_mut());
+/// Per level, the tagged rooms whose walls are about to change. Empty when
+/// no tag lies in the path of a wall.
+unsafe fn affected_rooms(edit: &WallEdit) -> Vec<Vec<RoomBoundary>> {
+    let tags: *mut Json = get(edit.p, key(c"roomTags"));
+    let levels: *mut Json = get(edit.p, key(c"levels"));
+    let mut changes: Vec<Vec<RoomBoundary>> = Vec::new();
     if count(tags) == 0 || count(levels) == 0 {
-        return null_mut::<RoomChanges>();
+        return changes;
     }
-    let changes: *mut RoomChanges = (resize(
-        null_mut::<c_void>(),
-        ((count(levels) as usize) * size_of::<RoomChanges>()),
-    ) as *mut RoomChanges);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let level: *mut i8 = id(at(levels, i));
-                let c: *mut RoomChanges = changes.offset(i as isize);
-                (*c) = RoomChanges::default();
-                let mut crossed: bool = false;
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < (*edit).n && !crossed {
-                        {
-                            let s: *mut SegmentEdit = (*edit).segments.offset(k as isize);
-                            if !affected(s) || !is((*s).wall, c"levelId".as_ptr().cast_mut(), level)
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut swept: [V; 4] =
-                                [(*s).was[0], (*s).was[1], (*s).to[1], (*s).to[0]];
-                            {
-                                let mut j: i32 = 0;
-                                'cycle3: while j < count(tags) {
-                                    {
-                                        let tag: *mut Json = at(tags, j);
-                                        if !is(tag, c"levelId".as_ptr().cast_mut(), level) {
-                                            {
-                                                j += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        let q: V = pt(tag, c"at".as_ptr().cast_mut());
-                                        if ((inside(q, &raw mut swept as *mut V, 4) as i32) != 0
-                                            || dist(q, closest(q, (*s).to[0], (*s).to[1]))
-                                                < 0.01f64)
-                                        {
-                                            crossed = true;
-                                            break 'cycle3;
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if !crossed {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut before: Faces = detect((*edit).p, level);
-                if !before.limited && before.n != 0 {
-                    (*c).items = (resize(
-                        null_mut::<c_void>(),
-                        ((before.n as usize) * size_of::<RoomBoundary>()),
-                    ) as *mut RoomBoundary);
-                    {
-                        let mut k: i32 = 0;
-                        while k < before.n {
-                            {
-                                let key: RoomBoundary = room_boundary(
-                                    edit,
-                                    by_id,
-                                    &raw mut before,
-                                    before.room.offset(k as isize),
-                                    true,
-                                );
-                                if key.n != 0 {
-                                    (*(*c).items.offset({
-                                        let old = (*c).n;
-                                        (*c).n += 1;
-                                        old
-                                    }
-                                        as isize)) = key;
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                    qsort(
-                        (*c).items as *mut c_void,
-                        (*c).n as usize,
-                        size_of::<RoomBoundary>(),
-                        boundary_order as *mut c_void,
-                    );
-                }
-                free_faces(&raw mut before);
+    for i in 0..count(levels) {
+        let level: *mut i8 = id(at(levels, i));
+        let mut items: Vec<RoomBoundary> = Vec::new();
+        let mut crossed: bool = false;
+        for s in &edit.segments {
+            if crossed {
+                break;
             }
-            i += 1;
+            if !affected(s) || !is(s.wall, key(c"levelId"), level) {
+                continue;
+            }
+            let mut swept: [V; 4] = [s.was[0], s.was[1], s.to[1], s.to[0]];
+            for j in 0..count(tags) {
+                let tag: *mut Json = at(tags, j);
+                if !is(tag, key(c"levelId"), level) {
+                    continue;
+                }
+                let q: V = pt(tag, key(c"at"));
+                if inside(q, swept.as_mut_ptr(), 4)
+                    || dist(q, closest(q, s.to[0], s.to[1])) < 0.01f64
+                {
+                    crossed = true;
+                    break;
+                }
+            }
         }
+        if crossed {
+            let before = DetectedFaces::new(edit.p, level);
+            if !before.limited() {
+                for k in 0..before.rooms().len() {
+                    items.extend(room_boundary(edit, &before, k, true));
+                }
+                crt_sort(&mut items, boundary_order);
+            }
+        }
+        changes.push(items);
     }
-    return changes;
+    changes
 }
 
-unsafe fn carry_room_tags(
-    edit: *mut WallEdit,
-    by_id: *mut *mut SegmentEdit,
-    changes: *mut RoomChanges,
-) {
-    if changes.is_null() {
-        return;
-    }
-    let levels: *mut Json = get((*edit).p, c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let c: *mut RoomChanges = changes.offset(i as isize);
-                if (*c).n != 0 {
-                    let mut after: Faces = detect((*edit).p, id(at(levels, i)));
-                    {
-                        let mut k: i32 = 0;
-                        'cycle2: while k < after.n && !after.limited {
-                            {
-                                let r: *mut Room = after.room.offset(k as isize);
-                                let mut key: RoomBoundary =
-                                    room_boundary(edit, by_id, &raw mut after, r, false);
-                                if key.n == 0 {
-                                    {
-                                        k += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                let match_: *mut RoomBoundary = (bsearch(
-                                    &raw mut key as *mut c_void,
-                                    (*c).items as *mut c_void,
-                                    (*c).n as usize,
-                                    size_of::<RoomBoundary>(),
-                                    boundary_order as *mut c_void,
-                                )
-                                    as *mut RoomBoundary);
-                                if !match_.is_null()
-                                    && (*match_).tag != (*r).tag
-                                    && room_at(&raw mut after, (*r).label) == k
-                                {
-                                    setpt((*match_).tag, c"at".as_ptr().cast_mut(), (*r).label);
-                                }
-                                free(key.sides as *mut c_void);
-                            }
-                            k += 1;
-                        }
-                    }
-                    free_faces(&raw mut after);
+unsafe fn carry_room_tags(edit: &WallEdit, changes: &[Vec<RoomBoundary>]) {
+    let levels: *mut Json = get(edit.p, key(c"levels"));
+    for (i, items) in changes.iter().enumerate() {
+        if i as i32 >= count(levels) {
+            break;
+        }
+        if items.is_empty() {
+            continue;
+        }
+        let after = DetectedFaces::new(edit.p, id(at(levels, i as i32)));
+        if after.limited() {
+            continue;
+        }
+        for (k, room) in after.rooms().iter().enumerate() {
+            let Some(boundary) = room_boundary(edit, &after, k, false) else {
+                continue;
+            };
+            if let Some(found) = crt_search(items, |item| boundary_order(&boundary, item)) {
+                if found.tag != room.tag && after.room_at(room.label) == Some(k) {
+                    setpt(found.tag, key(c"at"), room.label);
                 }
-                {
-                    let mut j: i32 = 0;
-                    while j < (*c).n {
-                        free((*(*c).items.offset(j as isize)).sides as *mut c_void);
-                        j += 1;
-                    }
-                }
-                free((*c).items as *mut c_void);
             }
-            i += 1;
         }
     }
-    free(changes as *mut c_void);
 }
 
-unsafe fn apply_wall_changes(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) {
-    let rooms: *mut RoomChanges = affected_rooms(edit, by_id);
-    openings_fit(edit, by_id, true);
-    shift_stops(edit, by_id);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*edit).n {
-            {
-                let s: *mut SegmentEdit = (*edit).segments.offset(i as isize);
-                if !affected(s) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((*s).moving as i32) != 0 && !(*edit).stretch {
-                    if (*edit).motion.reflect {
-                        reflect_finishes((*edit).p, (*s).wall);
-                    }
-                    transform_item((*s).wall, (*edit).motion);
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        {
-                            let key: *mut i8 = if j != 0 {
-                                c"b".as_ptr().cast_mut()
-                            } else {
-                                c"a".as_ptr().cast_mut()
-                            };
-                            if dist(pt((*s).wall, key), (*s).to[j as usize]) > 1e-08f64 {
-                                setpt((*s).wall, key, (*s).to[j as usize]);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                let curve: *mut Json = get((*s).wall, c"curve".as_ptr().cast_mut());
-                if !curve.is_null() {
-                    let c: V = v(
-                        num(curve, c"cx".as_ptr().cast_mut()),
-                        num(curve, c"cy".as_ptr().cast_mut()),
-                    );
-                    if fabs(dist(c, (*s).to[0]) - num(curve, c"r".as_ptr().cast_mut())) > 0.02f64
-                        || fabs(dist(c, (*s).to[1]) - num(curve, c"r".as_ptr().cast_mut()))
-                            > 0.02f64
-                    {
-                        unset((*s).wall, c"curve".as_ptr().cast_mut());
-                    }
-                }
+unsafe fn apply_wall_changes(edit: &mut WallEdit) {
+    let rooms = affected_rooms(edit);
+    openings_fit(edit, true);
+    shift_stops(edit);
+    for s in &edit.segments {
+        if !affected(s) {
+            continue;
+        }
+        if s.moving && !edit.stretch {
+            if edit.motion.reflect {
+                reflect_finishes(edit.p, s.wall);
             }
-            i += 1;
+            transform_item(s.wall, edit.motion);
+        }
+        for (j, end) in [c"a", c"b"].into_iter().enumerate() {
+            if dist(pt(s.wall, key(end)), s.to[j]) > 1e-08f64 {
+                setpt(s.wall, key(end), s.to[j]);
+            }
+        }
+        let curve: *mut Json = get(s.wall, key(c"curve"));
+        if !curve.is_null() {
+            let c: V = v(num(curve, key(c"cx")), num(curve, key(c"cy")));
+            if fabs(dist(c, s.to[0]) - num(curve, key(c"r"))) > 0.02f64
+                || fabs(dist(c, s.to[1]) - num(curve, key(c"r"))) > 0.02f64
+            {
+                unset(s.wall, key(c"curve"));
+            }
         }
     }
-    carry_room_tags(edit, by_id, rooms);
-    carry_rectangles(edit, by_id);
+    carry_room_tags(edit, &rooms);
+    carry_rectangles(edit);
     merge_ends(edit, false);
 }
 
-unsafe fn index_walls(e: *mut WallEdit) -> *mut *mut SegmentEdit {
-    let walls: *mut Json = get((*e).p, c"walls".as_ptr().cast_mut());
-    let n: i32 = {
-        let value = count(walls);
-        (*e).n = value;
-        value
-    };
-    (*e).segments = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * size_of::<SegmentEdit>()),
-    ) as *mut SegmentEdit);
-    (*e).order = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * size_of::<*mut SegmentEdit>()),
-    ) as *mut *mut SegmentEdit);
-    (*e).tree = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * 2usize * size_of::<SearchBox>()),
-    ) as *mut SearchBox);
-    (*e).hits =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<Contact>())) as *mut Contact);
-    let by_id: *mut *mut SegmentEdit = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * size_of::<*mut SegmentEdit>()),
-    ) as *mut *mut SegmentEdit);
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                let s: *mut SegmentEdit = (*e).segments.offset(i as isize);
-                (*s) = SegmentEdit {
-                    wall: w,
-                    was: [
-                        pt(w, c"a".as_ptr().cast_mut()),
-                        pt(w, c"b".as_ptr().cast_mut()),
-                    ],
-                    ..Default::default()
-                };
-                (*(*e).order.offset(i as isize)) = {
-                    let value = s;
-                    (*by_id.offset(i as isize)) = value;
-                    value
-                };
-            }
-            i += 1;
-        }
+/// Copy what the edit needs from every wall, then build the search index.
+unsafe fn index_walls(e: &mut WallEdit) {
+    let walls: *mut Json = get(e.p, key(c"walls"));
+    let n = count(walls);
+    e.segments = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let w: *mut Json = at(walls, i);
+        e.segments.push(SegmentEdit {
+            wall: w,
+            id: name(id(w)).to_vec(),
+            level: name(text(w, key(c"levelId"))).to_vec(),
+            curved: !get(w, key(c"curve")).is_null(),
+            was: [pt(w, key(c"a")), pt(w, key(c"b"))],
+            ..Default::default()
+        });
     }
-    make_tree(e, 0, n);
-    qsort(
-        by_id as *mut c_void,
-        n as usize,
-        size_of::<*mut SegmentEdit>(),
-        by_identifier as *mut c_void,
-    );
-    return by_id;
-}
-
-unsafe fn release_index(e: *mut WallEdit, by_id: *mut *mut SegmentEdit) {
-    free(by_id as *mut c_void);
-    free((*e).tree as *mut c_void);
-    free((*e).hits as *mut c_void);
-    free((*e).order as *mut c_void);
-    free((*e).segments as *mut c_void);
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct OpeningRange {
-    pub o: *mut Json,
-    pub owner: *mut SegmentEdit,
-    pub offset: f64,
-    pub first: f64,
-    pub last: f64,
-}
-unsafe extern "C" fn opening_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut OpeningRange = a as *mut OpeningRange;
-    let y: *mut OpeningRange = b as *mut OpeningRange;
-    if (*x).owner != (*y).owner {
-        return if (*x).owner < (*y).owner { (-1i32) } else { 1 };
-    }
-    return ((((*x).offset > (*y).offset) as i32) - (((*x).offset < (*y).offset) as i32));
+    e.build();
 }
 
 #[no_mangle]
@@ -1428,83 +1140,36 @@ pub unsafe extern "C" fn clamp_opening(w: *mut Json, o: *mut Json, first: f64, l
 /* If one end moved into the group, pass the displacement through the
 neighboring openings without changing their order or nominal widths. */
 
-unsafe fn space_openings(cuts: *mut OpeningRange, n: i32) {
-    if n < 2 {
+unsafe fn space_openings(e: &WallEdit, cuts: &[OpeningRange]) {
+    if cuts.len() < 2 {
         return;
     }
-    let w: *mut Json = (*(*cuts).owner).wall;
-    let span: f64 = (*cuts).last - (*cuts).first;
-    let margin: f64 = fmin(
-        num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64,
-        span * 0.25f64,
-    );
-    let mut required: f64 = ((2 * (n - 1)) as f64) + margin * 2.0f64;
-    let mut adjusted: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                required += num((*cuts.offset(i as isize)).o, c"width".as_ptr().cast_mut());
-                {
-                    let place = &raw mut adjusted;
-                    *place = ((*place as i32)
-                        | ((fabs(
-                            (*cuts.offset(i as isize)).offset
-                                - num((*cuts.offset(i as isize)).o, c"offset".as_ptr().cast_mut()),
-                        ) > 1e-06f64) as i32))
-                        != 0;
-                    *place
-                };
-            }
-            i += 1;
-        }
+    let (first, last) = (cuts[0].first, cuts[0].last);
+    let w: *mut Json = e.segments[cuts[0].owner].wall;
+    let mut run: Vec<Spaced> = Vec::with_capacity(cuts.len());
+    for c in cuts {
+        run.push(Spaced {
+            width: num(c.o, key(c"width")),
+            saved: num(c.o, key(c"offset")),
+            wanted: c.offset,
+        });
     }
-    if !adjusted || required > span + 1e-06f64 {
-        return;
-    }
-    let mut limit: f64 = (*cuts).first + margin;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let o: *mut Json = (*cuts.offset(i as isize)).o;
-                let r: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-                (*cuts.offset(i as isize)).offset =
-                    fmax(limit + r, num(o, c"offset".as_ptr().cast_mut()));
-                limit = (*cuts.offset(i as isize)).offset + r + 2.0f64;
-            }
-            i += 1;
-        }
-    }
-    limit = (*cuts).last - margin;
-    {
-        let mut i: i32 = n - 1;
-        while i >= 0 {
-            {
-                let o: *mut Json = (*cuts.offset(i as isize)).o;
-                let r: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-                let center: f64 = fmin(limit - r, (*cuts.offset(i as isize)).offset);
-                if fabs(center - num(o, c"offset".as_ptr().cast_mut())) > 1e-06f64 {
-                    setnum(o, c"offset".as_ptr().cast_mut(), center);
-                    clamp_opening(w, o, (*cuts).first, (*cuts).last);
-                }
-                limit = center - r - 2.0f64;
-            }
-            i -= 1;
+    let moved = spaced_centers(first, last, num(w, key(c"thickness")), &run);
+    for (c, center) in cuts.iter().zip(moved).rev() {
+        if let Some(center) = center {
+            setnum(c.o, key(c"offset"), center);
+            clamp_opening(w, c.o, first, last);
         }
     }
 }
 
-/* The sorted openings immediately before and after each T inherit its
-station. Two linear passes propagate those limits along each wall. */
-
 #[no_mangle]
 pub unsafe extern "C" fn refit_openings(p: *mut Json) {
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
+    let ops: *mut Json = get(p, key(c"openings"));
     if count(ops) == 0 {
         return;
     }
-    if count(get(p, c"walls".as_ptr().cast_mut())) == 0 {
+    if count(get(p, key(c"walls"))) == 0 {
         while count(ops) != 0 {
             remove_at(ops, count(ops) - 1);
         }
@@ -1514,297 +1179,70 @@ pub unsafe extern "C" fn refit_openings(p: *mut Json) {
         p: p,
         ..Default::default()
     };
-    let by_id: *mut *mut SegmentEdit = index_walls(&raw mut e);
-    let cuts: *mut OpeningRange = (resize(
-        null_mut::<c_void>(),
-        ((count(ops) as usize) * size_of::<OpeningRange>()),
-    ) as *mut OpeningRange);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = count(ops) - 1;
-        'cycle2: while i >= 0 {
-            {
-                let o: *mut Json = at(ops, i);
-                let owner: *mut SegmentEdit =
-                    host_edit(by_id, e.n, text(o, c"wallId".as_ptr().cast_mut()));
-                if owner.is_null() {
-                    remove_at(ops, i);
-                    {
-                        i -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                (*cuts.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = OpeningRange {
-                    o: o,
-                    owner: owner,
-                    offset: num(o, c"offset".as_ptr().cast_mut()),
-                    first: 0.0f64,
-                    last: dist((*owner).was[0], (*owner).was[1]),
-                };
-            }
-            i -= 1;
-        }
+    index_walls(&mut e);
+    let mut cuts: Vec<OpeningRange> = Vec::with_capacity(count(ops) as usize);
+    for i in (0..count(ops)).rev() {
+        let o: *mut Json = at(ops, i);
+        let Some(owner) = e.host(name(text(o, key(c"wallId")))) else {
+            remove_at(ops, i);
+            continue;
+        };
+        let s = &e.segments[owner];
+        cuts.push(OpeningRange {
+            o: o,
+            owner: owner,
+            offset: num(o, key(c"offset")),
+            first: 0.0f64,
+            last: dist(s.was[0], s.was[1]),
+        });
     }
-    qsort(
-        cuts as *mut c_void,
-        n as usize,
-        size_of::<OpeningRange>(),
-        opening_order as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let s: *mut SegmentEdit = (*cuts.offset(i as isize)).owner;
-                if (*s).after_cut == 0 {
-                    (*s).first_cut = i;
-                }
-                (*s).after_cut = i + 1;
-            }
-            i += 1;
-        }
+    e.limit_openings(&mut cuts);
+    for r in &cuts {
+        clamp_opening(e.segments[r.owner].wall, r.o, r.first, r.last);
     }
-    {
-        let mut i: i32 = 0;
-        while i < e.n {
-            {
-                let mut j: i32 = 0;
-                while j < 2 {
-                    {
-                        let q: V = (*e.segments.offset(i as isize)).was[j as usize];
-                        e.count = 0;
-                        find_contacts(&raw mut e, 0, e.segments.offset(i as isize), q);
-                        {
-                            let mut k: i32 = 0;
-                            'cycle6: while k < e.count {
-                                {
-                                    let c: Contact = *e.hits.offset(k as isize);
-                                    let s: *mut SegmentEdit = c.segment;
-                                    if c.end >= 0 || (*s).after_cut == 0 {
-                                        {
-                                            k += 1;
-                                            continue 'cycle6;
-                                        }
-                                    }
-                                    let offset: f64 = dot(
-                                        sub(q, (*s).was[0]),
-                                        line_direction(&raw mut (*s).was as *mut V),
-                                    );
-                                    if (offset <= 0.5f64
-                                        || offset >= dist((*s).was[0], (*s).was[1]) - 0.5f64)
-                                    {
-                                        {
-                                            k += 1;
-                                            continue 'cycle6;
-                                        }
-                                    }
-                                    let mut lo: i32 = (*s).first_cut;
-                                    let mut hi: i32 = (*s).after_cut;
-                                    while lo < hi {
-                                        let mid: i32 = lo + (hi - lo) / 2;
-                                        if ((*cuts.offset(mid as isize)).offset <= offset) {
-                                            lo = mid + 1;
-                                        } else {
-                                            hi = mid;
-                                        }
-                                    }
-                                    if lo > (*s).first_cut {
-                                        (*cuts.offset((lo - 1) as isize)).last =
-                                            fmin((*cuts.offset((lo - 1) as isize)).last, offset);
-                                    }
-                                    if lo < (*s).after_cut {
-                                        (*cuts.offset(lo as isize)).first =
-                                            fmax((*cuts.offset(lo as isize)).first, offset);
-                                    }
-                                }
-                                k += 1;
-                            }
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            i += 1;
+    let mut i = 0;
+    while i < cuts.len() {
+        let mut j = i + 1;
+        while j < cuts.len() && cuts[j].owner == cuts[i].owner && cuts[j].first == cuts[i].first {
+            j += 1;
         }
+        space_openings(&e, &cuts[i..j]);
+        i = j;
     }
-    {
-        let mut i: i32 = n - 2;
-        while i >= 0 {
-            if (*cuts.offset((i + 1) as isize)).owner == (*cuts.offset(i as isize)).owner {
-                (*cuts.offset(i as isize)).last = fmin(
-                    (*cuts.offset(i as isize)).last,
-                    (*cuts.offset((i + 1) as isize)).last,
-                );
-            }
-            i -= 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let r: *mut OpeningRange = cuts.offset(i as isize);
-                if i != 0 && (*cuts.offset((i - 1) as isize)).owner == (*r).owner {
-                    (*r).first = fmax((*r).first, (*cuts.offset((i - 1) as isize)).first);
-                }
-                clamp_opening((*(*r).owner).wall, (*r).o, (*r).first, (*r).last);
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            let mut j: i32 = i + 1;
-            while (j < n
-                && (*cuts.offset(j as isize)).owner == (*cuts.offset(i as isize)).owner
-                && (*cuts.offset(j as isize)).first == (*cuts.offset(i as isize)).first)
-            {
-                j += 1;
-            }
-            space_openings(cuts.offset(i as isize), j - i);
-            i = j;
-        }
-    }
-    free(cuts as *mut c_void);
-    release_index(&raw mut e, by_id);
 }
 
 unsafe fn wall_operation(
-    e: *mut WallEdit,
-    items: *mut *mut Json,
-    count0: i32,
-    ends: *mut V,
+    e: &mut WallEdit,
+    items: &[*mut Json],
+    ends: Option<[V; 2]>,
     paste: bool,
     preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
-    let walls: *mut Json = get((*e).p, c"walls".as_ptr().cast_mut());
-    let n: i32 = count(walls);
-    if n == 0 || count0 == 0 {
+    let walls: *mut Json = get(e.p, key(c"walls"));
+    if count(walls) == 0 || items.is_empty() {
         return false;
     }
-    let by_id: *mut *mut SegmentEdit = index_walls(e);
-    let sorted: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        ((count0 as usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    memcpy(
-        sorted as *mut c_void,
-        items as *mut c_void,
-        ((count0 as usize) * size_of::<*mut Json>()),
-    );
-    qsort(
-        sorted as *mut c_void,
-        count0 as usize,
-        size_of::<*mut Json>(),
-        pointer_order as *mut c_void,
-    );
-    let mut moved: i32 = 0;
-    let mut ok: bool = true;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let s: *mut SegmentEdit = (*e).segments.offset(i as isize);
-                let mut w: *mut Json = (*s).wall;
-                (*s).moving = (bsearch(
-                    &raw mut w as *mut c_void,
-                    sorted as *mut c_void,
-                    count0 as usize,
-                    size_of::<*mut Json>(),
-                    pointer_order as *mut c_void,
-                ) != null_mut::<c_void>());
-                if (*s).moving {
-                    moved += 1;
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        {
-                            (*s).requested[j as usize] = {
-                                let value = if ((*s).moving as i32) != 0 {
-                                    (if !ends.is_null() {
-                                        (*ends.offset(j as isize))
-                                    } else {
-                                        mapped((*s).was[j as usize], (*e).motion)
-                                    })
-                                } else {
-                                    (*s).was[j as usize]
-                                };
-                                (*s).to[j as usize] = value;
-                                value
-                            };
-                            if !(fpclassify(
-                                2,
-                                1,
-                                -1i32,
-                                -2i32,
-                                0,
-                                ((*s).requested[j as usize].x + (*s).requested[j as usize].y)
-                                    as f64,
-                            ) <= 0)
-                            {
-                                ok = false;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    free(sorted as *mut c_void);
-    if (ok as i32) != 0 && moved != 0 {
+    index_walls(e);
+    let (mut ok, moved) = e.request(items, ends);
+    if ok && moved != 0 {
         if paste {
             merge_ends(e, true);
         } else {
-            ok = ((resolve_joints(e, false) as i32) != 0 || (resolve_joints(e, true) as i32) != 0)
-                && (openings_fit(e, by_id, false) as i32) != 0;
+            ok = (e.resolve_joints(false) || e.resolve_joints(true)) && openings_fit(e, false);
             if let Some(preview) = preview {
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let s: *mut SegmentEdit = (*e).segments.offset(i as isize);
-                            if (if (ok as i32) != 0 {
-                                (affected(s) as i32)
-                            } else {
-                                ((*s).moving as i32)
-                            }) != 0
-                            {
-                                preview(
-                                    ctx,
-                                    (*s).wall,
-                                    if (ok as i32) != 0 {
-                                        (*s).to[0]
-                                    } else {
-                                        (*s).was[0]
-                                    },
-                                    if (ok as i32) != 0 {
-                                        (*s).to[1]
-                                    } else {
-                                        (*s).was[1]
-                                    },
-                                    (*s).moving,
-                                );
-                            }
-                        }
-                        i += 1;
+                for s in &e.segments {
+                    if if ok { affected(s) } else { s.moving } {
+                        let ends: [V; 2] = if ok { s.to } else { s.was };
+                        preview(ctx, s.wall, ends[0], ends[1], s.moving);
                     }
                 }
             } else if ok {
-                apply_wall_changes(e, by_id);
+                apply_wall_changes(e);
             }
         }
     }
-    release_index(e, by_id);
-    return (ok as i32) != 0 && moved > 0;
+    ok && moved > 0
 }
 
 #[no_mangle]
@@ -1822,28 +1260,24 @@ pub unsafe extern "C" fn transform_walls(
         merge: true,
         ..Default::default()
     };
-    return wall_operation(
-        &raw mut edit,
-        items,
-        count0,
-        null_mut::<V>(),
-        false,
-        preview,
-        ctx,
-    );
+    let items: &[*mut Json] = if items.is_null() || count0 <= 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(items, count0 as usize)
+    };
+    return wall_operation(&mut edit, items, None, false, preview, ctx);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn stretch_wall(
     p: *mut Json,
-    mut w: *mut Json,
+    w: *mut Json,
     a: V,
     b: V,
     merge: bool,
     preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
-    let mut ends: [V; 2] = [a, b];
     let mut edit: WallEdit = WallEdit {
         p: p,
         stretch: true,
@@ -1852,16 +1286,7 @@ pub unsafe extern "C" fn stretch_wall(
     };
     return !w.is_null()
         && dist(a, b) >= 1.0f64
-        && (wall_operation(
-            &raw mut edit,
-            &raw mut w,
-            1,
-            &raw mut ends as *mut V,
-            false,
-            preview,
-            ctx,
-        ) as i32)
-            != 0;
+        && wall_operation(&mut edit, &[w], Some([a, b]), false, preview, ctx);
 }
 
 #[no_mangle]
@@ -1892,28 +1317,14 @@ unsafe fn wall_selection(
     ctx: *mut c_void,
     paste: bool,
 ) -> bool {
-    let items: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        (((selection_count() + 1) as usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let w: *mut Json = selected_at(i);
-                if !get(w, c"a".as_ptr().cast_mut()).is_null()
-                    && !get(w, c"thickness".as_ptr().cast_mut()).is_null()
-                    && get(w, c"n".as_ptr().cast_mut()).is_null()
-                {
-                    (*items.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = w;
-                }
-            }
-            i += 1;
+    let mut items: Vec<*mut Json> = Vec::new();
+    for i in 0..selection_count() {
+        let w: *mut Json = selected_at(i);
+        if !get(w, key(c"a")).is_null()
+            && !get(w, key(c"thickness")).is_null()
+            && get(w, key(c"n")).is_null()
+        {
+            items.push(w);
         }
     }
     let mut edit: WallEdit = WallEdit {
@@ -1923,17 +1334,7 @@ unsafe fn wall_selection(
         selection: true,
         ..Default::default()
     };
-    let ok: bool = wall_operation(
-        &raw mut edit,
-        items,
-        n,
-        null_mut::<V>(),
-        paste,
-        preview,
-        ctx,
-    );
-    free(items as *mut c_void);
-    return ok;
+    return wall_operation(&mut edit, &items, None, paste, preview, ctx);
 }
 
 #[no_mangle]
@@ -1966,21 +1367,21 @@ struct Slide {
     pub found: bool,
     pub held: bool,
 }
-unsafe fn guide(s: *mut Slide, from: V, a: V, b: V, margin: f64) {
+fn guide(s: &mut Slide, from: V, a: V, b: V, margin: f64) {
     let u: V = unit(sub(b, a));
-    if !(*s).found {
-        (*s).axis = u;
-        (*s).lo = -(1e+300f64 as f32) as f64;
-        (*s).hi = f64::INFINITY;
-        (*s).found = true;
+    if !s.found {
+        s.axis = u;
+        s.lo = -(1e+300f64 as f32) as f64;
+        s.hi = f64::INFINITY;
+        s.found = true;
     }
-    if fabs(cross(u, (*s).axis)) > 0.00872654f64 {
-        (*s).held = true;
+    if fabs(cross(u, s.axis)) > 0.00872654f64 {
+        s.held = true;
     }
-    let x: f64 = dot(sub(a, from), (*s).axis);
-    let y: f64 = dot(sub(b, from), (*s).axis);
-    (*s).lo = fmax((*s).lo, fmin(x, y) + margin);
-    (*s).hi = fmin((*s).hi, fmax(x, y) - margin);
+    let x: f64 = dot(sub(a, from), s.axis);
+    let y: f64 = dot(sub(b, from), s.axis);
+    s.lo = fmax(s.lo, fmin(x, y) + margin);
+    s.hi = fmin(s.hi, fmax(x, y) - margin);
 }
 
 #[no_mangle]
@@ -2032,7 +1433,7 @@ pub unsafe extern "C" fn wall_joint_target(w: *mut Json, end: i32, mut target: V
                 let at_a: bool = dist(a, from) < 0.5f64;
                 let at_b: bool = dist(b, from) < 0.5f64;
                 if !at_a && !at_b {
-                    guide(&raw mut slide, from, a, b, end_limit(other));
+                    guide(&mut slide, from, a, b, end_limit(other));
                     connected = true;
                     {
                         i += 1;
@@ -2114,7 +1515,7 @@ pub unsafe extern "C" fn wall_joint_target(w: *mut Json, end: i32, mut target: V
                             let d: V = unit(sub(tip, from));
                             if fabs(cross(u, d)) < 0.00872654f64 && dot(u, d) < 0.0f64 {
                                 guide(
-                                    &raw mut slide,
+                                    &mut slide,
                                     from,
                                     ray,
                                     tip,
@@ -2329,4 +1730,243 @@ pub unsafe extern "C" fn near_corner(hit: *mut *mut Json, pos: V) -> i32 {
         }
     }
     return grip;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plan(*mut Json);
+
+    impl Plan {
+        fn new(source: &str) -> Self {
+            let root = unsafe { parse(source.as_ptr().cast_mut().cast(), source.len()) };
+            assert!(!root.is_null());
+            Self(root)
+        }
+    }
+
+    impl Drop for Plan {
+        fn drop(&mut self) {
+            unsafe { crate::drop(self.0) }
+        }
+    }
+
+    /// A distinct wall handle. The index code never reads through it.
+    fn handle(i: usize) -> *mut Json {
+        (0x1000 + i * 0x10) as *mut Json
+    }
+
+    fn edit(lines: &[[f64; 4]]) -> WallEdit {
+        let mut e = WallEdit::default();
+        for (i, l) in lines.iter().enumerate() {
+            e.segments.push(SegmentEdit {
+                wall: handle(i),
+                id: format!("w{i}").into_bytes(),
+                was: [v(l[0], l[1]), v(l[2], l[3])],
+                ..Default::default()
+            });
+        }
+        e.build();
+        e
+    }
+
+    fn near(a: V, b: V) -> bool {
+        dist(a, b) < 1e-9
+    }
+
+    fn contacts(e: &mut WallEdit, owner: usize, q: V) -> Vec<(usize, i32)> {
+        e.find_contacts(owner, q);
+        let mut found: Vec<(usize, i32)> = e.hits.iter().map(|c| (c.segment, c.end)).collect();
+        found.sort();
+        found
+    }
+
+    fn comb() -> Vec<[f64; 4]> {
+        let mut lines = vec![[-10.0, 0.0, 600.0, 0.0]];
+        for i in 0..30 {
+            let x = 20.0 * i as f64;
+            lines.push([x, 0.0, x, 100.0 + i as f64]);
+        }
+        lines.push([-10.0, 0.0, -10.0, -50.0]);
+        lines
+    }
+
+    #[test]
+    fn tree_search_matches_a_scan() {
+        let mut e = edit(&comb());
+        assert!(e.tree.len() > 1 && e.tree.len() <= 2 * e.segments.len());
+        for owner in 0..e.segments.len() {
+            for end in 0..2 {
+                let q = e.segments[owner].was[end];
+                let mut expected = Vec::new();
+                for (i, o) in e.segments.iter().enumerate() {
+                    let at_end = o.was.iter().position(|&p| dist(q, p) < 0.5);
+                    if i != owner
+                        && (at_end.is_some() || dist(q, closest(q, o.was[0], o.was[1])) < 0.5)
+                    {
+                        expected.push((i, at_end.map_or(-1, |end| end as i32)));
+                    }
+                }
+                assert_eq!(contacts(&mut e, owner, q), expected);
+            }
+        }
+        assert_eq!(contacts(&mut e, 1, v(0.0, 0.0)), [(0, -1)]);
+        assert_eq!(contacts(&mut e, 0, v(-10.0, 0.0)), [(31, 0)]);
+    }
+
+    #[test]
+    fn contacts_skip_other_levels_and_merged_walls() {
+        let mut e = edit(&comb());
+        e.segments[0].level = b"upper".to_vec();
+        assert!(contacts(&mut e, 1, v(0.0, 0.0)).is_empty());
+        e.segments[0].level.clear();
+        e.segments[0].wall = null_mut();
+        assert!(contacts(&mut e, 1, v(0.0, 0.0)).is_empty());
+    }
+
+    #[test]
+    fn host_finds_walls_by_id() {
+        let e = edit(&comb());
+        assert_eq!(e.host(b"w10"), Some(10));
+        assert_eq!(e.host(b"w2"), Some(2));
+        assert_eq!(e.host(b"w31"), Some(31));
+        assert_eq!(e.host(b"w"), None);
+        assert_eq!(e.host(b"w32"), None);
+    }
+
+    #[test]
+    fn moving_a_wall_drags_its_corner() {
+        let mut e = edit(&[[0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 100.0, 100.0]]);
+        e.motion = Transform {
+            delta: v(0.0, 10.0),
+            ..Default::default()
+        };
+        assert_eq!(e.request(&[handle(0)], None), (true, 1));
+        assert!(e.resolve_joints(false));
+        assert!(near(e.segments[0].to[0], v(0.0, 10.0)));
+        assert!(near(e.segments[0].to[1], v(100.0, 10.0)));
+        assert!(near(e.segments[1].to[0], v(100.0, 10.0)));
+        assert!(near(e.segments[1].to[1], v(100.0, 100.0)));
+        assert!(affected(&e.segments[1]) && !e.segments[1].moving);
+    }
+
+    #[test]
+    fn request_rejects_ends_that_are_not_finite() {
+        let mut e = edit(&[[0.0, 0.0, 100.0, 0.0]]);
+        let ends = [v(0.0, f64::NAN), v(100.0, 0.0)];
+        assert_eq!(e.request(&[handle(0)], Some(ends)), (false, 1));
+        assert_eq!(e.request(&[handle(7)], Some(ends)), (true, 0));
+    }
+
+    #[test]
+    fn tee_limits_the_openings_beside_it() {
+        let mut e = edit(&[[0.0, 0.0, 200.0, 0.0], [100.0, 0.0, 100.0, 80.0]]);
+        let mut cuts: Vec<OpeningRange> = [150.0, 30.0, 60.0]
+            .iter()
+            .map(|&offset| OpeningRange {
+                o: null_mut(),
+                owner: 0,
+                offset,
+                first: 0.0,
+                last: 200.0,
+            })
+            .collect();
+        e.limit_openings(&mut cuts);
+        let ranges: Vec<[f64; 3]> = cuts.iter().map(|c| [c.offset, c.first, c.last]).collect();
+        assert_eq!(
+            ranges,
+            [
+                [30.0, 0.0, 100.0],
+                [60.0, 0.0, 100.0],
+                [150.0, 100.0, 200.0]
+            ]
+        );
+    }
+
+    #[test]
+    fn crowded_openings_keep_their_order() {
+        let run = |wanted: f64| {
+            [
+                Spaced {
+                    width: 30.0,
+                    saved: 100.0,
+                    wanted: 100.0,
+                },
+                Spaced {
+                    width: 30.0,
+                    saved: 110.0,
+                    wanted,
+                },
+            ]
+        };
+        assert_eq!(
+            spaced_centers(0.0, 200.0, 6.0, &run(140.0)),
+            [None, Some(132.0)]
+        );
+        assert_eq!(spaced_centers(0.0, 200.0, 6.0, &run(110.0)), [None, None]);
+        assert_eq!(spaced_centers(0.0, 60.0, 6.0, &run(140.0)), [None, None]);
+        assert_eq!(spaced_centers(0.0, 200.0, 6.0, &run(140.0)[..1]), [None]);
+    }
+
+    #[test]
+    fn search_probes_like_the_crt() {
+        let odd = [1, 3, 5, 7, 9, 11];
+        for key in odd {
+            assert_eq!(crt_search(&odd, |item| key.cmp(item)), Some(&key));
+        }
+        assert_eq!(crt_search(&odd, |item| 4.cmp(item)), None);
+        assert_eq!(crt_search(&[] as &[i32], |item| 4.cmp(item)), None);
+        let same = [(1, 'a'), (1, 'b'), (1, 'c'), (1, 'd')];
+        assert_eq!(crt_search(&same, |item| 1.cmp(&item.0)), Some(&(1, 'b')));
+        assert_eq!(
+            crt_search(&same[..3], |item| 1.cmp(&item.0)),
+            Some(&(1, 'b'))
+        );
+    }
+
+    fn wall(id: &str, a: (f64, f64), b: (f64, f64)) -> String {
+        format!(
+            r#"{{"id":"{id}","levelId":"L","thickness":6,"height":96,"a":{{"x":{},"y":{}}},"b":{{"x":{},"y":{}}}}}"#,
+            a.0, a.1, b.0, b.1
+        )
+    }
+
+    fn opening(id: &str, wall: &str, offset: f64) -> String {
+        format!(
+            r#"{{"id":"{id}","wallId":"{wall}","offset":{offset},"width":30,"sill":0,"height":80}}"#
+        )
+    }
+
+    #[test]
+    fn refit_keeps_an_opening_clear_of_a_tee() {
+        let plan = Plan::new(&format!(
+            r#"{{"walls":[{},{}],"openings":[{},{}]}}"#,
+            wall("w1", (0.0, 0.0), (200.0, 0.0)),
+            wall("w2", (100.0, 0.0), (100.0, 80.0)),
+            opening("o1", "w1", 95.0),
+            opening("o2", "gone", 10.0),
+        ));
+        unsafe {
+            refit_openings(plan.0);
+            let ops = get(plan.0, key(c"openings"));
+            assert_eq!(count(ops), 1);
+            assert_eq!(name(id(at(ops, 0))), b"o1");
+            assert!((num(at(ops, 0), key(c"offset")) - 81.0).abs() < 1e-9);
+            assert!((num(at(ops, 0), key(c"width")) - 30.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn refit_drops_openings_when_no_wall_is_left() {
+        let plan = Plan::new(&format!(
+            r#"{{"walls":[],"openings":[{},{}]}}"#,
+            opening("o1", "w1", 95.0),
+            opening("o2", "w1", 10.0),
+        ));
+        unsafe {
+            refit_openings(plan.0);
+            assert_eq!(count(get(plan.0, key(c"openings"))), 0);
+        }
+    }
 }

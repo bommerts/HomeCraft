@@ -811,14 +811,12 @@ unsafe fn build_edge(edge: Border, level: *mut Json, s: *mut Json, plain: bool) 
     return result;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/* One region being built. `edges` never holds more than ROOF_EDGES items. */
 struct Draft {
     pub level: *mut Json,
     pub s: *mut Json,
     pub out: *mut Json,
-    pub edges: *mut RoofEdge,
-    pub n: i32,
+    pub edges: Vec<RoofEdge>,
 }
 unsafe fn plane_id(out: *mut Json, plane: *mut Json, level: *mut Json, e: RoofEdge, stage: i32) {
     let mut key: [i8; 512] = [0; 512];
@@ -950,42 +948,76 @@ fn simplify(q: &mut [V], mut n: i32) -> i32 {
     n
 }
 
-unsafe fn edge_offset(q: *mut V, n: i32, shift: *mut f64) -> *mut Json {
-    let poly: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let j: i32 = ((i + n) - 1) % n;
-                let a: V = unit(sub(*q.offset(i as isize), *q.offset(j as isize)));
-                let b: V = unit(sub(
-                    *q.offset(((i + 1) % n) as isize),
-                    *q.offset(i as isize),
-                ));
-                let first: V = add(
-                    *q.offset(i as isize),
-                    mul(perp(a), *shift.offset(j as isize)),
-                );
-                let second: V = add(
-                    *q.offset(i as isize),
-                    mul(perp(b), *shift.offset(i as isize)),
-                );
-                let result: V = match line_cross(first, a, second, b) {
-                    Some(x) if !(dist(x, *q.offset(i as isize)) > 100000.0f64) => x,
-                    _ => second,
-                };
-                let result = rounded_point(result);
-                if count(poly) == 0 || dist(xy(at(poly, count(poly) - 1)), result) >= 0.01f64 {
-                    push(poly, point(result));
-                }
-            }
-            i += 1;
+/* Move each side of ring `q` outward by its own `shift` and return the new
+corners. Corners that land on the previous one are dropped. Needs one shift
+per point; extra shifts are ignored. */
+fn offset_ring(q: &[V], shift: &[f64]) -> Vec<V> {
+    let n = q.len();
+    let mut poly: Vec<V> = Vec::with_capacity(n);
+    for i in 0..n {
+        let j = (i + n - 1) % n;
+        let a: V = unit(sub(q[i], q[j]));
+        let b: V = unit(sub(q[(i + 1) % n], q[i]));
+        let first: V = add(q[i], mul(perp(a), shift[j]));
+        let second: V = add(q[i], mul(perp(b), shift[i]));
+        let result: V = match line_cross(first, a, second, b) {
+            Some(x) if !(dist(x, q[i]) > 100000.0f64) => x,
+            _ => second,
+        };
+        let result = rounded_point(result);
+        if poly
+            .last()
+            .map_or(true, |&last| dist(last, result) >= 0.01f64)
+        {
+            poly.push(result);
         }
     }
-    if count(poly) > 1 && dist(xy(at(poly, 0)), xy(at(poly, count(poly) - 1))) < 0.01f64 {
-        remove_at(poly, count(poly) - 1);
+    if poly.len() > 1 && dist(poly[0], poly[poly.len() - 1]) < 0.01f64 {
+        poly.pop();
+    }
+    poly
+}
+
+unsafe fn edge_offset(q: &[V], shift: &[f64]) -> *mut Json {
+    let poly: *mut Json = node(ARRAY);
+    for p in offset_ring(q, shift) {
+        push(poly, point(p));
     }
     return poly;
+}
+
+/* How far each side of face ring `q` moves out to form the overhang. A side
+on the face's own eave uses that edge's overhang; a side along a fixed edge
+uses the first matching fixed edge. All other sides stay put. */
+fn face_shifts(face: &RoofFace, e: &RoofEdge, q: &[V], edges: &[RoofEdge]) -> Vec<f64> {
+    let n = q.len();
+    let mut shift: Vec<f64> = vec![0.0f64; n];
+    for i in 0..n {
+        let a: V = q[i];
+        let b: V = q[(i + 1) % n];
+        if face.stage == 0 && on_line(a, b, face.normal, face.offset) {
+            shift[i] = (dot(e.a, face.normal) - e.overhang - face.offset)
+                * dot(face.normal, perp(unit(sub(b, a))));
+            continue;
+        }
+        for t in edges {
+            if !t.fixed || t.overhang <= 0.0f64 {
+                continue;
+            }
+            let dir: V = unit(sub(t.b, t.a));
+            let normal: V = perp(dir);
+            let d: f64 = dot(sub(center_of(a, b), t.a), dir);
+            if d < -1.0f64
+                || d > dist(t.a, t.b) + 1.0f64
+                || !on_line(a, b, normal, dot(t.a, normal))
+            {
+                continue;
+            }
+            shift[i] = (-t.overhang) * dot(dir, unit(sub(b, a)));
+            break;
+        }
+    }
+    shift
 }
 
 unsafe extern "C" fn make_face(
@@ -994,72 +1026,34 @@ unsafe extern "C" fn make_face(
     q: *mut V,
     mut n: i32,
 ) -> bool {
-    let draft: *mut Draft = context as *mut Draft;
-    if n > 2048 || count((*draft).out) >= 4096 {
+    // SAFETY: generate_region passes its live Draft as the context, and
+    // nothing changes it while roof_skeleton runs.
+    let draft: &Draft = &*(context as *const Draft);
+    if n > 2048 || count(draft.out) >= 4096 {
         return false;
     }
-    if n > 0 {
-        // SAFETY: roof_skeleton passes `q` with `n` live points for this call.
-        n = simplify(std::slice::from_raw_parts_mut(q, n as usize), n);
-    }
-    if n < 3 || fabs(ring_area(q, n)) < 1.0f64 {
+    // SAFETY: roof_skeleton passes `q` with `n` live points for this call.
+    let q: &mut [V] = if n > 0 && !q.is_null() {
+        std::slice::from_raw_parts_mut(q, n as usize)
+    } else {
+        &mut []
+    };
+    n = simplify(q, q.len() as i32);
+    if n < 3 {
         return true;
     }
-    let e: RoofEdge = *(*draft).edges.offset(face.edge as isize);
-    let shift: *mut f64 = (calloc(n as usize, size_of::<f64>()) as *mut f64);
-    if shift.is_null() {
+    let q: &[V] = &q[..n as usize];
+    if fabs(outline_area(q)) < 1.0f64 {
+        return true;
+    }
+    let Some(&e) = usize::try_from(face.edge)
+        .ok()
+        .and_then(|i| draft.edges.get(i))
+    else {
         return false;
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let a: V = *q.offset(i as isize);
-                let b: V = *q.offset(((i + 1) % n) as isize);
-                if face.stage == 0 && (on_line(a, b, face.normal, face.offset) as i32) != 0 {
-                    (*shift.offset(i as isize)) =
-                        (dot(e.a, face.normal) - e.overhang - face.offset)
-                            * dot(face.normal, perp(unit(sub(b, a))));
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < (*draft).n {
-                        {
-                            let t: RoofEdge = *(*draft).edges.offset(j as isize);
-                            if !t.fixed || t.overhang <= 0.0f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let dir: V = unit(sub(t.b, t.a));
-                            let normal: V = perp(dir);
-                            let d: f64 = dot(sub(center_of(a, b), t.a), dir);
-                            if (d < (-1i32 as f64)
-                                || d > dist(t.a, t.b) + 1.0f64
-                                || !on_line(a, b, normal, dot(t.a, normal)))
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            (*shift.offset(i as isize)) = (-t.overhang) * dot(dir, unit(sub(b, a)));
-                            break 'cycle2;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let ring: *mut Json = edge_offset(q, n, shift);
-    free(shift as *mut c_void);
+    };
+    let shift = face_shifts(&face, &e, q, &draft.edges);
+    let ring: *mut Json = edge_offset(q, &shift);
     if !normalize_outline(ring) {
         drop(ring);
         return false;
@@ -1073,8 +1067,8 @@ unsafe extern "C" fn make_face(
         base = face.start;
     }
     let o: *mut Json = roof_data(
-        (*draft).s,
-        id((*draft).level),
+        draft.s,
+        id(draft.level),
         a,
         b,
         face.normal,
@@ -1082,9 +1076,9 @@ unsafe extern "C" fn make_face(
         face.pitch,
         ring,
     );
-    plane_id((*draft).out, o, (*draft).level, e, face.stage);
+    plane_id(draft.out, o, draft.level, e, face.stage);
     setbool(o, c"auto".as_ptr().cast_mut(), true);
-    push((*draft).out, o);
+    push(draft.out, o);
     return true;
 }
 
@@ -1096,75 +1090,63 @@ struct RegionRing {
     pub parent: i32,
     pub area: f64,
 }
-unsafe fn flat_region(draft: *mut Draft) -> bool {
-    let e: RoofEdge = *(*draft).edges.offset(0isize);
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        (((*draft).n as usize) * size_of::<V>()),
-    ) as *mut V);
-    let shift: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((*draft).n as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    let holes: *mut Json = node(ARRAY);
-    let mut outline: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        while i < (*draft).n {
-            let mut n: i32 = 0;
-            let start: i32 = i;
-            'cycle2: loop {
-                {
-                    let edge: RoofEdge = *(*draft).edges.offset({
-                        let old = i;
-                        i += 1;
-                        old
-                    } as isize);
-                    (*q.offset(n as isize)) = edge.a;
-                    (*shift.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = -edge.overhang;
-                    if edge.next == start {
-                        break 'cycle2;
-                    }
-                }
-                if !(i < (*draft).n) {
-                    break;
-                }
-            }
-            let ring: *mut Json = edge_offset(q, n, shift);
-            if !normalize_outline(ring) {
-                drop(ring);
-                drop(holes);
-                drop(outline);
-                free(q as *mut c_void);
-                free(shift as *mut c_void);
-                return false;
-            }
-            if start == 0 {
-                outline = ring;
-            } else {
-                push(holes, ring);
+
+/* Split the draft edges into rings, each as (first edge, corners, shifts). A
+ring ends at the edge that points back to its first edge. */
+fn flat_rings(edges: &[RoofEdge]) -> Vec<(usize, Vec<V>, Vec<f64>)> {
+    let mut rings = Vec::new();
+    let mut i = 0usize;
+    while i < edges.len() {
+        let start = i;
+        let mut q: Vec<V> = Vec::new();
+        let mut shift: Vec<f64> = Vec::new();
+        loop {
+            let edge = edges[i];
+            i += 1;
+            q.push(edge.a);
+            shift.push(-edge.overhang);
+            if edge.next == start as i32 || i >= edges.len() {
+                break;
             }
         }
+        rings.push((start, q, shift));
     }
-    free(q as *mut c_void);
-    free(shift as *mut c_void);
+    rings
+}
+
+unsafe fn flat_region(draft: &Draft) -> bool {
+    let Some(&e) = draft.edges.first() else {
+        return false;
+    };
+    let holes: *mut Json = node(ARRAY);
+    let mut outline: *mut Json = null_mut::<Json>();
+    for (start, q, shift) in flat_rings(&draft.edges) {
+        let ring: *mut Json = edge_offset(&q, &shift);
+        if !normalize_outline(ring) {
+            drop(ring);
+            drop(holes);
+            drop(outline);
+            return false;
+        }
+        if start == 0 {
+            outline = ring;
+        } else {
+            push(holes, ring);
+        }
+    }
     let normal: V = perp(unit(sub(e.b, e.a)));
     let o: *mut Json = roof_data(
-        (*draft).s,
-        id((*draft).level),
+        draft.s,
+        id(draft.level),
         e.a,
         e.b,
         normal,
         (e.base
             - square_depth(
-                PlanRef::from_raw((*draft).s),
-                number((*draft).s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
+                PlanRef::from_raw(draft.s),
+                number(draft.s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
             ))
-            + number((*draft).s, c"roofThickness".as_ptr().cast_mut(), 8.75f64),
+            + number(draft.s, c"roofThickness".as_ptr().cast_mut(), 8.75f64),
         0.0f64,
         outline,
     );
@@ -1173,9 +1155,9 @@ unsafe fn flat_region(draft: *mut Draft) -> bool {
     } else {
         drop(holes);
     }
-    plane_id((*draft).out, o, (*draft).level, e, 0);
+    plane_id(draft.out, o, draft.level, e, 0);
     setbool(o, c"auto".as_ptr().cast_mut(), true);
-    push((*draft).out, o);
+    push(draft.out, o);
     return true;
 }
 
@@ -1184,7 +1166,8 @@ unsafe fn make_returns(d: *mut Draft, n: i32) {
         let mut i: i32 = 0;
         'cycle1: while i < n {
             {
-                let g: RoofEdge = *(*d).edges.offset(i as isize);
+                let edges: &[RoofEdge] = &(*d).edges;
+                let g: RoofEdge = edges[i as usize];
                 let ret: *mut Json = get(
                     get(g.wall, c"roof".as_ptr().cast_mut()),
                     c"roofReturn".as_ptr().cast_mut(),
@@ -1223,10 +1206,9 @@ unsafe fn make_returns(d: *mut Draft, n: i32) {
                     let mut j: i32 = 0;
                     'cycle2: while (j < (if (full as i32) != 0 { 1 } else { 2 })) {
                         {
-                            let close: RoofEdge = *(*d)
-                                .edges
-                                .offset(((i + (if j != 0 { 1 } else { (n - 1) })) % n) as isize);
-                            let next: RoofEdge = *(*d).edges.offset(((i + 1) % n) as isize);
+                            let close: RoofEdge =
+                                edges[((i + (if j != 0 { 1 } else { n - 1 })) % n) as usize];
+                            let next: RoofEdge = edges[((i + 1) % n) as usize];
                             if ((close.fixed as i32) != 0
                                 || close.pitch < 0.5f64
                                 || ((full as i32) != 0 && (next.fixed as i32) != 0))
@@ -1772,27 +1754,25 @@ fn roof_point_order(a: V, b: V) -> i32 {
     });
 }
 
-unsafe extern "C" fn by_seam(p: *mut c_void, q: *mut c_void) -> i32 {
-    let a: *mut Seam = p as *mut Seam;
-    let b: *mut Seam = q as *mut Seam;
-    let c: i32 = roof_point_order((*a).lo, (*b).lo);
+fn seam_order(a: &Seam, b: &Seam) -> i32 {
+    let c: i32 = roof_point_order(a.lo, b.lo);
     return if c != 0 {
         c
     } else {
-        roof_point_order((*a).hi, (*b).hi)
+        roof_point_order(a.hi, b.hi)
     };
 }
 
-unsafe extern "C" fn by_group(p: *mut c_void, q: *mut c_void) -> i32 {
-    let a: *mut Seam = p as *mut Seam;
-    let b: *mut Seam = q as *mut Seam;
-    return (*a).group - (*b).group;
+// The order of ties picks the first corner in each merged outline.
+fn sort_seams(edges: &mut [Seam]) {
+    crt_sort(edges, |a, b| seam_order(a, b).cmp(&0));
 }
 
-unsafe fn primary_plane(groups: *mut i32, mut i: i32) -> i32 {
-    while i != (*groups.offset(i as isize)) {
-        (*groups.offset(i as isize)) = *groups.offset(*groups.offset(i as isize) as isize);
-        i = *groups.offset(i as isize);
+/* Union-find root with path halving. Every entry must be a valid index. */
+fn primary_plane(groups: &mut [i32], mut i: i32) -> i32 {
+    while i != groups[i as usize] {
+        groups[i as usize] = groups[groups[i as usize] as usize];
+        i = groups[i as usize];
     }
     return i;
 }
@@ -1824,6 +1804,78 @@ fn seam_point(p: V) -> V {
     );
 }
 
+/* The outline side from `a` to `b` of plane `owner`, keyed by its rounded
+ends in a fixed order so both planes on a shared side get the same key. */
+fn seam_of(a: V, b: V, owner: i32) -> Seam {
+    let x: V = seam_point(a);
+    let y: V = seam_point(b);
+    let reverse: bool = roof_point_order(x, y) > 0;
+    Seam {
+        a: a,
+        b: b,
+        lo: if reverse { y } else { x },
+        hi: if reverse { x } else { y },
+        owner: owner,
+        group: owner,
+        reverse: reverse,
+        internal: false,
+    }
+}
+
+/* Sorted seams come in runs with equal keys. Returns the end of the run that
+starts at `i`. */
+fn seam_run_end(edges: &[Seam], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < edges.len() && seam_order(&edges[i], &edges[j]) == 0 {
+        j += 1;
+    }
+    j
+}
+
+/* Chain the outer seams of one merged group into a single simplified ring.
+None when they do not form exactly one closed loop within the limits. */
+fn merged_outline(
+    seams: &[Seam],
+    loops: &mut Boundary,
+    chain: &mut [Border],
+    points: &mut [V],
+) -> Option<usize> {
+    loops.n = 0;
+    loops.overflow = false;
+    let mut joined: bool = false;
+    for edge in seams {
+        if edge.internal {
+            joined = true;
+        } else {
+            add_edge(
+                loops,
+                Border {
+                    a: edge.a,
+                    b: edge.b,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    if !joined
+        || loops.overflow
+        || loops.n < 3
+        || loops.n > ROOF_EDGES
+        || next_loop(loops, 0, chain) != loops.n
+    {
+        return None;
+    }
+    for k in 0..loops.n as usize {
+        points[k] = chain[k].a;
+    }
+    let size: i32 = simplify(points, loops.n);
+    if size >= 3 && outline_area(&points[..size as usize]) > 0.0f64 {
+        Some(size as usize)
+    } else {
+        None
+    }
+}
+
 unsafe fn merge_slopes(out: *mut Json, start: i32) {
     let end: i32 = count(out);
     let n: i32 = end - start;
@@ -1841,264 +1893,170 @@ unsafe fn merge_slopes(out: *mut Json, start: i32) {
     if total <= 0 || total > 65536 {
         return;
     }
-    let groups: *mut i32 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>())) as *mut i32);
-    let edges: *mut Seam =
-        (resize(null_mut::<c_void>(), ((total as usize) * size_of::<Seam>())) as *mut Seam);
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*groups.offset(i as isize)) = i;
-                let ring: *mut Json = get(at(out, start + i), c"outline".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ring) {
-                        {
-                            let a: V = xy(at(ring, j));
-                            let b: V = xy(at(ring, (j + 1) % count(ring)));
-                            let x: V = seam_point(a);
-                            let y: V = seam_point(b);
-                            let reverse: bool = roof_point_order(x, y) > 0;
-                            (*edges.offset({
-                                let old = used;
-                                used += 1;
-                                old
-                            } as isize)) = Seam {
-                                a: a,
-                                b: b,
-                                lo: if (reverse as i32) != 0 { y } else { x },
-                                hi: if (reverse as i32) != 0 { x } else { y },
-                                owner: i,
-                                group: i,
-                                reverse: reverse,
-                                internal: false,
-                            };
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    let mut groups: Vec<i32> = (0..n).collect();
+    let mut edges: Vec<Seam> = Vec::with_capacity(total as usize);
+    for i in 0..n {
+        let ring: *mut Json = get(at(out, start + i), c"outline".as_ptr().cast_mut());
+        let size: i32 = count(ring);
+        for j in 0..size {
+            edges.push(seam_of(xy(at(ring, j)), xy(at(ring, (j + 1) % size)), i));
         }
     }
-    qsort(
-        edges as *mut c_void,
-        total as usize,
-        size_of::<Seam>(),
-        by_seam as *mut c_void,
-    );
+    let total: usize = edges.len();
+    sort_seams(&mut edges);
     let mut joins: i32 = 0;
     {
-        let mut i: i32 = 0;
+        let mut i: usize = 0;
         while i < total {
-            let mut j: i32 = i + 1;
-            while (j < total
-                && by_seam(
-                    edges.offset(i as isize) as *mut c_void,
-                    edges.offset(j as isize) as *mut c_void,
-                ) == 0)
-            {
-                j += 1;
-            }
-            if j - i == 2
-                && ((*edges.offset(i as isize)).reverse as i32)
-                    != ((*edges.offset((i + 1) as isize)).reverse as i32)
-            {
-                let a: i32 = (*edges.offset(i as isize)).owner;
-                let b: i32 = (*edges.offset((i + 1) as isize)).owner;
-                if a != b && (same_surface(at(out, start + a), at(out, start + b)) as i32) != 0 {
-                    let x: i32 = primary_plane(groups, a);
-                    let y: i32 = primary_plane(groups, b);
+            let j: usize = seam_run_end(&edges, i);
+            if j - i == 2 && edges[i].reverse != edges[i + 1].reverse {
+                let a: i32 = edges[i].owner;
+                let b: i32 = edges[i + 1].owner;
+                if a != b && same_surface(at(out, start + a), at(out, start + b)) {
+                    let x: i32 = primary_plane(&mut groups, a);
+                    let y: i32 = primary_plane(&mut groups, b);
                     if x != y {
                         if strcmp(id(at(out, start + x)), id(at(out, start + y))) < 0 {
-                            (*groups.offset(y as isize)) = x;
+                            groups[y as usize] = x;
                         } else {
-                            (*groups.offset(x as isize)) = y;
+                            groups[x as usize] = y;
                         }
                         joins += 1;
                     }
-                    (*edges.offset(i as isize)).internal = {
-                        let value = true;
-                        (*edges.offset((i + 1) as isize)).internal = value;
-                        value
-                    };
+                    edges[i].internal = true;
+                    edges[i + 1].internal = true;
                 }
             }
             i = j;
         }
     }
-    if joins != 0 {
-        {
-            let mut i: i32 = 0;
-            while i < total {
-                (*edges.offset(i as isize)).group =
-                    primary_plane(groups, (*edges.offset(i as isize)).owner);
-                i += 1;
+    if joins == 0 {
+        return;
+    }
+    for edge in edges.iter_mut() {
+        edge.group = primary_plane(&mut groups, edge.owner);
+    }
+    crt_sort(&mut edges, |a, b| a.group.cmp(&b.group));
+    let mut loops = Boundary::new();
+    let mut chain: Vec<Border> = vec![Border::default(); ROOF_EDGES as usize];
+    let mut points: Vec<V> = vec![V::default(); ROOF_EDGES as usize];
+    {
+        let mut i: usize = 0;
+        while i < total {
+            let group: i32 = edges[i].group;
+            let mut j: usize = i;
+            while j < total && edges[j].group == group {
+                j += 1;
             }
-        }
-        qsort(
-            edges as *mut c_void,
-            total as usize,
-            size_of::<Seam>(),
-            by_group as *mut c_void,
-        );
-        let mut loops = Boundary::new();
-        let mut chain: Vec<Border> = vec![Border::default(); ROOF_EDGES as usize];
-        let mut points: Vec<V> = vec![V::default(); ROOF_EDGES as usize];
-        {
-            let mut i: i32 = 0;
-            while i < total {
-                let group: i32 = (*edges.offset(i as isize)).group;
-                let mut j: i32 = i;
-                loops.n = 0;
-                loops.overflow = false;
-                let mut joined: bool = false;
-                while (j < total && (*edges.offset(j as isize)).group == group) {
-                    let edge: Seam = *edges.offset({
-                        let old = j;
-                        j += 1;
-                        old
-                    } as isize);
-                    if edge.internal {
-                        joined = true;
-                    } else {
-                        add_edge(
-                            &mut loops,
-                            Border {
-                                a: edge.a,
-                                b: edge.b,
-                                ..Default::default()
-                            },
-                        );
-                    }
+            if let Some(size) = merged_outline(&edges[i..j], &mut loops, &mut chain, &mut points) {
+                let ring: *mut Json = node(ARRAY);
+                for &p in &points[..size] {
+                    push(ring, point(p));
                 }
-                if (joined as i32) != 0
-                    && !loops.overflow
-                    && loops.n >= 3
-                    && loops.n <= ROOF_EDGES
-                    && next_loop(&mut loops, 0, &mut chain) == loops.n
-                {
-                    for k in 0..loops.n as usize {
-                        points[k] = chain[k].a;
-                    }
-                    let size: i32 = simplify(&mut points, loops.n);
-                    if size >= 3 && ring_area(points.as_mut_ptr(), size) > 0.0f64 {
-                        let ring: *mut Json = node(ARRAY);
-                        for k in 0..size as usize {
-                            push(ring, point(points[k]));
-                        }
-                        if normalize_outline(ring) {
-                            put(at(out, start + group), c"outline".as_ptr().cast_mut(), ring);
-                            {
-                                let mut k: i32 = i;
-                                while k < j {
-                                    if (*edges.offset(k as isize)).owner != group {
-                                        (*groups
-                                            .offset((*edges.offset(k as isize)).owner as isize)) =
-                                            -1i32;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        } else {
-                            drop(ring);
+                if normalize_outline(ring) {
+                    put(at(out, start + group), c"outline".as_ptr().cast_mut(), ring);
+                    for edge in &edges[i..j] {
+                        if edge.owner != group {
+                            groups[edge.owner as usize] = -1i32;
                         }
                     }
+                } else {
+                    drop(ring);
                 }
-                i = j;
             }
-        }
-        {
-            let mut i: i32 = n - 1;
-            while i >= 0 {
-                if ((*groups.offset(i as isize)) < 0) {
-                    remove_at(out, start + i);
-                }
-                i -= 1;
-            }
+            i = j;
         }
     }
-    free(edges as *mut c_void);
-    free(groups as *mut c_void);
+    {
+        let mut i: i32 = n - 1;
+        while i >= 0 {
+            if groups[i as usize] < 0 {
+                remove_at(out, start + i);
+            }
+            i -= 1;
+        }
+    }
 }
 
 unsafe fn generate_region(
-    d: *mut Draft,
-    ordered: *mut Border,
-    rings: *mut RegionRing,
-    nr: i32,
+    d: &mut Draft,
+    ordered: &[Border],
+    rings: &[RegionRing],
     k: i32,
     plain: bool,
 ) -> bool {
-    (*d).n = 0;
+    d.edges.clear();
     let mut moving: i32 = 0;
     let mut flat: bool = true;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < nr {
-            {
-                if j != k && (*rings.offset(j as isize)).parent != k {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let start: i32 = (*d).n;
-                if start + (*rings.offset(j as isize)).n > ROOF_EDGES {
-                    return false;
-                }
-                {
-                    let mut t: i32 = 0;
-                    while (t < (*rings.offset(j as isize)).n) {
-                        {
-                            let mut edge: RoofEdge = build_edge(
-                                *ordered.offset(((*rings.offset(j as isize)).start + t) as isize),
-                                (*d).level,
-                                (*d).s,
-                                plain,
-                            );
-                            edge.next = if t + 1 == (*rings.offset(j as isize)).n {
-                                start
-                            } else {
-                                ((*d).n + 1)
-                            };
-                            (*(*d).edges.offset({
-                                let old = (*d).n;
-                                (*d).n += 1;
-                                old
-                            } as isize)) = edge;
-                            if !edge.fixed {
-                                moving += 1;
-                                if edge.pitch > 0.01f64 || edge.change > 0.0f64 {
-                                    flat = false;
-                                }
-                            }
-                        }
-                        t += 1;
-                    }
+    for (j, ring) in rings.iter().enumerate() {
+        if j as i32 != k && ring.parent != k {
+            continue;
+        }
+        let start: i32 = d.edges.len() as i32;
+        if start + ring.n > ROOF_EDGES {
+            return false;
+        }
+        for t in 0..ring.n {
+            let mut edge: RoofEdge =
+                build_edge(ordered[(ring.start + t) as usize], d.level, d.s, plain);
+            edge.next = if t + 1 == ring.n {
+                start
+            } else {
+                d.edges.len() as i32 + 1
+            };
+            d.edges.push(edge);
+            if !edge.fixed {
+                moving += 1;
+                if edge.pitch > 0.01f64 || edge.change > 0.0f64 {
+                    flat = false;
                 }
             }
-            j += 1;
         }
     }
     if moving == 0 {
         return true;
     }
-    let first: i32 = count((*d).out);
-    let ok: bool = (if (flat as i32) != 0 {
-        (flat_region(d) as i32)
+    let first: i32 = count(d.out);
+    let ok: bool = if flat {
+        flat_region(d)
     } else {
-        (roof_skeleton((*d).edges, (*d).n, Some(make_face), d as *mut c_void) as i32)
-    }) != 0;
-    if (ok as i32) != 0 && !flat {
-        merge_slopes((*d).out, first);
+        // roof_skeleton and make_face only read the draft while this runs.
+        let edges: *mut RoofEdge = d.edges.as_ptr().cast_mut();
+        let n: i32 = d.edges.len() as i32;
+        roof_skeleton(edges, n, Some(make_face), &raw mut *d as *mut c_void)
+    };
+    if ok && !flat {
+        merge_slopes(d.out, first);
     }
-    if (ok as i32) != 0 && !flat && !plain {
-        make_returns(d, (*rings.offset(k as isize)).n);
+    if ok && !flat && !plain {
+        make_returns(d, rings[k as usize].n);
     }
     return ok;
+}
+
+/* For each hole (negative area), find the smallest outer ring that holds its
+first corner. `q` is scratch space of at least the longest ring. */
+fn nest_rings(rings: &mut [RegionRing], ordered: &[Border], q: &mut [V]) {
+    for i in 0..rings.len() {
+        if rings[i].area >= 0.0f64 {
+            continue;
+        }
+        let mut best: f64 = 1e+30f64;
+        for j in 0..rings.len() {
+            let o: RegionRing = rings[j];
+            if o.area <= 0.0f64 || o.area >= best {
+                continue;
+            }
+            let (start, n) = (o.start as usize, o.n as usize);
+            for (corner, edge) in q[..n].iter_mut().zip(&ordered[start..start + n]) {
+                *corner = edge.a;
+            }
+            if contains(&q[..n], ordered[rings[i].start as usize].a) {
+                rings[i].parent = j as i32;
+                best = o.area;
+            }
+        }
+    }
 }
 
 unsafe fn build_level_roofs(
@@ -2119,21 +2077,12 @@ unsafe fn build_level_roofs(
         return false;
     }
     let s: *mut Json = settings(p);
-    let rings: *mut RegionRing = (resize(
-        null_mut::<c_void>(),
-        (size_of::<RegionRing>() * (ROOF_EDGES as usize)),
-    ) as *mut RegionRing);
-    let ordered: *mut Border = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Border>() * (ROOF_EDGES as usize) * 2usize),
-    ) as *mut Border);
+    let mut rings: Vec<RegionRing> = Vec::new();
+    /* Every boundary edge lands in at most one ring, so this never grows past
+    BOUNDARY_LIMIT. */
+    let mut ordered: Vec<Border> = Vec::new();
     let mut buf: Vec<Border> = vec![Border::default(); ROOF_EDGES as usize];
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        (size_of::<V>() * (ROOF_EDGES as usize)),
-    ) as *mut V);
-    let mut nr: i32 = 0;
-    let mut total: i32 = 0;
+    let mut q: Vec<V> = vec![V::default(); ROOF_EDGES as usize];
     {
         let mut i: i32 = 0;
         'cycle1: while i < result.n {
@@ -2145,15 +2094,16 @@ unsafe fn build_level_roofs(
                     }
                 }
                 let mut n: i32 = next_loop(&mut result, i, &mut buf);
-                if n < 3 || nr >= ROOF_EDGES {
+                if n < 3 || rings.len() >= ROOF_EDGES as usize {
                     ok = false;
                     break 'cycle1;
                 }
                 n = clean_loop(&mut buf, n, s);
-                for j in 0..n as usize {
-                    (*q.add(j)) = buf[j].a;
+                let size: usize = n.max(0) as usize;
+                for j in 0..size {
+                    q[j] = buf[j].a;
                 }
-                let area: f64 = ring_area(q, n);
+                let area: f64 = outline_area(&q[..size]);
                 if fabs(area) < 1.0f64 {
                     {
                         i += 1;
@@ -2163,87 +2113,29 @@ unsafe fn build_level_roofs(
                 if area > 0.0f64 {
                     set_style(buf.as_mut_ptr(), n, style, s, &all);
                 }
-                (*rings.offset({
-                    let old = nr;
-                    nr += 1;
-                    old
-                } as isize)) = RegionRing {
-                    start: total,
+                rings.push(RegionRing {
+                    start: ordered.len() as i32,
                     n: n,
                     parent: -1i32,
                     area: area,
-                };
-                memcpy(
-                    ordered.offset(total as isize) as *mut c_void,
-                    buf.as_mut_ptr() as *mut c_void,
-                    ((n as usize) * size_of::<Border>()),
-                );
-                total += n;
+                });
+                ordered.extend_from_slice(&buf[..size]);
             }
             i += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < nr {
-            {
-                if (*rings.offset(i as isize)).area >= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut best: f64 = 1e+30f64;
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < nr {
-                        {
-                            let o: RegionRing = *rings.offset(j as isize);
-                            if o.area <= 0.0f64 || o.area >= best {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            {
-                                let mut k: i32 = 0;
-                                while k < o.n {
-                                    (*q.offset(k as isize)) =
-                                        (*ordered.offset((o.start + k) as isize)).a;
-                                    k += 1;
-                                }
-                            }
-                            if inside(
-                                (*ordered.offset((*rings.offset(i as isize)).start as isize)).a,
-                                q,
-                                o.n,
-                            ) {
-                                (*rings.offset(i as isize)).parent = j;
-                                best = o.area;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
+    nest_rings(&mut rings, &ordered, &mut q);
     let mut d: Draft = Draft {
         level: l,
         s: s,
         out: out,
-        edges: (resize(
-            null_mut::<c_void>(),
-            (size_of::<RoofEdge>() * (ROOF_EDGES as usize)),
-        ) as *mut RoofEdge),
-        n: 0,
+        edges: Vec::with_capacity(ROOF_EDGES as usize),
     };
     {
-        let mut i: i32 = 0;
-        'cycle6: while (i < nr && (ok as i32) != 0) {
+        let mut i: usize = 0;
+        'cycle6: while i < rings.len() && ok {
             {
-                if ((*rings.offset(i as isize)).area <= 0.0f64) {
+                if rings[i].area <= 0.0f64 {
                     {
                         i += 1;
                         continue 'cycle6;
@@ -2252,20 +2144,17 @@ unsafe fn build_level_roofs(
                 let before: i32 = count(out);
                 let mut ext: [Extension; 24] = [Extension::default(); 24];
                 let mut ne: i32 = 0;
-                let start: i32 = (*rings.offset(i as isize)).start;
-                let n: i32 = (*rings.offset(i as isize)).n;
-                memcpy(
-                    buf.as_mut_ptr() as *mut c_void,
-                    ordered.offset(start as isize) as *mut c_void,
-                    ((n as usize) * size_of::<Border>()),
-                );
-                (*rings.offset(i as isize)).n = collapse_bays(
-                    ordered.offset(start as isize),
+                let start: usize = rings[i].start as usize;
+                let n: i32 = rings[i].n;
+                let size: usize = n as usize;
+                buf[..size].copy_from_slice(&ordered[start..start + size]);
+                rings[i].n = collapse_bays(
+                    ordered[start..start + size].as_mut_ptr(),
                     n,
                     &raw mut ext as *mut Extension,
                     &raw mut ne,
                 );
-                ok = generate_region(&raw mut d, ordered, rings, nr, i, false);
+                ok = generate_region(&mut d, &ordered, &rings, i as i32, false);
                 {
                     let mut t: i32 = 0;
                     while t < ne {
@@ -2278,12 +2167,8 @@ unsafe fn build_level_roofs(
                         t += 1;
                     }
                 }
-                (*rings.offset(i as isize)).n = n;
-                memcpy(
-                    ordered.offset(start as isize) as *mut c_void,
-                    buf.as_mut_ptr() as *mut c_void,
-                    ((n as usize) * size_of::<Border>()),
-                );
+                rings[i].n = n;
+                ordered[start..start + size].copy_from_slice(&buf[..size]);
                 if !ok {
                     while count(out) > before {
                         remove_at(out, count(out) - 1);
@@ -2291,16 +2176,12 @@ unsafe fn build_level_roofs(
                     if !fallback.is_null() {
                         (*fallback) = true;
                     }
-                    ok = generate_region(&raw mut d, ordered, rings, nr, i, true);
+                    ok = generate_region(&mut d, &ordered, &rings, i as i32, true);
                 }
             }
             i += 1;
         }
     }
-    free(d.edges as *mut c_void);
-    free(q as *mut c_void);
-    free(ordered as *mut c_void);
-    free(rings as *mut c_void);
     return ok;
 }
 
@@ -2716,72 +2597,57 @@ pub unsafe extern "C" fn change_plane(
     return true;
 }
 
+/* Move the side of ring `q` nearest to `pos` onto the line through `p` along
+`d`, sliding its ends along the two neighbouring sides. False, with `q`
+possibly changed, when the result would flip, vanish or blow up. Needs at
+least three points. */
+fn slide_side(q: &mut [V], pos: V, p: V, d: V) -> bool {
+    let n = q.len();
+    let mut best: f64 = f64::INFINITY;
+    let mut k: usize = 0;
+    for i in 0..n {
+        let dx: f64 = dist(pos, closest(pos, q[i], q[(i + 1) % n]));
+        if dx < best {
+            k = i;
+            best = dx;
+        }
+    }
+    let before: f64 = outline_area(q);
+    let a: V = q[(k + n - 1) % n];
+    let b: V = q[(k + 2) % n];
+    let x: Option<V> = line_cross(a, sub(q[k], a), p, d);
+    let y: Option<V> = line_cross(b, sub(q[(k + 1) % n], b), p, d);
+    let (x, y) = match (x, y) {
+        (Some(x), Some(y)) if dist(x, y) >= 1.0f64 => (x, y),
+        _ => return false,
+    };
+    q[k] = rounded_point(x);
+    q[(k + 1) % n] = rounded_point(y);
+    let area: f64 = outline_area(q);
+    area * before > 0.0f64 && fabs(area) >= 8.0f64 && fabs(area) <= fabs(before) * 50.0f64
+}
+
 unsafe fn joined_ring(plane: *mut Json, pos: V, p: V, d: V) -> *mut Json {
     let ring: *mut Json = get(plane, c"outline".as_ptr().cast_mut());
     let n: i32 = count(ring);
     if n < 3 || n > 2048 {
         return null_mut::<Json>();
     }
-    let mut best: f64 = f64::INFINITY;
-    let mut k: i32 = 0;
-    let q: *mut V = (resize(null_mut::<c_void>(), (size_of::<V>() * (n as usize))) as *mut V);
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            (*q.offset(i as isize)) = xy(at(ring, i));
-            i += 1;
-        }
+    let mut q: Vec<V> = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        q.push(xy(at(ring, i)));
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let dx: f64 = dist(
-                    pos,
-                    closest(
-                        pos,
-                        *q.offset(i as isize),
-                        *q.offset(((i + 1) % n) as isize),
-                    ),
-                );
-                if dx < best {
-                    k = i;
-                    best = dx;
-                }
-            }
-            i += 1;
-        }
+    if !slide_side(&mut q, pos, p, d) {
+        return null_mut::<Json>();
     }
-    let before: f64 = ring_area(q, n);
-    let a: V = *q.offset((((k + n) - 1) % n) as isize);
-    let b: V = *q.offset(((k + 2) % n) as isize);
-    let x: Option<V> = line_cross(a, sub(*q.offset(k as isize), a), p, d);
-    let y: Option<V> = line_cross(b, sub(*q.offset(((k + 1) % n) as isize), b), p, d);
-    let mut result: *mut Json = null_mut::<Json>();
-    let crossed = match (x, y) {
-        (Some(x), Some(y)) if dist(x, y) >= 1.0f64 => Some((x, y)),
-        _ => None,
-    };
-    if let Some((x, y)) = crossed {
-        (*q.offset(k as isize)) = rounded_point(x);
-        (*q.offset(((k + 1) % n) as isize)) = rounded_point(y);
-        let area: f64 = ring_area(q, n);
-        if area * before > 0.0f64 && fabs(area) >= 8.0f64 && fabs(area) <= fabs(before) * 50.0f64 {
-            result = node(ARRAY);
-            {
-                let mut i: i32 = 0;
-                while i < n {
-                    push(result, point(*q.offset(i as isize)));
-                    i += 1;
-                }
-            }
-            if !normalize_outline(result) {
-                drop(result);
-                result = null_mut::<Json>();
-            }
-        }
+    let result: *mut Json = node(ARRAY);
+    for &corner in &q {
+        push(result, point(corner));
     }
-    free(q as *mut c_void);
+    if !normalize_outline(result) {
+        drop(result);
+        return null_mut::<Json>();
+    }
     return result;
 }
 
@@ -6570,14 +6436,23 @@ struct GableSpan {
     pub lo: f64,
     pub hi: f64,
 }
-unsafe extern "C" fn by_wall_offset(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut GableSpan = a as *mut GableSpan;
-    let y: *mut GableSpan = b as *mut GableSpan;
-    let order: i32 = strcmp(id((*x).wall), id((*y).wall));
-    if order != 0 {
-        return order;
+
+/// Consume consecutive openings on the same side with at most 30 inches between them.
+fn joined_openings(spans: &[GableSpan]) -> Option<(GableSpan, usize)> {
+    let (first, rest) = spans.split_first()?;
+    let mut part = *first;
+    let mut used = 1;
+    for next in rest {
+        if !(part.wall == next.wall
+            && dot(part.outside, next.outside) > 0.99
+            && (next.lo - part.hi) + 24.0 <= 30.0)
+        {
+            break;
+        }
+        part.hi = part.hi.max(next.hi);
+        used += 1;
     }
-    return ((((*x).lo > (*y).lo) as i32) - (((*x).lo < (*y).lo) as i32));
+    Some((part, used))
 }
 
 #[no_mangle]
@@ -6588,178 +6463,101 @@ pub unsafe extern "C" fn gable_openings(remove: bool) -> bool {
     let p: *mut Json = plan();
     let lines: *mut Json = get(p, c"gableLines".as_ptr().cast_mut());
     let covered: *mut Json = node(OBJECT);
-    let mut n: i32 = 0;
-    let spans: *mut GableSpan = (resize(
-        null_mut::<c_void>(),
-        (((selection_count() + 1) as usize) * size_of::<GableSpan>()),
-    ) as *mut GableSpan);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                let w: *mut Json = host(p, o);
-                if w.is_null()
-                    || find_id(get(p, c"openings".as_ptr().cast_mut()), id(o)) != o
-                    || (item_locked(o) as i32) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut normal: V = V::default();
-                if (!remove
-                    && ((flag(
-                        get(w, c"roof".as_ptr().cast_mut()),
-                        c"gable".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || length(vec(w)) < 1.0f64
-                        || !roof_edge(w, num(o, c"offset".as_ptr().cast_mut()), &raw mut normal)))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: f64 = num(o, c"offset".as_ptr().cast_mut());
-                let margin: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64 + 12.0f64;
-                (*spans.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = GableSpan {
-                    opening: o,
-                    wall: w,
-                    outside: normal,
-                    lo: x - margin,
-                    hi: x + margin,
-                };
-                setbool(covered, id(o), true);
-            }
-            i += 1;
+    let mut spans = Vec::with_capacity(selection_count().max(0) as usize);
+    for i in 0..selection_count() {
+        let o = selected_at(i);
+        let w = host(p, o);
+        if w.is_null()
+            || find_id(get(p, c"openings".as_ptr().cast_mut()), id(o)) != o
+            || item_locked(o)
+        {
+            continue;
         }
+        let mut normal = V::default();
+        let x = num(o, c"offset".as_ptr().cast_mut());
+        if !remove
+            && (flag(
+                get(w, c"roof".as_ptr().cast_mut()),
+                c"gable".as_ptr().cast_mut(),
+            ) || length(vec(w)) < 1.0
+                || !roof_edge(w, x, &raw mut normal))
+        {
+            continue;
+        }
+        let margin = num(o, c"width".as_ptr().cast_mut()) * 0.5 + 12.0;
+        spans.push(GableSpan {
+            opening: o,
+            wall: w,
+            outside: normal,
+            lo: x - margin,
+            hi: x + margin,
+        });
+        setbool(covered, id(o), true);
     }
     let mut edited: bool = false;
-    {
-        let mut j: i32 = count(lines) - 1;
-        'cycle2: while j >= 0 {
-            {
-                let g: *mut Json = at(lines, j);
-                let more: *mut Json = get(g, c"otherOpeningIds".as_ptr().cast_mut());
-                let mut hit: bool = flag(covered, text(g, c"openingId".as_ptr().cast_mut()));
-                {
-                    let mut k: i32 = 0;
-                    while k < count(more) {
-                        if flag(covered, str(at(more, k))) {
-                            hit = true;
-                        }
-                        k += 1;
-                    }
-                }
-                if !hit {
-                    {
-                        j -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                if item_locked(g) {
-                    {
-                        let mut i: i32 = 0;
-                        while i < n {
-                            if gable_covers(g, id((*spans.offset(i as isize)).opening)) {
-                                (*spans.offset(i as isize)).opening = null_mut::<Json>();
-                            }
-                            i += 1;
-                        }
-                    }
-                } else {
-                    erase(p, g);
-                    edited = true;
+    for j in (0..count(lines)).rev() {
+        let g = at(lines, j);
+        let view = PlanRef::from_raw(g);
+        let selected = PlanRef::from_raw(covered);
+        if !selected.flag(view.text(c"openingId"))
+            && !view
+                .field(c"otherOpeningIds")
+                .children()
+                .any(|v| selected.flag(v.as_text()))
+        {
+            continue;
+        }
+        if item_locked(g) {
+            for span in &mut spans {
+                if !span.opening.is_null() && gable_covers(g, id(span.opening)) {
+                    span.opening = null_mut();
                 }
             }
-            j -= 1;
+        } else {
+            erase(p, g);
+            edited = true;
         }
     }
     if !remove {
-        let mut used: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                if !(*spans.offset(i as isize)).opening.is_null() {
-                    (*spans.offset({
-                        let old = used;
-                        used += 1;
-                        old
-                    } as isize)) = *spans.offset(i as isize);
+        spans.retain(|span| !span.opening.is_null());
+        crt_sort(&mut spans, |a, b| {
+            PlanRef::from_raw(a.wall)
+                .id()
+                .cmp(PlanRef::from_raw(b.wall).id())
+                .then_with(|| a.lo.partial_cmp(&b.lo).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let mut remaining = spans.as_slice();
+        while let Some((part, used)) = joined_openings(remaining) {
+            let shift: V = mul(
+                part.outside,
+                num(part.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64,
+            );
+            let line: *mut Json = create(
+                p,
+                c"gableLines".as_ptr().cast_mut(),
+                text(part.wall, c"levelId".as_ptr().cast_mut()),
+            );
+            setstr(line, c"openingId".as_ptr().cast_mut(), id(part.opening));
+            if used > 1 {
+                let others = put(line, c"otherOpeningIds".as_ptr().cast_mut(), node(ARRAY));
+                for other in &remaining[1..used] {
+                    push(others, string_value(id(other.opening)));
                 }
-                i += 1;
             }
-        }
-        n = used;
-        qsort(
-            spans as *mut c_void,
-            n as usize,
-            size_of::<GableSpan>(),
-            by_wall_offset as *mut c_void,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                let mut part: GableSpan = *spans.offset({
-                    let old = i;
-                    i += 1;
-                    old
-                } as isize);
-                let rest: i32 = i;
-                while (i < n
-                    && part.wall == (*spans.offset(i as isize)).wall
-                    && dot(part.outside, (*spans.offset(i as isize)).outside) > 0.99f64
-                    && ((*spans.offset(i as isize)).lo - part.hi) + 24.0f64 <= 30.0f64)
-                {
-                    part.hi = fmax(part.hi, (*spans.offset(i as isize)).hi);
-                    i += 1;
-                }
-                let shift: V = mul(
-                    part.outside,
-                    num(part.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64,
-                );
-                let line: *mut Json = create(
-                    p,
-                    c"gableLines".as_ptr().cast_mut(),
-                    text(part.wall, c"levelId".as_ptr().cast_mut()),
-                );
-                setstr(line, c"openingId".as_ptr().cast_mut(), id(part.opening));
-                if i > rest {
-                    let others: *mut Json =
-                        put(line, c"otherOpeningIds".as_ptr().cast_mut(), node(ARRAY));
-                    {
-                        let mut k: i32 = rest;
-                        while k < i {
-                            push(
-                                others,
-                                string_value(id((*spans.offset(k as isize)).opening)),
-                            );
-                            k += 1;
-                        }
-                    }
-                }
-                setpt(
-                    line,
-                    c"a".as_ptr().cast_mut(),
-                    rounded_point(add(along(part.wall, part.lo), shift)),
-                );
-                setpt(
-                    line,
-                    c"b".as_ptr().cast_mut(),
-                    rounded_point(add(along(part.wall, part.hi), shift)),
-                );
-                edited = true;
-            }
+            remaining = &remaining[used..];
+            setpt(
+                line,
+                c"a".as_ptr().cast_mut(),
+                rounded_point(add(along(part.wall, part.lo), shift)),
+            );
+            setpt(
+                line,
+                c"b".as_ptr().cast_mut(),
+                rounded_point(add(along(part.wall, part.hi), shift)),
+            );
+            edited = true;
         }
     }
-    free(spans as *mut c_void);
     drop(covered);
     return edited;
 }
@@ -7095,18 +6893,19 @@ pub unsafe extern "C" fn roof_option(s: *mut Json, r: *mut Json, key: *mut i8) -
     );
 }
 
-unsafe extern "C" fn roof_line_order(lhs: *mut c_void, rhs: *mut c_void) -> i32 {
-    let a: *mut RoofLine = lhs as *mut RoofLine;
-    let b: *mut RoofLine = rhs as *mut RoofLine;
-    let dx: f64 = fmin((*a).a.x, (*a).b.x) - fmin((*b).a.x, (*b).b.x);
-    if fabs(dx) > 0.0f64 {
-        return if dx < 0.0f64 { (-1i32) } else { 1 };
+fn line_position(a: &RoofLine, b: &RoofLine) -> std::cmp::Ordering {
+    let dx = a.a.x.min(a.b.x) - b.a.x.min(b.b.x);
+    let dy = a.a.y.min(a.b.y) - b.a.y.min(b.b.y);
+    for delta in [dx, dy] {
+        if delta.abs() > 0.0 {
+            return if delta < 0.0 {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
     }
-    let dy: f64 = fmin((*a).a.y, (*a).b.y) - fmin((*b).a.y, (*b).b.y);
-    if fabs(dy) > 0.0f64 {
-        return if dy < 0.0f64 { (-1i32) } else { 1 };
-    }
-    return strcmp(id((*a).plane), id((*b).plane));
+    std::cmp::Ordering::Equal
 }
 
 unsafe fn partnered(a: RoofLine, b: RoofLine) -> bool {
@@ -7244,175 +7043,87 @@ fn miter_dir(a: V, b: V) -> V {
     };
 }
 
-unsafe fn connect_gutters(edges: *mut RoofLine, n: i32, low: f64) {
-    let chain: *mut i32 = (resize(
-        null_mut::<c_void>(),
-        (size_of::<i32>() * ((2 * n + 1) as usize)),
-    ) as *mut i32);
-    let used: *mut bool = (calloc(n as usize, size_of::<bool>()) as *mut bool);
-    if used.is_null() {
-        free(chain as *mut c_void);
-        return;
+/* Link gutter edges end to end, set the mitre at each joint and place the
+downspouts. Edges whose eave sits above `low` lose their gutter. */
+fn connect_gutters(edges: &mut [RoofLine], low: f64) {
+    let n = edges.len();
+    let mut chain: Vec<usize> = vec![0; 2 * n + 1];
+    let mut used: Vec<bool> = vec![false; n];
+    for e in edges.iter_mut() {
+        e.ma = e.out;
+        e.mb = e.out;
+        if fmin(e.ha, e.hb) > low {
+            e.gutter = false;
+        }
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let e: *mut RoofLine = edges.offset(i as isize);
-                (*e).ma = {
-                    let value = (*e).out;
-                    (*e).mb = value;
-                    value
+    for i in 0..n {
+        if !edges[i].gutter || used[i] {
+            continue;
+        }
+        used[i] = true;
+        let mut start: usize = n;
+        let mut end: usize = n;
+        chain[start] = i;
+        for k in 0..2 {
+            loop {
+                let cur: RoofLine = edges[chain[if k != 0 { start } else { end }]];
+                let found = (0..n).find(|&j| {
+                    let c: &RoofLine = &edges[j];
+                    c.gutter
+                        && !used[j]
+                        && (if k != 0 {
+                            dist(c.b, cur.a)
+                        } else {
+                            dist(c.a, cur.b)
+                        }) < 0.5f64
+                        && fabs((c.ha + c.hb) - cur.ha - cur.hb) < 1.0f64
+                });
+                let Some(j) = found else {
+                    break;
                 };
-                if fmin((*e).ha, (*e).hb) > low {
-                    (*e).gutter = false;
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                if !(*edges.offset(i as isize)).gutter || (*used.offset(i as isize) as i32) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                (*used.offset(i as isize)) = true;
-                let mut start: i32 = n;
-                let mut end: i32 = n;
-                (*chain.offset(start as isize)) = i;
-                {
-                    let mut k: i32 = 0;
-                    while k < 2 {
-                        {
-                            'cycle4: loop {
-                                let cur: RoofLine = *edges.offset(
-                                    *chain.offset((if k != 0 { start } else { end }) as isize)
-                                        as isize,
-                                );
-                                let mut match_: i32 = -1i32;
-                                {
-                                    let mut j: i32 = 0;
-                                    'cycle5: while j < n {
-                                        {
-                                            let c: RoofLine = *edges.offset(j as isize);
-                                            if !c.gutter || (*used.offset(j as isize) as i32) != 0 {
-                                                {
-                                                    j += 1;
-                                                    continue 'cycle5;
-                                                }
-                                            }
-                                            if (if k != 0 {
-                                                dist(c.b, cur.a)
-                                            } else {
-                                                dist(c.a, cur.b)
-                                            }) < 0.5f64
-                                                && fabs((c.ha + c.hb) - cur.ha - cur.hb) < 1.0f64
-                                            {
-                                                match_ = j;
-                                                break 'cycle5;
-                                            }
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                                if match_ < 0 {
-                                    break 'cycle4;
-                                }
-                                (*used.offset(match_ as isize)) = true;
-                                if k != 0 {
-                                    (*chain.offset({
-                                        start -= 1;
-                                        start
-                                    }
-                                        as isize)) = match_;
-                                } else {
-                                    (*chain.offset({
-                                        end += 1;
-                                        end
-                                    }
-                                        as isize)) = match_;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                let closed: bool = (end - start >= 2
-                    && dist(
-                        (*edges.offset(*chain.offset(start as isize) as isize)).a,
-                        (*edges.offset(*chain.offset(end as isize) as isize)).b,
-                    ) < 0.5f64);
-                let mut corners: i32 = 0;
-                {
-                    let mut j: i32 = start;
-                    'cycle6: while j <= end {
-                        {
-                            let a: *mut RoofLine = edges.offset(*chain.offset(j as isize) as isize);
-                            let b: *mut RoofLine = edges.offset(
-                                *chain.offset((if j == end { start } else { (j + 1) }) as isize)
-                                    as isize,
-                            );
-                            if j == end && !closed {
-                                break 'cycle6;
-                            }
-                            (*a).mb = {
-                                let value = miter_dir((*a).out, (*b).out);
-                                (*b).ma = value;
-                                value
-                            };
-                            if cross((*a).out, (*b).out) > 0.5f64 {
-                                corners += 1;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if !closed {
-                    (*edges.offset(*chain.offset(start as isize) as isize)).down_a = {
-                        let value = true;
-                        (*edges.offset(*chain.offset(end as isize) as isize)).down_b = value;
-                        value
-                    };
+                used[j] = true;
+                if k != 0 {
+                    start -= 1;
+                    chain[start] = j;
                 } else {
-                    let step: i32 = (corners + 3) / 4;
-                    let mut index: i32 = 0;
-                    {
-                        let mut j: i32 = start;
-                        while j <= end {
-                            {
-                                let a: *mut RoofLine =
-                                    edges.offset(*chain.offset(j as isize) as isize);
-                                let b: *mut RoofLine = edges.offset(
-                                    *chain.offset((if j == end { start } else { (j + 1) }) as isize)
-                                        as isize,
-                                );
-                                if cross((*a).out, (*b).out) > 0.5f64
-                                    && step != 0
-                                    && ({
-                                        let old = index;
-                                        index += 1;
-                                        old
-                                    } % step)
-                                        == 0
-                                {
-                                    (*a).down_b = true;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
+                    end += 1;
+                    chain[end] = j;
                 }
             }
-            i += 1;
+        }
+        let closed: bool =
+            end - start >= 2 && dist(edges[chain[start]].a, edges[chain[end]].b) < 0.5f64;
+        let after = |j: usize| chain[if j == end { start } else { j + 1 }];
+        let mut corners: i32 = 0;
+        for j in start..=end {
+            if j == end && !closed {
+                break;
+            }
+            let (a, b) = (chain[j], after(j));
+            let value: V = miter_dir(edges[a].out, edges[b].out);
+            edges[b].ma = value;
+            edges[a].mb = value;
+            if cross(edges[a].out, edges[b].out) > 0.5f64 {
+                corners += 1;
+            }
+        }
+        if !closed {
+            edges[chain[end]].down_b = true;
+            edges[chain[start]].down_a = true;
+        } else {
+            let step: i32 = (corners + 3) / 4;
+            let mut index: i32 = 0;
+            for j in start..=end {
+                let (a, b) = (chain[j], after(j));
+                if cross(edges[a].out, edges[b].out) > 0.5f64 && step != 0 {
+                    if index % step == 0 {
+                        edges[a].down_b = true;
+                    }
+                    index += 1;
+                }
+            }
         }
     }
-    free(chain as *mut c_void);
-    free(used as *mut c_void);
 }
 
 #[no_mangle]
@@ -7423,7 +7134,7 @@ pub unsafe extern "C" fn roof_lines(
 ) -> i32 {
     let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
     let s: *mut Json = settings(p);
-    let mut n: i32 = 0;
+    let mut n = 0usize;
     let mut cap: i32 = 0;
     (*out) = null_mut::<RoofLine>();
     {
@@ -7455,169 +7166,125 @@ pub unsafe extern "C" fn roof_lines(
     if lines.is_null() {
         return 0;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                let ring: *mut Json = get(o, c"outline".as_ptr().cast_mut());
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) || count(ring) < 3 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut area: f64 = 0.0f64;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ring) {
-                        area += cross(xy(at(ring, j)), xy(at(ring, (j + 1) % count(ring))));
-                        j += 1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < count(ring) {
-                        {
-                            let mut a: V = xy(at(ring, j));
-                            let mut b: V = xy(at(ring, (j + 1) % count(ring)));
-                            if dist(a, b) < 0.01f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if area < 0.0f64 {
-                                let swap: V = a;
-                                a = b;
-                                b = swap;
-                            }
-                            let h: f64 = roof_z(o, a);
-                            let z: f64 = roof_z(o, b);
-                            (*lines.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = RoofLine {
-                                a: a,
-                                b: b,
-                                out: perp(unit(sub(a, b))),
-                                ha: h,
-                                hb: z,
-                                span: hypot(dist(a, b), h - z),
-                                plane: o,
-                                ..Default::default()
-                            };
-                        }
-                        j += 1;
-                    }
-                }
+    // SAFETY: the allocation holds cap zero-initialized RoofLine values.
+    // Only this function accesses them until the pointer is handed to the caller.
+    let buffer = std::slice::from_raw_parts_mut(lines, cap as usize);
+    for i in 0..count(planes) {
+        let o = at(planes, i);
+        let ring = get(o, c"outline".as_ptr().cast_mut());
+        let size = count(ring);
+        if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) || size < 3 {
+            continue;
+        }
+        let edge = |j| (xy(at(ring, j)), xy(at(ring, (j + 1) % size)));
+        let mut area = 0.0;
+        for j in 0..size {
+            let (a, b) = edge(j);
+            area += cross(a, b);
+        }
+        for j in 0..size {
+            let (mut a, mut b) = edge(j);
+            if dist(a, b) < 0.01 {
+                continue;
             }
-            i += 1;
+            if area < 0.0 {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let h = roof_z(o, a);
+            let z = roof_z(o, b);
+            buffer[n] = RoofLine {
+                a,
+                b,
+                out: perp(unit(sub(a, b))),
+                ha: h,
+                hb: z,
+                span: hypot(dist(a, b), h - z),
+                plane: o,
+                ..Default::default()
+            };
+            n += 1;
         }
     }
-    qsort(
-        lines as *mut c_void,
-        n as usize,
-        size_of::<RoofLine>(),
-        roof_line_order as *mut c_void,
-    );
-    let mut written: i32 = 0;
-    let mut lowest: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < n {
-            {
-                let mut a: RoofLine = *lines.offset(i as isize);
-                if a.plane.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                {
-                    let mut j: i32 = i + 1;
-                    'cycle6: while j < n {
-                        {
-                            let b: RoofLine = *lines.offset(j as isize);
-                            if fmin(b.a.x, b.b.x) > fmax(a.a.x, a.b.x) + 0.05f64 {
-                                break 'cycle6;
-                            }
-                            if b.plane.is_null() || !partnered(a, b) {
-                                {
-                                    j += 1;
-                                    continue 'cycle6;
-                                }
-                            }
-                            a.other = b.plane;
-                            (*lines.offset(j as isize)).plane = null_mut::<Json>();
-                            break 'cycle6;
-                        }
-                        j += 1;
-                    }
-                }
-                let rise: f64 = (-dot(pt(a.plane, c"up".as_ptr().cast_mut()), a.out))
-                    * num(a.plane, c"pitch".as_ptr().cast_mut())
-                    * 0.5f64;
-                let flat: bool = fabs(a.ha - a.hb) < 0.25f64;
-                if !a.other.is_null() {
-                    let other: f64 = dot(pt(a.other, c"up".as_ptr().cast_mut()), a.out)
-                        * num(a.other, c"pitch".as_ptr().cast_mut())
-                        * 0.5f64;
-                    if rise < (-0.01f64) && other < (-0.01f64) {
-                        a.kind = if (flat as i32) != 0 {
-                            EDGE_RIDGE
-                        } else {
-                            EDGE_HIP
-                        };
-                    } else if rise > 0.01f64 && other > 0.01f64 {
-                        a.kind = EDGE_VALLEY;
-                    } else {
-                        a.kind = EDGE_BREAK;
-                    }
+    let edges = &mut buffer[..n];
+    crt_sort(edges, |a, b| {
+        line_position(a, b).then_with(|| {
+            PlanRef::from_raw(a.plane)
+                .id()
+                .cmp(PlanRef::from_raw(b.plane).id())
+        })
+    });
+    let mut written = 0usize;
+    let mut lowest = f64::INFINITY;
+    for i in 0..n {
+        let mut a = edges[i];
+        if a.plane.is_null() {
+            continue;
+        }
+        for b in &mut edges[i + 1..] {
+            if b.a.x.min(b.b.x) > a.a.x.max(a.b.x) + 0.05 {
+                break;
+            }
+            if !b.plane.is_null() && partnered(a, *b) {
+                a.other = b.plane;
+                b.plane = null_mut();
+                break;
+            }
+        }
+        let rise: f64 = (-dot(pt(a.plane, c"up".as_ptr().cast_mut()), a.out))
+            * num(a.plane, c"pitch".as_ptr().cast_mut())
+            * 0.5f64;
+        let flat: bool = fabs(a.ha - a.hb) < 0.25f64;
+        if !a.other.is_null() {
+            let other: f64 = dot(pt(a.other, c"up".as_ptr().cast_mut()), a.out)
+                * num(a.other, c"pitch".as_ptr().cast_mut())
+                * 0.5f64;
+            if rise < (-0.01f64) && other < (-0.01f64) {
+                a.kind = if (flat as i32) != 0 {
+                    EDGE_RIDGE
                 } else {
-                    a.kind = if !flat {
-                        EDGE_RAKE
-                    } else {
-                        (if num(a.plane, c"pitch".as_ptr().cast_mut()) < 0.01f64 || rise > 0.01f64 {
-                            EDGE_EAVE
-                        } else {
-                            EDGE_TOP
-                        })
-                    };
-                    wall_at_line(p, level, &raw mut a);
-                    if a.kind != EDGE_WALL && (on_another(a, planes) as i32) != 0 {
-                        a.kind = EDGE_VALLEY;
-                    }
-                    if a.kind == EDGE_EAVE
-                        && a.span > 0.5f64
-                        && num(a.plane, c"pitch".as_ptr().cast_mut()) >= 1.0f64
-                        && get(a.plane, c"dormerId".as_ptr().cast_mut()).is_null()
-                        && (roof_option(s, a.plane, c"gutters".as_ptr().cast_mut()) as i32) != 0
-                        && (get(a.plane, c"returnOf".as_ptr().cast_mut()).is_null()
-                            || (flag(
-                                get(a.plane, c"options".as_ptr().cast_mut()),
-                                c"gutters".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0)
-                    {
-                        a.gutter = true;
-                        lowest = fmin(lowest, fmin(a.ha, a.hb));
-                    }
-                }
-                (*lines.offset({
-                    let old = written;
-                    written += 1;
-                    old
-                } as isize)) = a;
+                    EDGE_HIP
+                };
+            } else if rise > 0.01f64 && other > 0.01f64 {
+                a.kind = EDGE_VALLEY;
+            } else {
+                a.kind = EDGE_BREAK;
             }
-            i += 1;
+        } else {
+            a.kind = if !flat {
+                EDGE_RAKE
+            } else {
+                (if num(a.plane, c"pitch".as_ptr().cast_mut()) < 0.01f64 || rise > 0.01f64 {
+                    EDGE_EAVE
+                } else {
+                    EDGE_TOP
+                })
+            };
+            wall_at_line(p, level, &raw mut a);
+            if a.kind != EDGE_WALL && (on_another(a, planes) as i32) != 0 {
+                a.kind = EDGE_VALLEY;
+            }
+            if a.kind == EDGE_EAVE
+                && a.span > 0.5f64
+                && num(a.plane, c"pitch".as_ptr().cast_mut()) >= 1.0f64
+                && get(a.plane, c"dormerId".as_ptr().cast_mut()).is_null()
+                && (roof_option(s, a.plane, c"gutters".as_ptr().cast_mut()) as i32) != 0
+                && (get(a.plane, c"returnOf".as_ptr().cast_mut()).is_null()
+                    || (flag(
+                        get(a.plane, c"options".as_ptr().cast_mut()),
+                        c"gutters".as_ptr().cast_mut(),
+                    ) as i32)
+                        != 0)
+            {
+                a.gutter = true;
+                lowest = fmin(lowest, fmin(a.ha, a.hb));
+            }
         }
+        edges[written] = a;
+        written += 1;
     }
-    if (fpclassify(2, 1, -1i32, -2i32, 0, lowest as f64) <= 0) {
+    if lowest.is_finite() {
         connect_gutters(
-            lines,
-            written,
+            &mut edges[..written],
             fmax(
                 lowest + 12.0f64,
                 num(level, c"elevation".as_ptr().cast_mut())
@@ -7628,7 +7295,7 @@ pub unsafe extern "C" fn roof_lines(
         );
     }
     (*out) = lines;
-    return written;
+    return written as i32;
 }
 
 #[no_mangle]
@@ -7779,5 +7446,492 @@ mod tests {
         assert_eq!(n, 4);
         assert_eq!((ring[0].a.x, ring[0].b.x), (0.0, 10.0));
         assert_eq!((ring[3].a.y, ring[3].b.y), (10.0, 0.0));
+    }
+
+    /* Repeatable pseudo-random numbers in 0..1. */
+    struct Dice(u64);
+
+    impl Dice {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            ((self.next() * n as f64) as usize).min(n.saturating_sub(1))
+        }
+    }
+
+    // Fingerprints of the original roof calculations, including the ordering and
+    // exact floating point values from the fixed input sequences below.
+    fn record(state: &mut u64, value: u64) {
+        *state = (*state ^ value).wrapping_mul(0x100000001b3);
+    }
+
+    fn bits(p: V) -> (u64, u64) {
+        (p.x.to_bits(), p.y.to_bits())
+    }
+
+    fn points(list: &[(f64, f64)]) -> Vec<V> {
+        list.iter().map(|&(x, y)| v(x, y)).collect()
+    }
+
+    fn tricky_rings() -> Vec<Vec<V>> {
+        vec![
+            /* Square, L shape, and a thin sliver. */
+            points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
+            points(&[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 8.0),
+                (8.0, 8.0),
+                (8.0, 20.0),
+                (0.0, 20.0),
+            ]),
+            points(&[(0.0, 0.0), (100.0, 0.0), (100.0, 0.002), (0.0, 0.002)]),
+            /* A repeated corner, a straight-through corner and a spike. */
+            points(&[
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+            ]),
+            points(&[
+                (0.0, 0.0),
+                (5.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+            ]),
+            points(&[(0.0, 0.0), (10.0, 0.0), (5.0, 0.0), (5.0, 10.0)]),
+            /* Nearly parallel sides, which push the crossing far away. */
+            points(&[
+                (0.0, 0.0),
+                (1000.0, 0.0),
+                (2000.0, 0.000001),
+                (1000.0, 50.0),
+            ]),
+            /* Too few points to be a ring. */
+            points(&[(3.0, 4.0)]),
+            points(&[(0.0, 0.0), (10.0, 0.0)]),
+            Vec::new(),
+        ]
+    }
+
+    #[test]
+    fn offset_ring_grows_a_square() {
+        let q = points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        let got: Vec<(f64, f64)> = offset_ring(&q, &[-2.0; 4])
+            .iter()
+            .map(|p| (p.x, p.y))
+            .collect();
+        assert_eq!(
+            got,
+            [(-2.0, -2.0), (12.0, -2.0), (12.0, 12.0), (-2.0, 12.0)]
+        );
+        /* Only the bottom side moves. */
+        let got: Vec<(f64, f64)> = offset_ring(&q, &[-3.0, 0.0, 0.0, 0.0])
+            .iter()
+            .map(|p| (p.x, p.y))
+            .collect();
+        assert_eq!(got, [(0.0, -3.0), (10.0, -3.0), (10.0, 10.0), (0.0, 10.0)]);
+        assert!(offset_ring(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn offset_ring_matches_original_output() {
+        let mut stamp = 0xcbf29ce484222325;
+        let mut dice = Dice(7);
+        let mut rings = tricky_rings();
+        for _ in 0..200 {
+            let n = 3 + dice.below(9);
+            rings.push(
+                (0..n)
+                    .map(|_| {
+                        /* Snap to a coarse grid so repeats and straight runs turn up. */
+                        v(
+                            (dice.next() * 12.0).floor() * 5.0,
+                            (dice.next() * 12.0).floor() * 5.0,
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        for q in rings {
+            let shift: Vec<f64> = q
+                .iter()
+                .map(|_| match dice.below(4) {
+                    0 => 0.0,
+                    1 => -12.0,
+                    _ => dice.next() * 40.0 - 30.0,
+                })
+                .collect();
+            let new = offset_ring(&q, &shift);
+            for v in &new {
+                record(&mut stamp, v.x.to_bits());
+                record(&mut stamp, v.y.to_bits());
+            }
+        }
+        assert_eq!(stamp, 0x3a4f8b35c4711065);
+    }
+
+    fn eave(a: (f64, f64), b: (f64, f64), overhang: f64, fixed: bool) -> RoofEdge {
+        RoofEdge {
+            a: v(a.0, a.1),
+            b: v(b.0, b.1),
+            overhang,
+            fixed,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn face_shifts_use_eave_and_fixed_edges() {
+        /* Square house: sloped front eave, fixed (gable) right side. */
+        let edges = [
+            eave((0.0, 0.0), (10.0, 0.0), 2.0, false),
+            eave((10.0, 0.0), (10.0, 10.0), 1.5, true),
+            eave((10.0, 10.0), (0.0, 10.0), 2.0, false),
+            eave((0.0, 10.0), (0.0, 0.0), 0.0, true),
+        ];
+        let face = RoofFace {
+            normal: v(0.0, 1.0),
+            pitch: 6.0,
+            offset: 0.0,
+            start: 0.0,
+            edge: 0,
+            stage: 0,
+        };
+        let q = points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 5.0)]);
+        let shift = face_shifts(&face, &edges[0], &q, &edges);
+        /* Eave out by 2, gable side out by 1.5, ridge and the zero-overhang side stay. */
+        assert_eq!(shift, [-2.0, -1.5, 0.0, 0.0]);
+        let ring = offset_ring(&q, &shift);
+        let got: Vec<(f64, f64)> = ring.iter().map(|p| (p.x, p.y)).collect();
+        assert_eq!(got, [(0.0, -2.0), (11.5, -2.0), (11.5, 5.0), (0.0, 5.0)]);
+        /* An upper stage ignores the eave rule. */
+        let upper = RoofFace { stage: 1, ..face };
+        assert_eq!(
+            face_shifts(&upper, &edges[0], &q, &edges),
+            [0.0, -1.5, 0.0, 0.0]
+        );
+        assert!(face_shifts(&face, &edges[0], &[], &edges).is_empty());
+    }
+
+    #[test]
+    fn face_shifts_match_original_output() {
+        let mut stamp = 0xcbf29ce484222325;
+        let mut dice = Dice(11);
+        for round in 0..300 {
+            let count = 3 + dice.below(6);
+            let grid = |dice: &mut Dice| (dice.next() * 8.0).floor() * 5.0;
+            let edges: Vec<RoofEdge> = (0..count)
+                .map(|_| {
+                    let a = (grid(&mut dice), grid(&mut dice));
+                    let b = (grid(&mut dice), grid(&mut dice));
+                    eave(a, b, dice.next() * 4.0 - 1.0, dice.below(2) == 0)
+                })
+                .collect();
+            let e = edges[dice.below(count)];
+            let along = unit(sub(e.b, e.a));
+            let face = RoofFace {
+                normal: perp(along),
+                pitch: 6.0,
+                offset: dot(e.a, perp(along)),
+                start: 0.0,
+                edge: 0,
+                stage: (round % 3 == 0) as i32,
+            };
+            /* Mix face corners on edge lines with stray ones. */
+            let n = 3 + dice.below(6);
+            let q: Vec<V> = (0..n)
+                .map(|_| {
+                    let t = edges[dice.below(count)];
+                    match dice.below(3) {
+                        0 => t.a,
+                        1 => t.b,
+                        _ => v(grid(&mut dice), grid(&mut dice)),
+                    }
+                })
+                .collect();
+            let new = face_shifts(&face, &e, &q, &edges);
+            for v in &new {
+                record(&mut stamp, v.to_bits());
+            }
+        }
+        assert_eq!(stamp, 0xd07ca3d9e9ab204d);
+    }
+
+    #[test]
+    fn flat_rings_split_outline_and_holes() {
+        let mut edges = Vec::new();
+        for (base, size) in [(0, 4), (4, 3)] {
+            for t in 0..size {
+                let mut e = eave((t as f64, base as f64), (0.0, 0.0), 1.0 + t as f64, false);
+                e.next = if t + 1 == size { base } else { base + t + 1 };
+                edges.push(e);
+            }
+        }
+        let rings = flat_rings(&edges);
+        assert_eq!(rings.len(), 2);
+        assert_eq!((rings[0].0, rings[0].1.len()), (0, 4));
+        assert_eq!((rings[1].0, rings[1].1.len()), (4, 3));
+        assert_eq!(rings[0].2, [-1.0, -2.0, -3.0, -4.0]);
+        assert_eq!((rings[1].1[2].x, rings[1].1[2].y), (2.0, 4.0));
+        /* A ring that never closes runs to the end instead of off it. */
+        edges[6].next = 99;
+        assert_eq!(flat_rings(&edges)[1].1.len(), 3);
+        assert!(flat_rings(&[]).is_empty());
+    }
+
+    #[test]
+    fn primary_plane_finds_roots_and_shortens_paths() {
+        let mut groups = vec![0, 0, 1, 2, 4];
+        assert_eq!(primary_plane(&mut groups, 3), 0);
+        assert_eq!(primary_plane(&mut groups, 4), 4);
+        assert_eq!(groups, [0, 0, 1, 1, 4]);
+    }
+
+    fn square_seams(x0: f64, owner: i32) -> Vec<Seam> {
+        let p = [(x0, 0.0), (x0 + 10.0, 0.0), (x0 + 10.0, 10.0), (x0, 10.0)];
+        (0..4)
+            .map(|i| {
+                let (a, b) = (p[i], p[(i + 1) % 4]);
+                seam_of(v(a.0, a.1), v(b.0, b.1), owner)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shared_sides_sort_together_and_merge() {
+        /* Two squares side by side; the second is off by less than the seam grid. */
+        let mut edges = square_seams(0.0, 0);
+        edges.extend(square_seams(10.001, 1));
+        sort_seams(&mut edges);
+        let mut shared = 0;
+        let mut i = 0;
+        while i < edges.len() {
+            let j = seam_run_end(&edges, i);
+            if j - i == 2 {
+                assert_ne!(edges[i].reverse, edges[i + 1].reverse);
+                assert_ne!(edges[i].owner, edges[i + 1].owner);
+                edges[i].internal = true;
+                edges[i + 1].internal = true;
+                shared += 1;
+            } else {
+                assert_eq!(j - i, 1);
+            }
+            i = j;
+        }
+        assert_eq!(shared, 1);
+        for edge in edges.iter_mut() {
+            edge.group = 0;
+        }
+        crt_sort(&mut edges, |a, b| a.group.cmp(&b.group));
+        let mut loops = Boundary::new();
+        let mut chain = vec![Border::default(); ROOF_EDGES as usize];
+        let mut ring = vec![V::default(); ROOF_EDGES as usize];
+        let size = merged_outline(&edges, &mut loops, &mut chain, &mut ring).unwrap();
+        /* The two straight-through corners on the shared side are gone. */
+        assert_eq!(size, 4);
+        assert!((outline_area(&ring[..size]) - 200.0).abs() < 0.05);
+
+        /* Nothing shared: no merge. A gap in the outline: no merge either. */
+        let apart = square_seams(0.0, 0);
+        assert!(merged_outline(&apart, &mut loops, &mut chain, &mut ring).is_none());
+        let open: Vec<Seam> = edges
+            .iter()
+            .filter(|e| e.internal || e.a.y != 0.0 || e.b.y != 0.0)
+            .copied()
+            .collect();
+        assert!(merged_outline(&open, &mut loops, &mut chain, &mut ring).is_none());
+    }
+
+    #[test]
+    fn nest_rings_picks_smallest_holder() {
+        let mut ordered = Vec::new();
+        let mut rings = Vec::new();
+        let mut add = |lo: f64, hi: f64, hole: bool| {
+            let mut p = vec![(lo, lo), (hi, lo), (hi, hi), (lo, hi)];
+            if hole {
+                p.reverse();
+            }
+            rings.push(RegionRing {
+                start: ordered.len() as i32,
+                n: 4,
+                parent: -1,
+                area: (hi - lo) * (hi - lo) * if hole { -1.0 } else { 1.0 },
+            });
+            for i in 0..4 {
+                ordered.push(border(p[i], p[(i + 1) % 4], false));
+            }
+        };
+        add(0.0, 100.0, false);
+        add(40.0, 60.0, true);
+        add(30.0, 70.0, false);
+        add(200.0, 210.0, true);
+        let mut q = vec![V::default(); ROOF_EDGES as usize];
+        nest_rings(&mut rings, &ordered, &mut q);
+        let parents: Vec<i32> = rings.iter().map(|r| r.parent).collect();
+        assert_eq!(parents, [-1, 2, -1, -1]);
+    }
+
+    #[test]
+    fn slide_side_moves_nearest_side_only() {
+        let square = points(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]);
+        let mut q = square.clone();
+        /* Pull the right side out to x = 15. */
+        assert!(slide_side(&mut q, v(11.0, 5.0), v(15.0, 0.0), v(0.0, 1.0)));
+        let got: Vec<(f64, f64)> = q.iter().map(|p| (p.x, p.y)).collect();
+        assert_eq!(got, [(0.0, 0.0), (15.0, 0.0), (15.0, 10.0), (0.0, 10.0)]);
+        /* A skewed target line still follows the neighbouring sides. */
+        let mut q = square.clone();
+        assert!(slide_side(&mut q, v(11.0, 5.0), v(12.0, 0.0), v(1.0, 5.0)));
+        assert_eq!((q[1].x, q[1].y, q[2].x, q[2].y), (12.0, 0.0, 14.0, 10.0));
+        /* Parallel to the neighbours, past the far side, or far too big. */
+        let mut q = square.clone();
+        assert!(!slide_side(&mut q, v(11.0, 5.0), v(15.0, 0.0), v(1.0, 0.0)));
+        let mut q = square.clone();
+        assert!(!slide_side(&mut q, v(11.0, 5.0), v(-5.0, 0.0), v(0.0, 1.0)));
+        let mut q = square.clone();
+        assert!(!slide_side(
+            &mut q,
+            v(11.0, 5.0),
+            v(900.0, 0.0),
+            v(0.0, 1.0)
+        ));
+        /* On a triangle both ends slide toward the opposite corner. */
+        let mut q = points(&[(0.0, 0.0), (20.0, 0.0), (10.0, 10.0)]);
+        assert!(slide_side(&mut q, v(10.0, -1.0), v(0.0, 4.0), v(1.0, 0.0)));
+        assert_eq!((q[0].x, q[0].y, q[1].x, q[1].y), (4.0, 4.0, 16.0, 4.0));
+    }
+
+    fn gutter(a: (f64, f64), b: (f64, f64), height: f64) -> RoofLine {
+        let (a, b) = (v(a.0, a.1), v(b.0, b.1));
+        // SAFETY: RoofLine is plain numbers, flags and nullable pointers.
+        let mut line: RoofLine = unsafe { std::mem::zeroed() };
+        line.a = a;
+        line.b = b;
+        line.out = mul(perp(unit(sub(b, a))), -1.0);
+        line.ha = height;
+        line.hb = height;
+        line.gutter = true;
+        line
+    }
+
+    fn loop_of(p: &[(f64, f64)], height: f64) -> Vec<RoofLine> {
+        (0..p.len())
+            .map(|i| gutter(p[i], p[(i + 1) % p.len()], height))
+            .collect()
+    }
+
+    #[test]
+    fn gutters_mitre_corners_and_place_downspouts() {
+        let p = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let mut lines = loop_of(&p, 100.0);
+        connect_gutters(&mut lines, 112.0);
+        for (i, line) in lines.iter().enumerate() {
+            /* Each end points along the corner bisector, away from the house. */
+            let before = lines[(i + 3) % 4].out;
+            let after = lines[(i + 1) % 4].out;
+            assert_eq!(bits(line.ma), bits(add(before, line.out)));
+            assert_eq!(bits(line.mb), bits(add(line.out, after)));
+            assert!(line.gutter && line.down_b && !line.down_a);
+        }
+
+        /* An open run gets a downspout at each free end and square end cuts. */
+        let mut open = loop_of(&p, 100.0);
+        open.remove(3);
+        open.swap(0, 2);
+        connect_gutters(&mut open, 112.0);
+        assert!(open[2].down_a && !open[2].down_b);
+        assert!(open[0].down_b && !open[0].down_a);
+        assert!(!open[1].down_a && !open[1].down_b);
+        assert_eq!(bits(open[2].ma), bits(open[2].out));
+        assert_eq!(bits(open[0].mb), bits(open[0].out));
+
+        /* Eaves above the limit lose their gutter and do not join the run. */
+        let mut mixed = loop_of(&p, 100.0);
+        mixed[1].ha = 300.0;
+        mixed[1].hb = 300.0;
+        connect_gutters(&mut mixed, 112.0);
+        assert!(!mixed[1].gutter && !mixed[1].down_a && !mixed[1].down_b);
+        assert!(mixed[2].down_a && mixed[0].down_b);
+        connect_gutters(&mut [], 0.0);
+    }
+
+    #[test]
+    fn gutters_match_original_output() {
+        let mut stamp = 0xcbf29ce484222325;
+        let mut dice = Dice(23);
+        for _ in 0..200 {
+            let mut lines: Vec<RoofLine> = Vec::new();
+            for _ in 0..1 + dice.below(4) {
+                /* Rectangles and L shapes at a few shared heights and spots. */
+                let x = (dice.below(3) * 30) as f64;
+                let y = (dice.below(2) * 30) as f64;
+                let w = 10.0 + (dice.below(3) * 10) as f64;
+                let height = 100.0 + (dice.below(3) as f64) * 0.4;
+                let mut p = vec![(x, y), (x + w, y), (x + w, y + 20.0), (x, y + 20.0)];
+                if dice.below(2) == 0 {
+                    p.splice(
+                        2..3,
+                        [(x + w, y + 8.0), (x + 5.0, y + 8.0), (x + 5.0, y + 20.0)],
+                    );
+                }
+                if dice.below(3) == 0 {
+                    p.reverse();
+                }
+                lines.extend(loop_of(&p, height));
+            }
+            for line in lines.iter_mut() {
+                match dice.below(8) {
+                    0 => line.gutter = false,
+                    1 => line.ha = 200.0,
+                    2 => line.hb += 0.7,
+                    _ => {}
+                }
+            }
+            for i in (1..lines.len()).rev() {
+                lines.swap(i, dice.below(i + 1));
+            }
+            lines.truncate(lines.len() - dice.below(3).min(lines.len() - 1));
+            connect_gutters(&mut lines, 150.0);
+            for line in &lines {
+                for value in [line.ma.x, line.ma.y, line.mb.x, line.mb.y] {
+                    record(&mut stamp, value.to_bits());
+                }
+                for flag in [line.gutter, line.down_a, line.down_b] {
+                    record(&mut stamp, flag as u64);
+                }
+            }
+        }
+        assert_eq!(stamp, 0x4512ee3ec1ab7fc4);
+    }
+
+    #[test]
+    fn joined_gables_use_the_farthest_end_and_keep_opposite_sides_separate() {
+        let span = |lo, hi, side| GableSpan {
+            wall: null_mut(),
+            opening: null_mut(),
+            outside: v(0.0, side),
+            lo,
+            hi,
+        };
+        let spans = [
+            span(0.0, 36.0, 1.0),
+            span(2.0, 33.0, 1.0),
+            span(42.0, 75.0, 1.0),
+            span(55.0, 80.0, -1.0),
+            span(86.1, 110.0, -1.0),
+        ];
+        let (joined, n) = joined_openings(&spans).unwrap();
+        assert_eq!((n, joined.lo, joined.hi), (3, 0.0, 75.0));
+        assert_eq!(joined_openings(&spans[n..]).unwrap().1, 1);
+        assert!(joined_openings(&[]).is_none());
     }
 }

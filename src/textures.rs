@@ -725,287 +725,299 @@ pub unsafe extern "C" fn decode_picture(
     return ok;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct PictureTile {
-    pub key: u64,
-    pub age: u64,
-    pub u: V,
-    pub v: V,
-    pub mono: bool,
-    pub width: i32,
-    pub height: i32,
-    pub bitmap: *mut c_void,
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+struct TileKey {
+    hash: u64,
+    u: V,
+    axis: V,
+    mono: bool,
 }
-const TILE_BYTES: i32 = 33554432;
-static mut tiles: [PictureTile; 32] = unsafe { [zeroed::<PictureTile>(); 32] };
-static mut picture_age: u64 = 0;
-static mut tile_total: usize = 0;
-unsafe fn release_tile(tile: *mut PictureTile) {
-    if !(*tile).bitmap.is_null() {
-        DeleteObject((*tile).bitmap);
+
+impl TileKey {
+    fn matches(self, other: Self) -> bool {
+        self.hash == other.hash
+            && self.mono == other.mono
+            && dist(self.u, other.u) < 1e-8
+            && dist(self.axis, other.axis) < 1e-8
     }
-    tile_total -= ((*tile).width as usize) * ((*tile).height as usize) * 4usize;
-    (*tile) = PictureTile::default();
+    fn dimensions(self, w: usize, h: usize) -> (usize, usize) {
+        let width = fabs(self.u.x) + fabs(self.axis.x);
+        let height = fabs(self.u.y) + fabs(self.axis.y);
+        let density = fmin(
+            2048. / fmax(width, height),
+            fmax(w as f64 / length(self.u), h as f64 / length(self.axis)),
+        );
+        let pixels = |size: f64| clamp(round(size * density), 1., 2048.) as usize;
+        (pixels(width), pixels(height))
+    }
+}
+
+struct PictureTile {
+    key: TileKey,
+    width: i32,
+    height: i32,
+    bitmap: *mut c_void,
+}
+
+impl Drop for PictureTile {
+    fn drop(&mut self) {
+        if !self.bitmap.is_null() {
+            // SAFETY: the tile owns its bitmap. Each draw keeps a reference
+            // until the bitmap is deselected from its device context.
+            unsafe {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
+
+// GDI objects stay on the drawing thread. Never hold a cache borrow during
+// decoding or drawing, since a Windows callback can reenter the editor.
+thread_local! {
+    static TILES: std::cell::RefCell<Vec<Rc<PictureTile>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn clear_plan_pictures() {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[PictureTile; 32]>() / size_of::<PictureTile>()) as i32)) {
-            release_tile((&raw mut tiles as *mut PictureTile).offset(i as isize));
-            i += 1;
-        }
-    }
-    picture_age = 0u64;
+pub extern "C" fn clear_plan_pictures() {
+    TILES.with_borrow_mut(Vec::clear);
 }
 
-unsafe fn tile_slot(bytes: usize) -> *mut PictureTile {
-    loop {
-        let mut empty: *mut PictureTile = null_mut::<PictureTile>();
-        let mut oldest: *mut PictureTile = null_mut::<PictureTile>();
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[PictureTile; 32]>() / size_of::<PictureTile>()) as i32)) {
-                {
-                    let t: *mut PictureTile =
-                        (&raw mut tiles as *mut PictureTile).offset(i as isize);
-                    if (*t).age == 0 {
-                        empty = t;
-                    } else if oldest.is_null() || (*t).age < (*oldest).age {
-                        oldest = t;
-                    }
-                }
-                i += 1;
-            }
-        }
-        if (!empty.is_null() && bytes + tile_total <= (TILE_BYTES as usize)) {
-            return empty;
-        }
-        if oldest.is_null() {
-            return null_mut::<PictureTile>();
-        }
-        release_tile(oldest);
-    }
+fn reserve_tile(tiles: &mut Vec<Rc<PictureTile>>, bytes: usize) {
+    let mut total = bytes;
+    tiles.truncate(31);
+    let keep = tiles
+        .iter()
+        .take_while(|tile| {
+            total += tile.width as usize * tile.height as usize * 4;
+            total <= 32 * 1024 * 1024
+        })
+        .count();
+    tiles.truncate(keep);
 }
 
-unsafe fn picture_color(
-    dst: *mut u8,
-    source: *mut u8,
-    w: i32,
-    h: i32,
-    mut x: f64,
-    mut y: f64,
-    mono: bool,
-) {
-    if x < 0.0f64 || x >= 1.0f64 || y < 0.0f64 || y >= 1.0f64 {
-        memset(dst as *mut c_void, 0, 4usize);
-        return;
-    }
-    x = clamp(x * (w as f64) - 0.5f64, 0.0f64, (w - 1) as f64);
-    y = clamp(y * (h as f64) - 0.5f64, 0.0f64, (h - 1) as f64);
-    let ix: i32 = x as i32;
-    let iy: i32 = y as i32;
-    let dx: i32 = if ix + 1 < w { 4 } else { 0 };
-    let dy: i32 = if iy + 1 < h { (w * 4) } else { 0 };
-    let mut p: *mut u8 = source.offset((4 * (iy * w + ix)) as isize);
-    x -= ix as f64;
-    y -= iy as f64;
-    {
-        let mut k: i32 = 0;
-        while k < 4 {
-            {
-                let top: f64 = ((*p.offset(0isize) as i32) as f64)
-                    + x * (((*p.offset(dx as isize) as i32) - (*p.offset(0isize) as i32)) as f64);
-                let bottom: f64 = ((*p.offset(dy as isize) as i32) as f64)
-                    + x * (((*p.offset((dy + dx) as isize) as i32)
-                        - (*p.offset(dy as isize) as i32)) as f64);
-                (*dst.offset(k as isize)) = (top + y * (bottom - top) + 0.5f64) as u8;
-            }
-            {
-                k += 1;
-                p = p.add(1)
-            };
+fn cache_tile(tile: PictureTile) -> Rc<PictureTile> {
+    let tile = Rc::new(tile);
+    TILES.with_borrow_mut(|tiles| {
+        reserve_tile(tiles, tile.width as usize * tile.height as usize * 4);
+        tiles.insert(0, tile.clone());
+    });
+    tile
+}
+
+struct Picture<'a> {
+    pixels: &'a [[u8; 4]],
+    w: usize,
+    h: usize,
+}
+
+impl Picture<'_> {
+    fn color(&self, x: f64, y: f64, mono: bool) -> [u8; 4] {
+        if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+            return [0; 4];
         }
-    }
-    if mono {
-        (*dst.offset(0isize)) = {
-            let value = {
-                let value = ((29 * (*dst.offset(0isize) as i32)
-                    + 150 * (*dst.offset(1isize) as i32)
-                    + 77 * (*dst.offset(2isize) as i32)
-                    + 128)
-                    >> 8) as u8;
-                (*dst.offset(2isize)) = value;
-                value
-            };
-            (*dst.offset(1isize)) = value;
-            value
+        let x = clamp(x * self.w as f64 - 0.5, 0., (self.w - 1) as f64);
+        let y = clamp(y * self.h as f64 - 0.5, 0., (self.h - 1) as f64);
+        let (ix, iy) = (x as usize, y as usize);
+        let (dx, dy) = (
+            usize::from(ix + 1 < self.w),
+            if iy + 1 < self.h { self.w } else { 0 },
+        );
+        let i = iy * self.w + ix;
+        let row = |j: usize, k: usize| {
+            interpolate(
+                self.pixels[j][k] as f64,
+                self.pixels[j + dx][k] as f64,
+                x - ix as f64,
+            )
         };
+        let mut pixel = std::array::from_fn(|k| {
+            (interpolate(row(i, k), row(i + dy, k), y - iy as f64) + 0.5) as u8
+        });
+        if mono {
+            let [b, g, r, _] = pixel.map(u32::from);
+            pixel[..3].fill(((29 * b + 150 * g + 77 * r + 128) >> 8) as u8);
+        }
+        pixel
+    }
+
+    fn render(
+        &self,
+        key: TileKey,
+        tw: usize,
+        th: usize,
+        out: &mut [std::mem::MaybeUninit<[u8; 4]>],
+    ) {
+        let TileKey { u, axis, mono, .. } = key;
+        if !mono
+            && tw == self.w
+            && th == self.h
+            && u.x > 0.
+            && axis.y > 0.
+            && fabs(u.y) + fabs(axis.x) < 1e-12
+        {
+            for (target, &source) in out.iter_mut().zip(self.pixels) {
+                target.write(source);
+            }
+            return;
+        }
+        let det = cross(u, axis);
+        let x0 = fmin(u.x, 0.) + fmin(axis.x, 0.);
+        let y0 = fmin(u.y, 0.) + fmin(axis.y, 0.);
+        let width = fabs(u.x) + fabs(axis.x);
+        let height = fabs(u.y) + fabs(axis.y);
+        for (i, row) in out.chunks_exact_mut(tw).enumerate() {
+            let mut p = v(
+                x0 + 0.5 * width / tw as f64,
+                y0 + (i as f64 + 0.5) * height / th as f64,
+            );
+            for pixel in row {
+                pixel.write(self.color(cross(p, axis) / det, cross(u, p) / det, mono));
+                p.x += width / tw as f64;
+            }
+        }
     }
 }
 
-unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> *mut PictureTile {
-    let key: u64 = json_stamp(0u64, get(picture, c"dataUrl".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[PictureTile; 32]>() / size_of::<PictureTile>()) as i32)) {
-            {
-                let t: *mut PictureTile = (&raw mut tiles as *mut PictureTile).offset(i as isize);
-                if ((*t).age != 0
-                    && (*t).key == key
-                    && ((*t).mono as i32) == (mono as i32)
-                    && dist(u, (*t).u) < 1e-08f64
-                    && dist(axis, (*t).v) < 1e-08f64)
-                {
-                    (*t).age = {
-                        picture_age += 1;
-                        picture_age
-                    };
-                    return t;
-                }
+fn premultiply(pixels: &mut [[u8; 4]]) {
+    for [b, g, r, a] in pixels {
+        if *a != 255 {
+            for c in [b, g, r] {
+                *c = ((u32::from(*c) * u32::from(*a) + 127) / 255) as u8;
             }
-            i += 1;
         }
     }
-    let mut pixels: *mut u32 = null_mut::<u32>();
-    let mut w: i32 = 0;
-    let mut h: i32 = 0;
-    if !decode_picture(picture, 2048, &raw mut pixels, &raw mut w, &raw mut h) {
-        let bad: *mut PictureTile = tile_slot(0usize);
-        if !bad.is_null() {
-            (*bad) = PictureTile {
-                key: key,
-                age: {
-                    picture_age += 1;
-                    picture_age
-                },
-                u: u,
-                v: axis,
-                mono: mono,
-                ..Default::default()
-            };
-        }
-        return null_mut::<PictureTile>();
+}
+
+unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> Option<Rc<PictureTile>> {
+    let key = TileKey {
+        hash: json_stamp(0, get(picture, c"dataUrl".as_ptr().cast_mut())),
+        u,
+        axis,
+        mono,
+    };
+    if let Some(found) = TILES.with_borrow_mut(|tiles| {
+        let i = tiles.iter().position(|t| t.key.matches(key))?;
+        tiles[..=i].rotate_right(1);
+        Some(tiles[0].clone())
+    }) {
+        return Some(found);
     }
-    let width: f64 = fabs(u.x) + fabs(axis.x);
-    let height: f64 = fabs(u.y) + fabs(axis.y);
-    let density: f64 = fmin(
-        2048.0f64 / fmax(width, height),
-        fmax((w as f64) / length(u), (h as f64) / length(axis)),
-    );
-    let tw: i32 = clamp(round(width * density), 1.0f64, 2048.0f64) as i32;
-    let th: i32 = clamp(round(height * density), 1.0f64, 2048.0f64) as i32;
-    let bytes: usize = (tw as usize) * (th as usize) * 4usize;
-    let tile: *mut PictureTile = tile_slot(bytes);
-    let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
+    let mut pixels = null_mut();
+    let (mut w, mut h) = (0, 0);
+    if !decode_picture(picture, 2048, &mut pixels, &mut w, &mut h) {
+        cache_tile(PictureTile {
+            key,
+            width: 0,
+            height: 0,
+            bitmap: null_mut(),
+        });
+        return None;
+    }
+    let (tw, th) = key.dimensions(w as usize, h as usize);
+    TILES.with_borrow_mut(|tiles| reserve_tile(tiles, tw * th * 4));
+    let mut info = tagBITMAPINFO::default();
     info.bmiHeader = tagBITMAPINFOHEADER {
-        biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
-        biWidth: tw,
-        biHeight: -th,
-        biPlanes: 1u16,
-        biBitCount: 32u16,
+        biSize: size_of::<tagBITMAPINFOHEADER>() as u32,
+        biWidth: tw as i32,
+        biHeight: -(th as i32),
+        biPlanes: 1,
+        biBitCount: 32,
         ..Default::default()
     };
-    let mut dst: *mut c_void = null_mut::<c_void>();
-    let bitmap: *mut c_void = if !tile.is_null() {
-        CreateDIBSection(
-            null_mut::<c_void>(),
-            &raw mut info,
-            0u32,
-            &raw mut dst,
-            null_mut::<c_void>(),
-            0u32,
-        )
-    } else {
-        null_mut::<c_void>()
+    let mut dst = null_mut();
+    let bitmap = CreateDIBSection(null_mut(), &mut info, 0, &mut dst, null_mut(), 0);
+    let tile = PictureTile {
+        key,
+        width: tw as i32,
+        height: th as i32,
+        bitmap,
     };
-    if bitmap.is_null() {
-        free(pixels as *mut c_void);
-        return null_mut::<PictureTile>();
+    if bitmap.is_null() || dst.is_null() {
+        free(pixels.cast());
+        return None;
     }
-    let raw: *mut u8 = pixels as *mut u8;
-    {
-        let mut i: i32 = 0;
-        while i < w * h {
-            {
-                let p: *mut u8 = raw.offset((4 * i) as isize);
-                if ((*p.offset(3isize) as i32) < 255) {
-                    {
-                        let mut j: i32 = 0;
-                        while j < 3 {
-                            (*p.offset(j as isize)) = (((*p.offset(j as isize) as i32)
-                                * (*p.offset(3isize) as i32)
-                                + 127)
-                                / 255) as u8;
-                            j += 1;
-                        }
-                    }
-                }
+    // SAFETY: decode_picture owns w*h initialized BGRA pixels and the new
+    // top-down 32-bit DIB has exactly tw*th writable pixels, with no padding.
+    let source = std::slice::from_raw_parts_mut(pixels.cast::<[u8; 4]>(), w as usize * h as usize);
+    premultiply(source);
+    let image = Picture {
+        pixels: source,
+        w: w as usize,
+        h: h as usize,
+    };
+    image.render(
+        key,
+        tw,
+        th,
+        std::slice::from_raw_parts_mut(dst.cast(), tw * th),
+    );
+    free(pixels.cast());
+    Some(cache_tile(tile))
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+    #[test]
+    fn alpha_and_bilinear_sampling() {
+        let mut cells = [
+            [255, 0, 0, 128],
+            [0, 0, 255, 255],
+            [20, 20, 20, 0],
+            [15, 25, 5, 255],
+        ];
+        premultiply(&mut cells);
+        let picture = Picture {
+            pixels: &cells,
+            w: 2,
+            h: 2,
+        };
+        assert_eq!(picture.color(0., 0., false), [128, 0, 0, 128]);
+        assert_eq!(picture.color(0.5, 0.25, false), [64, 0, 128, 192]);
+        assert_eq!(picture.color(0.25, 0.75, false), [0; 4]);
+        assert_eq!(picture.color(0.75, 0., true), [77, 77, 77, 255]);
+        assert_eq!(picture.color(1., 0., false), [0; 4]);
+    }
+    #[test]
+    fn cache_obeys_both_limits() {
+        let key = TileKey {
+            hash: 0,
+            u: v(1., 0.),
+            axis: v(0., 1.),
+            mono: false,
+        };
+        let entry = |width| {
+            Rc::new(PictureTile {
+                key,
+                width,
+                height: 2048,
+                bitmap: null_mut(),
+            })
+        };
+        let mut entries = vec![entry(2048); 2];
+        let active = entries[1].clone();
+        reserve_tile(&mut entries, 4);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(active.width, 2048);
+        let mut errors = vec![entry(0); 32];
+        reserve_tile(&mut errors, 0);
+        assert_eq!(errors.len(), 31);
+    }
+    #[test]
+    fn distances_match_signed_remainder() {
+        for period in [0.05, 0.5, 1., 2.75, 66., std::f64::consts::PI / 6.] {
+            for i in -5000..5000 {
+                let x = i as f64 / 17.;
+                // SAFETY: the CRT takes two values and a nonzero period.
+                assert_eq!(
+                    distance_to_line(x, period),
+                    unsafe { remainder(x, period) }.abs()
+                );
             }
-            i += 1;
         }
     }
-    if !mono
-        && tw == w
-        && th == h
-        && u.x > 0.0f64
-        && axis.y > 0.0f64
-        && fabs(u.y) + fabs(axis.x) < 1e-12f64
-    {
-        memcpy(dst, pixels as *mut c_void, bytes);
-    } else {
-        let det: f64 = cross(u, axis);
-        let x0: f64 = fmin(u.x, 0.0f64) + fmin(axis.x, 0.0f64);
-        let y0: f64 = fmin(u.y, 0.0f64) + fmin(axis.y, 0.0f64);
-        {
-            let mut i: i32 = 0;
-            while i < th {
-                {
-                    let mut p: V = v(
-                        x0 + (0.5f64 * width) / (tw as f64),
-                        y0 + (((i as f64) + 0.5f64) * height) / (th as f64),
-                    );
-                    {
-                        let mut j: i32 = 0;
-                        while j < tw {
-                            picture_color(
-                                (dst as *mut u8).offset((4 * (i * tw + j)) as isize),
-                                raw,
-                                w,
-                                h,
-                                cross(p, axis) / det,
-                                cross(u, p) / det,
-                                mono,
-                            );
-                            {
-                                j += 1;
-                                p.x += width / (tw as f64)
-                            };
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    free(pixels as *mut c_void);
-    tile_total += bytes;
-    (*tile) = PictureTile {
-        key: key,
-        age: {
-            picture_age += 1;
-            picture_age
-        },
-        u: u,
-        v: axis,
-        mono: mono,
-        width: tw,
-        height: th,
-        bitmap: bitmap,
-    };
-    return tile;
 }
 
 #[no_mangle]
@@ -1042,18 +1054,15 @@ pub unsafe extern "C" fn draw_plan_picture(
     if GetObjectType(dc) != 12u32 && RectVisible(dc, &raw mut rect) == 0 {
         return true;
     }
-    let tile: *mut PictureTile = picture_tile(
-        picture,
-        mul(u, 1.0f64 / span),
-        mul(axis, 1.0f64 / span),
-        mono,
-    );
-    if tile.is_null() || (*tile).bitmap.is_null() {
+    let Some(tile) = picture_tile(picture, mul(u, 1. / span), mul(axis, 1. / span), mono) else {
+        return false;
+    };
+    if tile.bitmap.is_null() {
         return false;
     }
     let src: *mut c_void = CreateCompatibleDC(null_mut::<c_void>());
     let old: *mut c_void = if !src.is_null() {
-        SelectObject(src, (*tile).bitmap)
+        SelectObject(src, tile.bitmap)
     } else {
         null_mut::<c_void>()
     };
@@ -1067,8 +1076,8 @@ pub unsafe extern "C" fn draw_plan_picture(
             src,
             0,
             0,
-            (*tile).width,
-            (*tile).height,
+            tile.width,
+            tile.height,
             _BLENDFUNCTION {
                 BlendOp: 0u8,
                 BlendFlags: 0u8,
@@ -1096,8 +1105,9 @@ fn modulus(x: f64, period: f64) -> f64 {
     return frac(x / period) * period;
 }
 
-unsafe fn distance_to_line(x: f64, period: f64) -> f64 {
-    return fabs(remainder(x, period));
+fn distance_to_line(x: f64, period: f64) -> f64 {
+    let d = (x % period).abs();
+    d.min(period - d)
 }
 
 unsafe fn texture_units(params: *mut Json, key: *mut i8, fallback: i32) -> i32 {
@@ -1450,100 +1460,68 @@ pub extern "C" fn herringbone(x: f64, y: f64, mut rows: i32, ratio: i32) -> Plan
     return Plank::default();
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Pattern {
-    pub type_: *mut i8,
-    pub tile: V,
-    pub w: f64,
-    pub h: f64,
-    pub shift: f64,
-    pub ratio: i32,
-}
-unsafe fn pattern_info(pat: *mut Json) -> Pattern {
-    let type_: *mut i8 = text(pat, c"type".as_ptr().cast_mut());
-    let w: f64 = clamp(
-        number(pat, c"width".as_ptr().cast_mut(), 12.0f64),
-        0.05f64,
-        10000.0f64,
-    );
-    let h: f64 = clamp(
-        number(pat, c"height".as_ptr().cast_mut(), 12.0f64),
-        0.05f64,
-        10000.0f64,
-    );
-    let mut a: Pattern = Pattern {
-        type_: type_,
-        tile: V { x: w, y: h },
-        w: w,
-        h: h,
-        shift: number(pat, c"rowOffset".as_ptr().cast_mut(), 0.5f64),
-        ratio: clamp(round(w / h), 1.0f64, 12.0f64) as i32,
-    };
-    if strcmp(type_, c"lines".as_ptr().cast_mut()) == 0
-        || strcmp(type_, c"crosshatch".as_ptr().cast_mut()) == 0
-        || strcmp(type_, c"siding".as_ptr().cast_mut()) == 0
-    {
-        a.tile.y = w;
-    } else if strcmp(type_, c"brick".as_ptr().cast_mut()) == 0
-        || strcmp(type_, c"grid-offset".as_ptr().cast_mut()) == 0
-    {
-        a.tile.y = h * 2.0f64;
-    } else if strcmp(type_, c"shingles".as_ptr().cast_mut()) == 0 {
-        a.tile.y = h * 3.0f64;
-    } else if strcmp(type_, c"grid-step".as_ptr().cast_mut()) == 0 {
-        let shift: f64 = frac(number(pat, c"rowOffset".as_ptr().cast_mut(), 0.25f64));
-        let n: f64 = if shift < 1e-06f64 {
-            1.0f64
-        } else {
-            clamp(round(1.0f64 / shift), 1.0f64, 24.0f64)
-        };
-        a.tile.y = h * n;
-        a.shift = 1.0f64 / n;
-    } else if strcmp(type_, c"herringbone".as_ptr().cast_mut()) == 0 {
-        a.tile.x = {
-            let value = (a.ratio as f64) * h * sqrt(2.0f64);
-            a.tile.y = value;
-            value
-        };
-    } else if strcmp(type_, c"stone".as_ptr().cast_mut()) == 0 {
-        a.tile.x = {
-            let value = 4.0f64 * w;
-            a.tile.y = value;
-            value
-        };
-    } else if strcmp(type_, c"concrete".as_ptr().cast_mut()) == 0 {
-        a.tile.x = {
-            let value = 8.0f64 * w;
-            a.tile.y = value;
-            value
-        };
-    } else if strcmp(type_, c"sand".as_ptr().cast_mut()) == 0 {
-        a.tile.x = {
-            let value = 6.0f64 * w;
-            a.tile.y = value;
-            value
-        };
-    }
-    return a;
+#[derive(Copy, Clone)]
+struct Pattern<'a> {
+    kind: &'a [u8],
+    tile: V,
+    w: f64,
+    h: f64,
+    shift: f64,
+    ratio: i32,
 }
 
-unsafe fn line_distance(a: Pattern, pos: V) -> f64 {
-    let type_: *mut i8 = a.type_;
+fn pattern_info(pat: PlanRef<'_>) -> Pattern<'_> {
+    let kind = pat.text(c"type").to_bytes();
+    let w = clamp(pat.number(c"width", 12.), 0.05, 10000.);
+    let h = clamp(pat.number(c"height", 12.), 0.05, 10000.);
+    let mut shift = pat.number(c"rowOffset", 0.5);
+    let ratio = clamp(round(w / h), 1., 12.) as i32;
+    let square = |side| v(side, side);
+    let tile = match kind {
+        b"lines" | b"crosshatch" | b"siding" => square(w),
+        b"brick" | b"grid-offset" => v(w, h * 2.),
+        b"shingles" => v(w, h * 3.),
+        b"grid-step" => {
+            let step = frac(pat.number(c"rowOffset", 0.25));
+            let n = if step < 1e-6 {
+                1.
+            } else {
+                clamp(round(1. / step), 1., 24.)
+            };
+            shift = 1. / n;
+            v(w, h * n)
+        }
+        b"herringbone" => square(ratio as f64 * h * sqrt(2.)),
+        b"stone" => square(4. * w),
+        b"concrete" => square(8. * w),
+        b"sand" => square(6. * w),
+        _ => v(w, h),
+    };
+    Pattern {
+        kind,
+        tile,
+        w,
+        h,
+        shift,
+        ratio,
+    }
+}
+
+fn line_distance(a: Pattern<'_>, pos: V) -> f64 {
     let mut x: f64 = pos.x;
     let y: f64 = pos.y;
     let w: f64 = a.w;
     let h: f64 = a.h;
-    if strcmp(type_, c"none".as_ptr().cast_mut()) == 0 {
+    if a.kind == b"none" {
         return f64::INFINITY;
     }
-    if strcmp(type_, c"lines".as_ptr().cast_mut()) == 0 {
+    if a.kind == b"lines" {
         return distance_to_line(y, w);
     }
-    if strcmp(type_, c"crosshatch".as_ptr().cast_mut()) == 0 {
+    if a.kind == b"crosshatch" {
         return fmin(distance_to_line(x - y, w), distance_to_line(x + y, w)) / sqrt(2.0f64);
     }
-    if strcmp(type_, c"siding".as_ptr().cast_mut()) == 0 {
+    if a.kind == b"siding" {
         return fmin(
             distance_to_line(y, w),
             fabs(modulus(y, w) - fmin(0.75f64, w * 0.12f64)),
@@ -1551,16 +1529,14 @@ unsafe fn line_distance(a: Pattern, pos: V) -> f64 {
     }
     let u: f64 = frac(x / a.tile.x);
     let t: f64 = frac(y / a.tile.y);
-    if strcmp(type_, c"herringbone".as_ptr().cast_mut()) == 0 {
+    if a.kind == b"herringbone" {
         return herringbone(u, t, a.ratio, a.ratio).edge * a.tile.x;
     }
-    if strcmp(type_, c"stone".as_ptr().cast_mut()) == 0 {
+    if a.kind == b"stone" {
         return sample_cells(u, t, 4, 4, 23u32, 0.9f64).edge * w;
     }
-    if strcmp(type_, c"sand".as_ptr().cast_mut()) == 0
-        || strcmp(type_, c"concrete".as_ptr().cast_mut()) == 0
-    {
-        let sand: bool = strcmp(type_, c"sand".as_ptr().cast_mut()) == 0;
+    if a.kind == b"sand" || a.kind == b"concrete" {
+        let sand: bool = a.kind == b"sand";
         let n: i32 = if (sand as i32) != 0 { 12 } else { 8 };
         let c: Cell = sample_cells(
             u,
@@ -1601,15 +1577,13 @@ unsafe fn line_distance(a: Pattern, pos: V) -> f64 {
         return best * scale;
     }
     let row: f64 = floor((t * a.tile.y) / h + 1e-12f64);
-    if strcmp(type_, c"brick".as_ptr().cast_mut()) == 0 {
+    if a.kind == b"brick" {
         x -= row * 0.5f64 * w;
     }
-    if strcmp(type_, c"grid-offset".as_ptr().cast_mut()) == 0
-        || strcmp(type_, c"grid-step".as_ptr().cast_mut()) == 0
-    {
+    if a.kind == b"grid-offset" || a.kind == b"grid-step" {
         x -= row * a.shift * w;
     }
-    if strcmp(type_, c"shingles".as_ptr().cast_mut()) == 0 {
+    if a.kind == b"shingles" {
         x -= (row * w) / 3.0f64;
     }
     return fmin(distance_to_line(x, w), distance_to_line(y, h));
@@ -1617,7 +1591,7 @@ unsafe fn line_distance(a: Pattern, pos: V) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn pattern_distance(pat: *mut Json, pos: V) -> f64 {
-    return line_distance(pattern_info(pat), pos);
+    return line_distance(pattern_info(PlanRef::from_raw(pat)), pos);
 }
 
 fn interpolate(a: f64, b: f64, t: f64) -> f64 {
@@ -1667,76 +1641,61 @@ fn scale_color(c: u32, scale: f64) -> u32 {
             << 16));
 }
 
-const ARTWORK: i32 = 0;
-const AREA_RUG: i32 = 1;
-const FLAMES: i32 = 2;
-const WIRE_MESH: i32 = 3;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Generator {
-    pub kind: i32,
-    pub seed: u32,
-    pub base: u32,
-    pub style: *mut i8,
-    pub core: bool,
+#[derive(Clone, Copy)]
+enum Motif {
+    Artwork,
+    Rug,
+    Flame,
+    Mesh,
 }
-unsafe fn generator_init(m: *mut Json, g: *mut Generator) -> bool {
-    const IDS: [*mut i8; 4] = [
-        c"furn-art".as_ptr().cast_mut(),
-        c"furn-rug".as_ptr().cast_mut(),
-        c"fx-flame".as_ptr().cast_mut(),
-        c"chain-link".as_ptr().cast_mut(),
-    ];
-    let mut k: i32 = 0;
-    while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)
-        && !is(m, c"texture".as_ptr().cast_mut(), IDS[k as usize]))
-    {
-        k += 1;
-    }
-    if (k >= ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-        return false;
-    }
-    let a: *mut Json = get(m, c"textureParams".as_ptr().cast_mut());
-    (*g).kind = k;
-    (*g).style = text(a, c"style".as_ptr().cast_mut());
-    (*g).core = flag(a, c"core".as_ptr().cast_mut());
-    (*g).seed = (clamp(
-        num(a, c"seed".as_ptr().cast_mut()),
-        -2147483647i32 as f64,
-        2147483647.0f64,
-    ) as i32) as u32;
-    (*g).base = color(
-        text(m, c"color".as_ptr().cast_mut()),
-        color(text(a, c"color".as_ptr().cast_mut()), 14140594u32),
-    );
-    return true;
+struct Generator<'a> {
+    kind: Motif,
+    seed: u32,
+    base: u32,
+    style: &'a [u8],
+    core: bool,
 }
 
-unsafe fn next_sample(seed: *mut u64) -> f64 {
-    (*seed) = ((*seed) * 16807u64) % 2147483647u64;
-    return (*seed as f64) / 2147483647.0f64;
+fn generator(m: PlanRef<'_>) -> Option<Generator<'_>> {
+    let kind = match m.text(c"texture").to_bytes() {
+        b"furn-art" => Motif::Artwork,
+        b"furn-rug" => Motif::Rug,
+        b"fx-flame" => Motif::Flame,
+        b"chain-link" => Motif::Mesh,
+        _ => return None,
+    };
+    let params = m.field(c"textureParams");
+    let base = parse_color(m.text(c"color").to_bytes(), true)
+        .or_else(|| parse_color(params.text(c"color").to_bytes(), true))
+        .unwrap_or(14140594);
+    Some(Generator {
+        kind,
+        base,
+        style: params.text(c"style").to_bytes(),
+        seed: clamp(params.num(c"seed"), -2147483647., 2147483647.) as i32 as u32,
+        core: params.flag(c"core"),
+    })
 }
 
-unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
-    let mut seed: u64 = (if (*g).seed != 0 { (*g).seed } else { 7u32 }) as u64;
-    if strcmp((*g).style, c"landscape".as_ptr().cast_mut()) == 0 {
+fn next_sample(seed: &mut u64) -> f64 {
+    *seed = (*seed * 16807) % 2147483647;
+    *seed as f64 / 2147483647.
+}
+
+fn art_pixel(g: &Generator<'_>, x: f64, y: f64) -> u32 {
+    let mut seed: u64 = (if g.seed != 0 { g.seed } else { 7u32 }) as u64;
+    if g.style == b"landscape" {
         let mut c: u32 = mix_rgba(10470361u32, 15916224u32, y / 300.0f64);
         if hypot(x - 360.0f64, y - 170.0f64) < 34.0f64 {
             c = mix_rgba(c, 16773330u32, 0.9f64);
         }
-        static mut hills: [u32; 4] = [8231562u32, 6258536u32, 4679248u32, 3428413u32];
+        let hills: [u32; 4] = [8231562u32, 6258536u32, 4679248u32, 3428413u32];
         {
             let mut i: i32 = 0;
             while i < 4 {
                 if y > ((250 + i * 55) as f64)
                     - sin(x / ((70 + i * 25) as f64) + (i as f64) * 1.7f64) * ((30 - i * 4) as f64)
-                    - noise(
-                        x / 512.0f64,
-                        0.1f64,
-                        32,
-                        1,
-                        (*g).seed.wrapping_add(i as u32),
-                    ) * 6.0f64
+                    - noise(x / 512.0f64, 0.1f64, 32, 1, g.seed.wrapping_add(i as u32)) * 6.0f64
                 {
                     c = hills[i as usize];
                 }
@@ -1745,9 +1704,9 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
         }
         return c;
     }
-    if strcmp((*g).style, c"geometric".as_ptr().cast_mut()) == 0 {
+    if g.style == b"geometric" {
         let mut c: u32 = 15986662u32;
-        static mut colors: [u32; 5] = [
+        let colors: [u32; 5] = [
             2046559u32,
             13129021u32,
             15902017u32,
@@ -1758,9 +1717,9 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
             let mut i: i32 = 0;
             'cycle2: while i < 9 {
                 {
-                    let dx: f64 = x - next_sample(&raw mut seed) * 400.0f64;
-                    let dy: f64 = y - next_sample(&raw mut seed) * 400.0f64;
-                    let s: f64 = 80.0f64 + next_sample(&raw mut seed) * 160.0f64;
+                    let dx: f64 = x - next_sample(&mut seed) * 400.0f64;
+                    let dy: f64 = y - next_sample(&mut seed) * 400.0f64;
+                    let s: f64 = 80.0f64 + next_sample(&mut seed) * 160.0f64;
                     if dx < 0.0f64 || dx > s || dy < 0.0f64 || dy > s {
                         {
                             i += 1;
@@ -1785,7 +1744,7 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
         }
         return c;
     }
-    static mut colors: [u32; 6] = [
+    let colors: [u32; 6] = [
         14257779u32,
         4152948u32,
         13218428u32,
@@ -1798,16 +1757,13 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
         let mut i: i32 = 0;
         while i < 14 {
             {
-                let alpha: f64 = 0.55f64 + next_sample(&raw mut seed) * 0.4f64;
-                let k: i32 = (next_sample(&raw mut seed) * 6.0f64) as i32;
-                let dx: f64 = x - next_sample(&raw mut seed) * 512.0f64;
-                let dy: f64 = y - next_sample(&raw mut seed) * 512.0f64;
-                let w: f64 = 40.0f64 + next_sample(&raw mut seed) * 140.0f64;
-                let h: f64 = 20.0f64 + next_sample(&raw mut seed) * 90.0f64;
-                let q: V = rotate(
-                    v(dx, dy),
-                    (-next_sample(&raw mut seed)) * 3.141592653589793f64,
-                );
+                let alpha: f64 = 0.55f64 + next_sample(&mut seed) * 0.4f64;
+                let k: i32 = (next_sample(&mut seed) * 6.0f64) as i32;
+                let dx: f64 = x - next_sample(&mut seed) * 512.0f64;
+                let dy: f64 = y - next_sample(&mut seed) * 512.0f64;
+                let w: f64 = 40.0f64 + next_sample(&mut seed) * 140.0f64;
+                let h: f64 = 20.0f64 + next_sample(&mut seed) * 90.0f64;
+                let q: V = rotate(v(dx, dy), (-next_sample(&mut seed)) * 3.141592653589793f64);
                 if (q.x * q.x) / (w * w) + (q.y * q.y) / (h * h) < 1.0f64 {
                     c = mix_rgba(c, colors[k as usize], alpha);
                 }
@@ -1837,11 +1793,11 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
     return c;
 }
 
-unsafe fn rug_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
+fn rug_pixel(g: &Generator<'_>, x: f64, y: f64) -> u32 {
     let dx: f64 = x - 256.0f64;
     let dy: f64 = y - 256.0f64;
     let d: f64 = hypot(dx, dy);
-    if strcmp((*g).style, c"round".as_ptr().cast_mut()) == 0 {
+    if g.style == b"round" {
         static RINGS: [u32; 7] = [
             6122098u32,
             14998731u32,
@@ -1851,13 +1807,13 @@ unsafe fn rug_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
             15722454u32,
             10182218u32,
         ];
-        let a: f64 = remainder(atan2(dy, dx), 3.141592653589793f64 / 6.0f64);
+        let a: f64 = distance_to_line(atan2(dy, dx), 3.141592653589793f64 / 6.0f64);
         if hypot((d * cos(a) - 60.0f64) / 22.0f64, (d * sin(a)) / 9.0f64) < 1.0f64 {
             return 13212234u32;
         }
         return RINGS[(clamp((256.0f64 - d) / 34.0f64, 0.0f64, 6.0f64) as i32) as usize];
     }
-    if strcmp((*g).style, c"modern".as_ptr().cast_mut()) == 0 {
+    if g.style == b"modern" {
         static COLORS: [u32; 4] = [3885658u32, 12167308u32, 9280143u32, 3885658u32];
         {
             let mut i: i32 = 0;
@@ -1872,14 +1828,14 @@ unsafe fn rug_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
         }
         return 14275527u32;
     }
-    if strcmp((*g).style, c"runner".as_ptr().cast_mut()) == 0 {
+    if g.style == b"runner" {
         if fabs(dx) > 220.0f64 || fabs(dy) > 236.0f64 {
             return 7227964u32;
         }
         if fabs(dx) > 192.0f64 || fabs(dy) > 212.0f64 {
             return 14932163u32;
         }
-        if fabs(dx) / 44.0f64 + fabs(remainder(y - 90.0f64, 66.0f64)) / 26.0f64 < 1.0f64 {
+        if fabs(dx) / 44.0f64 + distance_to_line(y - 90.0f64, 66.0f64) / 26.0f64 < 1.0f64 {
             return 13217146u32;
         }
         return 5201254u32;
@@ -1912,8 +1868,8 @@ unsafe fn rug_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
     }) as u32);
 }
 
-unsafe fn flame_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
-    static mut outer: [[f64; 3]; 7] = [
+fn flame_pixel(g: &Generator<'_>, x: f64, y: f64) -> u32 {
+    let outer: [[f64; 3]; 7] = [
         [0.5f64, 0.9f64, 0.26f64],
         [0.3f64, 0.66f64, 0.2f64],
         [0.7f64, 0.72f64, 0.2f64],
@@ -1922,65 +1878,41 @@ unsafe fn flame_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
         [0.16f64, 0.36f64, 0.12f64],
         [0.84f64, 0.4f64, 0.12f64],
     ];
-    static mut inner: [[f64; 3]; 3] = [
+    let inner: [[f64; 3]; 3] = [
         [0.5f64, 0.62f64, 0.3f64],
         [0.38f64, 0.4f64, 0.18f64],
         [0.62f64, 0.45f64, 0.18f64],
     ];
     let mut a: f64 = 0.0f64;
     let mut rgb: u32 = 0u32;
-    let points: *mut [f64; 3] = if ((*g).core as i32) != 0 {
-        (&raw mut inner as *mut [f64; 3])
-    } else {
-        (&raw mut outer as *mut [f64; 3])
-    };
-    let total: i32 = (if ((*g).core as i32) != 0 {
-        ((size_of::<[[f64; 3]; 3]>() / size_of::<[f64; 3]>()) as i32)
-    } else {
-        ((size_of::<[[f64; 3]; 7]>() / size_of::<[f64; 3]>()) as i32)
-    });
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < total {
+    let points: &[[f64; 3]] = if g.core { &inner } else { &outer };
+    for pt0 in points {
+        let f: f64 = (0.96f64 - y) / (pt0[1] - 0.01f64);
+        if f < 0.0f64 || f >= 1.0f64 {
             {
-                let pt0: *mut f64 = points.offset(i as isize) as *mut f64;
-                let f: f64 = (0.96f64 - y) / ((*pt0.offset(1isize)) - 0.01f64);
-                if f < 0.0f64 || f >= 1.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let w: f64 = (*pt0.offset(2isize))
-                    * sqrt(1.0f64 - f)
-                    * (0.15f64 + 0.75f64 * sin(pow(f, 0.6f64) * 3.141592653589793f64));
-                let b: f64 = clamp(
-                    0.5f64
-                        + (w - fabs(
-                            x - (*pt0.offset(0isize)) - f * (*pt0.offset(2isize)) * 0.12f64,
-                        )) * 22.0f64,
-                    0.0f64,
-                    1.0f64,
-                ) * (1.0f64 - f)
-                    * (if ((*g).core as i32) != 0 {
-                        0.9f64
-                    } else {
-                        0.75f64
-                    });
-                let c: u32 = if ((*g).core as i32) != 0 {
-                    mix_rgba(16776422u32, 16750120u32, f)
-                } else {
-                    mix_rgba(16761946u32, 14830098u32, f * 1.42f64)
-                };
-                if b > 0.0f64 {
-                    rgb = mix_rgba(rgb, c, b / (a + b));
-                    a += b;
-                }
+                continue;
             }
-            i += 1;
+        }
+        let w: f64 = pt0[2]
+            * sqrt(1.0f64 - f)
+            * (0.15f64 + 0.75f64 * sin(pow(f, 0.6f64) * 3.141592653589793f64));
+        let b: f64 = clamp(
+            0.5f64 + (w - fabs(x - pt0[0] - f * pt0[2] * 0.12f64)) * 22.0f64,
+            0.0f64,
+            1.0f64,
+        ) * (1.0f64 - f)
+            * (if g.core { 0.9f64 } else { 0.75f64 });
+        let c: u32 = if g.core {
+            mix_rgba(16776422u32, 16750120u32, f)
+        } else {
+            mix_rgba(16761946u32, 14830098u32, f * 1.42f64)
+        };
+        if b > 0.0f64 {
+            rgb = mix_rgba(rgb, c, b / (a + b));
+            a += b;
         }
     }
-    return (((clamp(a * 255.0f64, 0.0f64, 255.0f64) as u32) << 24) | rgb_times(rgb, (*g).base));
+    return (((clamp(a * 255.0f64, 0.0f64, 255.0f64) as u32) << 24) | rgb_times(rgb, g.base));
 }
 
 // Each triangle of an upright rectangular card spans the entire texture.
@@ -2141,6 +2073,52 @@ pub unsafe extern "C" fn texture_height(m: *mut MaterialMap, uv: V) -> f64 {
     }
 }
 
+enum Finish<'a> {
+    Pattern(Pattern<'a>, f64, u32),
+    Generated(Generator<'a>, u32),
+}
+
+fn paint_material(
+    out: &mut [std::mem::MaybeUninit<u32>],
+    side: usize,
+    base: u32,
+    finish: Finish<'_>,
+) {
+    let size = side as f64;
+    for (y, row) in out.chunks_exact_mut(side).enumerate() {
+        let t = (y as f64 + 0.5) / size;
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let u = (x as f64 + 0.5) / size;
+            let color = match &finish {
+                Finish::Pattern(pat, weight, ink) => {
+                    let d = line_distance(*pat, v(u * pat.tile.x, t * pat.tile.y));
+                    let px = fmax(pat.tile.x, pat.tile.y) / size;
+                    mix_rgba(base, *ink, 0.5 + (*weight - d) / px) | 0xff000000
+                }
+                Finish::Generated(g, tint) => match g.kind {
+                    Motif::Artwork => {
+                        rgb_times(art_pixel(g, u * 512., t * 512.), *tint) | 0xff000000
+                    }
+                    Motif::Rug => {
+                        let rug = scale_color(
+                            rug_pixel(g, u * 512., t * 512.),
+                            1. + (hash3(x as i32, y as i32, 13) - 0.5) * 0.12,
+                        );
+                        rgb_times(rug, *tint) | 0xff000000
+                    }
+                    Motif::Mesh => {
+                        let d = fmin(distance_to_line(u - t, 0.5), distance_to_line(u + t, 0.5));
+                        let alpha = clamp(255. * (0.5 + (0.0276 - d) * size), 0., 255.) as u32;
+                        (alpha << 24) | rgb_times(base, 15462124)
+                    }
+                    Motif::Flame => flame_pixel(g, u, t),
+                },
+            };
+            pixel.write(color);
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn material_pixels(
     map: *mut MaterialMap,
@@ -2175,123 +2153,63 @@ pub unsafe extern "C" fn material_pixels(
         ) {
             return false;
         }
-        {
-            let mut i: i32 = 0;
-            while i < (*map).width * (*map).height {
-                {
-                    let c: u32 = *(*map).pixels.offset(i as isize);
-                    (*(*map).pixels.offset(i as isize)) =
-                        (c & 4278190080u32) | rgb_times(c, (*map).tint);
-                }
-                i += 1;
-            }
+        // SAFETY: decode_picture returned a complete, exclusively owned image.
+        let texels =
+            std::slice::from_raw_parts_mut((*map).pixels, ((*map).width * (*map).height) as usize);
+        for pixel in texels {
+            *pixel = (*pixel & 0xff000000) | rgb_times(*pixel, (*map).tint);
         }
         return true;
     }
     if !linework && (generate_texture(map, pixels) as i32) != 0 {
         return true;
     }
-    let mut g: Generator = Generator::default();
-    let mut pat: Pattern = Pattern::default();
-    let mut info: *mut Json = null_mut::<Json>();
-    let mut weight: f64 = 0.0f64;
-    let mut ink: u32 = 0u32;
-    if linework {
+    let mut info = null_mut();
+    let finish = if linework {
         info = material_pattern(def);
-        if is(
-            info,
-            c"type".as_ptr().cast_mut(),
-            c"none".as_ptr().cast_mut(),
-        ) {
+        let view = PlanRef::from_raw(info);
+        if view.is(c"type", c"none") {
             drop(info);
             return false;
         }
-        pat = pattern_info(info);
+        let pat = pattern_info(view);
         (*map).tile = pat.tile;
-        (*map).angle = (num(info, c"angle".as_ptr().cast_mut()) * 3.141592653589793f64) / 180.0f64;
+        (*map).angle = view.num(c"angle") * std::f64::consts::PI / 180.;
         (*map).offset = v(
-            component(info, c"offset".as_ptr().cast_mut(), 0, 0.0f64),
-            component(info, c"offset".as_ptr().cast_mut(), 1, 0.0f64),
+            component(info, c"offset".as_ptr().cast_mut(), 0, 0.),
+            component(info, c"offset".as_ptr().cast_mut(), 1, 0.),
         );
-        weight = number(info, c"lineWeight".as_ptr().cast_mut(), 1.0f64) * 0.075f64;
-        ink = color(text(info, c"lineColor".as_ptr().cast_mut()), 0u32);
-    } else if !generator_init(def, &raw mut g) {
-        return false;
-    }
-    (*map).width = {
-        let value = pixels;
-        (*map).height = value;
-        value
+        Finish::Pattern(
+            pat,
+            view.number(c"lineWeight", 1.) * 0.075,
+            parse_color(view.text(c"lineColor").to_bytes(), true).unwrap_or(0),
+        )
+    } else {
+        let view = PlanRef::from_raw(def);
+        let Some(g) = generator(view) else {
+            return false;
+        };
+        let tint = if view.text(c"tint").is_empty() {
+            g.base
+        } else {
+            (*map).tint
+        };
+        Finish::Generated(g, tint)
     };
-    (*map).pixels = (resize(
-        null_mut::<c_void>(),
-        (size_of::<u32>() * (pixels as usize) * ((pixels as u64) as usize)),
-    ) as *mut u32);
-    {
-        let mut y: i32 = 0;
-        while y < pixels {
-            {
-                let mut x: i32 = 0;
-                'cycle3: while x < pixels {
-                    {
-                        let u: f64 = ((x as f64) + 0.5f64) / (pixels as f64);
-                        let t: f64 = ((y as f64) + 0.5f64) / (pixels as f64);
-                        let mut c: u32 = 0;
-                        if linework {
-                            let d: f64 = line_distance(pat, v(u * pat.tile.x, t * pat.tile.y));
-                            let px: f64 = fmax(pat.tile.x, pat.tile.y) / (pixels as f64);
-                            c = mix_rgba((*map).color, ink, 0.5f64 + (weight - d) / px);
-                        } else if g.kind == ARTWORK {
-                            c = art_pixel(&raw mut g, u * 512.0f64, t * 512.0f64);
-                        } else if g.kind == AREA_RUG {
-                            c = scale_color(
-                                rug_pixel(&raw mut g, u * 512.0f64, t * 512.0f64),
-                                1.0f64 + (hash3(x, y, 13u32) - 0.5f64) * 0.12f64,
-                            );
-                        } else if g.kind == WIRE_MESH {
-                            let d: f64 = fmin(
-                                distance_to_line(u - t, 0.5f64),
-                                distance_to_line(u + t, 0.5f64),
-                            );
-                            let alpha: u32 = clamp(
-                                255.0f64 * (0.5f64 + (0.0276f64 - d) * (pixels as f64)),
-                                0.0f64,
-                                255.0f64,
-                            ) as u32;
-                            (*(*map).pixels.offset((y * pixels + x) as isize)) =
-                                (alpha << 24) | rgb_times((*map).color, 15462124u32);
-                            {
-                                x += 1;
-                                continue 'cycle3;
-                            }
-                        } else {
-                            (*(*map).pixels.offset((y * pixels + x) as isize)) =
-                                flame_pixel(&raw mut g, u, t);
-                            {
-                                x += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        if !linework {
-                            c = rgb_times(
-                                c,
-                                if (*text(def, c"tint".as_ptr().cast_mut()) as i32) != 0 {
-                                    (*map).tint
-                                } else {
-                                    g.base
-                                },
-                            );
-                        }
-                        (*(*map).pixels.offset((y * pixels + x) as isize)) = c | 4278190080u32;
-                    }
-                    x += 1;
-                }
-            }
-            y += 1;
-        }
-    }
+    let n = pixels as usize;
+    // SAFETY: n is in 1..=2048. The fresh CRT buffer holds n full rows.
+    let buffer = resize(null_mut(), size_of::<u32>() * n * n).cast::<std::mem::MaybeUninit<u32>>();
+    paint_material(
+        std::slice::from_raw_parts_mut(buffer, n * n),
+        n,
+        (*map).color,
+        finish,
+    );
+    (*map).width = pixels;
+    (*map).height = pixels;
+    (*map).pixels = buffer.cast();
     drop(info);
-    return true;
+    true
 }
 
 #[no_mangle]
@@ -3438,157 +3356,259 @@ pub unsafe extern "C" fn write_pixels(
     return encode_pixels(f, pixels, width, height, null_mut::<Json>());
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct HdrInput {
-    pub p: *mut u8,
-    pub end: *mut u8,
-}
-unsafe fn hdr_line(in_: *mut HdrInput, line: *mut i8) -> bool {
-    let end: *mut u8 = memchr(
-        (*in_).p as *mut c_void,
-        10,
-        (*in_).end.offset_from((*in_).p) as usize,
-    ) as *mut u8;
-    if end.is_null() || end.offset_from((*in_).p) >= 1024isize {
-        return false;
-    }
-    let mut len: usize = end.offset_from((*in_).p) as usize;
-    if len != 0 && (*(*in_).p.offset((len - 1usize) as isize) as i32) == 13 {
-        len -= 1;
-    }
-    if !memchr((*in_).p as *mut c_void, 0, len).is_null() {
-        return false;
-    }
-    memcpy(line as *mut c_void, (*in_).p as *mut c_void, len);
-    (*line.offset(len as isize)) = 0 as i8;
-    (*in_).p = end.offset(1isize);
-    return true;
-}
+#[forbid(unsafe_code)]
+mod radiance {
+    pub(super) const MAX_BYTES: usize = 12 * 1024 * 1024;
+    type Pixel = [u8; 4];
 
-unsafe fn hdr_row(in_: *mut HdrInput, row: *mut u8, count0: i32) -> bool {
-    if (*in_).end.offset_from((*in_).p) < 4isize {
-        return false;
+    fn line<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let n = data.iter().take(1024).position(|&b| b == b'\n')?;
+        let (line, rest) = data.split_at(n);
+        *data = &rest[1..];
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        (!line.contains(&0)).then_some(line)
     }
-    let h: *mut u8 = (*in_).p;
-    if (count0 >= 8
-        && (*h.offset(0isize) as i32) == 2
-        && (*h.offset(1isize) as i32) == 2
-        && (*h.offset(2isize) as i32) < 128)
-    {
-        if ((((*h.offset(2isize) as i32) << 8) | (*h.offset(3isize) as i32)) != count0) {
-            return false;
+
+    fn spaces(input: &mut &[u8]) {
+        while input.first().is_some_and(|b| matches!(b, b' ' | 9..=13)) {
+            *input = &input[1..];
         }
-        {
-            let place = &raw mut (*in_).p;
-            *place = (*place).offset(4isize);
-            *place
+    }
+
+    fn axis(input: &mut &[u8]) -> Option<(u8, bool, usize)> {
+        spaces(input);
+        let [sign @ (b'+' | b'-'), axis @ (b'X' | b'Y'), rest @ ..] = *input else {
+            return None;
         };
+        *input = rest;
+        spaces(input);
+        let digits = input.strip_prefix(b"+").unwrap_or(input);
+        let mut n = 0;
+        let mut used = usize::from(digits.len() != input.len());
+        for &digit in digits
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .take(6 - used)
         {
-            let mut ch: i32 = 0;
-            while ch < 4 {
-                {
-                    let mut col: i32 = 0;
-                    while col < count0 {
-                        if (*in_).p == (*in_).end {
-                            return false;
-                        }
-                        let mut run: i32 = *{
-                            let place = &raw mut (*in_).p;
-                            let old = *place;
-                            *place = (*place).add(1);
-                            old
-                        } as i32;
-                        let same: bool = run > 128;
-                        if same {
-                            run -= 128;
-                        }
-                        if (run == 0
-                            || run > count0 - col
-                            || (*in_).end.offset_from((*in_).p)
-                                < ((if (same as i32) != 0 { 1 } else { run }) as isize))
-                        {
-                            return false;
-                        }
-                        {
-                            let mut i: i32 = 0;
-                            while i < run {
-                                (*row.offset(((col + i) * 4 + ch) as isize)) = *(*in_)
-                                    .p
-                                    .offset((if (same as i32) != 0 { 0 } else { i }) as isize);
-                                i += 1;
-                            }
-                        }
-                        {
-                            let place = &raw mut (*in_).p;
-                            *place = (*place)
-                                .offset((if (same as i32) != 0 { 1 } else { run }) as isize);
-                            *place
-                        };
-                        col += run;
-                    }
+            n = n * 10 + usize::from(digit - b'0');
+            used += 1;
+        }
+        *input = &input[used..];
+        (1..=16384)
+            .contains(&n)
+            .then_some((*axis, *sign == b'+', n))
+    }
+
+    /// Old RGBE run lengths continue in successively higher bytes.
+    fn interleaved(data: &mut &[u8], row: &mut [Pixel]) -> Option<()> {
+        let mut shift = 0;
+        let mut i = 0;
+        while i < row.len() {
+            let (pixel, rest) = data.split_first_chunk::<4>()?;
+            *data = rest;
+            if pixel[..3] == [1, 1, 1] {
+                if i == 0 || shift > 16 {
+                    return None;
                 }
-                ch += 1;
+                let end = i + (usize::from(pixel[3]) << shift);
+                let prev = row[i - 1];
+                row.get_mut(i..end)?.fill(prev);
+                i = end;
+                shift += 8;
+            } else {
+                row[i] = *pixel;
+                i += 1;
+                shift = 0;
             }
         }
-    } else {
-        let mut shift: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < count0 {
-                let p: *mut u8 = (*in_).p;
-                if (*in_).end.offset_from(p) < 4isize {
-                    return false;
+        Some(())
+    }
+
+    fn scanline(data: &mut &[u8], row: &mut [Pixel]) -> Option<()> {
+        let ([r, g, hi, lo], rest) = data.split_first_chunk::<4>()?;
+        if row.len() < 8 || (*r, *g) != (2, 2) || *hi >= 128 {
+            return interleaved(data, row);
+        }
+        if usize::from(u16::from_be_bytes([*hi, *lo])) != row.len() {
+            return None;
+        }
+        *data = rest;
+        for channel in 0..4 {
+            let mut tail = &mut row[..];
+            while !tail.is_empty() {
+                let (&code, rest) = data.split_first()?;
+                let run = usize::from(if code > 128 { code - 128 } else { code });
+                if run == 0 || run > tail.len() {
+                    return None;
                 }
-                {
-                    let place = &raw mut (*in_).p;
-                    *place = (*place).offset(4isize);
-                    *place
-                };
-                if (*p.offset(0isize) as i32) == 1
-                    && (*p.offset(1isize) as i32) == 1
-                    && (*p.offset(2isize) as i32) == 1
-                {
-                    if i == 0 || shift > 16 {
-                        return false;
+                let (dest, next) = tail.split_at_mut(run);
+                if code > 128 {
+                    let (&value, bytes) = rest.split_first()?;
+                    for pixel in dest {
+                        pixel[channel] = value;
                     }
-                    let run: i32 = ((*p.offset(3isize) as i32) << shift);
-                    if run > count0 - i {
-                        return false;
-                    }
-                    {
-                        let mut k: i32 = 0;
-                        while k < run {
-                            memcpy(
-                                row.offset((4 * (i + k)) as isize) as *mut c_void,
-                                row.offset((4 * (i - 1)) as isize) as *mut c_void,
-                                4usize,
-                            );
-                            k += 1;
-                        }
-                    }
-                    i += run;
-                    shift += 8;
+                    *data = bytes;
                 } else {
-                    memcpy(
-                        row.offset(
-                            (4 * {
-                                let old = i;
-                                i += 1;
-                                old
-                            }) as isize,
-                        ) as *mut c_void,
-                        p as *mut c_void,
-                        4usize,
-                    );
-                    shift = 0;
+                    let (values, bytes) = rest.split_at_checked(run)?;
+                    for (pixel, &value) in dest.iter_mut().zip(values) {
+                        pixel[channel] = value;
+                    }
+                    *data = bytes;
                 }
+                tail = next;
+            }
+        }
+        Some(())
+    }
+
+    pub(super) struct Image<'a> {
+        data: &'a [u8],
+        first_x: bool,
+        forward: [bool; 2],
+        pub width: usize,
+        pub height: usize,
+    }
+
+    impl<'a> Image<'a> {
+        pub fn parse(mut data: &'a [u8]) -> Option<Self> {
+            let len = data.len();
+            if !(16..=MAX_BYTES).contains(&len)
+                || !matches!(line(&mut data)?, b"#?RADIANCE" | b"#?RGBE")
+            {
+                return None;
+            }
+            let mut format = false;
+            loop {
+                if len - data.len() > 65536 {
+                    return None;
+                }
+                match line(&mut data)? {
+                    b"" => break,
+                    b"FORMAT=32-bit_rle_rgbe" => format = true,
+                    _ => (),
+                }
+            }
+            let mut size = line(&mut data)?;
+            let (a, first, n) = axis(&mut size)?;
+            let (b, second, m) = axis(&mut size)?;
+            spaces(&mut size);
+            if !format || a == b || !size.is_empty() || n * m > 16777216 {
+                return None;
+            }
+            let first_x = a == b'X';
+            let (width, height) = if first_x { (n, m) } else { (m, n) };
+            Some(Self {
+                data,
+                first_x,
+                forward: [first, second],
+                width,
+                height,
+            })
+        }
+
+        /// The file can run along either axis in either direction.
+        /// Decode one row at a time, including when only validating an import.
+        pub fn decode(&self, mut put: impl FnMut(usize, u32)) -> Option<()> {
+            let mut data = self.data;
+            let (n, m) = if self.first_x {
+                (self.width, self.height)
+            } else {
+                (self.height, self.width)
+            };
+            let mut row = Vec::new();
+            row.try_reserve_exact(m).ok()?;
+            row.resize(m, [0; 4]);
+            for i in 0..n {
+                scanline(&mut data, &mut row)?;
+                let major = if self.forward[0] { i } else { n - 1 - i };
+                for (j, &[r, g, b, e]) in row.iter().enumerate() {
+                    let minor = if self.forward[1] { j } else { m - 1 - j };
+                    let (x, y) = if self.first_x {
+                        (major, minor)
+                    } else {
+                        (minor, major)
+                    };
+                    let slot = (self.height - 1 - y) * self.width + x;
+                    put(slot, u32::from_be_bytes([e, r, g, b]));
+                }
+            }
+            Some(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn read(size: &str, body: &[u8]) -> Option<Vec<u32>> {
+            let mut source =
+                format!("#?RGBE\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n{size}\n").into_bytes();
+            source.extend(body);
+            let image = Image::parse(&source)?;
+            let mut out = vec![0; image.width * image.height];
+            image.decode(|i, p| out[i] = p)?;
+            Some(out)
+        }
+
+        #[test]
+        fn orientation_and_channel_order() {
+            let p = [2, 3, 4, 128, 5, 6, 7, 129, 8, 9, 10, 130, 11, 12, 13, 131];
+            let [a, b, c, d] = [0x80020304, 0x81050607, 0x8208090a, 0x830b0c0d];
+            for (size, expected) in [
+                ("-Y 2 +X 2", [a, b, c, d]),
+                ("+Y 2 -X 2", [d, c, b, a]),
+                ("+X 2 +Y 2", [b, d, a, c]),
+                ("-X 2 -Y 2", [c, a, d, b]),
+                ("+Y 2 +X 2", [c, d, a, b]),
+                ("-Y 2 -X 2", [b, a, d, c]),
+                ("+X 2 -Y 2", [a, c, b, d]),
+                ("-X 2 +Y 2", [d, b, c, a]),
+            ] {
+                assert_eq!(read(size, &p).unwrap(), expected);
+            }
+        }
+        #[test]
+        fn plane_runs_and_truncation() {
+            let row = [
+                2, 2, 0, 8, 136, 100, 8, 1, 2, 3, 4, 5, 6, 7, 8, 136, 12, 136, 128,
+            ];
+            for i in 0..row.len() {
+                assert!(read("-Y 1 +X 8", &row[..i]).is_none());
+            }
+            let pixels = read("-Y 1 +X 8", &row).unwrap();
+            assert_eq!(pixels[7], 0x8064080c);
+            for bad in [0, 9, 137] {
+                let mut malformed = row;
+                malformed[4] = bad;
+                assert!(read("-Y 1 +X 8", &malformed).is_none());
+            }
+        }
+        #[test]
+        fn multi_byte_repeats_are_bounded() {
+            let row = [8, 7, 6, 5, 1, 1, 1, 0, 1, 1, 1, 1];
+            assert_eq!(read("-Y 1 +X 257", &row).unwrap(), vec![0x05080706; 257]);
+            assert!(read("-Y 1 +X 256", &row).is_none());
+            assert!(read("-Y 1 +X 1", &row[4..]).is_none());
+        }
+        #[test]
+        fn invalid_headers_are_rejected() {
+            for size in [
+                "-X 2 +X 2",
+                "+Y 1 +X 1 extra",
+                "-Y 1 +X 0",
+                "-Y 1 +X 16385",
+                "+X 1 -Y 1\0",
+                "-Y 5000 +X 5000",
+            ] {
+                let src = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n{size}\n");
+                assert!(Image::parse(src.as_bytes()).is_none());
             }
         }
     }
-    return true;
 }
 
+/// # Safety
+/// The input must span length0 bytes. Outputs must be writable and independent.
+/// Successful callers release the pixel array with the C runtime.
 #[no_mangle]
 pub unsafe extern "C" fn read_hdr(
     data: *mut u8,
@@ -3597,196 +3617,92 @@ pub unsafe extern "C" fn read_hdr(
     width: *mut i32,
     height: *mut i32,
 ) -> bool {
-    (*pixels) = null_mut::<u32>();
-    (*width) = {
-        let value = 0;
-        (*height) = value;
-        value
+    pixels.write(null_mut());
+    width.write(0);
+    height.write(0);
+    if data.is_null() || length0 > radiance::MAX_BYTES {
+        return false;
+    }
+    let Some(image) = radiance::Image::parse(std::slice::from_raw_parts(data, length0)) else {
+        return false;
     };
-    if (data.is_null() || length0 < 16usize || length0 > ((12u32 * 1024u32 * 1024u32) as usize)) {
+    let len = image.width * image.height;
+    let buffer = malloc(len * size_of::<u32>()).cast::<std::mem::MaybeUninit<u32>>();
+    if buffer.is_null() {
         return false;
     }
-    let mut in_: HdrInput = HdrInput {
-        p: data,
-        end: data.offset(length0 as isize),
-    };
-    let mut line: [i8; 1024] = [0; 1024];
-    if !hdr_line(&raw mut in_, &raw mut line as *mut i8)
-        || (!(strcmp(&raw mut line as *mut i8, c"#?RADIANCE".as_ptr().cast_mut()) == 0)
-            && !(strcmp(&raw mut line as *mut i8, c"#?RGBE".as_ptr().cast_mut()) == 0))
+    // SAFETY: the dimensions are bounded and malloc provided len uninitialized slots.
+    let out = std::slice::from_raw_parts_mut(buffer, len);
+    if image
+        .decode(|i, p| {
+            out[i].write(p);
+        })
+        .is_none()
     {
+        free(buffer.cast());
         return false;
     }
-    let mut found: bool = false;
-    'cycle1: loop {
-        if in_.p.offset_from(data) > 65536isize || !hdr_line(&raw mut in_, &raw mut line as *mut i8)
-        {
-            return false;
-        }
-        if (*(&raw mut line as *mut i8)) == 0 {
-            break 'cycle1;
-        }
-        if strcmp(
-            &raw mut line as *mut i8,
-            c"FORMAT=32-bit_rle_rgbe".as_ptr().cast_mut(),
-        ) == 0
-        {
-            found = true;
-        }
-    }
-    let mut sign1: i8 = 0;
-    let mut sign2: i8 = 0;
-    let mut axis1: i8 = 0;
-    let mut axis2: i8 = 0;
-    let mut tail: i8 = 0;
-    let mut n1: i32 = 0;
-    let mut n2: i32 = 0;
-    if (!found
-        || !hdr_line(&raw mut in_, &raw mut line as *mut i8)
-        || sscanf(
-            &raw mut line as *mut i8,
-            c" %c%c %6d %c%c %6d %c".as_ptr().cast_mut(),
-            &raw mut sign1,
-            &raw mut axis1,
-            &raw mut n1,
-            &raw mut sign2,
-            &raw mut axis2,
-            &raw mut n2,
-            &raw mut tail,
-        ) != 6
-        || ((axis1 as i32) != 89 && (axis1 as i32) != 88)
-        || (axis2 as i32) != (if (axis1 as i32) == 88 { 89 } else { 88 })
-        || ((sign1 as i32) != 45 && (sign1 as i32) != 43)
-        || ((sign2 as i32) != 45 && (sign2 as i32) != 43)
-        || n1 < 1
-        || n2 < 1
-        || n1 > 16384
-        || n2 > 16384
-        || (n1 as usize) * (n2 as usize) > 16777216usize)
-    {
-        return false;
-    }
-    let w: i32 = if (axis1 as i32) == 88 { n1 } else { n2 };
-    let h: i32 = if (axis1 as i32) == 88 { n2 } else { n1 };
-    let out: *mut u32 = (malloc(((w as usize) * (h as usize) * size_of::<u32>())) as *mut u32);
-    let row: *mut u8 = malloc((n2 as usize) * 4usize) as *mut u8;
-    let mut ok: bool = !out.is_null() && !row.is_null();
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i < n1 && (ok as i32) != 0) {
-            {
-                if !hdr_row(&raw mut in_, row, n2) {
-                    ok = false;
-                    break 'cycle2;
-                }
-                let m: i32 = if (sign1 as i32) == 43 {
-                    i
-                } else {
-                    (n1 - 1 - i)
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < n2 {
-                        {
-                            let k: i32 = if (sign2 as i32) == 43 {
-                                j
-                            } else {
-                                (n2 - 1 - j)
-                            };
-                            let x: i32 = if (axis1 as i32) == 88 { m } else { k };
-                            let y: i32 = h - 1 - (if (axis1 as i32) == 88 { k } else { m });
-                            let v0: *mut u8 = row.offset((4 * j) as isize);
-                            (*out.offset((y * w + x) as isize)) =
-                                (((((*v0.offset(3isize) as u32) << 24)
-                                    | ((*v0.offset(0isize) as u32) << 16))
-                                    | ((*v0.offset(1isize) as u32) << 8))
-                                    | (*v0.offset(2isize) as u32));
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    free(row as *mut c_void);
-    if !ok {
-        free(out as *mut c_void);
-        return false;
-    }
-    (*width) = w;
-    (*height) = h;
-    (*pixels) = out;
-    return true;
+    // Each axis visits every coordinate once, so all pixels are initialized.
+    pixels.write(buffer.cast());
+    width.write(image.width as i32);
+    height.write(image.height as i32);
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn import_hdr(path: *mut u16, img: *mut Json) -> bool {
-    let mut attr: _WIN32_FILE_ATTRIBUTE_DATA = _WIN32_FILE_ATTRIBUTE_DATA::default();
-    if (GetFileAttributesExW(path, GetFileExInfoStandard, &raw mut attr as *mut c_void) == 0
-        || attr.nFileSizeHigh != 0
-        || attr.nFileSizeLow < 16u32
-        || attr.nFileSizeLow > 12u32 * 1024u32 * 1024u32)
+    use std::io::Read;
+    use std::os::windows::ffi::OsStringExt;
+    if path.is_null() {
+        return false;
+    }
+    let wide = std::slice::from_raw_parts(path, wcslen(path));
+    let source = std::ffi::OsString::from_wide(wide);
+    let Ok(file) = std::fs::File::open(&source) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    if !(16..=radiance::MAX_BYTES as u64).contains(&len) {
+        return false;
+    }
+    let mut data = Vec::new();
+    if data.try_reserve_exact(len as usize + 1).is_err()
+        || file.take(len + 1).read_to_end(&mut data).ok() != Some(len as usize)
     {
         return false;
     }
-    let f: *mut c_void = _wfopen(path, wide_ptr!("rb"));
-    if f.is_null() {
+    let Some(image) = radiance::Image::parse(&data) else {
+        return false;
+    };
+    if image.decode(|_, _| {}).is_none() {
         return false;
     }
-    let bytes: u32 = attr.nFileSizeLow;
-    let data: *mut u8 = malloc(bytes as usize) as *mut u8;
-    let mut pixels: *mut u32 = null_mut::<u32>();
-    let mut w: i32 = 0;
-    let mut h: i32 = 0;
-    let ok: bool = !data.is_null()
-        && fread(data as *mut c_void, 1usize, bytes as usize, f) == (bytes as usize)
-        && fgetc(f) == (-1i32)
-        && ferror(f) == 0
-        && (read_hdr(
-            data,
-            bytes as usize,
-            &raw mut pixels,
-            &raw mut w,
-            &raw mut h,
-        ) as i32)
-            != 0
-        && (embed_bytes(
-            img,
-            data,
-            bytes,
-            c"data:application/octet-stream;base64,".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    free(pixels as *mut c_void);
-    free(data as *mut c_void);
-    fclose(f);
-    if ok {
-        let mut name: [i8; 1024] = [0; 1024];
-        let base: *mut u16 = wcsrchr(path, 92u16);
-        if (WideCharToMultiByte(
-            65001u32,
-            0u32,
-            if !base.is_null() {
-                base.offset(1isize)
-            } else {
-                path
-            },
-            -1i32,
-            &raw mut name as *mut i8,
-            ((size_of::<[i8; 1024]>() / size_of::<i8>()) as i32),
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) == 0)
-        {
-            strcpy(&raw mut name as *mut i8, c"Panorama".as_ptr().cast_mut());
-        }
-        setstr(img, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-        setnum(img, c"width".as_ptr().cast_mut(), w as f64);
-        setnum(img, c"height".as_ptr().cast_mut(), h as f64);
-        setbool(img, c"hdr".as_ptr().cast_mut(), true);
+    let (w, h) = (image.width, image.height);
+    if !embed_bytes(
+        img,
+        data.as_mut_ptr(),
+        len as u32,
+        c"data:application/octet-stream;base64,".as_ptr().cast_mut(),
+    ) {
+        return false;
     }
-    return ok;
+    let name = wide.rsplit(|&c| c == 92).next().unwrap_or_default();
+    let title = std::ffi::CString::new(String::from_utf16_lossy(name)).ok();
+    let mut target = PlanEdit::from_raw(img);
+    target.set_text(
+        c"name",
+        title
+            .as_deref()
+            .filter(|s| s.to_bytes().len() < 1024)
+            .unwrap_or(c"Panorama"),
+    );
+    target.set_number(c"width", w as f64);
+    target.set_number(c"height", h as f64);
+    target.set_flag(c"hdr", true);
+    true
 }
 
 unsafe fn decode_hdr(url: *mut i8, out: *mut *mut u32, w: *mut i32, h: *mut i32) -> bool {

@@ -367,6 +367,20 @@ impl<'a> PlanRef<'a> {
         self.0.map_or(0, |node| node.item().n)
     }
 
+    /// Resolve an external identity against live children. Never dereference
+    /// the candidate, which may belong to a different plan.
+    pub(crate) fn child_index(self, candidate: *mut Json) -> Option<i32> {
+        if candidate.is_null() {
+            return None;
+        }
+        let index = self
+            .0?
+            .slots()
+            .iter()
+            .position(|&child| child == candidate)?;
+        i32::try_from(index).ok()
+    }
+
     pub(crate) fn at(self, index: i32) -> Self {
         let child = self
             .0
@@ -542,6 +556,33 @@ impl<'a> PlanEdit<'a> {
     pub(crate) fn append_object(&mut self) -> PlanEdit<'_> {
         // SAFETY: push takes ownership. The returned child borrows the list.
         unsafe { PlanEdit::from_raw(push(self.root, node(OBJECT))) }
+    }
+
+    /// Compact an array in one pass without cloning the retained children.
+    pub(crate) fn retain_slots(&mut self, keep: &[bool]) {
+        if keep.is_empty()
+            || self.view().kind() != ARRAY
+            || self.view().count() as usize != keep.len()
+        {
+            return;
+        }
+        // SAFETY: an editable array owns all its children. The exclusive edit
+        // keeps the slots live and no view survives a removal.
+        unsafe {
+            let array = &mut *self.root;
+            let slots = slice::from_raw_parts_mut(array.child, keep.len());
+            let mut dest = 0;
+            for (i, &retain) in keep.iter().enumerate() {
+                if retain {
+                    slots.swap(dest, i);
+                    dest += 1;
+                }
+            }
+            array.n = dest as i32;
+            for slot in &mut slots[dest..] {
+                drop(std::mem::take(slot));
+            }
+        }
     }
 
     pub(crate) fn remove(&mut self, index: i32) {
@@ -1886,6 +1927,9 @@ mod tests {
         let plan = PlanRef(Some(root.node()));
         let walls = plan.field(c"wall");
         assert_eq!(walls.count(), 1);
+        assert_eq!(walls.child_index(raw(walls.at(0).0)), Some(0));
+        assert_eq!(walls.child_index(raw(plan.0)), None);
+        assert_eq!(walls.child_index(null_mut()), None);
         assert!(walls.at(-1).is_null() && walls.at(1).is_null());
         let w = walls.at(0);
         assert!(w.is(c"label", c"Front"));
