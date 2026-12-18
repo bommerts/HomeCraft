@@ -1857,18 +1857,15 @@ unsafe extern "C" fn finish_site(pts: *mut Json) {
             q = mul(add(q, xy(at(pts, 2))), 0.5f64);
         }
         setnum(edit, c"z".as_ptr().cast_mut(), site_default_elevation(q));
-        let mut form: Form = Form {
-            title: wide_ptr!("Elevation"),
-            ..Default::default()
-        };
-        field(
-            &raw mut form,
-            edit,
-            c"z".as_ptr().cast_mut(),
-            wide_ptr!("Elevation"),
+        let mut form = PropertyForm::new(wide_str!("Elevation"));
+        form.add(
+            PropertyTarget::Item,
+            PlanRef::from_raw(edit),
+            c"z",
+            wide_str!("Elevation"),
             DISTANCE,
         );
-        if !ask(&raw mut form) {
+        if !form.edit_private(PlanEdit::from_raw(edit)) {
             drop(edit);
             return;
         }

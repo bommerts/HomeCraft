@@ -1,4 +1,150 @@
 use crate::*;
+use std::ffi::{CStr, CString};
+
+const SLOT_KEYS: [&CStr; 8] = [
+    c"value0", c"value1", c"value2", c"value3", c"value4", c"value5", c"value6", c"value7",
+];
+
+/// Index the destination, never retain a pointer or mutable plan borrow
+/// while the property inspector pumps messages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropertyTarget {
+    Item,
+    Temporary,
+    Defaults,
+    Door,
+    Window,
+    Native(usize),
+}
+
+struct PropertyField {
+    target: PropertyTarget,
+    key: CString,
+    label: Vec<u16>,
+    kind: i32,
+    changed: Option<f64>,
+}
+
+pub(crate) struct PropertyForm<'a> {
+    pub(crate) title: &'a [u16],
+    fields: Vec<PropertyField>,
+    draft: json::Owned,
+    accepted: bool,
+}
+
+fn terminated_label(text: &[u16]) -> Vec<u16> {
+    let mut out: Vec<_> = text.iter().copied().take_while(|&ch| ch != 0).collect();
+    out.push(0);
+    out
+}
+
+fn same_value(old: PlanRef<'_>, value: PlanRef<'_>) -> bool {
+    !old.is_null()
+        && old.kind() == value.kind()
+        && if value.kind() == STRING {
+            old.as_text() == value.as_text()
+        } else {
+            old.scalar_number() == value.scalar_number()
+        }
+}
+
+impl<'a> PropertyForm<'a> {
+    pub(crate) fn new(title: &'a [u16]) -> Self {
+        Self {
+            title,
+            fields: Vec::with_capacity(SLOT_KEYS.len()),
+            draft: json::Owned::empty_object(),
+            accepted: false,
+        }
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        target: PropertyTarget,
+        source: PlanRef<'_>,
+        key: &CStr,
+        label: &[u16],
+        kind: i32,
+    ) {
+        let Some(&slot) = SLOT_KEYS.get(self.fields.len()) else {
+            return;
+        };
+        self.draft.edit().copy_value(slot, source.field(key));
+        self.fields.push(PropertyField {
+            target,
+            key: key.to_owned(),
+            label: terminated_label(label),
+            kind,
+            changed: None,
+        });
+    }
+
+    /// # Safety
+    /// Run on the editor thread. The optional owner remains a valid window
+    /// until this synchronous modal call returns.
+    pub(crate) unsafe fn show(&mut self, owner: *mut c_void) -> bool {
+        self.accepted = false;
+        if self.fields.is_empty() {
+            return false;
+        }
+        let _guard = EditorGuard::enter();
+        let mut title = terminated_label(self.title);
+        let mut fields = Vec::with_capacity(self.fields.len());
+        for (field, slot) in self.fields.iter_mut().zip(SLOT_KEYS) {
+            field.changed = None;
+            fields.push(Setting {
+                page: wide_ptr!("General"),
+                path: slot.as_ptr().cast_mut(),
+                label: field.label.as_mut_ptr(),
+                type_: field.kind,
+                ..Setting::EMPTY
+            });
+        }
+        let mut ui = Inspector {
+            title: title.as_mut_ptr(),
+            target: self.draft.as_mut_ptr(),
+            fields: fields.as_mut_ptr(),
+            count: fields.len() as i32,
+            owner,
+            ..Default::default()
+        };
+        // SAFETY: all entries, text and the independent draft live through
+        // inspection. No mutable Rust reference to a source object escapes.
+        self.accepted = unsafe { inspect_settings(&mut ui) };
+        self.accepted
+    }
+
+    /// # Safety
+    /// Only for a private draft which is not accessible to modal callbacks.
+    /// Live drawing objects are reacquired after show returns instead.
+    pub(crate) unsafe fn edit_private(mut self, target: PlanEdit<'_>) -> bool {
+        if !unsafe { self.show(null_mut()) } {
+            return false;
+        }
+        self.apply(PropertyTarget::Item, target);
+        true
+    }
+
+    pub(crate) fn apply(&mut self, target: PropertyTarget, mut object: PlanEdit<'_>) {
+        if !self.accepted {
+            return;
+        }
+        for (field, slot) in self.fields.iter_mut().zip(SLOT_KEYS) {
+            if field.target != target {
+                continue;
+            }
+            let value = self.draft.view().field(slot);
+            if !value.is_null() && !same_value(object.view().field(&field.key), value) {
+                field.changed = Some(value.scalar_number());
+                object.copy_value(&field.key, value);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// The native caller supplies an initialized writable Form and lends each
+/// label, key and object until the matching ask call has returned.
 #[no_mangle]
 pub unsafe extern "C" fn field(
     f: *mut Form,
@@ -7,116 +153,566 @@ pub unsafe extern "C" fn field(
     label: *mut u16,
     type_: i32,
 ) {
-    if ((*f).n >= ((size_of::<[Field; 8]>() / size_of::<Field>()) as i32)) {
+    if f.is_null() {
         return;
     }
-    let v0: *mut Field = (&raw mut (*f).fields as *mut Field).offset({
-        let old = (*f).n;
-        (*f).n += 1;
-        old
-    } as isize);
-    (*v0).o = o;
-    (*v0).key = key;
-    (*v0).label = label;
-    (*v0).type_ = type_;
+    // SAFETY: only the counter and existing entries need to be initialized.
+    let Ok(index) = usize::try_from(unsafe { (*f).n }) else {
+        return;
+    };
+    if index < SLOT_KEYS.len() {
+        // SAFETY: the index is in the eight-entry native array. Initialize
+        // the entire slot, including the output flag, before publishing it.
+        unsafe {
+            (&raw mut (*f).fields[index]).write(Field {
+                o,
+                key,
+                label,
+                type_,
+                ..Default::default()
+            });
+            (*f).n += 1;
+        }
+    }
 }
 
+/// # Safety
+/// A valid native form, its destinations, window and terminated strings
+/// must remain available through the synchronous dialog. Only this call
+/// may update the destination fields until it returns.
 #[no_mangle]
 pub unsafe extern "C" fn ask(form: *mut Form) -> bool {
-    if form.is_null() || (*form).n == 0 {
+    if form.is_null() {
         return false;
     }
-    let draft: *mut Json = node(OBJECT);
-    let mut fields: [Setting; 8] = [Setting::default(); 8];
-    let mut keys: [[i8; 16]; 8] = [[0; 16]; 8];
-    {
-        let mut i: i32 = 0;
-        while i < (*form).n {
-            {
-                let f: *mut Field = (&raw mut (*form).fields as *mut Field).offset(i as isize);
-                snprintf(
-                    (&raw mut keys as *mut [i8; 16]).offset(i as isize) as *mut i8,
-                    size_of::<[i8; 16]>(),
-                    c"value%d".as_ptr().cast_mut(),
-                    i,
-                );
-                fields[i as usize] = Setting {
-                    page: wide_ptr!("General"),
-                    path: (&raw mut keys as *mut [i8; 16]).offset(i as isize) as *mut i8,
-                    label: (*f).label,
-                    type_: (*f).type_,
-                    ..Default::default()
-                };
-                let v0: *mut Json = get((*f).o, (*f).key);
-                if !v0.is_null() {
-                    put(
-                        draft,
-                        (&raw mut keys as *mut [i8; 16]).offset(i as isize) as *mut i8,
-                        copy(v0),
-                    );
-                }
-                (*f).edited = false;
-            }
-            i += 1;
-        }
-    }
-    let mut ui: Inspector = Inspector {
-        title: (*form).title,
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: (*form).n,
-        owner: (*form).owner,
-        ..Default::default()
+    // SAFETY: reject an invalid counter before accessing any fields.
+    let Ok(n) = usize::try_from(unsafe { (*form).n }) else {
+        return false;
     };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < (*form).n {
-                {
-                    let f: *mut Field = (&raw mut (*form).fields as *mut Field).offset(i as isize);
-                    let value: *mut Json = get(
-                        draft,
-                        (&raw mut keys as *mut [i8; 16]).offset(i as isize) as *mut i8,
-                    );
-                    let old: *mut Json = get((*f).o, (*f).key);
-                    if value.is_null()
-                        || (!old.is_null()
-                            && (*old).kind == (*value).kind
-                            && (if (*value).kind == STRING {
-                                ((strcmp(str(value), str(old)) == 0) as i32)
-                            } else {
-                                (((*old).number == (*value).number) as i32)
-                            }) != 0)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    (*f).edited = true;
-                    (*f).value = (*value).number;
-                    put((*f).o, (*f).key, copy(value));
-                }
-                i += 1;
+    if !(1..=SLOT_KEYS.len()).contains(&n) {
+        return false;
+    }
+    // SAFETY: the title and owner belong to this synchronous native form.
+    let (title, owner) = unsafe { (terminated_label(wide_units((*form).title)), (*form).owner) };
+    let mut draft = PropertyForm::new(&title);
+    let mut targets = Vec::with_capacity(n);
+    for i in 0..n {
+        // SAFETY: n is checked. Read only the caller's inputs, never the
+        // unused slots or uninitialized output members of a C form.
+        let (o, key, label, kind) = unsafe {
+            let f = &raw mut (*form).fields[i];
+            (*f).edited = false;
+            ((*f).o, (*f).key, (*f).label, (*f).type_)
+        };
+        if key.is_null() || label.is_null() {
+            return false;
+        }
+        // SAFETY: all three sources are borrowed only to copy this entry.
+        unsafe {
+            draft.add(
+                PropertyTarget::Native(i),
+                PlanRef::from_raw(o),
+                CStr::from_ptr(key),
+                wide_units(label),
+                kind,
+            );
+        }
+        targets.push(o);
+    }
+    // SAFETY: the caller keeps the owner's window alive while editing.
+    if !unsafe { draft.show(owner) } {
+        return false;
+    }
+    for (i, target) in targets.into_iter().enumerate() {
+        // SAFETY: this call holds the sole edit of each target in turn.
+        draft.apply(PropertyTarget::Native(i), unsafe {
+            PlanEdit::from_raw(target)
+        });
+        if let Some(value) = draft.fields[i].changed {
+            // SAFETY: the targets correspond one-to-one to the first n slots.
+            unsafe {
+                (*form).fields[i].value = value;
+                (*form).fields[i].edited = true;
             }
         }
     }
-    drop(draft);
-    return ok;
+    true
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_native_counts_cannot_escape_the_field_array() {
+        for n in [i32::MIN, -1, 9, i32::MAX] {
+            let mut form = Form {
+                n,
+                ..Default::default()
+            };
+            // SAFETY: no fields are present. An invalid count must be
+            // rejected before inspecting pointers or opening the dialog.
+            unsafe {
+                field(&mut form, null_mut(), null_mut(), null_mut(), LABEL);
+                assert!(!ask(&mut form));
+            }
+            assert_eq!(form.n, n);
+        }
+    }
+
+    #[test]
+    fn dialog_slots_own_their_values_and_apply_only_accepted_changes() {
+        let mut model = json::Owned::empty_object();
+        model.edit().set_number(c"width", 3.);
+        model.edit().set_flag(c"shown", true);
+        let mut props = PropertyForm::new(wide_str!("Draft"));
+        props.add(
+            PropertyTarget::Item,
+            model.view(),
+            c"width",
+            wide_str!("Width"),
+            DISTANCE,
+        );
+        props.add(
+            PropertyTarget::Item,
+            model.view(),
+            c"shown",
+            wide_str!("Show"),
+            CHECK_BOX,
+        );
+        props.add(
+            PropertyTarget::Temporary,
+            model.view(),
+            c"width",
+            wide_str!("Preview"),
+            DISTANCE,
+        );
+        for _ in 0..12 {
+            props.add(
+                PropertyTarget::Door,
+                PlanRef::empty(),
+                c"kind",
+                wide_str!("Type"),
+                LABEL,
+            );
+        }
+        assert_eq!(props.fields.len(), 8);
+        model.edit().set_number(c"width", 4.);
+        assert_eq!(props.draft.view().num(c"value0"), 3.);
+        props.draft.edit().set_number(c"value0", 7.);
+        props.draft.edit().set_number(c"value2", 11.);
+        props.apply(PropertyTarget::Item, model.edit());
+        assert_eq!(model.view().num(c"width"), 4.);
+        props.accepted = true;
+        props.apply(PropertyTarget::Item, model.edit());
+        assert_eq!(model.view().num(c"width"), 7.);
+        assert!(model.view().flag(c"shown"));
+        assert_eq!(props.fields[0].changed, Some(7.));
+        assert_eq!(props.fields[1].changed, None);
+        assert_eq!(props.fields[2].changed, None);
+        let mut other = json::Owned::empty_object();
+        props.apply(PropertyTarget::Temporary, other.edit());
+        assert_eq!(other.view().num(c"width"), 11.);
+    }
+}
+
+fn property_fields(
+    command: i32,
+    item: PlanRef<'_>,
+    defaults: PlanRef<'_>,
+    stairs: impl FnOnce() -> StairLayout,
+) -> (PropertyForm<'static>, json::Owned) {
+    let mut f = PropertyForm::new(wide_str!("Object Specification"));
+    let mut scratch = json::Owned::empty_object();
+    if command == DEFAULTS {
+        f.title = wide_str!("Default Settings");
+        f.add(
+            PropertyTarget::Defaults,
+            defaults,
+            c"exteriorWallThickness",
+            wide_str!("Exterior wall"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Defaults,
+            defaults,
+            c"interiorWallThickness",
+            wide_str!("Interior wall"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Defaults,
+            defaults,
+            c"ceilingHeight",
+            wide_str!("Ceiling height"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Defaults,
+            defaults,
+            c"floorThickness",
+            wide_str!("Floor structure"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Door,
+            defaults.field(c"door"),
+            c"width",
+            wide_str!("Door width"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Door,
+            defaults.field(c"door"),
+            c"height",
+            wide_str!("Door height"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Window,
+            defaults.field(c"window"),
+            c"width",
+            wide_str!("Window width"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Window,
+            defaults.field(c"window"),
+            c"height",
+            wide_str!("Window height"),
+            POSITIVE,
+        );
+    } else if command == SAVE_CAMERA {
+        f.title = wide_str!("Save Camera");
+        scratch.edit().set_text(c"name", c"Camera");
+        f.add(
+            PropertyTarget::Temporary,
+            scratch.view(),
+            c"name",
+            wide_str!("View name"),
+            LABEL,
+        );
+    } else if !item.field(c"wallId").is_null() {
+        f.title = wide_str!("Door / Window Specification");
+        f.add(
+            PropertyTarget::Item,
+            item,
+            c"width",
+            wide_str!("Width"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Item,
+            item,
+            c"height",
+            wide_str!("Height"),
+            POSITIVE,
+        );
+        f.add(
+            PropertyTarget::Item,
+            item,
+            c"sill",
+            wide_str!("Sill height"),
+            DISTANCE,
+        );
+        f.add(
+            PropertyTarget::Item,
+            item,
+            c"offset",
+            wide_str!("Center from start"),
+            POSITIVE,
+        );
+    } else if !item.field(c"a").is_null() {
+        if !item.field(c"thickness").is_null() {
+            f.title = wide_str!("Wall Specification");
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"thickness",
+                wide_str!("Thickness"),
+                POSITIVE,
+            );
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"height",
+                wide_str!("Height"),
+                POSITIVE,
+            );
+        }
+        if !item.field(c"depth").is_null() {
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"width",
+                wide_str!("Width"),
+                POSITIVE,
+            );
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"depth",
+                wide_str!("Depth"),
+                POSITIVE,
+            );
+        }
+        scratch
+            .edit()
+            .set_number(c"length", length(item.direction()));
+        f.add(
+            PropertyTarget::Temporary,
+            scratch.view(),
+            c"length",
+            wide_str!("Length"),
+            POSITIVE,
+        );
+        if !item.field(c"offset").is_null() {
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"offset",
+                wide_str!("Offset"),
+                DISTANCE,
+            );
+        }
+    } else if !item.field(c"at").is_null() {
+        let note: bool = !item.field(c"text").is_null();
+        f.title = if note {
+            wide_str!("Text Specification")
+        } else {
+            wide_str!("Room Specification")
+        };
+        f.add(
+            PropertyTarget::Item,
+            item,
+            if note { c"text" } else { c"name" },
+            if note {
+                wide_str!("Text")
+            } else {
+                wide_str!("Room name")
+            },
+            LABEL,
+        );
+        if note {
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"size",
+                wide_str!("Text size"),
+                POSITIVE,
+            );
+        }
+    } else if !item.field(c"x").is_null() {
+        f.add(
+            PropertyTarget::Item,
+            item,
+            c"label",
+            wide_str!("Label"),
+            LABEL,
+        );
+        f.add(
+            PropertyTarget::Item,
+            item,
+            c"width",
+            wide_str!("Width"),
+            POSITIVE,
+        );
+        if !item.field(c"catalogId").is_null() {
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"depth",
+                wide_str!("Depth"),
+                POSITIVE,
+            );
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"height",
+                wide_str!("Height"),
+                POSITIVE,
+            );
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"elevation",
+                wide_str!("Above floor"),
+                DISTANCE,
+            );
+        } else if item.is(c"type", c"ramp") || item.is(c"type", c"landing") {
+            f.title = if item.is(c"type", c"ramp") {
+                wide_str!("Ramp Specification")
+            } else {
+                wide_str!("Landing Specification")
+            };
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"length",
+                wide_str!("Length"),
+                POSITIVE,
+            );
+            scratch.edit().set_number(c"rise", stairs().rise);
+            f.add(
+                PropertyTarget::Temporary,
+                scratch.view(),
+                c"rise",
+                wide_str!("Rise"),
+                POSITIVE,
+            );
+        } else {
+            f.title = wide_str!("Stair Specification");
+            if item.is(c"type", c"spiral") {
+                f.add(
+                    PropertyTarget::Item,
+                    item,
+                    c"treadAngle",
+                    wide_str!("Tread angle (degrees)"),
+                    REAL_VALUE,
+                );
+            } else {
+                f.add(
+                    PropertyTarget::Item,
+                    item,
+                    c"tread",
+                    wide_str!("Tread depth"),
+                    POSITIVE,
+                );
+            }
+            let stairs: StairLayout = stairs();
+            scratch.edit().set_number(c"risers", stairs.risers as f64);
+            scratch.edit().set_number(c"rise", stairs.rise);
+            f.add(
+                PropertyTarget::Temporary,
+                scratch.view(),
+                c"risers",
+                wide_str!("Risers"),
+                REAL_VALUE,
+            );
+            f.add(
+                PropertyTarget::Temporary,
+                scratch.view(),
+                c"rise",
+                wide_str!("Rise"),
+                POSITIVE,
+            );
+            if !item.is(c"type", c"straight") {
+                scratch.edit().set_text(
+                    c"turn",
+                    if item.is(c"turn", c"left") {
+                        c"left"
+                    } else {
+                        c"right"
+                    },
+                );
+                f.add(
+                    PropertyTarget::Temporary,
+                    scratch.view(),
+                    c"turn",
+                    wide_str!("Turn (left or right)"),
+                    LABEL,
+                );
+                if item.is(c"type", c"spiral") || item.is(c"type", c"curved") {
+                    f.add(
+                        PropertyTarget::Item,
+                        item,
+                        c"innerRadius",
+                        wide_str!("Inner radius"),
+                        POSITIVE,
+                    );
+                } else if item.is(c"type", c"u") {
+                    f.add(
+                        PropertyTarget::Item,
+                        item,
+                        c"gap",
+                        wide_str!("Gap"),
+                        DISTANCE,
+                    );
+                } else {
+                    f.add(
+                        PropertyTarget::Item,
+                        item,
+                        c"split",
+                        wide_str!("First flight risers"),
+                        REAL_VALUE,
+                    );
+                }
+            }
+        }
+        scratch.edit().set_number(
+            c"angle",
+            (item.num(c"rotation") * 180.0f64) / std::f64::consts::PI,
+        );
+        f.add(
+            PropertyTarget::Temporary,
+            scratch.view(),
+            c"angle",
+            wide_str!("Rotation (degrees)"),
+            REAL_VALUE,
+        );
+        if f.fields.len() <= 6 {
+            f.add(PropertyTarget::Item, item, c"x", wide_str!("X"), DISTANCE);
+            f.add(PropertyTarget::Item, item, c"y", wide_str!("Y"), DISTANCE);
+        }
+    } else if !item.is_null() {
+        f.add(
+            PropertyTarget::Item,
+            item,
+            c"label",
+            wide_str!("Label"),
+            LABEL,
+        );
+        if !item.field(c"r").is_null() {
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"r",
+                wide_str!("Radius"),
+                POSITIVE,
+            );
+        }
+        if !item.field(c"width").is_null() {
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"width",
+                wide_str!("Width"),
+                POSITIVE,
+            );
+        }
+        if !item.field(c"size").is_null() {
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"size",
+                wide_str!("Size"),
+                POSITIVE,
+            );
+        }
+        if !item.field(c"pitch").is_null() {
+            f.add(
+                PropertyTarget::Item,
+                item,
+                c"pitch",
+                wide_str!("Rise per 12 inches"),
+                REAL_VALUE,
+            );
+        }
+    }
+    (f, scratch)
 }
 
 unsafe fn properties(command: i32) {
-    let old: bool = app().spec_edit.get();
-    app()
-        .spec_edit
-        .set((command == SPEC && app().sel.get() != (null_mut::<c_void>() as *mut Json)));
+    let editor = app();
+    let _mode = TemporaryCell::new(
+        &editor.spec_edit,
+        command == SPEC && !editor.sel.get().is_null(),
+    );
     if command == SPEC && selection_count() > 1 {
         inspect_selection();
     } else {
         single_properties(command);
     }
-    app().spec_edit.set(old);
 }
 
 #[no_mangle]
@@ -181,487 +777,51 @@ pub unsafe extern "C" fn single_properties(command: i32) {
     {
         return;
     }
-    let mut f: Form = Form::default();
-    let o: *mut Json = app().sel.get();
-    let temp: *mut Json = node(OBJECT);
-    let p: *mut Json = plan();
-    let s: *mut Json = settings(p);
-    f.title = wide_ptr!("Object Specification");
-    if command == DEFAULTS {
-        f.title = wide_ptr!("Default Settings");
-        field(
-            &raw mut f,
-            s,
-            c"exteriorWallThickness".as_ptr().cast_mut(),
-            wide_ptr!("Exterior wall"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            s,
-            c"interiorWallThickness".as_ptr().cast_mut(),
-            wide_ptr!("Interior wall"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            s,
-            c"ceilingHeight".as_ptr().cast_mut(),
-            wide_ptr!("Ceiling height"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            s,
-            c"floorThickness".as_ptr().cast_mut(),
-            wide_ptr!("Floor structure"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            get(s, c"door".as_ptr().cast_mut()),
-            c"width".as_ptr().cast_mut(),
-            wide_ptr!("Door width"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            get(s, c"door".as_ptr().cast_mut()),
-            c"height".as_ptr().cast_mut(),
-            wide_ptr!("Door height"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            get(s, c"window".as_ptr().cast_mut()),
-            c"width".as_ptr().cast_mut(),
-            wide_ptr!("Window width"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            get(s, c"window".as_ptr().cast_mut()),
-            c"height".as_ptr().cast_mut(),
-            wide_ptr!("Window height"),
-            POSITIVE,
-        );
-    } else if command == SAVE_CAMERA {
-        f.title = wide_ptr!("Save Camera");
-        setstr(
-            temp,
-            c"name".as_ptr().cast_mut(),
-            c"Camera".as_ptr().cast_mut(),
-        );
-        field(
-            &raw mut f,
-            temp,
-            c"name".as_ptr().cast_mut(),
-            wide_ptr!("View name"),
-            LABEL,
-        );
-    } else if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
-        f.title = wide_ptr!("Door / Window Specification");
-        field(
-            &raw mut f,
-            o,
-            c"width".as_ptr().cast_mut(),
-            wide_ptr!("Width"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            o,
-            c"height".as_ptr().cast_mut(),
-            wide_ptr!("Height"),
-            POSITIVE,
-        );
-        field(
-            &raw mut f,
-            o,
-            c"sill".as_ptr().cast_mut(),
-            wide_ptr!("Sill height"),
-            DISTANCE,
-        );
-        field(
-            &raw mut f,
-            o,
-            c"offset".as_ptr().cast_mut(),
-            wide_ptr!("Center from start"),
-            POSITIVE,
-        );
-    } else if !get(o, c"a".as_ptr().cast_mut()).is_null() {
-        if !get(o, c"thickness".as_ptr().cast_mut()).is_null() {
-            f.title = wide_ptr!("Wall Specification");
-            field(
-                &raw mut f,
-                o,
-                c"thickness".as_ptr().cast_mut(),
-                wide_ptr!("Thickness"),
-                POSITIVE,
-            );
-            field(
-                &raw mut f,
-                o,
-                c"height".as_ptr().cast_mut(),
-                wide_ptr!("Height"),
-                POSITIVE,
-            );
-        }
-        if !get(o, c"depth".as_ptr().cast_mut()).is_null() {
-            field(
-                &raw mut f,
-                o,
-                c"width".as_ptr().cast_mut(),
-                wide_ptr!("Width"),
-                POSITIVE,
-            );
-            field(
-                &raw mut f,
-                o,
-                c"depth".as_ptr().cast_mut(),
-                wide_ptr!("Depth"),
-                POSITIVE,
-            );
-        }
-        setnum(temp, c"length".as_ptr().cast_mut(), length(vec(o)));
-        field(
-            &raw mut f,
-            temp,
-            c"length".as_ptr().cast_mut(),
-            wide_ptr!("Length"),
-            POSITIVE,
-        );
-        if !get(o, c"offset".as_ptr().cast_mut()).is_null() {
-            field(
-                &raw mut f,
-                o,
-                c"offset".as_ptr().cast_mut(),
-                wide_ptr!("Offset"),
-                DISTANCE,
-            );
-        }
-    } else if !get(o, c"at".as_ptr().cast_mut()).is_null() {
-        let note: bool =
-            (get(o, c"text".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-        f.title = if (note as i32) != 0 {
-            wide_ptr!("Text Specification")
-        } else {
-            wide_ptr!("Room Specification")
-        };
-        field(
-            &raw mut f,
-            o,
-            if (note as i32) != 0 {
-                c"text".as_ptr().cast_mut()
-            } else {
-                c"name".as_ptr().cast_mut()
-            },
-            if (note as i32) != 0 {
-                wide_ptr!("Text")
-            } else {
-                wide_ptr!("Room name")
-            },
-            LABEL,
-        );
-        if note {
-            field(
-                &raw mut f,
-                o,
-                c"size".as_ptr().cast_mut(),
-                wide_ptr!("Text size"),
-                POSITIVE,
-            );
-        }
-    } else if !get(o, c"x".as_ptr().cast_mut()).is_null() {
-        field(
-            &raw mut f,
-            o,
-            c"label".as_ptr().cast_mut(),
-            wide_ptr!("Label"),
-            LABEL,
-        );
-        field(
-            &raw mut f,
-            o,
-            c"width".as_ptr().cast_mut(),
-            wide_ptr!("Width"),
-            POSITIVE,
-        );
-        if !get(o, c"catalogId".as_ptr().cast_mut()).is_null() {
-            field(
-                &raw mut f,
-                o,
-                c"depth".as_ptr().cast_mut(),
-                wide_ptr!("Depth"),
-                POSITIVE,
-            );
-            field(
-                &raw mut f,
-                o,
-                c"height".as_ptr().cast_mut(),
-                wide_ptr!("Height"),
-                POSITIVE,
-            );
-            field(
-                &raw mut f,
-                o,
-                c"elevation".as_ptr().cast_mut(),
-                wide_ptr!("Above floor"),
-                DISTANCE,
-            );
-        } else if (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0
-            || (is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"landing".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            f.title =
-                if (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0 {
-                    wide_ptr!("Ramp Specification")
-                } else {
-                    wide_ptr!("Landing Specification")
-                };
-            field(
-                &raw mut f,
-                o,
-                c"length".as_ptr().cast_mut(),
-                wide_ptr!("Length"),
-                POSITIVE,
-            );
-            setnum(
-                temp,
-                c"rise".as_ptr().cast_mut(),
-                stair_layout(p, o, None, null_mut::<c_void>()).rise,
-            );
-            field(
-                &raw mut f,
-                temp,
-                c"rise".as_ptr().cast_mut(),
-                wide_ptr!("Rise"),
-                POSITIVE,
-            );
-        } else {
-            f.title = wide_ptr!("Stair Specification");
-            if is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"spiral".as_ptr().cast_mut(),
-            ) {
-                field(
-                    &raw mut f,
-                    o,
-                    c"treadAngle".as_ptr().cast_mut(),
-                    wide_ptr!("Tread angle (degrees)"),
-                    REAL_VALUE,
-                );
-            } else {
-                field(
-                    &raw mut f,
-                    o,
-                    c"tread".as_ptr().cast_mut(),
-                    wide_ptr!("Tread depth"),
-                    POSITIVE,
-                );
-            }
-            let stairs: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
-            setnum(temp, c"risers".as_ptr().cast_mut(), stairs.risers as f64);
-            setnum(temp, c"rise".as_ptr().cast_mut(), stairs.rise);
-            field(
-                &raw mut f,
-                temp,
-                c"risers".as_ptr().cast_mut(),
-                wide_ptr!("Risers"),
-                REAL_VALUE,
-            );
-            field(
-                &raw mut f,
-                temp,
-                c"rise".as_ptr().cast_mut(),
-                wide_ptr!("Rise"),
-                POSITIVE,
-            );
-            if !is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"straight".as_ptr().cast_mut(),
-            ) {
-                setstr(
-                    temp,
-                    c"turn".as_ptr().cast_mut(),
-                    if (is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        c"left".as_ptr().cast_mut()
-                    } else {
-                        c"right".as_ptr().cast_mut()
-                    },
-                );
-                field(
-                    &raw mut f,
-                    temp,
-                    c"turn".as_ptr().cast_mut(),
-                    wide_ptr!("Turn (left or right)"),
-                    LABEL,
-                );
-                if (is(
-                    o,
-                    c"type".as_ptr().cast_mut(),
-                    c"spiral".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        o,
-                        c"type".as_ptr().cast_mut(),
-                        c"curved".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    field(
-                        &raw mut f,
-                        o,
-                        c"innerRadius".as_ptr().cast_mut(),
-                        wide_ptr!("Inner radius"),
-                        POSITIVE,
-                    );
-                } else if is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut()) {
-                    field(
-                        &raw mut f,
-                        o,
-                        c"gap".as_ptr().cast_mut(),
-                        wide_ptr!("Gap"),
-                        DISTANCE,
-                    );
-                } else {
-                    field(
-                        &raw mut f,
-                        o,
-                        c"split".as_ptr().cast_mut(),
-                        wide_ptr!("First flight risers"),
-                        REAL_VALUE,
-                    );
-                }
-            }
-        }
-        setnum(
-            temp,
-            c"angle".as_ptr().cast_mut(),
-            (num(o, c"rotation".as_ptr().cast_mut()) * 180.0f64) / 3.141592653589793f64,
-        );
-        field(
-            &raw mut f,
-            temp,
-            c"angle".as_ptr().cast_mut(),
-            wide_ptr!("Rotation (degrees)"),
-            REAL_VALUE,
-        );
-        if f.n <= 6 {
-            field(
-                &raw mut f,
-                o,
-                c"x".as_ptr().cast_mut(),
-                wide_ptr!("X"),
-                DISTANCE,
-            );
-            field(
-                &raw mut f,
-                o,
-                c"y".as_ptr().cast_mut(),
-                wide_ptr!("Y"),
-                DISTANCE,
-            );
-        }
-    } else if !o.is_null() {
-        field(
-            &raw mut f,
-            o,
-            c"label".as_ptr().cast_mut(),
-            wide_ptr!("Label"),
-            LABEL,
-        );
-        if !get(o, c"r".as_ptr().cast_mut()).is_null() {
-            field(
-                &raw mut f,
-                o,
-                c"r".as_ptr().cast_mut(),
-                wide_ptr!("Radius"),
-                POSITIVE,
-            );
-        }
-        if !get(o, c"width".as_ptr().cast_mut()).is_null() {
-            field(
-                &raw mut f,
-                o,
-                c"width".as_ptr().cast_mut(),
-                wide_ptr!("Width"),
-                POSITIVE,
-            );
-        }
-        if !get(o, c"size".as_ptr().cast_mut()).is_null() {
-            field(
-                &raw mut f,
-                o,
-                c"size".as_ptr().cast_mut(),
-                wide_ptr!("Size"),
-                POSITIVE,
-            );
-        }
-        if !get(o, c"pitch".as_ptr().cast_mut()).is_null() {
-            field(
-                &raw mut f,
-                o,
-                c"pitch".as_ptr().cast_mut(),
-                wide_ptr!("Rise per 12 inches"),
-                REAL_VALUE,
-            );
-        }
-    }
-    if f.n == 0 || !ask(&raw mut f) {
-        drop(temp);
+    let o = app().sel.get();
+    let p = plan();
+    let (mut f, mut scratch) = property_fields(
+        command,
+        PlanRef::from_raw(o),
+        PlanRef::from_raw(settings(p)),
+        || stair_layout(p, o, None, null_mut()),
+    );
+    if !f.show(null_mut()) || p != plan() || (command == SPEC && app().sel.get() != o) {
         return;
+    }
+    f.apply(PropertyTarget::Temporary, scratch.edit());
+    if command == DEFAULTS {
+        let current = settings(p);
+        f.apply(PropertyTarget::Defaults, PlanEdit::from_raw(current));
+        let mut settings = PlanEdit::from_raw(current);
+        f.apply(PropertyTarget::Door, settings.field(c"door"));
+        f.apply(PropertyTarget::Window, settings.field(c"window"));
+    } else if command != SAVE_CAMERA {
+        f.apply(PropertyTarget::Item, PlanEdit::from_raw(o));
     }
     let mut ok: bool = true;
     if command == SAVE_CAMERA {
         let cam: *mut Json = create(p, c"cameras".as_ptr().cast_mut(), null_mut::<i8>());
-        setstr(
-            cam,
-            c"name".as_ptr().cast_mut(),
-            text(temp, c"name".as_ptr().cast_mut()),
-        );
+        PlanEdit::from_raw(cam).set_text(c"name", scratch.view().text(c"name"));
         capture_camera(cam);
     } else if command == SPEC {
-        if !get(temp, c"turn".as_ptr().cast_mut()).is_null() {
-            let turn: *mut i8 = text(temp, c"turn".as_ptr().cast_mut());
-            if _stricmp(turn, c"left".as_ptr().cast_mut()) != 0
-                && _stricmp(turn, c"right".as_ptr().cast_mut()) != 0
-            {
-                ok = false;
+        let values = scratch.view();
+        if !values.field(c"turn").is_null() {
+            let turn = values.text(c"turn").to_bytes();
+            if turn.eq_ignore_ascii_case(b"left") {
+                PlanEdit::from_raw(o).set_text(c"turn", c"left");
+            } else if turn.eq_ignore_ascii_case(b"right") {
+                PlanEdit::from_raw(o).set_text(c"turn", c"right");
             } else {
-                setstr(
-                    o,
-                    c"turn".as_ptr().cast_mut(),
-                    if _stricmp(turn, c"left".as_ptr().cast_mut()) != 0 {
-                        c"right".as_ptr().cast_mut()
-                    } else {
-                        c"left".as_ptr().cast_mut()
-                    },
-                );
+                ok = false;
             }
         }
-        {
-            let mut i: i32 = 0;
-            while i < f.n {
-                {
-                    let a: *mut Field = (&raw mut f.fields as *mut Field).offset(i as isize);
-                    if (*a).o == temp
-                        && ((*a).edited as i32) != 0
-                        && (strcmp((*a).key, c"rise".as_ptr().cast_mut()) == 0
-                            || strcmp((*a).key, c"risers".as_ptr().cast_mut()) == 0)
-                    {
-                        setnum(o, (*a).key, (*a).value);
-                    }
+        for field in &f.fields {
+            if field.target == PropertyTarget::Temporary
+                && matches!(field.key.to_bytes(), b"rise" | b"risers")
+            {
+                if let Some(number) = field.changed {
+                    PlanEdit::from_raw(o).set_number(&field.key, number);
                 }
-                i += 1;
             }
         }
         if (!get(o, c"risers".as_ptr().cast_mut()).is_null()
@@ -673,19 +833,18 @@ pub unsafe extern "C" fn single_properties(command: i32) {
         if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
             ok = place_opening(p, host(p, o), o, num(o, c"offset".as_ptr().cast_mut()));
         }
-        if !get(temp, c"length".as_ptr().cast_mut()).is_null() {
-            let end: V = along(o, num(temp, c"length".as_ptr().cast_mut()));
+        if !values.field(c"length").is_null() {
+            let end: V = along(o, values.num(c"length"));
             if !get(o, c"thickness".as_ptr().cast_mut()).is_null() {
                 ok = move_wall(p, o, pt(o, c"a".as_ptr().cast_mut()), end);
             } else {
                 setpt(o, c"b".as_ptr().cast_mut(), end);
             }
         }
-        if !get(temp, c"angle".as_ptr().cast_mut()).is_null() {
-            setnum(
-                o,
-                c"rotation".as_ptr().cast_mut(),
-                (num(temp, c"angle".as_ptr().cast_mut()) * 3.141592653589793f64) / 180.0f64,
+        if !values.field(c"angle").is_null() {
+            PlanEdit::from_raw(o).set_number(
+                c"rotation",
+                (values.num(c"angle") * 3.141592653589793f64) / 180.0f64,
             );
         }
         if !get(o, c"risers".as_ptr().cast_mut()).is_null()
@@ -697,7 +856,6 @@ pub unsafe extern "C" fn single_properties(command: i32) {
             ok = false;
         }
     }
-    drop(temp);
     changed(ok);
 }
 
@@ -3038,43 +3196,36 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
     } else if t == SITE_LINE || t == SITE_HILL || t == SITE_VALLEY {
         let line: bool = t == SITE_LINE;
         let draft: *mut Json = node(OBJECT);
-        let mut f: Form = Form {
-            title: if (line as i32) != 0 {
-                wide_ptr!("Elevation Line")
+        let mut f = PropertyForm::new(if line {
+            wide_str!("Elevation Line")
+        } else {
+            (if t == SITE_HILL {
+                wide_str!("Hill")
             } else {
-                (if t == SITE_HILL {
-                    wide_ptr!("Hill")
-                } else {
-                    wide_ptr!("Valley")
-                })
-            },
-            ..Default::default()
-        };
+                wide_str!("Valley")
+            })
+        });
         setnum(
             draft,
             c"value".as_ptr().cast_mut(),
             (if (line as i32) != 0 { 0 } else { 48 }) as f64,
         );
-        field(
-            &raw mut f,
-            draft,
-            c"value".as_ptr().cast_mut(),
-            if (line as i32) != 0 {
-                wide_ptr!("Elevation")
+        f.add(
+            PropertyTarget::Item,
+            PlanRef::from_raw(draft),
+            c"value",
+            if line {
+                wide_str!("Elevation")
             } else {
                 (if t == SITE_HILL {
-                    wide_ptr!("Height")
+                    wide_str!("Height")
                 } else {
-                    wide_ptr!("Depth")
+                    wide_str!("Depth")
                 })
             },
-            if (line as i32) != 0 {
-                DISTANCE
-            } else {
-                POSITIVE
-            },
+            if line { DISTANCE } else { POSITIVE },
         );
-        if !ask(&raw mut f) {
+        if !f.edit_private(PlanEdit::from_raw(draft)) {
             drop(draft);
             return;
         }
@@ -3265,18 +3416,15 @@ pub unsafe extern "C" fn place_at(pos: V) {
                 site_default_elevation(pos)
             },
         );
-        let mut f: Form = Form {
-            title: wide_ptr!("Elevation Point"),
-            ..Default::default()
-        };
-        field(
-            &raw mut f,
-            draft,
-            c"z".as_ptr().cast_mut(),
-            wide_ptr!("Elevation"),
+        let mut f = PropertyForm::new(wide_str!("Elevation Point"));
+        f.add(
+            PropertyTarget::Item,
+            PlanRef::from_raw(draft),
+            c"z",
+            wide_str!("Elevation"),
             DISTANCE,
         );
-        if ask(&raw mut f) {
+        if f.edit_private(PlanEdit::from_raw(draft)) {
             let site: *mut Json = terrain_edit();
             if nearby.is_null() {
                 nearby = create(site, c"points".as_ptr().cast_mut(), null_mut::<i8>());
@@ -3316,26 +3464,27 @@ pub unsafe extern "C" fn place_at(pos: V) {
         setstr(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut());
         setstr(o, c"text".as_ptr().cast_mut(), c"Text".as_ptr().cast_mut());
         setnum(o, c"size".as_ptr().cast_mut(), 8.0f64);
-        let mut f: Form = Form::default();
-        f.title = wide_ptr!("Text Specification");
-        field(
-            &raw mut f,
-            o,
-            c"text".as_ptr().cast_mut(),
-            wide_ptr!("Text"),
+        let mut f = PropertyForm::new(&[]);
+        f.title = wide_str!("Text Specification");
+        f.add(
+            PropertyTarget::Item,
+            PlanRef::from_raw(o),
+            c"text",
+            wide_str!("Text"),
             LABEL,
         );
-        field(
-            &raw mut f,
-            o,
-            c"size".as_ptr().cast_mut(),
-            wide_ptr!("Text size"),
+        f.add(
+            PropertyTarget::Item,
+            PlanRef::from_raw(o),
+            c"size",
+            wide_str!("Text size"),
             POSITIVE,
         );
-        if !ask(&raw mut f) {
+        if !f.show(null_mut()) {
             erase(p, o);
             return;
         }
+        f.apply(PropertyTarget::Item, PlanEdit::from_raw(o));
     } else if t == WIRE {
         wire_click(pos, keydown(16));
         return;

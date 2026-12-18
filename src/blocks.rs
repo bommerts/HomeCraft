@@ -1064,18 +1064,15 @@ unsafe fn block_manager(insert: bool) {
         drop(rows);
         if action == 1 {
             let draft: *mut Json = copy(d);
-            let mut form: Form = Form {
-                title: wide_ptr!("Rename CAD Block"),
-                ..Default::default()
-            };
-            field(
-                &raw mut form,
-                draft,
-                c"name".as_ptr().cast_mut(),
-                wide_ptr!("Name"),
+            let mut form = PropertyForm::new(wide_str!("Rename CAD Block"));
+            form.add(
+                PropertyTarget::Item,
+                PlanRef::from_raw(draft),
+                c"name",
+                wide_str!("Name"),
                 LABEL,
             );
-            if ask(&raw mut form) {
+            if form.edit_private(PlanEdit::from_raw(draft)) {
                 if save_block_name(d, text(draft, c"name".as_ptr().cast_mut())) {
                     changed(true);
                 } else {

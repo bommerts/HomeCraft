@@ -1270,18 +1270,15 @@ unsafe fn save_view(new_view: bool) {
     let draft: *mut Json = node(OBJECT);
     capture_camera(draft);
     name_camera_copy(plan(), draft);
-    let mut f: Form = Form {
-        title: wide_ptr!("Save Camera"),
-        ..Default::default()
-    };
-    field(
-        &raw mut f,
-        draft,
-        c"name".as_ptr().cast_mut(),
-        wide_ptr!("View name"),
+    let mut f = PropertyForm::new(wide_str!("Save Camera"));
+    f.add(
+        PropertyTarget::Item,
+        PlanRef::from_raw(draft),
+        c"name",
+        wide_str!("View name"),
         LABEL,
     );
-    if (ask(&raw mut f) as i32) != 0
+    if (f.edit_private(PlanEdit::from_raw(draft)) as i32) != 0
         && (*trim_field(draft, c"name".as_ptr().cast_mut()) as i32) != 0
     {
         let c: *mut Json = create(plan(), c"cameras".as_ptr().cast_mut(), null_mut::<i8>());

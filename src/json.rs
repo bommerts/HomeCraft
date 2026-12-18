@@ -464,6 +464,12 @@ impl<'a> PlanRef<'a> {
         self.field(name).as_number(fallback)
     }
 
+    // Property dialogs compare the stored scalar payload, including
+    // boolean fields, without coercing strings or replacing defaults.
+    pub(crate) fn scalar_number(self) -> f64 {
+        self.0.map_or(0., |node| node.item().number)
+    }
+
     pub(crate) fn as_number(self, fallback: f64) -> f64 {
         self.0
             .filter(|n| n.kind() == NUMBER)
@@ -548,7 +554,11 @@ impl<'a> PlanEdit<'a> {
     }
 
     pub(crate) fn copy_field(&mut self, source: PlanRef<'_>, name: &CStr) {
-        if let Some(value) = source.field(name).duplicate() {
+        self.copy_value(name, source.field(name));
+    }
+
+    pub(crate) fn copy_value(&mut self, name: &CStr, source: PlanRef<'_>) {
+        if let Some(value) = source.duplicate() {
             self.replace(name, value);
         }
     }
