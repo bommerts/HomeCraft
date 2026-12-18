@@ -1,1055 +1,803 @@
+//! Layout sheets, the drawings placed on them and their default pages.
+//!
+//! The exported functions keep the native ABI. Every tree pointer they take is
+//! null or a live tree, text is terminated, and no tree is edited on another
+//! thread. They open a `PlanRef` or `PlanEdit` at that boundary, then pass it to
+//! safe code. Raw nodes remain only where another module still needs them, such
+//! as the projections behind a plan extent or a schedule size.
+
 use crate::*;
-#[no_mangle]
-pub static mut paper: [PaperSize; 10] = [
-    PaperSize {
-        id: c"letter".as_ptr().cast_mut(),
-        w: 8.5f64,
-        h: 11.0f64,
-    },
-    PaperSize {
-        id: c"legal".as_ptr().cast_mut(),
-        w: 8.5f64,
-        h: 14.0f64,
-    },
-    PaperSize {
-        id: c"tabloid".as_ptr().cast_mut(),
-        w: 11.0f64,
-        h: 17.0f64,
-    },
-    PaperSize {
-        id: c"arch-c".as_ptr().cast_mut(),
-        w: 18.0f64,
-        h: 24.0f64,
-    },
-    PaperSize {
-        id: c"arch-d".as_ptr().cast_mut(),
-        w: 24.0f64,
-        h: 36.0f64,
-    },
-    PaperSize {
-        id: c"arch-e".as_ptr().cast_mut(),
-        w: 36.0f64,
-        h: 48.0f64,
-    },
-    PaperSize {
-        id: c"a4".as_ptr().cast_mut(),
-        w: (210.0f64 / 25.4f64),
-        h: (297.0f64 / 25.4f64),
-    },
-    PaperSize {
-        id: c"a3".as_ptr().cast_mut(),
-        w: (297.0f64 / 25.4f64),
-        h: (420.0f64 / 25.4f64),
-    },
-    PaperSize {
-        id: c"a2".as_ptr().cast_mut(),
-        w: (420.0f64 / 25.4f64),
-        h: (594.0f64 / 25.4f64),
-    },
-    PaperSize {
-        id: c"a1".as_ptr().cast_mut(),
-        w: (594.0f64 / 25.4f64),
-        h: (841.0f64 / 25.4f64),
-    },
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    ffi::{CStr, CString},
+    iter::once,
+    ops::RangeInclusive,
+};
+
+const MAX_SHEETS: i32 = 128;
+const MAX_ITEMS: i32 = 2048;
+const MAX_PICTURES: i32 = 256;
+const MAX_PICTURE_BYTES: usize = 12 * 1024 * 1024;
+const EPSILON: f64 = 1e-6;
+const MASTER: &CStr = c"__master__";
+
+/// Paper names and sizes in inches.
+const PAPERS: [(&CStr, f64, f64); 10] = [
+    (c"letter", 8.5, 11.0),
+    (c"legal", 8.5, 14.0),
+    (c"tabloid", 11.0, 17.0),
+    (c"arch-c", 18.0, 24.0),
+    (c"arch-d", 24.0, 36.0),
+    (c"arch-e", 36.0, 48.0),
+    (c"a4", 210.0 / 25.4, 297.0 / 25.4),
+    (c"a3", 297.0 / 25.4, 420.0 / 25.4),
+    (c"a2", 420.0 / 25.4, 594.0 / 25.4),
+    (c"a1", 594.0 / 25.4, 841.0 / 25.4),
 ];
-#[no_mangle]
-pub static mut scales: [DrawingScale; 13] = [
-    DrawingScale {
-        name: c"1/16".as_ptr().cast_mut(),
-        divisor: 192.0f64,
-    },
-    DrawingScale {
-        name: c"3/32".as_ptr().cast_mut(),
-        divisor: 128.0f64,
-    },
-    DrawingScale {
-        name: c"1/8".as_ptr().cast_mut(),
-        divisor: 96.0f64,
-    },
-    DrawingScale {
-        name: c"3/16".as_ptr().cast_mut(),
-        divisor: 64.0f64,
-    },
-    DrawingScale {
-        name: c"1/4".as_ptr().cast_mut(),
-        divisor: 48.0f64,
-    },
-    DrawingScale {
-        name: c"3/8".as_ptr().cast_mut(),
-        divisor: 32.0f64,
-    },
-    DrawingScale {
-        name: c"1/2".as_ptr().cast_mut(),
-        divisor: 24.0f64,
-    },
-    DrawingScale {
-        name: c"3/4".as_ptr().cast_mut(),
-        divisor: 16.0f64,
-    },
-    DrawingScale {
-        name: c"1".as_ptr().cast_mut(),
-        divisor: 12.0f64,
-    },
-    DrawingScale {
-        name: c"1:200".as_ptr().cast_mut(),
-        divisor: 200.0f64,
-    },
-    DrawingScale {
-        name: c"1:100".as_ptr().cast_mut(),
-        divisor: 100.0f64,
-    },
-    DrawingScale {
-        name: c"1:50".as_ptr().cast_mut(),
-        divisor: 50.0f64,
-    },
-    DrawingScale {
-        name: c"1:20".as_ptr().cast_mut(),
-        divisor: 20.0f64,
-    },
+const DEFAULT_PAPER: usize = 4;
+
+const SCALES: [(&CStr, f64); 13] = [
+    (c"1/16", 192.0),
+    (c"3/32", 128.0),
+    (c"1/8", 96.0),
+    (c"3/16", 64.0),
+    (c"1/4", 48.0),
+    (c"3/8", 32.0),
+    (c"1/2", 24.0),
+    (c"3/4", 16.0),
+    (c"1", 12.0),
+    (c"1:200", 200.0),
+    (c"1:100", 100.0),
+    (c"1:50", 50.0),
+    (c"1:20", 20.0),
 ];
+const DEFAULT_SCALE: usize = 4;
+const FIRST_METRIC: usize = 9;
+
+/// Drawing kinds with their display names and layout layers.
+const KINDS: [(&CStr, &CStr, &CStr); 13] = [
+    (c"plan", c"Plan View", c"views"),
+    (c"view3d", c"3D View", c"views"),
+    (c"elevation", c"Elevation View", c"views"),
+    (c"schedule", c"Schedule", c"schedules"),
+    (c"text", c"Text", c"text"),
+    (c"image", c"Picture", c"pictures"),
+    (c"line", c"Line", c"cad"),
+    (c"rect", c"Box", c"cad"),
+    (c"circle", c"Circle", c"cad"),
+    (c"cloud", c"Revision Cloud", c"cad"),
+    (c"dim", c"Dimension", c"dims"),
+    (c"callout", c"Callout", c"text"),
+    (c"table", c"Layout Table", c"schedules"),
+];
+
+// The native dialogs and tests read these tables. They are never written.
+#[no_mangle]
+pub static mut paper: [PaperSize; 10] = {
+    let mut out = [PaperSize {
+        id: null_mut(),
+        w: 0.0,
+        h: 0.0,
+    }; 10];
+    let mut i = 0;
+    while i < out.len() {
+        let (id, w, h) = PAPERS[i];
+        out[i] = PaperSize {
+            id: id.as_ptr().cast_mut(),
+            w,
+            h,
+        };
+        i += 1;
+    }
+    out
+};
+#[no_mangle]
+pub static mut scales: [DrawingScale; 13] = {
+    let mut out = [DrawingScale {
+        name: null_mut(),
+        divisor: 0.0,
+    }; 13];
+    let mut i = 0;
+    while i < out.len() {
+        let (name, divisor) = SCALES[i];
+        out[i] = DrawingScale {
+            name: name.as_ptr().cast_mut(),
+            divisor,
+        };
+        i += 1;
+    }
+    out
+};
+
+/// A detached tree, or null. Early returns release it.
+struct OwnedTree(*mut Json);
+
+impl OwnedTree {
+    fn new(kind: i32) -> Self {
+        Self(node(kind))
+    }
+
+    /// # Safety
+    /// The caller gives up its only reference to a detached tree, or null.
+    unsafe fn from_raw(tree: *mut Json) -> Self {
+        Self(tree)
+    }
+
+    /// # Safety
+    /// The source must be null or a live tree.
+    unsafe fn copy(source: *mut Json) -> Self {
+        Self(copy(source))
+    }
+
+    fn view(&self) -> PlanRef<'_> {
+        // SAFETY: this owns the tree, and an edit needs a mutable borrow.
+        unsafe { PlanRef::from_raw(self.0) }
+    }
+
+    fn edit(&mut self) -> PlanEdit<'_> {
+        // SAFETY: this is the only owner of the tree.
+        unsafe { PlanEdit::from_raw(self.0) }
+    }
+
+    /// For callbacks that take a node. Ownership stays here.
+    fn raw(&self) -> *mut Json {
+        self.0
+    }
+
+    fn into_raw(self) -> *mut Json {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for OwnedTree {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner. Null is ignored.
+        unsafe { drop(self.0) }
+    }
+}
+
+fn key(name: &CStr) -> *mut i8 {
+    name.as_ptr().cast_mut()
+}
+
+/// Replace a field in place. An empty tree leaves the field unchanged.
+fn put_tree(target: &mut PlanEdit<'_>, name: &CStr, value: OwnedTree) {
+    // SAFETY: put copies the key and always consumes the detached value.
+    unsafe {
+        put(target.as_mut_ptr(), key(name), value.into_raw());
+    }
+}
+
+fn push_array<'a>(list: &'a mut PlanEdit<'_>) -> PlanEdit<'a> {
+    // SAFETY: push consumes the new node. The child borrows its list.
+    unsafe { PlanEdit::from_raw(push(list.as_mut_ptr(), node(ARRAY))) }
+}
+
+fn push_text(list: &mut PlanEdit<'_>, value: &CStr) {
+    // SAFETY: the text is copied, and push consumes the new node.
+    unsafe {
+        push(list.as_mut_ptr(), string_value(key(value)));
+    }
+}
+
+fn require_kind(target: &mut PlanEdit<'_>, name: &CStr, kind: i32) {
+    if target.view().field(name).kind() != kind {
+        put_tree(target, name, OwnedTree::new(kind));
+    }
+}
+
+fn new_key(item: &mut PlanEdit<'_>) {
+    // SAFETY: the item is exclusively borrowed. The collection name only
+    // supplies the prefix of the new ID.
+    unsafe { assign_entity_id(item.as_mut_ptr(), key(c"items")) }
+}
+
+/// Copy text and its terminator into a native buffer, cutting it to fit.
+///
+/// # Safety
+/// `out` must have room for `capacity` bytes, which cannot be zero.
+unsafe fn write_text(out: *mut i8, capacity: usize, text: &CStr) {
+    let bytes = text.to_bytes();
+    let n = bytes.len().min(capacity - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr().cast(), out, n);
+    out.add(n).write(0);
+}
+
+fn c_string(text: Vec<u8>) -> CString {
+    CString::new(text).unwrap_or_default()
+}
+
+/// Join text that may have been cut within a character, dropping the parts.
+fn join_text(parts: &[&[u8]]) -> CString {
+    let joined = parts.concat();
+    let valid = joined
+        .utf8_chunks()
+        .flat_map(|chunk| chunk.valid().bytes())
+        .collect();
+    c_string(valid)
+}
+
+fn cut(text: &CStr, limit: usize) -> &[u8] {
+    let bytes = text.to_bytes();
+    &bytes[..bytes.len().min(limit)]
+}
+
+/// The spaces of the C locale, including the vertical tab.
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t'..=b'\r')
+}
+
+fn after_space(text: &[u8]) -> &[u8] {
+    let n = text.iter().take_while(|&&b| is_space(b)).count();
+    &text[n..]
+}
+
+fn starts_with_ignoring_case(text: &[u8], prefix: &[u8]) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// Read leading digits, stopping at the largest value like `strtol`.
+fn leading_number(text: &[u8]) -> Option<(i32, &[u8])> {
+    let n = text.iter().take_while(|b| b.is_ascii_digit()).count();
+    let (digits, rest) = text.split_at(n);
+    let value = digits.iter().fold(0i32, |value, &b| {
+        value.saturating_mul(10).saturating_add(i32::from(b - b'0'))
+    });
+    (n != 0).then_some((value, rest))
+}
+
+fn one_of(o: PlanRef<'_>, name: &CStr, options: &[&CStr]) -> bool {
+    let value = o.text(name);
+    options.iter().any(|&option| option == value)
+}
+
+fn kind_is(o: PlanRef<'_>, kinds: &[&CStr]) -> bool {
+    one_of(o, c"kind", kinds)
+}
+
+fn item_kind(o: PlanRef<'_>) -> Option<&'static CStr> {
+    let kind = o.text(c"kind");
+    KINDS.iter().map(|k| k.0).find(|&k| k == kind)
+}
+
+fn is_master(sheet: PlanRef<'_>) -> bool {
+    sheet.is(c"id", MASTER)
+}
+
+fn is_two_point(o: PlanRef<'_>) -> bool {
+    kind_is(o, &[c"line", c"dim"])
+}
+
+fn is_picture(o: PlanRef<'_>) -> bool {
+    kind_is(o, &[c"image", c"view3d"])
+}
+
+fn scale_position(o: PlanRef<'_>) -> Option<usize> {
+    let name = o.text(c"scale");
+    SCALES.iter().position(|scale| scale.0 == name)
+}
+
+fn scale_of(o: PlanRef<'_>) -> usize {
+    scale_position(o).unwrap_or(DEFAULT_SCALE)
+}
+
+fn divisor_of(o: PlanRef<'_>) -> f64 {
+    SCALES[scale_of(o)].1
+}
+
+/// A fixed scale, or none for "auto".
+fn chosen_scale(o: PlanRef<'_>) -> Option<usize> {
+    (!o.is(c"scale", c"auto")).then(|| scale_of(o))
+}
+
+/// The last scale which fits, or the first when none of them do.
+fn last_fit(range: RangeInclusive<usize>, fits: impl Fn(f64) -> bool) -> usize {
+    let first = *range.start();
+    range.rev().find(|&i| fits(SCALES[i].1)).unwrap_or(first)
+}
+
+fn metric_plan() -> bool {
+    // SAFETY: the current plan is live and only read here.
+    unsafe { units(plan()) >= MM }
+}
+
+fn middle(b: Bounds) -> V {
+    mul(add(b.lo, b.hi), 0.5)
+}
+
+fn extent(b: Bounds) -> V {
+    sub(b.hi, b.lo)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn scale_index(o: *mut Json) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[DrawingScale; 13]>() / size_of::<DrawingScale>()) as i32)) {
-            if is(
-                o,
-                c"scale".as_ptr().cast_mut(),
-                (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).name,
-            ) {
-                return i;
-            }
-            i += 1;
+    scale_of(PlanRef::from_raw(o)) as i32
+}
+
+fn paper_index(o: PlanRef<'_>) -> Option<usize> {
+    let name = o.text(c"paper");
+    PAPERS.iter().position(|size| size.0 == name)
+}
+
+fn frame_of(layout: PlanRef<'_>, sheet: PlanRef<'_>) -> PaperFrame {
+    let defaults = layout.field(c"defaults");
+    let (_, short, long) = PAPERS[paper_index(sheet).unwrap_or(DEFAULT_PAPER)];
+    let (w, h) = if sheet.is(c"orientation", c"portrait") {
+        (short, long)
+    } else {
+        (long, short)
+    };
+    let mut frame = PaperFrame {
+        w,
+        h,
+        m: clamp(defaults.number(c"margin", 0.5), 0.1, fmin(w, h) / 6.0),
+        right: 0.0,
+        bottom: 0.0,
+        pad: if fmax(w, h) >= 20.0 { 0.3 } else { 0.2 },
+    };
+    if !defaults.is(c"strip", c"none") {
+        if defaults.is(c"strip", c"right")
+            || (!defaults.is(c"strip", c"bottom") && w >= h && w >= 16.5)
+        {
+            frame.right = clamp(w * 0.09, 2.25, 3.5);
+        } else {
+            frame.bottom = clamp(h * 0.115, 0.95, 1.6);
         }
     }
-    return 4;
+    frame
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_frame(layout: *mut Json, sheet: *mut Json) -> PaperFrame {
-    let d: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
-    let mut k: i32 = 4;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[PaperSize; 10]>() / size_of::<PaperSize>()) as i32)) {
-            if is(
-                sheet,
-                c"paper".as_ptr().cast_mut(),
-                (*((&raw mut paper) as *mut PaperSize).offset(i as isize)).id,
-            ) {
-                k = i;
-            }
-            i += 1;
-        }
-    }
-    let portrait: bool = is(
-        sheet,
-        c"orientation".as_ptr().cast_mut(),
-        c"portrait".as_ptr().cast_mut(),
-    );
-    let w: f64 = (if ((portrait as i32) != 0) {
-        (*((&raw mut paper) as *mut PaperSize).offset(k as isize)).w
-    } else {
-        (*((&raw mut paper) as *mut PaperSize).offset(k as isize)).h
-    });
-    let h: f64 = (if ((portrait as i32) != 0) {
-        (*((&raw mut paper) as *mut PaperSize).offset(k as isize)).h
-    } else {
-        (*((&raw mut paper) as *mut PaperSize).offset(k as isize)).w
-    });
-    let mut b: PaperFrame = PaperFrame {
-        w: w,
-        h: h,
-        m: clamp(
-            number(d, c"margin".as_ptr().cast_mut(), 0.5f64),
-            0.1f64,
-            (fmin(w, h) / 6.0f64),
-        ),
-        right: 0.0f64,
-        bottom: 0.0f64,
-        pad: (if (fmax(w, h) >= 20.0f64) {
-            0.3f64
-        } else {
-            0.2f64
-        }),
-    };
-    if !is(d, c"strip".as_ptr().cast_mut(), c"none".as_ptr().cast_mut()) {
-        if (((is(
-            d,
-            c"strip".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-            || ((!is(
-                d,
-                c"strip".as_ptr().cast_mut(),
-                c"bottom".as_ptr().cast_mut(),
-            ) && (w >= h))
-                && (w >= 16.5f64)))
-        {
-            (b).right = clamp((w * 0.09f64), 2.25f64, 3.5f64);
-        } else {
-            (b).bottom = clamp((h * 0.115f64), 0.95f64, 1.6f64);
-        }
-    }
-    return b;
+    frame_of(PlanRef::from_raw(layout), PlanRef::from_raw(sheet))
 }
 
-fn floor_box(box_: Bounds) -> V {
-    return v(
-        fmax(12.0f64, (((box_).hi).x - ((box_).lo).x)),
-        fmax(12.0f64, (((box_).hi).y - ((box_).lo).y)),
-    );
+fn floor_box(b: Bounds) -> V {
+    v(fmax(12.0, b.hi.x - b.lo.x), fmax(12.0, b.hi.y - b.lo.y))
 }
 
 fn floor_space(b: PaperFrame, title: bool) -> V {
-    let x: f64 = ((b).m + (b).pad);
-    return v(
-        (((b).w - (2.0f64 * x)) - (b).right),
-        fmax(
-            1.0f64,
-            ((((b).h - (2.0f64 * x)) - (b).bottom)
-                - (if ((title as i32) != 0) {
-                    0.7f64
-                } else {
-                    0.0f64
-                })),
-        ),
-    );
+    let x = b.m + b.pad;
+    let heading = if title { 0.7 } else { 0.0 };
+    v(
+        b.w - 2.0 * x - b.right,
+        fmax(1.0, b.h - 2.0 * x - b.bottom - heading),
+    )
 }
 
-unsafe fn place_plan(layout: *mut Json, s: *mut Json, o: *mut Json, mut scale: i32) {
-    let b: PaperFrame = sheet_frame(layout, s);
-    let title: bool = flag(o, c"showTitle".as_ptr().cast_mut());
-    let room: V = floor_space(b, title);
-    let box_: Bounds = sheet_plan_extent(o);
-    let center: V = mul(add((box_).lo, (box_).hi), 0.5f64);
-    let ext: V = floor_box(box_);
-    setnum(o, c"cx".as_ptr().cast_mut(), (center).x);
-    setnum(o, c"cy".as_ptr().cast_mut(), (center).y);
-    if (scale < 0) {
-        let metric: bool = (units(plan()) >= MM);
-        scale = (if ((metric as i32) != 0) { 9 } else { 0 });
-        {
-            let mut i: i32 = scale;
-            while (i <= (if ((metric as i32) != 0) { 11 } else { 4 })) {
-                if (((((ext).x
-                    / (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).divisor)
-                    + 0.6f64)
-                    <= ((room).x + 1e-09f64))
-                    && ((((ext).y
-                        / (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).divisor)
-                        + 0.6f64)
-                        <= ((room).y + 1e-09f64)))
-                {
-                    scale = i;
-                }
-                i += 1;
-            }
-        }
-    }
-    setstr(
-        o,
-        c"scale".as_ptr().cast_mut(),
-        (*((&raw mut scales) as *mut DrawingScale).offset(scale as isize)).name,
-    );
-    let size: V = (if ((title as i32) != 0) {
+fn position_plan(
+    o: &mut PlanEdit<'_>,
+    frame: PaperFrame,
+    drawn: Bounds,
+    metric: bool,
+    scale: Option<usize>,
+) {
+    let title = o.view().flag(c"showTitle");
+    let room = floor_space(frame, title);
+    let center = middle(drawn);
+    let ext = floor_box(drawn);
+    o.set_number(c"cx", center.x);
+    o.set_number(c"cy", center.y);
+    let scale = scale.unwrap_or_else(|| {
+        let range = if metric { FIRST_METRIC..=11 } else { 0..=4 };
+        last_fit(range, |divisor| {
+            ext.x / divisor + 0.6 <= room.x + 1e-9 && ext.y / divisor + 0.6 <= room.y + 1e-9
+        })
+    });
+    let (name, divisor) = SCALES[scale];
+    o.set_text(c"scale", name);
+    let size = if title {
         v(
-            fmin(
-                (room).x,
-                (((ext).x
-                    / (*((&raw mut scales) as *mut DrawingScale).offset(scale as isize)).divisor)
-                    + 0.6f64),
-            ),
-            fmin(
-                (room).y,
-                (((ext).y
-                    / (*((&raw mut scales) as *mut DrawingScale).offset(scale as isize)).divisor)
-                    + 0.6f64),
-            ),
+            fmin(room.x, ext.x / divisor + 0.6),
+            fmin(room.y, ext.y / divisor + 0.6),
         )
     } else {
         room
-    });
-    setxy(
-        o,
-        add(
-            v(((b).m + (b).pad), ((b).m + (b).pad)),
-            mul(sub(room, size), 0.5f64),
-        ),
+    };
+    let start = frame.m + frame.pad;
+    o.set_xy(add(v(start, start), mul(sub(room, size), 0.5)));
+    set_span(o, size);
+}
+
+/// # Safety
+/// The pointers must be live. No view of `o` may be in use.
+unsafe fn place_plan(layout: *mut Json, s: *mut Json, o: *mut Json, scale: Option<usize>) {
+    let frame = sheet_frame(layout, s);
+    let drawn = sheet_plan_extent(o);
+    position_plan(
+        &mut PlanEdit::from_raw(o),
+        frame,
+        drawn,
+        metric_plan(),
+        scale,
     );
-    setnum(o, c"w".as_ptr().cast_mut(), (size).x);
-    setnum(o, c"h".as_ptr().cast_mut(), (size).y);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fit_item(layout: *mut Json, s: *mut Json, o: *mut Json) {
-    place_plan(layout, s, o, (-1i32));
+    place_plan(layout, s, o, None);
 }
 
+/// # Safety
+/// As for `place_plan`. The level and set must be outside the edited drawing.
 unsafe fn floor_view(
     layout: *mut Json,
     s: *mut Json,
     o: *mut Json,
-    l: *mut Json,
-    set: *mut i8,
-    scale: i32,
+    level: PlanRef<'_>,
+    set: &CStr,
+    scale: Option<usize>,
 ) {
-    setstr(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut());
-    setstr(o, c"levelId".as_ptr().cast_mut(), id(l));
-    setstr(
-        o,
-        c"layerSetId".as_ptr().cast_mut(),
-        (if !(find_id(get(plan(), c"layerSets".as_ptr().cast_mut()), set)).is_null() {
-            set
-        } else {
-            text(plan(), c"activeLayerSet".as_ptr().cast_mut())
-        }),
-    );
-    let mut title: [i8; 256] = [0; 256];
-    plan_title(l, ((&raw mut title) as *mut i8));
-    setstr(
-        o,
-        c"title".as_ptr().cast_mut(),
-        ((&raw mut title) as *mut i8),
-    );
-    setbool(o, c"showTitle".as_ptr().cast_mut(), true);
+    let drawing = PlanRef::from_raw(plan());
+    let set = if drawing.field(c"layerSets").find_id(set).is_null() {
+        drawing.text(c"activeLayerSet")
+    } else {
+        set
+    };
+    let title = floor_title(level.text(c"name"));
+    let mut item = PlanEdit::from_raw(o);
+    item.set_text(c"kind", c"plan");
+    item.set_text(c"levelId", level.id());
+    item.set_text(c"layerSetId", set);
+    item.set_text(c"title", &title);
+    item.set_flag(c"showTitle", true);
     place_plan(layout, s, o, scale);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn add_plan(layout: *mut Json, s: *mut Json) -> *mut Json {
-    let o: *mut Json = create(
-        (if ((is(
-            s,
-            c"id".as_ptr().cast_mut(),
-            c"__master__".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        {
-            layout
-        } else {
-            s
-        }),
-        (if ((is(
-            s,
-            c"id".as_ptr().cast_mut(),
-            c"__master__".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        {
-            c"master".as_ptr().cast_mut()
-        } else {
-            c"items".as_ptr().cast_mut()
-        }),
-        level_id(),
-    );
-    floor_view(
-        layout,
-        s,
-        o,
-        floor_data(),
-        text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
-        (-1i32),
-    );
-    return o;
+    let o = if is_master(PlanRef::from_raw(s)) {
+        create(layout, key(c"master"), level_id())
+    } else {
+        create(s, key(c"items"), level_id())
+    };
+    let set = PlanRef::from_raw(plan()).text(c"activeLayerSet");
+    floor_view(layout, s, o, PlanRef::from_raw(floor_data()), set, None);
+    o
 }
 
-unsafe fn sheet_number(out: *mut i8, number: *mut i8, page: i32) {
-    let mut p: *mut i8 = space_after(number);
-    let mut letters: usize = strspn(
-        p,
-        c"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-            .as_ptr()
-            .cast_mut(),
-    );
-    let mut next: *mut i8 = space_after((p).offset((letters as isize)));
-    if (((*next) as i32) == 45) {
-        next = space_after((next).offset((1isize)));
+/// Keep the letters of a page number and replace its digits.
+fn sheet_number(number: &CStr, page: i32) -> CString {
+    let text = after_space(number.to_bytes());
+    let n = text.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    let (mut letters, rest) = text.split_at(n);
+    let mut next = after_space(rest);
+    if let Some(rest) = next.strip_prefix(b"-") {
+        next = after_space(rest);
     }
-    if ((letters == 0) || (isdigit((((*next) as u8) as i32)) == 0)) {
-        p = c"A".as_ptr().cast_mut();
-        letters = (1usize);
+    if n == 0 || !next.first().is_some_and(u8::is_ascii_digit) {
+        letters = b"A";
     }
-    let n: i32 = (fmin((letters as f64), 24.0f64) as i32);
-    {
-        let mut i: i32 = 0;
-        while (i < n) {
-            (*(out).offset(i as isize)) =
-                (toupper((((*(p).offset(i as isize)) as u8) as i32)) as i8);
-            i += 1;
+    let mut out = letters[..letters.len().min(24)].to_ascii_uppercase();
+    out.extend_from_slice(format!("-{page}").as_bytes());
+    c_string(out)
+}
+
+fn renumber_sheets(sheets: &mut PlanEdit<'_>) {
+    for i in 0..sheets.view().count() {
+        let mut sheet = sheets.at(i);
+        if !sheet.view().flag(c"customNumber") {
+            let number = sheet_number(sheet.view().text(c"number"), i + 1);
+            sheet.set_text(c"number", &number);
         }
     }
-    snprintf(
-        (out).offset((n as isize)),
-        ((40 - n) as usize),
-        c"-%d".as_ptr().cast_mut(),
-        page,
-    );
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn renumber(sheets: *mut Json) {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < count(sheets)) {
-            {
-                let s: *mut Json = at(sheets, i);
-                if flag(s, c"customNumber".as_ptr().cast_mut()) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut n: [i8; 40] = [0; 40];
-                sheet_number(
-                    ((&raw mut n) as *mut i8),
-                    text(s, c"number".as_ptr().cast_mut()),
-                    (i + 1),
-                );
-                setstr(s, c"number".as_ptr().cast_mut(), ((&raw mut n) as *mut i8));
-            }
-            i += 1;
-        }
+    renumber_sheets(&mut PlanEdit::from_raw(sheets));
+}
+
+fn orientation_name(portrait: bool) -> &'static CStr {
+    if portrait {
+        c"portrait"
+    } else {
+        c"landscape"
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn new_sheet(layout: *mut Json, with_plan: bool) -> *mut Json {
-    let d: *mut Json = get(layout, c"defaults".as_ptr().cast_mut());
-    let s: *mut Json = create(layout, c"sheets".as_ptr().cast_mut(), null_mut::<i8>());
-    setstr(
-        s,
-        c"paper".as_ptr().cast_mut(),
-        (if (((*text(d, c"paper".as_ptr().cast_mut())) as i32) != 0) {
-            text(d, c"paper".as_ptr().cast_mut())
-        } else {
-            c"arch-d".as_ptr().cast_mut()
-        }),
-    );
-    setstr(
-        s,
-        c"orientation".as_ptr().cast_mut(),
-        (if ((is(
-            d,
-            c"orientation".as_ptr().cast_mut(),
-            c"portrait".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        {
-            c"portrait".as_ptr().cast_mut()
-        } else {
-            c"landscape".as_ptr().cast_mut()
-        }),
-    );
-    setstr(
-        s,
-        c"name".as_ptr().cast_mut(),
-        (if ((with_plan as i32) != 0) {
-            text(floor_data(), c"name".as_ptr().cast_mut())
-        } else {
-            c"Sheet".as_ptr().cast_mut()
-        }),
-    );
-    put(s, c"items".as_ptr().cast_mut(), node(ARRAY));
-    renumber(get(layout, c"sheets".as_ptr().cast_mut()));
+    let defaults = PlanRef::from_raw(layout).field(c"defaults");
+    let mut size = defaults.text(c"paper").to_owned();
+    if size.is_empty() {
+        size = c"arch-d".to_owned();
+    }
+    let portrait = defaults.is(c"orientation", c"portrait");
+    let s = create(layout, key(c"sheets"), null_mut());
+    let mut sheet = PlanEdit::from_raw(s);
+    sheet.set_text(c"paper", &size);
+    sheet.set_text(c"orientation", orientation_name(portrait));
+    if with_plan {
+        sheet.set_text(c"name", PlanRef::from_raw(floor_data()).text(c"name"));
+    } else {
+        sheet.set_text(c"name", c"Sheet");
+    }
+    put_tree(&mut sheet, c"items", OwnedTree::new(ARRAY));
+    renumber_sheets(&mut PlanEdit::from_raw(layout).field(c"sheets"));
     if with_plan {
         add_plan(layout, s);
     }
-    return s;
+    s
 }
 
-unsafe fn valid_paper(sheet: *mut Json) -> bool {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[PaperSize; 10]>() / size_of::<PaperSize>()) as i32)) {
-            if is(
-                sheet,
-                c"paper".as_ptr().cast_mut(),
-                (*((&raw mut paper) as *mut PaperSize).offset(i as isize)).id,
-            ) {
-                return true;
-            }
-            i += 1;
+/// Check for letters and digits with a hyphen between them.
+fn standard_number(number: &CStr) -> bool {
+    let text = after_space(number.to_bytes());
+    let n = text.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    let Some(rest) = after_space(&text[n..]).strip_prefix(b"-") else {
+        return false;
+    };
+    n != 0
+        && leading_number(after_space(rest)).is_some_and(|(_, rest)| after_space(rest).is_empty())
+}
+
+/// The paper for sheets without a valid choice of their own.
+#[derive(Clone, Copy)]
+struct PaperDefaults {
+    size: &'static CStr,
+    portrait: bool,
+}
+
+impl PaperDefaults {
+    const STANDARD: Self = Self {
+        size: PAPERS[DEFAULT_PAPER].0,
+        portrait: false,
+    };
+
+    fn new(defaults: PlanRef<'_>) -> Self {
+        Self {
+            size: PAPERS[paper_index(defaults).unwrap_or(DEFAULT_PAPER)].0,
+            portrait: defaults.is(c"orientation", c"portrait"),
         }
     }
-    return false;
-}
 
-unsafe fn new_key(o: *mut Json) {
-    let holder: *mut Json = node(OBJECT);
-    setstr(
-        o,
-        c"id".as_ptr().cast_mut(),
-        id(create(
-            holder,
-            c"items".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-        )),
-    );
-    drop(holder);
-}
-
-unsafe fn container(o: *mut Json, field: *mut i8, kind: i32) -> *mut Json {
-    let mut r: *mut Json = get(o, field);
-    if ((r).is_null() || ((*r).kind != kind)) {
-        r = put(o, field, node(kind));
-    }
-    return r;
-}
-
-unsafe fn standard_number(mut s: *mut i8) -> bool {
-    while (isspace((((*s) as u8) as i32)) != 0) {
-        s = (s).add(1);
-    }
-    if (isalpha((((*s) as u8) as i32)) == 0) {
-        return false;
-    }
-    while (isalpha((((*s) as u8) as i32)) != 0) {
-        s = (s).add(1);
-    }
-    while (isspace((((*s) as u8) as i32)) != 0) {
-        s = (s).add(1);
-    }
-    if (((*{
-        let place = (&raw mut s);
-        let old = *place;
-        *place = (*place).add(1);
-        old
-    }) as i32)
-        != 45)
-    {
-        return false;
-    }
-    while (isspace((((*s) as u8) as i32)) != 0) {
-        s = (s).add(1);
-    }
-    if (isdigit((((*s) as u8) as i32)) == 0) {
-        return false;
-    }
-    while (isdigit((((*s) as u8) as i32)) != 0) {
-        s = (s).add(1);
-    }
-    while (isspace((((*s) as u8) as i32)) != 0) {
-        s = (s).add(1);
-    }
-    return ((*s) == 0);
-}
-
-unsafe fn paper_defaults(s: *mut Json, d: *mut Json) {
-    if !valid_paper(s) {
-        setstr(
-            s,
-            c"paper".as_ptr().cast_mut(),
-            (if ((valid_paper(d) as i32) != 0) {
-                text(d, c"paper".as_ptr().cast_mut())
-            } else {
-                c"arch-d".as_ptr().cast_mut()
-            }),
-        );
-    }
-    if (!is(
-        s,
-        c"orientation".as_ptr().cast_mut(),
-        c"portrait".as_ptr().cast_mut(),
-    ) && !is(
-        s,
-        c"orientation".as_ptr().cast_mut(),
-        c"landscape".as_ptr().cast_mut(),
-    )) {
-        setstr(
-            s,
-            c"orientation".as_ptr().cast_mut(),
-            (if ((is(
-                d,
-                c"orientation".as_ptr().cast_mut(),
-                c"portrait".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-            {
-                c"portrait".as_ptr().cast_mut()
-            } else {
-                c"landscape".as_ptr().cast_mut()
-            }),
-        );
+    fn apply(self, sheet: &mut PlanEdit<'_>) {
+        if paper_index(sheet.view()).is_none() {
+            sheet.set_text(c"paper", self.size);
+        }
+        if !one_of(sheet.view(), c"orientation", &[c"portrait", c"landscape"]) {
+            sheet.set_text(c"orientation", orientation_name(self.portrait));
+        }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn two_point_item(o: *mut Json) -> bool {
-    let o = PlanRef::from_raw(o);
-
-    return (((o.is(c"kind", c"line") as i32) != 0) || ((o.is(c"kind", c"dim") as i32) != 0));
+    is_two_point(PlanRef::from_raw(o))
 }
 
-unsafe fn known_item(o: *mut Json) -> bool {
-    static mut kinds: [*mut i8; 13] = [
-        c"plan".as_ptr().cast_mut(),
-        c"view3d".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-        c"schedule".as_ptr().cast_mut(),
-        c"text".as_ptr().cast_mut(),
-        c"image".as_ptr().cast_mut(),
-        c"line".as_ptr().cast_mut(),
-        c"rect".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-        c"cloud".as_ptr().cast_mut(),
-        c"dim".as_ptr().cast_mut(),
-        c"callout".as_ptr().cast_mut(),
-        c"table".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32)) {
-            if is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                (*((&raw mut kinds) as *mut *mut i8).offset(i as isize)),
-            ) {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+/// Values from outside the layout that fill in older drawings. Reading them
+/// first ends every borrow of the plan before its layout is edited.
+#[derive(Default)]
+struct PlanFacts {
+    first_level: CString,
+    layer_set: CString,
+    overview: Bounds,
 }
 
-unsafe fn clean_items(p: *mut Json, a: *mut Json, ids: *mut Json, used: *mut Json, loading: bool) {
-    {
-        let mut i: i32 = (count(a) - 1);
-        'cycle1: while (i >= 0) {
-            {
-                let o: *mut Json = at(a, i);
-                if (((*o).kind != OBJECT) || !known_item(o)) {
-                    remove_at(a, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (((*id(o)) == 0) || !(get(ids, id(o))).is_null()) {
-                    new_key(o);
-                }
-                setbool(ids, id(o), true);
-                if ((((*text(o, c"imageId".as_ptr().cast_mut())) as i32) != 0)
-                    && (((is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut())
-                        as i32)
-                        != 0)
-                        || ((is(
-                            o,
-                            c"kind".as_ptr().cast_mut(),
-                            c"view3d".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)))
-                {
-                    setbool(used, text(o, c"imageId".as_ptr().cast_mut()), true);
-                }
-                let line: bool = two_point_item(o);
-                setnum(
-                    o,
-                    c"x".as_ptr().cast_mut(),
-                    clamp(
-                        number(o, c"x".as_ptr().cast_mut(), 1.0f64),
-                        ((-5000i32) as f64),
-                        5000.0f64,
-                    ),
-                );
-                setnum(
-                    o,
-                    c"y".as_ptr().cast_mut(),
-                    clamp(
-                        number(o, c"y".as_ptr().cast_mut(), 1.0f64),
-                        ((-5000i32) as f64),
-                        5000.0f64,
-                    ),
-                );
-                setnum(
-                    o,
-                    c"w".as_ptr().cast_mut(),
-                    clamp(
-                        number(o, c"w".as_ptr().cast_mut(), 4.0f64),
-                        (if ((line as i32) != 0) {
-                            ((-5000i32) as f64)
-                        } else {
-                            0.05f64
-                        }),
-                        5000.0f64,
-                    ),
-                );
-                setnum(
-                    o,
-                    c"h".as_ptr().cast_mut(),
-                    clamp(
-                        number(o, c"h".as_ptr().cast_mut(), 3.0f64),
-                        (if ((line as i32) != 0) {
-                            ((-5000i32) as f64)
-                        } else {
-                            0.05f64
-                        }),
-                        5000.0f64,
-                    ),
-                );
-                if !loading {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) {
-                    if ((*text(o, c"levelId".as_ptr().cast_mut())) == 0) {
-                        setstr(
-                            o,
-                            c"levelId".as_ptr().cast_mut(),
-                            id(at(get(p, c"levels".as_ptr().cast_mut()), 0)),
-                        );
-                    }
-                    if ((get(o, c"layerSetId".as_ptr().cast_mut())).is_null()
-                        && (((*text(p, c"activeLayerSet".as_ptr().cast_mut())) as i32) != 0))
-                    {
-                        setstr(
-                            o,
-                            c"layerSetId".as_ptr().cast_mut(),
-                            text(p, c"activeLayerSet".as_ptr().cast_mut()),
-                        );
-                    }
-                }
-                if (((is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32) != 0)
-                    || ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"elevation".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                {
-                    setstr(
-                        o,
-                        c"scale".as_ptr().cast_mut(),
-                        (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(o) as isize))
-                            .name,
-                    );
-                }
-                if (((((((is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"elevation".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-                    && !is(o, c"side".as_ptr().cast_mut(), c"front".as_ptr().cast_mut()))
-                    && !is(o, c"side".as_ptr().cast_mut(), c"back".as_ptr().cast_mut()))
-                    && !is(o, c"side".as_ptr().cast_mut(), c"left".as_ptr().cast_mut()))
-                    && !is(o, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()))
-                    && ((*text(o, c"cameraId".as_ptr().cast_mut())) == 0))
-                {
-                    setstr(o, c"side".as_ptr().cast_mut(), c"front".as_ptr().cast_mut());
-                }
-                if (((((is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"view3d".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-                    && ((*text(o, c"cameraId".as_ptr().cast_mut())) == 0))
-                    && (get(o, c"pose".as_ptr().cast_mut())).is_null())
-                    && ((*text(o, c"imageId".as_ptr().cast_mut())) == 0))
-                {
-                    put(o, c"pose".as_ptr().cast_mut(), overview_pose(p, false));
-                }
-                if ((((((is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"callout".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-                    && !is(
-                        o,
-                        c"shape".as_ptr().cast_mut(),
-                        c"split".as_ptr().cast_mut(),
-                    ))
-                    && !is(o, c"shape".as_ptr().cast_mut(), c"box".as_ptr().cast_mut()))
-                    && !is(
-                        o,
-                        c"shape".as_ptr().cast_mut(),
-                        c"hexagon".as_ptr().cast_mut(),
-                    ))
-                    && !is(
-                        o,
-                        c"shape".as_ptr().cast_mut(),
-                        c"circle".as_ptr().cast_mut(),
-                    ))
-                {
-                    setstr(
-                        o,
-                        c"shape".as_ptr().cast_mut(),
-                        c"circle".as_ptr().cast_mut(),
-                    );
-                }
-                if (((is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut()) as i32)
-                    != 0)
-                    && !is(
-                        o,
-                        c"table".as_ptr().cast_mut(),
-                        c"revisions".as_ptr().cast_mut(),
-                    ))
-                {
-                    setstr(
-                        o,
-                        c"table".as_ptr().cast_mut(),
-                        c"pages".as_ptr().cast_mut(),
-                    );
-                }
-                if ((((((is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) as i32)
-                    != 0)
-                    || ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"schedule".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                    || ((is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut())
-                        as i32)
-                        != 0))
-                    || ((is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32)
-                        != 0))
-                    || ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"callout".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                {
-                    setnum(
-                        o,
-                        c"fontSize".as_ptr().cast_mut(),
-                        clamp(
-                            number(
-                                o,
-                                c"fontSize".as_ptr().cast_mut(),
-                                ((if (((is(
-                                    o,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"text".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0)
-                                    || ((is(
-                                        o,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"callout".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0))
-                                {
-                                    10
-                                } else {
-                                    8
-                                }) as f64),
-                            ),
-                            2.0f64,
-                            144.0f64,
-                        ),
-                    );
-                }
-                if ((((((is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut())
-                    as i32)
-                    != 0)
-                    || ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"circle".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                    || ((is(o, c"kind".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) as i32)
-                        != 0))
-                    || ((is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut()) as i32)
-                        != 0))
-                    || ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"callout".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                {
-                    setnum(
-                        o,
-                        c"weight".as_ptr().cast_mut(),
-                        clamp(
-                            number(o, c"weight".as_ptr().cast_mut(), 0.35f64),
-                            0.05f64,
-                            4.0f64,
-                        ),
-                    );
-                    if ((*text(o, c"color".as_ptr().cast_mut())) == 0) {
-                        setstr(
-                            o,
-                            c"color".as_ptr().cast_mut(),
-                            c"#000000".as_ptr().cast_mut(),
-                        );
-                    }
-                }
-                if (((is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"schedule".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-                    && ((*text(o, c"scheduleId".as_ptr().cast_mut())) == 0))
-                {
-                    setstr(
-                        o,
-                        c"scheduleId".as_ptr().cast_mut(),
-                        c"room-schedule".as_ptr().cast_mut(),
-                    );
-                }
-                if (((is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) as i32) != 0)
-                    && (get(o, c"offset".as_ptr().cast_mut())).is_null())
-                {
-                    setnum(o, c"offset".as_ptr().cast_mut(), 0.375f64);
-                }
-                if ((((((is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut())
-                    as i32)
-                    != 0)
-                    || ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"schedule".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                    || ((is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32)
-                        != 0))
-                    || ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"view3d".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                    || ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"elevation".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                {
-                    if (get(o, c"showTitle".as_ptr().cast_mut())).is_null() {
-                        setbool(o, c"showTitle".as_ptr().cast_mut(), true);
-                    }
-                }
-            }
-            i -= 1;
+impl PlanFacts {
+    /// # Safety
+    /// Both pointers must be live trees.
+    unsafe fn new(p: *mut Json, layout: *mut Json) -> Self {
+        let drawing = PlanRef::from_raw(p);
+        let layout = PlanRef::from_raw(layout);
+        let wanted = once(layout.field(c"master"))
+            .chain(
+                layout
+                    .field(c"sheets")
+                    .children()
+                    .map(|s| s.field(c"items")),
+            )
+            .any(|items| items.children().any(wants_overview));
+        Self {
+            first_level: drawing.field(c"levels").at(0).id().to_owned(),
+            layer_set: drawing.text(c"activeLayerSet").to_owned(),
+            overview: if wanted {
+                bounds(p, null_mut())
+            } else {
+                Bounds::default()
+            },
         }
     }
 }
 
-unsafe fn clean_layout(p: *mut Json, layout: *mut Json, images: *mut Json, loading: bool) {
-    let d: *mut Json = container(layout, c"defaults".as_ptr().cast_mut(), OBJECT);
-    let a: *mut Json = container(layout, c"sheets".as_ptr().cast_mut(), ARRAY);
-    let master: *mut Json = container(layout, c"master".as_ptr().cast_mut(), ARRAY);
-    let revs: *mut Json = container(layout, c"revisions".as_ptr().cast_mut(), ARRAY);
-    container(layout, c"titleBlock".as_ptr().cast_mut(), OBJECT);
-    paper_defaults(d, null_mut::<Json>());
-    if (((!is(d, c"strip".as_ptr().cast_mut(), c"none".as_ptr().cast_mut())
-        && !is(
-            d,
-            c"strip".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-        ))
-        && !is(
-            d,
-            c"strip".as_ptr().cast_mut(),
-            c"bottom".as_ptr().cast_mut(),
-        ))
-        && !is(d, c"strip".as_ptr().cast_mut(), c"auto".as_ptr().cast_mut()))
-    {
-        setstr(d, c"strip".as_ptr().cast_mut(), c"auto".as_ptr().cast_mut());
+fn wants_overview(o: PlanRef<'_>) -> bool {
+    o.is(c"kind", c"view3d")
+        && o.text(c"cameraId").is_empty()
+        && o.field(c"pose").is_null()
+        && o.text(c"imageId").is_empty()
+}
+
+/// Entity and picture names found while cleaning a layout.
+struct Seen {
+    ids: HashSet<CString>,
+    pictures: HashSet<CString>,
+}
+
+impl Seen {
+    /// Give a blank or repeated entry its own ID.
+    fn claim(&mut self, o: &mut PlanEdit<'_>) {
+        if o.view().id().is_empty() || self.ids.contains(o.view().id()) {
+            new_key(o);
+        }
+        self.ids.insert(o.view().id().to_owned());
     }
-    setnum(
-        d,
-        c"margin".as_ptr().cast_mut(),
-        clamp(
-            number(d, c"margin".as_ptr().cast_mut(), 0.5f64),
-            0.1f64,
-            2.0f64,
-        ),
-    );
-    let ids: *mut Json = node(OBJECT);
-    let used: *mut Json = node(OBJECT);
-    setbool(ids, c"__master__".as_ptr().cast_mut(), true);
-    clean_items(p, master, ids, used, loading);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < count(a)) {
-            let s: *mut Json = at(a, i);
-            if ((*s).kind != OBJECT) {
-                remove_at(a, i);
-                {
-                    continue 'cycle1;
-                }
-            }
-            if (((*id(s)) == 0) || !(get(ids, id(s))).is_null()) {
-                new_key(s);
-            }
-            setbool(ids, id(s), true);
-            if ((*text(s, c"name".as_ptr().cast_mut())) == 0) {
-                setstr(s, c"name".as_ptr().cast_mut(), c"Sheet".as_ptr().cast_mut());
-            }
-            if (((((loading as i32) != 0)
-                && (get(s, c"customNumber".as_ptr().cast_mut())).is_null())
-                && (((*text(s, c"number".as_ptr().cast_mut())) as i32) != 0))
-                && !standard_number(text(s, c"number".as_ptr().cast_mut())))
-            {
-                setbool(s, c"customNumber".as_ptr().cast_mut(), true);
-            }
-            if ((*text(s, c"number".as_ptr().cast_mut())) == 0) {
-                unset(s, c"customNumber".as_ptr().cast_mut());
-            }
-            paper_defaults(s, d);
-            clean_items(
-                p,
-                container(s, c"items".as_ptr().cast_mut(), ARRAY),
-                ids,
-                used,
-                loading,
-            );
-            i += 1;
+}
+
+fn clean_items(items: &mut PlanEdit<'_>, seen: &mut Seen, facts: Option<&PlanFacts>) {
+    for i in (0..items.view().count()).rev() {
+        let entry = items.view().at(i);
+        let kind = item_kind(entry).filter(|_| entry.kind() == OBJECT);
+        let Some(kind) = kind else {
+            items.remove(i);
+            continue;
+        };
+        let mut o = items.at(i);
+        seen.claim(&mut o);
+        let picture = o.view().text(c"imageId");
+        if !picture.is_empty() && is_picture(o.view()) {
+            seen.pictures.insert(picture.to_owned());
+        }
+        let least = if is_two_point(o.view()) {
+            -5000.0
+        } else {
+            0.05
+        };
+        for (name, fallback, low) in [
+            (c"x", 1.0, -5000.0),
+            (c"y", 1.0, -5000.0),
+            (c"w", 4.0, least),
+            (c"h", 3.0, least),
+        ] {
+            let value = clamp(o.view().number(name, fallback), low, 5000.0);
+            o.set_number(name, value);
+        }
+        if let Some(facts) = facts {
+            fill_item(&mut o, kind, facts);
         }
     }
-    renumber(a);
-    {
-        let mut i: i32 = (count(revs) - 1);
-        'cycle2: while (i >= 0) {
-            {
-                let r: *mut Json = at(revs, i);
-                if (((*r).kind != OBJECT)
-                    || ((((*text(r, c"sheetId".as_ptr().cast_mut())) as i32) != 0)
-                        && (find_id(a, text(r, c"sheetId".as_ptr().cast_mut()))).is_null()))
-                {
-                    remove_at(revs, i);
-                    {
-                        i -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                if (((*id(r)) == 0) || !(get(ids, id(r))).is_null()) {
-                    new_key(r);
-                }
-                setbool(ids, id(r), true);
-            }
-            i -= 1;
+}
+
+/// Supply the fields missing from a drawing in an older or imported plan.
+fn fill_item(o: &mut PlanEdit<'_>, kind: &CStr, facts: &PlanFacts) {
+    let any = |kinds: &[&CStr]| kinds.iter().any(|&k| k == kind);
+    if any(&[c"plan"]) {
+        if o.view().text(c"levelId").is_empty() {
+            o.set_text(c"levelId", &facts.first_level);
+        }
+        if o.view().field(c"layerSetId").is_null() && !facts.layer_set.is_empty() {
+            o.set_text(c"layerSetId", &facts.layer_set);
         }
     }
-    if (!(images).is_null() && ((*images).kind == OBJECT)) {
+    if any(&[c"plan", c"elevation"]) {
+        let scale = scale_of(o.view());
+        o.set_text(c"scale", SCALES[scale].0);
+    }
+    if any(&[c"elevation"])
+        && !one_of(o.view(), c"side", &[c"front", c"back", c"left", c"right"])
+        && o.view().text(c"cameraId").is_empty()
+    {
+        o.set_text(c"side", c"front");
+    }
+    if wants_overview(o.view()) {
+        put_tree(o, c"pose", overview_pose(facts.overview, false));
+    }
+    let shapes = [c"split", c"box", c"hexagon", c"circle"];
+    if any(&[c"callout"]) && !one_of(o.view(), c"shape", &shapes) {
+        o.set_text(c"shape", c"circle");
+    }
+    if any(&[c"table"]) && !o.view().is(c"table", c"revisions") {
+        o.set_text(c"table", c"pages");
+    }
+    if any(&[c"dim", c"schedule", c"table", c"text", c"callout"]) {
+        let fallback = if any(&[c"text", c"callout"]) {
+            10.0
+        } else {
+            8.0
+        };
+        let size = clamp(o.view().number(c"fontSize", fallback), 2.0, 144.0);
+        o.set_number(c"fontSize", size);
+    }
+    if any(&[c"line", c"circle", c"rect", c"cloud", c"callout"]) {
+        let weight = clamp(o.view().number(c"weight", 0.35), 0.05, 4.0);
+        o.set_number(c"weight", weight);
+        if o.view().text(c"color").is_empty() {
+            o.set_text(c"color", c"#000000");
+        }
+    }
+    if any(&[c"schedule"]) && o.view().text(c"scheduleId").is_empty() {
+        o.set_text(c"scheduleId", c"room-schedule");
+    }
+    if any(&[c"dim"]) {
+        o.default_number(c"offset", 0.375);
+    }
+    if any(&[c"table", c"schedule", c"plan", c"view3d", c"elevation"])
+        && o.view().field(c"showTitle").is_null()
+    {
+        o.set_flag(c"showTitle", true);
+    }
+}
+
+/// Repair a layout, then return the pictures it uses. The facts are present
+/// only while a plan is loading.
+fn clean_layout(layout: &mut PlanEdit<'_>, facts: Option<&PlanFacts>) -> HashSet<CString> {
+    require_kind(layout, c"defaults", OBJECT);
+    for name in [c"sheets", c"master", c"revisions"] {
+        require_kind(layout, name, ARRAY);
+    }
+    require_kind(layout, c"titleBlock", OBJECT);
+
+    let mut defaults = layout.field(c"defaults");
+    PaperDefaults::STANDARD.apply(&mut defaults);
+    let strips = [c"none", c"right", c"bottom", c"auto"];
+    if !one_of(defaults.view(), c"strip", &strips) {
+        defaults.set_text(c"strip", c"auto");
+    }
+    let margin = clamp(defaults.view().number(c"margin", 0.5), 0.1, 2.0);
+    defaults.set_number(c"margin", margin);
+    let defaults = PaperDefaults::new(defaults.view());
+
+    let mut seen = Seen {
+        ids: HashSet::from([MASTER.to_owned()]),
+        pictures: HashSet::new(),
+    };
+    clean_items(&mut layout.field(c"master"), &mut seen, facts);
+
+    let mut sheets = layout.field(c"sheets");
+    let mut i = 0;
+    while i < sheets.view().count() {
+        let mut s = sheets.at(i);
+        if s.view().kind() != OBJECT {
+            sheets.remove(i);
+            continue;
+        }
+        seen.claim(&mut s);
+        if s.view().text(c"name").is_empty() {
+            s.set_text(c"name", c"Sheet");
+        }
+        let number = s.view().text(c"number");
+        if number.is_empty() {
+            s.unset(c"customNumber");
+        } else if facts.is_some()
+            && s.view().field(c"customNumber").is_null()
+            && !standard_number(number)
         {
-            let mut i: i32 = (count(images) - 1);
-            while (i >= 0) {
-                {
-                    let entry: *mut Json = at(images, i);
-                    if (!flag(used, (*entry).key) || ((*entry).kind != STRING)) {
-                        remove_at(images, i);
-                    }
-                }
-                i -= 1;
-            }
+            s.set_flag(c"customNumber", true);
+        }
+        defaults.apply(&mut s);
+        require_kind(&mut s, c"items", ARRAY);
+        clean_items(&mut s.field(c"items"), &mut seen, facts);
+        i += 1;
+    }
+    renumber_sheets(&mut sheets);
+
+    let (mut revisions, sheets) = layout.field_with(c"revisions", c"sheets");
+    for i in (0..revisions.view().count()).rev() {
+        let revision = revisions.view().at(i);
+        let sheet = revision.text(c"sheetId");
+        if revision.kind() != OBJECT || (!sheet.is_empty() && sheets.find_id(sheet).is_null()) {
+            revisions.remove(i);
+        } else {
+            seen.claim(&mut revisions.at(i));
         }
     }
-    drop(used);
-    drop(ids);
+    seen.pictures
+}
+
+fn remove_unused_pictures(images: &mut PlanEdit<'_>, used: &HashSet<CString>) {
+    if images.view().kind() != OBJECT {
+        return;
+    }
+    for i in (0..images.view().count()).rev() {
+        let entry = images.view().at(i);
+        let keep = entry.kind() == STRING && entry.key().is_some_and(|name| used.contains(name));
+        if !keep {
+            images.remove(i);
+        }
+    }
 }
 
 #[no_mangle]
@@ -1057,122 +805,111 @@ pub unsafe extern "C" fn normalize_layout(p: *mut Json, loading: bool) {
     if loading {
         print_layers(p);
     }
-    let layout: *mut Json = get(p, c"layout".as_ptr().cast_mut());
-    if ((layout).is_null() || ((*layout).kind != OBJECT)) {
+    let layout = get(p, key(c"layout"));
+    if PlanRef::from_raw(layout).kind() != OBJECT {
         return;
     }
-    clean_layout(
-        p,
-        layout,
-        get(p, c"layoutImages".as_ptr().cast_mut()),
-        loading,
-    );
+    let facts = loading.then(|| PlanFacts::new(p, layout));
+    let mut drawing = PlanEdit::from_raw(p);
+    let used = clean_layout(&mut drawing.field(c"layout"), facts.as_ref());
+    remove_unused_pictures(&mut drawing.field(c"layoutImages"), &used);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn layout_draft(p: *mut Json) -> *mut Json {
-    let original: *mut Json = get(p, c"layout".as_ptr().cast_mut());
-    if (!(original).is_null() && ((*original).kind != OBJECT)) {
-        return null_mut::<Json>();
-    }
-    let layout: *mut Json = (if !(original).is_null() {
-        copy(original)
+    let original = get(p, key(c"layout"));
+    let mut layout = if original.is_null() {
+        OwnedTree::new(OBJECT)
+    } else if PlanRef::from_raw(original).kind() == OBJECT {
+        OwnedTree::copy(original)
     } else {
-        node(OBJECT)
-    });
-    clean_layout(p, layout, null_mut::<Json>(), true);
-    return layout;
+        return null_mut();
+    };
+    let facts = PlanFacts::new(p, layout.raw());
+    clean_layout(&mut layout.edit(), Some(&facts));
+    layout.into_raw()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn apply_layout(p: *mut Json, layout: *mut Json) -> bool {
-    if (((layout).is_null() || ((*layout).kind != OBJECT))
-        || (count(get(layout, c"sheets".as_ptr().cast_mut())) > 128))
-    {
+    let draft = PlanRef::from_raw(layout);
+    if draft.kind() != OBJECT || draft.field(c"sheets").count() > MAX_SHEETS {
         return false;
     }
-    let mut images: *mut Json = get(p, c"layoutImages".as_ptr().cast_mut());
-    let extra: *mut Json = get(layout, c"_pictures".as_ptr().cast_mut());
-    if (count(extra) != 0) {
-        images = container(p, c"layoutImages".as_ptr().cast_mut(), OBJECT);
-        {
-            let mut i: i32 = 0;
-            while (i < count(extra)) {
-                {
-                    let v0: *mut Json = at(extra, i);
-                    setstr(images, (*v0).key, str(v0));
-                }
-                i += 1;
+    let extra = draft.field(c"_pictures");
+    if extra.count() != 0 {
+        let mut drawing = PlanEdit::from_raw(p);
+        require_kind(&mut drawing, c"layoutImages", OBJECT);
+        let mut images = drawing.field(c"layoutImages");
+        for picture in extra.children() {
+            if let Some(name) = picture.key() {
+                images.set_text(name, picture.as_text());
             }
         }
     }
-    if flag(layout, c"_printLayers".as_ptr().cast_mut()) {
+    if draft.flag(c"_printLayers") {
         print_layers(p);
     }
-    unset(layout, c"_printLayers".as_ptr().cast_mut());
-    unset(layout, c"_pictures".as_ptr().cast_mut());
-    put(p, c"layout".as_ptr().cast_mut(), layout);
+    let mut draft = PlanEdit::from_raw(layout);
+    draft.unset(c"_printLayers");
+    draft.unset(c"_pictures");
+    // The plan owns the draft from here.
+    put(p, key(c"layout"), layout);
     normalize_layout(p, false);
-    return true;
+    true
+}
+
+fn items_of<'a>(layout: PlanRef<'a>, s: PlanRef<'a>) -> PlanRef<'a> {
+    if is_master(s) {
+        layout.field(c"master")
+    } else {
+        s.field(c"items")
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_items(layout: *mut Json, s: *mut Json) -> *mut Json {
-    return (if ((is(
-        s,
-        c"id".as_ptr().cast_mut(),
-        c"__master__".as_ptr().cast_mut(),
-    ) as i32)
-        != 0)
-    {
-        get(layout, c"master".as_ptr().cast_mut())
+    if is_master(PlanRef::from_raw(s)) {
+        get(layout, key(c"master"))
     } else {
-        get(s, c"items".as_ptr().cast_mut())
-    });
+        get(s, key(c"items"))
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn layout_page_zero(layout: *mut Json) -> *mut Json {
-    let s: *mut Json = node(OBJECT);
-    setstr(
-        s,
-        c"id".as_ptr().cast_mut(),
-        c"__master__".as_ptr().cast_mut(),
-    );
-    setstr(s, c"number".as_ptr().cast_mut(), c"0".as_ptr().cast_mut());
-    setstr(
-        s,
-        c"name".as_ptr().cast_mut(),
-        c"Page Template".as_ptr().cast_mut(),
-    );
-    setbool(s, c"noMaster".as_ptr().cast_mut(), true);
-    paper_defaults(s, get(layout, c"defaults".as_ptr().cast_mut()));
-    return s;
+    let defaults = PlanRef::from_raw(layout).field(c"defaults");
+    let mut page = OwnedTree::new(OBJECT);
+    let mut s = page.edit();
+    s.set_text(c"id", MASTER);
+    s.set_text(c"number", c"0");
+    s.set_text(c"name", c"Page Template");
+    s.set_flag(c"noMaster", true);
+    PaperDefaults::new(defaults).apply(&mut s);
+    page.into_raw()
+}
+
+/// Move one entry, keeping the rest in order.
+fn move_entry<T>(entries: &mut [T], from: usize, to: usize) {
+    if from < to {
+        entries[from..=to].rotate_left(1);
+    } else {
+        entries[to..=from].rotate_right(1);
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn exchange_sheet(layout: *mut Json, index: i32, dest: i32) -> bool {
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let move_: *mut Json = at(a, index);
-    if (((move_).is_null() || (at(a, dest)).is_null()) || (dest == index)) {
+    let a = get(layout, key(c"sheets"));
+    if at(a, index).is_null() || at(a, dest).is_null() || dest == index {
         return false;
     }
-    if (index < dest) {
-        memmove(
-            (((*a).child).offset((index as isize)) as *mut c_void),
-            ((((*a).child).offset((index as isize))).offset((1isize)) as *mut c_void),
-            (((dest - index) as usize) * size_of::<*mut Json>()),
-        );
-    } else {
-        memmove(
-            ((((*a).child).offset((dest as isize))).offset((1isize)) as *mut c_void),
-            (((*a).child).offset((dest as isize)) as *mut c_void),
-            (((index - dest) as usize) * size_of::<*mut Json>()),
-        );
-    }
-    (*((*a).child).offset(dest as isize)) = move_;
+    // SAFETY: the lookups prove that the array is live and both indices are
+    // within its slots. No view of the array remains.
+    let slots = std::slice::from_raw_parts_mut((*a).child, (*a).n as usize);
+    move_entry(slots, index as usize, dest as usize);
     renumber(a);
-    return true;
+    true
 }
 
 #[no_mangle]
@@ -1182,183 +919,154 @@ pub unsafe extern "C" fn insert_sheet(
     source: *mut Json,
     duplicate: bool,
 ) -> *mut Json {
-    let a: *mut Json = ensure(layout, c"sheets".as_ptr().cast_mut(), ARRAY);
-    if (((((a).is_null() || (count(a) >= 128)) || (at0 < 0)) || (at0 > count(a)))
-        || (((duplicate as i32) != 0) && (source).is_null()))
+    let a = ensure(layout, key(c"sheets"), ARRAY);
+    if a.is_null()
+        || count(a) >= MAX_SHEETS
+        || at0 < 0
+        || at0 > count(a)
+        || (duplicate && source.is_null())
     {
-        return null_mut::<Json>();
+        return null_mut();
     }
-    let s: *mut Json = new_sheet(layout, false);
-    if !(source).is_null() {
-        setstr(
-            s,
-            c"paper".as_ptr().cast_mut(),
-            text(source, c"paper".as_ptr().cast_mut()),
-        );
-        setstr(
-            s,
-            c"orientation".as_ptr().cast_mut(),
-            text(source, c"orientation".as_ptr().cast_mut()),
-        );
-        setstr(
-            s,
-            c"number".as_ptr().cast_mut(),
-            text(source, c"number".as_ptr().cast_mut()),
-        );
+    let s = new_sheet(layout, false);
+    // SAFETY: the source may be another sheet in this layout. Its node stays
+    // in place when the list grows, and only the new sheet is edited while
+    // this view is in use.
+    let from = PlanRef::from_raw(source);
+    let mut sheet = PlanEdit::from_raw(s);
+    if !from.is_null() {
+        for name in [c"paper", c"orientation", c"number"] {
+            sheet.set_text(name, from.text(name));
+        }
     }
     if duplicate {
-        let mut name: [i8; 1024] = [0; 1024];
-        format_utf8!(
-            ((&raw mut name) as *mut i8),
-            size_of::<[i8; 1024]>(),
-            c"%.1000s (copy)".as_ptr().cast_mut(),
-            text(source, c"name".as_ptr().cast_mut())
-        );
-        setstr(s, c"name".as_ptr().cast_mut(), ((&raw mut name) as *mut i8));
-        if !(get(source, c"description".as_ptr().cast_mut())).is_null() {
-            setstr(
-                s,
-                c"description".as_ptr().cast_mut(),
-                text(source, c"description".as_ptr().cast_mut()),
-            );
+        let name = join_text(&[cut(from.text(c"name"), 1000), b" (copy)"]);
+        sheet.set_text(c"name", &name);
+        if !from.field(c"description").is_null() {
+            sheet.set_text(c"description", from.text(c"description"));
         }
-        if !(get(source, c"inTable".as_ptr().cast_mut())).is_null() {
-            setbool(
-                s,
-                c"inTable".as_ptr().cast_mut(),
-                flag(source, c"inTable".as_ptr().cast_mut()),
-            );
+        if !from.field(c"inTable").is_null() {
+            sheet.set_flag(c"inTable", from.flag(c"inTable"));
         }
-        if flag(source, c"noMaster".as_ptr().cast_mut()) {
-            setbool(s, c"noMaster".as_ptr().cast_mut(), true);
+        if from.flag(c"noMaster") {
+            sheet.set_flag(c"noMaster", true);
         }
-        let items: *mut Json = put(
-            s,
-            c"items".as_ptr().cast_mut(),
-            copy(sheet_items(layout, source)),
-        );
-        {
-            let mut i: i32 = 0;
-            while (i < count(items)) {
-                new_key(at(items, i));
-                i += 1;
-            }
+        let items = OwnedTree::copy(sheet_items(layout, source));
+        put_tree(&mut sheet, c"items", items);
+        let mut items = sheet.field(c"items");
+        for i in 0..items.view().count() {
+            new_key(&mut items.at(i));
         }
     }
-    if (at0 != (count(a) - 1)) {
-        exchange_sheet(layout, (count(a) - 1), at0);
-    } else {
+    let last = count(a) - 1;
+    if at0 == last {
         renumber(a);
+    } else {
+        exchange_sheet(layout, last, at0);
     }
-    return s;
+    s
+}
+
+fn remove_sheet(layout: &mut PlanEdit<'_>, index: i32) -> bool {
+    let sheet = layout.view().field(c"sheets").at(index);
+    if sheet.is_null() {
+        return false;
+    }
+    let id = sheet.id().to_owned();
+    let mut revisions = layout.field(c"revisions");
+    for i in (0..revisions.view().count()).rev() {
+        if revisions.view().at(i).is(c"sheetId", &id) {
+            revisions.remove(i);
+        }
+    }
+    let mut sheets = layout.field(c"sheets");
+    sheets.remove(index);
+    renumber_sheets(&mut sheets);
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn delete_sheet(layout: *mut Json, index: i32) -> bool {
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let s: *mut Json = at(a, index);
-    let revs: *mut Json = get(layout, c"revisions".as_ptr().cast_mut());
-    if (s).is_null() {
-        return false;
+    remove_sheet(&mut PlanEdit::from_raw(layout), index)
+}
+
+/// Read pages such as "2, 5-3, 7 to 8" as indices in the order given. Each
+/// page appears once. Malformed text gives none.
+fn parse_pages(text: &[u8], pages: i32) -> Option<Vec<i32>> {
+    if !(1..=MAX_SHEETS).contains(&pages) {
+        return None;
     }
-    {
-        let mut k: i32 = (count(revs) - 1);
-        while (k >= 0) {
-            if is(at(revs, k), c"sheetId".as_ptr().cast_mut(), id(s)) {
-                remove_at(revs, k);
+    let mut out: Vec<i32> = Vec::new();
+    let mut text = after_space(text);
+    while let Some(&first) = text.first() {
+        if matches!(first, b',' | b';') {
+            text = after_space(&text[1..]);
+            continue;
+        }
+        let (start, rest) = leading_number(text)?;
+        let mut end = start;
+        text = after_space(rest);
+        let joined = if starts_with_ignoring_case(text, b"to") {
+            Some(&text[2..])
+        } else {
+            text.strip_prefix(b"-")
+                .or_else(|| text.strip_prefix("\u{2013}".as_bytes()))
+        };
+        if let Some(rest) = joined {
+            let (value, rest) = leading_number(after_space(rest))?;
+            end = value;
+            text = after_space(rest);
+        }
+        if !matches!(text.first(), None | Some(b',' | b';')) {
+            return None;
+        }
+        for page in start.min(end).max(1)..=start.max(end).min(pages) {
+            if !out.contains(&(page - 1)) {
+                out.push(page - 1);
             }
-            k -= 1;
         }
     }
-    remove_at(a, index);
-    renumber(a);
-    return true;
+    Some(out)
 }
 
-unsafe fn space_after(mut s: *mut i8) -> *mut i8 {
-    while (isspace((((*s) as u8) as i32)) != 0) {
-        s = (s).add(1);
-    }
-    return s;
+/// # Safety
+/// `out` must have room for every page.
+unsafe fn write_pages(pages: &[i32], out: *mut i32) -> i32 {
+    std::ptr::copy_nonoverlapping(pages.as_ptr(), out, pages.len());
+    pages.len() as i32
 }
 
+/// # Safety
+/// The text must be null or terminated, and `out` null or `MAX_SHEETS` long.
 #[no_mangle]
-pub unsafe extern "C" fn page_range(mut s: *mut i8, pages: i32, out: *mut i32) -> i32 {
-    if ((((s).is_null() || (pages < 1)) || (pages > 128)) || (out).is_null()) {
+pub unsafe extern "C" fn page_range(s: *mut i8, pages: i32, out: *mut i32) -> i32 {
+    if s.is_null() || out.is_null() {
         return 0;
     }
-    let mut seen: [bool; 128] = [false; 128];
-    let mut n: i32 = 0;
-    'cycle1: loop {
-        s = space_after(s);
-        if ((*s) == 0) {
-            return n;
-        }
-        if ((((*s) as i32) == 44) || (((*s) as i32) == 59)) {
-            s = (s).add(1);
-            {
-                continue 'cycle1;
-            }
-        }
-        if (isdigit((((*s) as u8) as i32)) == 0) {
-            return 0;
-        }
-        let mut end: *mut i8 = null_mut::<i8>();
-        let mut a: i32 = strtol(s, (&raw mut end), 10);
-        let mut b: i32 = a;
-        s = space_after(end);
-        if (((((*s) as i32) == 45) || (_strnicmp(s, c"to".as_ptr().cast_mut(), (2usize)) == 0))
-            || (strncmp(s, c"\xe2\x80\x93".as_ptr().cast_mut(), (3usize)) == 0))
-        {
-            s = space_after((s).offset(
-                ((if (((*s) as i32) == 45) {
-                    1
-                } else {
-                    (if ((((*s) as i32) == 116) || (((*s) as i32) == 84)) {
-                        2
-                    } else {
-                        3
-                    })
-                }) as isize),
-            ));
-            if (isdigit((((*s) as u8) as i32)) == 0) {
-                return 0;
-            }
-            b = strtol(s, (&raw mut end), 10);
-            s = space_after(end);
-        }
-        if (((((*s) as i32) != 0) && (((*s) as i32) != 44)) && (((*s) as i32) != 59)) {
-            return 0;
-        }
-        if (a > b) {
-            let t: i32 = a;
-            a = b;
-            b = t;
-        }
-        if (a < 1) {
-            a = 1;
-        }
-        if (b > pages) {
-            b = pages;
-        }
-        {
-            let mut k: i32 = a;
-            while (k <= b) {
-                if !(*((&raw mut seen) as *mut bool).offset((k - 1) as isize)) {
-                    (*((&raw mut seen) as *mut bool).offset((k - 1) as isize)) = true;
-                    (*(out).offset({
-                        let place = (&raw mut n);
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = (k - 1);
-                }
-                k += 1;
-            }
-        }
-    }
+    let chosen = parse_pages(CStr::from_ptr(s).to_bytes(), pages);
+    write_pages(&chosen.unwrap_or_default(), out)
 }
 
+fn chosen_pages(sheets: PlanRef<'_>, page: i32, choice: PlanRef<'_>) -> Vec<i32> {
+    let n = sheets.count();
+    if n > MAX_SHEETS {
+        return Vec::new();
+    }
+    if choice.is(c"mode", c"page") {
+        let found = !sheets.at(page).is_null();
+        return found.then_some(page).into_iter().collect();
+    }
+    let range = choice.text(c"range");
+    if choice.is(c"mode", c"range") || (choice.field(c"mode").is_null() && !range.is_empty()) {
+        return parse_pages(range.to_bytes(), n).unwrap_or_default();
+    }
+    (0..n)
+        .filter(|&i| sheets.at(i).field(c"items").count() != 0)
+        .collect()
+}
+
+/// # Safety
+/// `out` must be null or have room for `MAX_SHEETS` pages.
 #[no_mangle]
 pub unsafe extern "C" fn output_pages(
     sheets: *mut Json,
@@ -1366,340 +1074,245 @@ pub unsafe extern "C" fn output_pages(
     choice: *mut Json,
     out: *mut i32,
 ) -> i32 {
-    if ((out).is_null() || (count(sheets) > 128)) {
+    if out.is_null() {
         return 0;
     }
-    if is(
-        choice,
-        c"mode".as_ptr().cast_mut(),
-        c"page".as_ptr().cast_mut(),
-    ) {
-        if (at(sheets, page)).is_null() {
-            return 0;
-        }
-        (*(out).offset(0isize)) = page;
-        return 1;
-    }
-    if (((is(
-        choice,
-        c"mode".as_ptr().cast_mut(),
-        c"range".as_ptr().cast_mut(),
-    ) as i32)
-        != 0)
-        || ((get(choice, c"mode".as_ptr().cast_mut())).is_null()
-            && (((*text(choice, c"range".as_ptr().cast_mut())) as i32) != 0)))
-    {
-        return page_range(
-            text(choice, c"range".as_ptr().cast_mut()),
-            count(sheets),
-            out,
-        );
-    }
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while (i < count(sheets)) {
-            if (count(get(at(sheets, i), c"items".as_ptr().cast_mut())) != 0) {
-                (*(out).offset({
-                    let place = (&raw mut n);
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = i;
-            }
-            i += 1;
-        }
-    }
-    return n;
+    let pages = chosen_pages(PlanRef::from_raw(sheets), page, PlanRef::from_raw(choice));
+    write_pages(&pages, out)
+}
+
+fn layer_of(o: PlanRef<'_>) -> &'static CStr {
+    let kind = o.text(c"kind");
+    KINDS.iter().find(|k| k.0 == kind).map_or(c"cad", |k| k.2)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn item_layer(o: *mut Json) -> *mut i8 {
-    let k: *mut i8 = text(o, c"kind".as_ptr().cast_mut());
-    if (((strcmp(k, c"plan".as_ptr().cast_mut()) == 0)
-        || (strcmp(k, c"view3d".as_ptr().cast_mut()) == 0))
-        || (strcmp(k, c"elevation".as_ptr().cast_mut()) == 0))
-    {
-        return c"views".as_ptr().cast_mut();
-    }
-    if ((strcmp(k, c"schedule".as_ptr().cast_mut()) == 0)
-        || (strcmp(k, c"table".as_ptr().cast_mut()) == 0))
-    {
-        return c"schedules".as_ptr().cast_mut();
-    }
-    if ((strcmp(k, c"text".as_ptr().cast_mut()) == 0)
-        || (strcmp(k, c"callout".as_ptr().cast_mut()) == 0))
-    {
-        return c"text".as_ptr().cast_mut();
-    }
-    if (strcmp(k, c"dim".as_ptr().cast_mut()) == 0) {
-        return c"dims".as_ptr().cast_mut();
-    }
-    return (if (strcmp(k, c"image".as_ptr().cast_mut()) == 0) {
-        c"pictures".as_ptr().cast_mut()
-    } else {
-        c"cad".as_ptr().cast_mut()
-    });
+    key(layer_of(PlanRef::from_raw(o)))
+}
+
+fn is_hidden(layout: PlanRef<'_>, o: PlanRef<'_>) -> bool {
+    let layer = layer_of(o);
+    layout
+        .field(c"hidden")
+        .children()
+        .any(|hidden| hidden.as_text() == layer)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_hidden(layout: *mut Json, o: *mut Json) -> bool {
-    let layer: *mut i8 = item_layer(o);
-    let a: *mut Json = get(layout, c"hidden".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while (i < count(a)) {
-            if (strcmp(str(at(a, i)), layer) == 0) {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    is_hidden(PlanRef::from_raw(layout), PlanRef::from_raw(o))
 }
 
+/// An unknown kind returns its own text, which belongs to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_item_name(o: *mut Json) -> *mut i8 {
-    static mut labels: [[*mut i8; 2]; 13] = [
-        [
-            c"plan".as_ptr().cast_mut(),
-            c"Plan View".as_ptr().cast_mut(),
-        ],
-        [
-            c"view3d".as_ptr().cast_mut(),
-            c"3D View".as_ptr().cast_mut(),
-        ],
-        [
-            c"elevation".as_ptr().cast_mut(),
-            c"Elevation View".as_ptr().cast_mut(),
-        ],
-        [
-            c"schedule".as_ptr().cast_mut(),
-            c"Schedule".as_ptr().cast_mut(),
-        ],
-        [c"text".as_ptr().cast_mut(), c"Text".as_ptr().cast_mut()],
-        [c"image".as_ptr().cast_mut(), c"Picture".as_ptr().cast_mut()],
-        [c"line".as_ptr().cast_mut(), c"Line".as_ptr().cast_mut()],
-        [c"rect".as_ptr().cast_mut(), c"Box".as_ptr().cast_mut()],
-        [c"circle".as_ptr().cast_mut(), c"Circle".as_ptr().cast_mut()],
-        [
-            c"cloud".as_ptr().cast_mut(),
-            c"Revision Cloud".as_ptr().cast_mut(),
-        ],
-        [c"dim".as_ptr().cast_mut(), c"Dimension".as_ptr().cast_mut()],
-        [
-            c"callout".as_ptr().cast_mut(),
-            c"Callout".as_ptr().cast_mut(),
-        ],
-        [
-            c"table".as_ptr().cast_mut(),
-            c"Layout Table".as_ptr().cast_mut(),
-        ],
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[*mut i8; 2]; 13]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                (*(((&raw mut labels) as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(0isize)),
-            ) {
-                return (*(((&raw mut labels) as *mut [*mut i8; 2]).offset(i as isize)
-                    as *mut *mut i8)
-                    .offset(1isize));
-            }
-            i += 1;
-        }
-    }
-    return text(o, c"kind".as_ptr().cast_mut());
+    let kind = PlanRef::from_raw(o).text(c"kind");
+    key(KINDS.iter().find(|k| k.0 == kind).map_or(kind, |k| k.1))
 }
 
-unsafe fn create_item(layout: *mut Json, s: *mut Json, kind: *mut i8) -> *mut Json {
-    if ((s).is_null() || (count(sheet_items(layout, s)) >= 2048)) {
-        return null_mut::<Json>();
+/// # Safety
+/// The layout and sheet must be live or null.
+unsafe fn create_item(layout: *mut Json, s: *mut Json, kind: &CStr) -> *mut Json {
+    if s.is_null() || count(sheet_items(layout, s)) >= MAX_ITEMS {
+        return null_mut();
     }
-    let master: bool = is(
-        s,
-        c"id".as_ptr().cast_mut(),
-        c"__master__".as_ptr().cast_mut(),
-    );
-    let o: *mut Json = create(
-        (if ((master as i32) != 0) { layout } else { s }),
-        (if ((master as i32) != 0) {
-            c"master".as_ptr().cast_mut()
-        } else {
-            c"items".as_ptr().cast_mut()
-        }),
-        null_mut::<i8>(),
-    );
-    setstr(o, c"kind".as_ptr().cast_mut(), kind);
-    return o;
+    let o = if is_master(PlanRef::from_raw(s)) {
+        create(layout, key(c"master"), null_mut())
+    } else {
+        create(s, key(c"items"), null_mut())
+    };
+    PlanEdit::from_raw(o).set_text(c"kind", kind);
+    o
 }
 
 #[no_mangle]
 pub extern "C" fn sheet_point(pos: V, snap: bool) -> V {
-    return (if ((snap as i32) != 0) {
+    if snap {
         v(
-            (round(((pos).x / 0.0625f64)) * 0.0625f64),
-            (round(((pos).y / 0.0625f64)) * 0.0625f64),
+            round(pos.x / 0.0625) * 0.0625,
+            round(pos.y / 0.0625) * 0.0625,
         )
     } else {
         pos
-    });
+    }
 }
 
 fn span(o: PlanRef<'_>) -> V {
-    return v(o.num(c"w"), o.num(c"h"));
+    v(o.num(c"w"), o.num(c"h"))
 }
 
-unsafe fn set_span(o: *mut Json, d: V) {
-    setnum(o, c"w".as_ptr().cast_mut(), (d).x);
-    setnum(o, c"h".as_ptr().cast_mut(), (d).y);
+fn set_span(o: &mut PlanEdit<'_>, d: V) {
+    o.set_number(c"w", d.x);
+    o.set_number(c"h", d.y);
 }
 
-unsafe fn set_box(o: *mut Json, a: V, b: V) {
-    setxy(o, v(fmin((a).x, (b).x), fmin((a).y, (b).y)));
+fn set_box(o: &mut PlanEdit<'_>, a: V, b: V) {
+    o.set_xy(v(fmin(a.x, b.x), fmin(a.y, b.y)));
     set_span(
         o,
-        v(
-            fmax(0.05f64, fabs(((b).x - (a).x))),
-            fmax(0.05f64, fabs(((b).y - (a).y))),
-        ),
+        v(fmax(0.05, fabs(b.x - a.x)), fmax(0.05, fabs(b.y - a.y))),
     );
 }
 
-unsafe fn dimension_shift(o: *mut Json) -> V {
-    return mul(
-        perp(unit(span(PlanRef::from_raw(o)))),
-        (-number(o, c"offset".as_ptr().cast_mut(), 0.375f64)),
-    );
+fn dimension_shift(o: PlanRef<'_>) -> V {
+    mul(perp(unit(span(o))), -o.number(c"offset", 0.375))
+}
+
+/// Text, schedules and tables take their size from their contents.
+///
+/// # Safety
+/// The drawing must be live, with no edit of it in progress.
+unsafe fn item_size(layout: *mut Json, s: *mut Json, o: *mut Json) -> V {
+    let item = PlanRef::from_raw(o);
+    let mut size = span(item);
+    if item.is(c"kind", c"text") {
+        size.y = sheet_text(null_mut(), layout, s, o);
+    } else if item.is(c"kind", c"schedule") {
+        size = schedule_dimensions(schedule_content(plan(), o), o, true);
+    } else if item.is(c"kind", c"table") {
+        let table = OwnedTree::from_raw(layout_table(layout, s, o));
+        size = schedule_dimensions(table.raw(), o, true);
+    }
+    size
+}
+
+fn outline(o: PlanRef<'_>, size: V) -> Bounds {
+    let mut b = Bounds::default();
+    let pos = o.xy();
+    grow(&mut b, pos);
+    grow(&mut b, add(pos, size));
+    if o.is(c"kind", c"dim") {
+        let shift = dimension_shift(o);
+        grow(&mut b, add(pos, shift));
+        grow(&mut b, add(add(pos, size), shift));
+    }
+    b
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_bounds(layout: *mut Json, s: *mut Json, o: *mut Json) -> Bounds {
-    let mut b: Bounds = Bounds::default();
-    if (o).is_null() {
-        return b;
+    if o.is_null() {
+        return Bounds::default();
     }
-    let pos: V = xy(o);
-    let mut size: V = span(PlanRef::from_raw(o));
-    if is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
-        (size).y = sheet_text(null_mut::<c_void>(), layout, s, o);
+    let size = item_size(layout, s, o);
+    outline(PlanRef::from_raw(o), size)
+}
+
+fn hits(o: PlanRef<'_>, b: Bounds, pos: V, tolerance: f64) -> bool {
+    if pos.x < b.lo.x - tolerance
+        || pos.x > b.hi.x + tolerance
+        || pos.y < b.lo.y - tolerance
+        || pos.y > b.hi.y + tolerance
+    {
+        return false;
     }
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"schedule".as_ptr().cast_mut(),
-    ) {
-        size = schedule_dimensions(schedule_content(plan(), o), o, true);
+    let near = |a: V, b: V, reach: f64| dist(pos, closest(pos, a, b)) <= reach;
+    if is_two_point(o) {
+        let a = o.xy();
+        let z = add(a, span(o));
+        if !o.is(c"kind", c"dim") {
+            return near(a, z, tolerance);
+        }
+        let shift = dimension_shift(o);
+        let (c, d) = (add(a, shift), add(z, shift));
+        let reach = fmax(tolerance, o.num(c"fontSize") / 72.0);
+        return near(a, c, tolerance) || near(z, d, tolerance) || near(c, d, reach);
     }
-    if is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut()) {
-        let t: *mut Json = layout_table(layout, s, o);
-        size = schedule_dimensions(t, o, true);
-        drop(t);
+    let solid = !o.text(c"fill").is_empty();
+    if o.is(c"kind", c"circle") {
+        let center = middle(b);
+        let radius = sub(b.hi, center);
+        let d = sub(pos, center);
+        let r = hypot(d.x / fmax(0.001, radius.x), d.y / fmax(0.001, radius.y));
+        return (solid && r < 1.0) || fabs(r - 1.0) * fmin(radius.x, radius.y) <= tolerance;
     }
-    include((&raw mut b), pos);
-    include((&raw mut b), add(pos, size));
-    if is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) {
-        let shift: V = dimension_shift(o);
-        include((&raw mut b), add(pos, shift));
-        include((&raw mut b), add(add(pos, size), shift));
+    if kind_is(o, &[c"cloud", c"rect"]) {
+        let inset = fmin(
+            fmin(pos.x - b.lo.x, b.hi.x - pos.x),
+            fmin(pos.y - b.lo.y, b.hi.y - pos.y),
+        );
+        return solid || inset <= tolerance;
     }
-    return b;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_hit(layout: *mut Json, s: *mut Json, pos: V, tolerance: f64) -> i32 {
-    let items: *mut Json = sheet_items(layout, s);
-    {
-        let mut i: i32 = (count(items) - 1);
-        'cycle1: while (i >= 0) {
-            {
-                let o: *mut Json = at(items, i);
-                if sheet_hidden(layout, o) {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut hit: f64 = tolerance;
-                let b: Bounds = sheet_bounds(layout, s, o);
-                if (((((pos).x < (((b).lo).x - tolerance))
-                    || ((pos).x > (((b).hi).x + tolerance)))
-                    || ((pos).y < (((b).lo).y - tolerance)))
-                    || ((pos).y > (((b).hi).y + tolerance)))
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if two_point_item(o) {
-                    let mut a: V = xy(o);
-                    let mut z: V = add(a, span(PlanRef::from_raw(o)));
-                    if is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) {
-                        let shift: V = dimension_shift(o);
-                        if ((dist(pos, closest(pos, a, add(a, shift))) <= tolerance)
-                            || (dist(pos, closest(pos, z, add(z, shift))) <= tolerance))
-                        {
-                            return i;
-                        }
-                        a = add(a, shift);
-                        z = add(z, shift);
-                        hit = fmax(
-                            tolerance,
-                            (num(o, c"fontSize".as_ptr().cast_mut()) / 72.0f64),
-                        );
-                    }
-                    if (dist(pos, closest(pos, a, z)) <= hit) {
-                        return i;
-                    }
-                } else if ((((is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"circle".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-                    || ((is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut()) as i32)
-                        != 0))
-                    || ((is(o, c"kind".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) as i32)
-                        != 0))
-                {
-                    let solid: bool = (((*text(o, c"fill".as_ptr().cast_mut())) as i32) != 0);
-                    if is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"circle".as_ptr().cast_mut(),
-                    ) {
-                        let center: V = mul(add((b).lo, (b).hi), 0.5f64);
-                        let radius: V = sub((b).hi, center);
-                        let d: V = sub(pos, center);
-                        let r: f64 = hypot(
-                            ((d).x / fmax(0.001f64, (radius).x)),
-                            ((d).y / fmax(0.001f64, (radius).y)),
-                        );
-                        if ((((solid as i32) != 0) && (r < 1.0f64))
-                            || ((fabs((r - 1.0f64)) * fmin((radius).x, (radius).y)) <= tolerance))
-                        {
-                            return i;
-                        }
-                    } else if (((solid as i32) != 0)
-                        || (fmin(
-                            fmin(((pos).x - ((b).lo).x), (((b).hi).x - (pos).x)),
-                            fmin(((pos).y - ((b).lo).y), (((b).hi).y - (pos).y)),
-                        ) <= tolerance))
-                    {
-                        return i;
-                    }
-                } else {
-                    return i;
-                }
+    let items = sheet_items(layout, s);
+    for i in (0..count(items)).rev() {
+        let o = at(items, i);
+        if !sheet_hidden(layout, o) {
+            let b = sheet_bounds(layout, s, o);
+            if hits(PlanRef::from_raw(o), b, pos, tolerance) {
+                return i;
             }
-            i -= 1;
         }
     }
-    return (-1i32);
+    -1
+}
+
+/// Fill in a newly drawn item. The caller measures the height of a table.
+fn start_item(o: &mut PlanEdit<'_>, cmd: i32, from: V, to: V, number: &CStr) {
+    o.set_xy(from);
+    let tiny = dist(from, to) < 0.1;
+    match cmd {
+        LY_TEXT => {
+            set_span(o, v(3.0, 0.5));
+            o.set_text(c"text", c"Text");
+            o.set_number(c"fontSize", 12.0);
+            o.set_text(c"align", c"left");
+        }
+        LY_CALLOUT => {
+            let size = v(0.625, 0.625);
+            set_span(o, size);
+            o.set_text(c"shape", c"split");
+            o.set_text(c"text", c"1");
+            o.set_text(c"sub", number);
+            o.set_number(c"fontSize", 10.0);
+            o.set_number(c"weight", 0.35);
+            o.set_xy(sub(from, mul(size, 0.5)));
+        }
+        LY_PAGES | LY_REVISIONS => {
+            let table = if cmd == LY_PAGES {
+                c"pages"
+            } else {
+                c"revisions"
+            };
+            o.set_text(c"table", table);
+            o.set_number(c"fontSize", 9.0);
+            o.set_flag(c"showTitle", true);
+            o.set_number(c"w", 6.0);
+        }
+        _ => {
+            if is_two_point(o.view()) {
+                set_span(o, if tiny { v(2.0, 0.0) } else { sub(to, from) });
+            } else {
+                let size = if cmd == LY_CIRCLE {
+                    v(1.0, 1.0)
+                } else {
+                    v(2.0, 1.25)
+                };
+                set_box(o, from, if tiny { add(from, size) } else { to });
+            }
+            if cmd == LY_DIM {
+                o.set_number(c"offset", 0.375);
+                o.set_number(c"fontSize", 9.0);
+                o.set_text(c"measure", c"auto");
+            } else {
+                o.set_number(c"weight", 0.35);
+                let color = if cmd == LY_CLOUD {
+                    c"#c62828"
+                } else {
+                    c"#000000"
+                };
+                o.set_text(c"color", color);
+                if cmd == LY_ARROW {
+                    o.set_flag(c"arrowEnd", true);
+                }
+            }
+        }
+    }
 }
 
 #[no_mangle]
@@ -1710,308 +1323,183 @@ pub unsafe extern "C" fn draw_sheet_item(
     from: V,
     to: V,
 ) -> *mut Json {
-    static mut kinds: [*mut i8; 10] = [
-        c"text".as_ptr().cast_mut(),
-        c"callout".as_ptr().cast_mut(),
-        c"dim".as_ptr().cast_mut(),
-        c"line".as_ptr().cast_mut(),
-        c"line".as_ptr().cast_mut(),
-        c"rect".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-        c"cloud".as_ptr().cast_mut(),
-        c"table".as_ptr().cast_mut(),
-        c"table".as_ptr().cast_mut(),
-    ];
-    if ((cmd < LY_TEXT) || (cmd > LY_REVISIONS)) {
-        return null_mut::<Json>();
+    let kind = match cmd {
+        LY_TEXT => c"text",
+        LY_CALLOUT => c"callout",
+        LY_DIM => c"dim",
+        LY_LINE | LY_ARROW => c"line",
+        LY_RECT => c"rect",
+        LY_CIRCLE => c"circle",
+        LY_CLOUD => c"cloud",
+        LY_PAGES | LY_REVISIONS => c"table",
+        _ => return null_mut(),
+    };
+    let o = create_item(layout, s, kind);
+    if o.is_null() {
+        return null_mut();
     }
-    let o: *mut Json = create_item(
-        layout,
-        s,
-        (*((&raw mut kinds) as *mut *mut i8).offset((cmd - LY_TEXT) as isize)),
-    );
-    if (o).is_null() {
-        return null_mut::<Json>();
+    let number = PlanRef::from_raw(s).text(c"number").to_owned();
+    start_item(&mut PlanEdit::from_raw(o), cmd, from, to, &number);
+    if matches!(cmd, LY_PAGES | LY_REVISIONS) {
+        let height = item_size(layout, s, o).y;
+        PlanEdit::from_raw(o).set_number(c"h", height);
     }
-    setxy(o, from);
-    let tiny: bool = (dist(from, to) < 0.1f64);
-    if (cmd == LY_TEXT) {
-        set_span(o, v(3.0f64, 0.5f64));
-        setstr(o, c"text".as_ptr().cast_mut(), c"Text".as_ptr().cast_mut());
-        setnum(o, c"fontSize".as_ptr().cast_mut(), 12.0f64);
-        setstr(o, c"align".as_ptr().cast_mut(), c"left".as_ptr().cast_mut());
-    } else if (cmd == LY_CALLOUT) {
-        set_span(o, v(0.625f64, 0.625f64));
-        setstr(
-            o,
-            c"shape".as_ptr().cast_mut(),
-            c"split".as_ptr().cast_mut(),
-        );
-        setstr(o, c"text".as_ptr().cast_mut(), c"1".as_ptr().cast_mut());
-        setstr(
-            o,
-            c"sub".as_ptr().cast_mut(),
-            text(s, c"number".as_ptr().cast_mut()),
-        );
-        setnum(o, c"fontSize".as_ptr().cast_mut(), 10.0f64);
-        setnum(o, c"weight".as_ptr().cast_mut(), 0.35f64);
-        setxy(o, sub(from, mul(span(PlanRef::from_raw(o)), 0.5f64)));
-    } else if ((cmd == LY_PAGES) || (cmd == LY_REVISIONS)) {
-        setstr(
-            o,
-            c"table".as_ptr().cast_mut(),
-            (if (cmd == LY_PAGES) {
-                c"pages".as_ptr().cast_mut()
-            } else {
-                c"revisions".as_ptr().cast_mut()
-            }),
-        );
-        setnum(o, c"fontSize".as_ptr().cast_mut(), 9.0f64);
-        setbool(o, c"showTitle".as_ptr().cast_mut(), true);
-        setnum(o, c"w".as_ptr().cast_mut(), 6.0f64);
-        let t: *mut Json = layout_table(layout, s, o);
-        setnum(
-            o,
-            c"h".as_ptr().cast_mut(),
-            (schedule_dimensions(t, o, true)).y,
-        );
-        drop(t);
-    } else {
-        if two_point_item(o) {
-            set_span(
-                o,
-                (if ((tiny as i32) != 0) {
-                    v(2.0f64, 0.0f64)
-                } else {
-                    sub(to, from)
-                }),
-            );
-        } else {
-            set_box(
-                o,
-                from,
-                (if ((tiny as i32) != 0) {
-                    add(
-                        from,
-                        (if (cmd == LY_CIRCLE) {
-                            v(1.0f64, 1.0f64)
-                        } else {
-                            v(2.0f64, 1.25f64)
-                        }),
-                    )
-                } else {
-                    to
-                }),
-            );
-        }
-        if (cmd == LY_DIM) {
-            setnum(o, c"offset".as_ptr().cast_mut(), 0.375f64);
-            setnum(o, c"fontSize".as_ptr().cast_mut(), 9.0f64);
-            setstr(
-                o,
-                c"measure".as_ptr().cast_mut(),
-                c"auto".as_ptr().cast_mut(),
-            );
-        } else {
-            setnum(o, c"weight".as_ptr().cast_mut(), 0.35f64);
-            setstr(
-                o,
-                c"color".as_ptr().cast_mut(),
-                (if (cmd == LY_CLOUD) {
-                    c"#c62828".as_ptr().cast_mut()
-                } else {
-                    c"#000000".as_ptr().cast_mut()
-                }),
-            );
-            if (cmd == LY_ARROW) {
-                setbool(o, c"arrowEnd".as_ptr().cast_mut(), true);
-            }
-        }
-    }
-    return o;
+    o
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn resize_sheet_item(
-    o: *mut Json,
-    original: *mut Json,
-    handle: i32,
-    mut to: V,
-    aspect: bool,
-) {
-    let pos: V = xy(original);
-    let size: V = span(PlanRef::from_raw(original));
-    let end: V = add(pos, size);
-    if two_point_item(original) {
-        if ((handle == 2)
-            && ((is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) as i32) != 0))
-        {
-            setnum(
-                o,
-                c"offset".as_ptr().cast_mut(),
-                (-dot(sub(to, pos), perp(unit(size)))),
-            );
-        } else if (handle == 0) {
-            setxy(o, to);
+/// Handles 0 to 3 are corners, clockwise from the top left. The middles of
+/// the edges follow, clockwise from the top.
+fn moves_west(handle: i32) -> bool {
+    matches!(handle, 0 | 3 | 7)
+}
+
+fn resize_item(o: &mut PlanEdit<'_>, original: PlanRef<'_>, handle: i32, mut to: V, aspect: bool) {
+    let pos = original.xy();
+    let size = span(original);
+    let end = add(pos, size);
+    if is_two_point(original) {
+        if handle == 2 && o.view().is(c"kind", c"dim") {
+            o.set_number(c"offset", -dot(sub(to, pos), perp(unit(size))));
+        } else if handle == 0 {
+            o.set_xy(to);
             set_span(o, sub(end, to));
         } else {
             set_span(o, sub(to, pos));
         }
         return;
     }
-    let west: bool = (((handle == 0) || (handle == 3)) || (handle == 7));
-    let north: bool = (((handle == 0) || (handle == 1)) || (handle == 4));
-    let x: bool = ((handle != 4) && (handle != 6));
-    let y: bool = ((handle != 5) && (handle != 7));
-    if is(
-        original,
-        c"kind".as_ptr().cast_mut(),
-        c"schedule".as_ptr().cast_mut(),
-    ) {
-        let table: *mut Json = schedule_content(plan(), original);
-        let before: V = schedule_dimensions(table, original, true);
-        let columns: i32 = schedule_columns(table, original);
-        if (handle == 6) {
-            let wrap: f64 = fmax(0.75f64, ((to).y - (pos).y));
-            if (wrap
-                >= (number(
-                    original,
-                    c"wrap".as_ptr().cast_mut(),
-                    ((before).y - 0.06f64),
-                ) + 0.01f64))
-            {
-                unset(o, c"wrap".as_ptr().cast_mut());
-            } else {
-                setnum(o, c"wrap".as_ptr().cast_mut(), wrap);
-            }
-        } else if x {
-            let total: f64 = (if ((west as i32) != 0) {
-                (((pos).x + (before).x) - (to).x)
-            } else {
-                ((to).x - (pos).x)
-            });
-            setnum(
-                o,
-                c"w".as_ptr().cast_mut(),
-                fmax(
-                    0.5f64,
-                    ((total - (0.25f64 * ((columns - 1) as f64))) / (columns as f64)),
-                ),
-            );
-            if west {
-                setnum(
-                    o,
-                    c"x".as_ptr().cast_mut(),
-                    (((pos).x + (before).x) - (schedule_dimensions(table, o, true)).x),
-                );
-            }
-        }
-        setnum(
-            o,
-            c"h".as_ptr().cast_mut(),
-            (schedule_dimensions(table, o, true)).y,
-        );
-        return;
-    }
-    if (((is(
-        original,
-        c"kind".as_ptr().cast_mut(),
-        c"text".as_ptr().cast_mut(),
-    ) as i32)
-        != 0)
-        || ((is(
-            original,
-            c"kind".as_ptr().cast_mut(),
-            c"table".as_ptr().cast_mut(),
-        ) as i32)
-            != 0))
-    {
+    let west = moves_west(handle);
+    let north = matches!(handle, 0 | 1 | 4);
+    let x = !matches!(handle, 4 | 6);
+    let y = !matches!(handle, 5 | 7);
+    if kind_is(original, &[c"text", c"table"]) {
         if x {
-            let width: f64 = fmax(
-                0.25f64,
-                (if ((west as i32) != 0) {
-                    ((end).x - (to).x)
-                } else {
-                    ((to).x - (pos).x)
-                }),
-            );
-            setnum(o, c"w".as_ptr().cast_mut(), width);
+            let width = fmax(0.25, if west { end.x - to.x } else { to.x - pos.x });
+            o.set_number(c"w", width);
             if west {
-                setnum(o, c"x".as_ptr().cast_mut(), ((end).x - width));
+                o.set_number(c"x", end.x - width);
             }
         }
         return;
     }
-    let fixed: V = v(
-        (if ((west as i32) != 0) {
-            (end).x
-        } else {
-            (pos).x
-        }),
-        (if ((north as i32) != 0) {
-            (end).y
-        } else {
-            (pos).y
-        }),
+    let fixed = v(
+        if west { end.x } else { pos.x },
+        if north { end.y } else { pos.y },
     );
     if !x {
-        (to).x = (end).x;
+        to.x = end.x;
     }
     if !y {
-        (to).y = (end).y;
+        to.y = end.y;
     }
-    if ((((((x as i32) != 0) && ((y as i32) != 0)) && ((aspect as i32) != 0))
-        && ((size).x > 0.0f64))
-        && ((size).y > 0.0f64))
-    {
-        let ratio: f64 = ((size).x / (size).y);
-        if (fabs(((to).x - (fixed).x)) > (fabs(((to).y - (fixed).y)) * ratio)) {
-            (to).y =
-                ((fixed).y + copysign((fabs(((to).x - (fixed).x)) / ratio), ((to).y - (fixed).y)));
+    if x && y && aspect && size.x > 0.0 && size.y > 0.0 {
+        let ratio = size.x / size.y;
+        let d = sub(to, fixed);
+        if fabs(d.x) > fabs(d.y) * ratio {
+            to.y = fixed.y + (fabs(d.x) / ratio).copysign(d.y);
         } else {
-            (to).x =
-                ((fixed).x + copysign((fabs(((to).y - (fixed).y)) * ratio), ((to).x - (fixed).x)));
+            to.x = fixed.x + (fabs(d.y) * ratio).copysign(d.x);
         }
     }
     set_box(o, fixed, to);
-    if (((is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32) != 0)
-        || ((is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
-        ) as i32)
-            != 0))
-    {
-        let center: V = add(xy(o), mul(span(PlanRef::from_raw(o)), 0.5f64));
-        let shift: V = mul(
-            sub(center, add(pos, mul(size, 0.5f64))),
-            (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(original) as isize))
-                .divisor,
-        );
-        setnum(
-            o,
-            c"cx".as_ptr().cast_mut(),
-            (num(original, c"cx".as_ptr().cast_mut()) + (shift).x),
-        );
-        setnum(
-            o,
-            c"cy".as_ptr().cast_mut(),
-            (num(original, c"cy".as_ptr().cast_mut())
-                + (if ((is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"elevation".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-                {
-                    (-(shift).y)
-                } else {
-                    (shift).y
-                })),
-        );
+    if kind_is(o.view(), &[c"plan", c"elevation"]) {
+        let center = add(o.view().xy(), mul(span(o.view()), 0.5));
+        let mut shift = mul(sub(center, add(pos, mul(size, 0.5))), divisor_of(original));
+        if o.view().is(c"kind", c"elevation") {
+            shift.y = -shift.y;
+        }
+        o.set_number(c"cx", original.num(c"cx") + shift.x);
+        o.set_number(c"cy", original.num(c"cy") + shift.y);
     }
 }
 
+/// # Safety
+/// As for `resize_sheet_item`.
+unsafe fn resize_schedule(o: *mut Json, original: *mut Json, handle: i32, to: V) {
+    let old = PlanRef::from_raw(original);
+    let pos = old.xy();
+    let table = schedule_content(plan(), original);
+    let before = schedule_dimensions(table, original, true);
+    if handle == 6 {
+        let wrap = fmax(0.75, to.y - pos.y);
+        let mut item = PlanEdit::from_raw(o);
+        if wrap >= old.number(c"wrap", before.y - 0.06) + 0.01 {
+            item.unset(c"wrap");
+        } else {
+            item.set_number(c"wrap", wrap);
+        }
+    } else if handle != 4 {
+        let west = moves_west(handle);
+        let columns = schedule_columns(table, original);
+        let total = if west {
+            pos.x + before.x - to.x
+        } else {
+            to.x - pos.x
+        };
+        let width = (total - 0.25 * f64::from(columns - 1)) / f64::from(columns);
+        PlanEdit::from_raw(o).set_number(c"w", fmax(0.5, width));
+        if west {
+            let width = schedule_dimensions(table, o, true).x;
+            PlanEdit::from_raw(o).set_number(c"x", pos.x + before.x - width);
+        }
+    }
+    let height = schedule_dimensions(table, o, true).y;
+    PlanEdit::from_raw(o).set_number(c"h", height);
+}
+
+/// # Safety
+/// `original` is a separate copy of the drawing from before the drag.
+#[no_mangle]
+pub unsafe extern "C" fn resize_sheet_item(
+    o: *mut Json,
+    original: *mut Json,
+    handle: i32,
+    to: V,
+    aspect: bool,
+) {
+    let old = PlanRef::from_raw(original);
+    if old.is(c"kind", c"schedule") {
+        resize_schedule(o, original, handle, to);
+    } else {
+        resize_item(&mut PlanEdit::from_raw(o), old, handle, to, aspect);
+    }
+}
+
+/// The scale a dimension measures at, or 1 on paper. By default it follows
+/// the nearest scaled view, with the top one first.
+fn dimension_scale(items: PlanRef<'_>, o: PlanRef<'_>) -> f64 {
+    let measure = o.text(c"measure");
+    if !measure.is_empty() && measure != c"auto" {
+        return SCALES
+            .iter()
+            .find(|scale| scale.0 == measure)
+            .map_or(1.0, |scale| scale.1);
+    }
+    let pos = add(o.xy(), mul(span(o), 0.5));
+    let mut divisor = 1.0;
+    let mut best = 1.000001;
+    for i in (0..items.count()).rev() {
+        let view = items.at(i);
+        if !kind_is(view, &[c"plan", c"elevation"]) {
+            continue;
+        }
+        let start = view.xy();
+        let end = add(start, span(view));
+        let nearest = v(clamp(pos.x, start.x, end.x), clamp(pos.y, start.y, end.y));
+        let d = dist(pos, nearest);
+        if d < best {
+            best = d;
+            divisor = divisor_of(view);
+        }
+        if d == 0.0 {
+            break;
+        }
+    }
+    divisor
+}
+
+/// # Safety
+/// `out` must have room for 64 bytes.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_dimension(
     layout: *mut Json,
@@ -2019,330 +1507,166 @@ pub unsafe extern "C" fn sheet_dimension(
     o: *mut Json,
     out: *mut i8,
 ) {
-    let mut divisor: f64 = 1.0f64;
-    let len: f64 = length(span(PlanRef::from_raw(o)));
-    let measure: *mut i8 = text(o, c"measure".as_ptr().cast_mut());
-    if (((*measure) == 0) || (strcmp(measure, c"auto".as_ptr().cast_mut()) == 0)) {
-        let pos: V = add(xy(o), mul(span(PlanRef::from_raw(o)), 0.5f64));
-        let mut best: f64 = 1.000001f64;
-        let items: *mut Json = sheet_items(layout, s);
-        {
-            let mut i: i32 = (count(items) - 1);
-            'cycle1: while (i >= 0) {
-                {
-                    let a: *mut Json = at(items, i);
-                    if (!is(a, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut())
-                        && !is(
-                            a,
-                            c"kind".as_ptr().cast_mut(),
-                            c"elevation".as_ptr().cast_mut(),
-                        ))
-                    {
-                        {
-                            i -= 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let p: V = xy(a);
-                    let end: V = add(p, span(PlanRef::from_raw(a)));
-                    let d: f64 = dist(
-                        pos,
-                        v(
-                            clamp((pos).x, (p).x, (end).x),
-                            clamp((pos).y, (p).y, (end).y),
-                        ),
-                    );
-                    if (d < best) {
-                        best = d;
-                        divisor = (*((&raw mut scales) as *mut DrawingScale)
-                            .offset(scale_index(a) as isize))
-                        .divisor;
-                    }
-                    if (d == 0.0) {
-                        break 'cycle1;
-                    }
-                }
-                i -= 1;
-            }
-        }
-    } else if !(strcmp(measure, c"page".as_ptr().cast_mut()) == 0) {
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[DrawingScale; 13]>() / size_of::<DrawingScale>()) as i32)) {
-                if (strcmp(
-                    (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).name,
-                    measure,
-                ) == 0)
-                {
-                    divisor =
-                        (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).divisor;
-                }
-                i += 1;
-            }
-        }
-    }
-    if (divisor == 1.0f64) {
+    let item = PlanRef::from_raw(o);
+    let items = items_of(PlanRef::from_raw(layout), PlanRef::from_raw(s));
+    let len = length(span(item));
+    let divisor = dimension_scale(items, item);
+    if divisor == 1.0 {
         format_length(out, len, INCHES, 16);
     } else {
-        plan_length(out, (len * divisor), plan());
+        plan_length(out, len * divisor, plan());
     }
+}
+
+fn build_table(layout: PlanRef<'_>, sheet: &CStr, revisions: bool) -> OwnedTree {
+    let columns: &[(&CStr, &CStr, &CStr)] = if revisions {
+        &[
+            (c"Rev.", c"number", c"center"),
+            (c"Date", c"date", c"left"),
+            (c"Description", c"description", c"left"),
+            (c"By", c"by", c"center"),
+        ]
+    } else {
+        &[
+            (c"Page", c"number", c"center"),
+            (c"Title", c"name", c"left"),
+            (c"Description", c"description", c"left"),
+        ]
+    };
+    let (title, source) = if revisions {
+        (c"Revisions", c"revisions")
+    } else {
+        (c"Index of Sheets", c"sheets")
+    };
+    let mut table = OwnedTree::new(OBJECT);
+    let mut t = table.edit();
+    t.default_array(c"columns");
+    t.default_array(c"rows");
+    t.set_text(c"title", title);
+    for &(name, field, align) in columns {
+        let mut list = t.field(c"columns");
+        let mut column = list.append_object();
+        column.set_text(c"label", name);
+        column.set_text(c"key", field);
+        column.set_text(c"align", align);
+    }
+    let mut rows = t.field(c"rows");
+    for entry in layout.field(source).children() {
+        let shown = if revisions {
+            entry.text(c"sheetId").is_empty() || entry.is(c"sheetId", sheet)
+        } else {
+            entry.option(c"inTable", true)
+        };
+        if shown {
+            let mut row = push_array(&mut rows);
+            for &(_, field, _) in columns {
+                push_text(&mut row, entry.text(field));
+            }
+        }
+    }
+    table
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn layout_table(layout: *mut Json, s: *mut Json, o: *mut Json) -> *mut Json {
-    let rev: bool = is(
-        o,
-        c"table".as_ptr().cast_mut(),
-        c"revisions".as_ptr().cast_mut(),
-    );
-    let mut page_keys: [*mut i8; 3] = [
-        c"number".as_ptr().cast_mut(),
-        c"name".as_ptr().cast_mut(),
-        c"description".as_ptr().cast_mut(),
-    ];
-    let mut rev_keys: [*mut i8; 4] = [
-        c"number".as_ptr().cast_mut(),
-        c"date".as_ptr().cast_mut(),
-        c"description".as_ptr().cast_mut(),
-        c"by".as_ptr().cast_mut(),
-    ];
-    let mut page_labels: [*mut i8; 3] = [
-        c"Page".as_ptr().cast_mut(),
-        c"Title".as_ptr().cast_mut(),
-        c"Description".as_ptr().cast_mut(),
-    ];
-    let mut rev_labels: [*mut i8; 4] = [
-        c"Rev.".as_ptr().cast_mut(),
-        c"Date".as_ptr().cast_mut(),
-        c"Description".as_ptr().cast_mut(),
-        c"By".as_ptr().cast_mut(),
-    ];
-    let n: i32 = (if ((rev as i32) != 0) {
-        ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)
-    } else {
-        ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)
-    });
-    let t: *mut Json = node(OBJECT);
-    let cols: *mut Json = put(t, c"columns".as_ptr().cast_mut(), node(ARRAY));
-    let rows: *mut Json = put(t, c"rows".as_ptr().cast_mut(), node(ARRAY));
-    setstr(
-        t,
-        c"title".as_ptr().cast_mut(),
-        (if ((rev as i32) != 0) {
-            c"Revisions".as_ptr().cast_mut()
-        } else {
-            c"Index of Sheets".as_ptr().cast_mut()
-        }),
-    );
-    {
-        let mut i: i32 = 0;
-        while (i < n) {
-            {
-                let c: *mut Json = push(cols, node(OBJECT));
-                setstr(
-                    c,
-                    c"label".as_ptr().cast_mut(),
-                    (if ((rev as i32) != 0) {
-                        (*((&raw mut rev_labels) as *mut *mut i8).offset(i as isize))
-                    } else {
-                        (*((&raw mut page_labels) as *mut *mut i8).offset(i as isize))
-                    }),
-                );
-                setstr(
-                    c,
-                    c"key".as_ptr().cast_mut(),
-                    (if ((rev as i32) != 0) {
-                        (*((&raw mut rev_keys) as *mut *mut i8).offset(i as isize))
-                    } else {
-                        (*((&raw mut page_keys) as *mut *mut i8).offset(i as isize))
-                    }),
-                );
-                setstr(
-                    c,
-                    c"align".as_ptr().cast_mut(),
-                    (if ((i == 0) || (((rev as i32) != 0) && (i == 3))) {
-                        c"center".as_ptr().cast_mut()
-                    } else {
-                        c"left".as_ptr().cast_mut()
-                    }),
-                );
-            }
-            i += 1;
-        }
+    let revisions = PlanRef::from_raw(o).is(c"table", c"revisions");
+    let sheet = PlanRef::from_raw(s).id();
+    build_table(PlanRef::from_raw(layout), sheet, revisions).into_raw()
+}
+
+fn fill_setup(a: &mut PlanEdit<'_>, metric: bool) {
+    if paper_index(a.view()).is_none() {
+        a.set_text(c"paper", if metric { c"a3" } else { c"tabloid" });
     }
-    let a: *mut Json = get(
-        layout,
-        (if ((rev as i32) != 0) {
-            c"revisions".as_ptr().cast_mut()
-        } else {
-            c"sheets".as_ptr().cast_mut()
-        }),
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i < count(a)) {
-            {
-                let r: *mut Json = at(a, i);
-                if ((if ((rev as i32) != 0) {
-                    (((((*text(r, c"sheetId".as_ptr().cast_mut())) as i32) != 0)
-                        && !is(r, c"sheetId".as_ptr().cast_mut(), id(s)))
-                        as i32)
-                } else {
-                    (!option(r, c"inTable".as_ptr().cast_mut(), true) as i32)
-                }) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let line: *mut Json = push(rows, node(ARRAY));
-                {
-                    let mut j: i32 = 0;
-                    while (j < n) {
-                        push(
-                            line,
-                            string_value(text(
-                                r,
-                                (if ((rev as i32) != 0) {
-                                    (*((&raw mut rev_keys) as *mut *mut i8).offset(j as isize))
-                                } else {
-                                    (*((&raw mut page_keys) as *mut *mut i8).offset(j as isize))
-                                }),
-                            )),
-                        );
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+    if !a.view().is(c"orientation", c"portrait") {
+        a.set_text(c"orientation", c"landscape");
     }
-    return t;
+    if scale_position(a.view()).is_none() {
+        a.set_text(c"scale", if metric { c"1:50" } else { c"1/4" });
+    }
+    if a.view().field(c"titleBlock").is_null() {
+        a.set_flag(c"titleBlock", true);
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn drawing_setup(p: *mut Json) -> *mut Json {
-    let stored: *mut Json = get(p, c"drawingSheet".as_ptr().cast_mut());
-    let a: *mut Json = (if (!(stored).is_null() && ((*stored).kind == OBJECT)) {
-        copy(stored)
+    let stored = get(p, key(c"drawingSheet"));
+    let mut setup = if PlanRef::from_raw(stored).kind() == OBJECT {
+        OwnedTree::copy(stored)
     } else {
-        node(OBJECT)
-    });
-    let metric: bool = (units(p) >= MM);
-    if !valid_paper(a) {
-        setstr(
-            a,
-            c"paper".as_ptr().cast_mut(),
-            (if ((metric as i32) != 0) {
-                c"a3".as_ptr().cast_mut()
-            } else {
-                c"tabloid".as_ptr().cast_mut()
-            }),
-        );
-    }
-    if !is(
-        a,
-        c"orientation".as_ptr().cast_mut(),
-        c"portrait".as_ptr().cast_mut(),
-    ) {
-        setstr(
-            a,
-            c"orientation".as_ptr().cast_mut(),
-            c"landscape".as_ptr().cast_mut(),
-        );
-    }
-    if !is(
-        a,
-        c"scale".as_ptr().cast_mut(),
-        (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(a) as isize)).name,
-    ) {
-        setstr(
-            a,
-            c"scale".as_ptr().cast_mut(),
-            (if ((metric as i32) != 0) {
-                c"1:50".as_ptr().cast_mut()
-            } else {
-                c"1/4".as_ptr().cast_mut()
-            }),
-        );
-    }
-    if (get(a, c"titleBlock".as_ptr().cast_mut())).is_null() {
-        setbool(a, c"titleBlock".as_ptr().cast_mut(), true);
-    }
-    return a;
+        OwnedTree::new(OBJECT)
+    };
+    fill_setup(&mut setup.edit(), units(p) >= MM);
+    setup.into_raw()
 }
 
-unsafe fn outline_center(p: *mut Json, level: *mut i8) -> V {
-    let a: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut b: Bounds = Bounds::default();
-    {
-        let mut pass: i32 = 0;
-        while ((pass < 2) && !(b).valid) {
-            {
-                let mut i: i32 = 0;
-                'cycle2: while (i < count(a)) {
-                    {
-                        let w: *mut Json = at(a, i);
-                        if ((pass == 0) && !is(w, c"levelId".as_ptr().cast_mut(), level)) {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        include((&raw mut b), pt(w, c"a".as_ptr().cast_mut()));
-                        include((&raw mut b), pt(w, c"b".as_ptr().cast_mut()));
-                    }
-                    i += 1;
-                }
+/// The middle of a floor's walls, or of every wall if it has none.
+fn outline_center(p: PlanRef<'_>, level: &CStr) -> V {
+    let walls = p.field(c"walls");
+    let mut b = Bounds::default();
+    for every in [false, true] {
+        if b.valid {
+            break;
+        }
+        for w in walls.children() {
+            if every || w.is(c"levelId", level) {
+                grow(&mut b, w.point(c"a"));
+                grow(&mut b, w.point(c"b"));
             }
-            pass += 1;
         }
     }
-    return (if (((b).valid as i32) != 0) {
-        mul(add((b).lo, (b).hi), 0.5f64)
+    if b.valid {
+        middle(b)
     } else {
-        v(0.0f64, 0.0f64)
-    });
-}
-
-unsafe fn print_defaults(p: *mut Json, setup: *mut Json) -> *mut Json {
-    let layout: *mut Json = node(OBJECT);
-    let d: *mut Json = put(layout, c"defaults".as_ptr().cast_mut(), node(OBJECT));
-    let base: *mut Json = get(p, c"layout".as_ptr().cast_mut());
-    merge_fields(d, get(base, c"defaults".as_ptr().cast_mut()));
-    setstr(
-        d,
-        c"paper".as_ptr().cast_mut(),
-        text(setup, c"paper".as_ptr().cast_mut()),
-    );
-    setstr(
-        d,
-        c"orientation".as_ptr().cast_mut(),
-        text(setup, c"orientation".as_ptr().cast_mut()),
-    );
-    if !flag(setup, c"titleBlock".as_ptr().cast_mut()) {
-        setstr(d, c"strip".as_ptr().cast_mut(), c"none".as_ptr().cast_mut());
-        setbool(d, c"border".as_ptr().cast_mut(), false);
-    } else {
-        if !(get(base, c"titleBlock".as_ptr().cast_mut())).is_null() {
-            put(
-                layout,
-                c"titleBlock".as_ptr().cast_mut(),
-                copy(get(base, c"titleBlock".as_ptr().cast_mut())),
-            );
-        }
-        if !(get(base, c"master".as_ptr().cast_mut())).is_null() {
-            put(
-                layout,
-                c"master".as_ptr().cast_mut(),
-                copy(get(base, c"master".as_ptr().cast_mut())),
-            );
-        }
+        v(0.0, 0.0)
     }
-    return layout;
 }
 
+/// A detached layout with the paper and title block for a quick print.
+///
+/// # Safety
+/// The plan must be live.
+unsafe fn print_defaults(p: *mut Json, setup: PlanRef<'_>) -> OwnedTree {
+    let base = get(p, key(c"layout"));
+    let mut tree = OwnedTree::new(OBJECT);
+    let mut layout = tree.edit();
+    layout.default_object(c"defaults");
+    let mut defaults = layout.field(c"defaults");
+    merge_fields(defaults.as_mut_ptr(), get(base, key(c"defaults")));
+    defaults.set_text(c"paper", setup.text(c"paper"));
+    defaults.set_text(c"orientation", setup.text(c"orientation"));
+    if setup.flag(c"titleBlock") {
+        for name in [c"titleBlock", c"master"] {
+            put_tree(&mut layout, name, OwnedTree::copy(get(base, key(name))));
+        }
+    } else {
+        defaults.set_text(c"strip", c"none");
+        defaults.set_flag(c"border", false);
+    }
+    tree
+}
+
+/// The paper edge and printable area, in plan coordinates.
+fn paper_outline(frame: PaperFrame, center: V, scale: f64) -> (Bounds, Bounds) {
+    let half = mul(v(frame.w, frame.h), 0.5 * scale);
+    let outside = Bounds {
+        lo: sub(center, half),
+        hi: add(center, half),
+        valid: true,
+    };
+    let margin = frame.m + frame.pad;
+    let far = v(margin + frame.right, margin + frame.bottom);
+    let printable = Bounds {
+        lo: add(outside.lo, mul(v(margin, margin), scale)),
+        hi: sub(outside.hi, mul(far, scale)),
+        valid: true,
+    };
+    (outside, printable)
+}
+
+/// # Safety
+/// `outside` and `printable` must be writable, and `label` 128 bytes long.
 #[no_mangle]
 pub unsafe extern "C" fn drawing_outline(
     p: *mut Json,
@@ -2351,369 +1675,205 @@ pub unsafe extern "C" fn drawing_outline(
     printable: *mut Bounds,
     label: *mut i8,
 ) -> bool {
-    if (find_id(get(p, c"levels".as_ptr().cast_mut()), level)).is_null() {
+    if find_id(get(p, key(c"levels")), level).is_null() {
         return false;
     }
-    let setup: *mut Json = drawing_setup(p);
-    let layout: *mut Json = print_defaults(p, setup);
-    let b: PaperFrame = sheet_frame(layout, setup);
-    let scale: f64 =
-        (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(setup) as isize)).divisor;
-    let center: V = outline_center(p, level);
-    let half: V = mul(v((b).w, (b).h), (0.5f64 * scale));
-    (*outside) = Bounds {
-        lo: sub(center, half),
-        hi: add(center, half),
-        valid: true,
+    let setup = OwnedTree::from_raw(drawing_setup(p));
+    let sheet = setup.view();
+    let layout = print_defaults(p, sheet);
+    let center = outline_center(PlanRef::from_raw(p), CStr::from_ptr(level));
+    let scale = scale_of(sheet);
+    let frame = frame_of(layout.view(), sheet);
+    (*outside, *printable) = paper_outline(frame, center, SCALES[scale].1);
+    let suffix: &[u8] = if scale < FIRST_METRIC {
+        b"\" = 1'-0\""
+    } else {
+        b""
     };
-    let margin: f64 = ((b).m + (b).pad);
-    (*printable) = Bounds {
-        lo: add((*outside).lo, mul(v(margin, margin), scale)),
-        hi: sub(
-            (*outside).hi,
-            mul(v((margin + (b).right), (margin + (b).bottom)), scale),
-        ),
-        valid: true,
-    };
-    snprintf(
-        label,
-        (128usize),
-        c"Drawing sheet  %s  %s  %s%s".as_ptr().cast_mut(),
-        text(setup, c"paper".as_ptr().cast_mut()),
-        text(setup, c"orientation".as_ptr().cast_mut()),
-        text(setup, c"scale".as_ptr().cast_mut()),
-        (if (scale_index(setup) < 9) {
-            c"\" = 1'-0\"".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        }),
-    );
-    drop(setup);
-    drop(layout);
-    return true;
+    let text = [
+        b"Drawing sheet  ",
+        sheet.text(c"paper").to_bytes(),
+        b"  ",
+        sheet.text(c"orientation").to_bytes(),
+        b"  ",
+        sheet.text(c"scale").to_bytes(),
+        suffix,
+    ];
+    write_text(label, 128, &c_string(text.concat()));
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn quick_page(p: *mut Json, setup: *mut Json, fit: bool) -> *mut Json {
-    let layout: *mut Json = print_defaults(p, setup);
-    let s: *mut Json = new_sheet(layout, false);
-    let mut level: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(setup, c"levelId".as_ptr().cast_mut()),
-    );
-    if (level).is_null() {
-        level = floor_data();
+    let drawing = PlanRef::from_raw(p);
+    let setup = PlanRef::from_raw(setup);
+    let layout = print_defaults(p, setup);
+    let s = new_sheet(layout.raw(), false);
+    let mut level = drawing.field(c"levels").find_id(setup.text(c"levelId"));
+    if level.is_null() {
+        level = PlanRef::from_raw(floor_data());
     }
-    let o: *mut Json = create(s, c"items".as_ptr().cast_mut(), id(level));
-    setstr(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut());
-    setstr(
-        s,
-        c"name".as_ptr().cast_mut(),
-        text(level, c"name".as_ptr().cast_mut()),
-    );
-    setstr(
-        o,
-        c"title".as_ptr().cast_mut(),
-        text(s, c"name".as_ptr().cast_mut()),
-    );
-    setstr(
-        o,
-        c"layerSetId".as_ptr().cast_mut(),
-        (if (((*text(setup, c"layerSetId".as_ptr().cast_mut())) as i32) != 0) {
-            text(setup, c"layerSetId".as_ptr().cast_mut())
-        } else {
-            text(p, c"activeLayerSet".as_ptr().cast_mut())
-        }),
-    );
-    setbool(o, c"showTitle".as_ptr().cast_mut(), false);
-    setbool(
-        o,
-        c"mono".as_ptr().cast_mut(),
-        flag(setup, c"mono".as_ptr().cast_mut()),
-    );
-    fit_item(layout, s, o);
+    let mut set = setup.text(c"layerSetId");
+    if set.is_empty() {
+        set = drawing.text(c"activeLayerSet");
+    }
+    let name = level.text(c"name");
+    let o = create(s, key(c"items"), key(level.id()));
+    PlanEdit::from_raw(s).set_text(c"name", name);
+    let mut item = PlanEdit::from_raw(o);
+    item.set_text(c"kind", c"plan");
+    item.set_text(c"title", name);
+    item.set_text(c"layerSetId", set);
+    item.set_flag(c"showTitle", false);
+    item.set_flag(c"mono", setup.flag(c"mono"));
+    fit_item(layout.raw(), s, o);
     if !fit {
-        let b: PaperFrame = sheet_frame(layout, s);
-        let center: V = outline_center(p, id(level));
-        let scale: f64 =
-            (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(setup) as isize)).divisor;
-        setstr(
-            o,
-            c"scale".as_ptr().cast_mut(),
-            (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(setup) as isize)).name,
-        );
-        setnum(
-            o,
-            c"cx".as_ptr().cast_mut(),
-            ((center).x - (((b).right * scale) * 0.5f64)),
-        );
-        setnum(
-            o,
-            c"cy".as_ptr().cast_mut(),
-            ((center).y - (((b).bottom * scale) * 0.5f64)),
-        );
+        let frame = sheet_frame(layout.raw(), s);
+        let center = outline_center(drawing, level.id());
+        let (name, divisor) = SCALES[scale_of(setup)];
+        let mut item = PlanEdit::from_raw(o);
+        item.set_text(c"scale", name);
+        item.set_number(c"cx", center.x - frame.right * divisor * 0.5);
+        item.set_number(c"cy", center.y - frame.bottom * divisor * 0.5);
     }
-    return layout;
+    layout.into_raw()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn scale_fits(p: *mut Json, setup: *mut Json) -> bool {
-    let layout: *mut Json = print_defaults(p, setup);
-    let space: V = floor_space(sheet_frame(layout, setup), true);
-    let size: V = floor_box(sheet_plan_extent(setup));
-    drop(layout);
-    let scale: f64 =
-        (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(setup) as isize)).divisor;
-    return ((((size).x / scale) <= ((space).x - 0.6f64))
-        && (((size).y / scale) <= ((space).y - 0.6f64)));
+    let sheet = PlanRef::from_raw(setup);
+    let space = floor_space(frame_of(print_defaults(p, sheet).view(), sheet), true);
+    let size = floor_box(sheet_plan_extent(setup));
+    let scale = divisor_of(sheet);
+    size.x / scale <= space.x - 0.6 && size.y / scale <= space.y - 0.6
+}
+
+/// Floors come before other levels. Those without walls are left out, unless
+/// the whole plan has none.
+fn printed_levels(p: PlanRef<'_>) -> Vec<PlanRef<'_>> {
+    let walls = p.field(c"walls");
+    let (mut levels, others): (Vec<_>, Vec<_>) = p
+        .field(c"levels")
+        .children()
+        .partition(|level| level.is(c"kind", c"floor"));
+    levels.extend(others);
+    let first = levels.first().copied();
+    levels.retain(|level| walls.children().any(|w| w.is(c"levelId", level.id())));
+    if levels.is_empty() {
+        levels.extend(first);
+    }
+    levels
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn quick_sheets(p: *mut Json, setup: *mut Json) -> *mut Json {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut order: [*mut Json; 128] = [null_mut::<Json>(); 128];
-    let mut first: *mut Json = null_mut::<Json>();
-    let mut n: i32 = 0;
-    if is(
-        setup,
-        c"levelId".as_ptr().cast_mut(),
-        c"*".as_ptr().cast_mut(),
-    ) {
-        {
-            let mut pass: i32 = 0;
-            while (pass < 2) {
-                {
-                    {
-                        let mut i: i32 = 0;
-                        'cycle2: while (i < count(levels)) {
-                            {
-                                let l: *mut Json = at(levels, i);
-                                if ((is(
-                                    l,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"floor".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != ((pass == 0) as i32))
-                                {
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                if (first).is_null() {
-                                    first = l;
-                                }
-                                {
-                                    let mut j: i32 = 0;
-                                    'cycle3: while (j < count(walls)) {
-                                        if is(at(walls, j), c"levelId".as_ptr().cast_mut(), id(l)) {
-                                            if (n >= 128) {
-                                                return null_mut::<Json>();
-                                            }
-                                            (*((&raw mut order) as *mut *mut Json).offset({
-                                                let place = (&raw mut n);
-                                                let old = *place;
-                                                *place += 1;
-                                                old
-                                            }
-                                                as isize)) = l;
-                                            break 'cycle3;
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                pass += 1;
-            }
-        }
-        if ((n == 0) && !(first).is_null()) {
-            (*((&raw mut order) as *mut *mut Json).offset({
-                let place = (&raw mut n);
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = first;
-        }
+    let drawing = PlanRef::from_raw(p);
+    let setup = PlanRef::from_raw(setup);
+    let chosen = setup.text(c"levelId");
+    let levels = if chosen == c"*" {
+        printed_levels(drawing)
     } else {
-        let mut l: *mut Json = find_id(levels, text(setup, c"levelId".as_ptr().cast_mut()));
-        if ((l).is_null() && ((*text(setup, c"levelId".as_ptr().cast_mut())) == 0)) {
-            l = floor_data();
+        let mut level = drawing.field(c"levels").find_id(chosen);
+        if level.is_null() && chosen.is_empty() {
+            level = PlanRef::from_raw(floor_data());
         }
-        if !(l).is_null() {
-            (*((&raw mut order) as *mut *mut Json).offset({
-                let place = (&raw mut n);
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = l;
-        }
+        once(level).filter(|level| !level.is_null()).collect()
+    };
+    if levels.is_empty() || levels.len() > MAX_SHEETS as usize {
+        return null_mut();
     }
-    if (n == 0) {
-        return null_mut::<Json>();
+    let layout = print_defaults(p, setup);
+    let set = setup.text(c"layerSetId");
+    for level in levels {
+        let s = new_sheet(layout.raw(), false);
+        let o = create(s, key(c"items"), key(level.id()));
+        floor_view(layout.raw(), s, o, level, set, chosen_scale(setup));
+        let title = PlanRef::from_raw(o).text(c"title").to_owned();
+        PlanEdit::from_raw(s).set_text(c"name", &title);
     }
-    let layout: *mut Json = print_defaults(p, setup);
-    let scale: i32 = (if ((is(
-        setup,
-        c"scale".as_ptr().cast_mut(),
-        c"auto".as_ptr().cast_mut(),
-    ) as i32)
-        != 0)
-    {
-        (-1i32)
-    } else {
-        scale_index(setup)
-    });
-    {
-        let mut i: i32 = 0;
-        while (i < n) {
-            {
-                let l: *mut Json = (*((&raw mut order) as *mut *mut Json).offset(i as isize));
-                let s: *mut Json = new_sheet(layout, false);
-                let o: *mut Json = create(s, c"items".as_ptr().cast_mut(), id(l));
-                floor_view(
-                    layout,
-                    s,
-                    o,
-                    l,
-                    text(setup, c"layerSetId".as_ptr().cast_mut()),
-                    scale,
-                );
-                setstr(
-                    s,
-                    c"name".as_ptr().cast_mut(),
-                    text(o, c"title".as_ptr().cast_mut()),
-                );
-            }
-            i += 1;
-        }
-    }
-    return layout;
-}
-
-unsafe fn image_storage(layout: *mut Json, key: *mut i8) -> *mut Json {
-    let value: *mut Json = get(get(layout, c"_pictures".as_ptr().cast_mut()), key);
-    return (if !(value).is_null() {
-        value
-    } else {
-        get(get(plan(), c"layoutImages".as_ptr().cast_mut()), key)
-    });
+    layout.into_raw()
 }
 
 /* Store each distinct image once, even if the same image has been copied
 from another page or an undo restored it with a different key. */
 
-unsafe fn store_picture(
-    added: *mut Json,
-    name: *mut i8,
-    data: *mut i8,
-    replacing: *mut i8,
-) -> *mut i8 {
-    let store: *mut Json = get(plan(), c"layoutImages".as_ptr().cast_mut());
-    if (((added).is_null() || ((*added).kind != OBJECT)) || ((*data) == 0)) {
-        return null_mut::<i8>();
+fn store_picture(
+    store: PlanRef<'_>,
+    added: &mut PlanEdit<'_>,
+    name: &CStr,
+    data: &CStr,
+    replacing: Option<&CStr>,
+) -> Option<CString> {
+    if added.view().kind() != OBJECT || data.is_empty() {
+        return None;
     }
-    let mut total: usize = strlen(data);
-    let mut entries: i32 = 0;
-    {
-        let mut pass: i32 = 0;
-        while (pass < 2) {
-            {
-                let a: *mut Json = (if (pass != 0) { added } else { store });
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while (i < count(a)) {
-                        {
-                            let r: *mut Json = at(a, i);
-                            if (!((*r).key).is_null() && (strcmp(data, str(r)) == 0)) {
-                                return (*r).key;
-                            }
-                            if ((!(replacing).is_null() && !((*r).key).is_null())
-                                && (strcmp((*r).key, replacing) == 0))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            total += strlen(str(r));
-                            entries += 1;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            pass += 1;
+    let mut total = data.count_bytes();
+    let mut entries = 0;
+    for picture in store.children().chain(added.view().children()) {
+        let Some(existing) = picture.key() else {
+            continue;
+        };
+        let text = picture.as_text();
+        if text == data {
+            return Some(existing.to_owned());
+        }
+        if replacing != Some(existing) {
+            total += text.count_bytes();
+            entries += 1;
         }
     }
-    if ((total > (((12u32 * 1024u32) * 1024u32) as usize)) || (entries >= 256)) {
-        return null_mut::<i8>();
+    if total > MAX_PICTURE_BYTES || entries >= MAX_PICTURES {
+        return None;
     }
-    let mut code: [i8; 128] = [0; 128];
-    let mut key: *mut i8 = name;
-    {
-        let mut n: i32 = 1;
-        while (!(get(store, key)).is_null() || !(get(added, key)).is_null()) {
-            {
-                format_utf8!(
-                    ((&raw mut code) as *mut i8),
-                    size_of::<[i8; 128]>(),
-                    c"pic-%.90s-%d".as_ptr().cast_mut(),
-                    name,
-                    n
-                );
-                key = ((&raw mut code) as *mut i8);
-            }
-            n += 1;
+    let mut code = name.to_owned();
+    let mut n = 1;
+    while !store.field(&code).is_null() || !added.view().field(&code).is_null() {
+        let suffix = format!("-{n}");
+        code = join_text(&[b"pic-", cut(name, 90), suffix.as_bytes()]);
+        n += 1;
+    }
+    added.set_text(&code, data);
+    Some(code)
+}
+
+fn picture_name(o: PlanRef<'_>) -> CString {
+    join_text(&[b"pic-", cut(o.id(), 100), b"-1"])
+}
+
+/// The pictures used by some items, or none if one is missing or they are
+/// too large to copy.
+fn gather_pictures(
+    pending: PlanRef<'_>,
+    store: PlanRef<'_>,
+    items: PlanRef<'_>,
+) -> Option<OwnedTree> {
+    let mut pictures = OwnedTree::new(OBJECT);
+    let mut bytes = 0;
+    for item in items.children() {
+        let name = item.text(c"imageId");
+        if name.is_empty() || !pictures.view().field(name).is_null() || !is_picture(item) {
+            continue;
         }
+        let mut data = pending.field(name);
+        if data.is_null() {
+            data = store.field(name);
+        }
+        let data = data.as_text();
+        bytes += data.count_bytes();
+        if data.is_empty() || bytes > MAX_PICTURE_BYTES || pictures.view().count() >= MAX_PICTURES {
+            return None;
+        }
+        pictures.edit().set_text(name, data);
     }
-    return (*put(added, key, string_value(data))).key;
+    Some(pictures)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn copy_sheet_pictures(layout: *mut Json, items: *mut Json) -> *mut Json {
-    let pictures: *mut Json = node(OBJECT);
-    let mut bytes: usize = (0usize);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < count(items)) {
-            {
-                let item: *mut Json = at(items, i);
-                let key: *mut i8 = text(item, c"imageId".as_ptr().cast_mut());
-                if ((((*key) == 0) || !(get(pictures, key)).is_null())
-                    || (!is(
-                        item,
-                        c"kind".as_ptr().cast_mut(),
-                        c"image".as_ptr().cast_mut(),
-                    ) && !is(
-                        item,
-                        c"kind".as_ptr().cast_mut(),
-                        c"view3d".as_ptr().cast_mut(),
-                    )))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let data: *mut Json = image_storage(layout, key);
-                bytes += strlen(str(data));
-                if ((((*str(data)) == 0) || (bytes > (((12u32 * 1024u32) * 1024u32) as usize)))
-                    || (count(pictures) >= 256))
-                {
-                    drop(pictures);
-                    return null_mut::<Json>();
-                }
-                put(pictures, key, copy(data));
-            }
-            i += 1;
-        }
-    }
-    return pictures;
+    let pending = PlanRef::from_raw(layout).field(c"_pictures");
+    let store = PlanRef::from_raw(plan()).field(c"layoutImages");
+    gather_pictures(pending, store, PlanRef::from_raw(items))
+        .map_or(null_mut(), OwnedTree::into_raw)
 }
 
 #[no_mangle]
@@ -2722,88 +1882,92 @@ pub unsafe extern "C" fn paste_sheet_pictures(
     items: *mut Json,
     pictures: *mut Json,
 ) -> bool {
-    if (count(pictures) == 0) {
+    let pictures = PlanRef::from_raw(pictures);
+    if pictures.count() == 0 {
         return true;
     }
-    let extra: *mut Json = get(layout, c"_pictures".as_ptr().cast_mut());
-    let added: *mut Json = (if !(extra).is_null() {
-        copy(extra)
+    let extra = get(layout, key(c"_pictures"));
+    let mut added = if extra.is_null() {
+        OwnedTree::new(OBJECT)
     } else {
-        node(OBJECT)
-    });
-    let keys: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while (i < count(pictures)) {
-            {
-                let data: *mut Json = at(pictures, i);
-                let key: *mut i8 = store_picture(added, (*data).key, str(data), null_mut::<i8>());
-                if (key).is_null() {
-                    drop(added);
-                    drop(keys);
-                    return false;
-                }
-                setstr(keys, (*data).key, key);
-            }
-            i += 1;
+        OwnedTree::copy(extra)
+    };
+    let store = PlanRef::from_raw(plan()).field(c"layoutImages");
+    let mut names = HashMap::new();
+    for picture in pictures.children() {
+        let name = picture.key().unwrap_or_default();
+        let data = picture.as_text();
+        let Some(stored) = store_picture(store, &mut added.edit(), name, data, None) else {
+            return false;
+        };
+        names.insert(name, stored);
+    }
+    let mut items = PlanEdit::from_raw(items);
+    for i in 0..items.view().count() {
+        let mut o = items.at(i);
+        if let Some(name) = names.get(o.view().text(c"imageId")) {
+            o.set_text(c"imageId", name);
         }
     }
-    {
-        let mut i: i32 = 0;
-        while (i < count(items)) {
-            {
-                let o: *mut Json = at(items, i);
-                let key: *mut i8 = text(keys, text(o, c"imageId".as_ptr().cast_mut()));
-                if ((*key) != 0) {
-                    setstr(o, c"imageId".as_ptr().cast_mut(), key);
-                }
-            }
-            i += 1;
-        }
+    if added.view().count() != 0 {
+        put_tree(&mut PlanEdit::from_raw(layout), c"_pictures", added);
     }
-    drop(keys);
-    if (count(added) != 0) {
-        put(layout, c"_pictures".as_ptr().cast_mut(), added);
-    } else {
-        drop(added);
-    }
-    return true;
+    true
 }
 
-unsafe fn unused_picture(layout: *mut Json, o: *mut Json) -> *mut i8 {
-    let key: *mut i8 = text(o, c"imageId".as_ptr().cast_mut());
-    if ((*key) == 0) {
-        return null_mut::<i8>();
-    }
-    let sheets: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    {
-        let mut j: i32 = (-1i32);
-        while (j < count(sheets)) {
-            {
-                let items: *mut Json = (if (j < 0) {
-                    get(layout, c"master".as_ptr().cast_mut())
-                } else {
-                    get(at(sheets, j), c"items".as_ptr().cast_mut())
-                });
-                {
-                    let mut i: i32 = 0;
-                    while (i < count(items)) {
-                        {
-                            let item: *mut Json = at(items, i);
-                            if ((item != o)
-                                && ((is(item, c"imageId".as_ptr().cast_mut(), key) as i32) != 0))
-                            {
-                                return null_mut::<i8>();
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
+/// The picture of an item, if nothing else in the layout uses it.
+fn unused_picture(layout: PlanRef<'_>, o: PlanRef<'_>) -> Option<CString> {
+    let name = o.text(c"imageId");
+    let sheets = layout.field(c"sheets").children();
+    let shared = once(layout.field(c"master"))
+        .chain(sheets.map(|s| s.field(c"items")))
+        .flat_map(|items| items.children())
+        .any(|item| !item.same_node(o) && item.is(c"imageId", name));
+    (!name.is_empty() && !shared).then(|| name.to_owned())
+}
+
+/// Embed the data of a picture file or camera. Return its name.
+///
+/// # Safety
+/// The layout must be live with no views in use, and `o` one of its items.
+unsafe fn embed_picture(
+    layout: *mut Json,
+    o: *mut Json,
+    image: PlanRef<'_>,
+    replace: bool,
+) -> Option<CString> {
+    let item = PlanRef::from_raw(o);
+    let name = picture_name(item);
+    let mut added = PlanEdit::from_raw(ensure(layout, key(c"_pictures"), OBJECT));
+    let previous = if replace {
+        unused_picture(PlanRef::from_raw(layout), item)
+    } else {
+        None
+    };
+    let store = PlanRef::from_raw(plan()).field(c"layoutImages");
+    let data = image.text(c"dataUrl");
+    let stored = store_picture(store, &mut added, &name, data, previous.as_deref());
+    if let (Some(stored), Some(previous)) = (&stored, &previous) {
+        if stored != previous {
+            added.unset(previous);
         }
     }
-    return key;
+    if !added.view().is_null() && added.view().count() == 0 {
+        PlanEdit::from_raw(layout).unset(c"_pictures");
+    }
+    stored
+}
+
+/// Keep the width of a replaced picture, or fit a new one in four inches.
+fn size_picture(o: &mut PlanEdit<'_>, image: PlanRef<'_>) {
+    let w = image.num(c"width");
+    let h = image.num(c"height");
+    let k = if o.view().field(c"w").is_null() {
+        4.0 / fmax(w, h)
+    } else {
+        o.view().num(c"w") / w
+    };
+    set_span(o, v(w * k, clamp(h * k, 0.05, 5000.0)));
 }
 
 #[no_mangle]
@@ -2812,55 +1976,29 @@ pub unsafe extern "C" fn replace_layout_picture(
     o: *mut Json,
     path: *mut u16,
 ) -> bool {
-    if !is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) {
+    if !PlanRef::from_raw(o).is(c"kind", c"image") {
         return false;
     }
-    let image: *mut Json = node(OBJECT);
-    if !import_picture(path, image, 2048, null_mut::<u32>()) {
-        drop(image);
+    let image = OwnedTree::new(OBJECT);
+    if !import_picture(path, image.raw(), 2048, null_mut()) {
         return false;
     }
-    let mut code: [i8; 128] = [0; 128];
-    format_utf8!(
-        ((&raw mut code) as *mut i8),
-        size_of::<[i8; 128]>(),
-        c"pic-%.100s-1".as_ptr().cast_mut(),
-        id(o)
-    );
-    let added: *mut Json = ensure(layout, c"_pictures".as_ptr().cast_mut(), OBJECT);
-    let previous: *mut i8 = unused_picture(layout, o);
-    let key: *mut i8 = store_picture(
-        added,
-        ((&raw mut code) as *mut i8),
-        text(image, c"dataUrl".as_ptr().cast_mut()),
-        previous,
-    );
-    if ((!(key).is_null() && !(previous).is_null()) && !(strcmp(previous, key) == 0)) {
-        unset(added, previous);
-    }
-    if (!(added).is_null() && (count(added) == 0)) {
-        unset(layout, c"_pictures".as_ptr().cast_mut());
-    }
-    if (key).is_null() {
-        drop(image);
+    let image = image.view();
+    let Some(name) = embed_picture(layout, o, image, true) else {
         return false;
-    }
-    setstr(o, c"imageId".as_ptr().cast_mut(), key);
-    let w: f64 = num(image, c"width".as_ptr().cast_mut());
-    let h: f64 = num(image, c"height".as_ptr().cast_mut());
-    let k: f64 = (if !(get(o, c"w".as_ptr().cast_mut())).is_null() {
-        (num(o, c"w".as_ptr().cast_mut()) / w)
-    } else {
-        (4.0f64 / fmax(w, h))
-    });
-    set_span(o, v((w * k), clamp((h * k), 0.05f64, 5000.0f64)));
-    setstr(
-        o,
-        c"title".as_ptr().cast_mut(),
-        text(image, c"name".as_ptr().cast_mut()),
-    );
-    drop(image);
-    return true;
+    };
+    let mut item = PlanEdit::from_raw(o);
+    item.set_text(c"imageId", &name);
+    size_picture(&mut item, image);
+    item.set_text(c"title", image.text(c"name"));
+    true
+}
+
+/// # Safety
+/// The layout and sheet must be live with no views in use.
+unsafe fn remove_last_item(layout: *mut Json, s: *mut Json) {
+    let items = sheet_items(layout, s);
+    remove_at(items, count(items) - 1);
 }
 
 #[no_mangle]
@@ -2870,330 +2008,264 @@ pub unsafe extern "C" fn layout_picture(
     path: *mut u16,
     at0: V,
 ) -> bool {
-    let o: *mut Json = create_item(layout, s, c"image".as_ptr().cast_mut());
-    if (o).is_null() {
+    let o = create_item(layout, s, c"image");
+    if o.is_null() {
         return false;
     }
     if !replace_layout_picture(layout, o, path) {
-        let items: *mut Json = sheet_items(layout, s);
-        remove_at(items, (count(items) - 1));
+        remove_last_item(layout, s);
         return false;
     }
     setxy(o, at0);
-    return true;
+    true
 }
 
+fn side_title(side: &CStr) -> &'static CStr {
+    match side.to_bytes() {
+        b"back" => c"Rear Elevation",
+        b"left" => c"Left Elevation",
+        b"right" => c"Right Elevation",
+        _ => c"Front Elevation",
+    }
+}
+
+/// # Safety
+/// `side` must be terminated text.
 #[no_mangle]
 pub unsafe extern "C" fn elevation_title(side: *mut i8) -> *mut i8 {
-    return (if (strcmp(side, c"back".as_ptr().cast_mut()) == 0) {
-        c"Rear Elevation".as_ptr().cast_mut()
-    } else {
-        (if (strcmp(side, c"left".as_ptr().cast_mut()) == 0) {
-            c"Left Elevation".as_ptr().cast_mut()
-        } else {
-            (if (strcmp(side, c"right".as_ptr().cast_mut()) == 0) {
-                c"Right Elevation".as_ptr().cast_mut()
-            } else {
-                c"Front Elevation".as_ptr().cast_mut()
-            })
-        })
-    });
+    key(side_title(CStr::from_ptr(side)))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn plan_title(l: *mut Json, buf: *mut i8) {
-    static mut ord: [*mut i8; 10] = [
-        c"First".as_ptr().cast_mut(),
-        c"Second".as_ptr().cast_mut(),
-        c"Third".as_ptr().cast_mut(),
-        c"Fourth".as_ptr().cast_mut(),
-        c"Fifth".as_ptr().cast_mut(),
-        c"Sixth".as_ptr().cast_mut(),
-        c"Seventh".as_ptr().cast_mut(),
-        c"Eighth".as_ptr().cast_mut(),
-        c"Ninth".as_ptr().cast_mut(),
-        c"Tenth".as_ptr().cast_mut(),
+/// Name a plan after its floor, spelling out the first ten numbers.
+fn floor_title(name: &CStr) -> CString {
+    const ORDINALS: [&str; 10] = [
+        "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth",
+        "Tenth",
     ];
-    let name: *mut i8 = space_after(text(l, c"name".as_ptr().cast_mut()));
-    if ((_strnicmp(name, c"floor".as_ptr().cast_mut(), (5usize)) == 0)
-        || (_strnicmp(name, c"level".as_ptr().cast_mut(), (5usize)) == 0))
-    {
-        let p: *mut i8 = space_after((name).offset((5isize)));
-        if (isdigit((((*p) as u8) as i32)) != 0) {
-            let mut end: *mut i8 = null_mut::<i8>();
-            let n: i32 = strtol(p, (&raw mut end), 10);
-            if ((*space_after(end)) == 0) {
-                if ((n >= 1) && (n <= ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)))
-                {
-                    snprintf(
-                        buf,
-                        (256usize),
-                        c"%s Floor Plan".as_ptr().cast_mut(),
-                        (*((&raw mut ord) as *mut *mut i8).offset((n - 1) as isize)),
-                    );
-                } else {
-                    snprintf(buf, (256usize), c"Floor %ld Plan".as_ptr().cast_mut(), n);
-                }
-                return;
+    let name = after_space(name.to_bytes());
+    if starts_with_ignoring_case(name, b"floor") || starts_with_ignoring_case(name, b"level") {
+        if let Some((n, rest)) = leading_number(after_space(&name[5..])) {
+            if after_space(rest).is_empty() {
+                let ordinal = usize::try_from(n - 1).ok().and_then(|i| ORDINALS.get(i));
+                let title = match ordinal {
+                    Some(ordinal) => format!("{ordinal} Floor Plan"),
+                    None => format!("Floor {n} Plan"),
+                };
+                return c_string(title.into_bytes());
             }
         }
     }
-    let mut n: usize = strlen(name);
-    while ((n != 0) && (isspace((((*(name).offset((n - (1usize)) as isize)) as u8) as i32)) != 0)) {
-        n -= 1;
-    }
-    if (n > (240usize)) {
-        n = (240usize);
-        while ((n != 0) && ((((*(name).offset(n as isize)) as i32) & 192) == 128)) {
+    let mut n = name
+        .iter()
+        .rposition(|&b| !is_space(b))
+        .map_or(0, |i| i + 1);
+    if n > 240 {
+        n = 240;
+        while n != 0 && name[n] & 192 == 128 {
             n -= 1;
         }
     }
-    if (n == 0) {
-        strcpy(buf, c"Floor Plan".as_ptr().cast_mut());
-        return;
+    if n == 0 {
+        return c"Floor Plan".to_owned();
     }
-    {
-        let mut i: usize = (0usize);
-        while (i < n) {
-            {
-                let c: u8 = ((*(name).offset(i as isize)) as u8);
-                (*(buf).offset(i as isize)) = ((if ((i != 0)
-                    && ((isalnum((((*(name).offset((i - (1usize)) as isize)) as u8) as i32)) != 0)
-                        || (((*(name).offset((i - (1usize)) as isize)) as i32) == 95)))
-                {
-                    tolower((c as i32))
-                } else {
-                    toupper((c as i32))
-                }) as i8);
-            }
-            i += 1;
+    let mut title = name[..n].to_ascii_lowercase();
+    let mut start = true;
+    for b in &mut title {
+        if start {
+            b.make_ascii_uppercase();
         }
+        start = !b.is_ascii_alphanumeric() && *b != b'_';
     }
-    (*(buf).offset(n as isize)) = (0 as i8);
-    if ((n < (4usize))
-        || (_stricmp(
-            ((buf).offset((n as isize))).offset(-(4isize)),
-            c"plan".as_ptr().cast_mut(),
-        ) != 0))
-    {
-        strcat(buf, c" Plan".as_ptr().cast_mut());
+    if n < 4 || !title[n - 4..].eq_ignore_ascii_case(b"plan") {
+        title.extend_from_slice(b" Plan");
     }
+    c_string(title)
 }
 
-unsafe fn content_area(layout: *mut Json, s: *mut Json) -> Bounds {
-    let b: PaperFrame = sheet_frame(layout, s);
-    let start: f64 = ((b).m + (b).pad);
-    return Bounds {
+/// # Safety
+/// `buf` must have room for 256 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn plan_title(l: *mut Json, buf: *mut i8) {
+    write_text(buf, 256, &floor_title(PlanRef::from_raw(l).text(c"name")));
+}
+
+fn area_of(layout: PlanRef<'_>, s: PlanRef<'_>) -> Bounds {
+    let b = frame_of(layout, s);
+    let start = b.m + b.pad;
+    Bounds {
         lo: v(start, start),
-        hi: v(
-            (((b).w - start) - (b).right),
-            (((b).h - start) - (b).bottom),
-        ),
+        hi: v(b.w - start - b.right, b.h - start - b.bottom),
         valid: true,
-    };
+    }
 }
 
-unsafe fn fit_elevation(o: *mut Json, box0: Bounds, size: V) {
-    let c: V = (if (((box0).valid as i32) != 0) {
-        mul(add((box0).lo, (box0).hi), 0.5f64)
+/// # Safety
+/// Both pointers must be live or null.
+unsafe fn content_area(layout: *mut Json, s: *mut Json) -> Bounds {
+    area_of(PlanRef::from_raw(layout), PlanRef::from_raw(s))
+}
+
+fn fit_elevation(o: &mut PlanEdit<'_>, drawn: Bounds, size: V, metric: bool) {
+    let (center, ext) = if drawn.valid {
+        (middle(drawn), extent(drawn))
     } else {
-        v(0.0f64, 96.0f64)
+        (v(0.0, 96.0), v(480.0, 240.0))
+    };
+    let range = if metric { FIRST_METRIC..=11 } else { 0..=4 };
+    let best = last_fit(range, |divisor| {
+        ext.x <= (size.x - 0.5) * divisor && ext.y <= (size.y - 0.5) * divisor
     });
-    let extent: V = (if (((box0).valid as i32) != 0) {
-        sub((box0).hi, (box0).lo)
-    } else {
-        v(480.0f64, 240.0f64)
-    });
-    let metric: bool = (units(plan()) >= MM);
-    let mut best: i32 = (if ((metric as i32) != 0) { 9 } else { 0 });
-    {
-        let mut i: i32 = best;
-        while (i <= (if ((metric as i32) != 0) { 11 } else { 4 })) {
-            if (((extent).x
-                <= (((size).x - 0.5f64)
-                    * (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).divisor))
-                && ((extent).y
-                    <= (((size).y - 0.5f64)
-                        * (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).divisor)))
-            {
-                best = i;
-            }
-            i += 1;
-        }
-    }
-    setstr(
-        o,
-        c"scale".as_ptr().cast_mut(),
-        (*((&raw mut scales) as *mut DrawingScale).offset(best as isize)).name,
-    );
-    setnum(o, c"cx".as_ptr().cast_mut(), (c).x);
-    setnum(o, c"cy".as_ptr().cast_mut(), (c).y);
+    o.set_text(c"scale", SCALES[best].0);
+    o.set_number(c"cx", center.x);
+    o.set_number(c"cy", center.y);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn number_all(a: *mut Json) {
-    let mut prefix: [i8; 40] = [0; 40];
-    sheet_number(
-        ((&raw mut prefix) as *mut i8),
-        text(at(a, 0), c"number".as_ptr().cast_mut()),
-        1,
-    );
-    {
-        let mut i: i32 = 0;
-        while (i < count(a)) {
-            {
-                unset(at(a, i), c"customNumber".as_ptr().cast_mut());
-                setstr(
-                    at(a, i),
-                    c"number".as_ptr().cast_mut(),
-                    ((&raw mut prefix) as *mut i8),
-                );
-            }
-            i += 1;
-        }
+    let mut sheets = PlanEdit::from_raw(a);
+    let number = sheet_number(sheets.view().at(0).text(c"number"), 1);
+    for i in 0..sheets.view().count() {
+        let mut sheet = sheets.at(i);
+        sheet.unset(c"customNumber");
+        sheet.set_text(c"number", &number);
     }
-    renumber(a);
+    renumber_sheets(&mut sheets);
+}
+
+fn refit_plan(o: &mut PlanEdit<'_>, drawn: Bounds) {
+    let (center, ext) = if drawn.valid {
+        (middle(drawn), extent(drawn))
+    } else {
+        (v(0.0, 0.0), v(600.0, 420.0))
+    };
+    let space = span(o.view());
+    let range = if scale_of(o.view()) >= FIRST_METRIC {
+        FIRST_METRIC..=12
+    } else {
+        0..=8
+    };
+    let best = last_fit(range, |divisor| {
+        fmax(12.0, ext.x) <= (space.x - 0.4) * divisor
+            && fmax(12.0, ext.y) <= (space.y - 0.4) * divisor
+    });
+    o.set_text(c"scale", SCALES[best].0);
+    o.set_number(c"cx", center.x);
+    o.set_number(c"cy", center.y);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn refit_box(o: *mut Json) {
-    if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    ) {
-        fit_elevation(o, plot_extent(o), span(PlanRef::from_raw(o)));
-        return;
+    let item = PlanRef::from_raw(o);
+    if item.is(c"kind", c"elevation") {
+        let size = span(item);
+        let drawn = plot_extent(o);
+        fit_elevation(&mut PlanEdit::from_raw(o), drawn, size, metric_plan());
+    } else if item.is(c"kind", c"plan") {
+        let drawn = sheet_plan_extent(o);
+        refit_plan(&mut PlanEdit::from_raw(o), drawn);
     }
-    if !is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) {
-        return;
-    }
-    let b: Bounds = sheet_plan_extent(o);
-    let c: V = (if (((b).valid as i32) != 0) {
-        mul(add((b).lo, (b).hi), 0.5f64)
-    } else {
-        v(0.0f64, 0.0f64)
-    });
-    let size: V = (if (((b).valid as i32) != 0) {
-        sub((b).hi, (b).lo)
-    } else {
-        v(600.0f64, 420.0f64)
-    });
-    let metric: bool = (scale_index(o) >= 9);
-    let mut best: i32 = (if ((metric as i32) != 0) { 9 } else { 0 });
-    {
-        let mut i: i32 = best;
-        while (i <= (if ((metric as i32) != 0) { 12 } else { 8 })) {
-            if ((fmax(12.0f64, (size).x)
-                <= ((num(o, c"w".as_ptr().cast_mut()) - 0.4f64)
-                    * (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).divisor))
-                && (fmax(12.0f64, (size).y)
-                    <= ((num(o, c"h".as_ptr().cast_mut()) - 0.4f64)
-                        * (*((&raw mut scales) as *mut DrawingScale).offset(i as isize)).divisor)))
-            {
-                best = i;
-            }
-            i += 1;
-        }
-    }
-    setstr(
-        o,
-        c"scale".as_ptr().cast_mut(),
-        (*((&raw mut scales) as *mut DrawingScale).offset(best as isize)).name,
-    );
-    setnum(o, c"cx".as_ptr().cast_mut(), (c).x);
-    setnum(o, c"cy".as_ptr().cast_mut(), (c).y);
 }
 
 fn label_space(o: PlanRef<'_>) -> f64 {
-    return (if (((o.flag(c"showTitle") as i32) != 0)
-        && ((((o.is(c"kind", c"view3d") as i32) != 0) || ((o.is(c"kind", c"plan") as i32) != 0))
-            || ((o.is(c"kind", c"elevation") as i32) != 0)))
-    {
-        0.4f64
+    if o.flag(c"showTitle") && kind_is(o, &[c"view3d", c"plan", c"elevation"]) {
+        0.4
     } else {
-        0.0f64
-    });
+        0.0
+    }
+}
+
+/// A smaller size for an item too large for the paper, or none if it fits.
+fn reduced(o: PlanRef<'_>, size: V) -> Option<V> {
+    let dim = span(o);
+    let h = size.y - label_space(o);
+    if is_two_point(o) || !(dim.x > size.x || dim.y > h) {
+        return None;
+    }
+    Some(if is_picture(o) {
+        let factor = fmin(size.x / fmax(dim.x, 0.05), h / fmax(dim.y, 0.05));
+        mul(dim, factor)
+    } else if kind_is(o, &[c"text", c"table", c"schedule"]) {
+        v(fmin(size.x, dim.x), dim.y)
+    } else {
+        v(fmin(size.x, dim.x), fmin(h, dim.y))
+    })
+}
+
+/// Move bounds inside an area. The top left corner wins if they do not fit.
+fn corner_within(area: Bounds, b: Bounds, label: f64) -> V {
+    let ext = extent(b);
+    v(
+        clamp(b.lo.x, area.lo.x, fmax(area.lo.x, area.hi.x - ext.x)),
+        clamp(
+            b.lo.y,
+            area.lo.y,
+            fmax(area.lo.y, area.hi.y - ext.y - label),
+        ),
+    )
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn adjust_paper(layout: *mut Json, s: *mut Json) {
-    let area: Bounds = content_area(layout, s);
-    let size: V = sub((area).hi, (area).lo);
-    let items: *mut Json = sheet_items(layout, s);
-    {
-        let mut i: i32 = 0;
-        while (i < count(items)) {
-            {
-                let o: *mut Json = at(items, i);
-                let mut dim: V = span(PlanRef::from_raw(o));
-                let h: f64 = ((size).y - label_space(PlanRef::from_raw(o)));
-                if (!two_point_item(o) && (((dim).x > (size).x) || ((dim).y > h))) {
-                    if (((is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) as i32)
-                        != 0)
-                        || ((is(
-                            o,
-                            c"kind".as_ptr().cast_mut(),
-                            c"view3d".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0))
-                    {
-                        dim = mul(
-                            dim,
-                            fmin(
-                                ((size).x / fmax((dim).x, 0.05f64)),
-                                (h / fmax((dim).y, 0.05f64)),
-                            ),
-                        );
-                    } else {
-                        (dim).x = fmin((size).x, (dim).x);
-                        if ((!is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut())
-                            && !is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut()))
-                            && !is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"schedule".as_ptr().cast_mut(),
-                            ))
-                        {
-                            (dim).y = fmin(h, (dim).y);
-                        }
-                    }
-                    set_span(o, dim);
-                    refit_box(o);
-                }
-                let b: Bounds = sheet_bounds(layout, s, o);
-                let extent: V = sub((b).hi, (b).lo);
-                let corner: V = v(
-                    clamp(
-                        ((b).lo).x,
-                        ((area).lo).x,
-                        fmax(((area).lo).x, (((area).hi).x - (extent).x)),
-                    ),
-                    clamp(
-                        ((b).lo).y,
-                        ((area).lo).y,
-                        fmax(
-                            ((area).lo).y,
-                            ((((area).hi).y - (extent).y) - label_space(PlanRef::from_raw(o))),
-                        ),
-                    ),
-                );
-                setxy(o, add(xy(o), sub(corner, (b).lo)));
-            }
-            i += 1;
+    let area = content_area(layout, s);
+    let size = extent(area);
+    let items = sheet_items(layout, s);
+    for i in 0..count(items) {
+        let o = at(items, i);
+        if let Some(dim) = reduced(PlanRef::from_raw(o), size) {
+            set_span(&mut PlanEdit::from_raw(o), dim);
+            refit_box(o);
         }
+        let b = sheet_bounds(layout, s, o);
+        let item = PlanRef::from_raw(o);
+        let corner = corner_within(area, b, label_space(item));
+        let pos = add(item.xy(), sub(corner, b.lo));
+        PlanEdit::from_raw(o).set_xy(pos);
     }
 }
 
-unsafe extern "C" fn by_left(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = ((*(a as *mut Bounds)).lo).x;
-    let y: f64 = ((*(b as *mut Bounds)).lo).x;
-    return (((x > y) as i32) - ((x < y) as i32));
+/// Find the leftmost free space of a size, then the highest. Test the top
+/// and bottom edges of placed items. Sweeping rectangles in left-to-right
+/// order avoids a scan of every point on large drawing sheets.
+fn vacant_position(area: Bounds, taken: &mut [Bounds], size: V, gap: f64) -> Option<V> {
+    crt_sort(taken, |a, b| {
+        a.lo.x.partial_cmp(&b.lo.x).unwrap_or(Ordering::Equal)
+    });
+    let mut best: Option<V> = None;
+    for y in once(area.lo.y).chain(taken.iter().map(|r| r.hi.y + gap)) {
+        let mut p = v(area.lo.x, y);
+        if p.y + size.y > area.hi.y + EPSILON || p.y < area.lo.y {
+            continue;
+        }
+        for r in &*taken {
+            if r.lo.x >= p.x + size.x + gap - EPSILON {
+                break;
+            }
+            if r.hi.x > p.x - gap + EPSILON
+                && r.lo.y < p.y + size.y + gap - EPSILON
+                && r.hi.y > p.y - gap + EPSILON
+            {
+                p.x = r.hi.x + gap;
+            }
+        }
+        if p.x + size.x > area.hi.x + EPSILON {
+            continue;
+        }
+        let better = best.map_or(true, |best| {
+            p.x < best.x - EPSILON || (fabs(p.x - best.x) <= EPSILON && p.y < best.y)
+        });
+        if better {
+            best = Some(p);
+        }
+        // Nothing can come before the corner itself.
+        if best.is_some_and(|p| p.x <= area.lo.x + EPSILON && p.y <= area.lo.y + EPSILON) {
+            break;
+        }
+    }
+    best
 }
 
-/* Test the top and bottom edges of placed items. Sweeping rectangles in
-left-to-right order avoids a scan of every point on large drawing sheets. */
-
+/// # Safety
+/// `pos` must be writable. `skip` is only compared with the items.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_space(
     layout: *mut Json,
@@ -3203,145 +2275,74 @@ pub unsafe extern "C" fn sheet_space(
     gap: f64,
     pos: *mut V,
 ) -> bool {
-    let items: *mut Json = sheet_items(layout, s);
-    let area: Bounds = content_area(layout, s);
-    if (((size).x > ((((area).hi).x - ((area).lo).x) + 1e-06f64))
-        || ((size).y > ((((area).hi).y - ((area).lo).y) + 1e-06f64)))
-    {
+    let area = content_area(layout, s);
+    let most = extent(area);
+    if size.x > most.x + EPSILON || size.y > most.y + EPSILON {
         return false;
     }
-    let taken: *mut Bounds = (resize(
-        null_mut::<c_void>(),
-        (((count(items) as usize) + (1usize)) * size_of::<Bounds>()),
-    ) as *mut Bounds);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < count(items)) {
-            {
-                let it: *mut Json = at(items, i);
-                if ((it == skip) || ((sheet_hidden(layout, it) as i32) != 0)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*(taken).offset(n as isize)) = sheet_bounds(layout, s, it);
-                ((*(taken).offset(n as isize)).hi).y += label_space(PlanRef::from_raw(it));
-                n += 1;
-            }
-            i += 1;
+    let items = sheet_items(layout, s);
+    let mut taken = Vec::with_capacity(count(items) as usize);
+    for i in 0..count(items) {
+        let o = at(items, i);
+        if o != skip && !sheet_hidden(layout, o) {
+            let mut b = sheet_bounds(layout, s, o);
+            b.hi.y += label_space(PlanRef::from_raw(o));
+            taken.push(b);
         }
     }
-    qsort(
-        (taken as *mut c_void),
-        (n as usize),
-        size_of::<Bounds>(),
-        (by_left as *mut c_void),
-    );
-    let mut found: bool = false;
-    {
-        let mut j: i32 = (-1i32);
-        'cycle2: while (j < n) {
-            {
-                let mut p: V = v(
-                    ((area).lo).x,
-                    (if (j < 0) {
-                        ((area).lo).y
-                    } else {
-                        (((*(taken).offset(j as isize)).hi).y + gap)
-                    }),
-                );
-                if ((((p).y + (size).y) > (((area).hi).y + 1e-06f64)) || ((p).y < ((area).lo).y)) {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle3: while (k < n) {
-                        {
-                            let r: Bounds = (*(taken).offset(k as isize));
-                            if (((r).lo).x >= ((((p).x + (size).x) + gap) - 1e-06f64)) {
-                                break 'cycle3;
-                            }
-                            if (((((r).hi).x > (((p).x - gap) + 1e-06f64))
-                                && (((r).lo).y < ((((p).y + (size).y) + gap) - 1e-06f64)))
-                                && (((r).hi).y > (((p).y - gap) + 1e-06f64)))
-                            {
-                                (p).x = (((r).hi).x + gap);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if (((p).x + (size).x) > (((area).hi).x + 1e-06f64)) {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let first: bool = (!found
-                    || (((p).x < ((*pos).x - 1e-06f64))
-                        || ((fabs(((p).x - (*pos).x)) <= 1e-06f64) && ((p).y < (*pos).y))));
-                if first {
-                    (*pos) = p;
-                    found = true;
-                }
-                if ((((found as i32) != 0) && ((*pos).x <= (((area).lo).x + 1e-06f64)))
-                    && ((*pos).y <= (((area).lo).y + 1e-06f64)))
-                {
-                    break 'cycle2;
-                }
-            }
-            j += 1;
-        }
+    let found = vacant_position(area, &mut taken, size, gap);
+    if let Some(p) = found {
+        *pos = p;
     }
-    free((taken as *mut c_void));
-    return found;
+    found.is_some()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn free_position(layout: *mut Json, s: *mut Json, o: *mut Json) {
-    if ((o).is_null() || (count(sheet_items(layout, s)) < 2)) {
+    if o.is_null() || count(sheet_items(layout, s)) < 2 {
         return;
     }
-    let mut factors: [f64; 4] = [1.0f64, 0.75f64, 0.55f64, 0.4f64];
-    {
-        let mut pass: i32 = 0;
-        while (pass
-            < (if (((is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"view3d".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-                || ((is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) as i32) != 0))
-            {
-                4
-            } else {
-                1
-            }))
-        {
-            {
-                let dim: V = mul(
-                    span(PlanRef::from_raw(o)),
-                    (*((&raw mut factors) as *mut f64).offset(pass as isize)),
-                );
-                let size: V = add(dim, v(0.0f64, label_space(PlanRef::from_raw(o))));
-                let mut p: V = V::default();
-                if sheet_space(layout, s, o, size, 0.12f64, (&raw mut p)) {
-                    setxy(o, p);
-                    set_span(o, dim);
-                    return;
-                }
-            }
-            pass += 1;
+    let item = PlanRef::from_raw(o);
+    let full = span(item);
+    let label = v(0.0, label_space(item));
+    let factors: &[f64] = if is_picture(item) {
+        &[1.0, 0.75, 0.55, 0.4]
+    } else {
+        &[1.0]
+    };
+    for &factor in factors {
+        let dim = mul(full, factor);
+        let mut p = V::default();
+        if sheet_space(layout, s, o, add(dim, label), 0.12, &raw mut p) {
+            let mut item = PlanEdit::from_raw(o);
+            item.set_xy(p);
+            set_span(&mut item, dim);
+            return;
         }
     }
 }
 
+/// The ends of a line, with the offset grip third.
+fn line_grips(o: PlanRef<'_>) -> [V; 3] {
+    let a = o.xy();
+    let b = add(a, span(o));
+    [a, b, add(mul(add(a, b), 0.5), dimension_shift(o))]
+}
+
+/// Corners clockwise from the top left, then the middle of each edge.
+fn box_grips(b: Bounds) -> [V; 8] {
+    let corners = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
+    std::array::from_fn(|i| {
+        if i < 4 {
+            corners[i]
+        } else {
+            mul(add(corners[i - 4], corners[(i - 3) % 4]), 0.5)
+        }
+    })
+}
+
+/// # Safety
+/// `out` must have room for eight points.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_grips(
     layout: *mut Json,
@@ -3349,44 +2350,18 @@ pub unsafe extern "C" fn sheet_grips(
     o: *mut Json,
     out: *mut V,
 ) -> i32 {
-    if ((o).is_null() || ((sheet_hidden(layout, o) as i32) != 0)) {
+    if o.is_null() || sheet_hidden(layout, o) {
         return 0;
     }
-    if two_point_item(o) {
-        (*(out).offset(0isize)) = xy(o);
-        (*(out).offset(1isize)) = add((*(out).offset(0isize)), span(PlanRef::from_raw(o)));
-        (*(out).offset(2isize)) = add(
-            mul(
-                add((*(out).offset(0isize)), (*(out).offset(1isize))),
-                0.5f64,
-            ),
-            dimension_shift(o),
-        );
-        return (if ((is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) as i32) != 0) {
-            3
-        } else {
-            2
-        });
+    let item = PlanRef::from_raw(o);
+    if is_two_point(item) {
+        let grips = line_grips(item);
+        std::ptr::copy_nonoverlapping(grips.as_ptr(), out, grips.len());
+        return if item.is(c"kind", c"dim") { 3 } else { 2 };
     }
-    let b: Bounds = sheet_bounds(layout, s, o);
-    (*(out).offset(0isize)) = (b).lo;
-    (*(out).offset(1isize)) = v(((b).hi).x, ((b).lo).y);
-    (*(out).offset(2isize)) = (b).hi;
-    (*(out).offset(3isize)) = v(((b).lo).x, ((b).hi).y);
-    {
-        let mut i: i32 = 0;
-        while (i < 4) {
-            (*(out).offset((4 + i) as isize)) = mul(
-                add(
-                    (*(out).offset(i as isize)),
-                    (*(out).offset(((i + 1) % 4) as isize)),
-                ),
-                0.5f64,
-            );
-            i += 1;
-        }
-    }
-    return 8;
+    let grips = box_grips(sheet_bounds(layout, s, o));
+    std::ptr::copy_nonoverlapping(grips.as_ptr(), out, grips.len());
+    8
 }
 
 /* Store a compact fallback with the link. The camera still owns its
@@ -3394,45 +2369,53 @@ notes, image assets and render settings. */
 
 #[no_mangle]
 pub unsafe extern "C" fn link_sheet_camera(o: *mut Json, source: *mut Json) {
-    static mut keys: [*mut i8; 9] = [
-        c"kind".as_ptr().cast_mut(),
-        c"view".as_ptr().cast_mut(),
-        c"position".as_ptr().cast_mut(),
-        c"target".as_ptr().cast_mut(),
-        c"fov".as_ptr().cast_mut(),
-        c"clip".as_ptr().cast_mut(),
-        c"section".as_ptr().cast_mut(),
-        c"levelId".as_ptr().cast_mut(),
-        c"showCeilings".as_ptr().cast_mut(),
+    const KEYS: [&CStr; 9] = [
+        c"kind",
+        c"view",
+        c"position",
+        c"target",
+        c"fov",
+        c"clip",
+        c"section",
+        c"levelId",
+        c"showCeilings",
     ];
-    setstr(o, c"cameraId".as_ptr().cast_mut(), id(source));
-    if ((get(source, c"position".as_ptr().cast_mut())).is_null()
-        || (get(source, c"target".as_ptr().cast_mut())).is_null())
-    {
+    let camera = PlanRef::from_raw(source);
+    let mut item = PlanEdit::from_raw(o);
+    item.set_text(c"cameraId", camera.id());
+    if camera.field(c"position").is_null() || camera.field(c"target").is_null() {
         return;
     }
-    let pose: *mut Json = put(o, c"pose".as_ptr().cast_mut(), node(OBJECT));
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let value: *mut Json = get(
-                    source,
-                    (*((&raw mut keys) as *mut *mut i8).offset(i as isize)),
-                );
-                if !(value).is_null() {
-                    put(
-                        pose,
-                        (*((&raw mut keys) as *mut *mut i8).offset(i as isize)),
-                        copy(value),
-                    );
-                }
-            }
-            i += 1;
-        }
+    let mut pose = OwnedTree::new(OBJECT);
+    for name in KEYS {
+        put_tree(
+            &mut pose.edit(),
+            name,
+            OwnedTree::copy(get(source, key(name))),
+        );
+    }
+    put_tree(&mut item, c"pose", pose);
+}
+
+/// The width to height ratio of the 3D window, within sensible limits.
+fn view_ratio(width: i32, height: i32) -> f64 {
+    let ratio = f64::from(width) / fmax(1.0, f64::from(height));
+    if ratio < 0.5 || ratio > 3.0 {
+        1.5
+    } else {
+        ratio
     }
 }
 
+/// Reduce an item about its middle.
+fn shrink_item(o: &mut PlanEdit<'_>, size: V) {
+    let pos = add(o.view().xy(), mul(sub(span(o.view()), size), 0.5));
+    o.set_xy(pos);
+    set_span(o, size);
+}
+
+/// # Safety
+/// The camera or floor in `source` must be outside the layout, or null.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_view(
     layout: *mut Json,
@@ -3441,102 +2424,69 @@ pub unsafe extern "C" fn sheet_view(
     source: *mut Json,
     side: *mut i8,
 ) -> *mut Json {
-    let o: *mut Json = create_item(
-        layout,
-        s,
-        (if (cmd == LY_PLAN) {
-            c"plan".as_ptr().cast_mut()
-        } else {
-            (if (cmd == LY_ELEVATION) {
-                c"elevation".as_ptr().cast_mut()
-            } else {
-                c"view3d".as_ptr().cast_mut()
-            })
-        }),
-    );
-    if (o).is_null() {
-        return null_mut::<Json>();
+    let kind = match cmd {
+        LY_PLAN => c"plan",
+        LY_ELEVATION => c"elevation",
+        _ => c"view3d",
+    };
+    let o = create_item(layout, s, kind);
+    if o.is_null() {
+        return null_mut();
     }
-    setbool(o, c"showTitle".as_ptr().cast_mut(), true);
-    let area: Bounds = content_area(layout, s);
-    let mut size: V = sub((area).hi, (area).lo);
-    (size).y -= 0.4f64;
-    setxy(o, (area).lo);
-    set_span(o, size);
-    if (cmd == LY_PLAN) {
-        let l: *mut Json = (if !(source).is_null() {
-            source
+    let area = content_area(layout, s);
+    let mut size = extent(area);
+    size.y -= 0.4;
+    let mut item = PlanEdit::from_raw(o);
+    item.set_flag(c"showTitle", true);
+    item.set_xy(area.lo);
+    set_span(&mut item, size);
+
+    let camera = PlanRef::from_raw(source);
+    if cmd == LY_PLAN {
+        let level = if camera.is_null() {
+            PlanRef::from_raw(floor_data())
         } else {
-            floor_data()
-        });
-        floor_view(
-            layout,
-            s,
-            o,
-            l,
-            text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
-            (-1i32),
-        );
-    } else if (cmd == LY_ELEVATION) {
-        if !(source).is_null() {
+            camera
+        };
+        let set = PlanRef::from_raw(plan()).text(c"activeLayerSet");
+        floor_view(layout, s, o, level, set, None);
+    } else if cmd == LY_ELEVATION {
+        if camera.is_null() {
+            let side = if side.is_null() {
+                c"front"
+            } else {
+                CStr::from_ptr(side)
+            };
+            item.set_text(c"side", side);
+            let title = side_title(item.view().text(c"side"));
+            item.set_text(c"title", title);
+        } else {
             link_sheet_camera(o, source);
-            setstr(
-                o,
-                c"title".as_ptr().cast_mut(),
-                text(source, c"name".as_ptr().cast_mut()),
-            );
-        } else {
-            setstr(
-                o,
-                c"side".as_ptr().cast_mut(),
-                (if !(side).is_null() {
-                    side
-                } else {
-                    c"front".as_ptr().cast_mut()
-                }),
-            );
-            setstr(
-                o,
-                c"title".as_ptr().cast_mut(),
-                elevation_title(text(o, c"side".as_ptr().cast_mut())),
-            );
+            item.set_text(c"title", camera.text(c"name"));
         }
-        fit_elevation(o, plot_extent(o), size);
+        let drawn = plot_extent(o);
+        fit_elevation(&mut PlanEdit::from_raw(o), drawn, size, metric_plan());
     } else {
-        setstr(
-            o,
-            c"style".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
-        );
-        setbool(o, c"border".as_ptr().cast_mut(), true);
-        setstr(
-            o,
-            c"title".as_ptr().cast_mut(),
-            (if !(source).is_null() {
-                text(source, c"name".as_ptr().cast_mut())
-            } else {
-                c"3D View".as_ptr().cast_mut()
-            }),
-        );
-        if (!(source).is_null() && (((*id(source)) as i32) != 0)) {
-            link_sheet_camera(o, source);
-        } else if !(source).is_null() {
-            put(o, c"pose".as_ptr().cast_mut(), copy(source));
+        item.set_text(c"style", c"image");
+        item.set_flag(c"border", true);
+        if camera.is_null() {
+            item.set_text(c"title", c"3D View");
+            let pose = OwnedTree::new(OBJECT);
+            capture_camera(pose.raw());
+            put_tree(&mut item, c"pose", pose);
         } else {
-            capture_camera(put(o, c"pose".as_ptr().cast_mut(), node(OBJECT)));
+            item.set_text(c"title", camera.text(c"name"));
+            if camera.id().is_empty() {
+                put_tree(&mut item, c"pose", OwnedTree::copy(source));
+            } else {
+                link_sheet_camera(o, source);
+            }
         }
-        let mut ratio: f64 = (((app).width as f64) / fmax(1.0f64, ((app).height as f64)));
-        if ((ratio < 0.5f64) || (ratio > 3.0f64)) {
-            ratio = 1.5f64;
-        }
-        let dim: V = v(
-            fmin((size).x, ((size).y * ratio)),
-            fmin((size).y, ((size).x / ratio)),
-        );
-        setxy(o, add((area).lo, mul(sub(size, dim), 0.5f64)));
-        set_span(o, dim);
+        let ratio = view_ratio(app.width, app.height);
+        let dim = v(fmin(size.x, size.y * ratio), fmin(size.y, size.x / ratio));
+        shrink_item(&mut PlanEdit::from_raw(o), dim);
     }
-    return o;
+    o
 }
 
 #[no_mangle]
@@ -3547,55 +2497,130 @@ pub unsafe extern "C" fn sheet_placement(
     center: V,
     snap: bool,
 ) -> V {
-    let area: Bounds = content_area(layout, s);
-    let dim: V = span(PlanRef::from_raw(o));
-    let pos: V = sheet_point(sub(center, mul(dim, 0.5f64)), snap);
-    let mut last: V = sub((area).hi, dim);
-    (last).y -= label_space(PlanRef::from_raw(o));
-    return v(
-        clamp((pos).x, ((area).lo).x, fmax(((area).lo).x, (last).x)),
-        clamp((pos).y, ((area).lo).y, fmax(((area).lo).y, (last).y)),
-    );
+    let item = PlanRef::from_raw(o);
+    let area = content_area(layout, s);
+    let dim = span(item);
+    let pos = sheet_point(sub(center, mul(dim, 0.5)), snap);
+    let mut last = sub(area.hi, dim);
+    last.y -= label_space(item);
+    v(
+        clamp(pos.x, area.lo.x, fmax(area.lo.x, last.x)),
+        clamp(pos.y, area.lo.y, fmax(area.lo.y, last.y)),
+    )
 }
 
+/// Pixels for a picture of this size on paper.
+fn picture_pixels(dim: V) -> (i32, i32) {
+    let factor = fmin(160.0, 3000.0 / fmax(dim.x, dim.y));
+    let pixels = |inches: f64| fmax(1.0, round(inches * factor)) as i32;
+    (pixels(dim.x), pixels(dim.y))
+}
+
+/// # Safety
+/// The layout must be live with no views in use, and `o` one of its items.
 unsafe fn static_picture(layout: *mut Json, o: *mut Json, camera: *mut Json) -> bool {
-    let dim: V = span(PlanRef::from_raw(o));
-    let factor: f64 = fmin(160.0f64, (3000.0f64 / fmax((dim).x, (dim).y)));
-    let w: i32 = (fmax(1.0f64, round(((dim).x * factor))) as i32);
-    let h: i32 = (fmax(1.0f64, round(((dim).y * factor))) as i32);
-    let image: *mut Json = node(OBJECT);
-    if !camera_picture(image, camera, w, h) {
-        drop(image);
+    let (w, h) = picture_pixels(span(PlanRef::from_raw(o)));
+    let image = OwnedTree::new(OBJECT);
+    if !camera_picture(image.raw(), camera, w, h) {
         return false;
     }
-    let mut code: [i8; 128] = [0; 128];
-    format_utf8!(
-        ((&raw mut code) as *mut i8),
-        size_of::<[i8; 128]>(),
-        c"pic-%.100s-1".as_ptr().cast_mut(),
-        id(o)
-    );
-    let added: *mut Json = ensure(layout, c"_pictures".as_ptr().cast_mut(), OBJECT);
-    let key: *mut i8 = store_picture(
-        added,
-        ((&raw mut code) as *mut i8),
-        text(image, c"dataUrl".as_ptr().cast_mut()),
-        null_mut::<i8>(),
-    );
-    drop(image);
-    if (!(added).is_null() && (count(added) == 0)) {
-        unset(layout, c"_pictures".as_ptr().cast_mut());
-    }
-    if (key).is_null() {
+    let Some(name) = embed_picture(layout, o, image.view(), false) else {
         return false;
+    };
+    let mut item = PlanEdit::from_raw(o);
+    item.set_text(c"kind", c"image");
+    item.set_text(c"imageId", &name);
+    for field in [c"style", c"pose", c"cameraId", c"showTitle"] {
+        item.unset(field);
     }
-    setstr(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut());
-    setstr(o, c"imageId".as_ptr().cast_mut(), key);
-    unset(o, c"style".as_ptr().cast_mut());
-    unset(o, c"pose".as_ptr().cast_mut());
-    unset(o, c"cameraId".as_ptr().cast_mut());
-    unset(o, c"showTitle".as_ptr().cast_mut());
-    return true;
+    true
+}
+
+/// # Safety
+/// As for `sheet_view`.
+unsafe fn send_elevation(
+    layout: *mut Json,
+    s: *mut Json,
+    source: *mut Json,
+    side: &CStr,
+    scale: Option<usize>,
+) -> *mut Json {
+    let side = if source.is_null() {
+        key(side)
+    } else {
+        null_mut()
+    };
+    let o = sheet_view(layout, s, LY_ELEVATION, source, side);
+    if o.is_null() {
+        return null_mut();
+    }
+    let mut item = PlanEdit::from_raw(o);
+    if let Some(scale) = scale {
+        item.set_text(c"scale", SCALES[scale].0);
+    }
+    let dim = span(item.view());
+    let factor = 1.0 / divisor_of(item.view());
+    let mut size = dim;
+    if source.is_null() {
+        let drawn = plot_extent(o);
+        if drawn.valid {
+            size = add(mul(extent(drawn), factor), v(0.6, 0.6));
+        }
+    } else {
+        let camera = PlanRef::from_raw(source);
+        let h = clamp(camera.number(c"fov", 240.0), 24.0, 100000.0);
+        let t = camera_xz(source, key(c"target"));
+        let forward = sub(t, camera_xz(source, key(c"position")));
+        if length(forward) > EPSILON {
+            item.set_number(c"cx", dot(perp(unit(forward)), t));
+            item.set_number(c"cy", camera.field(c"target").num(c"y"));
+        }
+        size = mul(v(h * 1.6, h), factor);
+    }
+    let size = v(fmin(dim.x, size.x), fmin(dim.y, size.y));
+    shrink_item(&mut PlanEdit::from_raw(o), size);
+    o
+}
+
+/// # Safety
+/// As for `sheet_view`.
+unsafe fn send_3d(
+    layout: *mut Json,
+    s: *mut Json,
+    mut source: *mut Json,
+    options: PlanRef<'_>,
+) -> *mut Json {
+    let mut automatic = OwnedTree(null_mut());
+    if source.is_null() && one_of(options, c"view", &[c"front", c"rear"]) {
+        let rear = options.is(c"view", c"rear");
+        automatic = overview_pose(bounds(plan(), null_mut()), rear);
+        automatic.edit().set_text(c"name", perspective_title(rear));
+        source = automatic.raw();
+    }
+    let o = sheet_view(layout, s, LY_3D, source, null_mut());
+    if o.is_null() {
+        return null_mut();
+    }
+    let mut item = PlanEdit::from_raw(o);
+    let dim = span(item.view());
+    let factor = fmin(1.0, fmax(4.0 / fmax(dim.x, 0.05), 0.55));
+    shrink_item(&mut item, mul(dim, factor));
+    if options.is(c"style", c"picture") {
+        let camera = if source.is_null() {
+            get(o, key(c"pose"))
+        } else {
+            source
+        };
+        if !static_picture(layout, o, camera) {
+            remove_last_item(layout, s);
+            return null_mut();
+        }
+    } else if options.is(c"style", c"lines") {
+        item.set_text(c"style", c"lines");
+    } else if options.is(c"style", c"always") {
+        item.set_flag(c"always", true);
+    }
+    o
 }
 
 /* Send creates a drawing on the chosen page. A fixed camera picture is
@@ -3606,286 +2631,128 @@ pub unsafe extern "C" fn send_sheet_view(
     layout: *mut Json,
     s: *mut Json,
     cmd: i32,
-    mut source: *mut Json,
+    source: *mut Json,
     options: *mut Json,
 ) -> *mut Json {
-    let scale: i32 = (if (((is(
-        options,
-        c"scale".as_ptr().cast_mut(),
-        c"auto".as_ptr().cast_mut(),
-    ) as i32)
-        != 0)
-        || (get(options, c"scale".as_ptr().cast_mut())).is_null())
-    {
-        (-1i32)
+    let options = PlanRef::from_raw(options);
+    let scale = if options.field(c"scale").is_null() {
+        None
     } else {
-        scale_index(options)
-    });
-    let view: *mut i8 = text(options, c"view".as_ptr().cast_mut());
-    if (cmd == LY_PLAN) {
-        if (source).is_null() {
-            return null_mut::<Json>();
-        }
-        let o: *mut Json = create_item(layout, s, c"plan".as_ptr().cast_mut());
-        if !(o).is_null() {
-            floor_view(
-                layout,
-                s,
-                o,
-                source,
-                text(options, c"layerSetId".as_ptr().cast_mut()),
-                scale,
-            );
-        }
-        return o;
-    }
-    if (cmd == LY_ELEVATION) {
-        let o: *mut Json = sheet_view(
-            layout,
-            s,
-            cmd,
-            source,
-            (if !(source).is_null() {
-                null_mut::<i8>()
-            } else {
-                view
-            }),
-        );
-        if (o).is_null() {
-            return null_mut::<Json>();
-        }
-        if (scale >= 0) {
-            setstr(
-                o,
-                c"scale".as_ptr().cast_mut(),
-                (*((&raw mut scales) as *mut DrawingScale).offset(scale as isize)).name,
-            );
-        }
-        let dim: V = span(PlanRef::from_raw(o));
-        let mut size: V = dim;
-        if !(source).is_null() {
-            let h: f64 = clamp(
-                number(source, c"fov".as_ptr().cast_mut(), 240.0f64),
-                24.0f64,
-                100000.0f64,
-            );
-            let t: V = camera_xz(source, c"target".as_ptr().cast_mut());
-            let forward: V = sub(t, camera_xz(source, c"position".as_ptr().cast_mut()));
-            if (length(forward) > 1e-06f64) {
-                setnum(o, c"cx".as_ptr().cast_mut(), dot(perp(unit(forward)), t));
-                setnum(
-                    o,
-                    c"cy".as_ptr().cast_mut(),
-                    num(
-                        get(source, c"target".as_ptr().cast_mut()),
-                        c"y".as_ptr().cast_mut(),
-                    ),
-                );
+        chosen_scale(options)
+    };
+    match cmd {
+        LY_PLAN => {
+            if source.is_null() {
+                return null_mut();
             }
-            size = mul(
-                v((h * 1.6f64), h),
-                (1.0f64
-                    / (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(o) as isize))
-                        .divisor),
-            );
+            let o = create_item(layout, s, c"plan");
+            if !o.is_null() {
+                let set = options.text(c"layerSetId");
+                floor_view(layout, s, o, PlanRef::from_raw(source), set, scale);
+            }
+            o
+        }
+        LY_ELEVATION => send_elevation(layout, s, source, options.text(c"view"), scale),
+        LY_3D => send_3d(layout, s, source, options),
+        _ => null_mut(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LevelPlan {
+    Empty,
+    Floor,
+    Foundation,
+}
+
+/// Choose the plan to draw for a level. One with only foundation walls gets
+/// a foundation plan.
+fn level_plan(p: PlanRef<'_>, level: &CStr) -> LevelPlan {
+    let on_level = |o: &PlanRef<'_>| o.is(c"levelId", level);
+    let mut walls = p.field(c"walls").children().filter(on_level).peekable();
+    if walls.peek().is_some() {
+        return if walls.all(|w| w.is(c"kind", c"foundation")) {
+            LevelPlan::Foundation
         } else {
-            let box_: Bounds = plot_extent(o);
-            if (box_).valid {
-                size = add(
-                    mul(
-                        sub((box_).hi, (box_).lo),
-                        (1.0f64
-                            / (*((&raw mut scales) as *mut DrawingScale)
-                                .offset(scale_index(o) as isize))
-                            .divisor),
-                    ),
-                    v(0.6f64, 0.6f64),
-                );
-            }
-        }
-        size = v(fmin((dim).x, (size).x), fmin((dim).y, (size).y));
-        setxy(o, add(xy(o), mul(sub(dim, size), 0.5f64)));
-        set_span(o, size);
-        return o;
-    }
-    if (cmd != LY_3D) {
-        return null_mut::<Json>();
-    }
-    let mut automatic: *mut Json = null_mut::<Json>();
-    if ((source).is_null()
-        && ((strcmp(view, c"front".as_ptr().cast_mut()) == 0)
-            || (strcmp(view, c"rear".as_ptr().cast_mut()) == 0)))
-    {
-        let rear: bool = (strcmp(view, c"rear".as_ptr().cast_mut()) == 0);
-        automatic = {
-            let value = overview_pose(plan(), rear);
-            source = value;
-            value
+            LevelPlan::Floor
         };
-        setstr(
-            source,
-            c"name".as_ptr().cast_mut(),
-            (if ((rear as i32) != 0) {
-                c"Rear Perspective".as_ptr().cast_mut()
-            } else {
-                c"Front Perspective".as_ptr().cast_mut()
-            }),
-        );
     }
-    let mut o: *mut Json = sheet_view(layout, s, LY_3D, source, null_mut::<i8>());
-    if !(o).is_null() {
-        let dim: V = span(PlanRef::from_raw(o));
-        let size: V = mul(
-            dim,
-            fmin(1.0f64, fmax((4.0f64 / fmax((dim).x, 0.05f64)), 0.55f64)),
-        );
-        setxy(o, add(xy(o), mul(sub(dim, size), 0.5f64)));
-        set_span(o, size);
-        if is(
-            options,
-            c"style".as_ptr().cast_mut(),
-            c"picture".as_ptr().cast_mut(),
-        ) {
-            if !static_picture(
-                layout,
-                o,
-                (if !(source).is_null() {
-                    source
-                } else {
-                    get(o, c"pose".as_ptr().cast_mut())
-                }),
-            ) {
-                let items: *mut Json = sheet_items(layout, s);
-                remove_at(items, (count(items) - 1));
-                o = null_mut::<Json>();
-            }
-        } else if is(
-            options,
-            c"style".as_ptr().cast_mut(),
-            c"lines".as_ptr().cast_mut(),
-        ) {
-            setstr(
-                o,
-                c"style".as_ptr().cast_mut(),
-                c"lines".as_ptr().cast_mut(),
-            );
-        } else if is(
-            options,
-            c"style".as_ptr().cast_mut(),
-            c"always".as_ptr().cast_mut(),
-        ) {
-            setbool(o, c"always".as_ptr().cast_mut(), true);
-        }
-    }
-    drop(automatic);
-    return o;
-}
-
-unsafe fn level_plan_kind(l: *mut Json) -> i32 {
-    let mut a: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let mut found: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < count(a)) {
-            {
-                let o: *mut Json = at(a, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"foundation".as_ptr().cast_mut(),
-                ) {
-                    return 1;
-                }
-                found = true;
-            }
-            i += 1;
-        }
-    }
-    if found {
-        return 2;
-    }
-    let mut groups: [*mut i8; 9] = [
-        c"objects".as_ptr().cast_mut(),
-        c"cadShapes".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"piers".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
+    let groups = [
+        c"objects",
+        c"cadShapes",
+        c"slabs",
+        c"stairs",
+        c"dimensions",
+        c"annotations",
+        c"decks",
+        c"piers",
+        c"roofPlanes",
     ];
+    if groups
+        .iter()
+        .any(|group| p.field(group).children().any(|o| on_level(&o)))
     {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                a = get(
-                    plan(),
-                    (*((&raw mut groups) as *mut *mut i8).offset(i as isize)),
-                );
-                {
-                    let mut j: i32 = 0;
-                    while (j < count(a)) {
-                        if is(at(a, j), c"levelId".as_ptr().cast_mut(), id(l)) {
-                            return 1;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+        LevelPlan::Floor
+    } else {
+        LevelPlan::Empty
     }
-    return 0;
 }
 
-fn room_for_sheet(layout: PlanRef<'_>) -> bool {
-    return (layout.field(c"sheets").count() < 128);
+/// # Safety
+/// The layout must be live or null.
+unsafe fn room_for_sheet(layout: *mut Json) -> bool {
+    PlanRef::from_raw(layout).field(c"sheets").count() < MAX_SHEETS
 }
 
+/// # Safety
+/// The layout must be live with no views in use. The level is outside it.
 unsafe fn default_plan_page(
     layout: *mut Json,
-    l: *mut Json,
-    name: *mut i8,
-    layer: *mut i8,
+    level: PlanRef<'_>,
+    name: Option<&CStr>,
+    layer: &CStr,
 ) -> bool {
-    if !room_for_sheet(PlanRef::from_raw(layout)) {
+    if !room_for_sheet(layout) {
         return false;
     }
-    let s: *mut Json = new_sheet(layout, false);
-    let o: *mut Json = create_item(layout, s, c"plan".as_ptr().cast_mut());
-    if (o).is_null() {
+    let s = new_sheet(layout, false);
+    let o = create_item(layout, s, c"plan");
+    if o.is_null() {
         return false;
     }
-    floor_view(layout, s, o, l, layer, (-1i32));
-    if !(name).is_null() {
-        setstr(o, c"title".as_ptr().cast_mut(), name);
+    floor_view(layout, s, o, level, layer, None);
+    if let Some(name) = name {
+        PlanEdit::from_raw(o).set_text(c"title", name);
     }
-    setstr(
-        s,
-        c"name".as_ptr().cast_mut(),
-        text(o, c"title".as_ptr().cast_mut()),
-    );
-    return true;
+    let title = PlanRef::from_raw(o).text(c"title").to_owned();
+    PlanEdit::from_raw(s).set_text(c"name", &title);
+    true
 }
 
+/// # Safety
+/// The layout must be live with no views in use.
 unsafe fn default_elevations(layout: *mut Json) -> bool {
-    if !room_for_sheet(PlanRef::from_raw(layout)) {
+    if !room_for_sheet(layout) {
         return false;
     }
-    let s: *mut Json = new_sheet(layout, false);
-    setstr(
-        s,
-        c"name".as_ptr().cast_mut(),
-        c"Exterior Elevations".as_ptr().cast_mut(),
+    let s = new_sheet(layout, false);
+    PlanEdit::from_raw(s).set_text(c"name", c"Exterior Elevations");
+    sheet_elevations(layout, s, -1)
+}
+
+/// Center one of four elevations in its quarter of the page, resting on the
+/// bottom edge. The extent includes a margin around the drawing.
+fn elevation_place(area: Bounds, size: V, drawn: Bounds, scale: f64, index: usize) -> (V, V) {
+    let mut ext = add(mul(extent(drawn), 1.0 / scale), v(0.5, 0.5));
+    ext.x = fmin(ext.x, size.x);
+    ext.y = fmin(ext.y, size.y);
+    let column = (index % 2) as f64;
+    let row = (index / 2) as f64;
+    let offset = v(
+        column * (size.x + 0.5) + (size.x - ext.x) * 0.5,
+        row * (size.y + 0.9) + size.y - ext.y,
     );
-    return sheet_elevations(layout, s, (-1i32));
+    (add(area.lo, offset), ext)
 }
 
 #[no_mangle]
@@ -3894,536 +2761,722 @@ pub unsafe extern "C" fn sheet_elevations(
     s: *mut Json,
     scale_index0: i32,
 ) -> bool {
-    let items: *mut Json = sheet_items(layout, s);
-    let before: i32 = count(items);
-    if ((((s).is_null() || (items).is_null()) || (before > (2048 - 4)))
-        || (scale_index0 >= ((size_of::<[DrawingScale; 13]>() / size_of::<DrawingScale>()) as i32)))
+    let items = sheet_items(layout, s);
+    let before = count(items);
+    // A negative index fits each drawing to the page.
+    let scale = usize::try_from(scale_index0).ok();
+    if s.is_null()
+        || items.is_null()
+        || before > MAX_ITEMS - 4
+        || scale.is_some_and(|i| i >= SCALES.len())
     {
         return false;
     }
-    let area: Bounds = content_area(layout, s);
-    let mut boxes: [Bounds; 4] = [Bounds::default(); 4];
-    let size: V = mul(sub(sub((area).hi, (area).lo), v(0.5f64, 1.3f64)), 0.5f64);
-    let mut sides: [*mut i8; 4] = [
-        c"front".as_ptr().cast_mut(),
-        c"back".as_ptr().cast_mut(),
-        c"left".as_ptr().cast_mut(),
-        c"right".as_ptr().cast_mut(),
-    ];
-    let mut wh: f64 = 0.0f64;
-    let mut ht: f64 = 0.0f64;
-    let mut views: [*mut Json; 4] = [null_mut::<Json>(); 4];
-    {
-        let mut i: i32 = 0;
-        while (i < 4) {
-            {
-                (*((&raw mut views) as *mut *mut Json).offset(i as isize)) = sheet_view(
-                    layout,
-                    s,
-                    LY_ELEVATION,
-                    null_mut::<Json>(),
-                    (*((&raw mut sides) as *mut *mut i8).offset(i as isize)),
-                );
-                (*((&raw mut boxes) as *mut Bounds).offset(i as isize)) =
-                    plot_extent((*((&raw mut views) as *mut *mut Json).offset(i as isize)));
-                if !(*((&raw mut boxes) as *mut Bounds).offset(i as isize)).valid {
-                    while (count(items) > before) {
-                        remove_at(items, (count(items) - 1));
-                    }
-                    return false;
-                }
-                let ext: V = sub(
-                    (*((&raw mut boxes) as *mut Bounds).offset(i as isize)).hi,
-                    (*((&raw mut boxes) as *mut Bounds).offset(i as isize)).lo,
-                );
-                wh = fmax(wh, (ext).x);
-                ht = fmax(ht, (ext).y);
+    let area = content_area(layout, s);
+    let size = mul(sub(extent(area), v(0.5, 1.3)), 0.5);
+    let mut views = Vec::with_capacity(4);
+    let mut most = v(0.0, 0.0);
+    for side in [c"front", c"back", c"left", c"right"] {
+        let o = sheet_view(layout, s, LY_ELEVATION, null_mut(), key(side));
+        let drawn = plot_extent(o);
+        if !drawn.valid {
+            while count(items) > before {
+                remove_at(items, count(items) - 1);
             }
-            i += 1;
+            return false;
         }
+        let ext = extent(drawn);
+        most = v(fmax(most.x, ext.x), fmax(most.y, ext.y));
+        views.push((o, drawn));
     }
-    {
-        let mut i: i32 = 0;
-        while (i < 4) {
-            {
-                let c: V = mul(
-                    add(
-                        (*((&raw mut boxes) as *mut Bounds).offset(i as isize)).lo,
-                        (*((&raw mut boxes) as *mut Bounds).offset(i as isize)).hi,
-                    ),
-                    0.5f64,
-                );
-                let half: V = v((wh * 0.5f64), (ht * 0.5f64));
-                fit_elevation(
-                    (*((&raw mut views) as *mut *mut Json).offset(i as isize)),
-                    Bounds {
-                        lo: sub(c, half),
-                        hi: add(c, half),
-                        valid: true,
-                    },
-                    size,
-                );
-                if (scale_index0 >= 0) {
-                    setstr(
-                        (*((&raw mut views) as *mut *mut Json).offset(i as isize)),
-                        c"scale".as_ptr().cast_mut(),
-                        (*((&raw mut scales) as *mut DrawingScale).offset(scale_index0 as isize))
-                            .name,
-                    );
-                }
-                let scale: f64 =
-                    (*((&raw mut scales) as *mut DrawingScale)
-                        .offset(scale_index(
-                            (*((&raw mut views) as *mut *mut Json).offset(i as isize)),
-                        ) as isize))
-                    .divisor;
-                let mut ext: V = add(
-                    mul(
-                        sub(
-                            (*((&raw mut boxes) as *mut Bounds).offset(i as isize)).hi,
-                            (*((&raw mut boxes) as *mut Bounds).offset(i as isize)).lo,
-                        ),
-                        (1.0f64 / scale),
-                    ),
-                    v(0.5f64, 0.5f64),
-                );
-                (ext).x = fmin((ext).x, (size).x);
-                (ext).y = fmin((ext).y, (size).y);
-                let pos: V = add(
-                    (area).lo,
-                    v(
-                        ((((i % 2) as f64) * ((size).x + 0.5f64))
-                            + (((size).x - (ext).x) * 0.5f64)),
-                        (((((i / 2) as f64) * ((size).y + 0.9f64)) + (size).y) - (ext).y),
-                    ),
-                );
-                setxy(
-                    (*((&raw mut views) as *mut *mut Json).offset(i as isize)),
-                    pos,
-                );
-                set_span(
-                    (*((&raw mut views) as *mut *mut Json).offset(i as isize)),
-                    ext,
-                );
-            }
-            i += 1;
+    let half = v(most.x * 0.5, most.y * 0.5);
+    let metric = metric_plan();
+    for (i, (o, drawn)) in views.into_iter().enumerate() {
+        let center = middle(drawn);
+        let shared = Bounds {
+            lo: sub(center, half),
+            hi: add(center, half),
+            valid: true,
+        };
+        let mut item = PlanEdit::from_raw(o);
+        fit_elevation(&mut item, shared, size, metric);
+        if let Some(scale) = scale {
+            item.set_text(c"scale", SCALES[scale].0);
         }
+        let scale = divisor_of(item.view());
+        let (pos, ext) = elevation_place(area, size, drawn, scale, i);
+        item.set_xy(pos);
+        set_span(&mut item, ext);
     }
-    return true;
+    true
 }
 
-unsafe fn overview_pose(p: *mut Json, rear: bool) -> *mut Json {
-    let b: Bounds = bounds(p, null_mut::<i8>());
-    let center: V = mul(add((b).lo, (b).hi), 0.5f64);
-    let d: f64 = fmax(300.0f64, (dist((b).lo, (b).hi) * 1.1f64));
-    let cam: *mut Json = node(OBJECT);
-    setstr(
-        cam,
-        c"kind".as_ptr().cast_mut(),
-        c"perspective".as_ptr().cast_mut(),
-    );
-    setstr(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"overview".as_ptr().cast_mut(),
-    );
-    setnum(cam, c"fov".as_ptr().cast_mut(), 49.0f64);
-    camera_point(
-        cam,
-        c"position".as_ptr().cast_mut(),
-        add(
-            center,
-            mul(
-                v((-0.5f64), 0.86f64),
-                (if ((rear as i32) != 0) { (-d) } else { d }),
-            ),
-        ),
-        (72.0f64 + (0.5f64 * d)),
-    );
-    camera_point(cam, c"target".as_ptr().cast_mut(), center, 72.0f64);
-    return cam;
+fn perspective_title(rear: bool) -> &'static CStr {
+    if rear {
+        c"Rear Perspective"
+    } else {
+        c"Front Perspective"
+    }
 }
 
+/// Plan Y is Z in a camera, whose own Y is its height.
+fn set_camera_point(camera: &mut PlanEdit<'_>, name: &CStr, q: V, height: f64) {
+    camera.replace_object(name);
+    let mut point = camera.field(name);
+    point.set_number(c"x", q.x);
+    point.set_number(c"y", height);
+    point.set_number(c"z", q.y);
+}
+
+/// A camera that shows the whole plan from the front or rear.
+fn overview_pose(b: Bounds, rear: bool) -> OwnedTree {
+    let center = middle(b);
+    let d = fmax(300.0, dist(b.lo, b.hi) * 1.1);
+    let offset = mul(v(-0.5, 0.86), if rear { -d } else { d });
+    let mut pose = OwnedTree::new(OBJECT);
+    let mut camera = pose.edit();
+    camera.set_text(c"kind", c"perspective");
+    camera.set_text(c"view", c"overview");
+    camera.set_number(c"fov", 49.0);
+    set_camera_point(
+        &mut camera,
+        c"position",
+        add(center, offset),
+        72.0 + 0.5 * d,
+    );
+    set_camera_point(&mut camera, c"target", center, 72.0);
+    pose
+}
+
+/// Equal picture cells in one or two columns, centered on the page.
+fn picture_cells(area: Bounds, n: usize) -> (Vec<V>, V) {
+    let cols = if n == 1 { 1 } else { 2 };
+    let rows = n.div_ceil(cols);
+    let (columns, lines) = (cols as f64, rows as f64);
+    let avail = extent(area);
+    let max_w = (avail.x - 0.5 * (columns - 1.0)) / columns;
+    let max_h = (avail.y - 0.5 * (lines - 1.0)) / lines - 0.4;
+    let cell = v(fmin(max_w, max_h * 1.5), fmin(max_h, max_w / 1.5));
+    let used = v(
+        cell.x * columns + 0.5 * (columns - 1.0),
+        (cell.y + 0.4) * lines + 0.5 * (lines - 1.0),
+    );
+    let start = add(area.lo, mul(sub(avail, used), 0.5));
+    let corners = (0..n)
+        .map(|i| {
+            let offset = v(
+                (i % cols) as f64 * (cell.x + 0.5),
+                (i / cols) as f64 * (cell.y + 0.9),
+            );
+            add(start, offset)
+        })
+        .collect();
+    (corners, cell)
+}
+
+/// # Safety
+/// The layout must be live with no views in use.
 unsafe fn default_3d(layout: *mut Json) -> bool {
-    if !room_for_sheet(PlanRef::from_raw(layout)) {
+    if !room_for_sheet(layout) {
         return false;
     }
-    let s: *mut Json = new_sheet(layout, false);
-    let cams: *mut Json = get(plan(), c"cameras".as_ptr().cast_mut());
-    let mut saved: [*mut Json; 4] = [null_mut::<Json>(); 4];
-    setstr(
-        s,
-        c"name".as_ptr().cast_mut(),
-        c"3D Views".as_ptr().cast_mut(),
-    );
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while (i < count(cams)) {
-            if (((is(
-                at(cams, i),
-                c"kind".as_ptr().cast_mut(),
-                c"perspective".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-                && (n < 4))
-            {
-                (*((&raw mut saved) as *mut *mut Json).offset({
-                    let place = (&raw mut n);
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = at(cams, i);
-            }
-            i += 1;
-        }
+    let s = new_sheet(layout, false);
+    PlanEdit::from_raw(s).set_text(c"name", c"3D Views");
+    let cameras = get(plan(), key(c"cameras"));
+    let saved: Vec<*mut Json> = (0..count(cameras))
+        .map(|i| at(cameras, i))
+        .filter(|&camera| PlanRef::from_raw(camera).is(c"kind", c"perspective"))
+        .take(4)
+        .collect();
+    let n = if saved.is_empty() { 2 } else { saved.len() };
+    let (corners, cell) = picture_cells(content_area(layout, s), n);
+    for (i, pos) in corners.into_iter().enumerate() {
+        let o = if let Some(&camera) = saved.get(i) {
+            sheet_view(layout, s, LY_3D, camera, null_mut())
+        } else {
+            let rear = i == 1;
+            let pose = overview_pose(bounds(plan(), null_mut()), rear);
+            let o = sheet_view(layout, s, LY_3D, pose.raw(), null_mut());
+            PlanEdit::from_raw(o).set_text(c"title", perspective_title(rear));
+            o
+        };
+        let mut item = PlanEdit::from_raw(o);
+        item.set_xy(pos);
+        set_span(&mut item, cell);
     }
-    if (n == 0) {
-        n = 2;
-    }
-    let cols: i32 = (if (n == 1) { 1 } else { 2 });
-    let rows: i32 = (((n + cols) - 1) / cols);
-    let area: Bounds = content_area(layout, s);
-    let avail: V = sub((area).hi, (area).lo);
-    let max_w: f64 = (((avail).x - (0.5f64 * ((cols - 1) as f64))) / (cols as f64));
-    let max_h: f64 = ((((avail).y - (0.5f64 * ((rows - 1) as f64))) / (rows as f64)) - 0.4f64);
-    let cell: V = v(fmin(max_w, (max_h * 1.5f64)), fmin(max_h, (max_w / 1.5f64)));
-    let offset: V = mul(
-        sub(
-            avail,
-            v(
-                (((cell).x * (cols as f64)) + (0.5f64 * ((cols - 1) as f64))),
-                ((((cell).y + 0.4f64) * (rows as f64)) + (0.5f64 * ((rows - 1) as f64))),
-            ),
-        ),
-        0.5f64,
-    );
-    {
-        let mut i: i32 = 0;
-        while (i < n) {
-            {
-                let cam: *mut Json =
-                    (if !(*((&raw mut saved) as *mut *mut Json).offset(i as isize)).is_null() {
-                        (*((&raw mut saved) as *mut *mut Json).offset(i as isize))
-                    } else {
-                        overview_pose(plan(), (i == 1))
-                    });
-                let o: *mut Json = sheet_view(layout, s, LY_3D, cam, null_mut::<i8>());
-                if (*((&raw mut saved) as *mut *mut Json).offset(i as isize)).is_null() {
-                    drop(cam);
-                    setstr(
-                        o,
-                        c"title".as_ptr().cast_mut(),
-                        (if (i == 0) {
-                            c"Front Perspective".as_ptr().cast_mut()
-                        } else {
-                            c"Rear Perspective".as_ptr().cast_mut()
-                        }),
-                    );
-                }
-                setxy(
-                    o,
-                    add(
-                        add((area).lo, offset),
-                        v(
-                            (((i % cols) as f64) * ((cell).x + 0.5f64)),
-                            (((i / cols) as f64) * ((cell).y + 0.9f64)),
-                        ),
-                    ),
-                );
-                set_span(o, cell);
-            }
-            i += 1;
-        }
-    }
-    return true;
+    true
 }
 
+/// # Safety
+/// The plan must be live.
+unsafe fn has_electrical(p: *mut Json, level: &CStr) -> bool {
+    let objects = get(p, key(c"objects"));
+    (0..count(objects)).map(|i| at(objects, i)).any(|o| {
+        if !PlanRef::from_raw(o).is(c"levelId", level) {
+            return false;
+        }
+        let kind = PlanRef::from_raw(definition(app.lib, o));
+        let category = kind.text(c"category").to_bytes();
+        starts_with_ignoring_case(category, b"Electrical")
+            || starts_with_ignoring_case(category, b"Lighting")
+    })
+}
+
+/// # Safety
+/// The layout must be detached from the plan, with no views in use.
 unsafe fn build_pages(layout: *mut Json) -> bool {
-    let p: *mut Json = plan();
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let roofs: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let mut has_floor: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < count(levels)) {
-            {
-                let l: *mut Json = at(levels, i);
-                if (level_plan_kind(l) != 1) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !default_plan_page(
-                    layout,
-                    l,
-                    null_mut::<i8>(),
-                    c"floor-plan".as_ptr().cast_mut(),
-                ) {
-                    return false;
-                }
-                has_floor = true;
-            }
-            i += 1;
+    let p = plan();
+    let drawing = PlanRef::from_raw(p);
+    let levels: Vec<_> = drawing.field(c"levels").children().collect();
+    let plans: Vec<_> = levels.iter().map(|l| level_plan(drawing, l.id())).collect();
+    let of_kind = |kind: LevelPlan| {
+        let pairs = levels.iter().zip(&plans);
+        pairs
+            .filter(move |pair| *pair.1 == kind)
+            .map(|pair| *pair.0)
+    };
+    let has_walls = drawing.field(c"walls").count() != 0;
+
+    for level in of_kind(LevelPlan::Floor) {
+        if !default_plan_page(layout, level, None, c"floor-plan") {
+            return false;
         }
     }
-    if ((!has_floor && (count(get(p, c"walls".as_ptr().cast_mut())) == 0))
-        && !default_plan_page(
-            layout,
-            floor_data(),
-            null_mut::<i8>(),
-            c"floor-plan".as_ptr().cast_mut(),
-        ))
-    {
+    if !has_walls && !plans.contains(&LevelPlan::Floor) {
+        let level = PlanRef::from_raw(floor_data());
+        if !default_plan_page(layout, level, None, c"floor-plan") {
+            return false;
+        }
+    }
+    if has_walls && !default_elevations(layout) {
         return false;
     }
-    if ((count(get(p, c"walls".as_ptr().cast_mut())) != 0) && !default_elevations(layout)) {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < count(levels)) {
-            {
-                let l: *mut Json = at(levels, i);
-                if ((level_plan_kind(l) == 2)
-                    && !default_plan_page(
-                        layout,
-                        l,
-                        c"Foundation Plan".as_ptr().cast_mut(),
-                        c"foundation-plan".as_ptr().cast_mut(),
-                    ))
-                {
-                    return false;
-                }
-            }
-            i += 1;
+    for level in of_kind(LevelPlan::Foundation) {
+        let name = Some(c"Foundation Plan");
+        if !default_plan_page(layout, level, name, c"foundation-plan") {
+            return false;
         }
     }
-    let mut top: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        while (i < count(levels)) {
-            {
-                let mut k: i32 = 0;
-                while (k < count(roofs)) {
-                    if is(
-                        at(roofs, k),
-                        c"levelId".as_ptr().cast_mut(),
-                        id(at(levels, i)),
-                    ) {
-                        top = at(levels, i);
-                    }
-                    k += 1;
-                }
-            }
-            i += 1;
+    let roofs = drawing.field(c"roofPlanes");
+    let top = levels
+        .iter()
+        .rev()
+        .find(|level| roofs.children().any(|r| r.is(c"levelId", level.id())));
+    if let Some(&level) = top {
+        if !default_plan_page(layout, level, Some(c"Roof Plan"), c"roof-plan") {
+            return false;
         }
     }
-    if (!(top).is_null()
-        && !default_plan_page(
-            layout,
-            top,
-            c"Roof Plan".as_ptr().cast_mut(),
-            c"roof-plan".as_ptr().cast_mut(),
-        ))
-    {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < count(levels)) {
-            {
-                let l: *mut Json = at(levels, i);
-                {
-                    let mut j: i32 = 0;
-                    'cycle6: while (j < count(objects)) {
-                        {
-                            let o: *mut Json = at(objects, j);
-                            if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                                {
-                                    j += 1;
-                                    continue 'cycle6;
-                                }
-                            }
-                            let cat: *mut i8 =
-                                text(definition((app).lib, o), c"category".as_ptr().cast_mut());
-                            if ((_strnicmp(cat, c"Electrical".as_ptr().cast_mut(), (10usize)) != 0)
-                                && (_strnicmp(cat, c"Lighting".as_ptr().cast_mut(), (8usize)) != 0))
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle6;
-                                }
-                            }
-                            let mut title: [i8; 512] = [0; 512];
-                            format_utf8!(
-                                ((&raw mut title) as *mut i8),
-                                size_of::<[i8; 512]>(),
-                                c"%.460s Electrical Plan".as_ptr().cast_mut(),
-                                text(l, c"name".as_ptr().cast_mut())
-                            );
-                            if !default_plan_page(
-                                layout,
-                                l,
-                                ((&raw mut title) as *mut i8),
-                                c"electrical-plan".as_ptr().cast_mut(),
-                            ) {
-                                return false;
-                            }
-                            break 'cycle6;
-                        }
-                        j += 1;
-                    }
-                }
+    for &level in &levels {
+        if has_electrical(p, level.id()) {
+            let title = join_text(&[cut(level.text(c"name"), 460), b" Electrical Plan"]);
+            if !default_plan_page(layout, level, Some(&title), c"electrical-plan") {
+                return false;
             }
-            i += 1;
         }
     }
-    if !default_3d(layout) {
-        return false;
-    }
-    let defs: *mut Json = get(((app).lib).data, c"schedules".as_ptr().cast_mut());
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    let mut page: i32 = (-1i32);
+    default_3d(layout) && default_schedules(layout, p)
+}
+
+/// # Safety
+/// As for `build_pages`.
+unsafe fn default_schedules(layout: *mut Json, p: *mut Json) -> bool {
+    let mut page = -1;
+    for schedule in PlanRef::from_raw(app.lib.data)
+        .field(c"schedules")
+        .children()
     {
-        let mut i: i32 = 0;
-        'cycle7: while (i < count(defs)) {
-            {
-                let key: *mut i8 = id(at(defs, i));
-                if (((strcmp(key, c"framing".as_ptr().cast_mut()) == 0)
-                    || (strcmp(key, c"wall-schedule".as_ptr().cast_mut()) == 0))
-                    || (strcmp(key, c"room-schedule".as_ptr().cast_mut()) == 0))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle7;
-                    }
-                }
-                let finish0: bool = (strcmp(key, c"room-finish-schedule".as_ptr().cast_mut()) == 0);
-                if !finish0 {
-                    let data: *mut Json = schedule_data(p, key, null_mut::<bool>());
-                    let empty: bool = (count(data) == 0);
-                    drop(data);
-                    if empty {
-                        {
-                            i += 1;
-                            continue 'cycle7;
-                        }
-                    }
-                }
-                if !schedule_on_sheets(layout, page, key, !finish0) {
-                    return false;
-                }
-                page = (count(a) - 1);
-                setstr(
-                    at(a, page),
-                    c"name".as_ptr().cast_mut(),
-                    c"Schedules".as_ptr().cast_mut(),
-                );
-            }
-            i += 1;
+        let id = schedule.id();
+        if matches!(
+            id.to_bytes(),
+            b"framing" | b"wall-schedule" | b"room-schedule"
+        ) {
+            continue;
         }
+        let finishes = id == c"room-finish-schedule";
+        if !finishes {
+            let rows = OwnedTree::from_raw(schedule_data(p, key(id), null_mut()));
+            if rows.view().count() == 0 {
+                continue;
+            }
+        }
+        if !schedule_on_sheets(layout, page, key(id), !finishes) {
+            return false;
+        }
+        let sheets = get(layout, key(c"sheets"));
+        page = count(sheets) - 1;
+        PlanEdit::from_raw(at(sheets, page)).set_text(c"name", c"Schedules");
     }
-    return true;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn default_pages(layout: *mut Json, replace: bool) -> bool {
-    let temp: *mut Json = copy(layout);
+    // Build a copy, so a failure leaves the original pages alone.
+    let mut draft = OwnedTree::copy(layout);
     if replace {
-        put(temp, c"sheets".as_ptr().cast_mut(), node(ARRAY));
-        put(temp, c"revisions".as_ptr().cast_mut(), node(ARRAY));
+        put_tree(&mut draft.edit(), c"sheets", OwnedTree::new(ARRAY));
+        put_tree(&mut draft.edit(), c"revisions", OwnedTree::new(ARRAY));
     }
-    let ok: bool = build_pages(temp);
-    if ok {
-        put(
-            layout,
-            c"sheets".as_ptr().cast_mut(),
-            copy(get(temp, c"sheets".as_ptr().cast_mut())),
-        );
-        if replace {
-            put(layout, c"revisions".as_ptr().cast_mut(), node(ARRAY));
-        }
-        setbool(layout, c"_printLayers".as_ptr().cast_mut(), true);
+    if !build_pages(draft.raw()) {
+        return false;
     }
-    drop(temp);
-    return ok;
+    let sheets = OwnedTree::copy(get(draft.raw(), key(c"sheets")));
+    let mut target = PlanEdit::from_raw(layout);
+    put_tree(&mut target, c"sheets", sheets);
+    if replace {
+        put_tree(&mut target, c"revisions", OwnedTree::new(ARRAY));
+    }
+    target.set_flag(c"_printLayers", true);
+    true
 }
 
-unsafe fn print_layers(p: *mut Json) {
-    let a: *mut Json = ensure(p, c"layerSets".as_ptr().cast_mut(), ARRAY);
-    let d: *mut Json = get(
-        find_id(
-            get(((app).lib).data, c"templates".as_ptr().cast_mut()),
-            c"blank".as_ptr().cast_mut(),
-        ),
-        c"plan".as_ptr().cast_mut(),
-    );
-    let sets: *mut Json = get(d, c"layerSets".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while (i < count(sets)) {
-            {
-                let l: *mut Json = at(sets, i);
-                if (((((is(
-                    l,
-                    c"id".as_ptr().cast_mut(),
-                    c"floor-plan".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0)
-                    || ((is(
-                        l,
-                        c"id".as_ptr().cast_mut(),
-                        c"foundation-plan".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                    || ((is(
-                        l,
-                        c"id".as_ptr().cast_mut(),
-                        c"roof-plan".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0))
-                    && (find_id(a, id(l))).is_null())
-                {
-                    push(a, copy(l));
-                }
-            }
-            i += 1;
+/// Hide roofs in service plans which do not mention them.
+fn hide_service_roofs(sets: &mut PlanEdit<'_>) {
+    let services = [c"electrical-plan", c"plumbing-plan", c"hvac-plan"];
+    for i in 0..sets.view().count() {
+        let mut set = sets.at(i);
+        let service = one_of(set.view(), c"id", &services);
+        let mut overrides = set.field(c"overrides");
+        if service && !overrides.view().is_null() && overrides.view().field(c"roof").is_null() {
+            overrides.set_flag(c"roof", false);
+            overrides.set_flag(c"roof-trim", false);
         }
     }
-    {
-        let mut i: i32 = 0;
-        while (i < count(a)) {
-            {
-                let l: *mut Json = at(a, i);
-                let over: *mut Json = get(l, c"overrides".as_ptr().cast_mut());
-                if ((!(over).is_null() && (get(over, c"roof".as_ptr().cast_mut())).is_null())
-                    && ((((is(
-                        l,
-                        c"id".as_ptr().cast_mut(),
-                        c"electrical-plan".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0)
-                        || ((is(
-                            l,
-                            c"id".as_ptr().cast_mut(),
-                            c"plumbing-plan".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0))
-                        || ((is(
-                            l,
-                            c"id".as_ptr().cast_mut(),
-                            c"hvac-plan".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)))
-                {
-                    setbool(over, c"roof".as_ptr().cast_mut(), false);
-                    setbool(over, c"roof-trim".as_ptr().cast_mut(), false);
-                }
+}
+
+/// Add the layer sets used by printed plans.
+///
+/// # Safety
+/// The plan must be live with no views in use.
+unsafe fn print_layers(p: *mut Json) {
+    let a = ensure(p, key(c"layerSets"), ARRAY);
+    let templates = get(app.lib.data, key(c"templates"));
+    let blank = get(find_id(templates, key(c"blank")), key(c"plan"));
+    let stock = get(blank, key(c"layerSets"));
+    for i in 0..count(stock) {
+        let set = at(stock, i);
+        let view = PlanRef::from_raw(set);
+        if one_of(
+            view,
+            c"id",
+            &[c"floor-plan", c"foundation-plan", c"roof-plan"],
+        ) && PlanRef::from_raw(a).find_id(view.id()).is_null()
+        {
+            push(a, copy(set));
+        }
+    }
+    hide_service_roofs(&mut PlanEdit::from_raw(a));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(source: &str) -> OwnedTree {
+        // SAFETY: the source is a live slice, and parse returns a new tree.
+        let tree = unsafe { OwnedTree::from_raw(parse(key_bytes(source), source.len())) };
+        assert!(!tree.view().is_null(), "{source}");
+        tree
+    }
+
+    fn key_bytes(source: &str) -> *mut i8 {
+        source.as_ptr().cast_mut().cast()
+    }
+
+    fn near(a: V, b: V) {
+        assert!(dist(a, b) < 1e-9, "({}, {}) ({}, {})", a.x, a.y, b.x, b.y);
+    }
+
+    fn area(x: f64, y: f64, w: f64, h: f64) -> Bounds {
+        Bounds {
+            lo: v(x, y),
+            hi: v(x + w, y + h),
+            valid: true,
+        }
+    }
+
+    #[test]
+    fn page_ranges() {
+        let pages = |text: &str, n| parse_pages(text.as_bytes(), n);
+        assert_eq!(pages("2, 5-3, 2, 7 to 8", 10).unwrap(), [1, 2, 3, 4, 6, 7]);
+        assert_eq!(pages("3\u{2013}4;1", 4).unwrap(), [2, 3, 0]);
+        assert_eq!(pages("0-99999999999999999999", 128).unwrap().len(), 128);
+        assert_eq!(pages(" \x0b", 4).unwrap(), []);
+        assert_eq!(pages("5-8", 3).unwrap(), []);
+        for bad in ["1-,2", "a", "1 2", "1t2", "-1", "2to"] {
+            assert!(pages(bad, 9).is_none(), "{bad}");
+        }
+        assert!(pages("1", 0).is_none() && pages("1", 129).is_none());
+
+        let mut out = [-1; 128];
+        // SAFETY: the buffer holds every page.
+        let n = unsafe { page_range(key(c"1-200"), 128, out.as_mut_ptr()) };
+        assert_eq!((n, out[0], out[127]), (128, 0, 127));
+    }
+
+    #[test]
+    fn output_choices() {
+        let sheets = tree(r#"[{"items":[{}]},{"items":[]},{"items":[{}]}]"#);
+        let pages = |choice: &str| chosen_pages(sheets.view(), 1, tree(choice).view());
+        assert_eq!(pages("{}"), [0, 2]);
+        assert_eq!(pages(r#"{"mode":"page"}"#), [1]);
+        assert_eq!(pages(r#"{"range":"3,1"}"#), [2, 0]);
+        assert_eq!(pages(r#"{"mode":"all","range":"3"}"#), [0, 2]);
+        assert!(pages(r#"{"mode":"range"}"#).is_empty());
+    }
+
+    #[test]
+    fn sheet_numbers() {
+        for (old, new) in [
+            (c" ad - 7", c"AD-12"),
+            (c"e9", c"E-12"),
+            (c"E", c"A-12"),
+            (c"4", c"A-12"),
+            (c"", c"A-12"),
+            (
+                c"abcdefghijklmnopqrstuvwxyz-1",
+                c"ABCDEFGHIJKLMNOPQRSTUVWX-12",
+            ),
+        ] {
+            assert_eq!(sheet_number(old, 12).as_c_str(), new);
+        }
+        for number in [c"A-1", c" ab - 20 "] {
+            assert!(standard_number(number));
+        }
+        for number in [c"", c"A1", c"-1", c"A-", c"A-1b"] {
+            assert!(!standard_number(number), "{number:?}");
+        }
+    }
+
+    #[test]
+    fn floor_titles() {
+        for (name, title) in [
+            (c" floor 2 ", c"Second Floor Plan"),
+            (c"LEVEL 11", c"Floor 11 Plan"),
+            (c"Floor 0", c"Floor 0 Plan"),
+            (c"floor 2b", c"Floor 2b Plan"),
+            (c"main LEVEL", c"Main Level Plan"),
+            (c"site_map plan", c"Site_map Plan"),
+            (c"  ", c"Floor Plan"),
+        ] {
+            assert_eq!(floor_title(name).as_c_str(), title);
+        }
+        // A long name is cut between characters.
+        let long = c_string("\u{e9}".repeat(200).replacen('\u{e9}', "x", 1).into_bytes());
+        let title = floor_title(&long);
+        let text = title.to_str().unwrap();
+        assert!(text.ends_with(" Plan") && text.len() == 244);
+    }
+
+    #[test]
+    fn labels_drop_partial_characters() {
+        let name = c"abc\u{e9}";
+        assert_eq!(
+            join_text(&[cut(name, 4), b" (copy)"]).as_c_str(),
+            c"abc (copy)"
+        );
+        assert_eq!(join_text(&[cut(name, 5), b"-1"]), c"abc\u{e9}-1".to_owned());
+    }
+
+    #[test]
+    fn exported_tables_match() {
+        // SAFETY: the tables are never written.
+        unsafe {
+            for i in 0..SCALES.len() {
+                let scale = scales[i];
+                assert_eq!(CStr::from_ptr(scale.name), SCALES[i].0);
+                assert_eq!(scale.divisor, SCALES[i].1);
             }
-            i += 1;
+            for i in 0..PAPERS.len() {
+                let size = paper[i];
+                assert_eq!(CStr::from_ptr(size.id), PAPERS[i].0);
+                assert_eq!((size.w, size.h), (PAPERS[i].1, PAPERS[i].2));
+            }
+        }
+    }
+
+    #[test]
+    fn frames() {
+        let layout = tree(r#"{"defaults":{"margin":9}}"#);
+        let frame = |sheet: &str| frame_of(layout.view(), tree(sheet).view());
+        let b = frame("{}");
+        assert_eq!((b.w, b.h, b.m, b.pad), (36.0, 24.0, 4.0, 0.3));
+        assert_eq!((b.right, b.bottom), (36.0 * 0.09, 0.0));
+        let b = frame(r#"{"paper":"letter","orientation":"portrait"}"#);
+        assert_eq!((b.w, b.h, b.pad), (8.5, 11.0, 0.2));
+        assert_eq!((b.right, b.bottom), (0.0, 11.0 * 0.115));
+    }
+
+    #[test]
+    fn plans_take_the_largest_scale_that_fits() {
+        let frame = frame_of(tree("{}").view(), tree("{}").view());
+        let mut item = tree(r#"{"showTitle":true}"#);
+        let drawn = area(0.0, 0.0, 480.0, 360.0);
+        position_plan(&mut item.edit(), frame, drawn, false, None);
+        assert!(item.view().is(c"scale", c"1/4"));
+        near(span(item.view()), v(10.6, 8.1));
+        position_plan(&mut item.edit(), frame, drawn, true, None);
+        assert!(item.view().is(c"scale", c"1:50"));
+        position_plan(
+            &mut item.edit(),
+            frame,
+            area(0.0, 0.0, 9e5, 9.0),
+            false,
+            None,
+        );
+        assert!(item.view().is(c"scale", c"1/16"));
+        position_plan(&mut item.edit(), frame, drawn, false, Some(8));
+        assert!(item.view().is(c"scale", c"1"));
+        near(
+            v(item.view().num(c"cx"), item.view().num(c"cy")),
+            v(240.0, 180.0),
+        );
+    }
+
+    #[test]
+    fn free_space_is_leftmost_then_highest() {
+        let page = area(0.0, 0.0, 10.0, 10.0);
+        let find = |taken: &[Bounds], size| {
+            vacant_position(page, &mut taken.to_vec(), size, 0.5).map(|p| (p.x, p.y))
+        };
+        assert_eq!(find(&[], v(10.0, 10.0)), Some((0.0, 0.0)));
+        let item = area(0.0, 0.0, 4.0, 4.0);
+        assert_eq!(find(&[item], v(3.0, 3.0)), Some((0.0, 4.5)));
+        assert_eq!(find(&[item], v(3.0, 6.0)), Some((4.5, 0.0)));
+        let right = area(5.0, 0.0, 5.0, 4.0);
+        assert_eq!(find(&[right, item], v(3.0, 6.0)), None);
+        assert_eq!(find(&[right, item], v(9.0, 5.0)), Some((0.0, 4.5)));
+    }
+
+    #[test]
+    fn hits_follow_the_drawn_shape() {
+        let hit = |source: &str, x, y| {
+            let o = tree(source);
+            let b = outline(o.view(), span(o.view()));
+            hits(o.view(), b, v(x, y), 0.05)
+        };
+        let circle = r#"{"kind":"circle","x":0,"y":0,"w":4,"h":2}"#;
+        assert!(hit(circle, 4.0, 1.0) && !hit(circle, 2.0, 1.0) && !hit(circle, 0.1, 0.1));
+        let solid = r##"{"kind":"rect","x":0,"y":0,"w":4,"h":2,"fill":"#fff"}"##;
+        assert!(hit(solid, 2.0, 1.0));
+        let hollow = r#"{"kind":"cloud","x":0,"y":0,"w":4,"h":2}"#;
+        assert!(hit(hollow, 0.0, 1.0) && !hit(hollow, 2.0, 1.0));
+        let dim = r#"{"kind":"dim","x":0,"y":5,"w":4,"h":0,"offset":1,"fontSize":36}"#;
+        assert!(hit(dim, 2.0, 4.04) && hit(dim, 0.0, 4.5) && !hit(dim, 2.0, 4.9));
+        assert!(!hit(r#"{"kind":"image","w":1,"h":1}"#, 2.0, 0.5));
+    }
+
+    #[test]
+    fn grips() {
+        let points = box_grips(area(1.0, 2.0, 4.0, 2.0));
+        near(points[2], v(5.0, 4.0));
+        near(points[4], v(3.0, 2.0));
+        near(points[7], v(1.0, 3.0));
+        let dim = tree(r#"{"kind":"dim","x":8,"y":9,"w":2,"h":0}"#);
+        near(line_grips(dim.view())[2], v(9.0, 8.625));
+    }
+
+    #[test]
+    fn resizing() {
+        let source = r#"{"kind":"rect","x":4,"y":4,"w":4,"h":2}"#;
+        let resize = |source: &str, handle, to, aspect| {
+            let old = tree(source);
+            let mut o = tree(source);
+            resize_item(&mut o.edit(), old.view(), handle, to, aspect);
+            o
+        };
+        let o = resize(source, 0, v(0.0, 2.0), true);
+        near(o.view().xy(), v(0.0, 2.0));
+        near(span(o.view()), v(8.0, 4.0));
+        let o = resize(source, 5, v(7.0, 8.0), false);
+        near(span(o.view()), v(3.0, 2.0));
+        // The opposite edge of a view keeps showing the same place.
+        let view = r#"{"kind":"elevation","scale":"1/4","x":0,"y":0,"w":4,"h":4,"cx":10,"cy":10}"#;
+        let o = resize(view, 2, v(6.0, 8.0), false);
+        near(
+            v(o.view().num(c"cx"), o.view().num(c"cy")),
+            v(10.0 + 48.0, 10.0 - 96.0),
+        );
+        let dim = r#"{"kind":"dim","x":0,"y":0,"w":4,"h":0}"#;
+        let o = resize(dim, 2, v(1.0, -2.0), false);
+        assert!(fabs(o.view().num(c"offset") - 2.0) < 1e-9);
+        let o = resize(r#"{"kind":"text","x":1,"w":2}"#, 7, v(9.0, 0.0), false);
+        assert_eq!((o.view().num(c"w"), o.view().num(c"x")), (0.25, 2.75));
+    }
+
+    #[test]
+    fn dimensions_use_the_nearest_view() {
+        let items = tree(
+            r#"[{"kind":"plan","scale":"1/4","x":0,"y":0,"w":5,"h":5},
+                {"kind":"elevation","scale":"1:20","x":4,"y":0,"w":5,"h":5},{"kind":"text"}]"#,
+        );
+        let scale = |source: &str| dimension_scale(items.view(), tree(source).view());
+        assert_eq!(scale(r#"{"x":1,"y":1,"w":1}"#), 48.0);
+        assert_eq!(scale(r#"{"x":4,"y":1,"w":1,"measure":"auto"}"#), 20.0);
+        assert_eq!(scale(r#"{"x":20,"y":20}"#), 1.0);
+        assert_eq!(scale(r#"{"x":1,"y":1,"measure":"page"}"#), 1.0);
+        assert_eq!(scale(r#"{"measure":"1/8"}"#), 96.0);
+    }
+
+    #[test]
+    fn cleaning_repairs_items_and_keeps_used_pictures() {
+        let mut layout = tree(
+            r#"{"defaults":{"paper":"a4","strip":"odd"},"sheets":[
+                {"id":"s","number":"X","items":[
+                    {"id":"a","kind":"image","imageId":"used"},
+                    {"id":"a","kind":"plan","x":9000},
+                    {"id":"b","kind":"view3d"},
+                    {"id":"c","kind":"unknown","imageId":"lost"},4]},
+                7,{"id":"t","paper":"a3"}],
+                "revisions":[{"id":"r","sheetId":"gone"},{"id":"q","sheetId":"t"}]}"#,
+        );
+        let facts = PlanFacts {
+            first_level: c"ground".to_owned(),
+            layer_set: c"all".to_owned(),
+            overview: area(0.0, 0.0, 300.0, 400.0),
+        };
+        let used = clean_layout(&mut layout.edit(), Some(&facts));
+        assert_eq!(used, HashSet::from([c"used".to_owned()]));
+
+        let layout = layout.view();
+        assert!(layout.field(c"defaults").is(c"strip", c"auto"));
+        assert_eq!(layout.field(c"sheets").count(), 2);
+        let first = layout.field(c"sheets").at(0);
+        let second = layout.field(c"sheets").at(1);
+        assert!(first.flag(c"customNumber") && first.is(c"number", c"X"));
+        assert!(first.is(c"paper", c"a4") && second.is(c"paper", c"a3"));
+        assert!(second.is(c"number", c"A-2") && second.is(c"name", c"Sheet"));
+        let items = first.field(c"items");
+        assert_eq!(items.count(), 3);
+        // The last of two equal IDs keeps it.
+        assert!(!items.at(0).is(c"id", c"a") && items.at(1).is(c"id", c"a"));
+        let floor = items.at(1);
+        assert!(floor.is(c"levelId", c"ground") && floor.is(c"layerSetId", c"all"));
+        assert!(floor.is(c"scale", c"1/4") && floor.num(c"x") == 5000.0);
+        let pose = items.at(2).field(c"pose");
+        assert_eq!(pose.field(c"target").num(c"z"), 200.0);
+        assert!(fabs(pose.field(c"position").num(c"y") - 347.0) < 1e-9);
+        let revisions = layout.field(c"revisions");
+        assert!(revisions.count() == 1 && revisions.at(0).is(c"id", c"q"));
+
+        let mut images = tree(r#"{"used":"data","other":"data","bad":1}"#);
+        remove_unused_pictures(&mut images.edit(), &used);
+        assert_eq!(images.view().count(), 1);
+    }
+
+    #[test]
+    fn sheets_move_and_renumber() {
+        let mut order = [0, 1, 2, 3, 4];
+        move_entry(&mut order, 1, 3);
+        assert_eq!(order, [0, 2, 3, 1, 4]);
+        move_entry(&mut order, 3, 1);
+        assert_eq!(order, [0, 1, 2, 3, 4]);
+
+        let mut layout = tree(
+            r#"{"sheets":[{"id":"a","number":"A-1"},{"id":"b","number":"A-2"},{"id":"c","number":"S-3"}],
+                "revisions":[{"sheetId":"a"},{"sheetId":"b"},{}]}"#,
+        );
+        // SAFETY: the layout is owned here, and no view is in use.
+        assert!(unsafe { exchange_sheet(layout.raw(), 2, 0) });
+        assert!(layout.view().field(c"sheets").at(0).is(c"number", c"S-1"));
+        assert!(remove_sheet(&mut layout.edit(), 1) && !remove_sheet(&mut layout.edit(), 2));
+        let sheets = layout.view().field(c"sheets");
+        assert!(sheets.count() == 2 && sheets.at(1).is(c"id", c"b"));
+        assert!(sheets.at(1).is(c"number", c"A-2"));
+        assert_eq!(layout.view().field(c"revisions").count(), 2);
+    }
+
+    #[test]
+    fn pictures_are_stored_once() {
+        let store = tree(r#"{"one":"AAA"}"#);
+        let mut added = tree(r#"{"two":"BBB"}"#);
+        let mut keep = |name, data, replacing| {
+            store_picture(store.view(), &mut added.edit(), name, data, replacing)
+        };
+        assert_eq!(keep(c"new", c"AAA", None), Some(c"one".to_owned()));
+        assert_eq!(keep(c"one", c"CCC", None), Some(c"pic-one-1".to_owned()));
+        assert_eq!(keep(c"one", c"DDD", None), Some(c"pic-one-2".to_owned()));
+        assert_eq!(keep(c"one", c"", None), None);
+        assert_eq!(added.view().count(), 3);
+
+        let items = tree(
+            r#"[{"kind":"image","imageId":"one"},{"kind":"view3d","imageId":"two"},
+                {"kind":"text","imageId":"missing"}]"#,
+        );
+        let copied = gather_pictures(added.view(), store.view(), items.view()).unwrap();
+        assert!(copied.view().is(c"one", c"AAA") && copied.view().is(c"two", c"BBB"));
+        let missing = tree(r#"[{"kind":"image","imageId":"missing"}]"#);
+        assert!(gather_pictures(added.view(), store.view(), missing.view()).is_none());
+    }
+
+    #[test]
+    fn unused_pictures_ignore_their_own_item() {
+        let layout = tree(
+            r#"{"master":[{"imageId":"a"}],"sheets":[{"items":[{"imageId":"a"},{"imageId":"b"}]}]}"#,
+        );
+        let item = |i| layout.view().field(c"sheets").at(0).field(c"items").at(i);
+        assert_eq!(unused_picture(layout.view(), item(0)), None);
+        assert_eq!(
+            unused_picture(layout.view(), item(1)),
+            Some(c"b".to_owned())
+        );
+    }
+
+    #[test]
+    fn tables_list_shown_pages_and_revisions() {
+        let layout = tree(
+            r#"{"sheets":[{"number":"A-1","name":"Plan"},{"number":"A-2","inTable":false}],
+                "revisions":[{"number":"1","by":"J"},{"number":"2","sheetId":"s"},
+                {"number":"3","sheetId":"t"}]}"#,
+        );
+        let table = build_table(layout.view(), c"s", false);
+        let rows = table.view().field(c"rows");
+        assert_eq!((rows.count(), rows.at(0).count()), (1, 3));
+        assert_eq!(rows.at(0).at(1).as_text(), c"Plan");
+        let table = build_table(layout.view(), c"s", true);
+        let rows = table.view().field(c"rows");
+        assert_eq!((rows.count(), rows.at(0).count()), (2, 4));
+        assert_eq!(rows.at(0).at(3).as_text(), c"J");
+        let columns = table.view().field(c"columns");
+        assert!(columns.at(3).is(c"align", c"center") && columns.at(1).is(c"align", c"left"));
+        assert_eq!(table.view().at(2).key(), Some(c"title"));
+    }
+
+    #[test]
+    fn printed_floors_come_first() {
+        let plan = tree(
+            r#"{"levels":[{"id":"f","kind":"foundation"},{"id":"1","kind":"floor"},
+                {"id":"2","kind":"floor"}],
+                "walls":[{"levelId":"f","kind":"foundation"},{"levelId":"2"}],
+                "slabs":[{"levelId":"1"}]}"#,
+        );
+        let ids = |plan: &OwnedTree| -> Vec<CString> {
+            let levels = printed_levels(plan.view());
+            levels.iter().map(|l| l.id().to_owned()).collect()
+        };
+        assert_eq!(ids(&plan), [c"2".to_owned(), c"f".to_owned()]);
+        let bare = tree(r#"{"levels":[{"id":"r"},{"id":"g","kind":"floor"}]}"#);
+        assert_eq!(ids(&bare), [c"g".to_owned()]);
+        let kind = |id| level_plan(plan.view(), id);
+        assert_eq!(kind(c"f"), LevelPlan::Foundation);
+        assert_eq!(kind(c"1"), LevelPlan::Floor);
+        assert_eq!(kind(c"2"), LevelPlan::Floor);
+        assert_eq!(kind(c"3"), LevelPlan::Empty);
+    }
+
+    #[test]
+    fn picture_cells_stay_on_the_page() {
+        let page = area(1.0, 1.0, 20.0, 12.0);
+        for n in 1..=4 {
+            let (corners, cell) = picture_cells(page, n);
+            assert_eq!(corners.len(), n);
+            assert!(fabs(cell.x - cell.y * 1.5) < 1e-9);
+            for p in corners {
+                let end = add(p, cell);
+                assert!(p.x >= 1.0 - 1e-9 && p.y >= 1.0 - 1e-9);
+                assert!(end.x <= 21.0 + 1e-9 && end.y <= 13.0 + 1e-9);
+            }
         }
     }
 }

@@ -1,4 +1,6 @@
 use crate::*;
+use core::cmp::Ordering;
+use core::ffi::CStr;
 unsafe fn mep(group: *mut i8) -> *mut Json {
     return get(get(app.lib.data, c"mep".as_ptr().cast_mut()), group);
 }
@@ -684,105 +686,78 @@ fn run_height_for(p: PlanRef<'_>, o: PlanRef<'_>) -> f64 {
     0.0
 }
 
-unsafe fn run_path(p: *mut Json, o: *mut Json, path: *mut *mut V3) -> i32 {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let l: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(o, c"levelId".as_ptr().cast_mut()),
-    );
-    (*path) = null_mut::<V3>();
-    if l.is_null() || count(pts) < 2 {
-        return 0;
-    }
-    let base: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let mut y: f64 = base + run_height(p, o);
-    let slope: f64 =
-        if (is(o, c"kind".as_ptr().cast_mut(), c"drain".as_ptr().cast_mut()) as i32) != 0 {
-            (fmax(0.0f64, number(o, c"slope".as_ptr().cast_mut(), 0.0f64)) / 12.0f64)
-        } else {
-            0.0f64
-        };
-    let out: *mut V3 = (resize(
-        null_mut::<c_void>(),
-        (((count(pts) as usize) + 2usize) * size_of::<V3>()),
-    ) as *mut V3);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = -1i32;
-        'cycle1: while i <= count(pts) {
-            {
-                let q: V = xy(at(
-                    pts,
-                    if i < 0 {
-                        0
-                    } else {
-                        (if i >= count(pts) { (count(pts) - 1) } else { i })
-                    },
-                ));
-                let mut z: f64 = 0.0;
-                if i < 0 {
-                    z = base + number(o, c"riseStart".as_ptr().cast_mut(), f32::NAN as f64);
-                } else if i >= count(pts) {
-                    z = base + number(o, c"riseEnd".as_ptr().cast_mut(), f32::NAN as f64);
-                } else {
-                    if i != 0 {
-                        y -= dist(xy(at(pts, i - 1)), q) * slope;
-                    }
-                    z = y;
-                }
-                if !(fpclassify(2, 1, -1i32, -2i32, 0, z as f64) <= 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let b: V3 = V3 {
-                    x: q.x,
-                    y: z,
-                    z: q.y,
-                };
-                if n != 0 {
-                    let delta: V3 = plus(b, times(*out.offset((n - 1) as isize), -1i32 as f64));
-                    if dot3(delta, delta) < 0.0001f64 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                }
-                (*out.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = b;
-            }
-            i += 1;
+/// The 3D centerline of a run: its plan points at the run height, falling
+/// along a drain, with a riser at each end that has one. A point within a
+/// hundredth of an inch of the one before it is left out.
+fn rise_path(plan: &[V], mut y: f64, slope: f64, start: f64, end: f64) -> Vec<V3> {
+    let mut out: Vec<V3> = Vec::with_capacity(plan.len() + 2);
+    let (Some(&first), Some(&last)) = (plan.first(), plan.last()) else {
+        return out;
+    };
+    let mut place = |q: V, z: f64| {
+        if !z.is_finite() {
+            return;
         }
+        let b = V3 {
+            x: q.x,
+            y: z,
+            z: q.y,
+        };
+        if let Some(&prior) = out.last() {
+            let delta = plus(b, times(prior, -1.0));
+            if dot3(delta, delta) < 0.0001 {
+                return;
+            }
+        }
+        out.push(b);
+    };
+    place(first, start);
+    for (i, &q) in plan.iter().enumerate() {
+        if i != 0 {
+            y -= dist(plan[i - 1], q) * slope;
+        }
+        place(q, y);
     }
-    (*path) = out;
-    return n;
+    place(last, end);
+    out
+}
+
+fn run_path(p: PlanRef<'_>, o: PlanRef<'_>) -> Vec<V3> {
+    let pts = o.field(c"pts");
+    let l = p.field(c"levels").find_id(o.text(c"levelId"));
+    if l.is_null() || pts.count() < 2 {
+        return Vec::new();
+    }
+    let base = l.num(c"elevation");
+    let slope = if o.is(c"kind", c"drain") {
+        fmax(0.0, o.number(c"slope", 0.0)) / 12.0
+    } else {
+        0.0
+    };
+    let plan: Vec<V> = (0..pts.count()).map(|i| pts.at(i).xy()).collect();
+    rise_path(
+        &plan,
+        base + run_height_for(p, o),
+        slope,
+        base + o.number(c"riseStart", f64::NAN),
+        base + o.number(c"riseEnd", f64::NAN),
+    )
+}
+
+fn path_length(path: &[V3]) -> f64 {
+    let mut total = 0.0;
+    for leg in path.windows(2) {
+        let d = plus(leg[1], times(leg[0], -1.0));
+        total += sqrt(dot3(d, d));
+    }
+    total
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn run_length(p: *mut Json, o: *mut Json) -> f64 {
-    let mut path: *mut V3 = null_mut::<V3>();
-    let n: i32 = run_path(p, o, &raw mut path);
-    let mut total: f64 = 0.0f64;
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                let d: V3 = plus(
-                    *path.offset(i as isize),
-                    times(*path.offset((i - 1) as isize), -1i32 as f64),
-                );
-                total += sqrt(dot3(d, d));
-            }
-            i += 1;
-        }
-    }
-    free(path as *mut c_void);
-    return total;
+    // SAFETY: the caller passes live or null trees and does not edit them
+    // during the call.
+    path_length(&run_path(PlanRef::from_raw(p), PlanRef::from_raw(o)))
 }
 
 #[no_mangle]
@@ -805,239 +780,190 @@ fn run_elbows_for(o: PlanRef<'_>) -> i32 {
     n
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct RunTip {
-    pub i: i32,
-    pub bit: i32,
-    pub level: *mut i8,
-    pub system: *mut i8,
-    pub q: V,
-    pub coordinate: f64,
-}
-unsafe extern "C" fn compare_tip(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = (*(a as *mut RunTip)).coordinate;
-    let y: f64 = (*(b as *mut RunTip)).coordinate;
-    return (((x > y) as i32) - ((x < y) as i32));
+/// An open end of a run, which may land on another run as a tee.
+#[derive(Copy, Clone)]
+struct RunTip<'a> {
+    i: usize,
+    bit: u8,
+    level: &'a CStr,
+    system: &'a CStr,
+    q: V,
+    coordinate: f64,
 }
 
-unsafe fn first_tip(a: *mut RunTip, mut n: i32, value: f64) -> i32 {
-    let mut lo: i32 = 0;
+/// The plan shape of one run, read once so the search needs no plan access.
+struct RunLine<'a> {
+    level: &'a CStr,
+    system: &'a CStr,
+    pts: Vec<V>,
+    /// Whether the start and the end have no riser.
+    open: [bool; 2],
+    /// Tees on this run are counted for the caller.
+    host: bool,
+}
+
+/// The C comparison `(x > y) - (x < y)`. A NaN is equal to every number.
+fn number_order(x: f64, y: f64) -> Ordering {
+    if x > y {
+        Ordering::Greater
+    } else if x < y {
+        Ordering::Less
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// The first tip at or after `value`. The same bisection as before, so the
+/// result is unchanged even when a NaN coordinate breaks the order.
+fn first_tip(tips: &[RunTip<'_>], value: f64) -> usize {
+    let mut lo = 0;
+    let mut n = tips.len();
     while lo < n {
-        let mid: i32 = lo + (n - lo) / 2;
-        if ((*a.offset(mid as isize)).coordinate < value) {
+        let mid = lo + (n - lo) / 2;
+        if tips[mid].coordinate < value {
             lo = mid + 1;
         } else {
             n = mid;
         }
     }
-    return lo;
+    lo
 }
 
 // Bit 0 marks a tee at the start and bit 1 at the end. Scan the narrower axis
 // of each main segment so drawing a network does not compare every pair of runs.
 
-unsafe fn junctions(p: *mut Json, level: *mut i8, host0: *mut Json, tees: *mut i32) -> *mut u8 {
-    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let size: i32 = count(runs);
-    let mut n: i32 = 0;
-    let mask: *mut u8 = (resize(null_mut::<c_void>(), size as usize) as *mut u8);
-    memset(mask as *mut c_void, 0, size as usize);
-    if size < 2 {
-        return mask;
+/// One mask per run, and the number of tees on host runs. `None` is a run
+/// that takes no part, such as one on another level.
+fn tee_mask(lines: &[Option<RunLine<'_>>]) -> (Vec<u8>, i32) {
+    let mut mask = vec![0u8; lines.len()];
+    let mut tees = 0;
+    if lines.len() < 2 {
+        return (mask, tees);
     }
-    let tips: *mut RunTip = (resize(
-        null_mut::<c_void>(),
-        ((size as usize) * 2usize * size_of::<RunTip>()),
-    ) as *mut RunTip);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(runs) {
-            {
-                let o: *mut Json = at(runs, i);
-                let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                if count(pts) < 2
-                    || (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                {
+    let mut tips: Vec<RunTip<'_>> = Vec::with_capacity(lines.len() * 2);
+    for (i, line) in lines.iter().enumerate() {
+        let Some(line) = line else { continue };
+        for k in 0..2 {
+            if line.open[k] {
+                tips.push(RunTip {
+                    i,
+                    bit: 1 << k,
+                    level: line.level,
+                    system: line.system,
+                    q: line.pts[if k != 0 { line.pts.len() - 1 } else { 0 }],
+                    coordinate: 0.0,
+                });
+            }
+        }
+    }
+    for upright in [false, true] {
+        if tips.is_empty() {
+            break;
+        }
+        for tip in &mut tips {
+            tip.coordinate = if upright { tip.q.y } else { tip.q.x };
+        }
+        crt_sort(&mut tips, |a, b| number_order(a.coordinate, b.coordinate));
+        for (i, line) in lines.iter().enumerate() {
+            let Some(line) = line else { continue };
+            let start = line.pts[0];
+            let end = line.pts[line.pts.len() - 1];
+            for leg in line.pts.windows(2) {
+                let (a, b) = (leg[0], leg[1]);
+                if (fabs(a.x - b.x) > fabs(a.y - b.y)) != upright {
+                    continue;
+                }
+                let x = if upright { a.y } else { a.x };
+                let y = if upright { b.y } else { b.x };
+                let mut k = first_tip(&tips, fmin(x, y) - 0.5);
+                while k < tips.len() && tips[k].coordinate <= fmax(x, y) + 0.5 {
+                    let t = tips[k];
+                    k += 1;
+                    if i == t.i
+                        || (mask[t.i] & t.bit) != 0
+                        || line.system != t.system
+                        || line.level != t.level
                     {
-                        i += 1;
-                        continue 'cycle1;
+                        continue;
                     }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < 2 {
-                        {
-                            if !get(
-                                o,
-                                if k != 0 {
-                                    c"riseEnd".as_ptr().cast_mut()
-                                } else {
-                                    c"riseStart".as_ptr().cast_mut()
-                                },
-                            )
-                            .is_null()
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            (*tips.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = RunTip {
-                                i: i,
-                                bit: 1 << k,
-                                level: text(o, c"levelId".as_ptr().cast_mut()),
-                                system: text(run_info(o), c"system".as_ptr().cast_mut()),
-                                q: xy(at(pts, if k != 0 { (count(pts) - 1) } else { 0 })),
-                                ..Default::default()
-                            };
+                    if dist(t.q, start) > 0.5
+                        && dist(t.q, end) > 0.5
+                        && dist(t.q, closest(t.q, a, b)) <= 0.5
+                    {
+                        mask[t.i] |= t.bit;
+                        if line.host {
+                            tees += 1;
                         }
-                        k += 1;
                     }
                 }
             }
-            i += 1;
         }
     }
-    {
-        let mut axis0: i32 = 0;
-        while axis0 < 2 && n != 0 {
-            {
-                {
-                    let mut k: i32 = 0;
-                    while k < n {
-                        (*tips.offset(k as isize)).coordinate = if axis0 != 0 {
-                            (*tips.offset(k as isize)).q.y
-                        } else {
-                            (*tips.offset(k as isize)).q.x
-                        };
-                        k += 1;
-                    }
-                }
-                qsort(
-                    tips as *mut c_void,
-                    n as usize,
-                    size_of::<RunTip>(),
-                    compare_tip as *mut c_void,
-                );
-                {
-                    let mut i: i32 = 0;
-                    'cycle5: while i < count(runs) {
-                        {
-                            let o: *mut Json = at(runs, i);
-                            let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                            if count(pts) < 2
-                                || (!level.is_null()
-                                    && !is(o, c"levelId".as_ptr().cast_mut(), level))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let system: *mut i8 = text(run_info(o), c"system".as_ptr().cast_mut());
-                            let start: V = xy(at(pts, 0));
-                            let end: V = xy(at(pts, count(pts) - 1));
-                            {
-                                let mut j: i32 = 1;
-                                'cycle6: while j < count(pts) {
-                                    {
-                                        let a: V = xy(at(pts, j - 1));
-                                        let b: V = xy(at(pts, j));
-                                        if ((fabs(a.x - b.x) > fabs(a.y - b.y)) as i32) != axis0 {
-                                            {
-                                                j += 1;
-                                                continue 'cycle6;
-                                            }
-                                        }
-                                        let x: f64 = if axis0 != 0 { a.y } else { a.x };
-                                        let y: f64 = if axis0 != 0 { b.y } else { b.x };
-                                        {
-                                            let mut k: i32 =
-                                                first_tip(tips, n, fmin(x, y) - 0.5f64);
-                                            'cycle7: while (k < n
-                                                && (*tips.offset(k as isize)).coordinate
-                                                    <= fmax(x, y) + 0.5f64)
-                                            {
-                                                {
-                                                    let t: RunTip = *tips.offset(k as isize);
-                                                    if i == t.i
-                                                        || ((*mask.offset(t.i as isize) as i32)
-                                                            & t.bit)
-                                                            != 0
-                                                        || !(strcmp(system, t.system) == 0)
-                                                        || !is(
-                                                            o,
-                                                            c"levelId".as_ptr().cast_mut(),
-                                                            t.level,
-                                                        )
-                                                    {
-                                                        {
-                                                            k += 1;
-                                                            continue 'cycle7;
-                                                        }
-                                                    }
-                                                    if dist(t.q, start) > 0.5f64
-                                                        && dist(t.q, end) > 0.5f64
-                                                        && dist(t.q, closest(t.q, a, b)) <= 0.5f64
-                                                    {
-                                                        {
-                                                            let place = mask.offset(t.i as isize);
-                                                            *place = ((*place as i32)
-                                                                | ((t.bit as u8) as i32))
-                                                                as u8;
-                                                            *place
-                                                        };
-                                                        if o == host0 && !tees.is_null() {
-                                                            *tees += 1;
-                                                        }
-                                                    }
-                                                }
-                                                k += 1;
-                                            }
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            axis0 += 1;
-        }
-    }
-    free(tips as *mut c_void);
-    return mask;
+    (mask, tees)
 }
 
+/// The tee mask of every run, and the tees on `host0` when it is given.
+///
+/// # Safety
+/// `p` must be a live plan or null, `level` a C string or null, and the
+/// catalog loaded. `host0` is only compared, never read.
+unsafe fn junctions(p: *mut Json, level: *mut i8, host0: *mut Json) -> (Vec<u8>, i32) {
+    let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
+    let size = usize::try_from(count(runs)).unwrap_or(0);
+    if size < 2 {
+        return (vec![0u8; size], 0);
+    }
+    let mut lines: Vec<Option<RunLine<'_>>> = Vec::with_capacity(size);
+    for i in 0..size as i32 {
+        let o: *mut Json = at(runs, i);
+        // SAFETY: the plan and the catalog are not edited during this call,
+        // so the texts borrowed here outlive `lines`.
+        let run = PlanRef::from_raw(o);
+        let pts = run.field(c"pts");
+        if pts.count() < 2 || (!level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level)) {
+            lines.push(None);
+            continue;
+        }
+        lines.push(Some(RunLine {
+            level: run.text(c"levelId"),
+            system: PlanRef::from_raw(run_info(o)).text(c"system"),
+            pts: (0..pts.count()).map(|j| pts.at(j).xy()).collect(),
+            open: [
+                run.field(c"riseStart").is_null(),
+                run.field(c"riseEnd").is_null(),
+            ],
+            host: o == host0,
+        }));
+    }
+    tee_mask(&lines)
+}
+
+/// The caller releases the mask with `free`. It has one byte per run.
 #[no_mangle]
 pub unsafe extern "C" fn run_junctions(p: *mut Json, level: *mut i8) -> *mut u8 {
-    return junctions(p, level, null_mut::<Json>(), null_mut::<i32>());
+    let (mask, _) = junctions(p, level, null_mut::<Json>());
+    let out: *mut u8 = resize(null_mut::<c_void>(), mask.len()) as *mut u8;
+    if !out.is_null() && !mask.is_empty() {
+        // SAFETY: `out` is a fresh block of `mask.len()` bytes.
+        core::ptr::copy_nonoverlapping(mask.as_ptr(), out, mask.len());
+    }
+    out
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn run_tees(p: *mut Json, o: *mut Json) -> i32 {
     let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-    let mask: *mut u8 = run_junctions(p, text(o, c"levelId".as_ptr().cast_mut()));
-    let mut result: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(runs) {
-            if at(runs, i) == o {
-                result = tee_count(*mask.offset(i as isize));
-                break 'cycle1;
-            }
-            i += 1;
+    let (mask, _) = junctions(
+        p,
+        text(o, c"levelId".as_ptr().cast_mut()),
+        null_mut::<Json>(),
+    );
+    for (i, &bits) in mask.iter().enumerate() {
+        if at(runs, i as i32) == o {
+            return tee_count(bits);
         }
     }
-    free(mask as *mut c_void);
-    return result;
+    0
 }
 
 unsafe fn rectangular_leg(s: *mut Scene, a: V3, b: V3, side: V3, w: f64, h: f64, rgb: u32) {
@@ -1081,17 +1007,16 @@ unsafe fn rectangular_leg(s: *mut Scene, a: V3, b: V3, side: V3, w: f64, h: f64,
     }
 }
 
-unsafe fn run_direction(path: *mut V3, i: i32) -> V3 {
-    return normalized(plus(
-        *path.offset((i + 1) as isize),
-        times(*path.offset(i as isize), -1i32 as f64),
-    ));
+/// The direction of leg `i`, which needs a point after it.
+fn run_direction(path: &[V3], i: usize) -> V3 {
+    normalized(plus(path[i + 1], times(path[i], -1.0)))
 }
 
-unsafe fn duct_legs(s: *mut Scene, path: *mut V3, n: i32, w: f64, h: f64, rgb: u32) {
+unsafe fn duct_legs(s: *mut Scene, path: &[V3], w: f64, h: f64, rgb: u32) {
+    let n = path.len();
     {
-        let mut i: i32 = 0;
-        while i < n - 1 {
+        let mut i: usize = 0;
+        while i + 1 < n {
             {
                 let d: V3 = run_direction(path, i);
                 let prior: V3 = if i != 0 {
@@ -1141,15 +1066,15 @@ unsafe fn duct_legs(s: *mut Scene, path: *mut V3, n: i32, w: f64, h: f64, rgb: u
                     (w / 2.0f64)
                 };
                 let a: V3 = if i != 0 {
-                    plus(*path.offset(i as isize), times(d, -before))
+                    plus(path[i], times(d, -before))
                 } else {
-                    (*path.offset(i as isize))
+                    path[i]
                 };
-                let b: V3 = (if i + 2 < n {
-                    plus(*path.offset((i + 1) as isize), times(d, after))
+                let b: V3 = if i + 2 < n {
+                    plus(path[i + 1], times(d, after))
                 } else {
-                    (*path.offset((i + 1) as isize))
-                });
+                    path[i + 1]
+                };
                 rectangular_leg(s, a, b, side, w, h, rgb);
             }
             i += 1;
@@ -1228,19 +1153,20 @@ unsafe fn run_fitting(s: *mut Scene, center: V3, r: f64, sides: i32, rgb: u32) {
     }
 }
 
-unsafe fn round_legs(s: *mut Scene, path: *mut V3, n: i32, radius: f64, duct: bool, rgb: u32) {
+unsafe fn round_legs(s: *mut Scene, path: &[V3], radius: f64, duct: bool, rgb: u32) {
+    let n = path.len();
     let sides: i32 = if (duct as i32) != 0 {
         16
     } else {
         (if radius > 1.0f64 { 12 } else { 10 })
     };
     {
-        let mut i: i32 = 1;
+        let mut i: usize = 1;
         while i < n {
             {
                 let axis: V3 = run_direction(path, i - 1);
-                let a: V3 = *path.offset((i - 1) as isize);
-                let b: V3 = *path.offset(i as isize);
+                let a: V3 = path[i - 1];
+                let b: V3 = path[i];
                 let u: V3 = normalized(normal3(
                     axis,
                     if fabs(axis.y) < 0.8f64 {
@@ -1287,14 +1213,14 @@ unsafe fn round_legs(s: *mut Scene, path: *mut V3, n: i32, radius: f64, duct: bo
         }
     }
     {
-        let mut i: i32 = 0;
+        let mut i: usize = 0;
         while i < n {
             {
                 let end: bool = i == 0 || i + 1 == n;
                 if !duct || !end {
                     run_fitting(
                         s,
-                        *path.offset(i as isize),
+                        path[i],
                         if (duct as i32) != 0 || (end as i32) != 0 {
                             radius
                         } else {
@@ -1312,9 +1238,11 @@ unsafe fn round_legs(s: *mut Scene, path: *mut V3, n: i32, radius: f64, duct: bo
 
 #[no_mangle]
 pub unsafe extern "C" fn run_model(s: *mut Scene, o: *mut Json, overlay: bool) {
-    let mut path: *mut V3 = null_mut::<V3>();
-    let n: i32 = run_path((*s).plan, o, &raw mut path);
-    if n >= 2 {
+    // SAFETY: the scene plan and the run are live and are not edited while
+    // the model is built.
+    let path: Vec<V3> = run_path(PlanRef::from_raw((*s).plan), PlanRef::from_raw(o));
+    let path: &[V3] = &path;
+    if path.len() >= 2 {
         let duct: bool = air(o);
         let slot: *mut i8 = if (duct as i32) != 0 {
             c"duct".as_ptr().cast_mut()
@@ -1342,7 +1270,6 @@ pub unsafe extern "C" fn run_model(s: *mut Scene, o: *mut Json, overlay: bool) {
             duct_legs(
                 s,
                 path,
-                n,
                 w,
                 number(o, c"ductHeight".as_ptr().cast_mut(), 8.0f64),
                 rgb,
@@ -1354,12 +1281,11 @@ pub unsafe extern "C" fn run_model(s: *mut Scene, o: *mut Json, overlay: bool) {
                 (w * 0.5f64)
             };
             if (overlay as i32) != 0 && !duct {
-                round_legs(s, path, n, r + 0.6f64, false, rgb | 134217728u32);
+                round_legs(s, path, r + 0.6f64, false, rgb | 134217728u32);
             }
-            round_legs(s, path, n, r, duct, rgb);
+            round_legs(s, path, r, duct, rgb);
         }
     }
-    free(path as *mut c_void);
 }
 
 /* Pipe and duct tools use the same sketch editor as open trim paths. */
@@ -2488,13 +2414,7 @@ unsafe fn run_summary(
         );
     }
     let elbows: i32 = run_elbows(r);
-    let mut tees: i32 = 0;
-    free(junctions(
-        plan(),
-        text(r, c"levelId".as_ptr().cast_mut()),
-        r,
-        &raw mut tees,
-    ) as *mut c_void);
+    let (_, tees) = junctions(plan(), text(r, c"levelId".as_ptr().cast_mut()), r);
     snprintf(
         fit,
         80usize,
@@ -3094,33 +3014,26 @@ unsafe fn edit_defaults() {
     default_settings(&raw mut key as *mut i8);
 }
 
-#[repr(C)]
+/// The schedule columns that tell one kind of run from another. The texts
+/// are borrowed from the plan and the catalog.
 #[derive(Copy, Clone)]
-struct RunGroup {
-    pub level: *mut i8,
-    pub type_: *mut i8,
-    pub mat: *mut i8,
-    pub width: f64,
-    pub height: f64,
-    pub index: i32,
+struct RunGroup<'a> {
+    level: &'a CStr,
+    type_: &'a CStr,
+    mat: &'a CStr,
+    width: f64,
+    height: f64,
+    index: i32,
 }
-unsafe extern "C" fn compare_runs(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut RunGroup = a as *mut RunGroup;
-    let y: *mut RunGroup = b as *mut RunGroup;
-    let mut c: i32 = strcmp((*x).level, (*y).level);
-    if c == 0 {
-        c = strcmp((*x).type_, (*y).type_);
-    }
-    if c == 0 {
-        c = strcmp((*x).mat, (*y).mat);
-    }
-    if c == 0 {
-        c = ((((*x).width > (*y).width) as i32) - (((*x).width < (*y).width) as i32));
-    }
-    if c == 0 {
-        c = ((((*x).height > (*y).height) as i32) - (((*x).height < (*y).height) as i32));
-    }
-    return c;
+
+/// Byte order of the texts, as `strcmp`, then the sizes.
+fn compare_runs(x: &RunGroup<'_>, y: &RunGroup<'_>) -> Ordering {
+    x.level
+        .cmp(y.level)
+        .then_with(|| x.type_.cmp(y.type_))
+        .then_with(|| x.mat.cmp(y.mat))
+        .then_with(|| number_order(x.width, y.width))
+        .then_with(|| number_order(x.height, y.height))
 }
 
 #[no_mangle]
@@ -3147,136 +3060,102 @@ pub unsafe extern "C" fn mep_schedule(p: *mut Json, level: *mut i8, hvac: bool) 
     );
     let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
     let rows: *mut Json = get(t, c"rows".as_ptr().cast_mut());
-    let groups: *mut RunGroup = (resize(
-        null_mut::<c_void>(),
-        ((count(runs) as usize) * size_of::<RunGroup>()),
-    ) as *mut RunGroup);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(runs) {
-            {
-                let r: *mut Json = at(runs, i);
-                if (!level.is_null() && !is(r, c"levelId".as_ptr().cast_mut(), level))
-                    || (air(r) as i32) != (hvac as i32)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*groups.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = RunGroup {
-                    level: text(r, c"levelId".as_ptr().cast_mut()),
-                    type_: text(run_info(r), c"label".as_ptr().cast_mut()),
-                    mat: text(run_material(r), c"label".as_ptr().cast_mut()),
-                    width: if (rectangular(r) as i32) != 0 {
-                        run_width(r)
-                    } else {
-                        num(r, c"size".as_ptr().cast_mut())
-                    },
-                    height: if (rectangular(r) as i32) != 0 {
-                        num(r, c"ductHeight".as_ptr().cast_mut())
-                    } else {
-                        0.0f64
-                    },
-                    index: i,
-                };
-            }
-            i += 1;
+    let mut groups: Vec<RunGroup<'_>> = Vec::new();
+    for i in 0..count(runs) {
+        let r: *mut Json = at(runs, i);
+        if (!level.is_null() && !is(r, c"levelId".as_ptr().cast_mut(), level)) || air(r) != hvac {
+            continue;
         }
+        // SAFETY: the plan and the catalog are only read until the table is
+        // complete, so these texts outlive `groups`.
+        groups.push(RunGroup {
+            level: PlanRef::from_raw(r).text(c"levelId"),
+            type_: PlanRef::from_raw(run_info(r)).text(c"label"),
+            mat: PlanRef::from_raw(run_material(r)).text(c"label"),
+            width: if rectangular(r) {
+                run_width(r)
+            } else {
+                num(r, c"size".as_ptr().cast_mut())
+            },
+            height: if rectangular(r) {
+                num(r, c"ductHeight".as_ptr().cast_mut())
+            } else {
+                0.0f64
+            },
+            index: i,
+        });
     }
-    qsort(
-        groups as *mut c_void,
-        n as usize,
-        size_of::<RunGroup>(),
-        compare_runs as *mut c_void,
-    );
-    let junction: *mut u8 = run_junctions(p, level);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            if count(rows) >= 8192 {
-                setbool(t, c"limited".as_ptr().cast_mut(), true);
-                break 'cycle2;
+    crt_sort(&mut groups, compare_runs);
+    let (junction, _) = junctions(p, level, null_mut::<Json>());
+    let n = groups.len();
+    let mut i = 0;
+    while i < n {
+        if count(rows) >= 8192 {
+            setbool(t, c"limited".as_ptr().cast_mut(), true);
+            break;
+        }
+        let g: RunGroup<'_> = groups[i];
+        let mut total: f64 = 0.0f64;
+        let mut elbows: i32 = 0;
+        let mut tees: i32 = 0;
+        let mut j = i;
+        loop {
+            let r: *mut Json = at(runs, groups[j].index);
+            total += run_length(p, r);
+            elbows += run_elbows(r);
+            tees += tee_count(junction[groups[j].index as usize]);
+            j += 1;
+            if !(j < n && compare_runs(&groups[j], &g) == Ordering::Equal) {
+                break;
             }
-            let mut g: RunGroup = *groups.offset(i as isize);
-            let mut total: f64 = 0.0f64;
-            let mut elbows: i32 = 0;
-            let mut tees: i32 = 0;
-            let mut j: i32 = i;
-            loop {
-                {
-                    let r: *mut Json = at(runs, (*groups.offset(j as isize)).index);
-                    total += run_length(p, r);
-                    elbows += run_elbows(r);
-                    tees +=
-                        tee_count(*junction.offset((*groups.offset(j as isize)).index as isize));
-                    j += 1;
-                }
-                if !(j < n
-                    && compare_runs(
-                        groups.offset(j as isize) as *mut c_void,
-                        &raw mut g as *mut c_void,
-                    ) == 0)
-                {
-                    break;
-                }
-            }
-            let mut size: [i8; 80] = [0; 80];
-            let mut length0: [i8; 64] = [0; 64];
-            let mut qty: [i8; 32] = [0; 32];
-            let mut bend: [i8; 32] = [0; 32];
-            let mut tee: [i8; 32] = [0; 32];
-            run_size(at(runs, g.index), units(p) >= MM, &raw mut size as *mut i8);
-            plan_length(&raw mut length0 as *mut i8, total, p);
-            snprintf(
-                &raw mut qty as *mut i8,
-                size_of::<[i8; 32]>(),
-                c"%d".as_ptr().cast_mut(),
-                j - i,
-            );
-            snprintf(
-                &raw mut bend as *mut i8,
-                size_of::<[i8; 32]>(),
-                c"%d".as_ptr().cast_mut(),
-                elbows,
-            );
-            snprintf(
-                &raw mut tee as *mut i8,
-                size_of::<[i8; 32]>(),
-                c"%d".as_ptr().cast_mut(),
-                tees,
-            );
-            let mut values: [*mut i8; 8] = [
-                text(
-                    find_id(get(p, c"levels".as_ptr().cast_mut()), g.level),
-                    c"name".as_ptr().cast_mut(),
+        }
+        let mut size: [i8; 80] = [0; 80];
+        let mut length0: [i8; 64] = [0; 64];
+        let mut qty: [i8; 32] = [0; 32];
+        let mut bend: [i8; 32] = [0; 32];
+        let mut tee: [i8; 32] = [0; 32];
+        run_size(at(runs, g.index), units(p) >= MM, &raw mut size as *mut i8);
+        plan_length(&raw mut length0 as *mut i8, total, p);
+        snprintf(
+            &raw mut qty as *mut i8,
+            size_of::<[i8; 32]>(),
+            c"%d".as_ptr().cast_mut(),
+            (j - i) as i32,
+        );
+        snprintf(
+            &raw mut bend as *mut i8,
+            size_of::<[i8; 32]>(),
+            c"%d".as_ptr().cast_mut(),
+            elbows,
+        );
+        snprintf(
+            &raw mut tee as *mut i8,
+            size_of::<[i8; 32]>(),
+            c"%d".as_ptr().cast_mut(),
+            tees,
+        );
+        let mut values: [*mut i8; 8] = [
+            text(
+                find_id(
+                    get(p, c"levels".as_ptr().cast_mut()),
+                    g.level.as_ptr().cast_mut(),
                 ),
-                g.type_,
-                g.mat,
-                &raw mut size as *mut i8,
-                &raw mut qty as *mut i8,
-                &raw mut length0 as *mut i8,
-                &raw mut bend as *mut i8,
-                &raw mut tee as *mut i8,
-            ];
-            let row: *mut Json = push(rows, node(ARRAY));
-            {
-                let mut k: i32 = 0;
-                while (k < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                    push(row, string_value(values[k as usize]));
-                    k += 1;
-                }
-            }
-            i = j;
+                c"name".as_ptr().cast_mut(),
+            ),
+            g.type_.as_ptr().cast_mut(),
+            g.mat.as_ptr().cast_mut(),
+            &raw mut size as *mut i8,
+            &raw mut qty as *mut i8,
+            &raw mut length0 as *mut i8,
+            &raw mut bend as *mut i8,
+            &raw mut tee as *mut i8,
+        ];
+        let row: *mut Json = push(rows, node(ARRAY));
+        for value in values {
+            push(row, string_value(value));
         }
+        i = j;
     }
-    free(junction as *mut c_void);
-    free(groups as *mut c_void);
     return t;
 }
 
@@ -3384,4 +3263,162 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
         }
     }
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    fn line(
+        system: &'static CStr,
+        pts: &[V],
+        open: [bool; 2],
+        host: bool,
+    ) -> Option<RunLine<'static>> {
+        Some(RunLine {
+            level: c"L1",
+            system,
+            pts: pts.to_vec(),
+            open,
+            host,
+        })
+    }
+
+    #[test]
+    fn path_keeps_the_run_height_and_measures_its_length() {
+        let plan = [v(0.0, 0.0), v(120.0, 0.0), v(120.0, 60.0)];
+        let flat = rise_path(&plan, 10.0, 0.0, f64::NAN, f64::NAN);
+        assert_eq!(flat.len(), 3);
+        assert!(flat.iter().all(|q| near(q.y, 10.0)));
+        assert!(near(flat[2].x, 120.0) && near(flat[2].z, 60.0));
+        assert!(near(path_length(&flat), 180.0));
+        assert!(rise_path(&[], 10.0, 0.0, 0.0, 0.0).is_empty());
+        let none = path_length(&[]);
+        assert!(none == 0.0 && none.is_sign_positive());
+    }
+
+    #[test]
+    fn path_adds_risers_and_falls_along_a_drain() {
+        let plan = [v(0.0, 0.0), v(120.0, 0.0), v(120.0, 60.0)];
+        let drain = rise_path(&plan, 10.0, 0.25 / 12.0, f64::NAN, 40.0);
+        assert_eq!(drain.len(), 4);
+        assert!(near(drain[0].y, 10.0) && near(drain[1].y, 7.5) && near(drain[2].y, 6.25));
+        assert!(near(drain[3].x, 120.0) && near(drain[3].y, 40.0) && near(drain[3].z, 60.0));
+        // A riser of no height and a repeated point add nothing.
+        assert_eq!(rise_path(&plan, 10.0, 0.0, 10.0, f64::INFINITY).len(), 3);
+        let repeated = [v(0.0, 0.0), v(0.0, 0.0), v(5.0, 0.0)];
+        assert_eq!(rise_path(&repeated, 0.0, 0.0, f64::NAN, f64::NAN).len(), 2);
+    }
+
+    #[test]
+    fn branch_end_on_a_main_run_is_a_tee() {
+        let main = [v(0.0, 0.0), v(100.0, 0.0)];
+        let branch = [v(50.0, 0.0), v(50.0, 40.0)];
+        let lines = [
+            line(c"cold", &main, [true, true], true),
+            line(c"cold", &branch, [true, true], false),
+            None,
+        ];
+        let (mask, tees) = tee_mask(&lines);
+        assert_eq!(mask, [0, 1, 0]);
+        assert_eq!(tees, 1);
+
+        // The far end of an upright main is found on the other axis.
+        let upright = [v(50.0, 40.0), v(50.0, 140.0), v(90.0, 140.0)];
+        let stub = [v(10.0, 90.0), v(50.0, 90.0)];
+        let lines = [
+            line(c"cold", &upright, [true, true], false),
+            line(c"cold", &stub, [true, true], true),
+        ];
+        let (mask, tees) = tee_mask(&lines);
+        assert_eq!(mask, [0, 2]);
+        assert_eq!(tees, 0);
+    }
+
+    #[test]
+    fn other_systems_risers_and_shared_ends_are_not_tees() {
+        let main = [v(0.0, 0.0), v(100.0, 0.0)];
+        let branch = [v(50.0, 0.0), v(50.0, 40.0)];
+        let other = [
+            line(c"cold", &main, [true, true], true),
+            line(c"hot", &branch, [true, true], false),
+        ];
+        assert_eq!(tee_mask(&other), (vec![0, 0], 0));
+        let riser = [
+            line(c"cold", &main, [true, true], true),
+            line(c"cold", &branch, [false, true], false),
+        ];
+        assert_eq!(tee_mask(&riser), (vec![0, 0], 0));
+        // Two runs that meet end to end form an elbow or a coupling.
+        let corner = [v(100.0, 0.0), v(100.0, 40.0)];
+        let joined = [
+            line(c"cold", &main, [true, true], true),
+            line(c"cold", &corner, [true, true], false),
+        ];
+        assert_eq!(tee_mask(&joined), (vec![0, 0], 0));
+        let alone = [line(c"cold", &main, [true, true], true)];
+        assert_eq!(tee_mask(&alone), (vec![0], 0));
+    }
+
+    #[test]
+    fn first_tip_bisects_by_coordinate() {
+        let tips: Vec<RunTip<'_>> = [1.0, 2.0, 2.0, 5.0]
+            .into_iter()
+            .map(|coordinate| RunTip {
+                i: 0,
+                bit: 1,
+                level: c"",
+                system: c"",
+                q: v(0.0, 0.0),
+                coordinate,
+            })
+            .collect();
+        assert_eq!(first_tip(&tips, 0.0), 0);
+        assert_eq!(first_tip(&tips, 2.0), 1);
+        assert_eq!(first_tip(&tips, 2.5), 3);
+        assert_eq!(first_tip(&tips, 9.0), 4);
+        assert_eq!(first_tip(&[], 1.0), 0);
+    }
+
+    #[test]
+    fn schedule_groups_sort_like_strcmp_then_size() {
+        let group = |level, type_, mat, width, height, index| RunGroup {
+            level,
+            type_,
+            mat,
+            width,
+            height,
+            index,
+        };
+        let mut groups = vec![
+            group(c"L2", c"Cold", c"PEX", 0.75, 0.0, 0),
+            group(c"L1", c"Hot", c"PEX", 0.75, 0.0, 1),
+            group(c"L1", c"Cold", c"PEX", 1.0, 0.0, 2),
+            group(c"L1", c"Cold", c"PEX", 0.75, 0.0, 3),
+            group(c"L1", c"Cold", c"Copper", 2.0, 0.0, 4),
+            group(c"L1", c"Cold", c"PEX", 0.75, 0.0, 5),
+            group(c"L1", c"Duct", c"Steel", 12.0, 10.0, 6),
+            group(c"L1", c"Duct", c"Steel", 12.0, 8.0, 7),
+        ];
+        crt_sort(&mut groups, compare_runs);
+        let order: Vec<i32> = groups.iter().map(|g| g.index).collect();
+        assert_eq!(&order[..1], [4]);
+        assert_eq!(&order[3..], [2, 7, 6, 1, 0]);
+        let mut pair = [order[1], order[2]];
+        pair.sort();
+        assert_eq!(pair, [3, 5]);
+        assert_eq!(compare_runs(&groups[1], &groups[2]), Ordering::Equal);
+        // Bytes compare unsigned, and a prefix sorts first.
+        let accent = group(c"\xc3\xa9", c"", c"", 0.0, 0.0, 0);
+        let plain = group(c"z", c"", c"", 0.0, 0.0, 0);
+        let longer = group(c"zz", c"", c"", 0.0, 0.0, 0);
+        assert_eq!(compare_runs(&accent, &plain), Ordering::Greater);
+        assert_eq!(compare_runs(&plain, &longer), Ordering::Less);
+        let odd = group(c"z", c"", c"", f64::NAN, 0.0, 0);
+        assert_eq!(compare_runs(&odd, &plain), Ordering::Equal);
+    }
 }

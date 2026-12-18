@@ -1,2713 +1,2072 @@
+//! Rows behind every schedule. Builders read the plan through borrowed views
+//! and write to an owned list, so a partial row can never outlive its source.
+//!
+//! Raw nodes remain only where other native modules need them. `PlanItem`
+//! keeps a node beside its view, `ScheduleTree` owns a result, and `Source`
+//! wraps each native lookup with the reason it is sound.
+
 use crate::*;
+use std::cmp::Ordering;
+use std::ffi::{CStr, CString};
+use std::ops::Deref;
+
+const ROW_LIMIT: i32 = 8192;
+const TEXT_LIMIT: usize = 4096;
+const LABEL_LIMIT: usize = 2048;
+
+/// A plan node with its original pointer, for native helpers that take one.
+#[derive(Clone, Copy)]
+pub(crate) struct PlanItem<'a> {
+    raw: *mut Json,
+    view: PlanRef<'a>,
+}
+
+impl<'a> PlanItem<'a> {
+    /// # Safety
+    /// As for `PlanRef::from_raw`: null, or a live tree left unchanged for `'a`.
+    pub(crate) unsafe fn from_raw(raw: *mut Json) -> Self {
+        Self {
+            raw,
+            view: unsafe { PlanRef::from_raw(raw) },
+        }
+    }
+
+    /// A missing node, with no fields or children.
+    pub(crate) fn none() -> Self {
+        // SAFETY: an empty view borrows nothing.
+        unsafe { Self::from_raw(null_mut()) }
+    }
+
+    pub(crate) fn raw(self) -> *mut Json {
+        self.raw
+    }
+
+    pub(crate) fn view(self) -> PlanRef<'a> {
+        self.view
+    }
+
+    pub(crate) fn item(self, name: &CStr) -> Self {
+        // SAFETY: a field belongs to this borrowed tree.
+        unsafe { Self::from_raw(get(self.raw, name.as_ptr().cast_mut())) }
+    }
+
+    pub(crate) fn child(self, index: i32) -> Self {
+        // SAFETY: `at` checks the index, and a child belongs to this tree.
+        unsafe { Self::from_raw(at(self.raw, index)) }
+    }
+
+    pub(crate) fn items(self) -> impl Iterator<Item = Self> {
+        (0..self.view.count()).map(move |i| self.child(i))
+    }
+
+    /// The stored number of any node. Text and lists hold zero.
+    pub(crate) fn stored_number(self) -> f64 {
+        // SAFETY: the pointer is null or a live node, as promised on creation.
+        unsafe { self.raw.as_ref() }.map_or(0.0, |j| j.number)
+    }
+
+    pub(crate) fn duplicate(self) -> ScheduleTree {
+        // SAFETY: copying only reads the source and returns a separate tree.
+        unsafe { ScheduleTree::from_raw(copy(self.raw)) }
+    }
+
+    pub(crate) fn stamp(self, seed: u64) -> u64 {
+        // SAFETY: hashing only reads this live tree, or accepts null.
+        unsafe { json_stamp(seed, self.raw) }
+    }
+}
+
+impl<'a> Deref for PlanItem<'a> {
+    type Target = PlanRef<'a>;
+
+    fn deref(&self) -> &PlanRef<'a> {
+        &self.view
+    }
+}
+
+/// The only owner of a tree being built, released on every early return.
+pub(crate) struct ScheduleTree(*mut Json);
+
+impl ScheduleTree {
+    pub(crate) fn new(kind: i32) -> Self {
+        Self(node(kind))
+    }
+
+    /// # Safety
+    /// The caller gives up its only reference to this tree, or passes null.
+    pub(crate) unsafe fn from_raw(raw: *mut Json) -> Self {
+        Self(raw)
+    }
+
+    pub(crate) fn into_raw(self) -> *mut Json {
+        std::mem::ManuallyDrop::new(self).0
+    }
+
+    pub(crate) fn item(&self) -> PlanItem<'_> {
+        // SAFETY: this borrow prevents edits until the view is finished.
+        unsafe { PlanItem::from_raw(self.0) }
+    }
+
+    pub(crate) fn edit(&mut self) -> PlanEdit<'_> {
+        // SAFETY: we are the sole owner and are borrowed exclusively.
+        unsafe { PlanEdit::from_raw(self.0) }
+    }
+}
+
+impl Deref for ScheduleTree {
+    type Target = PlanRef<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        unreachable!("use item() for a view with the right lifetime")
+    }
+}
+
+impl Drop for ScheduleTree {
+    fn drop(&mut self) {
+        // SAFETY: we are the sole owner, and null is accepted.
+        unsafe { crate::drop(self.0) }
+    }
+}
+
+/// A terminated stack buffer for native formatters.
+pub(crate) struct TextBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> TextBuf<N> {
+    /// # Safety
+    /// `write` may store at most `N` bytes at the pointer, and not keep it.
+    pub(crate) unsafe fn fill(write: impl FnOnce(*mut i8)) -> Self {
+        let mut bytes = [0; N];
+        write(bytes.as_mut_ptr().cast());
+        Self(bytes)
+    }
+
+    pub(crate) fn text(&self) -> &CStr {
+        CStr::from_bytes_until_nul(&self.0).unwrap_or_default()
+    }
+}
+
+/// Join text as `snprintf` would into a buffer of `capacity` bytes.
+pub(crate) fn joined_text(capacity: usize, parts: &[&CStr]) -> CString {
+    let mut out = Vec::new();
+    for part in parts {
+        let room = capacity.saturating_sub(out.len() + 1);
+        let bytes = part.to_bytes();
+        out.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+    CString::new(out).unwrap_or_default()
+}
+
+pub(crate) fn set_string(row: &mut PlanEdit<'_>, key: &CStr, value: String) {
+    row.set_text(key, &CString::new(value).unwrap_or_default());
+}
+
+/// Add an independent tree to a list, and borrow it there.
+pub(crate) fn push_tree<'a>(list: &'a mut PlanEdit<'_>, tree: ScheduleTree) -> PlanEdit<'a> {
+    // SAFETY: push takes ownership, even when it refuses the tree. The result
+    // is null or a child that borrows the list.
+    unsafe { PlanEdit::from_raw(push(list.as_mut_ptr(), tree.into_raw())) }
+}
+
+pub(crate) fn push_text(list: &mut PlanEdit<'_>, value: &CStr) {
+    // SAFETY: string_value copies the text into a new, independent node.
+    let text = unsafe { ScheduleTree::from_raw(string_value(value.as_ptr().cast_mut())) };
+    push_tree(list, text);
+}
+
+/// Order the entries added to a list since `start`, in the same way as
+/// `PlanEdit::sort_rows` orders a whole list.
+fn sort_tail(
+    rows: &mut PlanEdit<'_>,
+    start: i32,
+    compare: impl Fn(PlanRef<'_>, PlanRef<'_>) -> Ordering,
+) {
+    if rows.view().kind() == ARRAY {
+        rows.sort_rows_from(start, compare);
+    }
+}
+
+/// The sign of a difference. NaN counts as equal, as in the original callbacks.
+pub(crate) fn number_sign(d: f64) -> Ordering {
+    d.partial_cmp(&0.0).unwrap_or(Ordering::Equal)
+}
+
+fn contains_text(text: &CStr, part: &[u8]) -> bool {
+    text.to_bytes().windows(part.len()).any(|w| w == part)
+}
+
+fn text_or<'a>(o: PlanRef<'a>, key: &CStr, fallback: &'a CStr) -> &'a CStr {
+    let s = o.text(key);
+    if s.is_empty() {
+        fallback
+    } else {
+        s
+    }
+}
+
+/// # Safety
+/// `s` is null or terminated text that stays unchanged for `'a`.
+unsafe fn borrowed<'a>(s: *mut i8) -> &'a CStr {
+    if s.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(s) }
+    }
+}
+
+/// Library preference for one row per group of identical openings.
+pub(crate) fn sum_openings(prefs: PlanRef<'_>) -> bool {
+    prefs.field(c"doorWindowLibrary").option(
+        c"sumSimilar",
+        prefs.option(c"doorWindowLibrary.sumSimilar", true),
+    )
+}
+
+/// The plan and catalog behind one schedule. The builders never edit either,
+/// and native lookups return nodes and text owned by one of them.
+#[derive(Clone, Copy)]
+struct Source<'a> {
+    lib: Library,
+    plan: PlanItem<'a>,
+    catalog: PlanRef<'a>,
+}
+
+// Every lookup below relies on `Source::new`, which promised a live plan and
+// catalog. A `PlanItem` is always a live node or null, and a `CStr` is always
+// terminated.
+impl<'a> Source<'a> {
+    /// # Safety
+    /// `p` is null or a live plan. It and the catalog stay unchanged for `'a`.
+    unsafe fn new(p: *mut Json) -> Self {
+        Self {
+            lib: app.lib,
+            plan: unsafe { PlanItem::from_raw(p) },
+            catalog: unsafe { PlanRef::from_raw(app.lib.data) },
+        }
+    }
+
+    fn definition(self, o: PlanItem<'_>) -> PlanItem<'a> {
+        // SAFETY: a definition belongs to the catalog or plan.
+        unsafe { PlanItem::from_raw(definition(self.lib, o.raw())) }
+    }
+
+    fn metric(self) -> bool {
+        self.units() >= MM
+    }
+
+    fn units(self) -> i32 {
+        // SAFETY: the plan is live or null.
+        unsafe { units(self.plan.raw()) }
+    }
+
+    fn length(self, x: f64) -> TextBuf<64> {
+        // SAFETY: plan_length writes at most its documented 64 bytes.
+        unsafe { TextBuf::fill(|out| plan_length(out, x, self.plan.raw())) }
+    }
+
+    fn plant_size(self, x: f64) -> TextBuf<64> {
+        // SAFETY: format_plant_size writes at most 64 bytes.
+        unsafe { TextBuf::fill(|out| format_plant_size(out, x, self.units())) }
+    }
+
+    fn room_name(self, tag: PlanItem<'a>) -> &'a CStr {
+        // SAFETY: the name is static or belongs to the plan or catalog.
+        unsafe { borrowed(room_name(self.lib, self.plan.raw(), tag.raw())) }
+    }
+
+    fn surface(self, owner: PlanItem<'a>, slot: &CStr) -> &'a CStr {
+        let slot = slot.as_ptr().cast_mut();
+        // SAFETY: the material ID is static or belongs to the plan.
+        unsafe { borrowed(surface_override(self.plan.raw(), owner.raw(), slot)) }
+    }
+
+    fn default_surface(self, owner: PlanItem<'a>, slot: &CStr) -> &'a CStr {
+        let (p, slot) = (self.plan.raw(), slot.as_ptr().cast_mut());
+        // SAFETY: the material ID is static or belongs to the plan or catalog.
+        unsafe { borrowed(surface_default(self.lib, p, owner.raw(), slot)) }
+    }
+
+    fn material_name(self, material: &'a CStr) -> &'a CStr {
+        let (p, key) = (self.plan.raw(), material.as_ptr().cast_mut());
+        // SAFETY: the material belongs to the plan or catalog.
+        let def = unsafe { PlanRef::from_raw(material_def(self.lib, p, key)) };
+        text_or(def, c"name", material)
+    }
+
+    fn finish(self, o: PlanItem<'a>, key: &CStr, fallback: &'a CStr) -> &'a CStr {
+        let chosen = self.surface(o, key);
+        self.material_name(if chosen.is_empty() { fallback } else { chosen })
+    }
+
+    fn faces(self, level: PlanRef<'_>) -> DetectedFaces {
+        // SAFETY: detection only reads the live plan and this ID.
+        unsafe { DetectedFaces::new(self.plan.raw(), level.id().as_ptr().cast_mut()) }
+    }
+
+    fn face_tag(self, faces: &DetectedFaces, index: usize) -> PlanItem<'a> {
+        let tag = faces.rooms().get(index).map_or(null_mut(), |r| r.tag);
+        // SAFETY: faces come from this plan, so a tag is one of its nodes.
+        unsafe { PlanItem::from_raw(tag) }
+    }
+
+    fn room_at_label(self, faces: &DetectedFaces, pos: V) -> &'a CStr {
+        faces
+            .room_at(pos)
+            .map_or(c"", |i| self.room_name(self.face_tag(faces, i)))
+    }
+
+    fn level_position(self, key: &CStr) -> i32 {
+        self.plan
+            .field(c"levels")
+            .children()
+            .position(|l| l.is(c"id", key))
+            .map_or(-1, |i| i as i32)
+    }
+
+    fn level_name(self, index: i32) -> &'a CStr {
+        self.plan.field(c"levels").at(index).text(c"name")
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn schedule_definition(key: *mut i8) -> *mut Json {
-    return find_id(get(app.lib.data, c"schedules".as_ptr().cast_mut()), key);
+    find_id(get(app.lib.data, c"schedules".as_ptr().cast_mut()), key)
 }
 
-unsafe fn value(o: *mut Json, key: *mut i8, fallback: *mut i8) -> *mut i8 {
-    let s: *mut i8 = text(o, key);
-    return if (*s as i32) != 0 { s } else { fallback };
-}
-
-unsafe fn append_unique(r: *mut Json, key: *mut i8, s: *mut i8, sep: *mut i8) {
-    if (*s) == 0 {
+/// Add a value to a joined field unless the row already lists it. The hidden
+/// list keeps names that contain the separator distinct.
+fn append_unique(r: &mut PlanEdit<'_>, key: &CStr, s: &CStr, sep: &CStr) {
+    if s.is_empty() {
         return;
     }
-    let mut part_key: [i8; 80] = [0; 80];
-    snprintf(
-        &raw mut part_key as *mut i8,
-        size_of::<[i8; 80]>(),
-        c"_values_%s".as_ptr().cast_mut(),
-        key,
-    );
-    let values: *mut Json = ensure(r, &raw mut part_key as *mut i8, ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count(values) {
-            if strcmp(str(at(values, i)), s) == 0 {
-                return;
-            }
-            i += 1;
-        }
-    }
-    let prev: *mut i8 = text(r, key);
-    if strlen(prev) + strlen(s) + strlen(sep) >= 4096usize {
+    let list = joined_text(80, &[c"_values_", key]);
+    r.default_array(&list);
+    if r.view().field(&list).children().any(|v| v.as_text() == s) {
         return;
     }
-    push(values, string_value(s));
-    let mut out: [i8; 4096] = [0; 4096];
-    snprintf(
-        &raw mut out as *mut i8,
-        size_of::<[i8; 4096]>(),
-        c"%s%s%s".as_ptr().cast_mut(),
-        prev,
-        if (*prev as i32) != 0 {
-            sep
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        s,
-    );
-    setstr(r, key, &raw mut out as *mut i8);
+    let previous = r.view().text(key);
+    if previous.count_bytes() + s.count_bytes() + sep.count_bytes() >= TEXT_LIMIT {
+        return;
+    }
+    let sep = if previous.is_empty() { c"" } else { sep };
+    let joined = joined_text(TEXT_LIMIT, &[previous, sep, s]);
+    push_text(&mut r.field(&list), s);
+    r.set_text(key, &joined);
 }
 
-unsafe fn dimension_text(p: *mut Json, row: *mut Json, key: *mut i8, x: f64) {
-    let mut buf: [i8; 64] = [0; 64];
-    plan_length(&raw mut buf as *mut i8, x, p);
-    setstr(row, key, &raw mut buf as *mut i8);
+fn dash_if_missing(r: &mut PlanEdit<'_>, key: &CStr) {
+    if r.view().field(key).is_null() {
+        r.set_text(key, c"-");
+    }
 }
 
-unsafe fn size_text(p: *mut Json, r: *mut Json, key: *mut i8, a: f64, b: f64, c: f64) {
-    let mut w: [i8; 64] = [0; 64];
-    let mut d: [i8; 64] = [0; 64];
-    let mut h: [i8; 64] = [0; 64];
-    let mut size: [i8; 208] = [0; 208];
-    plan_length(&raw mut w as *mut i8, a, p);
-    plan_length(&raw mut d as *mut i8, b, p);
-    plan_length(&raw mut h as *mut i8, c, p);
-    if c > 0.0f64 {
-        snprintf(
-            &raw mut size as *mut i8,
-            size_of::<[i8; 208]>(),
-            c"%s \xc3\x97 %s \xc3\x97 %s".as_ptr().cast_mut(),
-            &raw mut w as *mut i8,
-            &raw mut d as *mut i8,
-            &raw mut h as *mut i8,
-        );
+fn dimension_text(src: Source<'_>, row: &mut PlanEdit<'_>, key: &CStr, x: f64) {
+    row.set_text(key, src.length(x).text());
+}
+
+/// Width, depth and, when present, height.
+fn size_text(src: Source<'_>, r: &mut PlanEdit<'_>, o: PlanRef<'_>) {
+    let w = src.length(o.num(c"width"));
+    let d = src.length(o.num(c"depth"));
+    let by = c" \xc3\x97 ";
+    let size = if o.num(c"height") > 0.0 {
+        let h = src.length(o.num(c"height"));
+        joined_text(208, &[w.text(), by, d.text(), by, h.text()])
     } else {
-        snprintf(
-            &raw mut size as *mut i8,
-            size_of::<[i8; 208]>(),
-            c"%s \xc3\x97 %s".as_ptr().cast_mut(),
-            &raw mut w as *mut i8,
-            &raw mut d as *mut i8,
-        );
-    }
-    setstr(r, key, &raw mut size as *mut i8);
-}
-
-unsafe extern "C" fn sort_location(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Room = *(x as *mut *mut Room);
-    let b: *mut Room = *(y as *mut *mut Room);
-    let mut diff: f64 = (*a).label.y - (*b).label.y;
-    if fabs(diff) < 0.0001f64 {
-        diff = (*a).label.x - (*b).label.x;
-    }
-    return (((diff > 0.0f64) as i32) - ((diff < 0.0f64) as i32));
-}
-
-unsafe fn finish_label(p: *mut Json, o: *mut Json, key: *mut i8, fallback: *mut i8) -> *mut i8 {
-    let mut mat: *mut i8 = surface_override(p, o, key);
-    if mat.is_null() || (*mat) == 0 {
-        mat = fallback;
-    }
-    return value(
-        material_def(app.lib, p, mat),
-        c"name".as_ptr().cast_mut(),
-        mat,
-    );
-}
-
-unsafe fn room_rows(p: *mut Json, l: *mut Json, f: *mut Faces, floor: i32, rows: *mut Json) {
-    let ordered: *mut *mut Room = (resize(
-        null_mut::<c_void>(),
-        (size_of::<*mut Room>() * (((*f).n + 1) as usize)),
-    ) as *mut *mut Room);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < (*f).n {
-            if (*(*f).room.offset(i as isize)).area >= 144.0f64 {
-                (*ordered.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = (*f).room.offset(i as isize);
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        ordered as *mut c_void,
-        n as usize,
-        size_of::<*mut Room>(),
-        sort_location as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n && count(rows) < 8192 {
-            {
-                let room: *mut Room = *ordered.offset(i as isize);
-                let index: i32 = room.offset_from((*f).room) as i32;
-                let r: *mut Json = push(rows, node(OBJECT));
-                let tag: *mut Json = (*room).tag;
-                let kind: *mut i8 = room_kind(app.lib, p, tag);
-                let type_: *mut i8 = text(tag, c"type".as_ptr().cast_mut());
-                let exterior: bool = strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0;
-                let open: bool = strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0;
-                let mut number0: [i8; 40] = [0; 40];
-                snprintf(
-                    &raw mut number0 as *mut i8,
-                    size_of::<[i8; 40]>(),
-                    c"%d%02d".as_ptr().cast_mut(),
-                    floor,
-                    i + 1,
-                );
-                setstr(r, c"no".as_ptr().cast_mut(), &raw mut number0 as *mut i8);
-                setstr(r, c"name".as_ptr().cast_mut(), room_name(app.lib, p, tag));
-                setstr(
-                    r,
-                    c"floor".as_ptr().cast_mut(),
-                    text(l, c"name".as_ptr().cast_mut()),
-                );
-                if !(strcmp(type_, c"unspecified".as_ptr().cast_mut()) == 0) {
-                    let label: *mut i8 = text(
-                        find_id(get(app.lib.data, c"rooms".as_ptr().cast_mut()), type_),
-                        c"label".as_ptr().cast_mut(),
-                    );
-                    setstr(
-                        r,
-                        c"type".as_ptr().cast_mut(),
-                        value(
-                            get(get(p, c"roomTypeEdits".as_ptr().cast_mut()), type_),
-                            c"label".as_ptr().cast_mut(),
-                            label,
-                        ),
-                    );
-                }
-                setnum(r, c"area".as_ptr().cast_mut(), (*room).area);
-                let mut len: f64 = 0.0f64;
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < (*room).n {
-                        {
-                            len += dist(
-                                *(*room).p.offset(j as isize),
-                                *(*room).p.offset(((j + 1) % (*room).n) as isize),
-                            );
-                            if exterior {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let e: Stretch = *(*f)
-                                .edge
-                                .offset(((*(*room).edges.offset(j as isize)) / 2) as isize);
-                            let left: bool = e.left == index;
-                            let side: *mut i8 = if (left as i32) != 0 {
-                                c"left".as_ptr().cast_mut()
-                            } else {
-                                c"right".as_ptr().cast_mut()
-                            };
-                            let mut slot: [i8; 128] = [0; 128];
-                            let mut mat: *mut i8 = surface_override(p, e.wall, side);
-                            if mat.is_null() || (*mat) == 0 {
-                                mat = surface_default(app.lib, p, e.wall, side);
-                            }
-                            if mat.is_null() || (*mat) == 0 {
-                                mat = c"paint-white".as_ptr().cast_mut();
-                            }
-                            if face_slot(f, e.wall, left, index, &raw mut slot as *mut i8) {
-                                let override_: *mut i8 =
-                                    surface_override(p, e.wall, &raw mut slot as *mut i8);
-                                if !override_.is_null() && (*override_ as i32) != 0 {
-                                    mat = override_;
-                                }
-                            }
-                            append_unique(
-                                r,
-                                c"wallFinish".as_ptr().cast_mut(),
-                                value(
-                                    material_def(app.lib, p, mat),
-                                    c"name".as_ptr().cast_mut(),
-                                    mat,
-                                ),
-                                c", ".as_ptr().cast_mut(),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                setnum(r, c"perimeter".as_ptr().cast_mut(), len);
-                setstr(
-                    r,
-                    c"finish".as_ptr().cast_mut(),
-                    if (open as i32) != 0 {
-                        c"-".as_ptr().cast_mut()
-                    } else {
-                        finish_label(
-                            p,
-                            tag,
-                            c"floor".as_ptr().cast_mut(),
-                            value(
-                                get(tag, c"typeApplied".as_ptr().cast_mut()),
-                                c"floor".as_ptr().cast_mut(),
-                                c"floor-oak".as_ptr().cast_mut(),
-                            ),
-                        )
-                    },
-                );
-                if !exterior && !(strcmp(kind, c"attic".as_ptr().cast_mut()) == 0) {
-                    let h: f64 = ceiling_base(f, index, num(l, c"height".as_ptr().cast_mut()));
-                    setnum(r, c"ceiling".as_ptr().cast_mut(), h);
-                    setnum(
-                        r,
-                        c"volume".as_ptr().cast_mut(),
-                        if units(p) >= MM {
-                            (round(((*room).area * h) / 6102.374409473228f64) / 10.0f64)
-                        } else {
-                            round(((*room).area * h) / 1728.0f64)
-                        },
-                    );
-                    if !open {
-                        setstr(
-                            r,
-                            c"ceilingFinish".as_ptr().cast_mut(),
-                            finish_label(
-                                p,
-                                tag,
-                                c"ceiling".as_ptr().cast_mut(),
-                                c"paint-ceiling".as_ptr().cast_mut(),
-                            ),
-                        );
-                    }
-                }
-                let mold: *mut Json = room_moldings(app.lib, p, tag);
-                {
-                    let mut k: i32 = 0;
-                    while k < count(mold) {
-                        {
-                            let m: *mut Json = at(mold, k);
-                            let key: *mut i8 = text(m, c"type".as_ptr().cast_mut());
-                            let profile: *mut i8 = text(m, c"profile".as_ptr().cast_mut());
-                            if strcmp(key, c"base".as_ptr().cast_mut()) == 0
-                                || strcmp(key, c"crown".as_ptr().cast_mut()) == 0
-                            {
-                                let def: *mut Json = find_id(
-                                    property(app.lib.data, c"trim.profiles".as_ptr().cast_mut()),
-                                    profile,
-                                );
-                                append_unique(
-                                    r,
-                                    key,
-                                    value(def, c"label".as_ptr().cast_mut(), profile),
-                                    c", ".as_ptr().cast_mut(),
-                                );
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                drop(mold);
-                let mut fallbacks: [*mut i8; 6] = [
-                    c"base".as_ptr().cast_mut(),
-                    c"crown".as_ptr().cast_mut(),
-                    c"ceiling".as_ptr().cast_mut(),
-                    c"ceilingFinish".as_ptr().cast_mut(),
-                    c"wallFinish".as_ptr().cast_mut(),
-                    c"volume".as_ptr().cast_mut(),
-                ];
-                {
-                    let mut k: i32 = 0;
-                    while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                        if get(r, fallbacks[k as usize]).is_null() {
-                            setstr(r, fallbacks[k as usize], c"-".as_ptr().cast_mut());
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    free(ordered as *mut c_void);
-}
-
-unsafe extern "C" fn by_type(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Json = *(x as *mut *mut Json);
-    let b: *mut Json = *(y as *mut *mut Json);
-    let diff: i32 = _stricmp(
-        text(a, c"type".as_ptr().cast_mut()),
-        text(b, c"type".as_ptr().cast_mut()),
-    );
-    if diff != 0 {
-        return diff;
-    }
-    let mut delta: f64 =
-        num(b, c"_thick".as_ptr().cast_mut()) - num(a, c"_thick".as_ptr().cast_mut());
-    if delta == 0.0 {
-        delta = num(a, c"_index".as_ptr().cast_mut()) - num(b, c"_index".as_ptr().cast_mut());
-    }
-    return (((delta > 0.0f64) as i32) - ((delta < 0.0f64) as i32));
-}
-
-unsafe extern "C" fn by_name(x: *mut c_void, y: *mut c_void) -> i32 {
-    return _stricmp(
-        text(*(x as *mut *mut Json), c"name".as_ptr().cast_mut()),
-        text(*(y as *mut *mut Json), c"name".as_ptr().cast_mut()),
-    );
-}
-
-unsafe fn wall_rows(p: *mut Json, l: *mut Json, f: *mut Faces, rows: *mut Json) {
-    let start: i32 = count(rows);
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(rows) >= 8192 {
-                    break 'cycle1;
-                }
-                let r: *mut Json = push(rows, node(OBJECT));
-                let type_: *mut Json = find_id(
-                    get(p, c"wallTypes".as_ptr().cast_mut()),
-                    text(w, c"typeId".as_ptr().cast_mut()),
-                );
-                let kind: *mut i8 = value(
-                    get(app.lib.data, c"wallKinds".as_ptr().cast_mut()),
-                    text(w, c"kind".as_ptr().cast_mut()),
-                    if (is(w, c"kind".as_ptr().cast_mut(), c"half".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        c"Half Wall".as_ptr().cast_mut()
-                    } else {
-                        c"Wall".as_ptr().cast_mut()
-                    },
-                );
-                setstr(r, c"kind".as_ptr().cast_mut(), kind);
-                setstr(
-                    r,
-                    c"type".as_ptr().cast_mut(),
-                    value(type_, c"name".as_ptr().cast_mut(), kind),
-                );
-                setstr(
-                    r,
-                    c"floor".as_ptr().cast_mut(),
-                    text(l, c"name".as_ptr().cast_mut()),
-                );
-                setnum(r, c"_index".as_ptr().cast_mut(), i as f64);
-                setnum(
-                    r,
-                    c"_thick".as_ptr().cast_mut(),
-                    num(w, c"thickness".as_ptr().cast_mut()),
-                );
-                dimension_text(
-                    p,
-                    r,
-                    c"thickness".as_ptr().cast_mut(),
-                    num(w, c"thickness".as_ptr().cast_mut()),
-                );
-                dimension_text(
-                    p,
-                    r,
-                    c"height".as_ptr().cast_mut(),
-                    num(w, c"height".as_ptr().cast_mut()),
-                );
-                let len: f64 = length(vec(w));
-                setnum(r, c"length".as_ptr().cast_mut(), len);
-                setnum(
-                    r,
-                    c"area".as_ptr().cast_mut(),
-                    len * (wall_top(w, 0.0f64) + wall_top(w, len)) * 0.5f64,
-                );
-                let mut ext: bool = (*text(w, c"extSide".as_ptr().cast_mut()) as i32) != 0;
-                {
-                    let mut j: i32 = 0;
-                    while !ext && j < (*f).edges {
-                        {
-                            let e: Stretch = *(*f).edge.offset(j as isize);
-                            if e.wall == w
-                                && (dim_exterior(e) != 0
-                                    || ((is(
-                                        w,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"deck-railing".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0
-                                        && ((e.left >= 0) as i32) != ((e.right >= 0) as i32)))
-                            {
-                                ext = true;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                setstr(
-                    r,
-                    c"location".as_ptr().cast_mut(),
-                    if (ext as i32) != 0 {
-                        c"Exterior".as_ptr().cast_mut()
-                    } else {
-                        c"Interior".as_ptr().cast_mut()
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-    if count(rows) > start {
-        qsort(
-            (*rows).child.offset(start as isize) as *mut c_void,
-            (count(rows) - start) as usize,
-            size_of::<*mut Json>(),
-            by_type as *mut c_void,
-        );
-    }
-    {
-        let mut i: i32 = start;
-        while i < count(rows) {
-            {
-                let mut mark: [i8; 32] = [0; 32];
-                snprintf(
-                    &raw mut mark as *mut i8,
-                    size_of::<[i8; 32]>(),
-                    c"W%02d".as_ptr().cast_mut(),
-                    i + 1,
-                );
-                setstr(
-                    at(rows, i),
-                    c"no".as_ptr().cast_mut(),
-                    &raw mut mark as *mut i8,
-                );
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn room_at_label(p: *mut Json, f: *mut Faces, pos: V) -> *mut i8 {
-    let room: i32 = room_at(f, pos);
-    return if room >= 0 {
-        room_name(app.lib, p, (*(*f).room.offset(room as isize)).tag)
-    } else {
-        c"".as_ptr().cast_mut()
+        joined_text(208, &[w.text(), by, d.text()])
     };
+    r.set_text(c"size", &size);
 }
 
-unsafe fn furniture_rows(p: *mut Json, l: *mut Json, f: *mut Faces, rows: *mut Json) {
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let first: i32 = count(rows);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let item: *mut Json = definition(app.lib, o);
-                let category: *mut i8 = text(item, c"category".as_ptr().cast_mut());
-                if strncmp(category, c"Furniture".as_ptr().cast_mut(), 9usize) != 0
-                    && strncmp(category, c"Decor".as_ptr().cast_mut(), 5usize) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(rows) >= 8192 {
-                    break 'cycle1;
-                }
-                let subcat: *mut i8 = strchr(category, 47);
-                let r: *mut Json = push(rows, node(OBJECT));
-                setstr(
-                    r,
-                    c"name".as_ptr().cast_mut(),
-                    value(
-                        o,
-                        c"label".as_ptr().cast_mut(),
-                        text(item, c"name".as_ptr().cast_mut()),
-                    ),
-                );
-                setstr(
-                    r,
-                    c"category".as_ptr().cast_mut(),
-                    if !subcat.is_null() {
-                        subcat.offset(1isize)
-                    } else {
-                        category
-                    },
-                );
-                size_text(
-                    p,
-                    r,
-                    c"size".as_ptr().cast_mut(),
-                    num(o, c"width".as_ptr().cast_mut()),
-                    num(o, c"depth".as_ptr().cast_mut()),
-                    num(o, c"height".as_ptr().cast_mut()),
-                );
-                setstr(
-                    r,
-                    c"floor".as_ptr().cast_mut(),
-                    text(l, c"name".as_ptr().cast_mut()),
-                );
-                setstr(r, c"room".as_ptr().cast_mut(), room_at_label(p, f, xy(o)));
-            }
-            i += 1;
-        }
-    }
-    if count(rows) > first {
-        qsort(
-            (*rows).child.offset(first as isize) as *mut c_void,
-            (count(rows) - first) as usize,
-            size_of::<*mut Json>(),
-            by_name as *mut c_void,
-        );
-    }
-    {
-        let mut i: i32 = first;
-        while i < count(rows) {
-            {
-                let mut mark: [i8; 32] = [0; 32];
-                snprintf(
-                    &raw mut mark as *mut i8,
-                    size_of::<[i8; 32]>(),
-                    c"F%02d".as_ptr().cast_mut(),
-                    i + 1,
-                );
-                setstr(
-                    at(rows, i),
-                    c"no".as_ptr().cast_mut(),
-                    &raw mut mark as *mut i8,
-                );
-            }
-            i += 1;
-        }
-    }
+/// Reading order: down the plan, then across rooms on the same line.
+fn location_order(a: V, b: V) -> Ordering {
+    let down = a.y - b.y;
+    number_sign(if down.abs() < 0.0001 { a.x - b.x } else { down })
 }
 
-unsafe fn notes_for_level(
-    p: *mut Json,
-    l: *mut Json,
-    f: *mut Faces,
-    rows: *mut Json,
-    numbers: *mut Json,
+/// The finish seen from one room on a wall edge.
+fn wall_finish<'a>(
+    src: Source<'a>,
+    faces: &mut DetectedFaces,
+    e: Stretch,
+    room: usize,
+) -> &'a CStr {
+    // SAFETY: a detected wall is a node of the unchanged source plan.
+    let wall = unsafe { PlanItem::from_raw(e.wall) };
+    let left = e.left == room as i32;
+    let side = if left { c"left" } else { c"right" };
+    let mut material = src.surface(wall, side);
+    if material.is_empty() {
+        material = src.default_surface(wall, side);
+    }
+    if material.is_empty() {
+        material = c"paint-white";
+    }
+    let mut found = false;
+    // SAFETY: the faces and wall are live. face_slot writes at most 128 bytes.
+    let slot = unsafe {
+        TextBuf::<128>::fill(|out| {
+            found = face_slot(faces.as_ptr_for_read(), e.wall, left, room as i32, out);
+        })
+    };
+    if found {
+        let shared = src.surface(wall, slot.text());
+        if !shared.is_empty() {
+            material = shared;
+        }
+    }
+    src.material_name(material)
+}
+
+fn room_rows(
+    src: Source<'_>,
+    l: PlanRef<'_>,
+    faces: &mut DetectedFaces,
+    floor: i32,
+    rows: &mut PlanEdit<'_>,
 ) {
-    let items: *mut Json = get(p, c"annotations".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l))
-                    || !is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        if count(numbers) != 0 {
-                            c"note".as_ptr().cast_mut()
-                        } else {
-                            c"callout".as_ptr().cast_mut()
-                        },
-                    )
-                    || get(o, c"at".as_ptr().cast_mut()).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(rows) >= 8192 {
-                    break 'cycle1;
-                }
-                let r: *mut Json = push(rows, node(OBJECT));
-                setnum(
-                    r,
-                    c"no".as_ptr().cast_mut(),
-                    number(numbers, id(o), count(rows) as f64),
-                );
-                let s: *mut i8 = expand_text(p, id(l), text(o, c"text".as_ptr().cast_mut()));
-                {
-                    let mut c: *mut i8 = s;
-                    while (*c) != 0 {
-                        if (*c as i32) == 10 || (*c as i32) == 13 {
-                            (*c) = 32 as i8;
-                        }
-                        c = c.add(1);
-                    }
-                }
-                setstr(r, c"note".as_ptr().cast_mut(), s);
-                free(s as *mut c_void);
-                setstr(
-                    r,
-                    c"floor".as_ptr().cast_mut(),
-                    text(l, c"name".as_ptr().cast_mut()),
-                );
-                setstr(
-                    r,
-                    c"room".as_ptr().cast_mut(),
-                    room_at_label(p, f, pt(o, c"at".as_ptr().cast_mut())),
-                );
-            }
-            i += 1;
+    let mut ordered: Vec<usize> = (0..faces.rooms().len())
+        .filter(|&i| faces.rooms()[i].area >= 144.0)
+        .collect();
+    crt_sort(&mut ordered, |&a, &b| {
+        location_order(faces.rooms()[a].label, faces.rooms()[b].label)
+    });
+    for (i, &index) in ordered.iter().enumerate() {
+        if rows.view().count() >= ROW_LIMIT {
+            break;
         }
+        let mut row = rows.append_object();
+        set_string(&mut row, c"no", format!("{floor}{:02}", i + 1));
+        room_row(src, l, faces, index, &mut row);
     }
 }
 
-unsafe extern "C" fn by_number(x: *mut c_void, y: *mut c_void) -> i32 {
-    let d: f64 = num(*(x as *mut *mut Json), c"no".as_ptr().cast_mut())
-        - num(*(y as *mut *mut Json), c"no".as_ptr().cast_mut());
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+fn room_row(
+    src: Source<'_>,
+    l: PlanRef<'_>,
+    faces: &mut DetectedFaces,
+    index: usize,
+    r: &mut PlanEdit<'_>,
+) {
+    let area = faces.rooms()[index].area;
+    let tag = src.face_tag(faces, index);
+    // SAFETY: the tag belongs to the plan, and the kind is static or its text.
+    let kind = unsafe { borrowed(room_kind(src.lib, src.plan.raw(), tag.raw())) };
+    let type_ = tag.text(c"type");
+    let exterior = kind == c"exterior";
+    let open = kind == c"open-below";
+    r.set_text(c"name", src.room_name(tag));
+    r.set_text(c"floor", l.text(c"name"));
+    if type_ != c"unspecified" {
+        let label = src.catalog.field(c"rooms").find_id(type_).text(c"label");
+        let edit = src.plan.field(c"roomTypeEdits").field(type_);
+        r.set_text(c"type", text_or(edit, c"label", label));
+    }
+    r.set_number(c"area", area);
+    let mut perimeter = 0.0;
+    for j in 0..faces.corners(index).len() {
+        let corners = faces.corners(index);
+        perimeter += dist(corners[j], corners[(j + 1) % corners.len()]);
+        if !exterior {
+            let e = faces.edges()[faces.boundary(index)[j] as usize / 2];
+            let finish = wall_finish(src, faces, e, index);
+            append_unique(r, c"wallFinish", finish, c", ");
+        }
+    }
+    r.set_number(c"perimeter", perimeter);
+    let applied = text_or(tag.field(c"typeApplied"), c"floor", c"floor-oak");
+    let finish = if open {
+        c"-"
+    } else {
+        src.finish(tag, c"floor", applied)
+    };
+    r.set_text(c"finish", finish);
+    if !exterior && kind != c"attic" {
+        let wall_height = l.num(c"height");
+        // SAFETY: the index is one of these live faces.
+        let h = unsafe { ceiling_base(faces.as_ptr_for_read(), index as i32, wall_height) };
+        r.set_number(c"ceiling", h);
+        let volume = if src.metric() {
+            (area * h / 6102.374409473228).round() / 10.0
+        } else {
+            (area * h / 1728.0).round()
+        };
+        r.set_number(c"volume", volume);
+        if !open {
+            let finish = src.finish(tag, c"ceiling", c"paint-ceiling");
+            r.set_text(c"ceilingFinish", finish);
+        }
+    }
+    // SAFETY: the lookup reads live nodes and gives us the new list.
+    let moldings =
+        unsafe { ScheduleTree::from_raw(room_moldings(src.lib, src.plan.raw(), tag.raw())) };
+    for m in moldings.item().children() {
+        let key = m.text(c"type");
+        if key == c"base" || key == c"crown" {
+            let profile = m.text(c"profile");
+            let profiles = src.catalog.field(c"trim").field(c"profiles");
+            let label = text_or(profiles.find_id(profile), c"label", profile);
+            append_unique(r, key, label, c", ");
+        }
+    }
+    for key in [
+        c"base",
+        c"crown",
+        c"ceiling",
+        c"ceilingFinish",
+        c"wallFinish",
+        c"volume",
+    ] {
+        dash_if_missing(r, key);
+    }
 }
 
+/// By type, thickest first, then in plan order.
+fn wall_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
+    compare_names(a.text(c"type"), b.text(c"type")).then_with(|| {
+        let mut d = b.num(c"_thick") - a.num(c"_thick");
+        if d == 0.0 {
+            d = a.num(c"_index") - b.num(c"_index");
+        }
+        number_sign(d)
+    })
+}
+
+/// Number the rows added since `start` as W01, W02 and so on.
+fn number_rows(rows: &mut PlanEdit<'_>, start: i32, prefix: char) {
+    for i in start..rows.view().count() {
+        set_string(&mut rows.at(i), c"no", format!("{prefix}{:02}", i + 1));
+    }
+}
+
+fn exterior_wall(w: PlanItem<'_>, faces: &DetectedFaces) -> bool {
+    !w.text(c"extSide").is_empty()
+        || faces.edges().iter().any(|&e| {
+            // SAFETY: the edge wall is this live wall when it is inspected.
+            e.wall == w.raw()
+                && (unsafe { dim_exterior(e) } != 0
+                    || (w.is(c"kind", c"deck-railing") && (e.left >= 0) != (e.right >= 0)))
+        })
+}
+
+fn wall_rows(src: Source<'_>, l: PlanRef<'_>, faces: &DetectedFaces, rows: &mut PlanEdit<'_>) {
+    let start = rows.view().count();
+    for (i, w) in src.plan.item(c"walls").items().enumerate() {
+        if !w.is(c"levelId", l.id()) {
+            continue;
+        }
+        if rows.view().count() >= ROW_LIMIT {
+            break;
+        }
+        let mut row = rows.append_object();
+        let r = &mut row;
+        let type_ = src.plan.field(c"wallTypes").find_id(w.text(c"typeId"));
+        let plain = if w.is(c"kind", c"half") {
+            c"Half Wall"
+        } else {
+            c"Wall"
+        };
+        let kind = text_or(src.catalog.field(c"wallKinds"), w.text(c"kind"), plain);
+        r.set_text(c"kind", kind);
+        r.set_text(c"type", text_or(type_, c"name", kind));
+        r.set_text(c"floor", l.text(c"name"));
+        r.set_number(c"_index", i as f64);
+        r.set_number(c"_thick", w.num(c"thickness"));
+        dimension_text(src, r, c"thickness", w.num(c"thickness"));
+        dimension_text(src, r, c"height", w.num(c"height"));
+        let len = length(w.direction());
+        r.set_number(c"length", len);
+        // SAFETY: the wall is a live node of the source plan.
+        let heights = unsafe { wall_top(w.raw(), 0.0) + wall_top(w.raw(), len) };
+        r.set_number(c"area", len * heights * 0.5);
+        let location = if exterior_wall(w, faces) {
+            c"Exterior"
+        } else {
+            c"Interior"
+        };
+        r.set_text(c"location", location);
+    }
+    sort_tail(rows, start, wall_order);
+    number_rows(rows, start, 'W');
+}
+
+/// The part of a category after its first slash, or all of it.
+fn subcategory(category: &CStr) -> &CStr {
+    let bytes = category.to_bytes_with_nul();
+    let start = bytes.iter().position(|&b| b == b'/').map_or(0, |i| i + 1);
+    CStr::from_bytes_until_nul(&bytes[start..]).unwrap_or_default()
+}
+
+fn furniture_rows(src: Source<'_>, l: PlanRef<'_>, faces: &DetectedFaces, rows: &mut PlanEdit<'_>) {
+    let start = rows.view().count();
+    for o in src.plan.item(c"objects").items() {
+        if !o.is(c"levelId", l.id()) {
+            continue;
+        }
+        let item = src.definition(o);
+        let category = item.text(c"category");
+        let bytes = category.to_bytes();
+        if !bytes.starts_with(b"Furniture") && !bytes.starts_with(b"Decor") {
+            continue;
+        }
+        if rows.view().count() >= ROW_LIMIT {
+            break;
+        }
+        let mut row = rows.append_object();
+        let r = &mut row;
+        r.set_text(c"name", text_or(o.view(), c"label", item.text(c"name")));
+        r.set_text(c"category", subcategory(category));
+        size_text(src, r, o.view());
+        r.set_text(c"floor", l.text(c"name"));
+        r.set_text(c"room", src.room_at_label(faces, o.xy()));
+    }
+    sort_tail(rows, start, |a, b| {
+        compare_names(a.text(c"name"), b.text(c"name"))
+    });
+    number_rows(rows, start, 'F');
+}
+
+/// Expand macros and put the whole note on one line.
+fn note_line(src: Source<'_>, level: &CStr, text: &CStr) -> CString {
+    let (level, text) = (level.as_ptr().cast_mut(), text.as_ptr().cast_mut());
+    // SAFETY: the inputs outlive the call. The result is new terminated text
+    // which we copy once and release with the matching allocator.
+    let mut bytes = unsafe {
+        let s = expand_text(src.plan.raw(), level, text);
+        let bytes = borrowed(s).to_bytes().to_vec();
+        free(s.cast());
+        bytes
+    };
+    for b in &mut bytes {
+        if matches!(b, b'\n' | b'\r') {
+            *b = b' ';
+        }
+    }
+    CString::new(bytes).unwrap_or_default()
+}
+
+fn notes_for_level(
+    src: Source<'_>,
+    l: PlanRef<'_>,
+    faces: &DetectedFaces,
+    rows: &mut PlanEdit<'_>,
+    numbers: PlanRef<'_>,
+) {
+    let kind = if numbers.count() != 0 {
+        c"note"
+    } else {
+        c"callout"
+    };
+    for o in src.plan.field(c"annotations").children() {
+        if !o.is(c"levelId", l.id()) || !o.is(c"kind", kind) || o.field(c"at").is_null() {
+            continue;
+        }
+        if rows.view().count() >= ROW_LIMIT {
+            break;
+        }
+        let next = f64::from(rows.view().count() + 1);
+        let mut r = rows.append_object();
+        r.set_number(c"no", numbers.number(o.id(), next));
+        r.set_text(c"note", &note_line(src, l.id(), o.text(c"text")));
+        r.set_text(c"floor", l.text(c"name"));
+        r.set_text(c"room", src.room_at_label(faces, o.point(c"at")));
+    }
+}
+
+/// # Safety
+/// `size` has room for 80 bytes. Both nodes are live or null.
 #[no_mangle]
 pub unsafe extern "C" fn opening_size(p: *mut Json, o: *mut Json, size: *mut i8) {
-    let w: f64 = num(o, c"width".as_ptr().cast_mut());
-    let h: f64 = num(o, c"height".as_ptr().cast_mut());
+    let o = PlanRef::from_raw(o);
+    let (w, h) = (o.num(c"width"), o.num(c"height"));
     if units(p) >= MM {
-        snprintf(
-            size,
-            80usize,
-            c"%.0fx%.0f".as_ptr().cast_mut(),
-            round(w * 25.4f64),
-            round(h * 25.4f64),
-        );
+        let format = c"%.0fx%.0f".as_ptr().cast_mut();
+        snprintf(size, 80, format, (w * 25.4).round(), (h * 25.4).round());
     } else {
-        let a: i32 = clamp(round(w), 0.0f64, 10000000.0f64) as i32;
-        let b: i32 = clamp(round(h), 0.0f64, 10000000.0f64) as i32;
-        snprintf(
-            size,
-            80usize,
-            c"%d%d%d%d".as_ptr().cast_mut(),
-            a / 12,
-            a % 12,
-            b / 12,
-            b % 12,
-        );
+        let [a, b] = [w, h].map(|x| clamp(x.round(), 0.0, 10000000.0) as i32);
+        let format = c"%d%d%d%d".as_ptr().cast_mut();
+        snprintf(size, 80, format, a / 12, a % 12, b / 12, b % 12);
     }
 }
 
+/// The separate window units of a bay, or null when it is listed as one.
 #[no_mangle]
 pub unsafe extern "C" fn bay_components(o: *mut Json) -> *mut Json {
-    let spec: *mut Json = definition(app.lib, o);
-    if !is(
-        spec,
-        c"family".as_ptr().cast_mut(),
-        c"bow".as_ptr().cast_mut(),
-    ) && !is(
-        spec,
-        c"family".as_ptr().cast_mut(),
-        c"bay".as_ptr().cast_mut(),
-    ) && !is(
-        spec,
-        c"family".as_ptr().cast_mut(),
-        c"box".as_ptr().cast_mut(),
-    ) {
-        return null_mut::<Json>();
+    let spec = PlanRef::from_raw(definition(app.lib, o));
+    let bay = [c"bow", c"bay", c"box"];
+    if !bay.iter().any(|family| spec.is(c"family", family)) {
+        return null_mut();
     }
-    let r: *mut Json = opening_details(o);
-    if is(
-        r,
-        c"bayLabel".as_ptr().cast_mut(),
-        c"single".as_ptr().cast_mut(),
-    ) {
-        drop(r);
-        return null_mut::<Json>();
+    let details = ScheduleTree::from_raw(opening_details(o));
+    if details.item().is(c"bayLabel", c"single") {
+        return null_mut();
     }
-    let mut points: [V; 13] = [V::default(); 13];
-    let n: i32 = bay_profile(o, r, &raw mut points as *mut V);
-    let parts: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let width: f64 = dist(points[i as usize], points[(i + 1) as usize])
-                    - (if i != 0 { 1.75f64 } else { 0.5f64 })
-                    - (if i + 1 == n { 0.5f64 } else { 1.75f64 });
-                if width < 6.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let style: *mut i8 = bay_style(r, i, n);
-                let part: *mut Json = push(parts, node(OBJECT));
-                let mut buf: [i8; 640] = [0; 640];
-                snprintf(
-                    &raw mut buf as *mut i8,
-                    size_of::<[i8; 640]>(),
-                    c"%s#%d".as_ptr().cast_mut(),
-                    id(o),
-                    i,
-                );
-                setstr(part, c"id".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-                setstr(
-                    part,
-                    c"wallId".as_ptr().cast_mut(),
-                    text(o, c"wallId".as_ptr().cast_mut()),
-                );
-                setstr(
-                    part,
-                    c"kind".as_ptr().cast_mut(),
-                    c"window".as_ptr().cast_mut(),
-                );
-                setstr(part, c"style".as_ptr().cast_mut(), style);
-                setstr(
-                    part,
-                    c"partOf".as_ptr().cast_mut(),
-                    text(spec, c"label".as_ptr().cast_mut()),
-                );
-                setnum(part, c"width".as_ptr().cast_mut(), round(width));
-                setnum(
-                    part,
-                    c"height".as_ptr().cast_mut(),
-                    num(o, c"height".as_ptr().cast_mut()),
-                );
-                setnum(
-                    part,
-                    c"sill".as_ptr().cast_mut(),
-                    num(o, c"sill".as_ptr().cast_mut()),
-                );
-                setnum(
-                    part,
-                    c"offset".as_ptr().cast_mut(),
-                    num(o, c"offset".as_ptr().cast_mut()),
-                );
-                setstr(
-                    part,
-                    c"glass".as_ptr().cast_mut(),
-                    value(
-                        o,
-                        c"glass".as_ptr().cast_mut(),
-                        text(r, c"glass".as_ptr().cast_mut()),
-                    ),
-                );
-                setstr(
-                    part,
-                    c"lites".as_ptr().cast_mut(),
-                    value(
-                        o,
-                        c"lites".as_ptr().cast_mut(),
-                        text(r, c"lites".as_ptr().cast_mut()),
-                    ),
-                );
-                setpt(part, c"a".as_ptr().cast_mut(), points[i as usize]);
-                setpt(part, c"b".as_ptr().cast_mut(), points[(i + 1) as usize]);
-            }
-            i += 1;
-        }
-    }
-    drop(r);
-    return parts;
+    // A bow has at most 12 sections, so every station fits.
+    let mut points = [V::default(); 13];
+    let n = bay_profile(o, details.item().raw(), points.as_mut_ptr());
+    let styles: Vec<&CStr> = (0..n)
+        .map(|i| borrowed(bay_style(details.item().raw(), i, n)))
+        .collect();
+    let mut parts = ScheduleTree::new(ARRAY);
+    bay_parts(
+        PlanRef::from_raw(o),
+        details.item().view(),
+        spec.text(c"label"),
+        &points,
+        &styles,
+        &mut parts.edit(),
+    );
+    parts.into_raw()
 }
 
-fn handing(o: PlanRef<'_>, r: PlanRef<'_>, spec: PlanRef<'_>) -> *mut i8 {
-    let right: bool = o.flag(c"hingeAtB");
-    let pair: bool = r.flag(c"pair");
-    let n: i32 = spec.number(c"panels", 1.0f64) as i32;
-    if (r.is(c"family", c"hinged") as i32) != 0
-        || (r.is(c"family", c"entry") as i32) != 0
-        || (r.is(c"family", c"shower") as i32) != 0
-    {
-        return if (pair as i32) != 0 {
-            c"Pair".as_ptr().cast_mut()
-        } else {
-            (if (right as i32) == (o.flag(c"swingRight") as i32) {
-                c"RH".as_ptr().cast_mut()
-            } else {
-                c"LH".as_ptr().cast_mut()
-            })
-        };
-    }
-    if r.is(c"family", c"double") {
-        return c"Pair".as_ptr().cast_mut();
-    }
-    if r.is(c"family", c"sliding") {
-        return if n == 3 {
-            c"OXO".as_ptr().cast_mut()
-        } else {
-            (if (right as i32) != 0 {
-                c"OX".as_ptr().cast_mut()
-            } else {
-                c"XO".as_ptr().cast_mut()
-            })
-        };
-    }
-    if r.is(c"family", c"bypass") {
-        return c"Bypass".as_ptr().cast_mut();
-    }
-    if r.is(c"family", c"pocket") {
-        return if (pair as i32) != 0 {
-            c"Pair".as_ptr().cast_mut()
-        } else {
-            (if (right as i32) != 0 {
-                c"Pocket right".as_ptr().cast_mut()
-            } else {
-                c"Pocket left".as_ptr().cast_mut()
-            })
-        };
-    }
-    if r.is(c"family", c"bifold") {
-        return if r.num(c"bifoldPanels") == 4.0f64 {
-            c"Pair".as_ptr().cast_mut()
-        } else {
-            (if (right as i32) != 0 {
-                c"RH".as_ptr().cast_mut()
-            } else {
-                c"LH".as_ptr().cast_mut()
-            })
-        };
-    }
-    if r.is(c"family", c"barn") {
-        return if (right as i32) != 0 {
-            c"Slides right".as_ptr().cast_mut()
-        } else {
-            c"Slides left".as_ptr().cast_mut()
-        };
-    }
-    if r.is(c"family", c"garage") {
-        return c"Overhead".as_ptr().cast_mut();
-    }
-    if r.is(c"family", c"casement") {
-        return if n == 1 {
-            (if (right as i32) != 0 {
-                c"RH".as_ptr().cast_mut()
-            } else {
-                c"LH".as_ptr().cast_mut()
-            })
-        } else {
-            (if n == 2 {
-                c"LH/RH".as_ptr().cast_mut()
-            } else {
-                c"LH/F/RH".as_ptr().cast_mut()
-            })
-        };
-    }
-    if r.is(c"family", c"win-sliding") {
-        return if n == 3 {
-            c"XOX".as_ptr().cast_mut()
-        } else {
-            c"XO".as_ptr().cast_mut()
-        };
-    }
-    if r.is(c"family", c"awning") {
-        return c"Top hinged".as_ptr().cast_mut();
-    }
-    if r.is(c"family", c"hopper") {
-        return c"Bottom hinged".as_ptr().cast_mut();
-    }
-    if (r.is(c"family", c"single-hung") as i32) != 0
-        || (r.is(c"family", c"double-hung") as i32) != 0
-    {
-        return c"Hung".as_ptr().cast_mut();
-    }
-    return c"-".as_ptr().cast_mut();
-}
-
-unsafe fn opening_name(row: *mut Json, o: *mut Json, r: *mut Json, spec: *mut Json) {
-    let parts: *mut Json = opening_parts(o);
-    let mut label: [i8; 2048] = [0; 2048];
-    if !parts.is_null() {
-        strcpy(
-            &raw mut label as *mut i8,
-            c"Mulled Unit (".as_ptr().cast_mut(),
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(parts) {
-                {
-                    let name: *mut i8 = text(
-                        definition(app.lib, at(parts, i)),
-                        c"label".as_ptr().cast_mut(),
-                    );
-                    let n: usize = strlen(&raw mut label as *mut i8);
-                    if (n + strlen(name) + (6u64 as usize) >= size_of::<[i8; 2048]>()) {
-                        break 'cycle1;
-                    }
-                    snprintf(
-                        (&raw mut label as *mut i8).offset(n as isize),
-                        size_of::<[i8; 2048]>() - n,
-                        c"%s%s".as_ptr().cast_mut(),
-                        if i != 0 {
-                            c" + ".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                        name,
-                    );
-                }
-                i += 1;
-            }
-        }
-        strcat(&raw mut label as *mut i8, c")".as_ptr().cast_mut());
-        drop(parts);
-    } else {
-        let title: *mut i8 = text(spec, c"label".as_ptr().cast_mut());
-        let mut pair: bool = (flag(r, c"pair".as_ptr().cast_mut()) as i32) != 0
-            && ((is(
-                r,
-                c"family".as_ptr().cast_mut(),
-                c"hinged".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-                || (is(
-                    r,
-                    c"family".as_ptr().cast_mut(),
-                    c"pocket".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0);
-        {
-            let place = &raw mut pair;
-            *place = ((*place as i32)
-                | ((num(r, c"bifoldPanels".as_ptr().cast_mut()) == 4.0f64
-                    && strstr(title, c"Double".as_ptr().cast_mut()).is_null())
-                    as i32))
-                != 0;
-            *place
-        };
-        let arch: bool = num(r, c"rise".as_ptr().cast_mut()) > 0.0f64
-            && strstr(title, c"Arch".as_ptr().cast_mut()).is_null()
-            && strstr(title, c"Round".as_ptr().cast_mut()).is_null()
-            && strstr(title, c"Eyebrow".as_ptr().cast_mut()).is_null();
-        snprintf(
-            &raw mut label as *mut i8,
-            size_of::<[i8; 2048]>(),
-            c"%s%s%s%s%s".as_ptr().cast_mut(),
-            if (pair as i32) != 0 {
-                c"Double ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            title,
-            if (arch as i32) != 0 {
-                c" (".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if (arch as i32) != 0 {
-                text(r, c"arch".as_ptr().cast_mut())
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if (arch as i32) != 0 {
-                c" top)".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-        if (*text(o, c"partOf".as_ptr().cast_mut())) != 0 {
-            snprintf(
-                &raw mut label as *mut i8,
-                size_of::<[i8; 2048]>(),
-                c"%s (%s component)".as_ptr().cast_mut(),
-                title,
-                text(o, c"partOf".as_ptr().cast_mut()),
-            );
-        }
-    }
-    setstr(row, c"style".as_ptr().cast_mut(), &raw mut label as *mut i8);
-}
-
-unsafe fn opening_row(
-    p: *mut Json,
-    l: *mut Json,
-    floor: i32,
-    w: *mut Json,
-    o: *mut Json,
-    faces: *mut Faces,
-    rows: *mut Json,
-    sum: bool,
+/// Add one window for each style, between consecutive stations.
+fn bay_parts(
+    o: PlanRef<'_>,
+    details: PlanRef<'_>,
+    label: &CStr,
+    points: &[V],
+    styles: &[&CStr],
+    parts: &mut PlanEdit<'_>,
 ) {
-    if count(rows) >= 8192 {
-        return;
-    }
-    let mut a: *mut Json = node(OBJECT);
-    let r: *mut Json = opening_details(o);
-    let spec: *mut Json = definition(app.lib, o);
-    let window: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"window".as_ptr().cast_mut(),
-    );
-    let mut sides: [i32; 2] = [0; 2];
-    let exterior: bool = opening_rooms(faces, w, o, &raw mut sides as *mut i32);
-    let mut size: [i8; 80] = [0; 80];
-    opening_size(p, o, &raw mut size as *mut i8);
-    setstr(
-        a,
-        c"size".as_ptr().cast_mut(),
-        value(
-            o,
-            c"labelText".as_ptr().cast_mut(),
-            &raw mut size as *mut i8,
-        ),
-    );
-    dimension_text(
-        p,
-        a,
-        c"width".as_ptr().cast_mut(),
-        num(o, c"width".as_ptr().cast_mut()),
-    );
-    dimension_text(
-        p,
-        a,
-        c"height".as_ptr().cast_mut(),
-        num(o, c"height".as_ptr().cast_mut()),
-    );
-    opening_name(a, o, r, spec);
-    setstr(
-        a,
-        c"swing".as_ptr().cast_mut(),
-        handing(
-            PlanRef::from_raw(o),
-            PlanRef::from_raw(r),
-            PlanRef::from_raw(spec),
-        ),
-    );
-    let glazed: bool = (flag(spec, c"glazed".as_ptr().cast_mut()) as i32) != 0
-        || ((is(
-            r,
-            c"family".as_ptr().cast_mut(),
-            c"garage".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && (flag(r, c"garageWindows".as_ptr().cast_mut()) as i32) != 0);
-    let mut glass: [i8; 128] = [
-        45i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if glazed {
-        let lites: bool = !is(r, c"lites".as_ptr().cast_mut(), c"none".as_ptr().cast_mut())
-            && (*text(r, c"lites".as_ptr().cast_mut()) as i32) != 0;
-        snprintf(
-            &raw mut glass as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"%s%s%s%s".as_ptr().cast_mut(),
-            if (is(
-                r,
-                c"glass".as_ptr().cast_mut(),
-                c"frosted".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"Frosted".as_ptr().cast_mut()
-            } else {
-                (if (is(
-                    r,
-                    c"glass".as_ptr().cast_mut(),
-                    c"tinted".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"Tinted".as_ptr().cast_mut()
-                } else {
-                    c"Clear".as_ptr().cast_mut()
-                })
-            },
-            if (lites as i32) != 0 {
-                c", ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if (lites as i32) != 0 {
-                text(r, c"lites".as_ptr().cast_mut())
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if (lites as i32) != 0 {
-                c" lites".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-    }
-    setstr(a, c"glass".as_ptr().cast_mut(), &raw mut glass as *mut i8);
-    if (flag(r, c"tempered".as_ptr().cast_mut()) as i32) != 0
-        && ((glazed as i32) != 0 || (window as i32) != 0)
-    {
-        append_unique(
-            a,
-            c"notes".as_ptr().cast_mut(),
-            c"Tempered".as_ptr().cast_mut(),
-            c", ".as_ptr().cast_mut(),
-        );
-    }
-    if (window as i32) != 0 && (flag(r, c"egress".as_ptr().cast_mut()) as i32) != 0 {
-        append_unique(
-            a,
-            c"notes".as_ptr().cast_mut(),
-            c"Egress".as_ptr().cast_mut(),
-            c", ".as_ptr().cast_mut(),
-        );
-    }
-    if !window && (flag(r, c"fireDoor".as_ptr().cast_mut()) as i32) != 0 {
-        append_unique(
-            a,
-            c"notes".as_ptr().cast_mut(),
-            c"Fire door".as_ptr().cast_mut(),
-            c", ".as_ptr().cast_mut(),
-        );
-    }
-    if get(a, c"notes".as_ptr().cast_mut()).is_null() {
-        setstr(a, c"notes".as_ptr().cast_mut(), c"-".as_ptr().cast_mut());
-    }
-    if window {
-        dimension_text(
-            p,
-            a,
-            c"sill".as_ptr().cast_mut(),
-            num(o, c"sill".as_ptr().cast_mut()),
-        );
-        dimension_text(
-            p,
-            a,
-            c"top".as_ptr().cast_mut(),
-            num(o, c"height".as_ptr().cast_mut()) + num(o, c"sill".as_ptr().cast_mut()),
-        );
-        let mut u: [i8; 32] = [
-            45i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0,
-        ];
-        if !get(r, c"uFactor".as_ptr().cast_mut()).is_null()
-            && (*get(r, c"uFactor".as_ptr().cast_mut())).kind == NUMBER
-        {
-            snprintf(
-                &raw mut u as *mut i8,
-                size_of::<[i8; 32]>(),
-                c"%.2f".as_ptr().cast_mut(),
-                num(r, c"uFactor".as_ptr().cast_mut()),
-            );
+    let n = styles.len();
+    for (i, (ends, style)) in points.windows(2).zip(styles).enumerate() {
+        // Leave the corner posts and end trim out of each unit.
+        let width = dist(ends[0], ends[1])
+            - if i != 0 { 1.75 } else { 0.5 }
+            - if i + 1 == n { 0.5 } else { 1.75 };
+        if width < 6.0 {
+            continue;
         }
-        setstr(a, c"ufactor".as_ptr().cast_mut(), &raw mut u as *mut i8);
-    }
-    setstr(
-        a,
-        c"location".as_ptr().cast_mut(),
-        if (exterior as i32) != 0 {
-            c"Exterior".as_ptr().cast_mut()
-        } else {
-            c"Interior".as_ptr().cast_mut()
-        },
-    );
-    setnum(
-        a,
-        c"_width".as_ptr().cast_mut(),
-        num(o, c"width".as_ptr().cast_mut()),
-    );
-    setnum(
-        a,
-        c"_height".as_ptr().cast_mut(),
-        num(o, c"height".as_ptr().cast_mut()),
-    );
-    let mut hit: *mut Json = null_mut::<Json>();
-    if sum {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(rows) {
-                {
-                    let b: *mut Json = at(rows, i);
-                    let mut same: bool = true;
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < count(a) {
-                            {
-                                let field: *mut Json = at(a, j);
-                                let other: *mut Json = get(b, (*field).key);
-                                if other.is_null()
-                                    || (*other).number != (*field).number
-                                    || !(strcmp(str(other), str(field)) == 0)
-                                {
-                                    same = false;
-                                    break 'cycle2;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    if same {
-                        hit = b;
-                        break 'cycle1;
-                    }
-                }
-                i += 1;
-            }
+        let mut part = parts.append_object();
+        let suffix = CString::new(format!("#{i}")).unwrap_or_default();
+        part.set_text(c"id", &joined_text(640, &[o.id(), &suffix]));
+        part.set_text(c"wallId", o.text(c"wallId"));
+        part.set_text(c"kind", c"window");
+        part.set_text(c"style", style);
+        part.set_text(c"partOf", label);
+        part.set_number(c"width", width.round());
+        for key in [c"height", c"sill", c"offset"] {
+            part.set_number(key, o.num(key));
         }
+        for key in [c"glass", c"lites"] {
+            part.set_text(key, text_or(o, key, details.text(key)));
+        }
+        part.set_point(c"a", ends[0]);
+        part.set_point(c"b", ends[1]);
     }
-    if !hit.is_null() {
-        drop(a);
-        a = hit;
+}
+
+fn handing(o: PlanRef<'_>, r: PlanRef<'_>, spec: PlanRef<'_>) -> &'static CStr {
+    let right = o.flag(c"hingeAtB");
+    let pair = r.flag(c"pair");
+    let n = spec.number(c"panels", 1.0) as i32;
+    let pick = |yes: bool, a: &'static CStr, b: &'static CStr| if yes { a } else { b };
+    match r.text(c"family").to_bytes() {
+        b"hinged" | b"entry" | b"shower" | b"pocket" if pair => c"Pair",
+        b"hinged" | b"entry" | b"shower" => pick(right == o.flag(c"swingRight"), c"RH", c"LH"),
+        b"double" => c"Pair",
+        b"sliding" if n == 3 => c"OXO",
+        b"sliding" => pick(right, c"OX", c"XO"),
+        b"bypass" => c"Bypass",
+        b"pocket" => pick(right, c"Pocket right", c"Pocket left"),
+        b"bifold" if r.num(c"bifoldPanels") == 4.0 => c"Pair",
+        b"bifold" => pick(right, c"RH", c"LH"),
+        b"barn" => pick(right, c"Slides right", c"Slides left"),
+        b"garage" => c"Overhead",
+        b"casement" if n == 1 => pick(right, c"RH", c"LH"),
+        b"casement" => pick(n == 2, c"LH/RH", c"LH/F/RH"),
+        b"win-sliding" => pick(n == 3, c"XOX", c"XO"),
+        b"awning" => c"Top hinged",
+        b"hopper" => c"Bottom hinged",
+        b"single-hung" | b"double-hung" => c"Hung",
+        _ => c"-",
+    }
+}
+
+/// List the units of a mulled opening while they fit in a whole label.
+fn mulled_name<'a>(names: impl Iterator<Item = &'a CStr>) -> CString {
+    let mut label = b"Mulled Unit (".to_vec();
+    for (i, name) in names.enumerate() {
+        if label.len() + name.count_bytes() + 6 >= LABEL_LIMIT {
+            break;
+        }
+        if i != 0 {
+            label.extend_from_slice(b" + ");
+        }
+        label.extend_from_slice(name.to_bytes());
+    }
+    label.push(b')');
+    CString::new(label).unwrap_or_default()
+}
+
+fn single_name(o: PlanRef<'_>, r: PlanRef<'_>, spec: PlanRef<'_>) -> CString {
+    let title = spec.text(c"label");
+    let part_of = o.text(c"partOf");
+    if !part_of.is_empty() {
+        return joined_text(LABEL_LIMIT, &[title, c" (", part_of, c" component)"]);
+    }
+    let pair = (r.flag(c"pair") && (r.is(c"family", c"hinged") || r.is(c"family", c"pocket")))
+        || (r.num(c"bifoldPanels") == 4.0 && !contains_text(title, b"Double"));
+    let arch = r.num(c"rise") > 0.0
+        && ![&b"Arch"[..], b"Round", b"Eyebrow"]
+            .iter()
+            .any(|word| contains_text(title, word));
+    let double = if pair { c"Double " } else { c"" };
+    if arch {
+        let parts = [double, title, c" (", r.text(c"arch"), c" top)"];
+        joined_text(LABEL_LIMIT, &parts)
     } else {
-        push(rows, a);
-        setnum(a, c"_floor".as_ptr().cast_mut(), floor as f64);
-        setbool(
-            a,
-            c"_door".as_ptr().cast_mut(),
-            is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()),
-        );
-        setnum(a, c"_index".as_ptr().cast_mut(), count(rows) as f64);
+        joined_text(LABEL_LIMIT, &[double, title])
     }
-    setnum(
-        a,
-        c"qty".as_ptr().cast_mut(),
-        num(a, c"qty".as_ptr().cast_mut()) + 1.0f64,
-    );
-    append_unique(
-        a,
-        c"level".as_ptr().cast_mut(),
-        text(l, c"name".as_ptr().cast_mut()),
-        c", ".as_ptr().cast_mut(),
-    );
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            if sides[k as usize] >= 0 {
-                append_unique(
-                    a,
-                    c"room".as_ptr().cast_mut(),
-                    room_name(
-                        app.lib,
-                        p,
-                        (*(*faces).room.offset(sides[k as usize] as isize)).tag,
-                    ),
-                    c" / ".as_ptr().cast_mut(),
-                );
-            }
-            k += 1;
-        }
-    }
-    push(
-        ensure(a, c"refs".as_ptr().cast_mut(), ARRAY),
-        string_value(id(o)),
-    );
-    drop(r);
 }
 
-unsafe extern "C" fn opening_order(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Json = *(x as *mut *mut Json);
-    let b: *mut Json = *(y as *mut *mut Json);
-    let mut d: f64 = num(a, c"_floor".as_ptr().cast_mut()) - num(b, c"_floor".as_ptr().cast_mut());
-    if d == 0.0 {
-        d = ((flag(b, c"_door".as_ptr().cast_mut()) as i32)
-            - (flag(a, c"_door".as_ptr().cast_mut()) as i32)) as f64;
+fn opening_name(src: Source<'_>, o: PlanItem<'_>, r: PlanRef<'_>, spec: PlanRef<'_>) -> CString {
+    // SAFETY: the opening is live. We own the returned list, which may be null.
+    let parts = unsafe { ScheduleTree::from_raw(opening_parts(o.raw())) };
+    let parts = parts.item();
+    if parts.is_null() {
+        return single_name(o.view(), r, spec);
     }
-    if d == 0.0 {
-        d = num(b, c"_width".as_ptr().cast_mut()) - num(a, c"_width".as_ptr().cast_mut());
-    }
-    if d == 0.0 {
-        d = num(a, c"_index".as_ptr().cast_mut()) - num(b, c"_index".as_ptr().cast_mut());
-    }
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+    mulled_name(
+        parts
+            .items()
+            .map(|part| src.definition(part).text(c"label")),
+    )
 }
 
-unsafe fn opening_rows(p: *mut Json, window: bool, limited: *mut bool) -> *mut Json {
-    let a: *mut Json = node(ARRAY);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let openings: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let sum: bool = option(
-        get(app.prefs, c"doorWindowLibrary".as_ptr().cast_mut()),
-        c"sumSimilar".as_ptr().cast_mut(),
-        option(
-            app.prefs,
-            c"doorWindowLibrary.sumSimilar".as_ptr().cast_mut(),
-            true,
-        ),
-    );
-    {
-        let mut k: i32 = 0;
-        while k < count(levels) {
-            {
-                let l: *mut Json = at(levels, k);
-                let mut f: Faces = Faces::default();
-                let mut ready: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(openings) {
-                        {
-                            let o: *mut Json = at(openings, i);
-                            let w: *mut Json = host(p, o);
-                            if (is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"window".as_ptr().cast_mut(),
-                            ) as i32)
-                                != (window as i32)
-                                || !is(w, c"levelId".as_ptr().cast_mut(), id(l))
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !ready {
-                                ready = true;
-                                f = detect(p, id(l));
-                            }
-                            let parts: *mut Json = bay_components(o);
-                            if count(parts) != 0 {
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < count(parts) {
-                                        opening_row(p, l, k, w, at(parts, j), &raw mut f, a, sum);
-                                        j += 1;
-                                    }
-                                }
-                            } else {
-                                opening_row(p, l, k, w, o, &raw mut f, a, sum);
-                            }
-                            drop(parts);
-                        }
-                        i += 1;
-                    }
-                }
-                if (f.limited as i32) != 0 || count(a) >= 8192 {
-                    (*limited) = true;
-                }
-                free_faces(&raw mut f);
-            }
-            k += 1;
+fn glass_text(r: PlanRef<'_>, glazed: bool) -> CString {
+    if !glazed {
+        return c"-".to_owned();
+    }
+    let glass = match r.text(c"glass").to_bytes() {
+        b"frosted" => c"Frosted",
+        b"tinted" => c"Tinted",
+        _ => c"Clear",
+    };
+    let lites = r.text(c"lites");
+    if lites.is_empty() || lites == c"none" {
+        glass.to_owned()
+    } else {
+        joined_text(128, &[glass, c", ", lites, c" lites"])
+    }
+}
+
+/// Whether an existing row has every field of a new one, with equal values.
+fn same_opening(new: PlanRef<'_>, old: PlanRef<'_>) -> bool {
+    new.children().all(|field| {
+        let key = field.key().unwrap_or_default();
+        !old.field(key).is_null()
+            && old.num(key) == new.num(key)
+            && old.text(key) == field.as_text()
+    })
+}
+
+/// Openings on one floor. `sum` gives identical ones a single row.
+struct OpeningLevel<'a> {
+    src: Source<'a>,
+    level: PlanRef<'a>,
+    floor: i32,
+    sum: bool,
+}
+
+impl OpeningLevel<'_> {
+    fn row(
+        &self,
+        w: PlanItem<'_>,
+        o: PlanItem<'_>,
+        faces: &mut DetectedFaces,
+        rows: &mut PlanEdit<'_>,
+    ) {
+        if rows.view().count() >= ROW_LIMIT {
+            return;
         }
-    }
-    if count(a) > 1 {
-        qsort(
-            (*a).child as *mut c_void,
-            count(a) as usize,
-            size_of::<*mut Json>(),
-            opening_order as *mut c_void,
-        );
-    }
-    let labels: *mut Json = get(
-        get(settings(p), c"scheduleLabels".as_ptr().cast_mut()),
-        if (window as i32) != 0 {
-            c"window".as_ptr().cast_mut()
+        let src = self.src;
+        let mut sides = [0; 2];
+        // SAFETY: all nodes and faces are live. The lookup fills two sides.
+        let exterior = unsafe {
+            let faces = faces.as_ptr_for_read();
+            opening_rooms(faces, w.raw(), o.raw(), sides.as_mut_ptr())
+        };
+        let mut new = ScheduleTree::new(OBJECT);
+        self.describe(o, exterior, &mut new.edit());
+        let same = if self.sum {
+            let new = new.item().view();
+            rows.view().children().position(|b| same_opening(new, b))
         } else {
-            c"door".as_ptr().cast_mut()
-        },
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                let r: *mut Json = at(a, i);
-                let mut mark: [i8; 96] = [0; 96];
-                format_utf8!(
-                    ((&raw mut mark) as *mut i8),
-                    size_of::<[i8; 96]>(),
-                    c"%.64s%.0f".as_ptr().cast_mut(),
-                    (if !(get(labels, c"prefix".as_ptr().cast_mut())).is_null() {
-                        text(labels, c"prefix".as_ptr().cast_mut())
-                    } else {
-                        (if ((window as i32) != 0) {
-                            c"W".as_ptr().cast_mut()
-                        } else {
-                            c"D".as_ptr().cast_mut()
-                        })
-                    }),
-                    (clamp(
-                        round(number(labels, c"start".as_ptr().cast_mut(), 1.0f64)),
-                        0.0f64,
-                        10000000.0f64
-                    ) + (i as f64))
-                );
-                setstr(r, c"mark".as_ptr().cast_mut(), &raw mut mark as *mut i8);
-                if get(r, c"room".as_ptr().cast_mut()).is_null() {
-                    setstr(r, c"room".as_ptr().cast_mut(), c"-".as_ptr().cast_mut());
-                }
+            None
+        };
+        let index = f64::from(rows.view().count() + 1);
+        let mut a = if let Some(same) = same {
+            rows.at(same as i32)
+        } else {
+            let mut a = push_tree(rows, new);
+            a.set_number(c"_floor", f64::from(self.floor));
+            a.set_flag(c"_door", o.is(c"kind", c"door"));
+            a.set_number(c"_index", index);
+            a
+        };
+        let quantity = a.view().num(c"qty") + 1.0;
+        a.set_number(c"qty", quantity);
+        append_unique(&mut a, c"level", self.level.text(c"name"), c", ");
+        for side in sides {
+            if let Ok(side) = usize::try_from(side) {
+                let name = src.room_name(src.face_tag(faces, side));
+                append_unique(&mut a, c"room", name, c" / ");
             }
-            i += 1;
         }
+        a.default_array(c"refs");
+        push_text(&mut a.field(c"refs"), o.id());
     }
-    return a;
+
+    /// Every field that must match before openings share one row.
+    fn describe(&self, o: PlanItem<'_>, exterior: bool, a: &mut PlanEdit<'_>) {
+        let src = self.src;
+        // SAFETY: the opening is live, and we own its new detail object.
+        let details = unsafe { ScheduleTree::from_raw(opening_details(o.raw())) };
+        let r = details.item().view();
+        let spec = src.definition(o).view();
+        let window = o.is(c"kind", c"window");
+        // SAFETY: the buffer has the documented 80 bytes.
+        let size = unsafe { TextBuf::<80>::fill(|out| opening_size(src.plan.raw(), o.raw(), out)) };
+        a.set_text(c"size", text_or(o.view(), c"labelText", size.text()));
+        dimension_text(src, a, c"width", o.num(c"width"));
+        dimension_text(src, a, c"height", o.num(c"height"));
+        a.set_text(c"style", &opening_name(src, o, r, spec));
+        a.set_text(c"swing", handing(o.view(), r, spec));
+        let glazed =
+            spec.flag(c"glazed") || (r.is(c"family", c"garage") && r.flag(c"garageWindows"));
+        a.set_text(c"glass", &glass_text(r, glazed));
+        if r.flag(c"tempered") && (glazed || window) {
+            append_unique(a, c"notes", c"Tempered", c", ");
+        }
+        if window && r.flag(c"egress") {
+            append_unique(a, c"notes", c"Egress", c", ");
+        }
+        if !window && r.flag(c"fireDoor") {
+            append_unique(a, c"notes", c"Fire door", c", ");
+        }
+        dash_if_missing(a, c"notes");
+        if window {
+            dimension_text(src, a, c"sill", o.num(c"sill"));
+            dimension_text(src, a, c"top", o.num(c"height") + o.num(c"sill"));
+            if r.field(c"uFactor").kind() == NUMBER {
+                // SAFETY: snprintf is given the size of this buffer.
+                let u = unsafe {
+                    TextBuf::<32>::fill(|out| {
+                        snprintf(out, 32, c"%.2f".as_ptr().cast_mut(), r.num(c"uFactor"));
+                    })
+                };
+                a.set_text(c"ufactor", u.text());
+            } else {
+                a.set_text(c"ufactor", c"-");
+            }
+        }
+        let location = if exterior { c"Exterior" } else { c"Interior" };
+        a.set_text(c"location", location);
+        a.set_number(c"_width", o.num(c"width"));
+        a.set_number(c"_height", o.num(c"height"));
+    }
 }
 
+/// By floor, doors before windows, widest first, then in plan order.
+fn opening_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
+    let difference = [
+        a.num(c"_floor") - b.num(c"_floor"),
+        f64::from(b.flag(c"_door")) - f64::from(a.flag(c"_door")),
+        b.num(c"_width") - a.num(c"_width"),
+        a.num(c"_index") - b.num(c"_index"),
+    ]
+    .into_iter()
+    .find(|&d| d != 0.0);
+    number_sign(difference.unwrap_or(0.0))
+}
+
+fn mark_openings(p: PlanRef<'_>, window: bool, rows: &mut PlanEdit<'_>) {
+    let labels =
+        p.settings()
+            .field(c"scheduleLabels")
+            .field(if window { c"window" } else { c"door" });
+    let prefix = if !labels.field(c"prefix").is_null() {
+        labels.text(c"prefix")
+    } else if window {
+        c"W"
+    } else {
+        c"D"
+    };
+    let first = clamp(labels.number(c"start", 1.0).round(), 0.0, 10000000.0);
+    for i in 0..rows.view().count() {
+        let number = first + f64::from(i);
+        // SAFETY: the formatter is given the size of this buffer, and the
+        // prefix stays live. It also repairs a character split by the limit.
+        let mark = unsafe {
+            TextBuf::<96>::fill(|out| {
+                let format = c"%.64s%.0f".as_ptr().cast_mut();
+                format_utf8!(out, 96usize, format, prefix.as_ptr(), number);
+            })
+        };
+        let mut r = rows.at(i);
+        r.set_text(c"mark", mark.text());
+        dash_if_missing(&mut r, c"room");
+    }
+}
+
+fn opening_rows(src: Source<'_>, window: bool, sum: bool, limited: &mut bool) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    let mut rows = tree.edit();
+    for (k, level) in src.plan.field(c"levels").children().enumerate() {
+        let group = OpeningLevel {
+            src,
+            level,
+            floor: k as i32,
+            sum,
+        };
+        let mut faces = None;
+        for o in src.plan.item(c"openings").items() {
+            // SAFETY: both nodes are live, and the host wall belongs to the plan.
+            let w = unsafe { PlanItem::from_raw(host(src.plan.raw(), o.raw())) };
+            if o.is(c"kind", c"window") != window || !w.is(c"levelId", level.id()) {
+                continue;
+            }
+            let faces = faces.get_or_insert_with(|| src.faces(level));
+            // SAFETY: the opening is live. We own the parts, which may be null.
+            let parts = unsafe { ScheduleTree::from_raw(bay_components(o.raw())) };
+            if parts.item().count() == 0 {
+                group.row(w, o, faces, &mut rows);
+            }
+            for part in parts.item().items() {
+                group.row(w, part, faces, &mut rows);
+            }
+        }
+        if faces.is_some_and(|f| f.limited()) || rows.view().count() >= ROW_LIMIT {
+            *limited = true;
+        }
+    }
+    rows.sort_rows(opening_order);
+    mark_openings(src.plan.view(), window, &mut rows);
+    tree
+}
+
+/// Marks by opening ID, including the separate units of a bay.
 #[no_mangle]
 pub unsafe extern "C" fn opening_marks(p: *mut Json) -> *mut Json {
-    let marks: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                let mut limited: bool = false;
-                let rows: *mut Json = opening_rows(p, i != 0, &raw mut limited);
-                {
-                    let mut k: i32 = 0;
-                    while k < count(rows) {
-                        {
-                            let r: *mut Json = at(rows, k);
-                            let ids: *mut Json = get(r, c"refs".as_ptr().cast_mut());
-                            {
-                                let mut j: i32 = 0;
-                                while j < count(ids) {
-                                    setstr(
-                                        marks,
-                                        str(at(ids, j)),
-                                        text(r, c"mark".as_ptr().cast_mut()),
-                                    );
-                                    j += 1;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                drop(rows);
+    let src = Source::new(p);
+    let sum = sum_openings(PlanRef::from_raw(app.prefs));
+    let mut marks = ScheduleTree::new(OBJECT);
+    let mut edit = marks.edit();
+    for window in [false, true] {
+        let rows = opening_rows(src, window, sum, &mut false);
+        for r in rows.item().children() {
+            for id in r.field(c"refs").children() {
+                edit.set_text(id.as_text(), r.text(c"mark"));
             }
-            i += 1;
         }
     }
-    return marks;
+    marks.into_raw()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Cut {
-    pub floor: i32,
-    pub order: i32,
-    pub role: *mut i8,
-    pub member: *mut i8,
-    pub size: *mut i8,
-    pub length: f64,
-}
-unsafe extern "C" fn cut_order(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Cut = x as *mut Cut;
-    let b: *mut Cut = y as *mut Cut;
-    let mut d: i32 = (*a).floor - (*b).floor;
-    if d == 0 {
-        d = (*a).order - (*b).order;
+/// Owns the timbers and notes of one generated frame.
+struct FrameParts(HouseFrame);
+
+impl FrameParts {
+    fn timbers(&self) -> &[Timber] {
+        if self.0.items.is_null() || self.0.n <= 0 {
+            return &[];
+        }
+        // SAFETY: the frame owns `n` initialized timbers until it is dropped.
+        unsafe { std::slice::from_raw_parts(self.0.items, self.0.n as usize) }
     }
-    if d == 0 {
-        d = strcmp((*a).role, (*b).role);
-    }
-    if d == 0 {
-        d = strcmp((*a).size, (*b).size);
-    }
-    if d == 0 {
-        d = ((((*a).length > (*b).length) as i32) - (((*a).length < (*b).length) as i32));
-    }
-    return d;
 }
 
-unsafe fn level_position(p: *mut Json, key: *mut i8) -> i32 {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if is(at(levels, i), c"id".as_ptr().cast_mut(), key) {
-                return i;
-            }
-            i += 1;
-        }
+impl Drop for FrameParts {
+    fn drop(&mut self) {
+        // SAFETY: one owner, with no remaining references to the arrays.
+        unsafe { free_frame(&raw mut self.0) }
     }
-    return -1i32;
 }
 
-unsafe fn frame_rows(p: *mut Json, limited: *mut bool) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let mut f: HouseFrame = build_frame(p, FRAME_EVERY as u32, false, null_mut::<i8>());
-    let cuts: *mut Cut = (resize(
-        null_mut::<c_void>(),
-        (((f.n as usize) + 1usize) * size_of::<Cut>()),
-    ) as *mut Cut);
-    {
-        let mut i: i32 = 0;
-        while i < f.n {
-            {
-                let m: *mut Timber = f.items.offset(i as isize);
-                let roles: *mut Json = get(app.lib.data, c"timberRoles".as_ptr().cast_mut());
-                let mut order: i32 = 0;
-                while order < count(roles) && !(strcmp((*at(roles, order)).key, (*m).role) == 0) {
-                    order += 1;
-                }
-                let stock: *mut Lumber = lumber((*m).size);
-                (*cuts.offset(i as isize)) = Cut {
-                    floor: level_position(p, id((*m).level)),
-                    order: order,
-                    role: (*m).role,
-                    member: value(roles, (*m).role, (*m).role),
-                    size: if strcmp((*stock).size, (*m).size) == 0 {
-                        stock_label(stock)
-                    } else {
-                        (*m).size
-                    },
-                    length: round(timber_length(m) * 8.0f64 + 1e-08f64) / 8.0f64,
-                };
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        cuts as *mut c_void,
-        f.n as usize,
-        size_of::<Cut>(),
-        cut_order as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < f.n {
-            let mut j: i32 = i + 1;
-            while (j < f.n
-                && cut_order(
-                    cuts.offset(i as isize) as *mut c_void,
-                    cuts.offset(j as isize) as *mut c_void,
-                ) == 0)
-            {
-                j += 1;
-            }
-            if count(rows) >= 8192 {
-                (*limited) = true;
-                break 'cycle3;
-            }
-            let r: *mut Json = push(rows, node(OBJECT));
-            setstr(
-                r,
-                c"floor".as_ptr().cast_mut(),
-                text(
-                    at(levels, (*cuts.offset(i as isize)).floor),
-                    c"name".as_ptr().cast_mut(),
-                ),
-            );
-            setstr(
-                r,
-                c"member".as_ptr().cast_mut(),
-                (*cuts.offset(i as isize)).member,
-            );
-            setstr(
-                r,
-                c"size".as_ptr().cast_mut(),
-                (*cuts.offset(i as isize)).size,
-            );
-            dimension_text(
-                p,
-                r,
-                c"length".as_ptr().cast_mut(),
-                (*cuts.offset(i as isize)).length,
-            );
-            setnum(r, c"count".as_ptr().cast_mut(), (j - i) as f64);
-            i = j;
-        }
-    }
-    {
-        let place = limited;
-        *place = ((*place as i32) | (f.limited as i32)) != 0;
-        *place
+#[derive(Clone, Copy)]
+struct Cut<'a> {
+    floor: i32,
+    order: usize,
+    role: &'a CStr,
+    member: &'a CStr,
+    size: &'a CStr,
+    length: f64,
+}
+
+fn cut_order(a: &Cut<'_>, b: &Cut<'_>) -> Ordering {
+    a.floor
+        .cmp(&b.floor)
+        .then(a.order.cmp(&b.order))
+        .then_with(|| a.role.cmp(b.role))
+        .then_with(|| a.size.cmp(b.size))
+        .then_with(|| a.length.partial_cmp(&b.length).unwrap_or(Ordering::Equal))
+}
+
+/// Take the leading cuts that share one row.
+fn take_cuts<'a, 'b>(rest: &mut &'b [Cut<'a>]) -> Option<(Cut<'a>, usize)> {
+    let first = *rest.first()?;
+    let n = rest
+        .iter()
+        .position(|c| cut_order(&first, c).is_ne())
+        .unwrap_or(rest.len());
+    *rest = &rest[n..];
+    Some((first, n))
+}
+
+/// The cut list entry for one timber, to the nearest eighth of an inch.
+fn timber_cut<'a>(src: Source<'a>, m: &'a Timber) -> Cut<'a> {
+    let roles = src.catalog.field(c"timberRoles");
+    // SAFETY: a timber names its role and stock with terminated text, and its
+    // level is a node of the unchanged plan. Stock entries are permanent.
+    let (role, size, level, len) = unsafe {
+        let name = borrowed(m.size);
+        let stock = lumber(m.size);
+        let size = if borrowed((*stock).size) == name {
+            borrowed(stock_label(stock))
+        } else {
+            name
+        };
+        let len = timber_length((&raw const *m).cast_mut());
+        (borrowed(m.role), size, PlanRef::from_raw(m.level), len)
     };
-    free(cuts as *mut c_void);
-    free_frame(&raw mut f);
-    return rows;
+    Cut {
+        floor: src.level_position(level.id()),
+        order: roles
+            .children()
+            .position(|r| r.key() == Some(role))
+            .unwrap_or(roles.count().max(0) as usize),
+        role,
+        member: text_or(roles, role, role),
+        size,
+        length: (len * 8.0 + 1e-8).round() / 8.0,
+    }
+}
+
+fn frame_rows(src: Source<'_>, limited: &mut bool) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    let mut rows = tree.edit();
+    let every = FRAME_EVERY as u32;
+    // SAFETY: the plan is live, and the guard takes over the new frame.
+    let frame = unsafe { FrameParts(build_frame(src.plan.raw(), every, false, null_mut())) };
+    let mut cuts: Vec<Cut> = frame.timbers().iter().map(|m| timber_cut(src, m)).collect();
+    crt_sort(&mut cuts, cut_order);
+    let mut rest = &cuts[..];
+    while let Some((cut, n)) = take_cuts(&mut rest) {
+        if rows.view().count() >= ROW_LIMIT {
+            *limited = true;
+            break;
+        }
+        let mut r = rows.append_object();
+        r.set_text(c"floor", src.level_name(cut.floor));
+        r.set_text(c"member", cut.member);
+        r.set_text(c"size", cut.size);
+        dimension_text(src, &mut r, c"length", cut.length);
+        r.set_number(c"count", n as f64);
+    }
+    *limited |= frame.0.limited;
+    tree
+}
+
+/// One rating with its unit, or nothing when a number is expected but missing.
+fn rating_text(key: &CStr, suffix: &CStr, fields: PlanRef<'_>) -> Option<CString> {
+    if key == c"fuel" || key == c"face" {
+        return Some(match fields.text(key).to_bytes() {
+            b"gas" => c"Gas".to_owned(),
+            b"electric" => c"Electric".to_owned(),
+            _ => joined_text(128, &[fields.text(key)]),
+        });
+    }
+    if fields.field(key).kind() != NUMBER {
+        return None;
+    }
+    let x = fields.num(key);
+    if key == c"btu" && (1000.0..1e9).contains(&x) && x.floor() == x {
+        let n = x as i32;
+        let grouped = if n < 1000000 {
+            format!("{},{:03} BTU/h", n / 1000, n % 1000)
+        } else {
+            let (millions, thousands) = (n / 1000000, n / 1000 % 1000);
+            format!("{millions},{thousands:03},{:03} BTU/h", n % 1000)
+        };
+        return CString::new(grouped).ok();
+    }
+    // SAFETY: snprintf is given the size of this buffer and terminated text.
+    let text = unsafe {
+        TextBuf::<128>::fill(|out| {
+            let format = c"%.8g%s".as_ptr().cast_mut();
+            snprintf(out, 128, format, x, suffix.as_ptr());
+        })
+    };
+    Some(text.text().to_owned())
+}
+
+/// List the ratings set on an object, or else those of its catalog item.
+fn add_capacity(r: &mut PlanEdit<'_>, o: PlanRef<'_>, it: PlanRef<'_>) {
+    const RATINGS: [(&CStr, &CStr); 10] = [
+        (c"gallons", c" gal"),
+        (c"fuel", c""),
+        (c"btu", c" BTU/h"),
+        (c"afue", c"% AFUE"),
+        (c"tons", c" ton"),
+        (c"seer", c" SEER2"),
+        (c"watts", c" W"),
+        (c"cfm", c" CFM"),
+        (c"face", c""),
+        (c"pints", c" pints/day"),
+    ];
+    for (key, suffix) in RATINGS {
+        let fields = [o.field(c"props"), it.field(c"defaultProps")]
+            .into_iter()
+            .find(|fields| !fields.field(key).is_null());
+        if let Some(text) = fields.and_then(|fields| rating_text(key, suffix, fields)) {
+            append_unique(r, c"rating", &text, c", ");
+        }
+    }
+    dash_if_missing(r, c"rating");
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mep_capacity(r: *mut Json, o: *mut Json, it: *mut Json) {
-    const KEYS: [*mut i8; 10] = [
-        c"gallons".as_ptr().cast_mut(),
-        c"fuel".as_ptr().cast_mut(),
-        c"btu".as_ptr().cast_mut(),
-        c"afue".as_ptr().cast_mut(),
-        c"tons".as_ptr().cast_mut(),
-        c"seer".as_ptr().cast_mut(),
-        c"watts".as_ptr().cast_mut(),
-        c"cfm".as_ptr().cast_mut(),
-        c"face".as_ptr().cast_mut(),
-        c"pints".as_ptr().cast_mut(),
-    ];
-    const SUFFIX: [*mut i8; 10] = [
-        c" gal".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-        c" BTU/h".as_ptr().cast_mut(),
-        c"% AFUE".as_ptr().cast_mut(),
-        c" ton".as_ptr().cast_mut(),
-        c" SEER2".as_ptr().cast_mut(),
-        c" W".as_ptr().cast_mut(),
-        c" CFM".as_ptr().cast_mut(),
-        c"".as_ptr().cast_mut(),
-        c" pints/day".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let mut field: *mut Json =
-                    get(get(o, c"props".as_ptr().cast_mut()), KEYS[i as usize]);
-                if field.is_null() {
-                    field = get(
-                        get(it, c"defaultProps".as_ptr().cast_mut()),
-                        KEYS[i as usize],
-                    );
-                }
-                if field.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut s: [i8; 128] = [0; 128];
-                if i == 1 || i == 8 {
-                    let raw: *mut i8 = str(field);
-                    snprintf(
-                        &raw mut s as *mut i8,
-                        size_of::<[i8; 128]>(),
-                        c"%s".as_ptr().cast_mut(),
-                        if strcmp(raw, c"gas".as_ptr().cast_mut()) == 0 {
-                            c"Gas".as_ptr().cast_mut()
-                        } else {
-                            (if strcmp(raw, c"electric".as_ptr().cast_mut()) == 0 {
-                                c"Electric".as_ptr().cast_mut()
-                            } else {
-                                raw
-                            })
-                        },
-                    );
-                } else if i == 2
-                    && (*field).kind == NUMBER
-                    && (*field).number >= 1000.0f64
-                    && (*field).number < 1000000000.0f64
-                    && floor((*field).number) == (*field).number
-                {
-                    let n: i32 = (*field).number as i32;
-                    if n < 1000000 {
-                        snprintf(
-                            &raw mut s as *mut i8,
-                            size_of::<[i8; 128]>(),
-                            c"%d,%03d BTU/h".as_ptr().cast_mut(),
-                            n / 1000,
-                            n % 1000,
-                        );
-                    } else {
-                        snprintf(
-                            &raw mut s as *mut i8,
-                            size_of::<[i8; 128]>(),
-                            c"%d,%03d,%03d BTU/h".as_ptr().cast_mut(),
-                            n / 1000000,
-                            (n / 1000) % 1000,
-                            n % 1000,
-                        );
-                    }
-                } else if (*field).kind == NUMBER {
-                    snprintf(
-                        &raw mut s as *mut i8,
-                        size_of::<[i8; 128]>(),
-                        c"%.8g%s".as_ptr().cast_mut(),
-                        (*field).number,
-                        SUFFIX[i as usize],
-                    );
-                } else {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                append_unique(
-                    r,
-                    c"rating".as_ptr().cast_mut(),
-                    &raw mut s as *mut i8,
-                    c", ".as_ptr().cast_mut(),
-                );
-            }
-            i += 1;
-        }
-    }
-    if get(r, c"rating".as_ptr().cast_mut()).is_null() {
-        setstr(r, c"rating".as_ptr().cast_mut(), c"-".as_ptr().cast_mut());
-    }
+    let (o, it) = (PlanRef::from_raw(o), PlanRef::from_raw(it));
+    add_capacity(&mut PlanEdit::from_raw(r), o, it);
 }
 
-unsafe extern "C" fn equipment_order(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Json = *(x as *mut *mut Json);
-    let b: *mut Json = *(y as *mut *mut Json);
-    let mut d: f64 = num(a, c"_rank".as_ptr().cast_mut()) - num(b, c"_rank".as_ptr().cast_mut());
-    if d == 0.0 {
-        d = num(a, c"_level".as_ptr().cast_mut()) - num(b, c"_level".as_ptr().cast_mut());
+fn equipment_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
+    let difference = [
+        a.num(c"_rank") - b.num(c"_rank"),
+        a.num(c"_level") - b.num(c"_level"),
+        a.num(c"_kind") - b.num(c"_kind"),
+        b.num(c"_width") - a.num(c"_width"),
+    ]
+    .into_iter()
+    .find(|&d| d != 0.0);
+    if let Some(d) = difference {
+        // NaN sorts low here, unlike in the other schedules.
+        return if d > 0.0 {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
     }
-    if d == 0.0 {
-        d = num(a, c"_kind".as_ptr().cast_mut()) - num(b, c"_kind".as_ptr().cast_mut());
-    }
-    if d == 0.0 {
-        d = num(b, c"_width".as_ptr().cast_mut()) - num(a, c"_width".as_ptr().cast_mut());
-    }
-    if d != 0.0 {
-        return if d > 0.0f64 { 1 } else { (-1i32) };
-    }
-    let mut cmp: i32 = _stricmp(
-        text(a, c"category".as_ptr().cast_mut()),
-        text(b, c"category".as_ptr().cast_mut()),
-    );
-    if cmp == 0 {
-        cmp = _stricmp(
-            text(a, c"name".as_ptr().cast_mut()),
-            text(b, c"name".as_ptr().cast_mut()),
-        );
-    }
-    if cmp == 0 {
-        cmp =
-            (num(a, c"_order".as_ptr().cast_mut()) - num(b, c"_order".as_ptr().cast_mut())) as i32;
-    }
-    return cmp;
+    compare_names(a.text(c"category"), b.text(c"category"))
+        .then_with(|| compare_names(a.text(c"name"), b.text(c"name")))
+        .then_with(|| ((a.num(c"_order") - b.num(c"_order")) as i32).cmp(&0))
 }
 
-unsafe fn connection_text(r: *mut Json, ports: *mut Json) {
-    let mut types: [*mut i8; 5] = [
-        c"wh-cold".as_ptr().cast_mut(),
-        c"hot".as_ptr().cast_mut(),
-        c"cold".as_ptr().cast_mut(),
-        c"drain".as_ptr().cast_mut(),
-        c"gas".as_ptr().cast_mut(),
+fn connection_text(r: &mut PlanEdit<'_>, ports: PlanItem<'_>) {
+    const KINDS: [(&CStr, &CStr, &CStr); 4] = [
+        (c"hot", c"HW ", c"water"),
+        (c"cold", c"CW ", c"water"),
+        (c"drain", c"DR ", c"water"),
+        (c"gas", c"G ", c"gas"),
     ];
-    let mut labels: [*mut i8; 5] = [
-        c"".as_ptr().cast_mut(),
-        c"HW".as_ptr().cast_mut(),
-        c"CW".as_ptr().cast_mut(),
-        c"DR".as_ptr().cast_mut(),
-        c"G".as_ptr().cast_mut(),
-    ];
-    let mut drains: i32 = 0;
-    let parts: *mut Json = node(OBJECT);
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let mut i: i32 = 0;
-                'cycle2: while i < count(ports) {
-                    {
-                        let port: *mut Json = at(ports, i);
-                        if !is(port, c"type".as_ptr().cast_mut(), types[k as usize]) {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        if k == 0 {
-                            append_unique(
-                                r,
-                                c"connections".as_ptr().cast_mut(),
-                                c"CW in, HW out".as_ptr().cast_mut(),
-                                c", ".as_ptr().cast_mut(),
-                            );
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        if k == 3 {
-                            drains += 1;
-                        }
-                        let mut size: [i8; 80] = [0; 80];
-                        let mut buf: [i8; 96] = [0; 96];
-                        run_size(port, false, &raw mut size as *mut i8);
-                        snprintf(
-                            &raw mut buf as *mut i8,
-                            size_of::<[i8; 96]>(),
-                            c"%s %s".as_ptr().cast_mut(),
-                            labels[k as usize],
-                            &raw mut size as *mut i8,
-                        );
-                        append_unique(
-                            parts,
-                            if k == 4 {
-                                c"gas".as_ptr().cast_mut()
-                            } else {
-                                c"water".as_ptr().cast_mut()
-                            },
-                            &raw mut buf as *mut i8,
-                            c", ".as_ptr().cast_mut(),
-                        );
-                    }
-                    i += 1;
-                }
-            }
-            k += 1;
+    if ports.children().any(|port| port.is(c"type", c"wh-cold")) {
+        append_unique(r, c"connections", c"CW in, HW out", c", ");
+    }
+    let mut parts = ScheduleTree::new(OBJECT);
+    for (kind, label, group) in KINDS {
+        for port in ports.items().filter(|port| port.is(c"type", kind)) {
+            // SAFETY: the port is live, and the buffer has the required 80 bytes.
+            let size = unsafe { TextBuf::<80>::fill(|out| run_size(port.raw(), false, out)) };
+            let text = joined_text(96, &[label, size.text()]);
+            append_unique(&mut parts.edit(), group, &text, c", ");
         }
     }
-    let water: *mut i8 = text(parts, c"water".as_ptr().cast_mut());
+    let drain = |port: &PlanRef<'_>| port.is(c"type", c"drain");
+    let drains = ports.children().filter(drain).count();
+    let parts = parts.item();
+    let mut water = parts.text(c"water").to_owned();
     if drains > 1 {
-        let mut buf: [i8; 512] = [0; 512];
-        snprintf(
-            &raw mut buf as *mut i8,
-            size_of::<[i8; 512]>(),
-            c"%d \xc3\x97 (%s)".as_ptr().cast_mut(),
-            drains,
-            water,
-        );
-        append_unique(
-            r,
-            c"connections".as_ptr().cast_mut(),
-            &raw mut buf as *mut i8,
-            c", ".as_ptr().cast_mut(),
-        );
+        let times = CString::new(format!("{drains} \u{d7} (")).unwrap_or_default();
+        water = joined_text(512, &[&times, &water, c")"]);
+    }
+    append_unique(r, c"connections", &water, c", ");
+    append_unique(r, c"connections", parts.text(c"gas"), c", ");
+    dash_if_missing(r, c"connections");
+}
+
+fn same_equipment(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    let shown = [
+        c"_catalog",
+        c"size",
+        c"description",
+        c"mounting",
+        c"connections",
+        c"rating",
+    ];
+    a.num(c"_level") == b.num(c"_level") && shown.iter().all(|key| a.is(key, b.text(key)))
+}
+
+/// Count a unit on its existing row, or start a new one.
+fn add_equipment(rows: &mut PlanEdit<'_>, mut new: ScheduleTree) {
+    let r = new.item().view();
+    let found = rows.view().children().position(|z| same_equipment(z, r));
+    if let Some(index) = found {
+        let mut row = rows.at(index as i32);
+        let quantity = row.view().num(c"qty") + 1.0;
+        row.set_number(c"qty", quantity);
+        if !r.field(c"_length").is_null() {
+            let total = row.view().num(c"_length") + r.num(c"_length");
+            row.set_number(c"_length", total);
+        }
     } else {
-        append_unique(
-            r,
-            c"connections".as_ptr().cast_mut(),
-            water,
-            c", ".as_ptr().cast_mut(),
-        );
-    }
-    append_unique(
-        r,
-        c"connections".as_ptr().cast_mut(),
-        text(parts, c"gas".as_ptr().cast_mut()),
-        c", ".as_ptr().cast_mut(),
-    );
-    drop(parts);
-    if get(r, c"connections".as_ptr().cast_mut()).is_null() {
-        setstr(
-            r,
-            c"connections".as_ptr().cast_mut(),
-            c"-".as_ptr().cast_mut(),
-        );
+        let mut edit = new.edit();
+        edit.set_number(c"qty", 1.0);
+        edit.set_number(c"_order", f64::from(rows.view().count()));
+        push_tree(rows, new);
     }
 }
 
-unsafe fn add_equipment(rows: *mut Json, r: *mut Json) {
-    let mut match_: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(rows) {
-            {
-                let z: *mut Json = at(rows, i);
-                if num(z, c"_level".as_ptr().cast_mut()) == num(r, c"_level".as_ptr().cast_mut())
-                    && (is(
-                        z,
-                        c"_catalog".as_ptr().cast_mut(),
-                        text(r, c"_catalog".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                    && (is(
-                        z,
-                        c"size".as_ptr().cast_mut(),
-                        text(r, c"size".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                    && (is(
-                        z,
-                        c"description".as_ptr().cast_mut(),
-                        text(r, c"description".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                    && (is(
-                        z,
-                        c"mounting".as_ptr().cast_mut(),
-                        text(r, c"mounting".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                    && (is(
-                        z,
-                        c"connections".as_ptr().cast_mut(),
-                        text(r, c"connections".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                    && (is(
-                        z,
-                        c"rating".as_ptr().cast_mut(),
-                        text(r, c"rating".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                {
-                    match_ = z;
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
-    }
-    if !match_.is_null() {
-        setnum(
-            match_,
-            c"qty".as_ptr().cast_mut(),
-            num(match_, c"qty".as_ptr().cast_mut()) + 1.0f64,
-        );
-        if !get(r, c"_length".as_ptr().cast_mut()).is_null() {
-            setnum(
-                match_,
-                c"_length".as_ptr().cast_mut(),
-                num(match_, c"_length".as_ptr().cast_mut())
-                    + num(r, c"_length".as_ptr().cast_mut()),
-            );
-        }
-        drop(r);
+fn duct_row(src: Source<'_>, rows: &mut PlanEdit<'_>, o: PlanItem<'_>, info: PlanRef<'_>) {
+    let flex = o.is(c"kind", c"flex-duct");
+    let (kind, type_) = if flex {
+        (2.0, c"Flex duct")
+    } else if o.is(c"kind", c"supply-duct") {
+        (0.0, c"Supply duct")
     } else {
-        setnum(r, c"qty".as_ptr().cast_mut(), 1.0f64);
-        setnum(r, c"_order".as_ptr().cast_mut(), count(rows) as f64);
-        push(rows, r);
-    }
+        (1.0, c"Return duct")
+    };
+    let shape = if flex {
+        c"flex"
+    } else if o.is(c"shape", c"rect") {
+        c"rectangular"
+    } else {
+        c"round"
+    };
+    // SAFETY: the run is a live node of the plan, and the buffer has 80 bytes.
+    let (width, run, size) = unsafe {
+        (
+            run_width(o.raw()),
+            run_length(src.plan.raw(), o.raw()),
+            TextBuf::<80>::fill(|out| run_size(o.raw(), src.metric(), out)),
+        )
+    };
+    let height = src.length(o.num(c"z"));
+    let mounting = match o.text(c"elevation").to_bytes() {
+        b"ceiling" => c"In ceiling".to_owned(),
+        b"joists" => c"In floor joists".to_owned(),
+        _ => joined_text(240, &[height.text(), c" AFF"]),
+    };
+    let description = joined_text(240, &[info.text(c"title"), c", ", shape]);
+    let level = src.level_position(o.text(c"levelId"));
+    let mut tree = ScheduleTree::new(OBJECT);
+    let mut r = tree.edit();
+    r.set_number(c"_rank", 4.0);
+    r.set_number(c"_kind", kind);
+    r.set_number(c"_level", f64::from(level));
+    r.set_text(c"floor", src.level_name(level));
+    r.set_text(c"_catalog", o.text(c"kind"));
+    r.set_number(c"_width", width);
+    r.set_number(c"_length", run);
+    r.set_text(c"description", &description);
+    r.set_text(c"type", type_);
+    r.set_text(c"size", size.text());
+    r.set_text(c"mounting", &mounting);
+    add_equipment(rows, tree);
 }
 
-unsafe fn duct_row(p: *mut Json, rows: *mut Json, o: *mut Json) {
-    let flex: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"flex-duct".as_ptr().cast_mut(),
-    );
-    let rect: bool =
-        !flex && (is(o, c"shape".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) as i32) != 0;
-    let supply: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"supply-duct".as_ptr().cast_mut(),
-    );
-    let r: *mut Json = node(OBJECT);
-    let mut buf: [i8; 240] = [0; 240];
-    let mut len: [i8; 64] = [0; 64];
-    let level: i32 = level_position(p, text(o, c"levelId".as_ptr().cast_mut()));
-    setnum(r, c"_rank".as_ptr().cast_mut(), 4.0f64);
-    setnum(
-        r,
-        c"_kind".as_ptr().cast_mut(),
-        (if (flex as i32) != 0 {
-            2
-        } else {
-            (if (supply as i32) != 0 { 0 } else { 1 })
-        }) as f64,
-    );
-    setnum(r, c"_level".as_ptr().cast_mut(), level as f64);
-    setstr(
-        r,
-        c"floor".as_ptr().cast_mut(),
-        text(
-            at(get(p, c"levels".as_ptr().cast_mut()), level),
-            c"name".as_ptr().cast_mut(),
-        ),
-    );
-    setstr(
-        r,
-        c"_catalog".as_ptr().cast_mut(),
-        text(o, c"kind".as_ptr().cast_mut()),
-    );
-    setnum(r, c"_width".as_ptr().cast_mut(), run_width(o));
-    setnum(r, c"_length".as_ptr().cast_mut(), run_length(p, o));
-    snprintf(
-        &raw mut buf as *mut i8,
-        size_of::<[i8; 240]>(),
-        c"%s, %s".as_ptr().cast_mut(),
-        text(run_info(o), c"title".as_ptr().cast_mut()),
-        if (flex as i32) != 0 {
-            c"flex".as_ptr().cast_mut()
-        } else {
-            (if (rect as i32) != 0 {
-                c"rectangular".as_ptr().cast_mut()
-            } else {
-                c"round".as_ptr().cast_mut()
-            })
-        },
-    );
-    setstr(
-        r,
-        c"description".as_ptr().cast_mut(),
-        &raw mut buf as *mut i8,
-    );
-    setstr(
-        r,
-        c"type".as_ptr().cast_mut(),
-        if (flex as i32) != 0 {
-            c"Flex duct".as_ptr().cast_mut()
-        } else {
-            (if (supply as i32) != 0 {
-                c"Supply duct".as_ptr().cast_mut()
-            } else {
-                c"Return duct".as_ptr().cast_mut()
-            })
-        },
-    );
-    let mut size: [i8; 80] = [0; 80];
-    run_size(o, units(p) >= MM, &raw mut size as *mut i8);
-    setstr(r, c"size".as_ptr().cast_mut(), &raw mut size as *mut i8);
-    plan_length(&raw mut len as *mut i8, num(o, c"z".as_ptr().cast_mut()), p);
-    snprintf(
-        &raw mut buf as *mut i8,
-        size_of::<[i8; 240]>(),
-        c"%s AFF".as_ptr().cast_mut(),
-        &raw mut len as *mut i8,
-    );
-    setstr(
-        r,
-        c"mounting".as_ptr().cast_mut(),
-        if (is(
-            o,
-            c"elevation".as_ptr().cast_mut(),
-            c"ceiling".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"In ceiling".as_ptr().cast_mut()
-        } else {
-            (if (is(
-                o,
-                c"elevation".as_ptr().cast_mut(),
-                c"joists".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"In floor joists".as_ptr().cast_mut()
-            } else {
-                (&raw mut buf as *mut i8)
-            })
-        },
-    );
-    add_equipment(rows, r);
-}
-
-unsafe fn equipment_rows(p: *mut Json, hvac: bool, limited: *mut bool) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                let it: *mut Json = definition(app.lib, o);
-                let meta: *mut Json = get(it, c"mep".as_ptr().cast_mut());
-                if it.is_null()
-                    || ((_strnicmp(
-                        text(it, c"category".as_ptr().cast_mut()),
-                        c"Mechanical/HVAC".as_ptr().cast_mut(),
-                        15usize,
-                    ) == 0) as i32)
-                        != (hvac as i32)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ports: *mut Json = (if (hvac as i32) != 0 {
-                    null_mut::<Json>()
-                } else {
-                    mep_ports(p, o)
-                });
-                if !hvac
-                    && !is(
-                        meta,
-                        c"role".as_ptr().cast_mut(),
-                        c"water-heater".as_ptr().cast_mut(),
-                    )
-                    && !is(
-                        meta,
-                        c"role".as_ptr().cast_mut(),
-                        c"plumbing-equipment".as_ptr().cast_mut(),
-                    )
-                    && !is(
-                        meta,
-                        c"role".as_ptr().cast_mut(),
-                        c"plumbing-fixture".as_ptr().cast_mut(),
-                    )
-                    && count(ports) == 0
-                {
-                    drop(ports);
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(rows) >= 8192 {
-                    drop(ports);
-                    (*limited) = true;
-                    break 'cycle1;
-                }
-                let r: *mut Json = node(OBJECT);
-                let level: i32 = level_position(p, text(o, c"levelId".as_ptr().cast_mut()));
-                let rank: i32 = if (is(
-                    meta,
-                    c"role".as_ptr().cast_mut(),
-                    c"supply-register".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    2
-                } else {
-                    (if (is(
-                        meta,
-                        c"role".as_ptr().cast_mut(),
-                        c"return-grille".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        3
-                    } else {
-                        (if (is(
-                            meta,
-                            c"role".as_ptr().cast_mut(),
-                            c"terminal".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            1
-                        } else {
-                            0
-                        })
-                    })
-                };
-                setnum(r, c"_rank".as_ptr().cast_mut(), rank as f64);
-                setnum(r, c"_level".as_ptr().cast_mut(), level as f64);
-                setstr(r, c"_catalog".as_ptr().cast_mut(), id(it));
-                setstr(
-                    r,
-                    c"floor".as_ptr().cast_mut(),
-                    text(at(levels, level), c"name".as_ptr().cast_mut()),
-                );
-                setstr(
-                    r,
-                    c"category".as_ptr().cast_mut(),
-                    text(it, c"category".as_ptr().cast_mut()),
-                );
-                setstr(
-                    r,
-                    c"name".as_ptr().cast_mut(),
-                    text(it, c"name".as_ptr().cast_mut()),
-                );
-                let mut name: *mut i8 = value(
-                    o,
-                    c"label".as_ptr().cast_mut(),
-                    text(it, c"name".as_ptr().cast_mut()),
-                );
-                let mut label: [i8; 1024] = [0; 1024];
-                if !hvac && !cabinet_type(o).is_null() {
-                    let c: Cabinet = cabinet(p, o);
-                    let mut b: [Basin; 2] = [Basin::default(); 2];
-                    let n: i32 = cabinet_basins(c, &raw mut b as *mut Basin);
-                    snprintf(
-                        &raw mut label as *mut i8,
-                        size_of::<[i8; 1024]>(),
-                        c"%s - %s".as_ptr().cast_mut(),
-                        name,
-                        if (c.vanity as i32) != 0 {
-                            (if n > 1 {
-                                c"2 lavatories".as_ptr().cast_mut()
-                            } else {
-                                c"lavatory".as_ptr().cast_mut()
-                            })
-                        } else {
-                            c"kitchen sink".as_ptr().cast_mut()
-                        },
-                    );
-                    name = &raw mut label as *mut i8;
-                }
-                setstr(r, c"description".as_ptr().cast_mut(), name);
-                size_text(
-                    p,
-                    r,
-                    c"size".as_ptr().cast_mut(),
-                    num(o, c"width".as_ptr().cast_mut()),
-                    num(o, c"depth".as_ptr().cast_mut()),
-                    num(o, c"height".as_ptr().cast_mut()),
-                );
-                mep_capacity(r, o, it);
-                if hvac {
-                    let mut types: [*mut i8; 4] = [
-                        c"Equipment".as_ptr().cast_mut(),
-                        c"Heating terminal".as_ptr().cast_mut(),
-                        c"Supply".as_ptr().cast_mut(),
-                        c"Return".as_ptr().cast_mut(),
-                    ];
-                    setstr(r, c"type".as_ptr().cast_mut(), types[rank as usize]);
-                    let mut len: [i8; 64] = [0; 64];
-                    let mut pos: [i8; 96] = [0; 96];
-                    plan_length(
-                        &raw mut len as *mut i8,
-                        num(o, c"elevation".as_ptr().cast_mut()),
-                        p,
-                    );
-                    let wall: bool = is(
-                        it,
-                        c"mount".as_ptr().cast_mut(),
-                        c"wall".as_ptr().cast_mut(),
-                    );
-                    snprintf(
-                        &raw mut pos as *mut i8,
-                        size_of::<[i8; 96]>(),
-                        c"%s%s AFF".as_ptr().cast_mut(),
-                        if (wall as i32) != 0 {
-                            c"Wall, ".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                        &raw mut len as *mut i8,
-                    );
-                    setstr(
-                        r,
-                        c"mounting".as_ptr().cast_mut(),
-                        if (is(
-                            it,
-                            c"mount".as_ptr().cast_mut(),
-                            c"ceiling".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            c"Ceiling".as_ptr().cast_mut()
-                        } else {
-                            (if (wall as i32) != 0
-                                || num(o, c"elevation".as_ptr().cast_mut()) > 0.0f64
-                            {
-                                (&raw mut pos as *mut i8)
-                            } else {
-                                c"Floor".as_ptr().cast_mut()
-                            })
-                        },
-                    );
-                } else {
-                    connection_text(r, ports);
-                }
-                drop(ports);
-                add_equipment(rows, r);
-            }
-            i += 1;
+/// Name the sink in a cabinet, since the cabinet itself is not the fixture.
+fn equipment_name(src: Source<'_>, o: PlanItem<'_>, name: &CStr, hvac: bool) -> CString {
+    let name = text_or(o.view(), c"label", name);
+    // SAFETY: the plan and object are live. A cabinet has at most two basins.
+    let sink = unsafe {
+        if hvac || cabinet_type(o.raw()).is_null() {
+            return name.to_owned();
         }
+        let c = cabinet(src.plan.raw(), o.raw());
+        let mut basins = [Basin::default(); 2];
+        let n = cabinet_basins(c, basins.as_mut_ptr());
+        match (c.vanity, n > 1) {
+            (true, true) => c"2 lavatories",
+            (true, false) => c"lavatory",
+            _ => c"kitchen sink",
+        }
+    };
+    joined_text(1024, &[name, c" - ", sink])
+}
+
+fn mounting_text(src: Source<'_>, o: PlanRef<'_>, it: PlanRef<'_>) -> CString {
+    let elevation = o.num(c"elevation");
+    let prefix = match it.text(c"mount").to_bytes() {
+        b"ceiling" => return c"Ceiling".to_owned(),
+        b"wall" => c"Wall, ",
+        _ if elevation > 0.0 => c"",
+        _ => return c"Floor".to_owned(),
+    };
+    joined_text(96, &[prefix, src.length(elevation).text(), c" AFF"])
+}
+
+fn equipment_rows(src: Source<'_>, hvac: bool, limited: &mut bool) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    let mut rows = tree.edit();
+    for o in src.plan.item(c"objects").items() {
+        let it = src.definition(o);
+        let category = it.text(c"category");
+        let mechanical = category
+            .to_bytes()
+            .get(..15)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"Mechanical/HVAC"));
+        if it.is_null() || mechanical != hvac {
+            continue;
+        }
+        let role = it.field(c"mep").text(c"role").to_bytes();
+        // SAFETY: the plan and object are live, and we own the new port list.
+        let ports = unsafe {
+            ScheduleTree::from_raw(if hvac {
+                null_mut()
+            } else {
+                mep_ports(src.plan.raw(), o.raw())
+            })
+        };
+        let plumbing = matches!(
+            role,
+            b"water-heater" | b"plumbing-equipment" | b"plumbing-fixture"
+        );
+        if !hvac && !plumbing && ports.item().count() == 0 {
+            continue;
+        }
+        if rows.view().count() >= ROW_LIMIT {
+            *limited = true;
+            break;
+        }
+        let (rank, type_) = match role {
+            b"supply-register" => (2.0, c"Supply"),
+            b"return-grille" => (3.0, c"Return"),
+            b"terminal" => (1.0, c"Heating terminal"),
+            _ => (0.0, c"Equipment"),
+        };
+        let level = src.level_position(o.text(c"levelId"));
+        let mut new = ScheduleTree::new(OBJECT);
+        let mut r = new.edit();
+        r.set_number(c"_rank", rank);
+        r.set_number(c"_level", f64::from(level));
+        r.set_text(c"_catalog", it.id());
+        r.set_text(c"floor", src.level_name(level));
+        r.set_text(c"category", category);
+        r.set_text(c"name", it.text(c"name"));
+        let name = equipment_name(src, o, it.text(c"name"), hvac);
+        r.set_text(c"description", &name);
+        size_text(src, &mut r, o.view());
+        add_capacity(&mut r, o.view(), it.view());
+        if hvac {
+            r.set_text(c"type", type_);
+            r.set_text(c"mounting", &mounting_text(src, o.view(), it.view()));
+        } else {
+            connection_text(&mut r, ports.item());
+        }
+        add_equipment(&mut rows, new);
     }
     if hvac {
-        let runs: *mut Json = get(p, c"mepRuns".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(runs) {
-                if is(
-                    run_info(at(runs, i)),
-                    c"family".as_ptr().cast_mut(),
-                    c"duct".as_ptr().cast_mut(),
-                ) {
-                    if count(rows) >= 8192 {
-                        (*limited) = true;
-                        break 'cycle2;
-                    }
-                    duct_row(p, rows, at(runs, i));
-                }
-                i += 1;
+        for o in src.plan.item(c"mepRuns").items() {
+            // SAFETY: the run is live, and its type belongs to the catalog.
+            let info = unsafe { PlanRef::from_raw(run_info(o.raw())) };
+            if !info.is(c"family", c"duct") {
+                continue;
             }
+            if rows.view().count() >= ROW_LIMIT {
+                *limited = true;
+                break;
+            }
+            duct_row(src, &mut rows, o, info);
         }
     }
-    if count(rows) > 1 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            equipment_order as *mut c_void,
-        );
-    }
-    let mut codes: [i32; 3] = [0; 3];
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                let rank: i32 = num(r, c"_rank".as_ptr().cast_mut()) as i32;
-                let k: i32 = if rank < 2 {
-                    0
-                } else {
-                    (if rank < 4 { 1 } else { 2 })
-                };
-                let mut buf: [i8; 96] = [0; 96];
-                snprintf(
-                    &raw mut buf as *mut i8,
-                    size_of::<[i8; 96]>(),
-                    c"%c%d".as_ptr().cast_mut(),
-                    if (hvac as i32) != 0 {
-                        (*c"MGD".as_ptr().cast_mut().offset(k as isize) as i32)
-                    } else {
-                        80
-                    },
-                    {
-                        let place = (&raw mut codes as *mut i32).offset(k as isize);
-                        *place += 1;
-                        *place
-                    },
-                );
-                setstr(r, c"mark".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-                if k == 2 {
-                    let mut len: [i8; 64] = [0; 64];
-                    plan_length(
-                        &raw mut len as *mut i8,
-                        num(r, c"_length".as_ptr().cast_mut()),
-                        p,
-                    );
-                    snprintf(
-                        &raw mut buf as *mut i8,
-                        size_of::<[i8; 96]>(),
-                        c"%s total".as_ptr().cast_mut(),
-                        &raw mut len as *mut i8,
-                    );
-                    setstr(r, c"rating".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-                }
-            }
-            i += 1;
+    rows.sort_rows(equipment_order);
+    mark_equipment(src, hvac, &mut rows);
+    tree
+}
+
+/// Number equipment, grilles and ducts separately. Ducts also show a total.
+fn mark_equipment(src: Source<'_>, hvac: bool, rows: &mut PlanEdit<'_>) {
+    let mut used = [0; 3];
+    for i in 0..rows.view().count() {
+        let mut r = rows.at(i);
+        let rank = r.view().num(c"_rank") as i32;
+        let group = usize::from(rank >= 2) + usize::from(rank >= 4);
+        let code = if hvac { ['M', 'G', 'D'][group] } else { 'P' };
+        used[group] += 1;
+        set_string(&mut r, c"mark", format!("{code}{}", used[group]));
+        if group == 2 {
+            let total = src.length(r.view().num(c"_length"));
+            r.set_text(c"rating", &joined_text(96, &[total.text(), c" total"]));
         }
     }
-    return rows;
 }
 
-unsafe fn plant_dimensions(p: *mut Json, r: *mut Json, key: *mut i8, height: f64, spread: f64) {
-    let mut h: [i8; 64] = [0; 64];
-    let mut w: [i8; 64] = [0; 64];
-    let mut size: [i8; 144] = [0; 144];
-    format_plant_size(&raw mut h as *mut i8, height, units(p));
-    format_plant_size(&raw mut w as *mut i8, spread, units(p));
-    snprintf(
-        &raw mut size as *mut i8,
-        size_of::<[i8; 144]>(),
-        c"%s \xc3\x97 %s".as_ptr().cast_mut(),
-        &raw mut h as *mut i8,
-        &raw mut w as *mut i8,
-    );
-    setstr(r, key, &raw mut size as *mut i8);
+fn plant_dimensions(src: Source<'_>, r: &mut PlanEdit<'_>, key: &CStr, plant: PlanRef<'_>) {
+    let h = src.plant_size(plant.num(c"height"));
+    let w = src.plant_size(plant.num(c"spread"));
+    r.set_text(key, &joined_text(144, &[h.text(), c" \xc3\x97 ", w.text()]));
 }
 
-unsafe fn plant_rows(p: *mut Json, limited: *mut bool) -> *mut Json {
-    let rows: *mut Json = node(ARRAY);
-    let data: *mut Json = plant_schedule(p, null_mut::<i8>(), false);
-    let items: *mut Json = get(app.lib.data, c"items".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let it: *mut Json = at(items, i);
-                let sp: *mut Json = get(it, c"plant".as_ptr().cast_mut());
-                if sp.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < count(data) {
-                        {
-                            let g: *mut Json = at(data, k);
-                            if !is(g, c"id".as_ptr().cast_mut(), id(it)) {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if count(rows) >= 8192 {
-                                (*limited) = true;
-                                break 'cycle2;
-                            }
-                            let r: *mut Json = push(rows, node(OBJECT));
-                            let zones: *mut Json = get(sp, c"zones".as_ptr().cast_mut());
-                            let sun: *mut Json = get(sp, c"sun".as_ptr().cast_mut());
-                            setnum(
-                                r,
-                                c"qty".as_ptr().cast_mut(),
-                                num(g, c"qty".as_ptr().cast_mut()),
-                            );
-                            setstr(
-                                r,
-                                c"name".as_ptr().cast_mut(),
-                                text(sp, c"name".as_ptr().cast_mut()),
-                            );
-                            setstr(
-                                r,
-                                c"botanical".as_ptr().cast_mut(),
-                                text(sp, c"botanical".as_ptr().cast_mut()),
-                            );
-                            setstr(
-                                r,
-                                c"type".as_ptr().cast_mut(),
-                                text(
-                                    get(app.lib.data, c"plantTypes".as_ptr().cast_mut()),
-                                    text(sp, c"type".as_ptr().cast_mut()),
-                                ),
-                            );
-                            plant_dimensions(
-                                p,
-                                r,
-                                c"size".as_ptr().cast_mut(),
-                                num(g, c"height".as_ptr().cast_mut()),
-                                num(g, c"spread".as_ptr().cast_mut()),
-                            );
-                            plant_dimensions(
-                                p,
-                                r,
-                                c"mature".as_ptr().cast_mut(),
-                                num(sp, c"height".as_ptr().cast_mut()),
-                                num(sp, c"spread".as_ptr().cast_mut()),
-                            );
-                            let mut buf: [i8; 512] = [0; 512];
-                            if count(zones) == 2 {
-                                snprintf(
-                                    &raw mut buf as *mut i8,
-                                    size_of::<[i8; 512]>(),
-                                    c"%g\xe2\x80\x93%g".as_ptr().cast_mut(),
-                                    (*at(zones, 0)).number,
-                                    (*at(zones, 1)).number,
-                                );
-                                setstr(r, c"zones".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-                            }
-                            {
-                                let mut j: i32 = 0;
-                                while j < count(sun) {
-                                    {
-                                        let s: *mut i8 = str(at(sun, j));
-                                        append_unique(
-                                            r,
-                                            c"_sun".as_ptr().cast_mut(),
-                                            if strcmp(s, c"full".as_ptr().cast_mut()) == 0 {
-                                                c"Full sun".as_ptr().cast_mut()
-                                            } else {
-                                                (if strcmp(s, c"part".as_ptr().cast_mut()) == 0 {
-                                                    c"Part shade".as_ptr().cast_mut()
-                                                } else {
-                                                    c"Shade".as_ptr().cast_mut()
-                                                })
-                                            },
-                                            c", ".as_ptr().cast_mut(),
-                                        );
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            snprintf(
-                                &raw mut buf as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"%s / %s".as_ptr().cast_mut(),
-                                text(r, c"_sun".as_ptr().cast_mut()),
-                                if (is(
-                                    sp,
-                                    c"water".as_ptr().cast_mut(),
-                                    c"medium".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                {
-                                    c"Medium".as_ptr().cast_mut()
-                                } else {
-                                    (if (is(
-                                        sp,
-                                        c"water".as_ptr().cast_mut(),
-                                        c"low".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0
-                                    {
-                                        c"Low".as_ptr().cast_mut()
-                                    } else {
-                                        c"High".as_ptr().cast_mut()
-                                    })
-                                },
-                            );
-                            setstr(r, c"needs".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-                        }
-                        k += 1;
-                    }
-                }
+fn plant_row(src: Source<'_>, r: &mut PlanEdit<'_>, group: PlanRef<'_>, species: PlanItem<'_>) {
+    r.set_number(c"qty", group.num(c"qty"));
+    r.set_text(c"name", species.text(c"name"));
+    r.set_text(c"botanical", species.text(c"botanical"));
+    let type_ = species.text(c"type");
+    r.set_text(c"type", src.catalog.field(c"plantTypes").text(type_));
+    plant_dimensions(src, r, c"size", group);
+    plant_dimensions(src, r, c"mature", species.view());
+    let zones = species.item(c"zones");
+    if zones.count() == 2 {
+        let [low, high] = [0, 1].map(|i| zones.child(i).stored_number());
+        // SAFETY: snprintf is given the size of this buffer.
+        let text = unsafe {
+            TextBuf::<512>::fill(|out| {
+                let format = c"%g\xe2\x80\x93%g".as_ptr().cast_mut();
+                snprintf(out, 512, format, low, high);
+            })
+        };
+        r.set_text(c"zones", text.text());
+    }
+    for sun in species.field(c"sun").children() {
+        let label = match sun.as_text().to_bytes() {
+            b"full" => c"Full sun",
+            b"part" => c"Part shade",
+            _ => c"Shade",
+        };
+        append_unique(r, c"_sun", label, c", ");
+    }
+    let water = match species.text(c"water").to_bytes() {
+        b"medium" => c"Medium",
+        b"low" => c"Low",
+        _ => c"High",
+    };
+    let needs = joined_text(512, &[r.view().text(c"_sun"), c" / ", water]);
+    r.set_text(c"needs", &needs);
+}
+
+/// Plant groups in catalog order.
+fn plant_rows(src: Source<'_>, limited: &mut bool) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    let mut rows = tree.edit();
+    // SAFETY: the plan and catalog are live, and we own the new list.
+    let (groups, catalog) = unsafe {
+        let groups = plant_schedule(src.plan.raw(), null_mut(), false);
+        (
+            ScheduleTree::from_raw(groups),
+            PlanItem::from_raw(src.lib.data),
+        )
+    };
+    for it in catalog.item(c"items").items() {
+        let species = it.item(c"plant");
+        if species.is_null() {
+            continue;
+        }
+        let groups = groups.item();
+        for group in groups.children().filter(|g| g.is(c"id", it.id())) {
+            if rows.view().count() >= ROW_LIMIT {
+                *limited = true;
+                return tree;
             }
-            i += 1;
+            plant_row(src, &mut rows.append_object(), group, species);
         }
     }
-    drop(data);
-    return rows;
+    tree
 }
 
+fn cabinet_rows(src: Source<'_>) -> ScheduleTree {
+    // SAFETY: the plan is live, and we own the new list.
+    let mut tree = unsafe { ScheduleTree::from_raw(cabinet_schedule(src.plan.raw(), null_mut())) };
+    let mut rows = tree.edit();
+    for i in 0..rows.view().count() {
+        let mut r = rows.at(i);
+        let code = r.view().text(c"code").to_owned();
+        r.set_text(c"label", &code);
+    }
+    tree
+}
+
+fn fixture_rows(src: Source<'_>) -> ScheduleTree {
+    // SAFETY: the plan is live, and we own the new list.
+    let mut tree = unsafe { ScheduleTree::from_raw(fixture_schedule(src.plan.raw(), null_mut())) };
+    let mut rows = tree.edit();
+    let objects = src.plan.field(c"objects");
+    for i in 0..rows.view().count() {
+        let mut r = rows.at(i);
+        let o = objects.find_id(r.view().id());
+        let item = text_or(o, c"label", r.view().text(c"name")).to_owned();
+        let rank = match r.view().text(c"kind").to_bytes() {
+            b"Appliance" => 0.0,
+            b"Plumbing" => 1.0,
+            _ => 2.0,
+        };
+        r.set_text(c"item", &item);
+        r.set_number(c"_rank", rank);
+        r.set_number(c"_order", f64::from(i));
+    }
+    rows.sort_rows(equipment_order);
+    for i in 0..rows.view().count() {
+        rows.at(i).set_number(c"no", f64::from(i + 1));
+    }
+    tree
+}
+
+/// Copy the count on each floor to its own field, named by the level ID.
+fn spread_levels(tree: &mut ScheduleTree) {
+    for i in 0..tree.item().count() {
+        let counts: Vec<(CString, f64)> = tree
+            .item()
+            .child(i)
+            .item(c"levels")
+            .items()
+            .map(|field| {
+                let path = [c"level:", field.key().unwrap_or_default()];
+                (joined_text(320, &path), field.stored_number())
+            })
+            .collect();
+        let mut rows = tree.edit();
+        let mut r = rows.at(i);
+        for (path, n) in &counts {
+            r.set_number(path, *n);
+        }
+    }
+}
+
+fn electrical_rows(src: Source<'_>) -> ScheduleTree {
+    // SAFETY: the plan is live, and we own the new list.
+    let mut tree =
+        unsafe { ScheduleTree::from_raw(electrical_schedule(src.plan.raw(), null_mut())) };
+    spread_levels(&mut tree);
+    tree
+}
+
+/// Rooms, walls, furniture and notes, floor by floor.
+fn level_rows(src: Source<'_>, key: &CStr, limited: &mut bool) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    if src.catalog.field(c"schedules").find_id(key).is_null() {
+        return tree;
+    }
+    let notes = key == c"note-schedule";
+    // SAFETY: the plan is live, and we own the new numbers.
+    let numbers = unsafe {
+        ScheduleTree::from_raw(if notes {
+            note_numbers(src.plan.raw())
+        } else {
+            null_mut()
+        })
+    };
+    let mut rows = tree.edit();
+    let mut floors = 0;
+    for l in src.plan.field(c"levels").children() {
+        let floor = if l.is(c"kind", c"floor") {
+            floors += 1;
+            floors
+        } else {
+            0
+        };
+        let mut faces = src.faces(l);
+        match key.to_bytes() {
+            b"note-schedule" => {
+                notes_for_level(src, l, &faces, &mut rows, numbers.item().view());
+            }
+            b"furniture-schedule" => furniture_rows(src, l, &faces, &mut rows),
+            b"wall-schedule" => wall_rows(src, l, &faces, &mut rows),
+            _ => room_rows(src, l, &mut faces, floor, &mut rows),
+        }
+        *limited |= faces.limited();
+        if rows.view().count() >= ROW_LIMIT {
+            *limited = true;
+            break;
+        }
+    }
+    if notes {
+        rows.sort_rows(|a, b| number_sign(a.num(c"no") - b.num(c"no")));
+    }
+    tree
+}
+
+fn build_rows(src: Source<'_>, key: &CStr, sum: bool, limited: &mut bool) -> ScheduleTree {
+    let mut tree = match key.to_bytes() {
+        b"window-schedule" => opening_rows(src, true, sum, limited),
+        b"door-schedule" => opening_rows(src, false, sum, limited),
+        b"plants" => plant_rows(src, limited),
+        b"framing" => frame_rows(src, limited),
+        b"hvac-schedule" => equipment_rows(src, true, limited),
+        b"plumbing-fixture-schedule" => equipment_rows(src, false, limited),
+        b"cabinet-schedule" => cabinet_rows(src),
+        b"fixtures" => fixture_rows(src),
+        b"electrical-schedule" => electrical_rows(src),
+        _ => level_rows(src, key, limited),
+    };
+    let mut rows = tree.edit();
+    for i in (ROW_LIMIT..rows.view().count()).rev() {
+        *limited = true;
+        rows.remove(i);
+    }
+    tree
+}
+
+/// # Safety
+/// `p` is a live plan, `key` is terminated text and `limited` is null or
+/// writable. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_data(
     p: *mut Json,
     key: *mut i8,
-    mut limited: *mut bool,
+    limited: *mut bool,
 ) -> *mut Json {
-    let mut capped: bool = false;
-    if limited.is_null() {
-        limited = &raw mut capped;
+    let mut capped = false;
+    let sum = sum_openings(PlanRef::from_raw(app.prefs));
+    let rows = build_rows(Source::new(p), borrowed(key), sum, &mut capped);
+    if !limited.is_null() {
+        limited.write(capped);
     }
-    (*limited) = false;
-    if strcmp(key, c"window-schedule".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"door-schedule".as_ptr().cast_mut()) == 0
-    {
-        return opening_rows(
-            p,
-            strcmp(key, c"window-schedule".as_ptr().cast_mut()) == 0,
-            limited,
+    rows.into_raw()
+}
+
+#[cfg(test)]
+pub(crate) fn test_tree(source: &str) -> ScheduleTree {
+    // SAFETY: the parser only reads this text and returns an independent tree.
+    let tree =
+        unsafe { ScheduleTree::from_raw(parse(source.as_ptr().cast_mut().cast(), source.len())) };
+    assert!(!tree.item().is_null(), "invalid test tree");
+    tree
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(rows: &ScheduleTree) -> Vec<String> {
+        rows.item()
+            .children()
+            .map(|r| r.id().to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// A source without a catalog, for rows that need no native lookups.
+    fn bare(p: &ScheduleTree) -> Source<'_> {
+        Source {
+            lib: Library {
+                data: null_mut(),
+                models: null_mut(),
+                bytes: 0,
+                stock: null_mut(),
+                stock_bytes: 0,
+            },
+            plan: p.item(),
+            catalog: PlanItem::none().view(),
+        }
+    }
+
+    #[test]
+    fn joined_text_stops_where_a_c_buffer_would() {
+        assert_eq!(joined_text(6, &[c"abc", c"def"]).as_c_str(), c"abcde");
+        assert_eq!(joined_text(7, &[c"abc", c"def"]).as_c_str(), c"abcdef");
+        assert_eq!(joined_text(1, &[c"abc"]).as_c_str(), c"");
+        assert_eq!(joined_text(3, &[c"abc", c"def"]).as_c_str(), c"ab");
+    }
+
+    #[test]
+    fn values_are_listed_once_and_stay_under_the_limit() {
+        let mut row = ScheduleTree::new(OBJECT);
+        let mut r = row.edit();
+        for name in [c"Den", c"Den, Hall", c"", c"Den", c"Hall"] {
+            append_unique(&mut r, c"room", name, c", ");
+        }
+        assert_eq!(r.view().text(c"room"), c"Den, Den, Hall, Hall");
+        assert_eq!(r.view().field(c"_values_room").count(), 3);
+        let long = CString::new("x".repeat(TEXT_LIMIT)).unwrap();
+        append_unique(&mut r, c"room", &long, c", ");
+        assert_eq!(r.view().text(c"room"), c"Den, Den, Hall, Hall");
+        dash_if_missing(&mut r, c"room");
+        dash_if_missing(&mut r, c"notes");
+        assert_eq!(r.view().text(c"notes"), c"-");
+        assert_eq!(r.view().text(c"room"), c"Den, Den, Hall, Hall");
+    }
+
+    #[test]
+    fn room_labels_read_down_then_across() {
+        let mut rooms = [v(50., 10.), v(0., 30.), v(20., 10.00005), v(f64::NAN, 10.)];
+        assert_eq!(location_order(rooms[0], rooms[2]), Ordering::Greater);
+        assert_eq!(location_order(rooms[0], rooms[1]), Ordering::Less);
+        assert_eq!(location_order(rooms[0], rooms[3]), Ordering::Equal);
+        crt_sort(&mut rooms[..3], |&a, &b| location_order(a, b));
+        assert_eq!(rooms.map(|r| r.x)[..3], [20., 50., 0.]);
+    }
+
+    #[test]
+    fn walls_sort_by_type_then_thickness_after_earlier_floors() {
+        let mut rows = test_tree(
+            r#"[{"id":"z","type":"Z"},
+                {"id":"a","type":"stud","_thick":4,"_index":3},
+                {"id":"b","type":"Brick","_thick":4,"_index":2},
+                {"id":"c","type":"STUD","_thick":6,"_index":1},
+                {"id":"d","type":"Stud","_thick":4,"_index":0}]"#,
         );
+        sort_tail(&mut rows.edit(), 1, wall_order);
+        number_rows(&mut rows.edit(), 1, 'W');
+        assert_eq!(ids(&rows), ["z", "b", "c", "d", "a"]);
+        assert!(rows.item().at(0).field(c"no").is_null());
+        assert_eq!(rows.item().at(1).text(c"no"), c"W02");
+        assert_eq!(rows.item().at(4).text(c"no"), c"W05");
+        sort_tail(&mut rows.edit(), 5, wall_order);
+        assert_eq!(ids(&rows), ["z", "b", "c", "d", "a"]);
     }
-    if strcmp(key, c"plants".as_ptr().cast_mut()) == 0 {
-        return plant_rows(p, limited);
-    }
-    if strcmp(key, c"framing".as_ptr().cast_mut()) == 0 {
-        return frame_rows(p, limited);
-    }
-    if strcmp(key, c"plumbing-fixture-schedule".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"hvac-schedule".as_ptr().cast_mut()) == 0
-    {
-        return equipment_rows(
-            p,
-            strcmp(key, c"hvac-schedule".as_ptr().cast_mut()) == 0,
-            limited,
-        );
-    }
-    let mut rows: *mut Json = null_mut::<Json>();
-    if strcmp(key, c"cabinet-schedule".as_ptr().cast_mut()) == 0 {
-        rows = cabinet_schedule(p, null_mut::<i8>());
-        {
-            let mut i: i32 = 0;
-            while i < count(rows) {
-                {
-                    let r: *mut Json = at(rows, i);
-                    setstr(
-                        r,
-                        c"label".as_ptr().cast_mut(),
-                        text(r, c"code".as_ptr().cast_mut()),
-                    );
-                }
-                i += 1;
-            }
+
+    #[test]
+    fn equal_names_keep_the_windows_tie_order() {
+        // The original sorter moves the largest name last, so ties reverse
+        // only where its short selection pass swaps them.
+        let names = [c"b", c"A", c"a", c"B", c"c"];
+        let mut tagged: Vec<(usize, &CStr)> = names.into_iter().enumerate().collect();
+        crt_sort(&mut tagged, |a, b| compare_names(a.1, b.1));
+        let mut rows = ScheduleTree::new(ARRAY);
+        for (i, name) in names.iter().enumerate() {
+            let mut edit = rows.edit();
+            let mut r = edit.append_object();
+            r.set_text(c"name", name);
+            r.set_number(c"i", i as f64);
         }
-    } else if strcmp(key, c"fixtures".as_ptr().cast_mut()) == 0 {
-        rows = fixture_schedule(p, null_mut::<i8>());
-        {
-            let mut i: i32 = 0;
-            while i < count(rows) {
-                {
-                    let r: *mut Json = at(rows, i);
-                    let o: *mut Json = find_id(get(p, c"objects".as_ptr().cast_mut()), id(r));
-                    setstr(
-                        r,
-                        c"item".as_ptr().cast_mut(),
-                        value(
-                            o,
-                            c"label".as_ptr().cast_mut(),
-                            text(r, c"name".as_ptr().cast_mut()),
-                        ),
-                    );
-                    setnum(
-                        r,
-                        c"_rank".as_ptr().cast_mut(),
-                        (if (is(
-                            r,
-                            c"kind".as_ptr().cast_mut(),
-                            c"Appliance".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            0
-                        } else {
-                            (if (is(
-                                r,
-                                c"kind".as_ptr().cast_mut(),
-                                c"Plumbing".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                            {
-                                1
-                            } else {
-                                2
-                            })
-                        }) as f64,
-                    );
-                    setnum(r, c"_order".as_ptr().cast_mut(), i as f64);
-                }
-                i += 1;
-            }
-        }
-        if count(rows) > 1 {
-            qsort(
-                (*rows).child as *mut c_void,
-                count(rows) as usize,
-                size_of::<*mut Json>(),
-                equipment_order as *mut c_void,
-            );
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(rows) {
-                setnum(at(rows, i), c"no".as_ptr().cast_mut(), (i + 1) as f64);
-                i += 1;
-            }
-        }
-    } else if strcmp(key, c"electrical-schedule".as_ptr().cast_mut()) == 0 {
-        rows = electrical_schedule(p, null_mut::<i8>());
-        {
-            let mut i: i32 = 0;
-            while i < count(rows) {
-                {
-                    let r: *mut Json = at(rows, i);
-                    let levels: *mut Json = get(r, c"levels".as_ptr().cast_mut());
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(levels) {
-                            {
-                                let field: *mut Json = at(levels, j);
-                                let mut path: [i8; 320] = [0; 320];
-                                snprintf(
-                                    &raw mut path as *mut i8,
-                                    size_of::<[i8; 320]>(),
-                                    c"level:%s".as_ptr().cast_mut(),
-                                    (*field).key,
-                                );
-                                setnum(r, &raw mut path as *mut i8, (*field).number);
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-    } else {
-        rows = node(ARRAY);
-        if schedule_definition(key).is_null() {
-            return rows;
-        }
-        let notes: bool = strcmp(key, c"note-schedule".as_ptr().cast_mut()) == 0;
-        let numbers: *mut Json = (if (notes as i32) != 0 {
-            note_numbers(p)
-        } else {
-            null_mut::<Json>()
+        sort_tail(&mut rows.edit(), 0, |a, b| {
+            compare_names(a.text(c"name"), b.text(c"name"))
         });
-        let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-        let mut floor: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            'cycle6: while i < count(levels) {
-                {
-                    let l: *mut Json = at(levels, i);
-                    let number0: i32 = if (is(
-                        l,
-                        c"kind".as_ptr().cast_mut(),
-                        c"floor".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        {
-                            floor += 1;
-                            floor
-                        }
-                    } else {
-                        0
-                    };
-                    let mut f: Faces = detect(p, id(l));
-                    if notes {
-                        notes_for_level(p, l, &raw mut f, rows, numbers);
-                    } else if strcmp(key, c"furniture-schedule".as_ptr().cast_mut()) == 0 {
-                        furniture_rows(p, l, &raw mut f, rows);
-                    } else if strcmp(key, c"wall-schedule".as_ptr().cast_mut()) == 0 {
-                        wall_rows(p, l, &raw mut f, rows);
-                    } else {
-                        room_rows(p, l, &raw mut f, number0, rows);
-                    }
-                    {
-                        let place = limited;
-                        *place = ((*place as i32) | (f.limited as i32)) != 0;
-                        *place
-                    };
-                    free_faces(&raw mut f);
-                    if count(rows) >= 8192 {
-                        (*limited) = true;
-                        break 'cycle6;
-                    }
-                }
-                i += 1;
-            }
-        }
-        drop(numbers);
-        if (notes as i32) != 0 && count(rows) > 1 {
-            qsort(
-                (*rows).child as *mut c_void,
-                count(rows) as usize,
-                size_of::<*mut Json>(),
-                by_number as *mut c_void,
-            );
-        }
+        let order: Vec<usize> = rows
+            .item()
+            .children()
+            .map(|r| r.num(c"i") as usize)
+            .collect();
+        assert_eq!(order, tagged.iter().map(|t| t.0).collect::<Vec<_>>());
     }
-    if count(rows) > 8192 {
-        (*limited) = true;
-        while count(rows) > 8192 {
-            remove_at(rows, count(rows) - 1);
-        }
+
+    #[test]
+    fn openings_list_doors_first_then_the_widest() {
+        let mut rows = test_tree(
+            r#"[{"id":"a","_floor":1,"_door":true,"_width":90,"_index":1},
+                {"id":"b","_floor":0,"_door":false,"_width":60,"_index":2},
+                {"id":"c","_floor":0,"_door":true,"_width":30,"_index":3},
+                {"id":"d","_floor":0,"_door":true,"_width":36,"_index":5},
+                {"id":"e","_floor":0,"_door":true,"_width":36,"_index":4}]"#,
+        );
+        rows.edit().sort_rows(opening_order);
+        assert_eq!(ids(&rows), ["e", "d", "c", "b", "a"]);
     }
-    return rows;
+
+    #[test]
+    fn opening_marks_use_the_plan_prefix_and_start() {
+        let p = test_tree(r#"{"settings":{"scheduleLabels":{"door":{"prefix":"DR","start":17}}}}"#);
+        let mut rows = test_tree(r#"[{"room":"Den"},{}]"#);
+        mark_openings(p.item().view(), false, &mut rows.edit());
+        assert_eq!(rows.item().at(0).text(c"mark"), c"DR17");
+        assert_eq!(rows.item().at(1).text(c"mark"), c"DR18");
+        assert_eq!(rows.item().at(0).text(c"room"), c"Den");
+        assert_eq!(rows.item().at(1).text(c"room"), c"-");
+        mark_openings(p.item().view(), true, &mut rows.edit());
+        assert_eq!(rows.item().at(0).text(c"mark"), c"W1");
+    }
+
+    #[test]
+    fn identical_openings_match_on_every_listed_field() {
+        let rows = test_tree(
+            r#"[{"size":"3068","_width":36,"room":"Den","qty":2},
+                {"size":"3068","_width":30},{"size":"3068"}]"#,
+        );
+        let new = test_tree(r#"{"size":"3068","_width":36}"#);
+        let matches: Vec<bool> = rows
+            .item()
+            .children()
+            .map(|old| same_opening(new.item().view(), old))
+            .collect();
+        assert_eq!(matches, [true, false, false]);
+    }
+
+    #[test]
+    fn opening_labels_describe_units_and_handing() {
+        let o = test_tree(r#"{"hingeAtB":true,"swingRight":true}"#);
+        let left = test_tree(r#"{"hingeAtB":false,"swingRight":true}"#);
+        let hinged = test_tree(r#"{"family":"hinged","pair":false,"rise":4,"arch":"round"}"#);
+        let pair = test_tree(r#"{"family":"hinged","pair":true}"#);
+        let spec = test_tree(r#"{"label":"Panel Door","panels":1}"#);
+        let spec = spec.item().view();
+        let name = |o: &ScheduleTree, r: &ScheduleTree| {
+            single_name(o.item().view(), r.item().view(), spec)
+        };
+        assert_eq!(name(&o, &hinged).as_c_str(), c"Panel Door (round top)");
+        assert_eq!(name(&o, &pair).as_c_str(), c"Double Panel Door");
+        let part = test_tree(r#"{"partOf":"Bay"}"#);
+        assert_eq!(name(&part, &pair).as_c_str(), c"Panel Door (Bay component)");
+        let hand =
+            |o: &ScheduleTree, r: &ScheduleTree| handing(o.item().view(), r.item().view(), spec);
+        assert_eq!(hand(&o, &hinged), c"RH");
+        assert_eq!(hand(&left, &hinged), c"LH");
+        assert_eq!(hand(&o, &pair), c"Pair");
+        assert_eq!(hand(&o, &spec_family("casement")), c"RH");
+        assert_eq!(hand(&o, &spec_family("win-sliding")), c"XO");
+        assert_eq!(hand(&o, &spec_family("other")), c"-");
+        let units = [c"Fixed", c"Casement"];
+        assert_eq!(
+            mulled_name(units.into_iter()).as_c_str(),
+            c"Mulled Unit (Fixed + Casement)"
+        );
+        let long = CString::new("x".repeat(1500)).unwrap();
+        let clipped = mulled_name([c"Fixed", &long, &long].into_iter());
+        assert_eq!(clipped.count_bytes(), 13 + 5 + 3 + 1500 + 1);
+    }
+
+    fn spec_family(family: &str) -> ScheduleTree {
+        test_tree(&format!(r#"{{"family":"{family}"}}"#))
+    }
+
+    #[test]
+    fn glass_lists_tint_and_lites() {
+        let r = test_tree(r#"{"glass":"tinted","lites":"2x2"}"#);
+        assert_eq!(
+            glass_text(r.item().view(), true).as_c_str(),
+            c"Tinted, 2x2 lites"
+        );
+        assert_eq!(glass_text(r.item().view(), false).as_c_str(), c"-");
+        let r = test_tree(r#"{"lites":"none"}"#);
+        assert_eq!(glass_text(r.item().view(), true).as_c_str(), c"Clear");
+    }
+
+    #[test]
+    fn bay_units_leave_out_posts_and_narrow_sides() {
+        let o = test_tree(r#"{"id":"w1","wallId":"a","height":48,"sill":24,"glass":"tinted"}"#);
+        let details = test_tree(r#"{"glass":"clear","lites":"3x3"}"#);
+        let points = [v(-40., 0.), v(-34., 0.), v(34., 0.), v(54., 0.), v(0., 0.)];
+        let mut parts = ScheduleTree::new(ARRAY);
+        bay_parts(
+            o.item().view(),
+            details.item().view(),
+            c"Bay",
+            &points,
+            &[c"side", c"center", c"side"],
+            &mut parts.edit(),
+        );
+        assert_eq!(ids(&parts), ["w1#1", "w1#2"]);
+        let part = parts.item().at(0);
+        assert_eq!(part.num(c"width"), 65.0);
+        assert_eq!(part.text(c"glass"), c"tinted");
+        assert_eq!(part.text(c"lites"), c"3x3");
+        assert_eq!(part.text(c"style"), c"center");
+        assert_eq!(part.point(c"b").x, 34.0);
+        assert_eq!(parts.item().at(1).num(c"width"), 18.0);
+    }
+
+    #[test]
+    fn cuts_group_by_floor_role_stock_and_length() {
+        let cut = |floor, order, size, length| Cut {
+            floor,
+            order,
+            role: c"stud",
+            member: c"Stud",
+            size,
+            length,
+        };
+        let mut cuts = [
+            cut(1, 0, c"2x4", 96.),
+            cut(0, 1, c"2x6", 96.),
+            cut(0, 1, c"2x4", 92.625),
+            cut(0, 0, c"2x8", 10.),
+            cut(0, 1, c"2x4", 92.625),
+            cut(0, 1, c"2x4", 12.),
+        ];
+        crt_sort(&mut cuts, cut_order);
+        let mut rest = &cuts[..];
+        let mut groups = Vec::new();
+        while let Some((c, n)) = take_cuts(&mut rest) {
+            groups.push((c.floor, c.size.to_str().unwrap(), c.length, n));
+        }
+        assert_eq!(
+            groups,
+            [
+                (0, "2x8", 10., 1),
+                (0, "2x4", 12., 1),
+                (0, "2x4", 92.625, 2),
+                (0, "2x6", 96., 1),
+                (1, "2x4", 96., 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn capacities_prefer_the_object_and_group_thousands() {
+        let o = test_tree(r#"{"props":{"btu":36000,"fuel":"gas","cfm":"bad"}}"#);
+        let it = test_tree(r#"{"defaultProps":{"gallons":40,"btu":1,"tons":2.5,"cfm":5}}"#);
+        let mut row = ScheduleTree::new(OBJECT);
+        add_capacity(&mut row.edit(), o.item().view(), it.item().view());
+        assert_eq!(
+            row.item().text(c"rating"),
+            c"40 gal, Gas, 36,000 BTU/h, 2.5 ton"
+        );
+        let text = |source: &str| {
+            let fields = test_tree(source);
+            rating_text(c"btu", c" BTU/h", fields.item().view())
+        };
+        assert_eq!(
+            text(r#"{"btu":1234567}"#).unwrap().as_c_str(),
+            c"1,234,567 BTU/h"
+        );
+        assert_eq!(text(r#"{"btu":999}"#).unwrap().as_c_str(), c"999 BTU/h");
+        assert_eq!(text(r#"{"btu":"999"}"#), None);
+        let mut empty = ScheduleTree::new(OBJECT);
+        add_capacity(&mut empty.edit(), it.item().view(), o.item().view());
+        assert_eq!(empty.item().text(c"rating"), c"-");
+    }
+
+    #[test]
+    fn repeated_equipment_shares_a_row_and_totals_its_length() {
+        let mut rows = ScheduleTree::new(ARRAY);
+        for source in [
+            r#"{"_level":0,"_catalog":"duct","size":"8","_length":10}"#,
+            r#"{"_level":1,"_catalog":"duct","size":"8","_length":10}"#,
+            r#"{"_level":0,"_catalog":"duct","size":"8","_length":5}"#,
+        ] {
+            add_equipment(&mut rows.edit(), test_tree(source));
+        }
+        let view = rows.item();
+        assert_eq!(view.count(), 2);
+        assert_eq!(
+            (view.at(0).num(c"qty"), view.at(0).num(c"_length")),
+            (2., 15.)
+        );
+        assert_eq!(
+            (view.at(1).num(c"qty"), view.at(1).num(c"_order")),
+            (1., 1.)
+        );
+    }
+
+    #[test]
+    fn equipment_is_numbered_by_group_in_schedule_order() {
+        let p = test_tree("{}");
+        let mut rows = test_tree(
+            r#"[{"id":"grille","_rank":3},{"id":"b","_rank":0,"name":"b","_order":1},
+                {"id":"register","_rank":2},{"id":"a","_rank":0,"name":"A","_order":2},
+                {"id":"b0","_rank":0,"name":"B","_order":0}]"#,
+        );
+        rows.edit().sort_rows(equipment_order);
+        assert_eq!(ids(&rows), ["a", "b0", "b", "register", "grille"]);
+        mark_equipment(bare(&p), true, &mut rows.edit());
+        let marks: Vec<_> = rows
+            .item()
+            .children()
+            .map(|r| r.text(c"mark").to_owned())
+            .collect();
+        assert_eq!(
+            marks,
+            [c"M1", c"M2", c"M3", c"G1", c"G2"].map(CStr::to_owned)
+        );
+    }
+
+    #[test]
+    fn device_counts_become_one_field_per_floor() {
+        let mut rows = test_tree(r#"[{"levels":{"up":2,"down":1}},{}]"#);
+        spread_levels(&mut rows);
+        assert_eq!(rows.item().at(0).num(c"level:up"), 2.0);
+        assert_eq!(rows.item().at(0).num(c"level:down"), 1.0);
+        assert_eq!(rows.item().at(1).count(), 0);
+    }
+
+    #[test]
+    fn categories_and_preferences_have_the_original_fallbacks() {
+        assert_eq!(subcategory(c"Furniture/Seating/Low"), c"Seating/Low");
+        assert_eq!(subcategory(c"Furniture"), c"Furniture");
+        assert_eq!(subcategory(c"Decor/"), c"");
+        let sum = |source: &str| sum_openings(test_tree(source).item().view());
+        assert!(sum("{}"));
+        assert!(!sum(r#"{"doorWindowLibrary.sumSimilar":false}"#));
+        assert!(sum(
+            r#"{"doorWindowLibrary.sumSimilar":false,"doorWindowLibrary":{"sumSimilar":true}}"#
+        ));
+    }
 }

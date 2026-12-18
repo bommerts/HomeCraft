@@ -873,21 +873,6 @@ pub unsafe extern "C" fn fixture_replacement(p: *mut Json, o: *mut Json, item: *
     return true;
 }
 
-unsafe extern "C" fn fixture_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Json = *(a as *mut *mut Json);
-    let y: *mut Json = *(b as *mut *mut Json);
-    let cmp: i32 = (num(x, c"order".as_ptr().cast_mut()) as i32)
-        - (num(y, c"order".as_ptr().cast_mut()) as i32);
-    return if cmp != 0 {
-        cmp
-    } else {
-        _stricmp(
-            text(x, c"name".as_ptr().cast_mut()),
-            text(y, c"name".as_ptr().cast_mut()),
-        )
-    };
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn fixture_schedule(p: *mut Json, level: *mut i8) -> *mut Json {
     let rows: *mut Json = node(ARRAY);
@@ -1023,12 +1008,11 @@ pub unsafe extern "C" fn fixture_schedule(p: *mut Json, level: *mut i8) -> *mut 
         }
     }
     if count(rows) > 1 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            fixture_order as *mut c_void,
-        );
+        PlanEdit::from_raw(rows).sort_rows(|x, y| {
+            (x.num(c"order") as i32)
+                .cmp(&(y.num(c"order") as i32))
+                .then_with(|| compare_names(x.text(c"name"), y.text(c"name")))
+        });
     }
     return rows;
 }

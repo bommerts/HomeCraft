@@ -1219,86 +1219,79 @@ struct Position {
     pub o: *mut Json,
     pub coordinate: f64,
 }
-unsafe extern "C" fn sort_position(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Position = x as *mut Position;
-    let b: *mut Position = y as *mut Position;
-    return ((((*a).coordinate > (*b).coordinate) as i32)
-        - (((*a).coordinate < (*b).coordinate) as i32));
+fn align_coordinate(bounds: Bounds, how: usize) -> f64 {
+    let c = middle(bounds);
+    [
+        bounds.lo.x,
+        bounds.hi.x,
+        bounds.lo.y,
+        bounds.hi.y,
+        c.x,
+        c.y,
+        c.x,
+        c.y,
+    ][how]
+}
+
+fn align_positions(
+    positions: &mut [Position],
+    bounds: Bounds,
+    how: usize,
+    mut move_item: impl FnMut(*mut Json, V) -> bool,
+) -> bool {
+    if positions.len() < 2 || how > 7 {
+        return false;
+    }
+    if how >= 6 {
+        crt_sort(positions, |a, b| {
+            compare_measure(a.coordinate, b.coordinate)
+        });
+    }
+    let first = positions[0].coordinate;
+    let last = positions.len() - 1;
+    let span = positions[last].coordinate - first;
+    let target = align_coordinate(bounds, how);
+    for (i, item) in positions.iter().enumerate() {
+        let goal = if how < 6 {
+            target
+        } else {
+            first + span * i as f64 / last as f64
+        };
+        let d = goal - item.coordinate;
+        let delta = if matches!(how, 0 | 1 | 4 | 6) {
+            v(d, 0.0)
+        } else {
+            v(0.0, d)
+        };
+        if d.abs() > 1e-7 && !move_item(item.o, delta) {
+            return false;
+        }
+    }
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn align_items(how: i32) -> bool {
-    let n: i32 = selection_count();
-    if n < 2 || how < 0 || how > 7 {
+    let n = selection_count();
+    if n < 2 || !(0..=7).contains(&how) {
         return false;
     }
-    let b: Bounds = selection_bounds();
-    let positions: *mut Position =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<Position>())) as *mut Position);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let o: *mut Json = selected_at(i);
-                let r: Bounds = item_bounds(o);
-                if !r.valid {
-                    free(positions as *mut c_void);
-                    return false;
-                }
-                let c: V = middle(r);
-                let mut values: [f64; 8] = [r.lo.x, r.hi.x, r.lo.y, r.hi.y, c.x, c.y, c.x, c.y];
-                (*positions.offset(i as isize)) = Position {
-                    o: o,
-                    coordinate: values[how as usize],
-                };
-            }
-            i += 1;
+    let bounds = selection_bounds();
+    let mut positions = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let o = selected_at(i);
+        let r = item_bounds(o);
+        if !r.valid {
+            return false;
         }
+        positions.push(Position {
+            o,
+            coordinate: align_coordinate(r, how as usize),
+        });
     }
-    if how >= 6 {
-        qsort(
-            positions as *mut c_void,
-            n as usize,
-            size_of::<Position>(),
-            sort_position as *mut c_void,
-        );
-    }
-    let c: V = middle(b);
-    let mut target: [f64; 6] = [b.lo.x, b.hi.x, b.lo.y, b.hi.y, c.x, c.y];
-    let mut ok: bool = true;
-    {
-        let mut i: i32 = 0;
-        while (i < n && (ok as i32) != 0) {
-            {
-                let goal: f64 = (if how < 6 {
-                    target[how as usize]
-                } else {
-                    ((*positions.offset(0isize)).coordinate
-                        + (((*positions.offset((n - 1) as isize)).coordinate
-                            - (*positions.offset(0isize)).coordinate)
-                            * (i as f64))
-                            / ((n - 1) as f64))
-                });
-                let d: f64 = goal - (*positions.offset(i as isize)).coordinate;
-                let x: bool = how < 2 || how == 4 || how == 6;
-                if fabs(d) > 1e-07f64 {
-                    ok = translate(
-                        (*positions.offset(i as isize)).o,
-                        if (x as i32) != 0 {
-                            v(d, 0.0f64)
-                        } else {
-                            v(0.0f64, d)
-                        },
-                        0,
-                        v(0.0f64, 0.0f64),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    free(positions as *mut c_void);
-    return ok;
+    align_positions(&mut positions, bounds, how as usize, |o, d| {
+        translate(o, d, 0, v(0., 0.))
+    })
 }
 
 #[no_mangle]
@@ -4343,4 +4336,33 @@ pub unsafe extern "C" fn drag_shape(
         ),
     );
     return true;
+}
+
+#[cfg(test)]
+mod alignment_tests {
+    use super::*;
+    #[test]
+    fn distribution_moves_only_the_middle_item_and_honors_failure() {
+        let mut positions = [20., 0., 3.].map(|coordinate| Position {
+            o: null_mut(),
+            coordinate,
+        });
+        let mut shifts = Vec::new();
+        assert!(align_positions(
+            &mut positions,
+            Bounds::default(),
+            6,
+            |_, d| {
+                shifts.push((d.x, d.y));
+                true
+            }
+        ));
+        assert_eq!(shifts, [(7., 0.)]);
+        assert!(!align_positions(
+            &mut positions,
+            Bounds::default(),
+            7,
+            |_, _| false
+        ));
+    }
 }

@@ -1,4 +1,7 @@
+use crate::estimate::{caseless_order, cost_categories};
 use crate::*;
+use std::cmp::Ordering;
+use std::ffi::CStr;
 const MAX_LISTS: i32 = 128;
 const MAX_COST_ROWS: i32 = 4096;
 const MAX_PRICE_FIELD: i32 = 4096;
@@ -397,14 +400,20 @@ unsafe fn shown_columns(spec: *mut Json, order: *mut i32, exporting: bool) -> i3
     return n;
 }
 
-unsafe fn item_text(r: *mut Json, key: *mut i8) -> *mut i8 {
-    if strcmp(key, c"code".as_ptr().cast_mut()) == 0
-        && !flag(r, c"_master".as_ptr().cast_mut())
-        && (*text(r, c"sku".as_ptr().cast_mut()) as i32) != 0
-    {
-        return text(r, c"sku".as_ptr().cast_mut());
+/// The text shown in a column. A calculated line shows its SKU as the code.
+fn shown_text<'a>(r: PlanRef<'a>, key: &CStr) -> &'a CStr {
+    if key == c"code" && !r.flag(c"_master") && !r.text(c"sku").is_empty() {
+        return r.text(c"sku");
     }
-    return text(r, key);
+    r.text(key)
+}
+
+unsafe fn item_text(r: *mut Json, key: *mut i8) -> *mut i8 {
+    // SAFETY: the caller passes a live row and a terminated key. The text
+    // stays valid for as long as the row is unchanged, as before.
+    shown_text(PlanRef::from_raw(r), CStr::from_ptr(key))
+        .as_ptr()
+        .cast_mut()
 }
 
 unsafe fn has_word(mut s: *mut i8, word: *mut i8, n: usize) -> bool {
@@ -454,123 +463,86 @@ unsafe fn matches(r: *mut Json, mut query: *mut i8) -> bool {
     return true;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct SortCost {
-    pub k: i32,
-    pub reverse: bool,
+/// The chosen list order. Without a column the rows keep the report order.
+struct SortCost<'a> {
+    /// The field to compare and whether it holds numbers.
+    column: Option<(&'a CStr, bool)>,
+    reverse: bool,
+    levels: PlanRef<'a>,
 }
-unsafe fn cost_floor(row: *mut Json) -> i32 {
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let mut key: *mut i8 = text(row, c"levelId".as_ptr().cast_mut());
-    if (*key) == 0 {
-        key = text(row, c"_firstLevel".as_ptr().cast_mut());
+
+/// The position of a row's floor in the plan. Unknown floors sort last.
+fn cost_floor(levels: PlanRef<'_>, row: PlanRef<'_>) -> i32 {
+    let mut key = row.text(c"levelId");
+    if key.is_empty() {
+        key = row.text(c"_firstLevel");
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if (if (*key as i32) != 0 {
-                (is(at(levels, i), c"id".as_ptr().cast_mut(), key) as i32)
-            } else {
-                (is(
-                    at(levels, i),
-                    c"name".as_ptr().cast_mut(),
-                    text(row, c"floor".as_ptr().cast_mut()),
-                ) as i32)
-            }) != 0
-            {
-                return i;
-            }
-            i += 1;
+    let found = levels.children().position(|level| {
+        if key.is_empty() {
+            level.is(c"name", row.text(c"floor"))
+        } else {
+            level.is(c"id", key)
+        }
+    });
+    found.map_or(levels.count(), |i| i as i32)
+}
+
+/// Built-in categories come first in their fixed order, then other names
+/// alphabetically. Names match without regard to ASCII case.
+fn cost_category_order(a: &CStr, b: &CStr) -> Ordering {
+    let named = caseless_order(a, b);
+    if named.is_eq() {
+        return named;
+    }
+    for known in cost_categories() {
+        if caseless_order(known, a).is_eq() {
+            return Ordering::Less;
+        }
+        if caseless_order(known, b).is_eq() {
+            return Ordering::Greater;
         }
     }
-    return count(levels);
+    named
 }
 
-unsafe fn cost_category_order(a: *mut i8, b: *mut i8) -> i32 {
-    if _stricmp(a, b) == 0 {
-        return 0;
-    }
-    {
-        let mut i: i32 = 0;
-        while !cost_category(i).is_null() {
-            {
-                if _stricmp(cost_category(i), a) == 0 {
-                    return -1i32;
-                }
-                if _stricmp(cost_category(i), b) == 0 {
-                    return 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    return _stricmp(a, b);
-}
-
-unsafe extern "C" fn compare_group(x: *mut c_void, y: *mut c_void) -> i32 {
-    return cost_category_order(id(*(x as *mut *mut Json)), id(*(y as *mut *mut Json)));
-}
-
-unsafe extern "C" fn compare_cost(context: *mut c_void, x: *mut c_void, y: *mut c_void) -> i32 {
-    let sort: *mut SortCost = context as *mut SortCost;
-    let a: *mut Json = *(x as *mut *mut Json);
-    let b: *mut Json = *(y as *mut *mut Json);
-    if (*sort).k >= 0 {
-        let c: CostColumn = columns[(*sort).k as usize];
-        let mut diff: f64 = 0.0f64;
-        if strcmp(c.key, c"floor".as_ptr().cast_mut()) == 0 {
-            diff = (cost_floor(a) - cost_floor(b)) as f64;
-        } else if strcmp(c.key, c"category".as_ptr().cast_mut()) == 0 {
-            diff = cost_category_order(text(a, c.key), text(b, c.key)) as f64;
+fn compare_cost(sort: &SortCost<'_>, a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
+    let step = |order: Ordering| f64::from(order as i8);
+    if let Some((key, numeric)) = sort.column {
+        let mut diff = 0.0;
+        if key == c"floor" {
+            diff = f64::from(cost_floor(sort.levels, a) - cost_floor(sort.levels, b));
+        } else if key == c"category" {
+            diff = step(cost_category_order(a.text(key), b.text(key)));
         }
         if diff == 0.0 {
-            diff = if (c.numeric as i32) != 0 {
-                (num(a, c.key) - num(b, c.key))
+            diff = if numeric {
+                a.num(key) - b.num(key)
             } else {
-                (_stricmp(item_text(a, c.key), item_text(b, c.key)) as f64)
+                step(caseless_order(shown_text(a, key), shown_text(b, key)))
             };
         }
+        // A difference that is not a number counts as greater, as it always has.
         if diff != 0.0 {
-            return ((if ((*sort).reverse as i32) != 0 {
-                (-1i32)
+            let up = if diff < 0.0 {
+                Ordering::Less
             } else {
-                1
-            }) * (if diff < 0.0f64 { (-1i32) } else { 1 }));
+                Ordering::Greater
+            };
+            return if sort.reverse { up.reverse() } else { up };
         }
     }
-    if !flag(a, c"_master".as_ptr().cast_mut()) {
-        let mut diff: i32 = cost_category_order(
-            text(a, c"category".as_ptr().cast_mut()),
-            text(b, c"category".as_ptr().cast_mut()),
-        );
-        if diff == 0 {
-            diff = (((get(a, c"manualIndex".as_ptr().cast_mut())
-                != (null_mut::<c_void>() as *mut Json)) as i32)
-                - ((get(b, c"manualIndex".as_ptr().cast_mut())
-                    != (null_mut::<c_void>() as *mut Json)) as i32));
-        }
-        if diff == 0 {
-            diff = _stricmp(
-                text(a, c"description".as_ptr().cast_mut()),
-                text(b, c"description".as_ptr().cast_mut()),
-            );
-        }
-        if diff == 0 {
-            diff = cost_floor(a) - cost_floor(b);
-        }
-        if diff == 0 {
-            diff = _stricmp(
-                text(a, c"notes".as_ptr().cast_mut()),
-                text(b, c"notes".as_ptr().cast_mut()),
-            );
-        }
-        if diff != 0 {
-            return diff;
+    if !a.flag(c"_master") {
+        let manual = |r: PlanRef<'_>| !r.field(c"manualIndex").is_null();
+        let order = cost_category_order(a.text(c"category"), b.text(c"category"))
+            .then_with(|| manual(a).cmp(&manual(b)))
+            .then_with(|| caseless_order(a.text(c"description"), b.text(c"description")))
+            .then_with(|| cost_floor(sort.levels, a).cmp(&cost_floor(sort.levels, b)))
+            .then_with(|| caseless_order(a.text(c"notes"), b.text(c"notes")));
+        if order.is_ne() {
+            return order;
         }
     }
-    return (num(a, c"rowIndex".as_ptr().cast_mut()) as i32)
-        - (num(b, c"rowIndex".as_ptr().cast_mut()) as i32);
+    (a.num(c"rowIndex") as i32).cmp(&(b.num(c"rowIndex") as i32))
 }
 
 unsafe fn hidden_category(spec: *mut Json, category: *mut i8) -> bool {
@@ -666,22 +638,25 @@ unsafe fn filtered_materials(
             i += 1;
         }
     }
-    let mut order: SortCost = SortCost {
-        k: column_index(if !sort.is_null() {
-            sort
-        } else {
-            c"".as_ptr().cast_mut()
-        }),
-        reverse: reverse,
-    };
-    if count(shown) > 1 && (order.k >= 0 || !flag(at(shown, 0), c"_master".as_ptr().cast_mut())) {
-        qsort_s(
-            (*shown).child as *mut c_void,
-            count(shown) as usize,
-            size_of::<*mut Json>(),
-            compare_cost as *mut c_void,
-            &raw mut order as *mut c_void,
-        );
+    let k: i32 = column_index(if !sort.is_null() {
+        sort
+    } else {
+        c"".as_ptr().cast_mut()
+    });
+    if count(shown) > 1 && (k >= 0 || !flag(at(shown, 0), c"_master".as_ptr().cast_mut())) {
+        // SAFETY: column keys are string literals. The new list is ours alone,
+        // and the plan's levels are only read while it is sorted.
+        let order = SortCost {
+            column: if k >= 0 {
+                let c: CostColumn = columns[k as usize];
+                Some((CStr::from_ptr(c.key), c.numeric))
+            } else {
+                None
+            },
+            reverse,
+            levels: PlanRef::from_raw(get(plan(), c"levels".as_ptr().cast_mut())),
+        };
+        PlanEdit::from_raw(shown).sort_rows(|a, b| compare_cost(&order, a, b));
     }
     setnum(
         out,
@@ -1873,60 +1848,41 @@ const SUMMARY_LABELS: [*mut i8; 6] = [
     c"Tax on materials".as_ptr().cast_mut(),
     c"Grand total (USD)".as_ptr().cast_mut(),
 ];
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// One exported line: its place in the list and its category group.
+#[derive(Copy, Clone, Debug, PartialEq)]
 struct ExportItem {
-    pub row: *mut Json,
-    pub group: i32,
-    pub index: i32,
-}
-unsafe extern "C" fn compare_export(a0: *mut c_void, b0: *mut c_void) -> i32 {
-    let a: *mut ExportItem = a0 as *mut ExportItem;
-    let b: *mut ExportItem = b0 as *mut ExportItem;
-    return if (*a).group == (*b).group {
-        ((*a).index - (*b).index)
-    } else {
-        ((*a).group - (*b).group)
-    };
+    group: i32,
+    index: i32,
 }
 
-unsafe fn export_items(rows: *mut Json, groups: bool) -> *mut ExportItem {
-    if count(rows) == 0 {
-        return null_mut::<ExportItem>();
-    }
-    let out: *mut ExportItem = (resize(
-        null_mut::<c_void>(),
-        ((count(rows) as usize) * size_of::<ExportItem>()),
-    ) as *mut ExportItem);
-    let seen: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                let name: *mut i8 = text(r, c"category".as_ptr().cast_mut());
-                if (groups as i32) != 0 && get(seen, name).is_null() {
-                    setnum(seen, name, count(seen) as f64);
-                }
-                (*out.offset(i as isize)) = ExportItem {
-                    row: r,
-                    group: num(seen, name) as i32,
-                    index: i,
-                };
-            }
-            i += 1;
+/// Export order. Groups appear in order of first use and keep the list order
+/// inside each group.
+fn export_items(rows: PlanRef<'_>, groups: bool) -> Vec<ExportItem> {
+    let mut seen: Vec<&CStr> = Vec::new();
+    let mut out = Vec::with_capacity(rows.count().max(0) as usize);
+    for (index, row) in (0..rows.count()).zip(rows.children()) {
+        let mut group = 0;
+        if groups {
+            let name = row.text(c"category");
+            group = seen
+                .iter()
+                .position(|&known| known == name)
+                .unwrap_or_else(|| {
+                    seen.push(name);
+                    seen.len() - 1
+                });
         }
+        out.push(ExportItem {
+            group: group as i32,
+            index,
+        });
     }
-    if count(seen) > 1 {
-        qsort(
-            out as *mut c_void,
-            count(rows) as usize,
-            size_of::<ExportItem>(),
-            compare_export as *mut c_void,
-        );
+    if seen.len() > 1 {
+        crt_sort(&mut out, |a, b| {
+            a.group.cmp(&b.group).then(a.index.cmp(&b.index))
+        });
     }
-    drop(seen);
-    return out;
+    out
 }
 
 unsafe fn cost_total(
@@ -2032,7 +1988,8 @@ pub unsafe extern "C" fn write_materials(
     if label < 0 || label == amount {
         label = 0;
     }
-    let items: *mut ExportItem = export_items(rows, groups);
+    // SAFETY: the rows are live and unchanged while their order is read.
+    let items: Vec<ExportItem> = export_items(PlanRef::from_raw(rows), groups);
     let mut line: [i8; 256] = [0; 256];
     row_formula(&raw mut order as *mut i32, n, &raw mut line as *mut i8);
     let mut first: i32 = 0;
@@ -2041,7 +1998,7 @@ pub unsafe extern "C" fn write_materials(
         let mut i: i32 = 0;
         while i < count(rows) {
             {
-                let r: *mut Json = (*items.offset(i as isize)).row;
+                let r: *mut Json = at(rows, items[i as usize].index);
                 let mut factor: f64 = 0.0;
                 let unit: *mut i8 = display_unit(r, metric, &raw mut factor);
                 let cat: *mut i8 = if (groups as i32) != 0 {
@@ -2084,8 +2041,7 @@ pub unsafe extern "C" fn write_materials(
                 }
                 table_end_row(&raw mut t);
                 subtotal += num(r, c"subtotal".as_ptr().cast_mut());
-                if i + 1 == count(rows)
-                    || (*items.offset(i as isize)).group != (*items.offset((i + 1) as isize)).group
+                if i + 1 == count(rows) || items[i as usize].group != items[(i + 1) as usize].group
                 {
                     if (styled as i32) != 0
                         && index_of(&raw mut order as *mut i32, n, c"total".as_ptr().cast_mut())
@@ -2121,7 +2077,6 @@ pub unsafe extern "C" fn write_materials(
             i += 1;
         }
     }
-    free(items as *mut c_void);
     let last: i32 = t.row;
     let mut lines: i32 = 0;
     if n > 1 {
@@ -2213,7 +2168,8 @@ unsafe fn print_materials(
     }
     let metric: bool = units(plan()) >= MM;
     let groups: bool = option(report, c"group".as_ptr().cast_mut(), true);
-    let items: *mut ExportItem = export_items(rows, groups);
+    // SAFETY: the rows are live and unchanged while their order is read.
+    let items: Vec<ExportItem> = export_items(PlanRef::from_raw(rows), groups);
     let column: i32 = index_of(&raw mut order as *mut i32, n, c"total".as_ptr().cast_mut()) - 1;
     let mut subtotal: f64 = 0.0f64;
     {
@@ -2221,7 +2177,7 @@ unsafe fn print_materials(
         while i < count(rows) {
             {
                 let line: *mut Json = push(lines, node(ARRAY));
-                let row: *mut Json = (*items.offset(i as isize)).row;
+                let row: *mut Json = at(rows, items[i as usize].index);
                 {
                     let mut j: i32 = 0;
                     while j < n {
@@ -2243,8 +2199,7 @@ unsafe fn print_materials(
                 subtotal += num(row, c"subtotal".as_ptr().cast_mut());
                 if column > 0
                     && (i + 1 == count(rows)
-                        || (*items.offset(i as isize)).group
-                            != (*items.offset((i + 1) as isize)).group)
+                        || items[i as usize].group != items[(i + 1) as usize].group)
                 {
                     let mut label: [i8; 512] = [0; 512];
                     snprintf(
@@ -2264,7 +2219,6 @@ unsafe fn print_materials(
             i += 1;
         }
     }
-    free(items as *mut c_void);
     if n > 1 {
         {
             let mut i: i32 = 0;
@@ -2410,19 +2364,11 @@ unsafe fn draft_prices() -> *mut Json {
     };
 }
 
-unsafe extern "C" fn master_order(left: *mut c_void, right: *mut c_void) -> i32 {
-    let a: *mut Json = *(left as *mut *mut Json);
-    let b: *mut Json = *(right as *mut *mut Json);
-    let use_: i32 = (flag(b, c"_used".as_ptr().cast_mut()) as i32)
-        - (flag(a, c"_used".as_ptr().cast_mut()) as i32);
-    return if use_ != 0 {
-        use_
-    } else {
-        _stricmp(
-            text(a, c"code".as_ptr().cast_mut()),
-            text(b, c"code".as_ptr().cast_mut()),
-        )
-    };
+/// Prices used by the plan come first, then by cost code.
+fn master_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
+    b.flag(c"_used")
+        .cmp(&a.flag(c"_used"))
+        .then_with(|| caseless_order(a.text(c"code"), b.text(c"code")))
 }
 
 unsafe fn master_table(show: i32) -> *mut Json {
@@ -2602,14 +2548,8 @@ unsafe fn master_table(show: i32) -> *mut Json {
             i += 1;
         }
     }
-    if count(rows) > 1 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            master_order as *mut c_void,
-        );
-    }
+    // SAFETY: the rows belong to the report made above, which nothing else holds.
+    PlanEdit::from_raw(rows).sort_rows(master_order);
     return raw;
 }
 
@@ -4759,14 +4699,8 @@ unsafe fn fill_list(h: *mut c_void, e: *mut ListEditor, recalculate: bool) {
                 i += 1;
             }
         }
-        if count(by_cat) > 1 {
-            qsort(
-                (*by_cat).child as *mut c_void,
-                count(by_cat) as usize,
-                size_of::<*mut Json>(),
-                compare_group as *mut c_void,
-            );
-        }
+        // SAFETY: the group list was made above and nothing else holds it.
+        PlanEdit::from_raw(by_cat).sort_rows(|a, b| cost_category_order(a.id(), b.id()));
         let reverse: bool = ((*e).reverse as i32) != 0
             && !(*e).sort.is_null()
             && strcmp((*e).sort, c"category".as_ptr().cast_mut()) == 0;
@@ -6842,4 +6776,139 @@ pub unsafe extern "C" fn show_materials_list(list_id: *mut i8) -> bool {
         src,
     );
     return workspace_show(ESTIMATE);
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    struct Tree(*mut Json);
+
+    impl Tree {
+        fn new(input: &str) -> Self {
+            // SAFETY: the parser copies what it needs from the input.
+            let p = unsafe { parse(input.as_ptr().cast_mut().cast(), input.len()) };
+            assert!(!p.is_null());
+            Self(p)
+        }
+
+        fn view(&self) -> PlanRef<'_> {
+            // SAFETY: we own the tree, and edits need an exclusive borrow.
+            unsafe { PlanRef::from_raw(self.0) }
+        }
+
+        fn edit(&mut self) -> PlanEdit<'_> {
+            // SAFETY: we own the tree and lend it for one exclusive borrow.
+            unsafe { PlanEdit::from_raw(self.0) }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            // SAFETY: the tree is ours and no view outlives it.
+            unsafe { super::drop(self.0) }
+        }
+    }
+
+    const LEVELS: &str = r#"[{"id":"L1","name":"First"},{"id":"L2","name":"Second"}]"#;
+
+    fn sorted(rows: &str, column: Option<(&CStr, bool)>, reverse: bool) -> Vec<i32> {
+        let levels = Tree::new(LEVELS);
+        let mut rows = Tree::new(rows);
+        let order = SortCost {
+            column,
+            reverse,
+            levels: levels.view(),
+        };
+        rows.edit().sort_rows(|a, b| compare_cost(&order, a, b));
+        let result = rows.view().children();
+        result.map(|row| row.num(c"rowIndex") as i32).collect()
+    }
+
+    #[test]
+    fn known_categories_lead_in_their_fixed_order() {
+        assert_eq!(cost_category_order(c"framing", c"Framing"), Ordering::Equal);
+        assert_eq!(
+            cost_category_order(c"Roofing", c"Framing"),
+            Ordering::Greater
+        );
+        assert_eq!(cost_category_order(c"General", c"Apple"), Ordering::Less);
+        assert_eq!(cost_category_order(c"Zebra", c"apple"), Ordering::Greater);
+        assert_eq!(cost_category_order(c"", c"Pool"), Ordering::Less);
+    }
+
+    #[test]
+    fn floors_resolve_by_id_then_name() {
+        let levels = Tree::new(LEVELS);
+        let rows = Tree::new(
+            r#"[{"levelId":"L2"},{"_firstLevel":"L1"},{"floor":"Second"},{"levelId":"L9"},{}]"#,
+        );
+        let floors: Vec<i32> = rows
+            .view()
+            .children()
+            .map(|row| cost_floor(levels.view(), row))
+            .collect();
+        assert_eq!(floors, [1, 0, 1, 2, 2]);
+    }
+
+    #[test]
+    fn the_report_order_groups_categories_and_keeps_manual_rows_last() {
+        let rows = r#"[
+            {"rowIndex":0,"category":"Roofing","description":"Felt"},
+            {"rowIndex":1,"category":"Framing","description":"Stud","manualIndex":0},
+            {"rowIndex":2,"category":"Framing","description":"Stud","levelId":"L2"},
+            {"rowIndex":3,"category":"Framing","description":"stud","levelId":"L1"},
+            {"rowIndex":4,"category":"Framing","description":"Plate"},
+            {"rowIndex":5,"category":"Framing","description":"Plate"}]"#;
+        assert_eq!(sorted(rows, None, false), [4, 5, 3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn a_column_sorts_first_and_can_be_reversed() {
+        let rows = r#"[
+            {"rowIndex":0,"category":"Framing","description":"b","qty":2,"code":"x","sku":"M"},
+            {"rowIndex":1,"category":"Framing","description":"a","qty":5,"code":"n"},
+            {"rowIndex":2,"category":"Framing","description":"c","qty":2,"code":"a"}]"#;
+        assert_eq!(sorted(rows, Some((c"qty", true)), false), [0, 2, 1]);
+        assert_eq!(sorted(rows, Some((c"qty", true)), true), [1, 0, 2]);
+        // A calculated line sorts by its SKU in the code column.
+        assert_eq!(sorted(rows, Some((c"code", false)), false), [2, 0, 1]);
+    }
+
+    #[test]
+    fn master_prices_keep_their_order_without_a_column() {
+        let rows = r#"[
+            {"rowIndex":0,"_master":true,"category":"Roofing"},
+            {"rowIndex":2,"_master":true,"category":"Framing"},
+            {"rowIndex":1,"_master":true,"category":"Framing"}]"#;
+        assert_eq!(sorted(rows, None, false), [0, 1, 2]);
+    }
+
+    #[test]
+    fn used_prices_lead_the_master_list() {
+        let rows = Tree::new(
+            r#"{"b":{"code":"b"},"C":{"code":"C","_used":true},"a":{"code":"a","_used":true}}"#,
+        );
+        // SAFETY: the test owns the rows and holds no view during the sort.
+        unsafe { PlanEdit::from_raw(rows.0).sort_rows(master_order) };
+        let order: Vec<&CStr> = rows.view().children().filter_map(PlanRef::key).collect();
+        assert_eq!(order, [c"a", c"C", c"b"]);
+    }
+
+    #[test]
+    fn export_groups_follow_first_use() {
+        let rows = Tree::new(
+            r#"[{"category":"B"},{"category":"A"},{"category":"B"},{},{"category":"A"}]"#,
+        );
+        let item = |group, index| ExportItem { group, index };
+        assert_eq!(
+            export_items(rows.view(), true),
+            [item(0, 0), item(0, 2), item(1, 1), item(1, 4), item(2, 3)]
+        );
+        assert_eq!(
+            export_items(rows.view(), false),
+            [item(0, 0), item(0, 1), item(0, 2), item(0, 3), item(0, 4)]
+        );
+        assert!(export_items(Tree::new("[]").view(), true).is_empty());
+    }
 }

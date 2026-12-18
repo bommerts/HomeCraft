@@ -1,77 +1,323 @@
 use crate::*;
-#[no_mangle]
-pub unsafe extern "C" fn room_dimensions(room: *mut Room) -> V {
-    let mut u: V = v(1.0f64, 0.0f64);
-    let mut longest: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < (*room).n {
-            {
-                let e: V = sub(
-                    *(*room).p.offset(((i + 1) % (*room).n) as isize),
-                    *(*room).p.offset(i as isize),
-                );
-                if length(e) > longest + 1e-06f64 {
-                    longest = length(e);
-                    u = unit(e);
-                }
-            }
-            i += 1;
+use std::{
+    cmp::Ordering,
+    ffi::{CStr, CString},
+};
+
+/// Borrow a native array. Null and empty arrays become empty slices.
+///
+/// # Safety
+/// The array must hold `n` initialized values that stay live and unchanged
+/// for as long as the slice is used.
+unsafe fn elements<'a, T>(p: *const T, n: i32) -> &'a [T] {
+    match usize::try_from(n) {
+        Ok(n) if n > 0 && !p.is_null() => std::slice::from_raw_parts(p, n),
+        _ => &[],
+    }
+}
+
+/// The rooms and boundary stretches of one detection pass. Wall and tag
+/// pointers only identify plan nodes and are never read through this view.
+#[derive(Clone, Copy)]
+struct FaceView<'a> {
+    rooms: &'a [Room],
+    edges: &'a [Stretch],
+}
+
+impl<'a> FaceView<'a> {
+    /// # Safety
+    /// The graph must be null or come from detect. Its arrays, including the
+    /// arrays of every room, must stay live and unchanged while in use.
+    unsafe fn from_raw(f: *const Faces) -> Self {
+        if f.is_null() {
+            return Self {
+                rooms: &[],
+                edges: &[],
+            };
+        }
+        Self {
+            rooms: elements((*f).room, (*f).n),
+            edges: elements((*f).edge, (*f).edges),
         }
     }
-    if fabs(u.x) < fabs(u.y) - 1e-09f64 {
+
+    fn detected(f: &'a DetectedFaces) -> Self {
+        Self {
+            rooms: f.rooms(),
+            edges: f.edges(),
+        }
+    }
+
+    fn room(self, index: i32) -> Option<&'a Room> {
+        self.rooms.get(usize::try_from(index).ok()?)
+    }
+
+    fn corners(self, index: i32) -> &'a [V] {
+        // SAFETY: the constructors promise the arrays of every room.
+        self.room(index)
+            .map_or(&[], |r| unsafe { elements(r.p, r.n) })
+    }
+
+    /// Edge k is stretch k/2, reversed when odd.
+    fn boundary_edges(self, index: i32) -> &'a [i32] {
+        // SAFETY: as above, with one edge per corner.
+        self.room(index)
+            .map_or(&[], |r| unsafe { elements(r.edges, r.n) })
+    }
+
+    fn stretches(self, boundary: &'a [i32]) -> impl Iterator<Item = &'a Stretch> {
+        boundary
+            .iter()
+            .filter_map(move |&k| self.edges.get(usize::try_from(k / 2).ok()?))
+    }
+
+    fn boundary(self, index: i32) -> impl Iterator<Item = &'a Stretch> {
+        self.stretches(self.boundary_edges(index))
+    }
+}
+
+fn native(s: &CStr) -> *mut i8 {
+    s.as_ptr().cast_mut()
+}
+
+/// Copy a label, cutting it to fit like a bounded native print.
+fn copy_label(out: &mut [i8], s: &CStr) {
+    let Some(space) = out.len().checked_sub(1) else {
+        return;
+    };
+    let n = s.count_bytes().min(space);
+    for (to, &from) in out.iter_mut().zip(&s.to_bytes()[..n]) {
+        *to = from as i8;
+    }
+    out[n] = 0;
+}
+
+/// Own the text in a native buffer, up to its terminator.
+fn buffer_text(text: &[i8]) -> CString {
+    let bytes: Vec<u8> = text
+        .iter()
+        .map(|&c| c as u8)
+        .take_while(|&c| c != 0)
+        .collect();
+    CString::new(bytes).unwrap_or_default()
+}
+
+/// Join text that has to fit a native buffer of `size` bytes.
+fn joined(parts: &[&CStr], size: usize) -> CString {
+    let mut bytes: Vec<u8> = parts
+        .iter()
+        .flat_map(|s| s.to_bytes().iter().copied())
+        .collect();
+    bytes.truncate(size.saturating_sub(1));
+    CString::new(bytes).unwrap_or_default()
+}
+
+/// The name of one painted surface, or None when it is too long to store.
+fn material_key(owner: &CStr, slot: &CStr) -> Option<CString> {
+    let length = owner.count_bytes() + 1 + slot.count_bytes();
+    (length < 768).then(|| joined(&[owner, c":", slot], 768))
+}
+
+fn set_material(materials: &mut PlanEdit<'_>, key: &CStr, material: &CStr) {
+    if material.is_empty() {
+        materials.unset(key);
+    } else {
+        materials.set_text(key, material);
+    }
+}
+
+fn area_label(area: f64, u: i32) -> CString {
+    let mut out = [0i8; 64];
+    // SAFETY: format_area terminates its text within the 64 bytes it expects.
+    unsafe { format_area(out.as_mut_ptr(), area, u) };
+    buffer_text(&out)
+}
+
+fn size_label(size: V, u: i32) -> CString {
+    let mut out = [0i8; 160];
+    // SAFETY: format_room_size prints at most 160 bytes.
+    unsafe { format_room_size(out.as_mut_ptr(), size, u) };
+    buffer_text(&out)
+}
+
+fn wide_label<const N: usize>(s: &CStr) -> [u16; N] {
+    let mut out = [0; N];
+    // SAFETY: wide receives the real size and reads terminated text.
+    unsafe { wide(out.as_mut_ptr(), N as i32, native(s)) };
+    out
+}
+
+/// The order of _stricmp in the C locale, which the editor never changes.
+fn compare_labels(a: &CStr, b: &CStr) -> Ordering {
+    a.to_bytes()
+        .to_ascii_lowercase()
+        .cmp(&b.to_bytes().to_ascii_lowercase())
+}
+
+/// The size of a room along its longest wall.
+fn ring_dimensions(ring: &[V]) -> V {
+    let mut u = v(1.0, 0.0);
+    let mut longest = 0.0;
+    for (i, &p) in ring.iter().enumerate() {
+        let e = sub(ring[(i + 1) % ring.len()], p);
+        if length(e) > longest + 1e-6 {
+            longest = length(e);
+            u = unit(e);
+        }
+    }
+    if fabs(u.x) < fabs(u.y) - 1e-9 {
         u = perp(u);
     }
-    let mut b: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < (*room).n {
-            include(
-                &raw mut b,
-                v(
-                    dot(*(*room).p.offset(i as isize), u),
-                    dot(*(*room).p.offset(i as isize), perp(u)),
-                ),
-            );
-            i += 1;
-        }
+    let mut b = Bounds::default();
+    for &p in ring {
+        grow(&mut b, v(dot(p, u), dot(p, perp(u))));
     }
-    return sub(b.hi, b.lo);
+    sub(b.hi, b.lo)
+}
+
+fn ring_bounds(ring: &[V]) -> Bounds {
+    let mut b = Bounds::default();
+    for &p in ring {
+        grow(&mut b, p);
+    }
+    b
+}
+
+fn ring_perimeter(ring: &[V]) -> f64 {
+    let mut total = 0.0;
+    for (i, &p) in ring.iter().enumerate() {
+        total += dist(p, ring[(i + 1) % ring.len()]);
+    }
+    total
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn room_dimensions(room: *mut Room) -> V {
+    ring_dimensions(elements((*room).p, (*room).n))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_bounds(r: *mut Room) -> Bounds {
-    let mut b: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < (*r).n {
-            include(&raw mut b, *(*r).p.offset(i as isize));
-            i += 1;
-        }
-    }
-    return b;
+    ring_bounds(elements((*r).p, (*r).n))
 }
 
-unsafe fn room_choice(values: *mut i8, name: *mut i8) -> bool {
-    if (*name) == 0 || !strchr(name, 124).is_null() {
-        return false;
-    }
-    let n: usize = strlen(name);
-    {
-        let mut p: *mut i8 = values;
-        while !p.is_null() && (*p as i32) != 0 {
-            if strncmp(p, name, n) == 0
-                && ((*p.offset(n as isize)) == 0 || (*p.offset(n as isize) as i32) == 124)
-            {
-                return true;
-            }
-            p = strchr(p, 124);
-            if !p.is_null() {
-                p = p.add(1);
-            }
+/// True when a list such as "flat|tray" names exactly this value.
+fn room_choice(values: &CStr, name: &CStr) -> bool {
+    !name.is_empty()
+        && values
+            .to_bytes()
+            .split(|&c| c == b'|')
+            .any(|value| value == name.to_bytes())
+}
+
+/// The room types of the library, with the changes stored in one plan.
+#[derive(Clone, Copy)]
+struct RoomProfiles<'a> {
+    types: PlanRef<'a>,
+    /// Functions fall back to the loaded library when none is given.
+    functions: PlanRef<'a>,
+    edits: PlanRef<'a>,
+}
+
+impl<'a> RoomProfiles<'a> {
+    /// # Safety
+    /// The library and plan must be null or live and unchanged while the
+    /// profiles, or any text read from them, are in use.
+    unsafe fn from_raw(lib: Library, p: *mut Json) -> Self {
+        let loaded = if lib.data.is_null() {
+            app.lib.data
+        } else {
+            lib.data
+        };
+        Self {
+            types: PlanRef::from_raw(lib.data).field(c"rooms"),
+            functions: PlanRef::from_raw(loaded).field(c"rooms"),
+            edits: PlanRef::from_raw(p).field(c"roomTypeEdits"),
         }
     }
-    return false;
+
+    fn find(self, types: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+        let base = types.find_id(if key.is_empty() { c"unspecified" } else { key });
+        let from = self.edits.field(key).text(c"from");
+        if !base.is_null() || from.is_empty() {
+            return base;
+        }
+        types.find_id(from)
+    }
+
+    fn function(self, tag: PlanRef<'a>) -> &'a CStr {
+        let key = match tag.text(c"type") {
+            s if s.is_empty() => c"unspecified",
+            s => s,
+        };
+        let mut name = self.edits.field(key).text(c"fn");
+        if name.is_empty() {
+            name = self.find(self.functions, key).text(c"fn");
+        }
+        if name.is_empty()
+            && room_choice(
+                c"garage|deck|porch|court|attic|slab|open-below|balcony",
+                key,
+            )
+        {
+            name = key;
+        }
+        if name.is_empty() {
+            c"interior"
+        } else {
+            name
+        }
+    }
+
+    fn kind(self, tag: PlanRef<'a>) -> &'a CStr {
+        let name = self.function(tag);
+        if room_choice(c"deck|court|balcony", name) {
+            c"exterior"
+        } else {
+            name
+        }
+    }
+
+    fn type_name(self, key: &CStr) -> &'a CStr {
+        let label = self.edits.field(key).text(c"label");
+        if !label.is_empty() {
+            return label;
+        }
+        match self.find(self.types, key).text(c"label") {
+            s if s.is_empty() => c"Room",
+            s => s,
+        }
+    }
+
+    fn room_name(self, tag: PlanRef<'a>) -> &'a CStr {
+        let name = tag.text(c"name");
+        if !name.is_empty() {
+            return name;
+        }
+        let key = tag.text(c"type");
+        if key.is_empty() || key == c"unspecified" {
+            c"Room"
+        } else {
+            self.type_name(key)
+        }
+    }
+
+    /// Whether a room counts as living area, or as conditioned space.
+    fn counts(self, tag: PlanRef<'a>, conditioned: bool) -> bool {
+        let key = tag.text(c"type");
+        let (field, own) = if conditioned {
+            (c"conditioned", c"conditioned")
+        } else {
+            (c"living", c"livingArea")
+        };
+        let edit = self.edits.field(key);
+        let kind = self.kind(tag);
+        let mut value = kind == c"interior" || (conditioned && kind == c"open-below");
+        if edit.field(c"fn").is_null() {
+            value = self.find(self.types, key).option(field, value);
+        }
+        tag.option(own, edit.option(field, value))
+    }
 }
 
 unsafe fn profile(lib: Library, p: *mut Json, key: *mut i8) -> *mut Json {
@@ -99,79 +345,22 @@ unsafe fn profile(lib: Library, p: *mut Json, key: *mut i8) -> *mut Json {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn room_function(mut lib: Library, p: *mut Json, tag: *mut Json) -> *mut i8 {
-    if lib.data.is_null() {
-        lib = app.lib;
-    }
-    let key: *mut i8 = if (*text(tag, c"type".as_ptr().cast_mut()) as i32) != 0 {
-        text(tag, c"type".as_ptr().cast_mut())
-    } else {
-        c"unspecified".as_ptr().cast_mut()
-    };
-    let mut fn_: *mut i8 = text(
-        get(get(p, c"roomTypeEdits".as_ptr().cast_mut()), key),
-        c"fn".as_ptr().cast_mut(),
-    );
-    if (*fn_) == 0 {
-        fn_ = text(profile(lib, p, key), c"fn".as_ptr().cast_mut());
-    }
-    if (*fn_) == 0
-        && (room_choice(
-            c"garage|deck|porch|court|attic|slab|open-below|balcony"
-                .as_ptr()
-                .cast_mut(),
-            key,
-        ) as i32)
-            != 0
-    {
-        fn_ = key;
-    }
-    return if (*fn_ as i32) != 0 {
-        fn_
-    } else {
-        c"interior".as_ptr().cast_mut()
-    };
+pub unsafe extern "C" fn room_function(lib: Library, p: *mut Json, tag: *mut Json) -> *mut i8 {
+    native(RoomProfiles::from_raw(lib, p).function(PlanRef::from_raw(tag)))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_kind(lib: Library, p: *mut Json, tag: *mut Json) -> *mut i8 {
-    let fn_: *mut i8 = room_function(lib, p, tag);
-    if strcmp(fn_, c"deck".as_ptr().cast_mut()) == 0
-        || strcmp(fn_, c"court".as_ptr().cast_mut()) == 0
-        || strcmp(fn_, c"balcony".as_ptr().cast_mut()) == 0
-    {
-        return c"exterior".as_ptr().cast_mut();
-    }
-    return fn_;
+    native(RoomProfiles::from_raw(lib, p).kind(PlanRef::from_raw(tag)))
 }
 
 unsafe fn type_name(lib: Library, p: *mut Json, key: *mut i8) -> *mut i8 {
-    let mut label: *mut i8 = text(
-        get(get(p, c"roomTypeEdits".as_ptr().cast_mut()), key),
-        c"label".as_ptr().cast_mut(),
-    );
-    if (*label) != 0 {
-        return label;
-    }
-    label = text(profile(lib, p, key), c"label".as_ptr().cast_mut());
-    return if (*label as i32) != 0 {
-        label
-    } else {
-        c"Room".as_ptr().cast_mut()
-    };
+    native(RoomProfiles::from_raw(lib, p).type_name(CStr::from_ptr(key)))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_name(lib: Library, p: *mut Json, tag: *mut Json) -> *mut i8 {
-    if (*text(tag, c"name".as_ptr().cast_mut())) != 0 {
-        return text(tag, c"name".as_ptr().cast_mut());
-    }
-    let type_: *mut i8 = text(tag, c"type".as_ptr().cast_mut());
-    return if (*type_ as i32) != 0 && !(strcmp(type_, c"unspecified".as_ptr().cast_mut()) == 0) {
-        type_name(lib, p, type_)
-    } else {
-        c"Room".as_ptr().cast_mut()
-    };
+    native(RoomProfiles::from_raw(lib, p).room_name(PlanRef::from_raw(tag)))
 }
 
 #[no_mangle]
@@ -181,29 +370,7 @@ pub unsafe extern "C" fn room_counts(
     tag: *mut Json,
     conditioned: bool,
 ) -> bool {
-    let key: *mut i8 = text(tag, c"type".as_ptr().cast_mut());
-    let field0: *mut i8 = if (conditioned as i32) != 0 {
-        c"conditioned".as_ptr().cast_mut()
-    } else {
-        c"living".as_ptr().cast_mut()
-    };
-    let edit: *mut Json = get(get(p, c"roomTypeEdits".as_ptr().cast_mut()), key);
-    let type_: *mut Json = profile(lib, p, key);
-    let kind: *mut i8 = room_kind(lib, p, tag);
-    let mut value: bool = strcmp(kind, c"interior".as_ptr().cast_mut()) == 0
-        || ((conditioned as i32) != 0 && strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0);
-    if get(edit, c"fn".as_ptr().cast_mut()).is_null() {
-        value = option(type_, field0, value);
-    }
-    return option(
-        tag,
-        if (conditioned as i32) != 0 {
-            c"conditioned".as_ptr().cast_mut()
-        } else {
-            c"livingArea".as_ptr().cast_mut()
-        },
-        option(edit, field0, value),
-    );
+    RoomProfiles::from_raw(lib, p).counts(PlanRef::from_raw(tag), conditioned)
 }
 
 #[no_mangle]
@@ -253,21 +420,52 @@ pub unsafe extern "C" fn format_room_size(out: *mut i8, size: V, u: i32) {
     }
 }
 
+fn part_shown(
+    options: PlanRef<'_>,
+    type_: PlanRef<'_>,
+    defaults: PlanRef<'_>,
+    part: &CStr,
+) -> bool {
+    let standard = defaults.option(part, true);
+    options.option(part, type_.field(c"labelParts").option(part, standard))
+}
+
 unsafe fn show_part(
     options: *mut Json,
     type_: *mut Json,
     defaults: *mut Json,
     part: *mut i8,
 ) -> bool {
-    return option(
-        options,
-        part,
-        option(
-            get(type_, c"labelParts".as_ptr().cast_mut()),
-            part,
-            option(defaults, part, true),
-        ),
-    );
+    part_shown(
+        PlanRef::from_raw(options),
+        PlanRef::from_raw(type_),
+        PlanRef::from_raw(defaults),
+        CStr::from_ptr(part),
+    )
+}
+
+/// Terminate each line of a caption in place. Returns where the first ten
+/// lines with visible text start, and how many there are.
+fn split_caption(text: &mut [i8]) -> ([usize; 10], usize) {
+    let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+    let is = |c: i8, set: &[u8]| set.contains(&(c as u8));
+    let mut starts = [0; 10];
+    let mut n = 0;
+    let mut start = 0;
+    for i in 0..=end {
+        if i < end && !is(text[i], b"\r\n") {
+            continue;
+        }
+        if n < starts.len() && text[start..i].iter().any(|&c| !is(c, b" \t")) {
+            starts[n] = start;
+            n += 1;
+        }
+        if i < end {
+            text[i] = 0;
+        }
+        start = i + 1;
+    }
+    (starts, n)
 }
 
 /* Keep the line storage in the caller's buffer. The same label may be used
@@ -275,180 +473,102 @@ to draw a plan or a camera-facing card on another floor. */
 
 #[no_mangle]
 pub unsafe extern "C" fn room_caption_lines(r: *mut Room, three: bool, out: *mut RoomCaption) {
-    (*out) = RoomCaption::default();
-    let p: *mut Json = plan();
-    let tag: *mut Json = (*r).tag;
-    let spec: *mut Json = get(tag, c"labelSpec".as_ptr().cast_mut());
-    let options: *mut Json = get(tag, c"labelOptions".as_ptr().cast_mut());
-    let type_: *mut Json = get(
-        get(p, c"roomTypeEdits".as_ptr().cast_mut()),
-        text(tag, c"type".as_ptr().cast_mut()),
-    );
-    let defaults: *mut Json = get(settings(p), c"roomLabels".as_ptr().cast_mut());
-    let labels: bool = (three as i32) != 0
-        || (object_visible(p, tag, c"room-labels".as_ptr().cast_mut(), false) as i32) != 0;
-    let dims: bool = (three as i32) != 0
-        || (object_visible(p, tag, c"room-dims".as_ptr().cast_mut(), false) as i32) != 0;
-    if !option(options, c"show".as_ptr().cast_mut(), true) || (!labels && !dims) {
+    out.write(RoomCaption::default());
+    let out = &mut *out;
+    let p = plan();
+    let tag = (*r).tag;
+    let room = PlanRef::from_raw(tag);
+    let spec = room.field(c"labelSpec");
+    let options = room.field(c"labelOptions");
+    let profiles = RoomProfiles::from_raw(app.lib, p);
+    let type_ = profiles.edits.field(room.text(c"type"));
+    let defaults = PlanRef::from_raw(settings(p)).field(c"roomLabels");
+    let labels = three || object_visible(p, tag, native(c"room-labels"), false);
+    let dims = three || object_visible(p, tag, native(c"room-dims"), false);
+    if !options.option(c"show", true) || (!labels && !dims) {
         return;
     }
-    let unnamed: bool = ((*text(tag, c"type".as_ptr().cast_mut())) == 0
-        || (is(
-            tag,
-            c"type".as_ptr().cast_mut(),
-            c"unspecified".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        && (*text(tag, c"name".as_ptr().cast_mut())) == 0;
-    let mut custom: *mut i8 = text(spec, c"text".as_ptr().cast_mut());
-    {
-        let place = &raw mut custom;
-        *place = (*place).offset(strspn(custom, c" \t\r\n".as_ptr().cast_mut()) as isize);
-        *place
-    };
-    if (unnamed as i32) != 0
-        && (*custom) == 0
-        && !is(
-            defaults,
-            c"unspecified".as_ptr().cast_mut(),
-            c"size".as_ptr().cast_mut(),
-        )
-    {
+    let unnamed = (room.text(c"type").is_empty() || room.is(c"type", c"unspecified"))
+        && room.text(c"name").is_empty();
+    let custom = spec.text(c"text");
+    let blank = custom
+        .to_bytes()
+        .iter()
+        .take_while(|c| b" \t\r\n".contains(c))
+        .count();
+    let custom = &custom[blank..];
+    if unnamed && custom.is_empty() && !defaults.is(c"unspecified", c"size") {
         return;
     }
-    (*out).anchor = xy(spec);
-    if !flag(spec, c"absolute".as_ptr().cast_mut())
-        || get(spec, c"x".as_ptr().cast_mut()).is_null()
-        || get(spec, c"y".as_ptr().cast_mut()).is_null()
-    {
-        (*out).anchor = add((*r).label, (*out).anchor);
+    out.anchor = spec.xy();
+    if !spec.flag(c"absolute") || spec.field(c"x").is_null() || spec.field(c"y").is_null() {
+        out.anchor = add((*r).label, out.anchor);
     }
-    (*out).height = clamp(
-        number(
-            spec,
-            c"size".as_ptr().cast_mut(),
-            number(defaults, c"size".as_ptr().cast_mut(), 9.0f64),
-        ),
-        0.1f64,
-        120.0f64,
+    out.height = clamp(
+        spec.number(c"size", defaults.number(c"size", 9.0)),
+        0.1,
+        120.0,
     );
-    if (labels as i32) != 0
-        && ((*custom as i32) != 0
-            || (!unnamed
-                && (show_part(options, type_, defaults, c"name".as_ptr().cast_mut()) as i32) != 0))
+    if labels && (!custom.is_empty() || (!unnamed && part_shown(options, type_, defaults, c"name")))
     {
-        let label: *mut i8 = if (*custom as i32) != 0 {
-            custom
+        let label = if custom.is_empty() {
+            profiles.room_name(room)
         } else {
-            room_name(app.lib, p, tag)
+            custom
         };
-        snprintf(
-            &raw mut (*out).name as *mut i8,
-            size_of::<[i8; 1024]>(),
-            c"%s".as_ptr().cast_mut(),
-            label,
-        );
-        if (*custom) == 0 && (flag(defaults, c"uppercase".as_ptr().cast_mut()) as i32) != 0 {
-            let mut unicode: [u16; 1024] = [0; 1024];
-            wide(
-                &raw mut unicode as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                &raw mut (*out).name as *mut i8,
-            );
-            CharUpperBuffW(
-                &raw mut unicode as *mut u16,
-                wcslen(&raw mut unicode as *mut u16) as u32,
-            );
+        copy_label(&mut out.name, label);
+        if custom.is_empty() && defaults.flag(c"uppercase") {
+            let mut unicode: [u16; 1024] = wide_label(&buffer_text(&out.name));
+            let n = unicode.iter().position(|&c| c == 0).unwrap_or(0);
+            CharUpperBuffW(unicode.as_mut_ptr(), n as u32);
             WideCharToMultiByte(
-                65001u32,
-                0u32,
-                &raw mut unicode as *mut u16,
-                -1i32,
-                &raw mut (*out).name as *mut i8,
-                ((size_of::<[i8; 1024]>() / size_of::<i8>()) as i32),
-                null_mut::<i8>(),
-                null_mut::<i32>(),
+                65001,
+                0,
+                unicode.as_mut_ptr(),
+                -1,
+                out.name.as_mut_ptr(),
+                out.name.len() as i32,
+                null_mut(),
+                null_mut(),
             );
+            // A name that grows past the buffer arrives without its end.
+            out.name[1023] = 0;
         }
-        let mut save: *mut i8 = null_mut::<i8>();
-        {
-            let mut row: *mut i8 = strtok_s(
-                &raw mut (*out).name as *mut i8,
-                c"\r\n".as_ptr().cast_mut(),
-                &raw mut save,
-            );
-            while !row.is_null() && (*out).n < 10 {
-                {
-                    if (*row.offset(strspn(row, c" \t".as_ptr().cast_mut()) as isize)) != 0 {
-                        (*out).lines[{
-                            let old = (*out).n;
-                            (*out).n += 1;
-                            old
-                        } as usize] = row;
-                    }
-                }
-                row = strtok_s(null_mut::<i8>(), c"\r\n".as_ptr().cast_mut(), &raw mut save);
-            }
+        let (starts, n) = split_caption(&mut out.name);
+        // The caller's buffer owns the text of every line.
+        let name = out.name.as_mut_ptr();
+        for (line, &start) in out.lines.iter_mut().zip(&starts[..n]) {
+            *line = name.wrapping_add(start);
         }
+        out.n = n as i32;
     }
-    (*out).names = (*out).n;
-    if (dims as i32) != 0
-        && (show_part(options, type_, defaults, c"dims".as_ptr().cast_mut()) as i32) != 0
-    {
-        format_room_size(
-            &raw mut (*out).measure as *mut i8,
-            room_dimensions(r),
-            units(p),
-        );
-        (*out).lines[{
-            let old = (*out).n;
-            (*out).n += 1;
-            old
-        } as usize] = &raw mut (*out).measure as *mut i8;
+    out.names = out.n;
+    if dims && part_shown(options, type_, defaults, c"dims") {
+        copy_label(&mut out.measure, &size_label(room_dimensions(r), units(p)));
+        out.lines[out.n as usize] = out.measure.as_mut_ptr();
+        out.n += 1;
     }
-    if (labels as i32) != 0
-        && (show_part(options, type_, defaults, c"area".as_ptr().cast_mut()) as i32) != 0
-    {
-        format_area(
-            &raw mut (*out).area as *mut i8,
-            if (is(
-                defaults,
-                c"areaKind".as_ptr().cast_mut(),
-                c"standard".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                (*r).standard_area
-            } else {
-                (*r).area
-            },
-            units(p),
-        );
-        (*out).lines[{
-            let old = (*out).n;
-            (*out).n += 1;
-            old
-        } as usize] = &raw mut (*out).area as *mut i8;
+    if labels && part_shown(options, type_, defaults, c"area") {
+        let area = if defaults.is(c"areaKind", c"standard") {
+            (*r).standard_area
+        } else {
+            (*r).area
+        };
+        copy_label(&mut out.area, &area_label(area, units(p)));
+        out.lines[out.n as usize] = out.area.as_mut_ptr();
+        out.n += 1;
     }
 }
 
-unsafe extern "C" fn compare_types(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Json = *(a as *mut *mut Json);
-    let y: *mut Json = *(b as *mut *mut Json);
-    let d: f64 = number(x, c"order".as_ptr().cast_mut(), 500.0f64)
-        - number(y, c"order".as_ptr().cast_mut(), 500.0f64);
-    return if d < 0.0f64 {
-        (-1i32)
+fn compare_types(x: PlanRef<'_>, y: PlanRef<'_>) -> Ordering {
+    let d = x.number(c"order", 500.0) - y.number(c"order", 500.0);
+    if d < 0.0 {
+        Ordering::Less
+    } else if d > 0.0 {
+        Ordering::Greater
     } else {
-        (if d > 0.0f64 {
-            1
-        } else {
-            _stricmp(
-                text(x, c"label".as_ptr().cast_mut()),
-                text(y, c"label".as_ptr().cast_mut()),
-            )
-        })
-    };
+        compare_labels(x.text(c"label"), y.text(c"label"))
+    }
 }
 
 unsafe fn resolved_type(
@@ -458,101 +578,71 @@ unsafe fn resolved_type(
     edit: *mut Json,
     custom: bool,
 ) {
-    if flag(edit, c"deleted".as_ptr().cast_mut()) {
+    let changes = PlanRef::from_raw(edit);
+    if changes.flag(c"deleted") {
         return;
     }
-    let r: *mut Json = push(
-        rows,
-        if !base.is_null() {
-            copy(base)
-        } else {
-            node(OBJECT)
-        },
-    );
+    let row = if base.is_null() {
+        node(OBJECT)
+    } else {
+        copy(base)
+    };
+    let mut r = PlanEdit::from_raw(push(rows, row));
     if custom {
-        setbool(r, c"builtin".as_ptr().cast_mut(), false);
-        setbool(r, c"custom".as_ptr().cast_mut(), true);
-        setnum(r, c"order".as_ptr().cast_mut(), 500.0f64);
+        r.set_flag(c"builtin", false);
+        r.set_flag(c"custom", true);
+        r.set_number(c"order", 500.0);
     }
-    merge_fields(r, edit);
-    setstr(r, c"id".as_ptr().cast_mut(), key);
-    if (*text(r, c"label".as_ptr().cast_mut())) == 0 {
-        setstr(r, c"label".as_ptr().cast_mut(), key);
+    merge_fields(r.as_mut_ptr(), edit);
+    let key = CStr::from_ptr(key);
+    r.set_text(c"id", key);
+    if r.view().text(c"label").is_empty() {
+        r.set_text(c"label", key);
     }
-    if (*text(r, c"fn".as_ptr().cast_mut())) == 0 {
-        setstr(
-            r,
-            c"fn".as_ptr().cast_mut(),
-            c"interior".as_ptr().cast_mut(),
-        );
+    if r.view().text(c"fn").is_empty() {
+        r.set_text(c"fn", c"interior");
     }
-    let fn_: *mut i8 = text(r, c"fn".as_ptr().cast_mut());
-    setstr(
-        r,
-        c"kind".as_ptr().cast_mut(),
-        if (room_choice(c"deck|court|balcony".as_ptr().cast_mut(), fn_) as i32) != 0 {
-            c"exterior".as_ptr().cast_mut()
+    let function = r.view().text(c"fn").to_owned();
+    r.set_text(
+        c"kind",
+        if room_choice(c"deck|court|balcony", &function) {
+            c"exterior"
         } else {
-            fn_
+            &function
         },
     );
-    if get(edit, c"living".as_ptr().cast_mut()).is_null() {
-        setbool(
-            r,
-            c"living".as_ptr().cast_mut(),
-            strcmp(fn_, c"interior".as_ptr().cast_mut()) == 0,
-        );
+    let interior = function.as_c_str() == c"interior";
+    if changes.field(c"living").is_null() {
+        r.set_flag(c"living", interior);
     }
-    if get(edit, c"conditioned".as_ptr().cast_mut()).is_null() {
-        setbool(
-            r,
-            c"conditioned".as_ptr().cast_mut(),
-            strcmp(fn_, c"interior".as_ptr().cast_mut()) == 0
-                || strcmp(fn_, c"open-below".as_ptr().cast_mut()) == 0,
+    if changes.field(c"conditioned").is_null() {
+        r.set_flag(
+            c"conditioned",
+            interior || function.as_c_str() == c"open-below",
         );
     }
 }
 
 unsafe fn plan_room_types(p: *mut Json) -> *mut Json {
-    let result: *mut Json = node(ARRAY);
-    let types: *mut Json = get(app.lib.data, c"rooms".as_ptr().cast_mut());
-    let edits: *mut Json = get(p, c"roomTypeEdits".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(types) {
-            {
-                let t: *mut Json = at(types, i);
-                resolved_type(result, id(t), t, get(edits, id(t)), false);
-            }
-            i += 1;
+    let result = node(ARRAY);
+    let types = get(app.lib.data, native(c"rooms"));
+    let edits = get(p, native(c"roomTypeEdits"));
+    for i in 0..count(types) {
+        let t = at(types, i);
+        resolved_type(result, id(t), t, get(edits, id(t)), false);
+    }
+    for i in 0..count(edits) {
+        let o = at(edits, i);
+        if o.is_null() || (*o).kind != OBJECT || (*o).key.is_null() {
+            continue;
+        }
+        let key = (*o).key;
+        if find_id(types, key).is_null() {
+            resolved_type(result, key, profile(app.lib, p, key), o, true);
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(edits) {
-            {
-                let o: *mut Json = at(edits, i);
-                if (*o).key.is_null() || !find_id(types, (*o).key).is_null() || (*o).kind != OBJECT
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                resolved_type(result, (*o).key, profile(app.lib, p, (*o).key), o, true);
-            }
-            i += 1;
-        }
-    }
-    if count(result) > 1 {
-        qsort(
-            (*result).child as *mut c_void,
-            count(result) as usize,
-            size_of::<*mut Json>(),
-            compare_types as *mut c_void,
-        );
-    }
-    return result;
+    PlanEdit::from_raw(result).sort_rows(compare_types);
+    result
 }
 
 #[no_mangle]
@@ -560,103 +650,59 @@ pub unsafe extern "C" fn room_types() -> *mut Json {
     return plan_room_types(plan());
 }
 
-unsafe fn reset_type_moldings(tag: *mut Json) {
-    unset(tag, c"moldingList".as_ptr().cast_mut());
-    unset(tag, c"moldings".as_ptr().cast_mut());
+fn reset_type_moldings(tag: &mut PlanEdit<'_>) {
+    tag.unset(c"moldingList");
+    tag.unset(c"moldings");
 }
 
-unsafe fn sync_type(p: *mut Json, tag: *mut Json, key: *mut i8) {
-    let type_: *mut Json = profile(app.lib, p, key);
-    let edit: *mut Json = get(get(p, c"roomTypeEdits".as_ptr().cast_mut()), key);
-    if type_.is_null() && edit.is_null() && !(strcmp(key, c"unspecified".as_ptr().cast_mut()) == 0)
-    {
+unsafe fn sync_type(p: *mut Json, tag: *mut Json, key: &CStr) {
+    let profiles = RoomProfiles::from_raw(app.lib, p);
+    let type_ = profiles.find(profiles.types, key);
+    let edit = profiles.edits.field(key);
+    let unspecified = key == c"unspecified";
+    if type_.is_null() && edit.is_null() && !unspecified {
         return;
     }
-    let mats: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let prior: *mut Json = get(tag, c"typeApplied".as_ptr().cast_mut());
-    let same: bool = is(prior, c"type".as_ptr().cast_mut(), key);
-    if prior.is_null() && strcmp(key, c"unspecified".as_ptr().cast_mut()) == 0 {
+    let mut materials = PlanEdit::from_raw(get(p, native(c"materials")));
+    let prior = get(tag, native(c"typeApplied"));
+    let same = PlanRef::from_raw(prior).is(c"type", key);
+    if (prior.is_null() && unspecified) || (same && type_.flag(c"foreign")) {
         return;
     }
-    if (same as i32) != 0 && (flag(type_, c"foreign".as_ptr().cast_mut()) as i32) != 0 {
-        return;
-    }
-    let applied: *mut Json = if (same as i32) != 0 {
-        prior
-    } else {
-        node(OBJECT)
-    };
+    let mut applied = PlanEdit::from_raw(if same { prior } else { node(OBJECT) });
     if !same {
-        setstr(applied, c"type".as_ptr().cast_mut(), key);
+        applied.set_text(c"type", key);
     }
-    let mut slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let slot: *mut i8 = slots[i as usize];
-                let mut name: [i8; 768] = [0; 768];
-                let len: i32 = snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 768]>(),
-                    c"%s:%s".as_ptr().cast_mut(),
-                    id(tag),
-                    slot,
-                );
-                if (len >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32) || len < 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let current: *mut i8 = text(mats, &raw mut name as *mut i8);
-                let prev: *mut i8 = text(prior, slot);
-                if ((same as i32) != 0 || !get(mats, &raw mut name as *mut i8).is_null())
-                    && !(strcmp(current, prev) == 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut want: *mut i8 = text(
-                    if !get(edit, slot).is_null() {
-                        edit
-                    } else {
-                        type_
-                    },
-                    slot,
-                );
-                if (flag(type_, c"foreign".as_ptr().cast_mut()) as i32) != 0
-                    && get(edit, slot).is_null()
-                    && !(strcmp(key, c"unspecified".as_ptr().cast_mut()) == 0)
-                {
-                    want = current;
-                }
-                if (same as i32) != 0 && strcmp(prev, want) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*want) != 0 {
-                    if !(strcmp(current, want) == 0) {
-                        setstr(mats, &raw mut name as *mut i8, want);
-                    }
-                    setstr(applied, slot, want);
-                } else {
-                    unset(mats, &raw mut name as *mut i8);
-                    unset(applied, slot);
-                }
-            }
-            i += 1;
+    for slot in [c"floor", c"ceiling"] {
+        let Some(name) = material_key(PlanRef::from_raw(tag).id(), slot) else {
+            continue;
+        };
+        let current = materials.view().text(&name).to_owned();
+        let previous = PlanRef::from_raw(prior).text(slot).to_owned();
+        if (same || !materials.view().field(&name).is_null()) && current != previous {
+            continue;
         }
+        let edited = !edit.field(slot).is_null();
+        let want = if type_.flag(c"foreign") && !edited && !unspecified {
+            current.as_c_str()
+        } else if edited {
+            edit.text(slot)
+        } else {
+            type_.text(slot)
+        };
+        if same && previous.as_c_str() == want {
+            continue;
+        }
+        if want.is_empty() || current.as_c_str() != want {
+            set_material(&mut materials, &name, want);
+        }
+        set_material(&mut applied, slot, want);
     }
     if !same {
         if !prior.is_null() {
-            reset_type_moldings(tag);
+            reset_type_moldings(&mut PlanEdit::from_raw(tag));
         }
-        put(tag, c"typeApplied".as_ptr().cast_mut(), applied);
+        put(tag, native(c"typeApplied"), applied.as_mut_ptr());
     }
 }
 
@@ -665,220 +711,143 @@ pub unsafe extern "C" fn assign_room_type(tag: *mut Json, key: *mut i8) {
     if tag.is_null() || (*key) == 0 {
         return;
     }
-    let p: *mut Json = plan();
-    let automatic: bool = (*text(tag, c"name".as_ptr().cast_mut())) == 0
-        || (is(
-            tag,
-            c"name".as_ptr().cast_mut(),
-            c"Room".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            tag,
-            c"name".as_ptr().cast_mut(),
-            type_name(app.lib, p, text(tag, c"type".as_ptr().cast_mut())),
-        ) as i32)
-            != 0;
+    let p = plan();
+    // The key may come from the tag that is about to change.
+    let key = CStr::from_ptr(key).to_owned();
+    let mut room = PlanEdit::from_raw(tag);
+    let standard = RoomProfiles::from_raw(app.lib, p).type_name(room.view().text(c"type"));
+    let automatic = room.view().text(c"name").is_empty()
+        || room.view().is(c"name", c"Room")
+        || room.view().is(c"name", standard);
     if automatic {
-        unset(tag, c"name".as_ptr().cast_mut());
+        room.unset(c"name");
     }
-    if !is(tag, c"type".as_ptr().cast_mut(), key) {
-        reset_type_moldings(tag);
+    if !room.view().is(c"type", &key) {
+        reset_type_moldings(&mut room);
     }
-    setstr(tag, c"type".as_ptr().cast_mut(), key);
-    sync_type(p, tag, text(tag, c"type".as_ptr().cast_mut()));
-    if !is(
-        tag,
-        c"type".as_ptr().cast_mut(),
-        c"unspecified".as_ptr().cast_mut(),
-    ) {
-        let options: *mut Json = get(tag, c"labelOptions".as_ptr().cast_mut());
-        if !option(options, c"show".as_ptr().cast_mut(), true) {
-            unset(options, c"show".as_ptr().cast_mut());
+    room.set_text(c"type", &key);
+    sync_type(p, tag, &key);
+    let mut room = PlanEdit::from_raw(tag);
+    if key.as_c_str() != c"unspecified" {
+        let mut options = room.field(c"labelOptions");
+        if !options.view().option(c"show", true) {
+            options.unset(c"show");
         }
-        if count(options) == 0 {
-            unset(tag, c"labelOptions".as_ptr().cast_mut());
+        if options.view().count() == 0 {
+            room.unset(c"labelOptions");
         }
     }
 }
 
-unsafe fn numeric_room_option(o: *mut Json, key: *mut i8, lo: f64, hi: f64) {
-    let x: *mut Json = get(o, key);
-    if x.is_null() {
+fn numeric_room_option(o: &mut PlanEdit<'_>, key: &CStr, lo: f64, hi: f64) {
+    if o.view().field(key).is_null() {
         return;
     }
-    if ((*x).kind != NUMBER || !(fpclassify(2, 1, -1i32, -2i32, 0, (*x).number as f64) <= 0)) {
-        unset(o, key);
-    } else if (*x).number < lo || (*x).number > hi {
-        setnum(o, key, clamp((*x).number, lo, hi));
+    // A value of the wrong kind reads as NaN.
+    let x = o.view().number(key, f64::NAN);
+    if !x.is_finite() {
+        o.unset(key);
+    } else if x < lo || x > hi {
+        o.set_number(key, clamp(x, lo, hi));
     }
 }
 
-unsafe fn clean_room_options(tag: *mut Json) {
-    let mut fields: [*mut i8; 5] = [
-        c"structure".as_ptr().cast_mut(),
-        c"ceiling".as_ptr().cast_mut(),
-        c"labelOptions".as_ptr().cast_mut(),
-        c"labelSpec".as_ptr().cast_mut(),
-        c"typeApplied".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let x: *mut Json = get(tag, fields[i as usize]);
-                if !x.is_null() && (*x).kind != OBJECT {
-                    unset(tag, fields[i as usize]);
-                }
-            }
-            i += 1;
+/// Remove fields that hold a different kind of value.
+fn keep_kind(o: &mut PlanEdit<'_>, kind: i32, fields: &[&CStr]) {
+    for &key in fields {
+        let x = o.view().field(key);
+        if !x.is_null() && x.kind() != kind {
+            o.unset(key);
         }
     }
-    let old: *mut Json = get(tag, c"floorOffset".as_ptr().cast_mut());
-    if !old.is_null() {
-        if (*old).kind == NUMBER {
-            setnum(
-                ensure(tag, c"structure".as_ptr().cast_mut(), OBJECT),
-                c"floorOffset".as_ptr().cast_mut(),
-                (*old).number,
-            );
+}
+
+fn clean_room_options(tag: &mut PlanEdit<'_>) {
+    keep_kind(
+        tag,
+        OBJECT,
+        &[
+            c"structure",
+            c"ceiling",
+            c"labelOptions",
+            c"labelSpec",
+            c"typeApplied",
+        ],
+    );
+    if !tag.view().field(c"floorOffset").is_null() {
+        if tag.view().field(c"floorOffset").kind() == NUMBER {
+            let offset = tag.view().num(c"floorOffset");
+            tag.default_object(c"structure");
+            tag.field(c"structure").set_number(c"floorOffset", offset);
         }
-        unset(tag, c"floorOffset".as_ptr().cast_mut());
+        tag.unset(c"floorOffset");
     }
-    let s: *mut Json = get(tag, c"structure".as_ptr().cast_mut());
-    let c: *mut Json = get(tag, c"ceiling".as_ptr().cast_mut());
-    numeric_room_option(
-        s,
-        c"floorOffset".as_ptr().cast_mut(),
-        -120i32 as f64,
-        120.0f64,
-    );
-    numeric_room_option(s, c"floorFinish".as_ptr().cast_mut(), 0.0f64, 12.0f64);
-    if fabs(num(s, c"floorOffset".as_ptr().cast_mut())) < 1e-06f64 {
-        unset(s, c"floorOffset".as_ptr().cast_mut());
+    let mut s = tag.field(c"structure");
+    numeric_room_option(&mut s, c"floorOffset", -120.0, 120.0);
+    numeric_room_option(&mut s, c"floorFinish", 0.0, 12.0);
+    if fabs(s.view().num(c"floorOffset")) < 1e-6 {
+        s.unset(c"floorOffset");
     }
-    if !s.is_null() && count(s) == 0 {
-        unset(tag, c"structure".as_ptr().cast_mut());
+    if s.view().count() == 0 {
+        tag.unset(c"structure");
     }
-    let mut bools: [*mut i8; 3] = [
-        c"roofOver".as_ptr().cast_mut(),
-        c"conditioned".as_ptr().cast_mut(),
-        c"livingArea".as_ptr().cast_mut(),
-    ];
+    keep_kind(tag, J_BOOL, &[c"roofOver", c"conditioned", c"livingArea"]);
+    let mut options = tag.field(c"labelOptions");
+    keep_kind(&mut options, J_BOOL, &[c"show", c"name", c"dims", c"area"]);
+    if options.view().count() == 0 {
+        tag.unset(c"labelOptions");
+    }
+    let mut label = tag.field(c"labelSpec");
+    numeric_room_option(&mut label, c"x", -10000000.0, 10000000.0);
+    numeric_room_option(&mut label, c"y", -10000000.0, 10000000.0);
+    numeric_room_option(&mut label, c"angle", -360.0, 360.0);
+    numeric_room_option(&mut label, c"size", 0.1, 120.0);
+    if label.view().flag(c"absolute")
+        && (label.view().field(c"x").is_null() || label.view().field(c"y").is_null())
     {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let x: *mut Json = get(tag, bools[i as usize]);
-                if !x.is_null() && (*x).kind != J_BOOL {
-                    unset(tag, bools[i as usize]);
-                }
-            }
-            i += 1;
-        }
+        label.unset(c"absolute");
     }
-    let mut parts: [*mut i8; 4] = [
-        c"show".as_ptr().cast_mut(),
-        c"name".as_ptr().cast_mut(),
-        c"dims".as_ptr().cast_mut(),
-        c"area".as_ptr().cast_mut(),
-    ];
-    let options: *mut Json = get(tag, c"labelOptions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let x: *mut Json = get(options, parts[i as usize]);
-                if !x.is_null() && (*x).kind != J_BOOL {
-                    unset(options, parts[i as usize]);
-                }
-            }
-            i += 1;
-        }
-    }
-    if count(options) == 0 {
-        unset(tag, c"labelOptions".as_ptr().cast_mut());
-    }
-    let label: *mut Json = get(tag, c"labelSpec".as_ptr().cast_mut());
-    numeric_room_option(
-        label,
-        c"x".as_ptr().cast_mut(),
-        -10000000.0f64,
-        10000000.0f64,
-    );
-    numeric_room_option(
-        label,
-        c"y".as_ptr().cast_mut(),
-        -10000000.0f64,
-        10000000.0f64,
-    );
-    numeric_room_option(
-        label,
-        c"angle".as_ptr().cast_mut(),
-        -360i32 as f64,
-        360.0f64,
-    );
-    numeric_room_option(label, c"size".as_ptr().cast_mut(), 0.1f64, 120.0f64);
-    if (flag(label, c"absolute".as_ptr().cast_mut()) as i32) != 0
-        && (get(label, c"x".as_ptr().cast_mut()).is_null()
-            || get(label, c"y".as_ptr().cast_mut()).is_null())
-    {
-        unset(label, c"absolute".as_ptr().cast_mut());
-    }
-    if c.is_null() {
+    let mut c = tag.field(c"ceiling");
+    if c.view().is_null() {
         return;
     }
     if !room_choice(
-        c"flat|vaulted|cathedral|tray|coffered|none"
-            .as_ptr()
-            .cast_mut(),
-        text(c, c"type".as_ptr().cast_mut()),
+        c"flat|vaulted|cathedral|tray|coffered|none",
+        c.view().text(c"type"),
     ) {
-        setstr(c, c"type".as_ptr().cast_mut(), c"flat".as_ptr().cast_mut());
+        c.set_text(c"type", c"flat");
     }
-    if !get(c, c"direction".as_ptr().cast_mut()).is_null()
-        && !room_choice(
-            c"auto|x|y".as_ptr().cast_mut(),
-            text(c, c"direction".as_ptr().cast_mut()),
-        )
-    {
-        unset(c, c"direction".as_ptr().cast_mut());
-    }
-    if !get(c, c"traySides".as_ptr().cast_mut()).is_null()
-        && !room_choice(
-            c"vertical|sloped".as_ptr().cast_mut(),
-            text(c, c"traySides".as_ptr().cast_mut()),
-        )
-    {
-        unset(c, c"traySides".as_ptr().cast_mut());
-    }
-    numeric_room_option(c, c"height".as_ptr().cast_mut(), 24.0f64, 600.0f64);
-    numeric_room_option(c, c"finish".as_ptr().cast_mut(), 0.0f64, 48.0f64);
-    numeric_room_option(c, c"pitch".as_ptr().cast_mut(), 0.0f64, 24.0f64);
-    numeric_room_option(c, c"trayInset".as_ptr().cast_mut(), 1.0f64, 240.0f64);
-    numeric_room_option(c, c"trayRise".as_ptr().cast_mut(), 1.0f64, 72.0f64);
-    numeric_room_option(c, c"cofferSpacing".as_ptr().cast_mut(), 12.0f64, 240.0f64);
-    numeric_room_option(c, c"beamWidth".as_ptr().cast_mut(), 1.0f64, 24.0f64);
-    numeric_room_option(c, c"beamDepth".as_ptr().cast_mut(), 1.0f64, 36.0f64);
-    let mut flags: [*mut i8; 5] = [
-        c"flip".as_ptr().cast_mut(),
-        c"trayCrown".as_ptr().cast_mut(),
-        c"followRoof".as_ptr().cast_mut(),
-        c"trayRecess".as_ptr().cast_mut(),
-        c"adjustWalls".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let x: *mut Json = get(c, flags[i as usize]);
-                if !x.is_null() && (*x).kind != J_BOOL {
-                    unset(c, flags[i as usize]);
-                }
-            }
-            i += 1;
+    for (key, values) in [
+        (c"direction", c"auto|x|y"),
+        (c"traySides", c"vertical|sloped"),
+    ] {
+        if !room_choice(values, c.view().text(key)) {
+            c.unset(key);
         }
     }
+    for (key, lo, hi) in [
+        (c"height", 24.0, 600.0),
+        (c"finish", 0.0, 48.0),
+        (c"pitch", 0.0, 24.0),
+        (c"trayInset", 1.0, 240.0),
+        (c"trayRise", 1.0, 72.0),
+        (c"cofferSpacing", 12.0, 240.0),
+        (c"beamWidth", 1.0, 24.0),
+        (c"beamDepth", 1.0, 36.0),
+    ] {
+        numeric_room_option(&mut c, key, lo, hi);
+    }
+    keep_kind(
+        &mut c,
+        J_BOOL,
+        &[
+            c"flip",
+            c"trayCrown",
+            c"followRoof",
+            c"trayRecess",
+            c"adjustWalls",
+        ],
+    );
 }
 
 fn plane_point(p: PlanRef<'_>) -> bool {
@@ -886,129 +855,70 @@ fn plane_point(p: PlanRef<'_>) -> bool {
         && fabs(p.number(c"y", 100000000.0f64)) < 10000000.0f64;
 }
 
-unsafe fn normalize_ceiling_planes(p: *mut Json) {
-    let planes: *mut Json = get(p, c"ceilingPlanes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(planes) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let o: *mut Json = at(planes, i);
-                if (*id(o)) == 0
-                    || find_id(
-                        get(p, c"levels".as_ptr().cast_mut()),
-                        text(o, c"levelId".as_ptr().cast_mut()),
-                    )
-                    .is_null()
-                    || !plane_point(PlanRef::from_raw(get(o, c"a".as_ptr().cast_mut())))
-                    || !plane_point(PlanRef::from_raw(get(o, c"b".as_ptr().cast_mut())))
-                    || !plane_point(PlanRef::from_raw(get(o, c"up".as_ptr().cast_mut())))
-                    || length(vec(o)) < 1.0f64
-                {
-                    remove_at(planes, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let u: V = pt(o, c"up".as_ptr().cast_mut());
-                if fabs(length(u) - 1.0f64) > 1e-07f64 {
-                    setpt(
-                        o,
-                        c"up".as_ptr().cast_mut(),
-                        if length(u) < 1e-07f64 {
-                            perp(unit(vec(o)))
-                        } else {
-                            unit(u)
-                        },
-                    );
-                }
-                setnum(
-                    o,
-                    c"depth".as_ptr().cast_mut(),
-                    clamp(
-                        number(o, c"depth".as_ptr().cast_mut(), 120.0f64),
-                        1.0f64,
-                        10000000.0f64,
-                    ),
-                );
-                setnum(
-                    o,
-                    c"height".as_ptr().cast_mut(),
-                    clamp(
-                        number(o, c"height".as_ptr().cast_mut(), 96.0f64),
-                        12.0f64,
-                        1200.0f64,
-                    ),
-                );
-                setnum(
-                    o,
-                    c"pitch".as_ptr().cast_mut(),
-                    clamp(
-                        number(o, c"pitch".as_ptr().cast_mut(), 4.0f64),
-                        0.0f64,
-                        24.0f64,
-                    ),
-                );
-            }
-            i -= 1;
+fn normalize_ceiling_planes(p: &mut PlanEdit<'_>) {
+    let (mut planes, levels) = p.field_with(c"ceilingPlanes", c"levels");
+    for i in (0..planes.view().count()).rev() {
+        let o = planes.view().at(i);
+        if o.id().is_empty()
+            || levels.find_id(o.text(c"levelId")).is_null()
+            || !plane_point(o.field(c"a"))
+            || !plane_point(o.field(c"b"))
+            || !plane_point(o.field(c"up"))
+            || length(o.direction()) < 1.0
+        {
+            planes.remove(i);
+            continue;
+        }
+        let u = o.point(c"up");
+        let line = o.direction();
+        let mut o = planes.at(i);
+        if fabs(length(u) - 1.0) > 1e-7 {
+            let up = if length(u) < 1e-7 {
+                perp(unit(line))
+            } else {
+                unit(u)
+            };
+            o.set_point(c"up", up);
+        }
+        for (key, standard, lo, hi) in [
+            (c"depth", 120.0, 1.0, 10000000.0),
+            (c"height", 96.0, 12.0, 1200.0),
+            (c"pitch", 4.0, 0.0, 24.0),
+        ] {
+            let x = clamp(o.view().number(key, standard), lo, hi);
+            o.set_number(key, x);
         }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn normalize_room_tags(p: *mut Json) {
-    normalize_ceiling_planes(p);
-    let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
-    let mut edits: *mut Json = get(p, c"roomTypeEdits".as_ptr().cast_mut());
-    if !edits.is_null() && (*edits).kind != OBJECT {
-        unset(p, c"roomTypeEdits".as_ptr().cast_mut());
-        edits = null_mut::<Json>();
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(edits) {
-            {
-                let e: *mut Json = at(edits, i);
-                if !get(e, c"fn".as_ptr().cast_mut()).is_null()
-                    && !room_choice(
-                        c"interior|garage|porch|slab|deck|balcony|court|attic|open-below"
-                            .as_ptr()
-                            .cast_mut(),
-                        text(e, c"fn".as_ptr().cast_mut()),
-                    )
-                {
-                    unset(e, c"fn".as_ptr().cast_mut());
-                }
-            }
-            i += 1;
+    let mut plan = PlanEdit::from_raw(p);
+    normalize_ceiling_planes(&mut plan);
+    keep_kind(&mut plan, OBJECT, &[c"roomTypeEdits"]);
+    let mut edits = plan.field(c"roomTypeEdits");
+    for i in 0..edits.view().count() {
+        let mut e = edits.at(i);
+        if !room_choice(
+            c"interior|garage|porch|slab|deck|balcony|court|attic|open-below",
+            e.view().text(c"fn"),
+        ) {
+            e.unset(c"fn");
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(tags) {
-            {
-                let tag: *mut Json = at(tags, i);
-                clean_room_options(tag);
-                let mut key: *mut i8 = text(tag, c"type".as_ptr().cast_mut());
-                if (*key as i32) != 0
-                    && (flag(get(edits, key), c"deleted".as_ptr().cast_mut()) as i32) != 0
-                {
-                    unset(tag, c"type".as_ptr().cast_mut());
-                    key = c"unspecified".as_ptr().cast_mut();
-                }
-                if (*id(tag) as i32) != 0 && !app.lib.data.is_null() {
-                    sync_type(
-                        p,
-                        tag,
-                        if (*key as i32) != 0 {
-                            key
-                        } else {
-                            c"unspecified".as_ptr().cast_mut()
-                        },
-                    );
-                }
-            }
-            i += 1;
+    let tags = get(p, native(c"roomTags"));
+    for i in 0..count(tags) {
+        let tag = at(tags, i);
+        let mut room = PlanEdit::from_raw(tag);
+        clean_room_options(&mut room);
+        let mut key = room.view().text(c"type").to_owned();
+        let edits = PlanRef::from_raw(p).field(c"roomTypeEdits");
+        if !key.is_empty() && edits.field(&key).flag(c"deleted") {
+            room.unset(c"type");
+            key = CString::default();
+        }
+        if !room.view().id().is_empty() && !app.lib.data.is_null() {
+            sync_type(p, tag, if key.is_empty() { c"unspecified" } else { &key });
         }
     }
 }
@@ -1020,75 +930,49 @@ pub unsafe extern "C" fn room_floor_offset(tag: *mut Json) -> f64 {
     return tag.number(c"floorOffset", tag.field(c"structure").num(c"floorOffset"));
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn room_wall_height(f: *mut Faces, index: i32, fallback: f64) -> f64 {
-    if index < 0 || index >= (*f).n {
-        return fallback;
-    }
-    let r: *mut Room = (*f).room.offset(index as isize);
-    let mut result: f64 = 10000000000.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while !(*r).edges.is_null() && i < (*r).n {
-            {
-                let e: Stretch = *(*f)
-                    .edge
-                    .offset(((*(*r).edges.offset(i as isize)) / 2) as isize);
-                let w: *mut Json = e.wall;
-                if (is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"deck-railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let d: f64 = dist(pt(w, c"a".as_ptr().cast_mut()), e.a);
-                result = fmin(result, wall_top(w, d));
-            }
-            i += 1;
+/// Dividers and railings do not carry a ceiling.
+fn is_low_wall(w: PlanRef<'_>) -> bool {
+    room_choice(c"divider|railing|deck-railing", w.text(c"kind"))
+}
+
+unsafe fn boundary_height(faces: FaceView<'_>, index: i32, fallback: f64) -> f64 {
+    let mut result = 10000000000.0;
+    for e in faces.boundary(index) {
+        let w = PlanRef::from_raw(e.wall);
+        if !is_low_wall(w) {
+            result = fmin(result, wall_top(e.wall, dist(w.point(c"a"), e.a)));
         }
     }
-    return if result < 10000000000.0f64 {
+    if result < 10000000000.0 {
         result
     } else {
         fallback
-    };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn room_wall_height(f: *mut Faces, index: i32, fallback: f64) -> f64 {
+    if index < 0 {
+        return fallback;
+    }
+    boundary_height(FaceView::from_raw(f), index, fallback)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn ceiling_base(f: *mut Faces, index: i32, fallback: f64) -> f64 {
-    if index < 0 || index >= (*f).n {
+    if index < 0 {
         return fallback;
     }
-    let height: f64 = num(
-        get(
-            (*(*f).room.offset(index as isize)).tag,
-            c"ceiling".as_ptr().cast_mut(),
-        ),
-        c"height".as_ptr().cast_mut(),
-    );
-    return if height > 0.0f64 {
+    let faces = FaceView::from_raw(f);
+    let Some(room) = faces.room(index) else {
+        return fallback;
+    };
+    let height = PlanRef::from_raw(room.tag).field(c"ceiling").num(c"height");
+    if height > 0.0 {
         height
     } else {
-        room_wall_height(f, index, fallback)
-    };
+        boundary_height(faces, index, fallback)
+    }
 }
 
 #[no_mangle]
@@ -1103,472 +987,272 @@ pub unsafe extern "C" fn room_living(
     index: i32,
     level: *mut Json,
 ) -> bool {
-    if index < 0 || index >= (*f).n {
+    if index < 0 {
         return false;
     }
-    let tag: *mut Json = (*(*f).room.offset(index as isize)).tag;
-    return option(
-        tag,
-        c"livingArea".as_ptr().cast_mut(),
-        (room_counts(app.lib, p, tag, false) as i32) != 0
-            && room_wall_height(
-                f,
-                index,
-                number(level, c"height".as_ptr().cast_mut(), 96.0f64),
-            ) >= 48.0f64,
-    );
+    living_room(p, FaceView::from_raw(f), index, PlanRef::from_raw(level))
 }
 
-unsafe fn has_words(value: *mut i8, words: *mut i8) -> bool {
-    let mut word: *mut i8 = words;
-    while (*word) != 0 {
-        let len: usize = strcspn(word, c"|".as_ptr().cast_mut());
-        let mut p: *mut i8 = value;
-        while (*p) != 0 {
-            if (p == value || (*p.offset(-1i32 as isize) as i32) == 32)
-                && strncmp(p, word, len) == 0
-                && ((*p.offset(len as isize)) == 0 || (*p.offset(len as isize) as i32) == 32)
-            {
-                return true;
-            }
-            p = p.add(1);
-        }
-        {
-            let place = &raw mut word;
-            *place = (*place).offset(len as isize);
-            *place
-        };
-        if (*word) != 0 {
-            word = word.add(1);
-        }
-    }
-    return false;
+unsafe fn living_room(p: *mut Json, faces: FaceView<'_>, index: i32, level: PlanRef<'_>) -> bool {
+    let Some(room) = faces.room(index) else {
+        return false;
+    };
+    let standard = room_counts(app.lib, p, room.tag, false)
+        && boundary_height(faces, index, level.number(c"height", 96.0)) >= 48.0;
+    PlanRef::from_raw(room.tag).option(c"livingArea", standard)
 }
 
-unsafe fn evidence_words(out: *mut i8, cap: usize, n: *mut usize, mut part: *mut i8) {
-    while ((*part as i32) != 0 && (*n) + 2usize < cap) {
-        {
-            let ch: u8 = *part as u8;
-            if ((ch as i32) < 128 && isalnum(ch as i32) != 0) {
-                (*out.offset({
-                    let place = n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = tolower(ch as i32) as i8;
-            } else if (*n) != 0 && (*out.offset(((*n) - 1usize) as isize) as i32) != 32 {
-                (*out.offset({
-                    let place = n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = 32 as i8;
-            }
-        }
-        part = part.add(1);
-    }
-    if ((*n) != 0 && (*out.offset(((*n) - 1usize) as isize) as i32) != 32 && (*n) + 1usize < cap) {
-        (*out.offset({
-            let place = n;
-            let old = *place;
-            *place += 1;
-            old
-        } as isize)) = 32 as i8;
-    }
-    (*out.offset(*n as isize)) = 0 as i8;
+/// Find any of the phrases as whole words in lower-case evidence.
+fn has_words(value: &[u8], phrases: &CStr) -> bool {
+    phrases
+        .to_bytes()
+        .split(|&c| c == b'|')
+        .filter(|phrase| !phrase.is_empty())
+        .any(|phrase| {
+            value.windows(phrase.len()).enumerate().any(|(i, window)| {
+                window == phrase
+                    && (i == 0 || value[i - 1] == b' ')
+                    && value.get(i + phrase.len()).is_none_or(|&c| c == b' ')
+            })
+        })
 }
 
+/// Add one name in lower case, with single spaces between its words. The
+/// total stays below `cap`, with space for a terminator.
+fn evidence_words(out: &mut Vec<u8>, cap: usize, part: &CStr) {
+    for &ch in part.to_bytes() {
+        if out.len() + 2 >= cap {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if out.last().is_some_and(|&c| c != b' ') {
+            out.push(b' ');
+        }
+    }
+    if out.last().is_some_and(|&c| c != b' ') && out.len() + 1 < cap {
+        out.push(b' ');
+    }
+}
+
+/// Guess a room type from its contents, openings and shape. The reason is
+/// cut to the 512 bytes of the list.
 unsafe fn room_suggestion(
-    faces: *mut Faces,
+    faces: FaceView<'_>,
     index: i32,
-    level: *mut i8,
-    reason: *mut i8,
-) -> *mut i8 {
-    if index < 0 || index >= (*faces).n {
-        return null_mut::<i8>();
-    }
-    let mut r: Room = *(*faces).room.offset(index as isize);
-    let items: *mut Json = get(plan(), c"objects".as_ptr().cast_mut());
-    let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    let mut count0: i32 = 0;
-    let mut cabinets: i32 = 0;
-    let mut sinks: i32 = 0;
-    let mut doors: i32 = 0;
-    let mut external: i32 = 0;
-    let area: f64 = r.area / 144.0f64;
-    let d: V = room_dimensions(&raw mut r);
-    let small: f64 = fmin(d.x, d.y);
-    const CAR: i32 = 0;
-    const TOILET: i32 = 1;
-    const BATH: i32 = 2;
-    const BED: i32 = 3;
-    const COOK: i32 = 4;
-    const LAUNDRY: i32 = 5;
-    const ROD: i32 = 6;
-    const SHELF: i32 = 7;
-    const DINING: i32 = 8;
-    const LIVING: i32 = 9;
-    const OFFICE: i32 = 10;
-    const GYM: i32 = 11;
-    const MECH: i32 = 12;
-    const PATTERNS: [*mut i8; 13] = [
-        c"car|cars|truck|suv|vehicle|automobile|sedan|minivan|pickup"
-            .as_ptr()
-            .cast_mut(),
-        c"toilet|toilets|wc|water closet|bidet".as_ptr().cast_mut(),
-        c"tub|bathtub|bath tub|shower|showers|soaking"
-            .as_ptr()
-            .cast_mut(),
-        c"bed|beds|bunk|daybed|crib|headboard".as_ptr().cast_mut(),
-        c"range|stove|cooktop|oven|ovens|refrigerator|fridge|dishwasher|microwave|kitchen"
-            .as_ptr()
-            .cast_mut(),
-        c"washer|dryer|washing machine|laundry".as_ptr().cast_mut(),
-        c"closet|hanging rod|clothes rod|wardrobe"
-            .as_ptr()
-            .cast_mut(),
-        c"shelving|shelf|shelves".as_ptr().cast_mut(),
-        c"dining|dinette|buffet|sideboard|china cabinet"
-            .as_ptr()
-            .cast_mut(),
-        c"sofa|couch|sectional|loveseat|love seat|recliner|armchair|television|tv|fireplace|piano"
-            .as_ptr()
-            .cast_mut(),
-        c"desk|office|bookcase|bookshelf|filing|file cabinet|workstation"
-            .as_ptr()
-            .cast_mut(),
-        c"treadmill|elliptical|exercise|weight|weights|rowing|gym|bench press"
-            .as_ptr()
-            .cast_mut(),
-        c"furnace|water heater|boiler|air handler|hvac|electrical panel|breaker panel"
-            .as_ptr()
-            .cast_mut(),
+    level: &CStr,
+) -> Option<(&'static CStr, CString)> {
+    const CAR: usize = 0;
+    const TOILET: usize = 1;
+    const BATH: usize = 2;
+    const BED: usize = 3;
+    const COOK: usize = 4;
+    const LAUNDRY: usize = 5;
+    const ROD: usize = 6;
+    const SHELF: usize = 7;
+    const DINING: usize = 8;
+    // Phrases that match, and phrases that rule the same item out.
+    const EVIDENCE: [(&CStr, &CStr); 13] = [
+        (
+            c"car|cars|truck|suv|vehicle|automobile|sedan|minivan|pickup",
+            c"",
+        ),
+        (c"toilet|toilets|wc|water closet|bidet", c""),
+        (
+            c"tub|bathtub|bath tub|shower|showers|soaking",
+            c"tub chair|shower curtain rod",
+        ),
+        (
+            c"bed|beds|bunk|daybed|crib|headboard",
+            c"bedside|bed bench|flower bed|bedding|truck bed",
+        ),
+        (
+            c"range|stove|cooktop|oven|ovens|refrigerator|fridge|dishwasher|microwave|kitchen",
+            c"toy",
+        ),
+        (c"washer|dryer|washing machine|laundry", c"dishwasher"),
+        (c"closet|hanging rod|clothes rod|wardrobe", c""),
+        (
+            c"shelving|shelf|shelves",
+            c"bookshelf|bookshelves|bookcase|wall shelf|floating shelf",
+        ),
+        (c"dining|dinette|buffet|sideboard|china cabinet", c""),
+        (
+            c"sofa|couch|sectional|loveseat|love seat|recliner|armchair|television|tv|fireplace|piano",
+            c"",
+        ),
+        (
+            c"desk|office|bookcase|bookshelf|filing|file cabinet|workstation",
+            c"",
+        ),
+        (
+            c"treadmill|elliptical|exercise|weight|weights|rowing|gym|bench press",
+            c"",
+        ),
+        (
+            c"furnace|water heater|boiler|air handler|hvac|electrical panel|breaker panel",
+            c"",
+        ),
     ];
-    const EXCLUDE: [*mut i8; 8] = [
-        null_mut::<i8>(),
-        null_mut::<i8>(),
-        c"tub chair|shower curtain rod".as_ptr().cast_mut(),
-        c"bedside|bed bench|flower bed|bedding|truck bed"
-            .as_ptr()
-            .cast_mut(),
-        c"toy".as_ptr().cast_mut(),
-        c"dishwasher".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-        c"bookshelf|bookshelves|bookcase|wall shelf|floating shelf"
-            .as_ptr()
-            .cast_mut(),
-    ];
-    let mut found: [*mut i8; 13] = [null_mut::<i8>(); 13];
-    let mut primary: bool = false;
-    let mut tub: bool = false;
-    let mut shower: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), level) || !inside(xy(o), r.p, r.n) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let def: *mut Json = definition(app.lib, o);
-                let keywords: *mut Json = get(def, c"keywords".as_ptr().cast_mut());
-                let name: *mut i8 = if (*text(def, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                    text(def, c"name".as_ptr().cast_mut())
-                } else {
-                    text(o, c"catalogId".as_ptr().cast_mut())
-                };
-                let label: *mut i8 = text(o, c"label".as_ptr().cast_mut());
-                let category: *mut i8 = text(def, c"category".as_ptr().cast_mut());
-                let last: *mut i8 = strrchr(category, 47);
-                let mut words: [i8; 8192] = [0; 8192];
-                let mut used: usize = 0usize;
-                evidence_words(
-                    &raw mut words as *mut i8,
-                    size_of::<[i8; 8192]>(),
-                    &raw mut used,
-                    label,
-                );
-                evidence_words(
-                    &raw mut words as *mut i8,
-                    size_of::<[i8; 8192]>(),
-                    &raw mut used,
-                    name,
-                );
-                evidence_words(
-                    &raw mut words as *mut i8,
-                    size_of::<[i8; 8192]>(),
-                    &raw mut used,
-                    if !last.is_null() {
-                        last.offset(1isize)
-                    } else {
-                        category
-                    },
-                );
-                {
-                    let mut k: i32 = 0;
-                    while k < count(keywords) {
-                        evidence_words(
-                            &raw mut words as *mut i8,
-                            size_of::<[i8; 8192]>(),
-                            &raw mut used,
-                            str(at(keywords, k)),
-                        );
-                        k += 1;
-                    }
-                }
-                count0 += 1;
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while (j
-                        < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32))
-                    {
-                        {
-                            if (!found[j as usize].is_null()
-                                || !has_words(&raw mut words as *mut i8, PATTERNS[j as usize])
-                                || (j
-                                    < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)
-                                    && !EXCLUDE[j as usize].is_null()
-                                    && (has_words(&raw mut words as *mut i8, EXCLUDE[j as usize])
-                                        as i32)
-                                        != 0))
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            found[j as usize] = if (*label as i32) != 0 { label } else { name };
-                            if j == BED {
-                                primary = (has_words(
-                                    &raw mut words as *mut i8,
-                                    c"king".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                    || (area >= 200.0f64
-                                        && (has_words(
-                                            &raw mut words as *mut i8,
-                                            c"queen".as_ptr().cast_mut(),
-                                        ) as i32)
-                                            != 0);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                {
-                    let place = &raw mut tub;
-                    *place = ((*place as i32)
-                        | (has_words(
-                            &raw mut words as *mut i8,
-                            c"tub|bathtub".as_ptr().cast_mut(),
-                        ) as i32))
-                        != 0;
-                    *place
-                };
-                {
-                    let place = &raw mut shower;
-                    *place = ((*place as i32)
-                        | (has_words(&raw mut words as *mut i8, c"shower".as_ptr().cast_mut())
-                            as i32))
-                        != 0;
-                    *place
-                };
-                if has_words(
-                    &raw mut words as *mut i8,
-                    c"sink|vanity|lavatory|basin".as_ptr().cast_mut(),
-                ) {
-                    sinks += 1;
-                }
-                if _strnicmp(category, c"Cabinets".as_ptr().cast_mut(), 8usize) == 0
-                    && ((*category.offset(8isize)) == 0 || (*category.offset(8isize) as i32) == 47)
-                    && !has_words(&raw mut words as *mut i8, c"vanity".as_ptr().cast_mut())
-                    && _stricmp(category, c"Cabinets/Bath".as_ptr().cast_mut()) != 0
-                {
-                    cabinets += 1;
-                }
+    // The types named by the evidence from DINING on.
+    const LIVING_TYPES: [&CStr; 5] = [c"dining", c"living", c"office", c"gym", c"mechanical"];
+
+    let room = faces.room(index)?;
+    let corners = faces.corners(index);
+    let area = room.area / 144.0;
+    let d = ring_dimensions(corners);
+    let small = fmin(d.x, d.y);
+    let mut objects = 0;
+    let mut cabinets = 0;
+    let mut sinks = 0;
+    let mut found: [Option<&CStr>; 13] = [None; 13];
+    let mut primary = false;
+    let mut tub = false;
+    let mut shower = false;
+    let mut words = Vec::new();
+    let items = get(plan(), native(c"objects"));
+    for i in 0..count(items) {
+        let item = at(items, i);
+        let o = PlanRef::from_raw(item);
+        if !o.is(c"levelId", level) || !contains(corners, o.xy()) {
+            continue;
+        }
+        let def = PlanRef::from_raw(definition(app.lib, item));
+        let name = match def.text(c"name") {
+            s if s.is_empty() => o.text(c"catalogId"),
+            s => s,
+        };
+        let label = o.text(c"label");
+        let category = def.text(c"category");
+        let slash = category.to_bytes().iter().rposition(|&c| c == b'/');
+        words.clear();
+        evidence_words(&mut words, 8192, label);
+        evidence_words(&mut words, 8192, name);
+        evidence_words(&mut words, 8192, &category[slash.map_or(0, |i| i + 1)..]);
+        for keyword in def.field(c"keywords").children() {
+            evidence_words(&mut words, 8192, keyword.as_text());
+        }
+        objects += 1;
+        for (j, (pattern, exclude)) in EVIDENCE.into_iter().enumerate() {
+            if found[j].is_some() || !has_words(&words, pattern) || has_words(&words, exclude) {
+                continue;
             }
-            i += 1;
-        }
-    }
-    {
-        let mut k: i32 = 0;
-        'cycle4: while k < count(ops) {
-            {
-                let o: *mut Json = at(ops, k);
-                if is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"window".as_ptr().cast_mut(),
-                ) {
-                    {
-                        k += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let w: *mut Json = host(plan(), o);
-                if w.is_null() {
-                    {
-                        k += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let pos: V = along(w, num(o, c"offset".as_ptr().cast_mut()));
-                {
-                    let mut j: i32 = 0;
-                    'cycle5: while j < r.n {
-                        {
-                            let e: Stretch = *(*faces)
-                                .edge
-                                .offset(((*r.edges.offset(j as isize)) / 2) as isize);
-                            if w != e.wall || dist(pos, closest(pos, e.a, e.b)) > 1e-06f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            doors += 1;
-                            if ((is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut())
-                                as i32)
-                                != 0
-                                && (e.left < 0 || e.right < 0))
-                            {
-                                external += 1;
-                            }
-                            break 'cycle5;
-                        }
-                        j += 1;
-                    }
-                }
+            found[j] = Some(if label.is_empty() { name } else { label });
+            if j == BED {
+                primary =
+                    has_words(&words, c"king") || (area >= 200.0 && has_words(&words, c"queen"));
             }
-            k += 1;
         }
-    }
-    let mut source: i32 = -1i32;
-    let mut type_: *mut i8 = null_mut::<i8>();
-    if !found[CAR as usize].is_null() {
-        source = CAR;
-        type_ = c"garage".as_ptr().cast_mut();
-    } else if !found[TOILET as usize].is_null() || !found[BATH as usize].is_null() {
-        if found[BATH as usize].is_null() {
-            source = TOILET;
-            type_ = c"half-bath".as_ptr().cast_mut();
-        } else {
-            snprintf(
-                reason,
-                512usize,
-                c"%s%s%s".as_ptr().cast_mut(),
-                if !found[TOILET as usize].is_null() {
-                    found[TOILET as usize]
-                } else {
-                    c"".as_ptr().cast_mut()
-                },
-                if !found[TOILET as usize].is_null() {
-                    c" + ".as_ptr().cast_mut()
-                } else {
-                    c"".as_ptr().cast_mut()
-                },
-                found[BATH as usize],
-            );
-            return if ((tub as i32) != 0 && (shower as i32) != 0)
-                || sinks >= 2
-                || (area >= 100.0f64 && !found[TOILET as usize].is_null())
-            {
-                c"primary-bath".as_ptr().cast_mut()
-            } else {
-                c"bath".as_ptr().cast_mut()
-            };
+        tub |= has_words(&words, c"tub|bathtub");
+        shower |= has_words(&words, c"shower");
+        if has_words(&words, c"sink|vanity|lavatory|basin") {
+            sinks += 1;
         }
-    } else if !found[BED as usize].is_null() {
-        source = BED;
-        type_ = if (primary as i32) != 0 {
-            c"primary-bedroom".as_ptr().cast_mut()
-        } else {
-            c"bedroom".as_ptr().cast_mut()
-        };
-    } else if !found[COOK as usize].is_null() || cabinets >= 3 {
-        if found[COOK as usize].is_null() {
-            snprintf(
-                reason,
-                512usize,
-                c"%d cabinets".as_ptr().cast_mut(),
-                cabinets,
-            );
-            return c"kitchen".as_ptr().cast_mut();
-        }
-        source = COOK;
-        type_ = c"kitchen".as_ptr().cast_mut();
-    } else if !found[LAUNDRY as usize].is_null() {
-        source = LAUNDRY;
-        type_ = c"laundry".as_ptr().cast_mut();
-    } else if ((!found[ROD as usize].is_null() && area <= 150.0f64)
-        || (!found[SHELF as usize].is_null() && area < 50.0f64))
-    {
-        source = if !found[ROD as usize].is_null() {
-            ROD
-        } else {
-            SHELF
-        };
-        type_ = if area >= 36.0f64 && small >= 60.0f64 {
-            c"walk-in-closet".as_ptr().cast_mut()
-        } else {
-            c"closet".as_ptr().cast_mut()
-        };
-    } else {
-        static mut names: [*mut i8; 5] = [
-            c"dining".as_ptr().cast_mut(),
-            c"living".as_ptr().cast_mut(),
-            c"office".as_ptr().cast_mut(),
-            c"gym".as_ptr().cast_mut(),
-            c"mechanical".as_ptr().cast_mut(),
-        ];
+        let category = category.to_bytes();
+        let group = category.split(|&c| c == b'/').next().unwrap_or_default();
+        if group.eq_ignore_ascii_case(b"Cabinets")
+            && !has_words(&words, c"vanity")
+            && !category.eq_ignore_ascii_case(b"Cabinets/Bath")
         {
-            let mut j: i32 = DINING;
-            'cycle6: while j <= MECH {
-                if !found[j as usize].is_null() {
-                    source = j;
-                    type_ = names[(j - DINING) as usize];
-                    break 'cycle6;
-                }
-                j += 1;
+            cabinets += 1;
+        }
+    }
+    let mut doors = 0;
+    let mut external = 0;
+    let ops = get(plan(), native(c"openings"));
+    for k in 0..count(ops) {
+        let opening = at(ops, k);
+        let o = PlanRef::from_raw(opening);
+        if o.is(c"kind", c"window") {
+            continue;
+        }
+        let w = host(plan(), opening);
+        if w.is_null() {
+            continue;
+        }
+        let pos = along(w, o.num(c"offset"));
+        let side = faces
+            .boundary(index)
+            .find(|e| w == e.wall && !(dist(pos, closest(pos, e.a, e.b)) > 1e-6));
+        if let Some(e) = side {
+            doors += 1;
+            if o.is(c"kind", c"door") && (e.left < 0 || e.right < 0) {
+                external += 1;
             }
         }
     }
-    if !type_.is_null() {
-        snprintf(
-            reason,
-            512usize,
-            c"%s".as_ptr().cast_mut(),
-            found[source as usize],
-        );
-        return type_;
+    let because = |source: usize| joined(&[found[source].unwrap_or(c"")], 512);
+    let printed = |text: String| CString::new(text).unwrap_or_default();
+    if found[CAR].is_some() {
+        return Some((c"garage", because(CAR)));
     }
-    if small > 0.0f64 && small <= 78.0f64 && fmax(d.x, d.y) / small >= 2.2f64 && doors >= 2 {
-        snprintf(
-            reason,
-            512usize,
-            c"Long and narrow, %d doors".as_ptr().cast_mut(),
-            doors,
-        );
-        return c"hall".as_ptr().cast_mut();
+    if let Some(bath) = found[BATH] {
+        let reason = match found[TOILET] {
+            Some(toilet) => joined(&[toilet, c" + ", bath], 512),
+            None => because(BATH),
+        };
+        let large = (tub && shower) || sinks >= 2 || (area >= 100.0 && found[TOILET].is_some());
+        return Some((if large { c"primary-bath" } else { c"bath" }, reason));
     }
-    if area > 0.0f64 && area < 36.0f64 && doors <= 1 && small >= 18.0f64 {
-        strcpy(reason, c"Small room".as_ptr().cast_mut());
-        return c"closet".as_ptr().cast_mut();
+    if found[TOILET].is_some() {
+        return Some((c"half-bath", because(TOILET)));
     }
-    if external != 0 && area <= 100.0f64 && count0 == 0 {
-        strcpy(reason, c"Exterior door in a small room".as_ptr().cast_mut());
-        return c"entry".as_ptr().cast_mut();
+    if found[BED].is_some() {
+        let type_ = if primary {
+            c"primary-bedroom"
+        } else {
+            c"bedroom"
+        };
+        return Some((type_, because(BED)));
     }
-    return null_mut::<i8>();
+    if found[COOK].is_some() {
+        return Some((c"kitchen", because(COOK)));
+    }
+    if cabinets >= 3 {
+        return Some((c"kitchen", printed(format!("{cabinets} cabinets"))));
+    }
+    if found[LAUNDRY].is_some() {
+        return Some((c"laundry", because(LAUNDRY)));
+    }
+    if (found[ROD].is_some() && area <= 150.0) || (found[SHELF].is_some() && area < 50.0) {
+        let type_ = if area >= 36.0 && small >= 60.0 {
+            c"walk-in-closet"
+        } else {
+            c"closet"
+        };
+        let source = if found[ROD].is_some() { ROD } else { SHELF };
+        return Some((type_, because(source)));
+    }
+    for (j, type_) in LIVING_TYPES.into_iter().enumerate() {
+        if found[DINING + j].is_some() {
+            return Some((type_, because(DINING + j)));
+        }
+    }
+    if small > 0.0 && small <= 78.0 && fmax(d.x, d.y) / small >= 2.2 && doors >= 2 {
+        let reason = printed(format!("Long and narrow, {doors} doors"));
+        return Some((c"hall", reason));
+    }
+    if area > 0.0 && area < 36.0 && doors <= 1 && small >= 18.0 {
+        return Some((c"closet", c"Small room".to_owned()));
+    }
+    if external != 0 && area <= 100.0 && objects == 0 {
+        return Some((c"entry", c"Exterior door in a small room".to_owned()));
+    }
+    None
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn infer_room(faces: *mut Faces, index: i32, level: *mut i8) -> *mut i8 {
-    let mut reason: [i8; 512] = [0; 512];
-    return room_suggestion(faces, index, level, &raw mut reason as *mut i8);
+    if index < 0 {
+        return null_mut();
+    }
+    let level = if level.is_null() {
+        c""
+    } else {
+        CStr::from_ptr(level)
+    };
+    room_suggestion(FaceView::from_raw(faces), index, level)
+        .map_or(null_mut(), |(type_, _)| native(type_))
 }
 
 /* Selection must not dirty the plan. An unnamed room needs a real tag only
@@ -1577,17 +1261,10 @@ rebuild of the floor's room graph. */
 
 #[no_mangle]
 pub unsafe extern "C" fn automatic_room(o: *mut Json) -> bool {
-    let refs: *mut Json = get(app.room_refs, c"roomTags".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(refs) {
-            if at(refs, i) == o {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    PlanRef::from_raw(app.room_refs)
+        .field(c"roomTags")
+        .child_index(o)
+        .is_some()
 }
 
 #[no_mangle]
@@ -1617,289 +1294,203 @@ pub unsafe extern "C" fn room_index(tag: *mut Json) -> i32 {
         return room_at(&raw mut app.faces, app.mouse);
     }
     if automatic_room(tag) {
-        return room_at(&raw mut app.faces, pt(tag, c"at".as_ptr().cast_mut()));
+        return room_at(&raw mut app.faces, PlanRef::from_raw(tag).point(c"at"));
     }
-    {
-        let mut i: i32 = 0;
-        while i < app.faces.n {
-            if (*app.faces.room.offset(i as isize)).tag == tag {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
+    FaceView::from_raw(&raw const app.faces)
+        .rooms
+        .iter()
+        .position(|r| r.tag == tag)
+        .map_or(-1, |i| i as i32)
 }
 
-unsafe fn temporary_tag(r: *mut Room) -> *mut Json {
-    let tags: *mut Json = get(app.room_refs, c"roomTags".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(tags) {
-            {
-                let t: *mut Json = at(tags, i);
-                if ((here(t) as i32) != 0
-                    && dist(pt(t, c"at".as_ptr().cast_mut()), (*r).label) < 1e-06f64)
-                {
-                    return t;
-                }
-            }
-            i += 1;
+unsafe fn temporary_tag(label: V) -> *mut Json {
+    let tags = get(app.room_refs, native(c"roomTags"));
+    for i in 0..count(tags) {
+        let t = at(tags, i);
+        if here(t) && dist(PlanRef::from_raw(t).point(c"at"), label) < 1e-6 {
+            return t;
         }
     }
-    return null_mut::<Json>();
+    null_mut()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_at_point(pos: V) -> *mut Json {
-    let index: i32 = room_at(&raw mut app.faces, pos);
-    if index < 0 {
-        return null_mut::<Json>();
-    }
-    let tag: *mut Json = (*app.faces.room.offset(index as isize)).tag;
-    if !object_visible(plan(), tag, c"rooms".as_ptr().cast_mut(), false)
-        || (layer_locked(object_layer(plan(), tag, c"rooms".as_ptr().cast_mut())) as i32) != 0
-        || (item_locked(tag) as i32) != 0
+    let index = room_at(&raw mut app.faces, pos);
+    let Some(tag) = FaceView::from_raw(&raw const app.faces)
+        .room(index)
+        .map(|r| r.tag)
+    else {
+        return null_mut();
+    };
+    if !object_visible(plan(), tag, native(c"rooms"), false)
+        || layer_locked(object_layer(plan(), tag, native(c"rooms")))
+        || item_locked(tag)
     {
-        return null_mut::<Json>();
+        return null_mut();
     }
-    return room_reference(index);
+    room_reference(index)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_reference(index: i32) -> *mut Json {
-    if index < 0 || index >= app.faces.n {
-        return null_mut::<Json>();
+    let Some(&Room { tag, label, .. }) = FaceView::from_raw(&raw const app.faces).room(index)
+    else {
+        return null_mut();
+    };
+    if !tag.is_null() {
+        return tag;
     }
-    let r: *mut Room = app.faces.room.offset(index as isize);
-    if !(*r).tag.is_null() {
-        return (*r).tag;
-    }
-    let mut tag: *mut Json = temporary_tag(r);
+    let mut tag = temporary_tag(label);
     if tag.is_null() {
         if app.room_refs.is_null() {
             app.room_refs = node(OBJECT);
         }
-        tag = create(app.room_refs, c"roomTags".as_ptr().cast_mut(), level_id());
-        setpt(tag, c"at".as_ptr().cast_mut(), (*r).label);
+        tag = create(app.room_refs, native(c"roomTags"), level_id());
+        PlanEdit::from_raw(tag).set_point(c"at", label);
     }
-    return tag;
+    tag
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn stored_room(index: i32) -> *mut Json {
-    if index < 0 || index >= app.faces.n {
-        return null_mut::<Json>();
-    }
-    let r: *mut Room = app.faces.room.offset(index as isize);
-    if !(*r).tag.is_null() {
-        return (*r).tag;
-    }
-    let temp: *mut Json = temporary_tag(r);
-    let tag: *mut Json = if !temp.is_null() {
-        push(get(plan(), c"roomTags".as_ptr().cast_mut()), copy(temp))
-    } else {
-        create(plan(), c"roomTags".as_ptr().cast_mut(), level_id())
+    let Some(&Room { tag, label, .. }) = FaceView::from_raw(&raw const app.faces).room(index)
+    else {
+        return null_mut();
     };
-    setpt(tag, c"at".as_ptr().cast_mut(), (*r).label);
+    if !tag.is_null() {
+        return tag;
+    }
+    let temp = temporary_tag(label);
+    let tag = if temp.is_null() {
+        create(plan(), native(c"roomTags"), level_id())
+    } else {
+        push(get(plan(), native(c"roomTags")), copy(temp))
+    };
+    PlanEdit::from_raw(tag).set_point(c"at", label);
     if !temp.is_null() {
         if app.sel == temp {
             app.sel = tag;
         }
-        {
-            let mut i: i32 = 0;
-            while i < app.others_count {
-                if app.others[i as usize] == temp {
-                    app.others[i as usize] = tag;
-                }
-                i += 1;
+        for i in 0..app.others_count {
+            if app.others[i as usize] == temp {
+                app.others[i as usize] = tag;
             }
         }
     }
-    return {
-        let value = tag;
-        (*r).tag = value;
-        value
+    // The index was checked against this graph above.
+    (*app.faces.room.add(index as usize)).tag = tag;
+    tag
+}
+
+/// # Safety
+/// The text belongs to the plan and is lost when its materials change.
+unsafe fn room_paint<'a>(faces: FaceView<'_>, e: &Stretch, right: bool) -> &'a CStr {
+    let room = if right { e.right } else { e.left };
+    let name = if room < 0 {
+        c"outside"
+    } else {
+        PlanRef::from_raw(faces.room(room).map_or(null_mut(), |r| r.tag)).id()
     };
+    let side = if right { c"right@" } else { c"left@" };
+    let slot = joined(&[side, name], 512);
+    CStr::from_ptr(surface_override(plan(), e.wall, native(&slot)))
 }
 
-unsafe fn room_paint(faces: *mut Faces, e: Stretch, right: bool) -> *mut i8 {
-    let room: i32 = if (right as i32) != 0 { e.right } else { e.left };
-    let ref_: *mut i8 = (if room < 0 {
-        c"outside".as_ptr().cast_mut()
-    } else {
-        id((*(*faces).room.offset(room as isize)).tag)
-    });
-    let mut slot: [i8; 512] = [0; 512];
-    snprintf(
-        &raw mut slot as *mut i8,
-        size_of::<[i8; 512]>(),
-        c"%s@%s".as_ptr().cast_mut(),
-        if (right as i32) != 0 {
-            c"right".as_ptr().cast_mut()
-        } else {
-            c"left".as_ptr().cast_mut()
-        },
-        ref_,
+unsafe fn copy_side(clip: *mut Json, w: *mut Json, right: bool, material: &CStr) {
+    let side = if right { c":right" } else { c":left" };
+    let key = joined(&[PlanRef::from_raw(w).id(), side], 768);
+    set_material(
+        &mut PlanEdit::from_raw(clip).field(c"materials"),
+        &key,
+        material,
     );
-    return surface_override(plan(), e.wall, &raw mut slot as *mut i8);
 }
 
-unsafe fn copy_side(clip: *mut Json, w: *mut Json, right: bool, material0: *mut i8) {
-    let mut key: [i8; 768] = [0; 768];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s:%s".as_ptr().cast_mut(),
-        id(w),
-        if (right as i32) != 0 {
-            c"right".as_ptr().cast_mut()
+unsafe fn room_picked(faces: FaceView<'_>, index: i32) -> bool {
+    faces.room(index).is_some_and(|r| {
+        selected(if r.tag.is_null() {
+            temporary_tag(r.label)
         } else {
-            c"left".as_ptr().cast_mut()
-        },
-    );
-    let m: *mut Json = get(clip, c"materials".as_ptr().cast_mut());
-    if (*material0) != 0 {
-        setstr(m, &raw mut key as *mut i8, material0);
-    } else {
-        unset(m, &raw mut key as *mut i8);
-    }
+            r.tag
+        })
+    })
 }
 
-unsafe fn room_picked(f: *mut Faces, index: i32) -> bool {
-    return index >= 0
-        && (selected(if !(*(*f).room.offset(index as isize)).tag.is_null() {
-            (*(*f).room.offset(index as isize)).tag
-        } else {
-            temporary_tag((*f).room.offset(index as isize))
-        }) as i32)
-            != 0;
-}
-
-unsafe fn room_edge(f: *mut Faces, e: Stretch) -> bool {
-    return (room_picked(f, e.left) as i32) != 0 || (room_picked(f, e.right) as i32) != 0;
+unsafe fn room_edge(faces: FaceView<'_>, e: &Stretch) -> bool {
+    room_picked(faces, e.left) || room_picked(faces, e.right)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_selected(index: i32) -> bool {
-    return (index < app.faces.n && (room_picked(&raw mut app.faces, index) as i32) != 0);
+    room_picked(FaceView::from_raw(&raw const app.faces), index)
 }
 
-unsafe fn clip_stretch(clip: *mut Json, w: *mut Json, a: V, b: V, left: *mut i8, right: *mut i8) {
-    let u: V = unit(vec(w));
-    let start: f64 = clamp(
-        dot(sub(a, pt(w, c"a".as_ptr().cast_mut())), u),
-        0.0f64,
-        length(vec(w)),
-    );
-    let end: f64 = clamp(
-        dot(sub(b, pt(w, c"a".as_ptr().cast_mut())), u),
-        0.0f64,
-        length(vec(w)),
-    );
-    if end - start < 0.5f64 {
+unsafe fn clip_stretch(clip: *mut Json, w: *mut Json, a: V, b: V, left: &CStr, right: &CStr) {
+    let wall = PlanRef::from_raw(w);
+    let u = unit(wall.direction());
+    let whole = length(wall.direction());
+    let start = clamp(dot(sub(a, wall.point(c"a")), u), 0.0, whole);
+    let end = clamp(dot(sub(b, wall.point(c"a")), u), 0.0, whole);
+    if end - start < 0.5 {
         return;
     }
-    let piece: *mut Json = create(
-        clip,
-        c"walls".as_ptr().cast_mut(),
-        text(w, c"levelId".as_ptr().cast_mut()),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(w) {
-            {
-                let prop: *mut Json = at(w, i);
-                if !(strcmp((*prop).key, c"id".as_ptr().cast_mut()) == 0) {
-                    put(piece, (*prop).key, copy(prop));
-                }
-            }
-            i += 1;
+    let piece = create(clip, native(c"walls"), native(wall.text(c"levelId")));
+    for i in 0..count(w) {
+        let prop = at(w, i);
+        if CStr::from_ptr((*prop).key) != c"id" {
+            put(piece, (*prop).key, copy(prop));
         }
     }
-    setpt(piece, c"a".as_ptr().cast_mut(), along(w, start));
-    setpt(piece, c"b".as_ptr().cast_mut(), along(w, end));
-    if !get(w, c"heightB".as_ptr().cast_mut()).is_null() {
-        setnum(piece, c"height".as_ptr().cast_mut(), wall_top(w, start));
-        setnum(piece, c"heightB".as_ptr().cast_mut(), wall_top(w, end));
+    let mut part = PlanEdit::from_raw(piece);
+    part.set_point(c"a", wall.along(start));
+    part.set_point(c"b", wall.along(end));
+    if !wall.field(c"heightB").is_null() {
+        part.set_number(c"height", wall_top(w, start));
+        part.set_number(c"heightB", wall_top(w, end));
     }
-    if start > 1e-05f64 || end < length(vec(w)) - 1e-05f64 {
-        unset(piece, c"curve".as_ptr().cast_mut());
+    if start > 1e-5 || end < whole - 1e-5 {
+        part.unset(c"curve");
     }
-    clip_appearance(clip, c"walls".as_ptr().cast_mut(), w, piece);
+    clip_appearance(clip, native(c"walls"), w, piece);
     copy_side(clip, piece, false, left);
     copy_side(clip, piece, true, right);
-    let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    let dest: *mut Json = get(clip, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                let offset: f64 = num(o, c"offset".as_ptr().cast_mut());
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w))
-                    || offset < start - 1e-06f64
-                    || offset > end + 1e-06f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut opening: *mut Json = find_id(dest, id(o));
-                if opening.is_null() {
-                    opening = push(dest, copy(o));
-                    clip_appearance(clip, c"openings".as_ptr().cast_mut(), o, opening);
-                } else if !is(opening, c"wallId".as_ptr().cast_mut(), id(w)) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                setstr(opening, c"wallId".as_ptr().cast_mut(), id(piece));
-                setnum(opening, c"offset".as_ptr().cast_mut(), offset - start);
-            }
-            i += 1;
+    let ops = get(plan(), native(c"openings"));
+    let dest = get(clip, native(c"openings"));
+    for i in 0..count(ops) {
+        let o = at(ops, i);
+        let source = PlanRef::from_raw(o);
+        let offset = source.num(c"offset");
+        if !source.is(c"wallId", wall.id()) || offset < start - 1e-6 || offset > end + 1e-6 {
+            continue;
         }
+        let mut opening = find_id(dest, id(o));
+        if opening.is_null() {
+            opening = push(dest, copy(o));
+            clip_appearance(clip, native(c"openings"), o, opening);
+        } else if !PlanRef::from_raw(opening).is(c"wallId", wall.id()) {
+            continue;
+        }
+        let mut opening = PlanEdit::from_raw(opening);
+        opening.set_text(c"wallId", PlanRef::from_raw(piece).id());
+        opening.set_number(c"offset", offset - start);
     }
 }
 
-unsafe fn enclosed_by_selection(f: *mut Faces, r: *mut Room) -> bool {
-    if (*r).edges.is_null() || (*r).n < 3 {
-        return false;
-    }
-    {
-        let mut j: i32 = 0;
-        while j < (*r).n {
-            if !selected(
-                (*(*f)
-                    .edge
-                    .offset(((*(*r).edges.offset(j as isize)) / 2) as isize))
-                .wall,
-            ) {
-                return false;
-            }
-            j += 1;
-        }
-    }
-    return true;
+unsafe fn enclosed_by_selection(faces: FaceView<'_>, index: i32) -> bool {
+    let boundary = faces.boundary_edges(index);
+    boundary.len() >= 3
+        && faces.stretches(boundary).count() == boundary.len()
+        && faces.stretches(boundary).all(|e| selected(e.wall))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn follow_room_walls(t: Transform) {
-    {
-        let mut i: i32 = 0;
-        while i < app.faces.n {
-            {
-                let r: *mut Room = app.faces.room.offset(i as isize);
-                if !(*r).tag.is_null()
-                    && !selected((*r).tag)
-                    && (enclosed_by_selection(&raw mut app.faces, r) as i32) != 0
-                {
-                    transform_item((*r).tag, t);
-                }
-            }
-            i += 1;
+    for i in 0..app.faces.n {
+        let faces = FaceView::from_raw(&raw const app.faces);
+        let tag = faces.room(i).map_or(null_mut(), |r| r.tag);
+        if !tag.is_null() && !selected(tag) && enclosed_by_selection(faces, i) {
+            transform_item(tag, t);
         }
     }
 }
@@ -1909,205 +1500,123 @@ selected rooms and separate adjoining runs where a finish changes. */
 
 #[no_mangle]
 pub unsafe extern "C" fn copy_room_walls(clip: *mut Json) {
-    let f: *mut Faces = &raw mut app.faces;
-    let walls: *mut Json = get(clip, c"walls".as_ptr().cast_mut());
-    let tags: *mut Json = get(clip, c"roomTags".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            if automatic_room(selected_at(i)) {
-                push(tags, copy(selected_at(i)));
-            }
-            i += 1;
+    let walls = get(clip, native(c"walls"));
+    let tags = get(clip, native(c"roomTags"));
+    for i in 0..selection_count() {
+        if automatic_room(selected_at(i)) {
+            push(tags, copy(selected_at(i)));
         }
     }
     if count(walls) == 0 && count(tags) == 0 {
         return;
     }
     if count(tags) == selection_count() && count(tags) != 0 {
-        setbool(clip, c"roomOnly".as_ptr().cast_mut(), true);
+        setbool(clip, native(c"roomOnly"), true);
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < (*f).n {
-            {
-                let r: *mut Room = (*f).room.offset(i as isize);
-                if (*r).tag.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut tag: *mut Json = find_id(tags, id((*r).tag));
-                if tag.is_null() && count(walls) != 0 && (enclosed_by_selection(f, r) as i32) != 0 {
-                    tag = push(tags, copy((*r).tag));
-                    clip_appearance(clip, c"roomTags".as_ptr().cast_mut(), (*r).tag, tag);
-                }
-                if !tag.is_null() {
-                    setpt(tag, c"at".as_ptr().cast_mut(), (*r).label);
-                }
-            }
-            i += 1;
+    // Only the clipboard changes below, never the room graph.
+    let faces = FaceView::from_raw(&raw const app.faces);
+    for (i, r) in faces.rooms.iter().enumerate() {
+        if r.tag.is_null() {
+            continue;
+        }
+        let mut tag = find_id(tags, id(r.tag));
+        if tag.is_null() && count(walls) != 0 && enclosed_by_selection(faces, i as i32) {
+            tag = push(tags, copy(r.tag));
+            clip_appearance(clip, native(c"roomTags"), r.tag, tag);
+        }
+        if !tag.is_null() {
+            PlanEdit::from_raw(tag).set_point(c"at", r.label);
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < (*f).edges {
-            let w: *mut Json = (*(*f).edge.offset(i as isize)).wall;
-            let mut end: i32 = i + 1;
-            while (end < (*f).edges && (*(*f).edge.offset(end as isize)).wall == w) {
-                end += 1;
-            }
-            if selected(w) {
-                let mut best: i32 = i;
-                {
-                    let mut k: i32 = i + 1;
-                    while k < end {
-                        if dist(
-                            (*(*f).edge.offset(k as isize)).a,
-                            (*(*f).edge.offset(k as isize)).b,
-                        ) > dist(
-                            (*(*f).edge.offset(best as isize)).a,
-                            (*(*f).edge.offset(best as isize)).b,
-                        ) {
-                            best = k;
-                        }
-                        k += 1;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    while k < 2 {
-                        copy_side(
-                            clip,
-                            w,
-                            k != 0,
-                            room_paint(f, *(*f).edge.offset(best as isize), k != 0),
-                        );
-                        k += 1;
-                    }
-                }
-                i = end;
-                {
-                    continue 'cycle3;
+    for run in faces.edges.chunk_by(|a, b| a.wall == b.wall) {
+        let w = run[0].wall;
+        if selected(w) {
+            let mut best = &run[0];
+            for e in &run[1..] {
+                if dist(e.a, e.b) > dist(best.a, best.b) {
+                    best = e;
                 }
             }
-            'cycle7: while i < end {
-                let mut e: Stretch = *(*f).edge.offset({
-                    let old = i;
-                    i += 1;
-                    old
-                } as isize);
-                if !room_edge(f, e) {
-                    {
-                        continue 'cycle7;
-                    }
-                }
-                let left: *mut i8 = room_paint(f, e, false);
-                let right: *mut i8 = room_paint(f, e, true);
-                'cycle8: while i < end {
-                    let next: Stretch = *(*f).edge.offset(i as isize);
-                    if dist(e.b, next.a) > 0.001f64
-                        || !room_edge(f, next)
-                        || !(strcmp(left, room_paint(f, next, false)) == 0)
-                        || !(strcmp(right, room_paint(f, next, true)) == 0)
-                    {
-                        break 'cycle8;
-                    }
-                    e.b = next.b;
-                    i += 1;
-                }
-                clip_stretch(clip, w, e.a, e.b, left, right);
+            for right in [false, true] {
+                copy_side(clip, w, right, room_paint(faces, best, right));
             }
+            continue;
+        }
+        let mut rest = run;
+        while let [e, tail @ ..] = rest {
+            rest = tail;
+            if !room_edge(faces, e) {
+                continue;
+            }
+            let left = room_paint(faces, e, false);
+            let right = room_paint(faces, e, true);
+            let mut end = e.b;
+            while let [next, tail @ ..] = rest {
+                if dist(end, next.a) > 0.001
+                    || !room_edge(faces, next)
+                    || left != room_paint(faces, next, false)
+                    || right != room_paint(faces, next, true)
+                {
+                    break;
+                }
+                end = next.b;
+                rest = tail;
+            }
+            clip_stretch(clip, w, e.a, end, left, right);
         }
     }
 }
 
 unsafe fn ensure_tag(r: *mut Room, level: *mut i8) -> *mut Json {
-    if (*r).tag.is_null() {
-        if !app.room_refs.is_null() && strcmp(level_id(), level) == 0 {
-            {
-                let mut i: i32 = 0;
-                while i < app.faces.n {
-                    if app.faces.room.offset(i as isize) == r {
-                        return stored_room(i);
-                    }
-                    i += 1;
-                }
-            }
-        }
-        (*r).tag = create(plan(), c"roomTags".as_ptr().cast_mut(), level);
-        setpt((*r).tag, c"at".as_ptr().cast_mut(), (*r).label);
+    if !(*r).tag.is_null() {
+        return (*r).tag;
     }
-    return (*r).tag;
+    if !app.room_refs.is_null() && strcmp(level_id(), level) == 0 {
+        let shown = (0..app.faces.n).find(|&i| app.faces.room.wrapping_add(i as usize) == r);
+        if let Some(index) = shown {
+            return stored_room(index);
+        }
+    }
+    let tag = create(plan(), native(c"roomTags"), level);
+    (*r).tag = tag;
+    PlanEdit::from_raw(tag).set_point(c"at", (*r).label);
+    tag
 }
 
 unsafe fn auto_rooms() {
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    let rows: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                let mut f: Faces = detect(plan(), id(l));
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < f.n {
-                        {
-                            let r: *mut Room = f.room.offset(j as isize);
-                            if (*text((*r).tag, c"type".as_ptr().cast_mut()) as i32) != 0
-                                && !is(
-                                    (*r).tag,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"unspecified".as_ptr().cast_mut(),
-                                )
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut reason: [i8; 512] = [0; 512];
-                            let key: *mut i8 =
-                                room_suggestion(&raw mut f, j, id(l), &raw mut reason as *mut i8);
-                            if key.is_null() {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut caption: [i8; 1024] = [0; 1024];
-                            let mut size: [i8; 160] = [0; 160];
-                            format_room_size(
-                                &raw mut size as *mut i8,
-                                room_dimensions(r),
-                                units(plan()),
-                            );
-                            snprintf(
-                                &raw mut caption as *mut i8,
-                                size_of::<[i8; 1024]>(),
-                                c"%s   /   %s   (%s)".as_ptr().cast_mut(),
-                                text(l, c"name".as_ptr().cast_mut()),
-                                type_name(app.lib, plan(), key),
-                                &raw mut size as *mut i8,
-                            );
-                            let row: *mut Json = list_row(
-                                rows,
-                                &raw mut caption as *mut i8,
-                                &raw mut reason as *mut i8,
-                            );
-                            setstr(row, c"type".as_ptr().cast_mut(), key);
-                            setstr(row, c"levelId".as_ptr().cast_mut(), id(l));
-                            setstr(row, c"tag".as_ptr().cast_mut(), id((*r).tag));
-                            setpt(row, c"at".as_ptr().cast_mut(), (*r).label);
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut f);
+    let levels = get(plan(), native(c"levels"));
+    let rows = node(ARRAY);
+    for i in 0..count(levels) {
+        let l = at(levels, i);
+        let level = PlanRef::from_raw(l);
+        let graph = DetectedFaces::new(plan(), id(l));
+        let faces = FaceView::detected(&graph);
+        let profiles = RoomProfiles::from_raw(app.lib, plan());
+        for (j, r) in faces.rooms.iter().enumerate() {
+            let tag = PlanRef::from_raw(r.tag);
+            if !tag.text(c"type").is_empty() && !tag.is(c"type", c"unspecified") {
+                continue;
             }
-            i += 1;
+            let Some((key, reason)) = room_suggestion(faces, j as i32, level.id()) else {
+                continue;
+            };
+            let size = size_label(ring_dimensions(faces.corners(j as i32)), units(plan()));
+            let caption = joined(
+                &[
+                    level.text(c"name"),
+                    c"   /   ",
+                    profiles.type_name(key),
+                    c"   (",
+                    &size,
+                    c")",
+                ],
+                1024,
+            );
+            let mut row = PlanEdit::from_raw(list_row(rows, native(&caption), native(&reason)));
+            row.set_text(c"type", key);
+            row.set_text(c"levelId", level.id());
+            row.set_text(c"tag", tag.id());
+            row.set_point(c"at", r.label);
         }
     }
     if count(rows) == 0 {
@@ -2119,182 +1628,95 @@ unsafe fn auto_rooms() {
     }
     list_row(
         rows,
-        c"Apply all suggestions".as_ptr().cast_mut(),
-        c"Apply all the suggestions above as one undo step."
-            .as_ptr()
-            .cast_mut(),
+        native(c"Apply all suggestions"),
+        native(c"Apply all the suggestions above as one undo step."),
     );
-    let index: i32 = choose_item(
-        null_mut::<c_void>(),
+    let index = choose_item(
+        null_mut(),
         wide_ptr!("Auto-Name Rooms"),
         rows,
         count(rows) - 1,
         wide_ptr!("Apply"),
     );
     if index >= 0 {
-        {
-            let mut i: i32 = 0;
-            'cycle3: while i < count(rows) - 1 {
-                {
-                    if index != count(rows) - 1 && i != index {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    let r: *mut Json = at(rows, i);
-                    let mut tag: *mut Json = find_id(
-                        get(plan(), c"roomTags".as_ptr().cast_mut()),
-                        text(r, c"tag".as_ptr().cast_mut()),
-                    );
-                    if tag.is_null() {
-                        tag = create(
-                            plan(),
-                            c"roomTags".as_ptr().cast_mut(),
-                            text(r, c"levelId".as_ptr().cast_mut()),
-                        );
-                        setpt(
-                            tag,
-                            c"at".as_ptr().cast_mut(),
-                            pt(r, c"at".as_ptr().cast_mut()),
-                        );
-                    }
-                    assign_room_type(tag, text(r, c"type".as_ptr().cast_mut()));
-                }
-                i += 1;
+        for i in 0..count(rows) - 1 {
+            if index != count(rows) - 1 && i != index {
+                continue;
             }
+            let r = PlanRef::from_raw(at(rows, i));
+            let mut tag = find_id(get(plan(), native(c"roomTags")), native(r.text(c"tag")));
+            if tag.is_null() {
+                tag = create(plan(), native(c"roomTags"), native(r.text(c"levelId")));
+                PlanEdit::from_raw(tag).set_point(c"at", r.point(c"at"));
+            }
+            assign_room_type(tag, native(r.text(c"type")));
         }
         changed(true);
     }
     drop(rows);
 }
 
-unsafe fn accumulate(row: *mut Json, field0: *mut i8, amount: f64) {
-    setnum(row, field0, num(row, field0) + amount);
+fn accumulate(row: &mut PlanEdit<'_>, field: &CStr, amount: f64) {
+    let total = row.view().num(field) + amount;
+    row.set_number(field, total);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_summary() -> *mut Json {
-    let result: *mut Json = node(OBJECT);
-    let floors: *mut Json = put(result, c"floors".as_ptr().cast_mut(), node(ARRAY));
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                let floor0: *mut Json = push(floors, node(OBJECT));
-                let rooms: *mut Json = put(floor0, c"rooms".as_ptr().cast_mut(), node(ARRAY));
-                setstr(floor0, c"id".as_ptr().cast_mut(), id(l));
-                setstr(
-                    floor0,
-                    c"name".as_ptr().cast_mut(),
-                    text(l, c"name".as_ptr().cast_mut()),
-                );
-                let mut f: Faces = detect(plan(), id(l));
-                {
-                    let mut j: i32 = 0;
-                    while j < f.n {
-                        {
-                            let r: *mut Room = f.room.offset(j as isize);
-                            let tag: *mut Json = (*r).tag;
-                            let row: *mut Json = push(rooms, node(OBJECT));
-                            setstr(
-                                row,
-                                c"name".as_ptr().cast_mut(),
-                                room_name(app.lib, plan(), tag),
-                            );
-                            let kind: *mut i8 = room_kind(app.lib, plan(), tag);
-                            let mut dims: [i8; 160] = [0; 160];
-                            format_room_size(
-                                &raw mut dims as *mut i8,
-                                room_dimensions(r),
-                                units(plan()),
-                            );
-                            setstr(row, c"dims".as_ptr().cast_mut(), &raw mut dims as *mut i8);
-                            setstr(row, c"kind".as_ptr().cast_mut(), kind);
-                            setstr(
-                                row,
-                                c"type".as_ptr().cast_mut(),
-                                text(tag, c"type".as_ptr().cast_mut()),
-                            );
-                            setstr(row, c"id".as_ptr().cast_mut(), id(tag));
-                            setpt(row, c"at".as_ptr().cast_mut(), (*r).label);
-                            let living: bool = living_room_area(&raw mut f, j, l);
-                            let conditioned: bool = room_counts(app.lib, plan(), tag, true);
-                            let opening: bool =
-                                strcmp(kind, c"open-below".as_ptr().cast_mut()) == 0;
-                            let area: f64 = (*r).standard_area;
-                            setnum(row, c"interior".as_ptr().cast_mut(), (*r).area);
-                            setnum(row, c"standard".as_ptr().cast_mut(), area);
-                            setnum(
-                                row,
-                                c"living".as_ptr().cast_mut(),
-                                if (living as i32) != 0 { area } else { 0.0f64 },
-                            );
-                            setnum(
-                                row,
-                                c"conditioned".as_ptr().cast_mut(),
-                                if (conditioned as i32) != 0 {
-                                    area
-                                } else {
-                                    0.0f64
-                                },
-                            );
-                            let group: *mut i8 = if (living as i32) != 0 {
-                                c"living".as_ptr().cast_mut()
-                            } else {
-                                (if strcmp(kind, c"garage".as_ptr().cast_mut()) == 0
-                                    || strcmp(kind, c"porch".as_ptr().cast_mut()) == 0
-                                    || strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-                                {
-                                    kind
-                                } else {
-                                    c"other".as_ptr().cast_mut()
-                                })
-                            };
-                            let mut totals: [*mut Json; 2] = [floor0, result];
-                            {
-                                let mut k: i32 = 0;
-                                while (k
-                                    < ((size_of::<[*mut Json; 2]>() / size_of::<*mut Json>())
-                                        as i32))
-                                {
-                                    {
-                                        if conditioned {
-                                            accumulate(
-                                                totals[k as usize],
-                                                c"conditioned".as_ptr().cast_mut(),
-                                                area,
-                                            );
-                                        }
-                                        if !opening {
-                                            accumulate(
-                                                totals[k as usize],
-                                                c"interior".as_ptr().cast_mut(),
-                                                (*r).area,
-                                            );
-                                            accumulate(
-                                                totals[k as usize],
-                                                c"standard".as_ptr().cast_mut(),
-                                                area,
-                                            );
-                                            accumulate(totals[k as usize], group, area);
-                                        }
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
+    let result = node(OBJECT);
+    let floors = put(result, native(c"floors"), node(ARRAY));
+    let levels = get(plan(), native(c"levels"));
+    for i in 0..count(levels) {
+        let l = at(levels, i);
+        let level = PlanRef::from_raw(l);
+        let floor0 = push(floors, node(OBJECT));
+        let rooms = put(floor0, native(c"rooms"), node(ARRAY));
+        let mut floor = PlanEdit::from_raw(floor0);
+        floor.set_text(c"id", level.id());
+        floor.set_text(c"name", level.text(c"name"));
+        let graph = DetectedFaces::new(plan(), id(l));
+        let faces = FaceView::detected(&graph);
+        let profiles = RoomProfiles::from_raw(app.lib, plan());
+        for (j, r) in faces.rooms.iter().enumerate() {
+            let j = j as i32;
+            let tag = PlanRef::from_raw(r.tag);
+            let kind = profiles.kind(tag);
+            let mut row = PlanEdit::from_raw(push(rooms, node(OBJECT)));
+            row.set_text(c"name", profiles.room_name(tag));
+            let size = size_label(ring_dimensions(faces.corners(j)), units(plan()));
+            row.set_text(c"dims", &size);
+            row.set_text(c"kind", kind);
+            row.set_text(c"type", tag.text(c"type"));
+            row.set_text(c"id", tag.id());
+            row.set_point(c"at", r.label);
+            let living = living_room(plan(), faces, j, level);
+            let conditioned = profiles.counts(tag, true);
+            let area = r.standard_area;
+            row.set_number(c"interior", r.area);
+            row.set_number(c"standard", area);
+            row.set_number(c"living", if living { area } else { 0.0 });
+            row.set_number(c"conditioned", if conditioned { area } else { 0.0 });
+            let group = if living {
+                c"living"
+            } else if room_choice(c"garage|porch|exterior", kind) {
+                kind
+            } else {
+                c"other"
+            };
+            for total in [floor0, result] {
+                let mut total = PlanEdit::from_raw(total);
+                if conditioned {
+                    accumulate(&mut total, c"conditioned", area);
                 }
-                free_faces(&raw mut f);
+                if kind != c"open-below" {
+                    accumulate(&mut total, c"interior", r.area);
+                    accumulate(&mut total, c"standard", area);
+                    accumulate(&mut total, group, area);
+                }
             }
-            i += 1;
         }
     }
-    return result;
+    result
 }
 
 #[repr(C)]
@@ -2307,287 +1729,166 @@ struct AreaReport {
     pub level: i32,
     pub filling: bool,
 }
-static mut floor_titles: [*mut i8; 8] = [
-    c"Floor".as_ptr().cast_mut(),
-    c"Living Area".as_ptr().cast_mut(),
-    c"Garage".as_ptr().cast_mut(),
-    c"Porches".as_ptr().cast_mut(),
-    c"Decks & Patios".as_ptr().cast_mut(),
-    c"Other".as_ptr().cast_mut(),
-    c"Conditioned".as_ptr().cast_mut(),
-    c"Interior (all rooms)".as_ptr().cast_mut(),
+const FLOOR_TITLES: [&CStr; 8] = [
+    c"Floor",
+    c"Living Area",
+    c"Garage",
+    c"Porches",
+    c"Decks & Patios",
+    c"Other",
+    c"Conditioned",
+    c"Interior (all rooms)",
 ];
-static mut room_titles: [*mut i8; 7] = [
-    c"Room".as_ptr().cast_mut(),
-    c"Type".as_ptr().cast_mut(),
-    c"Interior Size".as_ptr().cast_mut(),
-    c"Interior Area".as_ptr().cast_mut(),
-    c"Standard Area".as_ptr().cast_mut(),
-    c"Living".as_ptr().cast_mut(),
-    c"Conditioned".as_ptr().cast_mut(),
+const FLOOR_SIZES: [i32; 8] = [15, 11, 10, 10, 14, 10, 13, 17];
+const ROOM_TITLES: [&CStr; 7] = [
+    c"Room",
+    c"Type",
+    c"Interior Size",
+    c"Interior Area",
+    c"Standard Area",
+    c"Living",
+    c"Conditioned",
 ];
-unsafe extern "C" fn by_area(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Json = *(a as *mut *mut Json);
-    let y: *mut Json = *(b as *mut *mut Json);
-    let d: f64 = num(y, c"standard".as_ptr().cast_mut()) - num(x, c"standard".as_ptr().cast_mut());
-    return if d < 0.0f64 {
-        (-1i32)
+const ROOM_SIZES: [i32; 7] = [20, 16, 16, 13, 13, 10, 12];
+
+fn by_area(x: PlanRef<'_>, y: PlanRef<'_>) -> Ordering {
+    let d = y.num(c"standard") - x.num(c"standard");
+    if d < 0.0 {
+        Ordering::Less
+    } else if d > 0.0 {
+        Ordering::Greater
     } else {
-        (if d > 0.0f64 {
-            1
-        } else {
-            _stricmp(
-                text(x, c"name".as_ptr().cast_mut()),
-                text(y, c"name".as_ptr().cast_mut()),
-            )
-        })
-    };
+        compare_labels(x.text(c"name"), y.text(c"name"))
+    }
 }
 
 unsafe fn summary_columns(h: *mut c_void) {
-    let mut floor_sizes: [i32; 8] = [15, 11, 10, 10, 14, 10, 13, 17];
-    let mut room_sizes: [i32; 7] = [20, 16, 16, 13, 13, 10, 12];
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let n: i32 = (if k != 0 {
-                    ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)
-                } else {
-                    ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)
-                });
-                let headers: *mut *mut i8 = if k != 0 {
-                    (&raw mut room_titles as *mut *mut i8)
-                } else {
-                    (&raw mut floor_titles as *mut *mut i8)
-                };
-                let mut labels: [*mut u16; 8] = [null_mut::<u16>(); 8];
-                let mut words: [[u16; 64]; 8] = [[0; 64]; 8];
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            wide(
-                                (&raw mut words as *mut [u16; 64]).offset(j as isize) as *mut u16,
-                                ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-                                *headers.offset(j as isize),
-                            );
-                            labels[j as usize] =
-                                (&raw mut words as *mut [u16; 64]).offset(j as isize) as *mut u16;
-                        }
-                        j += 1;
-                    }
-                }
-                let grid: *mut c_void = GetDlgItem(h, 10 + k);
-                fit_report_columns(
-                    grid,
-                    &raw mut labels as *mut *mut u16,
-                    if k != 0 {
-                        (&raw mut room_sizes as *mut i32)
-                    } else {
-                        (&raw mut floor_sizes as *mut i32)
-                    },
-                    n,
-                );
-                let mut fmt: tagLVCOLUMNW = tagLVCOLUMNW {
-                    mask: 1u32,
-                    fmt: 1,
-                    ..Default::default()
-                };
-                {
-                    let mut j: i32 = if k != 0 { 3 } else { 1 };
-                    while j < (if k != 0 { 5 } else { n }) {
-                        (SendMessageW(grid, (4096 + 96) as u32, j as u64, &raw mut fmt as i64)
-                            as i32);
-                        j += 1;
-                    }
-                }
-            }
-            k += 1;
-        }
+    fit_summary(GetDlgItem(h, 10), FLOOR_TITLES, FLOOR_SIZES, 1..8);
+    fit_summary(GetDlgItem(h, 11), ROOM_TITLES, ROOM_SIZES, 3..5);
+}
+
+/// Size the columns of one list and align its numbers to the right.
+unsafe fn fit_summary<const N: usize>(
+    grid: *mut c_void,
+    titles: [&CStr; N],
+    mut sizes: [i32; N],
+    numeric: std::ops::Range<u64>,
+) {
+    let mut words: [[u16; 64]; N] = titles.map(wide_label);
+    let mut labels = words.each_mut().map(|word| word.as_mut_ptr());
+    fit_report_columns(grid, labels.as_mut_ptr(), sizes.as_mut_ptr(), N as i32);
+    let mut fmt = tagLVCOLUMNW {
+        mask: 1,
+        fmt: 1,
+        ..Default::default()
+    };
+    for j in numeric {
+        SendMessageW(grid, 4096 + 96, j, &raw mut fmt as i64);
     }
 }
 
-unsafe fn summary_row(grid: *mut c_void, out: *mut ReportText, cells: *mut *mut i8, n: i32) {
-    if !out.is_null() {
-        append_report_row(out, cells, n);
+unsafe fn append_cells<const N: usize>(out: &mut ReportText, cells: [&CStr; N]) {
+    append_report_row(out, cells.map(native).as_mut_ptr(), N as i32);
+}
+
+unsafe fn summary_row<const N: usize>(
+    grid: *mut c_void,
+    out: Option<&mut ReportText>,
+    cells: [&CStr; N],
+) {
+    if let Some(out) = out {
+        append_cells(out, cells);
         return;
     }
-    let mut words: [[u16; 512]; 8] = [[0; 512]; 8];
-    let mut labels: [*mut u16; 8] = [null_mut::<u16>(); 8];
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                wide(
-                    (&raw mut words as *mut [u16; 512]).offset(i as isize) as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    *cells.offset(i as isize),
-                );
-                labels[i as usize] =
-                    (&raw mut words as *mut [u16; 512]).offset(i as isize) as *mut u16;
-            }
-            i += 1;
-        }
-    }
-    report_row(grid, &raw mut labels as *mut *mut u16, n);
+    let mut words: [[u16; 512]; N] = cells.map(wide_label);
+    let mut labels = words.each_mut().map(|word| word.as_mut_ptr());
+    report_row(grid, labels.as_mut_ptr(), N as i32);
 }
 
-unsafe fn floor_summary_rows(d: *mut AreaReport, grid: *mut c_void, out: *mut ReportText) {
-    const KEYS: [*mut i8; 7] = [
-        c"living".as_ptr().cast_mut(),
-        c"garage".as_ptr().cast_mut(),
-        c"porch".as_ptr().cast_mut(),
-        c"exterior".as_ptr().cast_mut(),
-        c"other".as_ptr().cast_mut(),
-        c"conditioned".as_ptr().cast_mut(),
-        c"interior".as_ptr().cast_mut(),
+unsafe fn floor_summary_rows(
+    summary: PlanRef<'_>,
+    grid: *mut c_void,
+    mut out: Option<&mut ReportText>,
+) {
+    const KEYS: [&CStr; 7] = [
+        c"living",
+        c"garage",
+        c"porch",
+        c"exterior",
+        c"other",
+        c"conditioned",
+        c"interior",
     ];
-    if !out.is_null() {
-        append_report_row(
-            out,
-            &raw mut floor_titles as *mut *mut i8,
-            ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32),
-        );
+    if let Some(out) = out.as_deref_mut() {
+        append_cells(out, FLOOR_TITLES);
     }
-    {
-        let mut i: i32 = 0;
-        while i <= count((*d).floors) {
-            {
-                let total: bool = i == count((*d).floors);
-                let entry: *mut Json = if (total as i32) != 0 {
-                    (*d).summary
-                } else {
-                    at((*d).floors, i)
-                };
-                let mut values: [[i8; 64]; 7] = [[0; 64]; 7];
-                let mut cells: [*mut i8; 8] = {
-                    let mut values = [null_mut::<i8>(); 8];
-                    values[0] = if (total as i32) != 0 {
-                        c"Total".as_ptr().cast_mut()
-                    } else {
-                        text(entry, c"name".as_ptr().cast_mut())
-                    };
-                    values
-                };
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                        {
-                            let area: f64 = num(entry, KEYS[j as usize]);
-                            if area > 0.0f64 {
-                                format_area(
-                                    (&raw mut values as *mut [i8; 64]).offset(j as isize)
-                                        as *mut i8,
-                                    area,
-                                    units(plan()),
-                                );
-                            }
-                            cells[(j + 1) as usize] = if area > 0.0f64 {
-                                ((&raw mut values as *mut [i8; 64]).offset(j as isize) as *mut i8)
-                            } else {
-                                c"".as_ptr().cast_mut()
-                            };
-                        }
-                        j += 1;
-                    }
-                }
-                summary_row(
-                    grid,
-                    out,
-                    &raw mut cells as *mut *mut i8,
-                    ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32),
-                );
+    let floors = summary.field(c"floors");
+    let u = units(plan());
+    let rows = floors
+        .children()
+        .map(|floor| (floor.text(c"name"), floor))
+        .chain([(c"Total", summary)]);
+    for (name, entry) in rows {
+        let values = KEYS.map(|key| {
+            let area = entry.num(key);
+            if area > 0.0 {
+                area_label(area, u)
+            } else {
+                CString::default()
             }
-            i += 1;
+        });
+        let mut cells = [name; 8];
+        for (cell, value) in cells[1..].iter_mut().zip(&values) {
+            *cell = value;
         }
+        summary_row(grid, out.as_deref_mut(), cells);
     }
 }
 
-unsafe fn room_summary_rows(floor0: *mut Json, grid: *mut c_void, out: *mut ReportText) {
-    let rooms: *mut Json = get(floor0, c"rooms".as_ptr().cast_mut());
-    if !out.is_null() && count(rooms) != 0 {
-        let mut title: [*mut i8; 1] = [text(floor0, c"name".as_ptr().cast_mut())];
-        let mut blank: [*mut i8; 1] = [c"".as_ptr().cast_mut()];
-        append_report_row(out, &raw mut blank as *mut *mut i8, 1);
-        append_report_row(out, &raw mut title as *mut *mut i8, 1);
-        append_report_row(
-            out,
-            &raw mut room_titles as *mut *mut i8,
-            ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32),
-        );
+unsafe fn room_summary_rows(
+    floor: PlanRef<'_>,
+    grid: *mut c_void,
+    mut out: Option<&mut ReportText>,
+) {
+    let rooms = floor.field(c"rooms");
+    if let Some(out) = out.as_deref_mut().filter(|_| rooms.count() != 0) {
+        append_cells(out, [c""]);
+        append_cells(out, [floor.text(c"name")]);
+        append_cells(out, ROOM_TITLES);
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(rooms) {
-            {
-                let r: *mut Json = at(rooms, i);
-                let type_: *mut i8 = text(r, c"type".as_ptr().cast_mut());
-                let name: *mut i8 =
-                    if (*type_) == 0 || strcmp(type_, c"unspecified".as_ptr().cast_mut()) == 0 {
-                        c"Unspecified".as_ptr().cast_mut()
-                    } else {
-                        type_name(app.lib, plan(), type_)
-                    };
-                let mut interior: [i8; 64] = [0; 64];
-                let mut standard: [i8; 64] = [0; 64];
-                format_area(
-                    &raw mut interior as *mut i8,
-                    num(r, c"interior".as_ptr().cast_mut()),
-                    units(plan()),
-                );
-                format_area(
-                    &raw mut standard as *mut i8,
-                    num(r, c"standard".as_ptr().cast_mut()),
-                    units(plan()),
-                );
-                let mut cells: [*mut i8; 7] = [
-                    text(r, c"name".as_ptr().cast_mut()),
-                    name,
-                    text(r, c"dims".as_ptr().cast_mut()),
-                    &raw mut interior as *mut i8,
-                    if out.is_null()
-                        && (is(
-                            r,
-                            c"kind".as_ptr().cast_mut(),
-                            c"open-below".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        c"".as_ptr().cast_mut()
-                    } else {
-                        (&raw mut standard as *mut i8)
-                    },
-                    if num(r, c"living".as_ptr().cast_mut()) > 0.0f64 {
-                        c"Yes".as_ptr().cast_mut()
-                    } else {
-                        (if !out.is_null() {
-                            c"No".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        })
-                    },
-                    if num(r, c"conditioned".as_ptr().cast_mut()) > 0.0f64 {
-                        c"Yes".as_ptr().cast_mut()
-                    } else {
-                        (if !out.is_null() {
-                            c"No".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        })
-                    },
-                ];
-                summary_row(
-                    grid,
-                    out,
-                    &raw mut cells as *mut *mut i8,
-                    ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32),
-                );
-                if !out.is_null() && ((*out).failed as i32) != 0 {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
+    let copying = out.is_some();
+    let answer = |yes: bool| match (yes, copying) {
+        (true, _) => c"Yes",
+        (false, true) => c"No",
+        (false, false) => c"",
+    };
+    let profiles = RoomProfiles::from_raw(app.lib, plan());
+    let u = units(plan());
+    for r in rooms.children() {
+        let type_ = r.text(c"type");
+        let name = if type_.is_empty() || type_ == c"unspecified" {
+            c"Unspecified"
+        } else {
+            profiles.type_name(type_)
+        };
+        let interior = area_label(r.num(c"interior"), u);
+        let standard = area_label(r.num(c"standard"), u);
+        let cells = [
+            r.text(c"name"),
+            name,
+            r.text(c"dims"),
+            &interior,
+            if !copying && r.is(c"kind", c"open-below") {
+                c""
+            } else {
+                &standard
+            },
+            answer(r.num(c"living") > 0.0),
+            answer(r.num(c"conditioned") > 0.0),
+        ];
+        summary_row(grid, out.as_deref_mut(), cells);
+        if out.as_deref().is_some_and(|out| out.failed) {
+            break;
         }
     }
 }
@@ -2608,12 +1909,12 @@ unsafe fn show_floor_areas(h: *mut c_void, d: *mut AreaReport, i: i32) {
         let mut title: [u16; 640] = [0; 640];
         wide(
             &raw mut name as *mut u16,
-            ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
+            512,
             text(floor0, c"name".as_ptr().cast_mut()),
         );
         swprintf(
             &raw mut title as *mut u16,
-            (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize),
+            (640 as usize),
             wide_ptr!("%ls   (%d room%ls)"),
             &raw mut name as *mut u16,
             n,
@@ -2624,7 +1925,7 @@ unsafe fn show_floor_areas(h: *mut c_void, d: *mut AreaReport, i: i32) {
             },
         );
         SetDlgItemTextW(h, 15, &raw mut title as *mut u16);
-        room_summary_rows(floor0, grid, null_mut::<ReportText>());
+        room_summary_rows(PlanRef::from_raw(floor0), grid, None);
     } else {
         SetDlgItemTextW(h, 15, wide_ptr!("Select a floor to see individual rooms."));
     }
@@ -2646,7 +1947,8 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut AreaReport);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 8] = [
+        // The layout code only reads this table.
+        static ANCHORS: [DialogAnchor; 8] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X,
@@ -2686,12 +1988,7 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 8]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        init_dialog_layout(h, &raw mut (*d).layout, ANCHORS.as_ptr().cast_mut(), 8);
         (*d).filling = true;
         {
             let mut j: i32 = 10;
@@ -2707,7 +2004,7 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         }
         summary_columns(h);
         let list: *mut c_void = GetDlgItem(h, 10);
-        floor_summary_rows(d, list, null_mut::<ReportText>());
+        floor_summary_rows(PlanRef::from_raw((*d).summary), list, None);
         {
             let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = (2 | 1) as u32;
@@ -2766,14 +2063,14 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             match ((wp & 65535u64) as u16) as i32 {
                 12 => {
                     let mut out: ReportText = ReportText::default();
-                    floor_summary_rows(d, null_mut::<c_void>(), &raw mut out);
+                    floor_summary_rows(PlanRef::from_raw((*d).summary), null_mut(), Some(&mut out));
                     {
                         let mut i: i32 = 0;
                         while i < count((*d).floors) {
                             room_summary_rows(
-                                at((*d).floors, i),
-                                null_mut::<c_void>(),
-                                &raw mut out,
+                                PlanRef::from_raw(at((*d).floors, i)),
+                                null_mut(),
+                                Some(&mut out),
                             );
                             i += 1;
                         }
@@ -2828,14 +2125,7 @@ pub unsafe extern "C" fn show_area_summary() {
         while i < count(floors) {
             {
                 let rooms: *mut Json = get(at(floors, i), c"rooms".as_ptr().cast_mut());
-                if count(rooms) > 1 {
-                    qsort(
-                        (*rooms).child as *mut c_void,
-                        count(rooms) as usize,
-                        size_of::<*mut Json>(),
-                        by_area as *mut c_void,
-                    );
-                }
+                PlanEdit::from_raw(rooms).sort_rows(by_area);
             }
             i += 1;
         }
@@ -2887,58 +2177,32 @@ pub unsafe extern "C" fn show_area_summary() {
 }
 
 unsafe fn has_ceiling(tag: *mut Json) -> bool {
-    let kind: *mut i8 = room_kind(app.lib, plan(), tag);
-    return !is(
-        get(tag, c"ceiling".as_ptr().cast_mut()),
-        c"type".as_ptr().cast_mut(),
-        c"none".as_ptr().cast_mut(),
-    ) && !(strcmp(kind, c"attic".as_ptr().cast_mut()) == 0)
-        && !(strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0);
+    let tag = PlanRef::from_raw(tag);
+    let kind = RoomProfiles::from_raw(app.lib, plan()).kind(tag);
+    !tag.field(c"ceiling").is(c"type", c"none") && !room_choice(c"attic|exterior", kind)
 }
 
 unsafe fn ceiling_limit(room: *mut Room, level: *mut Json) -> f64 {
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 1;
-        'cycle1: while k < count(levels) {
-            {
-                if at(levels, k - 1) != level {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let above: *mut Json = at(levels, k);
-                let top: f64 = num(above, c"elevation".as_ptr().cast_mut())
-                    - num(level, c"elevation".as_ptr().cast_mut())
-                    - num(above, c"floorThickness".as_ptr().cast_mut());
-                let mut limit: f64 = f64::INFINITY;
-                let mut upper: Faces = detect(plan(), id(above));
-                {
-                    let mut i: i32 = 0;
-                    while i < upper.n {
-                        {
-                            let r: *mut Room = upper.room.offset(i as isize);
-                            if !(strcmp(
-                                room_kind(app.lib, plan(), (*r).tag),
-                                c"open-below".as_ptr().cast_mut(),
-                            ) == 0)
-                                && (overlaps_room(room, (*r).p, (*r).n) as i32) != 0
-                            {
-                                limit =
-                                    fmin(limit, top + fmin(0.0f64, room_floor_offset((*r).tag)));
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                free_faces(&raw mut upper);
-                return limit;
-            }
-            k += 1;
+    let levels = get(plan(), native(c"levels"));
+    let Some(index) = PlanRef::from_raw(levels).child_index(level) else {
+        return f64::INFINITY;
+    };
+    let above = at(levels, index + 1);
+    if above.is_null() {
+        return f64::INFINITY;
+    }
+    let (upper, lower) = (PlanRef::from_raw(above), PlanRef::from_raw(level));
+    let top = upper.num(c"elevation") - lower.num(c"elevation") - upper.num(c"floorThickness");
+    let graph = DetectedFaces::new(plan(), id(above));
+    let profiles = RoomProfiles::from_raw(app.lib, plan());
+    let mut limit = f64::INFINITY;
+    for r in graph.rooms() {
+        if profiles.kind(PlanRef::from_raw(r.tag)) != c"open-below" && overlaps_room(room, r.p, r.n)
+        {
+            limit = fmin(limit, top + fmin(0.0, room_floor_offset(r.tag)));
         }
     }
-    return f64::INFINITY;
+    limit
 }
 
 #[repr(C)]
@@ -2954,27 +2218,22 @@ fn round_height(x: f64) -> f64 {
 
 // Pivot about the high end until the whole stretch alongside this room clears the ceiling.
 
-unsafe fn raise_rake(plate: *mut Plate, lo: f64, hi: f64, target: f64) {
-    let a: f64 = (*plate).a;
-    let b: f64 = (*plate).b;
-    let L: f64 = length(vec((*plate).wall));
-    if L < 0.001f64 {
+fn raise_rake(plate: &mut Plate, whole: f64, lo: f64, hi: f64, target: f64) {
+    let Plate { a, b, .. } = *plate;
+    if whole < 0.001 {
         return;
     }
-    let s: f64 = clamp((if b > a { lo } else { hi }) / L, 0.0f64, 1.0f64);
-    if a + (b - a) * s >= target - 0.001f64 {
+    let s = clamp((if b > a { lo } else { hi }) / whole, 0.0, 1.0);
+    if a + (b - a) * s >= target - 0.001 {
         return;
     }
-    if target >= fmax(a, b) - 0.001f64 {
-        (*plate).a = {
-            let value = round_height(target);
-            (*plate).b = value;
-            value
-        };
+    if target >= fmax(a, b) - 0.001 {
+        plate.a = round_height(target);
+        plate.b = plate.a;
     } else if b > a {
-        (*plate).a = round_height((target - b * s) / (1.0f64 - s));
+        plate.a = round_height((target - b * s) / (1.0 - s));
     } else {
-        (*plate).b = round_height((target - a * (1.0f64 - s)) / s);
+        plate.b = round_height((target - a * (1.0 - s)) / s);
     }
 }
 
@@ -2984,233 +2243,114 @@ unsafe fn adjust_ceiling_walls(
     level: *mut Json,
     height: f64,
 ) -> bool {
-    let room: *mut Room = (*faces).room.offset(index as isize);
-    let fallback: f64 = number(level, c"height".as_ptr().cast_mut(), 96.0f64);
-    let prior: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (size_of::<f64>() * ((*faces).n as usize)),
-    ) as *mut f64);
-    {
-        let mut i: i32 = 0;
-        while i < (*faces).n {
-            (*prior.offset(i as isize)) =
-                if i == index || !has_ceiling((*(*faces).room.offset(i as isize)).tag) {
-                    0.0f64
-                } else {
-                    ceiling_base(faces, i, fallback)
-                };
-            i += 1;
+    let fallback = PlanRef::from_raw(level).number(c"height", 96.0);
+    let prior: Vec<f64> = (0..(*faces).n)
+        .map(|i| {
+            if i == index || !has_ceiling((*(*faces).room.add(i as usize)).tag) {
+                0.0
+            } else {
+                ceiling_base(faces, i, fallback)
+            }
+        })
+        .collect();
+    let Some(plates) = raised_plates(FaceView::from_raw(faces), index, height, &prior) else {
+        return false;
+    };
+    for t in &plates {
+        if item_locked(t.wall) {
+            continue;
+        }
+        let mut wall = PlanEdit::from_raw(t.wall);
+        wall.set_number(c"height", t.a);
+        if t.a != t.b {
+            wall.set_number(c"heightB", t.b);
+        } else {
+            wall.unset(c"heightB");
         }
     }
-    let plates: *mut Plate = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Plate>() * ((*room).n as usize)),
-    ) as *mut Plate);
-    let mut n: i32 = 0;
-    let mut ok: bool = true;
-    let ops: *mut Json = get(plan(), c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i < (*room).n && (ok as i32) != 0) {
-            {
-                let w: *mut Json = (*(*faces)
-                    .edge
-                    .offset(((*(*room).edges.offset(i as isize)) / 2) as isize))
-                .wall;
-                if (is(
-                    w,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"deck-railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut k: i32 = 0;
-                while (k < n && (*plates.offset(k as isize)).wall != w) {
-                    k += 1;
-                }
-                if k != n {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let a: f64 = num(w, c"height".as_ptr().cast_mut());
-                let b: f64 = number(w, c"heightB".as_ptr().cast_mut(), a);
-                let plate: *mut Plate = plates.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize);
-                (*plate) = Plate {
-                    wall: w,
-                    a: a,
-                    b: b,
-                };
-                let mut h: f64 = height;
-                let mut lo: f64 = f64::INFINITY;
-                let mut hi: f64 = 0.0f64;
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < (*faces).edges {
-                        {
-                            let e: Stretch = *(*faces).edge.offset(j as isize);
-                            if e.wall != w {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if e.left == index || e.right == index {
-                                let x: f64 = dist(pt(w, c"a".as_ptr().cast_mut()), e.a);
-                                let y: f64 = dist(pt(w, c"a".as_ptr().cast_mut()), e.b);
-                                lo = fmin(lo, fmin(x, y));
-                                hi = fmax(hi, fmax(x, y));
-                            }
-                            if e.left >= 0 {
-                                h = fmax(h, *prior.offset(e.left as isize));
-                            }
-                            if e.right >= 0 {
-                                h = fmax(h, *prior.offset(e.right as isize));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if fabs(a - b) > 0.001f64 {
-                    raise_rake(plate, lo, hi, height);
-                } else {
-                    (*plate).a = {
-                        let value = round_height(h);
-                        (*plate).b = value;
-                        value
-                    };
-                }
-                if fabs((*plate).a - a) < 0.0001f64 && fabs((*plate).b - b) < 0.0001f64 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if item_locked(w) {
-                    ok = false;
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle5: while j < count(ops) {
-                        {
-                            let o: *mut Json = at(ops, j);
-                            if !is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let x: f64 = (num(o, c"offset".as_ptr().cast_mut())
-                                + (((if (*plate).a < (*plate).b { (-1i32) } else { 1 }) as f64)
-                                    * num(o, c"width".as_ptr().cast_mut()))
-                                    / 2.0f64);
-                            let top: f64 = (*plate).a
-                                + ((*plate).b - (*plate).a)
-                                    * clamp(x / fmax(0.001f64, length(vec(w))), 0.0f64, 1.0f64);
-                            if num(o, c"sill".as_ptr().cast_mut())
-                                + num(o, c"height".as_ptr().cast_mut())
-                                > top + 0.01f64
-                            {
-                                ok = false;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
+    // Keep the other ceilings that followed those walls. Storing a tag
+    // writes to the room graph, so no view of it may stay open here.
+    for (i, &before) in prior.iter().enumerate() {
+        let room = (*faces).room.add(i);
+        let own = PlanRef::from_raw((*room).tag)
+            .field(c"ceiling")
+            .field(c"height");
+        if before <= 0.0 || !own.is_null() {
+            continue;
+        }
+        if fabs(ceiling_base(faces, i as i32, fallback) - before) > 0.001 {
+            let mut tag = PlanEdit::from_raw(ensure_tag(room, id(level)));
+            tag.default_object(c"ceiling");
+            let mut spec = tag.field(c"ceiling");
+            if spec.view().field(c"type").is_null() {
+                spec.set_text(c"type", c"flat");
             }
-            i += 1;
+            spec.set_number(c"height", before);
         }
     }
-    if ok {
-        {
-            let mut i: i32 = 0;
-            'cycle6: while i < n {
-                {
-                    let t: Plate = *plates.offset(i as isize);
-                    if item_locked(t.wall) {
-                        {
-                            i += 1;
-                            continue 'cycle6;
-                        }
-                    }
-                    setnum(t.wall, c"height".as_ptr().cast_mut(), t.a);
-                    if t.a != t.b {
-                        setnum(t.wall, c"heightB".as_ptr().cast_mut(), t.b);
-                    } else {
-                        unset(t.wall, c"heightB".as_ptr().cast_mut());
-                    }
+    true
+}
+
+/// New heights for the walls around a room. None when a locked wall would
+/// have to move or an opening would no longer fit. Nothing is changed yet.
+unsafe fn raised_plates(
+    faces: FaceView<'_>,
+    index: i32,
+    height: f64,
+    prior: &[f64],
+) -> Option<Vec<Plate>> {
+    let ops = PlanRef::from_raw(plan()).field(c"openings");
+    let mut plates: Vec<Plate> = Vec::new();
+    for side in faces.boundary(index) {
+        let w = side.wall;
+        let wall = PlanRef::from_raw(w);
+        if is_low_wall(wall) || plates.iter().any(|p| p.wall == w) {
+            continue;
+        }
+        let whole = length(wall.direction());
+        let a = wall.num(c"height");
+        let b = wall.number(c"heightB", a);
+        let mut plate = Plate { wall: w, a, b };
+        let mut h = height;
+        let mut lo = f64::INFINITY;
+        let mut hi = 0.0;
+        for e in faces.edges.iter().filter(|e| e.wall == w) {
+            if e.left == index || e.right == index {
+                let x = dist(wall.point(c"a"), e.a);
+                let y = dist(wall.point(c"a"), e.b);
+                lo = fmin(lo, fmin(x, y));
+                hi = fmax(hi, fmax(x, y));
+            }
+            for room in [e.left, e.right] {
+                if room >= 0 {
+                    h = fmax(h, prior[room as usize]);
                 }
-                i += 1;
             }
         }
-        {
-            let mut i: i32 = 0;
-            'cycle7: while i < (*faces).n {
-                {
-                    if ((*prior.offset(i as isize)) <= 0.0f64
-                        || !get(
-                            get(
-                                (*(*faces).room.offset(i as isize)).tag,
-                                c"ceiling".as_ptr().cast_mut(),
-                            ),
-                            c"height".as_ptr().cast_mut(),
-                        )
-                        .is_null())
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle7;
-                        }
-                    }
-                    if fabs(ceiling_base(faces, i, fallback) - (*prior.offset(i as isize)))
-                        > 0.001f64
-                    {
-                        let other: *mut Json =
-                            ensure_tag((*faces).room.offset(i as isize), id(level));
-                        let spec: *mut Json = ensure(other, c"ceiling".as_ptr().cast_mut(), OBJECT);
-                        if get(spec, c"type".as_ptr().cast_mut()).is_null() {
-                            setstr(
-                                spec,
-                                c"type".as_ptr().cast_mut(),
-                                c"flat".as_ptr().cast_mut(),
-                            );
-                        }
-                        setnum(
-                            spec,
-                            c"height".as_ptr().cast_mut(),
-                            *prior.offset(i as isize),
-                        );
-                    }
-                }
-                i += 1;
+        if fabs(a - b) > 0.001 {
+            raise_rake(&mut plate, whole, lo, hi, height);
+        } else {
+            plate.a = round_height(h);
+            plate.b = plate.a;
+        }
+        plates.push(plate);
+        if fabs(plate.a - a) < 0.0001 && fabs(plate.b - b) < 0.0001 {
+            continue;
+        }
+        if item_locked(w) {
+            return None;
+        }
+        for o in ops.children().filter(|o| o.is(c"wallId", wall.id())) {
+            // Check the corner of the opening under the lower end.
+            let low = if plate.a < plate.b { -1.0 } else { 1.0 };
+            let x = o.num(c"offset") + (low * o.num(c"width")) / 2.0;
+            let top = plate.a + (plate.b - plate.a) * clamp(x / fmax(0.001, whole), 0.0, 1.0);
+            if o.num(c"sill") + o.num(c"height") > top + 0.01 {
+                return None;
             }
         }
     }
-    free(plates as *mut c_void);
-    free(prior as *mut c_void);
-    return ok;
+    Some(plates)
 }
 
 #[no_mangle]
@@ -3220,45 +2360,39 @@ pub unsafe extern "C" fn set_room_ceiling(
     type_: *mut i8,
     mut height: f64,
 ) -> bool {
-    if (index < 0
+    if index < 0
         || index >= (*faces).n
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, height as f64) <= 0)
-        || height < 0.0f64
-        || height > 600.0f64
-        || (height > 0.0f64 && height < 24.0f64))
+        || !height.is_finite()
+        || !(0.0..=600.0).contains(&height)
+        || (height > 0.0 && height < 24.0)
     {
         return false;
     }
-    let room: *mut Room = (*faces).room.offset(index as isize);
-    if (*room).n == 0 || (*room).edges.is_null() {
+    let first = FaceView::from_raw(faces)
+        .boundary(index)
+        .next()
+        .map(|e| e.wall);
+    let Some(wall) = first else {
         return false;
-    }
-    let level: *mut Json = find_id(
-        get(plan(), c"levels".as_ptr().cast_mut()),
-        text(
-            (*(*faces)
-                .edge
-                .offset(((*(*room).edges.offset(0isize)) / 2) as isize))
-            .wall,
-            c"levelId".as_ptr().cast_mut(),
-        ),
+    };
+    let room = (*faces).room.add(index as usize);
+    let type_ = CStr::from_ptr(type_);
+    let level = find_id(
+        get(plan(), native(c"levels")),
+        native(PlanRef::from_raw(wall).text(c"levelId")),
     );
-    let mut c: *mut Json = get((*room).tag, c"ceiling".as_ptr().cast_mut());
-    let kind: *mut i8 = room_kind(app.lib, plan(), (*room).tag);
-    if height != 0.0
-        && !(strcmp(
-            if (*type_ as i32) != 0 {
-                type_
-            } else {
-                text(c, c"type".as_ptr().cast_mut())
-            },
-            c"none".as_ptr().cast_mut(),
-        ) == 0)
-        && !(strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0)
-        && !(strcmp(kind, c"attic".as_ptr().cast_mut()) == 0)
-    {
-        let cap: f64 = ceiling_limit(room, level);
-        if cap < 24.0f64 {
+    let tag = PlanRef::from_raw((*room).tag);
+    let spec = tag.field(c"ceiling");
+    let kind = RoomProfiles::from_raw(app.lib, plan()).kind(tag);
+    let shape = if type_.is_empty() {
+        spec.text(c"type")
+    } else {
+        type_
+    };
+    if height != 0.0 && shape != c"none" && !room_choice(c"exterior|attic", kind) {
+        let adjust = spec.option(c"adjustWalls", true);
+        let cap = ceiling_limit(room, level);
+        if cap < 24.0 {
             return false;
         }
         if height > cap {
@@ -3269,51 +2403,44 @@ pub unsafe extern "C" fn set_room_ceiling(
                 ));
             }
         }
-        if (option(c, c"adjustWalls".as_ptr().cast_mut(), true) as i32) != 0
-            && !adjust_ceiling_walls(faces, index, level, height)
-        {
+        if adjust && !adjust_ceiling_walls(faces, index, level, height) {
             return false;
         }
     }
-    c = ensure(
+    let mut c = PlanEdit::from_raw(ensure(
         ensure_tag(room, id(level)),
-        c"ceiling".as_ptr().cast_mut(),
+        native(c"ceiling"),
         OBJECT,
-    );
-    if (*type_) != 0 {
-        setstr(c, c"type".as_ptr().cast_mut(), type_);
+    ));
+    if !type_.is_empty() {
+        c.set_text(c"type", type_);
     }
     if height != 0.0 {
-        setnum(c, c"height".as_ptr().cast_mut(), height);
+        c.set_number(c"height", height);
     }
-    return true;
+    true
 }
 
-const CEILING_TYPES: [*mut i8; 6] = [
-    c"flat".as_ptr().cast_mut(),
-    c"vaulted".as_ptr().cast_mut(),
-    c"cathedral".as_ptr().cast_mut(),
-    c"tray".as_ptr().cast_mut(),
-    c"coffered".as_ptr().cast_mut(),
-    c"none".as_ptr().cast_mut(),
+const CEILING_TYPES: [&CStr; 6] = [
+    c"flat",
+    c"vaulted",
+    c"cathedral",
+    c"tray",
+    c"coffered",
+    c"none",
 ];
+
 unsafe fn ceiling_editable(tag: *mut Json) -> bool {
     return !layer_locked(object_layer(plan(), tag, c"rooms".as_ptr().cast_mut()))
         && !item_locked(tag);
 }
 
 unsafe fn ceiling_kind(tag: *mut Json) -> i32 {
-    let spec: *mut Json = get(tag, c"ceiling".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if is(spec, c"type".as_ptr().cast_mut(), CEILING_TYPES[i as usize]) {
-                return FLAT_CEILING + i;
-            }
-            i += 1;
-        }
-    }
-    return FLAT_CEILING;
+    let spec = PlanRef::from_raw(tag).field(c"ceiling");
+    let index = CEILING_TYPES
+        .iter()
+        .position(|type_| spec.is(c"type", type_));
+    FLAT_CEILING + index.unwrap_or(0) as i32
 }
 
 // Return zero for an empty selection and -1 when the rooms have different ceilings.
@@ -3362,61 +2489,47 @@ pub unsafe extern "C" fn can_delete_ceilings() -> bool {
     return false;
 }
 
+fn plane_outline(plane: PlanRef<'_>) -> [V; 4] {
+    let a = plane.point(c"a");
+    let b = plane.point(c"b");
+    let depth = mul(unit(plane.point(c"up")), plane.num(c"depth"));
+    [a, b, add(b, depth), add(a, depth)]
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ceiling_corners(plane: *mut Json, q: *mut V) {
-    (*q.offset(0isize)) = pt(plane, c"a".as_ptr().cast_mut());
-    (*q.offset(1isize)) = pt(plane, c"b".as_ptr().cast_mut());
-    let depth: V = mul(
-        unit(pt(plane, c"up".as_ptr().cast_mut())),
-        num(plane, c"depth".as_ptr().cast_mut()),
-    );
-    (*q.offset(2isize)) = add(*q.offset(1isize), depth);
-    (*q.offset(3isize)) = add(*q.offset(0isize), depth);
+    // The caller provides space for four corners.
+    q.cast::<[V; 4]>()
+        .write(plane_outline(PlanRef::from_raw(plane)));
 }
 
 unsafe fn rooms_under_plane(plane: *mut Json, apply: bool) -> i32 {
-    let mut q: [V; 4] = [V::default(); 4];
-    ceiling_corners(plane, &raw mut q as *mut V);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < app.faces.n {
-            {
-                let r: *mut Room = app.faces.room.offset(i as isize);
-                if !inside((*r).label, &raw mut q as *mut V, 4)
-                    || !has_ceiling((*r).tag)
-                    || (is(
-                        get((*r).tag, c"ceiling".as_ptr().cast_mut()),
-                        c"type".as_ptr().cast_mut(),
-                        c"cathedral".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || !ceiling_editable((*r).tag)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if apply {
-                    let c: *mut Json = ensure(
-                        ensure_tag(r, level_id()),
-                        c"ceiling".as_ptr().cast_mut(),
-                        OBJECT,
-                    );
-                    setstr(
-                        c,
-                        c"type".as_ptr().cast_mut(),
-                        c"cathedral".as_ptr().cast_mut(),
-                    );
-                    unset(c, c"followRoof".as_ptr().cast_mut());
-                }
-                n += 1;
-            }
-            i += 1;
+    let outline = plane_outline(PlanRef::from_raw(plane));
+    let mut n = 0;
+    for i in 0..app.faces.n {
+        let r = app.faces.room.add(i as usize);
+        let tag = (*r).tag;
+        if !contains(&outline, (*r).label)
+            || !has_ceiling(tag)
+            || PlanRef::from_raw(tag)
+                .field(c"ceiling")
+                .is(c"type", c"cathedral")
+            || !ceiling_editable(tag)
+        {
+            continue;
         }
+        if apply {
+            let mut c = PlanEdit::from_raw(ensure(
+                ensure_tag(r, level_id()),
+                native(c"ceiling"),
+                OBJECT,
+            ));
+            c.set_text(c"type", c"cathedral");
+            c.unset(c"followRoof");
+        }
+        n += 1;
     }
-    return n;
+    n
 }
 
 #[repr(C)]
@@ -3587,7 +2700,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
         title: wide_ptr!("Ceiling Plane Specification"),
         target: plane,
         fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
+        count: 9,
         context: &raw mut edit as *mut c_void,
         on_edit: Some(ceiling_edit_values),
         ..Default::default()
@@ -3618,40 +2731,22 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
     return true;
 }
 
-unsafe fn room_wall_material(room: *mut Room, index: i32) -> *mut i8 {
-    let mut common: *mut i8 = null_mut::<i8>();
-    {
-        let mut j: i32 = 0;
-        'cycle1: while !(*room).edges.is_null() && j < (*room).n {
-            {
-                let edge: Stretch = *app
-                    .faces
-                    .edge
-                    .offset(((*(*room).edges.offset(j as isize)) / 2) as isize);
-                if is(
-                    edge.wall,
-                    c"kind".as_ptr().cast_mut(),
-                    c"divider".as_ptr().cast_mut(),
-                ) {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let paint: *mut i8 = room_paint(&raw mut app.faces, edge, edge.right == index);
-                if !common.is_null() && !(strcmp(common, paint) == 0) {
-                    return c"_mixed".as_ptr().cast_mut();
-                }
-                common = paint;
-            }
-            j += 1;
+/// # Safety
+/// The text belongs to the plan and is lost when its materials change.
+unsafe fn room_wall_material<'a>(room: *mut Room, index: i32) -> &'a CStr {
+    let faces = FaceView::from_raw(&raw const app.faces);
+    let mut common = None;
+    for edge in faces.stretches(elements((*room).edges, (*room).n)) {
+        if PlanRef::from_raw(edge.wall).is(c"kind", c"divider") {
+            continue;
         }
+        let paint = room_paint(faces, edge, edge.right == index);
+        if common.is_some_and(|common| common != paint) {
+            return c"_mixed";
+        }
+        common = Some(paint);
     }
-    return if !common.is_null() {
-        common
-    } else {
-        c"".as_ptr().cast_mut()
-    };
+    common.unwrap_or(c"")
 }
 
 unsafe fn room_finishes(room: *mut Room, index: i32, defaults: *mut Json) -> *mut Json {
@@ -3674,7 +2769,7 @@ unsafe fn room_finishes(room: *mut Room, index: i32, defaults: *mut Json) -> *mu
         c"id".as_ptr().cast_mut(),
         c"_mixed".as_ptr().cast_mut(),
     );
-    let wall: *mut i8 = room_wall_material(room, index);
+    let wall: *mut i8 = native(room_wall_material(room, index));
     setstr(defaults, c"_wallMaterial".as_ptr().cast_mut(), wall);
     setstr(
         defaults,
@@ -3690,139 +2785,89 @@ unsafe fn room_finishes(room: *mut Room, index: i32, defaults: *mut Json) -> *mu
 }
 
 unsafe fn room_paint_changes(edits: *mut Json, room: *mut Room, index: i32) -> bool {
-    let p: *mut Json = plan();
-    let mats: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    let tag: *mut Json = (*room).tag;
-    let mut keys: [*mut i8; 3] = [
-        c"_floorMaterial".as_ptr().cast_mut(),
-        c"_ceilingMaterial".as_ptr().cast_mut(),
-        c"_wallMaterial".as_ptr().cast_mut(),
-    ];
-    let mut slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                if get(edits, keys[i as usize]).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut choice: *mut i8 = text(edits, keys[i as usize]);
-                if !(strcmp(choice, c"_mixed".as_ptr().cast_mut()) == 0) {
-                    if (*choice as i32) != 0 && !catalog_install(p, catalog_material(p, choice)) {
-                        return false;
-                    }
-                    if i == 2 {
-                        {
-                            let mut j: i32 = 0;
-                            'cycle2: while !(*room).edges.is_null() && j < (*room).n {
-                                {
-                                    let edge: Stretch = *app
-                                        .faces
-                                        .edge
-                                        .offset(((*(*room).edges.offset(j as isize)) / 2) as isize);
-                                    let w: *mut Json = edge.wall;
-                                    if (is(
-                                        w,
-                                        c"kind".as_ptr().cast_mut(),
-                                        c"divider".as_ptr().cast_mut(),
-                                    ) as i32)
-                                        != 0
-                                        || (item_locked(w) as i32) != 0
-                                    {
-                                        {
-                                            j += 1;
-                                            continue 'cycle2;
-                                        }
-                                    }
-                                    let mut slot: [i8; 128] = [0; 128];
-                                    let mut key: [i8; 768] = [0; 768];
-                                    if !face_slot(
-                                        &raw mut app.faces,
-                                        w,
-                                        edge.left == index,
-                                        index,
-                                        &raw mut slot as *mut i8,
-                                    ) {
-                                        return false;
-                                    }
-                                    if (snprintf(
-                                        &raw mut key as *mut i8,
-                                        size_of::<[i8; 768]>(),
-                                        c"%s:%s".as_ptr().cast_mut(),
-                                        id(w),
-                                        &raw mut slot as *mut i8,
-                                    ) >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32))
-                                    {
-                                        return false;
-                                    }
-                                    if (*choice) != 0 {
-                                        setstr(mats, &raw mut key as *mut i8, choice);
-                                    } else {
-                                        unset(mats, &raw mut key as *mut i8);
-                                    }
-                                }
-                                j += 1;
-                            }
-                        }
-                    } else {
-                        let slot: *mut i8 = slots[i as usize];
-                        let mut key: [i8; 768] = [0; 768];
-                        if (snprintf(
-                            &raw mut key as *mut i8,
-                            size_of::<[i8; 768]>(),
-                            c"%s:%s".as_ptr().cast_mut(),
-                            id(tag),
-                            slot,
-                        ) >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32))
-                        {
-                            return false;
-                        }
-                        if (*choice) == 0 {
-                            let type_: *mut i8 = text(tag, c"type".as_ptr().cast_mut());
-                            let base: *mut Json = profile(app.lib, p, type_);
-                            let override_: *mut Json =
-                                get(get(p, c"roomTypeEdits".as_ptr().cast_mut()), type_);
-                            choice = text(
-                                if !get(override_, slot).is_null() {
-                                    override_
-                                } else {
-                                    base
-                                },
-                                slot,
-                            );
-                            let applied: *mut Json =
-                                ensure(tag, c"typeApplied".as_ptr().cast_mut(), OBJECT);
-                            setstr(
-                                applied,
-                                c"type".as_ptr().cast_mut(),
-                                if (*type_ as i32) != 0 {
-                                    type_
-                                } else {
-                                    c"unspecified".as_ptr().cast_mut()
-                                },
-                            );
-                            if (*choice) != 0 {
-                                setstr(applied, slot, choice);
-                            } else {
-                                unset(applied, slot);
-                            }
-                        }
-                        if (*choice) != 0 {
-                            setstr(mats, &raw mut key as *mut i8, choice);
-                        } else {
-                            unset(mats, &raw mut key as *mut i8);
-                        }
-                    }
-                }
-                unset(edits, keys[i as usize]);
-            }
-            i += 1;
+    let p = plan();
+    let tag = (*room).tag;
+    let mut edits = PlanEdit::from_raw(edits);
+    for (key, slot) in [
+        (c"_floorMaterial", Some(c"floor")),
+        (c"_ceilingMaterial", Some(c"ceiling")),
+        (c"_wallMaterial", None),
+    ] {
+        if edits.view().field(key).is_null() {
+            continue;
         }
+        let choice = edits.view().text(key).to_owned();
+        if choice.as_c_str() != c"_mixed" {
+            if !choice.is_empty() && !catalog_install(p, catalog_material(p, native(&choice))) {
+                return false;
+            }
+            let painted = match slot {
+                Some(slot) => paint_surface(p, tag, slot, &choice),
+                None => paint_walls(p, room, index, &choice),
+            };
+            if !painted {
+                return false;
+            }
+        }
+        edits.unset(key);
     }
-    return true;
+    true
+}
+
+/// Paint the side of each wall that faces the room.
+unsafe fn paint_walls(p: *mut Json, room: *mut Room, index: i32, choice: &CStr) -> bool {
+    let faces = FaceView::from_raw(&raw const app.faces);
+    for edge in faces.stretches(elements((*room).edges, (*room).n)) {
+        let wall = PlanRef::from_raw(edge.wall);
+        if wall.is(c"kind", c"divider") || item_locked(edge.wall) {
+            continue;
+        }
+        let mut slot = [0i8; 128];
+        if !face_slot(
+            &raw mut app.faces,
+            edge.wall,
+            edge.left == index,
+            index,
+            slot.as_mut_ptr(),
+        ) {
+            return false;
+        }
+        let Some(key) = material_key(wall.id(), &buffer_text(&slot)) else {
+            return false;
+        };
+        set_material(&mut PlanEdit::from_raw(p).field(c"materials"), &key, choice);
+    }
+    true
+}
+
+/// Paint a floor or ceiling. An empty choice returns to the type's finish.
+unsafe fn paint_surface(p: *mut Json, tag: *mut Json, slot: &CStr, choice: &CStr) -> bool {
+    let Some(key) = material_key(PlanRef::from_raw(tag).id(), slot) else {
+        return false;
+    };
+    let mut choice = choice;
+    if choice.is_empty() {
+        let type_ = PlanRef::from_raw(tag).text(c"type").to_owned();
+        let profiles = RoomProfiles::from_raw(app.lib, p);
+        let edit = profiles.edits.field(&type_);
+        choice = if edit.field(slot).is_null() {
+            profiles.find(profiles.types, &type_).text(slot)
+        } else {
+            edit.text(slot)
+        };
+        let mut applied = PlanEdit::from_raw(ensure(tag, native(c"typeApplied"), OBJECT));
+        applied.set_text(
+            c"type",
+            if type_.is_empty() {
+                c"unspecified"
+            } else {
+                &type_
+            },
+        );
+        set_material(&mut applied, slot, choice);
+    }
+    set_material(&mut PlanEdit::from_raw(p).field(c"materials"), &key, choice);
+    true
 }
 
 unsafe fn room_dimensions_edit(
@@ -3897,7 +2942,7 @@ unsafe fn room_dimensions_edit(
             h,
         );
     }
-    let mut fields: [*mut i8; 4] = [
+    let fields: [*mut i8; 4] = [
         c"_rough".as_ptr().cast_mut(),
         c"_finished".as_ptr().cast_mut(),
         c"_ceilingElevation".as_ptr().cast_mut(),
@@ -3905,7 +2950,7 @@ unsafe fn room_dimensions_edit(
     ];
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
+        while (i < 4) {
             unset(temp, fields[i as usize]);
             i += 1;
         }
@@ -3949,7 +2994,7 @@ unsafe fn room_finish_edit(temp: *mut Json, tag: *mut Json) -> bool {
         ) as i32)
             != 0
     {
-        reset_type_moldings(temp);
+        reset_type_moldings(&mut PlanEdit::from_raw(temp));
     }
     if is(
         temp,
@@ -3991,7 +3036,7 @@ unsafe fn apply_room_label(t: *mut Json, temp: *mut Json) {
     let spec: *mut Json = get(temp, c"labelSpec".as_ptr().cast_mut());
     let old: *mut Json = get(t, c"labelSpec".as_ptr().cast_mut());
     if flag(temp, c"_labelPosition".as_ptr().cast_mut()) {
-        let mut keys: [*mut i8; 4] = [
+        let keys: [*mut i8; 4] = [
             c"x".as_ptr().cast_mut(),
             c"y".as_ptr().cast_mut(),
             c"angle".as_ptr().cast_mut(),
@@ -3999,7 +3044,7 @@ unsafe fn apply_room_label(t: *mut Json, temp: *mut Json) {
         ];
         {
             let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
+            while (i < 4) {
                 {
                     unset(spec, keys[i as usize]);
                     unset(old, keys[i as usize]);
@@ -4021,7 +3066,7 @@ unsafe fn apply_room_label(t: *mut Json, temp: *mut Json) {
             text(temp, c"type".as_ptr().cast_mut()),
         );
         let defaults: *mut Json = get(settings(plan()), c"roomLabels".as_ptr().cast_mut());
-        let mut parts: [*mut i8; 4] = [
+        let parts: [*mut i8; 4] = [
             c"name".as_ptr().cast_mut(),
             c"area".as_ptr().cast_mut(),
             c"dims".as_ptr().cast_mut(),
@@ -4029,7 +3074,7 @@ unsafe fn apply_room_label(t: *mut Json, temp: *mut Json) {
         ];
         {
             let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
+            while (i < 4) {
                 {
                     let key: *mut i8 = parts[i as usize];
                     let def: bool = (i == 3
@@ -4143,7 +3188,7 @@ unsafe extern "C" fn room_options(h: *mut c_void, edits: *mut Json, context: *mu
         unset(edits, c"_types".as_ptr().cast_mut());
         if (*o).model.is_null() {
             (*o).model = node(OBJECT);
-            let mut keys: [*mut i8; 6] = [
+            let keys: [*mut i8; 6] = [
                 c"settings".as_ptr().cast_mut(),
                 c"roomTypeEdits".as_ptr().cast_mut(),
                 c"roomTags".as_ptr().cast_mut(),
@@ -4153,7 +3198,7 @@ unsafe extern "C" fn room_options(h: *mut c_void, edits: *mut Json, context: *mu
             ];
             {
                 let mut i: i32 = 0;
-                while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
+                while (i < 6) {
                     if !get(plan(), keys[i as usize]).is_null() {
                         put(
                             (*o).model,
@@ -4197,7 +3242,7 @@ unsafe fn adopt_room_types(draft: *mut Json) {
     if draft.is_null() {
         return;
     }
-    let mut keys: [*mut i8; 4] = [
+    let keys: [*mut i8; 4] = [
         c"roomTypeEdits".as_ptr().cast_mut(),
         c"materials".as_ptr().cast_mut(),
         c"customMaterials".as_ptr().cast_mut(),
@@ -4205,7 +3250,7 @@ unsafe fn adopt_room_types(draft: *mut Json) {
     ];
     {
         let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
+        'cycle1: while (i < 4) {
             {
                 let key: *mut i8 = keys[i as usize];
                 let value: *mut Json = get(draft, key);
@@ -4236,7 +3281,7 @@ unsafe fn adopt_room_types(draft: *mut Json) {
                     && (is(src, c"id".as_ptr().cast_mut(), id(dst)) as i32) != 0
                     && json_stamp(0u64, dst) != json_stamp(0u64, src)
                 {
-                    let mut keys0: [*mut i8; 4] = [
+                    let keys0: [*mut i8; 4] = [
                         c"type".as_ptr().cast_mut(),
                         c"moldingList".as_ptr().cast_mut(),
                         c"moldings".as_ptr().cast_mut(),
@@ -4244,7 +3289,7 @@ unsafe fn adopt_room_types(draft: *mut Json) {
                     ];
                     {
                         let mut k: i32 = 0;
-                        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
+                        while (k < 4) {
                             {
                                 let key: *mut i8 = keys0[k as usize];
                                 if !get(src, key).is_null() {
@@ -4334,17 +3379,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0,
     ];
-    let mut length0: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < (*room).n {
-            length0 += dist(
-                *(*room).p.offset(i as isize),
-                *(*room).p.offset(((i + 1) % (*room).n) as isize),
-            );
-            i += 1;
-        }
-    }
+    let length0: f64 = ring_perimeter(elements((*room).p, (*room).n));
     format_area(&raw mut area as *mut i8, (*room).area, units(plan()));
     format_room_size(
         &raw mut size as *mut i8,
@@ -4398,7 +3433,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         (&raw mut fields as *mut Setting) as *mut c_void,
         size_of::<[Setting; 62]>(),
     );
-    let mut n: i32 = ((size_of::<[Setting; 62]>() / size_of::<Setting>()) as i32);
+    let mut n: i32 = 62;
     if is_platform(plan(), tag) {
         let mut d: Deck = if (visiting_specs() as i32) != 0 {
             walking_deck(plan(), tag, &raw mut app.faces, index)
@@ -4407,7 +3442,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         };
         n += platform_settings(
             (&raw mut combined as *mut Setting).offset(n as isize),
-            (((size_of::<[Setting; 94]>() / size_of::<Setting>()) as i32) - n),
+            (94 - n),
             &raw mut options.platform,
             defaults,
             &raw mut d,
@@ -4429,13 +3464,13 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
     if (inspect_settings(&raw mut ui) as i32) != 0 && (room_finish_edit(temp, tag) as i32) != 0 {
         adopt_room_types(options.model);
         let mut ok: bool = room_dimensions_edit(temp, tag, room, h);
-        let mut retain: [*mut i8; 2] = [
+        let retain: [*mut i8; 2] = [
             c"_retainFloor".as_ptr().cast_mut(),
             c"_retainCeiling".as_ptr().cast_mut(),
         ];
         {
             let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
+            while (i < 2) {
                 {
                     let group: i32 = if i != 0 { FRAME_CEILING } else { FRAME_FLOOR };
                     if !get(temp, retain[i as usize]).is_null()
@@ -4565,7 +3600,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
             ) as i32)
                 != 0
         {
-            reset_type_moldings(t);
+            reset_type_moldings(&mut PlanEdit::from_raw(t));
         }
         if (is(
             temp,
@@ -4667,14 +3702,14 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
 
 unsafe fn change_label_parts(dst: *mut Json, values: *mut Json) {
     let defaults: *mut Json = get(settings(plan()), c"roomLabels".as_ptr().cast_mut());
-    let mut keys: [*mut i8; 3] = [
+    let keys: [*mut i8; 3] = [
         c"name".as_ptr().cast_mut(),
         c"dims".as_ptr().cast_mut(),
         c"area".as_ptr().cast_mut(),
     ];
     {
         let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
+        'cycle1: while (i < 3) {
             {
                 let key: *mut i8 = keys[i as usize];
                 if get(values, key).is_null() {
@@ -4711,7 +3746,7 @@ unsafe fn copy_type(e: *mut Json, t: *mut Json) {
             id(t)
         },
     );
-    let mut keys: [*mut i8; 7] = [
+    let keys: [*mut i8; 7] = [
         c"label".as_ptr().cast_mut(),
         c"fn".as_ptr().cast_mut(),
         c"living".as_ptr().cast_mut(),
@@ -4722,17 +3757,17 @@ unsafe fn copy_type(e: *mut Json, t: *mut Json) {
     ];
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
+        while (i < 7) {
             if !get(t, keys[i as usize]).is_null() {
                 put(e, keys[i as usize], copy(get(t, keys[i as usize])));
             }
             i += 1;
         }
     }
-    let mut slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
+    let slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
+        while (i < 2) {
             {
                 let key: *mut i8 = slots[i as usize];
                 put(
@@ -4797,10 +3832,10 @@ unsafe fn edit_room_types(
     {
         return false;
     }
-    let mut slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
+    let slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
+        while (i < 2) {
             {
                 let name: *mut i8 = text(changes, slots[i as usize]);
                 if (*name as i32) != 0 && !catalog_install(p, catalog_material(p, name)) {
@@ -4875,8 +3910,8 @@ unsafe fn edit_room_types(
                                     }
                                 }
                                 unset(tag, c"type".as_ptr().cast_mut());
-                                reset_type_moldings(tag);
-                                sync_type(p, tag, c"unspecified".as_ptr().cast_mut());
+                                reset_type_moldings(&mut PlanEdit::from_raw(tag));
+                                sync_type(p, tag, c"unspecified");
                             }
                             k += 1;
                         }
@@ -4950,14 +3985,14 @@ unsafe fn edit_room_types(
                         unset(e, c"living".as_ptr().cast_mut());
                         unset(e, c"conditioned".as_ptr().cast_mut());
                     }
-                    let mut keys: [*mut i8; 3] = [
+                    let keys: [*mut i8; 3] = [
                         c"living".as_ptr().cast_mut(),
                         c"conditioned".as_ptr().cast_mut(),
                         c"moldings".as_ptr().cast_mut(),
                     ];
                     {
                         let mut i: i32 = 0;
-                        while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
+                        while (i < 3) {
                             if !get(changes, keys[i as usize]).is_null() {
                                 put(e, keys[i as usize], copy(get(changes, keys[i as usize])));
                             }
@@ -4966,7 +4001,7 @@ unsafe fn edit_room_types(
                     }
                     {
                         let mut i: i32 = 0;
-                        while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
+                        while (i < 2) {
                             {
                                 let slot: *mut i8 = slots[i as usize];
                                 if !get(changes, slot).is_null() {
@@ -5051,7 +4086,7 @@ unsafe fn edit_room_types(
                                 || ((fixed as i32) != 0
                                     && (*text(tag, c"type".as_ptr().cast_mut())) == 0)
                             {
-                                sync_type(p, tag, key);
+                                sync_type(p, tag, CStr::from_ptr(key));
                             }
                         }
                         k += 1;
@@ -5091,10 +4126,10 @@ unsafe fn type_form(t: *mut Json) -> *mut Json {
             c"interior".as_ptr().cast_mut(),
         );
     }
-    let mut slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
+    let slots: [*mut i8; 2] = [c"floor".as_ptr().cast_mut(), c"ceiling".as_ptr().cast_mut()];
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
+        while (i < 2) {
             if (*text(form, slots[i as usize])) == 0 {
                 setstr(form, slots[i as usize], c"".as_ptr().cast_mut());
             }
@@ -5121,14 +4156,14 @@ unsafe fn type_form(t: *mut Json) -> *mut Json {
     );
     let parts: *mut Json = ensure(form, c"labelParts".as_ptr().cast_mut(), OBJECT);
     let labels: *mut Json = get(settings(plan()), c"roomLabels".as_ptr().cast_mut());
-    let mut keys: [*mut i8; 3] = [
+    let keys: [*mut i8; 3] = [
         c"name".as_ptr().cast_mut(),
         c"dims".as_ptr().cast_mut(),
         c"area".as_ptr().cast_mut(),
     ];
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
+        while (i < 3) {
             if get(parts, keys[i as usize]).is_null() {
                 setbool(
                     parts,
@@ -5142,20 +4177,10 @@ unsafe fn type_form(t: *mut Json) -> *mut Json {
     return form;
 }
 
-static mut type_help: [u16; 222] = [
-    65u16, 32, 114, 111, 111, 109, 32, 116, 121, 112, 101, 32, 115, 101, 116, 115, 32, 116, 104,
-    101, 32, 102, 117, 110, 99, 116, 105, 111, 110, 44, 32, 97, 114, 101, 97, 32, 99, 97, 108, 99,
-    117, 108, 97, 116, 105, 111, 110, 115, 44, 32, 109, 111, 108, 100, 105, 110, 103, 115, 44, 32,
-    112, 108, 97, 110, 32, 102, 105, 108, 108, 44, 32, 108, 97, 98, 101, 108, 115, 32, 97, 110,
-    100, 32, 102, 105, 110, 105, 115, 104, 101, 115, 32, 102, 111, 114, 32, 114, 111, 111, 109,
-    115, 32, 111, 102, 32, 116, 104, 97, 116, 32, 116, 121, 112, 101, 46, 32, 82, 111, 111, 109,
-    115, 32, 116, 104, 97, 116, 32, 117, 115, 101, 32, 116, 104, 101, 32, 100, 101, 102, 97, 117,
-    108, 116, 32, 102, 105, 110, 105, 115, 104, 32, 102, 111, 108, 108, 111, 119, 32, 99, 104, 97,
-    110, 103, 101, 115, 32, 104, 101, 114, 101, 46, 32, 70, 105, 110, 105, 115, 104, 101, 115, 32,
-    112, 97, 105, 110, 116, 101, 100, 32, 111, 110, 32, 105, 110, 100, 105, 118, 105, 100, 117, 97,
-    108, 32, 114, 111, 111, 109, 115, 32, 115, 116, 97, 121, 32, 105, 110, 32, 112, 108, 97, 99,
-    101, 46, 0,
-];
+static TYPE_HELP: [u16; 222] = utf16(
+    "A room type sets the function, area calculations, moldings, plan fill, labels and finishes for rooms of that type. Rooms that use the default finish follow changes here. Finishes painted on individual rooms stay in place.",
+);
+
 unsafe fn type_fields(
     owner: *mut c_void,
     model: *mut Json,
@@ -5200,8 +4225,7 @@ unsafe fn type_fields(
     let end: i32 = (if (rename_only as i32) != 0 {
         1
     } else {
-        (((size_of::<[Setting; 14]>() / size_of::<Setting>()) as i32)
-            - ((t.is_null() || (duplicate as i32) != 0) as i32))
+        (14 - ((t.is_null() || (duplicate as i32) != 0) as i32))
     });
     let mixed: *mut Json = (if (many as i32) != 0 {
         node(OBJECT)
@@ -5249,7 +4273,7 @@ unsafe fn type_fields(
         initial_page: null_mut::<u16>(),
         defaults: form,
         mixed: mixed,
-        help: &raw mut type_help as *mut u16,
+        help: TYPE_HELP.as_ptr().cast_mut(),
         ..Default::default()
     };
     let mut ok: bool = inspect_settings(&raw mut ui);
@@ -5353,7 +4377,7 @@ unsafe fn type_table(list: *mut c_void) {
         list,
         &raw mut columns as *mut *mut u16,
         &raw mut widths as *mut i32,
-        ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32),
+        5,
     );
 }
 
@@ -5389,7 +4413,7 @@ unsafe fn update_type_list(h: *mut c_void, d: *mut RoomTypePanel) {
     let mut msg: [u16; 128] = [0; 128];
     swprintf(
         &raw mut msg as *mut u16,
-        (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
+        (128 as usize),
         wide_ptr!("%d of %d room types selected"),
         n,
         count((*d).types),
@@ -5420,7 +4444,7 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
                 let mut fn_: [u16; 256] = [0; 256];
                 wide(
                     &raw mut name as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                    1024,
                     text(t, c"label".as_ptr().cast_mut()),
                 );
                 let mut value: [i8; 512] = [0; 512];
@@ -5462,11 +4486,7 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
                         })
                     },
                 ];
-                let row: i32 = report_row(
-                    list,
-                    &raw mut cells as *mut *mut u16,
-                    ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32),
-                );
+                let row: i32 = report_row(list, &raw mut cells as *mut *mut u16, 5);
                 let pick: bool = ((if (added as i32) != 0 {
                     (find_id(old, id(t)).is_null() as i32)
                 } else {
@@ -5553,7 +4573,8 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut RoomTypePanel);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 13] = [
+        // The layout code only reads this table.
+        static ANCHORS: [DialogAnchor; 13] = [
             DialogAnchor {
                 id: 10,
                 flags: GROW_X | GROW_Y,
@@ -5613,12 +4634,7 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        init_dialog_layout(
-            h,
-            &raw mut (*d).layout,
-            &raw mut anchors as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 13]>() / size_of::<DialogAnchor>()) as i32),
-        );
+        init_dialog_layout(h, &raw mut (*d).layout, ANCHORS.as_ptr().cast_mut(), 13);
         let list: *mut c_void = GetDlgItem(h, 10);
         ShowWindow(GetDlgItem(h, 20), if (*d).model != plan() { 5 } else { 0 });
         (SendMessageW(
@@ -5644,7 +4660,7 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
     if msg == 273u32 && (((wp & 65535u64) as u16) as i32) == 9 {
         native_prompt(
             h,
-            &raw mut type_help as *mut u16,
+            TYPE_HELP.as_ptr().cast_mut(),
             wide_ptr!("Help for Room Type Defaults"),
             (0 | 64) as u32,
         );
@@ -5775,7 +4791,7 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         let mut confirm: [u16; 256] = [0; 256];
         swprintf(
             &raw mut confirm as *mut u16,
-            (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
+            (256 as usize),
             wide_ptr!(
                 "Remove the selected room types from this plan? %d rooms will become Unspecified."
             ),
@@ -5898,7 +4914,7 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
             let rows: *mut Json = node(ARRAY);
             {
                 let mut i: i32 = 0;
-                while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
+                while (i < 6) {
                     list_row(rows, action_name(FLAT_CEILING + i), c"".as_ptr().cast_mut());
                     i += 1;
                 }
@@ -5920,48 +4936,28 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
             }
             cmd = FLAT_CEILING + n;
         }
-        let mut n: i32 = 0;
-        let tags: *mut *mut Json = (resize(
-            null_mut::<c_void>(),
-            ((selection_count() as usize) * size_of::<*mut Json>()),
-        ) as *mut *mut Json);
-        {
-            let mut i: i32 = 0;
-            while i < selection_count() {
-                {
-                    let k: i32 = room_index(selected_at(i));
-                    if k >= 0
-                        && (ceiling_editable(selected_at(i)) as i32) != 0
-                        && (set_room_ceiling(
-                            &raw mut app.faces,
-                            k,
-                            CEILING_TYPES[(cmd - FLAT_CEILING) as usize],
-                            0.0f64,
-                        ) as i32)
-                            != 0
-                    {
-                        (*tags.offset({
-                            let old = n;
-                            n += 1;
-                            old
-                        } as isize)) = (*app.faces.room.offset(k as isize)).tag;
-                    }
-                }
-                i += 1;
+        let mut tags: Vec<*mut Json> = Vec::new();
+        for i in 0..selection_count() {
+            let k = room_index(selected_at(i));
+            if k >= 0
+                && ceiling_editable(selected_at(i))
+                && set_room_ceiling(
+                    &raw mut app.faces,
+                    k,
+                    native(CEILING_TYPES[(cmd - FLAT_CEILING) as usize]),
+                    0.0,
+                )
+            {
+                tags.push((*app.faces.room.add(k as usize)).tag);
             }
         }
-        if n != 0 {
-            select_one(*tags.offset(0isize));
-            {
-                let mut i: i32 = 1;
-                while i < n {
-                    toggle_selection(*tags.offset(i as isize));
-                    i += 1;
-                }
+        if let [first, rest @ ..] = tags.as_slice() {
+            select_one(*first);
+            for &tag in rest {
+                toggle_selection(tag);
             }
             changed(true);
         }
-        free(tags as *mut c_void);
         return true;
     }
     return false;
@@ -6024,4 +5020,325 @@ pub unsafe extern "C" fn place_ceiling_plane(at0: V) -> bool {
     select_one(o);
     changed(true);
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plan(*mut Json);
+
+    impl Plan {
+        fn new(source: &str) -> Self {
+            let root = unsafe { parse(source.as_ptr().cast_mut().cast(), source.len()) };
+            assert!(!root.is_null());
+            Self(root)
+        }
+
+        fn view(&self) -> PlanRef<'_> {
+            unsafe { PlanRef::from_raw(self.0) }
+        }
+
+        fn edit(&mut self) -> PlanEdit<'_> {
+            unsafe { PlanEdit::from_raw(self.0) }
+        }
+    }
+
+    impl Drop for Plan {
+        fn drop(&mut self) {
+            unsafe { crate::drop(self.0) }
+        }
+    }
+
+    fn room(ring: &mut [V], edges: &mut [i32]) -> Room {
+        assert_eq!(ring.len(), edges.len());
+        Room {
+            p: ring.as_mut_ptr(),
+            label: v(60.0, 48.0),
+            n: ring.len() as i32,
+            area: 120.0 * 96.0,
+            tag: null_mut(),
+            edges: edges.as_mut_ptr(),
+            standard_area: 0.0,
+            bounds: ring_bounds(ring),
+        }
+    }
+
+    fn near(a: V, b: V) -> bool {
+        dist(a, b) < 1e-9
+    }
+
+    fn rectangle() -> Vec<V> {
+        vec![v(0.0, 0.0), v(120.0, 0.0), v(120.0, 96.0), v(0.0, 96.0)]
+    }
+
+    #[test]
+    fn measures_rooms_along_the_longest_wall() {
+        assert!(near(ring_dimensions(&rectangle()), v(120.0, 96.0)));
+        let turned: Vec<V> = rectangle().iter().map(|&p| rotate(p, 0.3)).collect();
+        assert!(near(ring_dimensions(&turned), v(120.0, 96.0)));
+        // The measurement reads across first, even when the long wall is upright.
+        let upright: Vec<V> = rectangle().iter().map(|p| v(p.y, p.x)).collect();
+        assert!(near(ring_dimensions(&upright), v(96.0, 120.0)));
+        assert_eq!(ring_perimeter(&rectangle()), 432.0);
+        assert!(near(ring_dimensions(&[]), v(0.0, 0.0)));
+        assert!(!ring_bounds(&[]).valid);
+        assert_eq!(ring_perimeter(&[]), 0.0);
+    }
+
+    #[test]
+    fn exported_measurements_accept_missing_arrays() {
+        let mut empty = Room {
+            p: null_mut(),
+            edges: null_mut(),
+            ..room(&mut rectangle(), &mut [0, 2, 4, 6])
+        };
+        unsafe {
+            assert!(near(room_dimensions(&mut empty), v(0.0, 0.0)));
+            assert!(!room_bounds(&mut empty).valid);
+            assert_eq!(room_wall_height(null_mut(), -1, 96.0), 96.0);
+            assert_eq!(ceiling_base(null_mut(), -1, 96.0), 96.0);
+        }
+    }
+
+    #[test]
+    fn wall_heights_skip_dividers_and_bad_edges() {
+        let walls = Plan::new(
+            r#"[{"a":{"x":0,"y":0},"b":{"x":120,"y":0},"height":108,"heightB":96},
+                {"kind":"divider","a":{"x":120,"y":0},"b":{"x":120,"y":96},"height":1},
+                {"kind":"railing","a":{"x":120,"y":96},"b":{"x":0,"y":96},"height":36},
+                {"a":{"x":0,"y":96},"b":{"x":0,"y":0},"height":102}]"#,
+        );
+        let mut ring = rectangle();
+        // The last index is outside the graph and must be ignored.
+        let mut boundary = [0, 3, 4, 900];
+        let mut edges: Vec<Stretch> = (0..4)
+            .map(|i| Stretch {
+                a: ring[i],
+                b: ring[(i + 1) % 4],
+                wall: unsafe { at(walls.0, i as i32) },
+                left: 0,
+                right: -1,
+            })
+            .collect();
+        let mut rooms = [room(&mut ring, &mut boundary)];
+        let mut faces = Faces {
+            room: rooms.as_mut_ptr(),
+            n: 1,
+            edge: edges.as_mut_ptr(),
+            edges: 4,
+            ..Default::default()
+        };
+        unsafe {
+            assert_eq!(room_wall_height(&mut faces, 0, 50.0), 108.0);
+            (*faces.room).edges.add(3).write(6);
+            assert_eq!(room_wall_height(&mut faces, 0, 50.0), 102.0);
+            assert_eq!(ceiling_base(&mut faces, 0, 50.0), 102.0);
+            assert_eq!(room_wall_height(&mut faces, 1, 50.0), 50.0);
+        }
+        let tag = Plan::new(r#"{"ceiling":{"height":90}}"#);
+        unsafe {
+            (*faces.room).tag = tag.0;
+            assert_eq!(ceiling_base(&mut faces, 0, 50.0), 90.0);
+        }
+    }
+
+    #[test]
+    fn raised_rakes_clear_the_ceiling() {
+        let rake = |a, b, lo, hi, target| {
+            let mut plate = Plate {
+                wall: null_mut(),
+                a,
+                b,
+            };
+            raise_rake(&mut plate, 100.0, lo, hi, target);
+            (plate.a, plate.b)
+        };
+        assert_eq!(rake(96.0, 144.0, 50.0, 100.0, 110.0), (96.0, 144.0));
+        assert_eq!(rake(96.0, 144.0, 50.0, 100.0, 132.0), (120.0, 144.0));
+        assert_eq!(rake(144.0, 96.0, 0.0, 50.0, 132.0), (144.0, 120.0));
+        assert_eq!(rake(96.0, 144.0, 0.0, 100.0, 150.0), (150.0, 150.0));
+    }
+
+    #[test]
+    fn choices_match_whole_names() {
+        assert!(room_choice(c"flat|tray", c"flat"));
+        assert!(room_choice(c"flat|tray", c"tray"));
+        for name in [c"", c"tra", c"trays", c"flat|tray"] {
+            assert!(!room_choice(c"flat|tray", name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn evidence_uses_whole_words_and_stays_in_its_buffer() {
+        let mut words = Vec::new();
+        evidence_words(&mut words, 8192, c"  Bath-Tub, 60\"");
+        evidence_words(&mut words, 8192, c"");
+        evidence_words(&mut words, 8192, c"Caf\xc3\xa9");
+        assert_eq!(words, b"bath tub 60 caf ");
+        assert!(has_words(&words, c"shower|bath tub"));
+        assert!(has_words(&words, c"caf"));
+        for phrase in [c"", c"bat", c"ub", c"tub 6", c"tub bath"] {
+            assert!(!has_words(&words, phrase), "{phrase:?}");
+        }
+        assert!(!has_words(b"", c"tub"));
+        let mut small = Vec::new();
+        evidence_words(&mut small, 8, c"abcdefghij");
+        assert_eq!(small, b"abcdef ");
+        evidence_words(&mut small, 8, c"k");
+        assert_eq!(small, b"abcdef ");
+    }
+
+    #[test]
+    fn captions_split_into_at_most_ten_visible_lines() {
+        let split = |s: &CStr| {
+            let mut text = [1i8; 64];
+            copy_label(&mut text, s);
+            let (starts, n) = split_caption(&mut text);
+            starts[..n]
+                .iter()
+                .map(|&i| buffer_text(&text[i..]).into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(split(c"Great\r\n \t\n\n Room"), ["Great", " Room"]);
+        assert!(split(c"").is_empty());
+        assert!(split(c"\n\r").is_empty());
+        assert_eq!(split(c"0\n1\n2\n3\n4\n5\n6\n7\n8\n9\na\nb").len(), 10);
+    }
+
+    #[test]
+    fn labels_and_material_keys_keep_their_limits() {
+        let mut out = [1i8; 4];
+        copy_label(&mut out, c"Kitchen");
+        assert_eq!(buffer_text(&out).as_c_str(), c"Kit");
+        copy_label(&mut [], c"Kitchen");
+        assert_eq!(joined(&[c"ab", c"cd"], 4).as_c_str(), c"abc");
+        assert_eq!(
+            material_key(c"r1", c"floor").unwrap().as_c_str(),
+            c"r1:floor"
+        );
+        let owner = |n| CString::new(vec![b'r'; n]).unwrap();
+        assert_eq!(
+            material_key(&owner(761), c"floor").unwrap().count_bytes(),
+            767
+        );
+        assert!(material_key(&owner(762), c"floor").is_none());
+        assert_eq!(
+            size_label(v(150.0, 125.6), FEET).as_c_str(),
+            c"12'-6\" x 10'-6\""
+        );
+    }
+
+    #[test]
+    fn room_types_follow_plan_edits_and_room_choices() {
+        let library = Plan::new(
+            r#"{"rooms":[{"id":"unspecified","label":"Room","living":true},
+                {"id":"bath","label":"Bath","fn":"interior","living":true},
+                {"id":"shop","label":"Shop","fn":"garage","living":false}]}"#,
+        );
+        let plan = Plan::new(
+            r#"{"roomTypeEdits":{"spa":{"from":"bath","label":"Spa"},
+                "bath":{"living":false},"void":{"fn":"open-below"}}}"#,
+        );
+        let tags = Plan::new(
+            r#"[{"type":"spa"},{"type":"bath"},{"type":"bath","livingArea":true},
+                {"type":"shop","name":"Den"},{"type":"deck"},{"type":"void"},{}]"#,
+        );
+        let types = library.view().field(c"rooms");
+        let profiles = RoomProfiles {
+            types,
+            functions: types,
+            edits: plan.view().field(c"roomTypeEdits"),
+        };
+        for (i, (name, kind, living, conditioned)) in [
+            (c"Spa", c"interior", true, true),
+            (c"Bath", c"interior", false, true),
+            (c"Bath", c"interior", true, true),
+            (c"Den", c"garage", false, false),
+            (c"Room", c"exterior", false, false),
+            (c"Room", c"open-below", false, true),
+            (c"Room", c"interior", true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = tags.view().at(i as i32);
+            assert_eq!(profiles.room_name(tag), name, "name {i}");
+            assert_eq!(profiles.kind(tag), kind, "kind {i}");
+            assert_eq!(profiles.counts(tag, false), living, "living {i}");
+            assert_eq!(profiles.counts(tag, true), conditioned, "conditioned {i}");
+        }
+    }
+
+    #[test]
+    fn room_options_are_repaired_in_place() {
+        let mut tag = Plan::new(
+            r#"{"floorOffset":-500,"roofOver":1,"labelOptions":{"show":"no"},
+                "labelSpec":{"absolute":true,"x":5,"size":900,"angle":"up"},
+                "ceiling":{"type":"dome","direction":"z","traySides":"sloped",
+                    "height":10,"pitch":30,"flip":true,"trayCrown":0}}"#,
+        );
+        clean_room_options(&mut tag.edit());
+        let tag = tag.view();
+        assert!(tag.field(c"floorOffset").is_null());
+        assert_eq!(tag.field(c"structure").num(c"floorOffset"), -120.0);
+        assert!(tag.field(c"roofOver").is_null());
+        assert!(tag.field(c"labelOptions").is_null());
+        let label = tag.field(c"labelSpec");
+        assert!(label.field(c"absolute").is_null() && label.field(c"angle").is_null());
+        assert_eq!((label.num(c"x"), label.num(c"size")), (5.0, 120.0));
+        let ceiling = tag.field(c"ceiling");
+        assert_eq!(ceiling.text(c"type"), c"flat");
+        assert!(ceiling.field(c"direction").is_null());
+        assert_eq!(ceiling.text(c"traySides"), c"sloped");
+        assert_eq!(
+            (ceiling.num(c"height"), ceiling.num(c"pitch")),
+            (24.0, 24.0)
+        );
+        assert!(ceiling.flag(c"flip") && ceiling.field(c"trayCrown").is_null());
+    }
+
+    #[test]
+    fn ceiling_planes_need_a_floor_a_line_and_a_direction() {
+        let mut plan = Plan::new(
+            r#"{"levels":[{"id":"L1"}],"ceilingPlanes":[
+                {"id":"lost","levelId":"L9","a":{"x":0,"y":0},"b":{"x":9,"y":0},"up":{"x":0,"y":1}},
+                {"id":"ok","levelId":"L1","a":{"x":0,"y":0},"b":{"x":100,"y":0},
+                    "up":{"x":0,"y":5},"depth":60,"height":5000},
+                {"id":"flat","levelId":"L1","a":{"x":0,"y":0},"b":{"x":100,"y":0},"up":{"x":0,"y":0}},
+                {"id":"short","levelId":"L1","a":{"x":0,"y":0},"b":{"x":0.5,"y":0},"up":{"x":0,"y":1}}]}"#,
+        );
+        normalize_ceiling_planes(&mut plan.edit());
+        let planes = plan.view().field(c"ceilingPlanes");
+        assert_eq!(planes.count(), 2);
+        let first = planes.at(0);
+        assert_eq!(first.id(), c"ok");
+        assert_eq!((first.num(c"height"), first.num(c"pitch")), (1200.0, 4.0));
+        let expected = [v(0.0, 0.0), v(100.0, 0.0), v(100.0, 60.0), v(0.0, 60.0)];
+        let mut corners = [V::default(); 4];
+        unsafe {
+            ceiling_corners(
+                at(get(plan.0, native(c"ceilingPlanes")), 0),
+                corners.as_mut_ptr(),
+            )
+        };
+        assert!(corners.iter().zip(expected).all(|(&p, q)| near(p, q)));
+        assert!(near(planes.at(1).point(c"up"), v(0.0, 1.0)));
+    }
+
+    #[test]
+    fn room_lists_sort_by_order_then_label() {
+        let mut types = Plan::new(
+            r#"[{"label":"zoo"},{"label":"Attic"},{"label":"Den","order":9},{"label":"bath","order":500}]"#,
+        );
+        types.edit().sort_rows(compare_types);
+        let labels: Vec<_> = types.view().children().map(|t| t.text(c"label")).collect();
+        assert_eq!(labels, [c"Den", c"Attic", c"bath", c"zoo"]);
+        let mut rows = Plan::new(
+            r#"[{"name":"b","standard":5},{"name":"A","standard":5},{"name":"c","standard":8}]"#,
+        );
+        rows.edit().sort_rows(by_area);
+        let names: Vec<_> = rows.view().children().map(|t| t.text(c"name")).collect();
+        assert_eq!(names, [c"c", c"A", c"b"]);
+    }
 }

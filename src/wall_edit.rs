@@ -247,30 +247,6 @@ fn spaced_centers(first: f64, last: f64, thickness: f64, run: &[Spaced]) -> Vec<
     moved
 }
 
-/// The probe order of the Windows CRT `bsearch`, which picks the match among
-/// equal keys. `compare` orders the key against an item.
-fn crt_search<T>(items: &[T], compare: impl Fn(&T) -> Ordering) -> Option<&T> {
-    let mut lo = 0;
-    let mut num = items.len();
-    while num != 0 {
-        let half = num / 2;
-        if half == 0 {
-            return compare(&items[lo]).is_eq().then(|| &items[lo]);
-        }
-        let below = if num & 1 != 0 { half } else { half - 1 };
-        let mid = lo + below;
-        match compare(&items[mid]) {
-            Ordering::Equal => return Some(&items[mid]),
-            Ordering::Less => num = below,
-            Ordering::Greater => {
-                lo = mid + 1;
-                num = half;
-            }
-        }
-    }
-    None
-}
-
 impl WallEdit {
     /// Build the search tree and the id order over `segments`.
     fn build(&mut self) {
@@ -1028,7 +1004,8 @@ unsafe fn carry_room_tags(edit: &WallEdit, changes: &[Vec<RoomBoundary>]) {
             let Some(boundary) = room_boundary(edit, &after, k, false) else {
                 continue;
             };
-            if let Some(found) = crt_search(items, |item| boundary_order(&boundary, item)) {
+            if let Some(index) = crt_search(items, |item| boundary_order(&boundary, item)) {
+                let found = &items[index];
                 if found.tag != room.tag && after.room_at(room.label) == Some(k) {
                     setpt(found.tag, key(c"at"), room.label);
                 }
@@ -1913,14 +1890,17 @@ mod tests {
     fn search_probes_like_the_crt() {
         let odd = [1, 3, 5, 7, 9, 11];
         for key in odd {
-            assert_eq!(crt_search(&odd, |item| key.cmp(item)), Some(&key));
+            assert_eq!(
+                crt_search(&odd, |item| key.cmp(item)).map(|i| odd[i]),
+                Some(key)
+            );
         }
         assert_eq!(crt_search(&odd, |item| 4.cmp(item)), None);
         assert_eq!(crt_search(&[] as &[i32], |item| 4.cmp(item)), None);
         let same = [(1, 'a'), (1, 'b'), (1, 'c'), (1, 'd')];
-        assert_eq!(crt_search(&same, |item| 1.cmp(&item.0)), Some(&(1, 'b')));
+        assert_eq!(crt_search(&same, |item| 1.cmp(&item.0)), Some(1));
         assert_eq!(
-            crt_search(&same[..3], |item| 1.cmp(&item.0)),
+            crt_search(&same[..3], |item| 1.cmp(&item.0)).map(|i| &same[i]),
             Some(&(1, 'b'))
         );
     }

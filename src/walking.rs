@@ -1,161 +1,165 @@
 use crate::*;
-const MAX_BARRIERS: i32 = 262144;
-const MAX_WALK_POINTS: i32 = 524288;
-const LEAF_SIZE: i32 = 12;
-#[repr(C)]
+const MAX_BARRIERS: usize = 262144;
+const MAX_WALK_POINTS: usize = 524288;
+const LEAF_SIZE: usize = 12;
+
 #[derive(Copy, Clone)]
 struct Barrier {
-    pub a: V,
-    pub b: V,
-    pub half: f64,
-    pub low: f64,
-    pub high: f64,
+    a: V,
+    b: V,
+    half: f64,
+    low: f64,
+    high: f64,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
 struct Branch {
-    pub lo: V,
-    pub hi: V,
-    pub left: i32,
-    pub right: i32,
-    pub first: i32,
-    pub n: i32,
+    lo: V,
+    hi: V,
+    first: usize,
+    n: usize,
+    children: Option<(usize, usize)>,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
 struct SurfacePatch {
-    pub box_: Bounds,
-    pub first: i32,
-    pub n: i32,
-    pub origin: V,
-    pub slope: V,
-    pub z: f64,
-    pub deck: bool,
+    bounds: Bounds,
+    range: std::ops::Range<usize>,
+    origin: V,
+    slope: V,
+    z: f64,
+    deck: bool,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+/// Opaque handle. Only the plan and terrain belong to the caller.
+#[derive(Default)]
 pub struct WalkWorld {
-    pub p: *mut Json,
-    pub site: *mut WalkSite,
-    blocks: *mut Barrier,
-    pub n: i32,
-    pub capacity: i32,
-    tree: *mut Branch,
-    pub nodes: i32,
-    surfaces: *mut SurfacePatch,
-    pub patches: i32,
-    pub patch_capacity: i32,
-    pub points: *mut V,
-    pub vertices: i32,
-    pub point_capacity: i32,
-    pub limited: bool,
-}
-unsafe fn block(w: *mut WalkWorld, a: V, b: V, thick: f64, low: f64, high: f64) {
-    if (!(high > low + 0.0001f64)
-        || thick < 0.0f64
-        || !(fpclassify(
-            2,
-            1,
-            -1i32,
-            -2i32,
-            0,
-            (a.x + a.y + b.x + b.y + thick + low + high) as f64,
-        ) <= 0))
-    {
-        return;
-    }
-    if (*w).n == MAX_BARRIERS {
-        (*w).limited = true;
-        return;
-    }
-    if (*w).n == (*w).capacity {
-        (*w).capacity = if (*w).capacity != 0 {
-            ((*w).capacity * 2)
-        } else {
-            64
-        };
-        (*w).blocks = (resize(
-            (*w).blocks as *mut c_void,
-            (size_of::<Barrier>() * ((*w).capacity as usize)),
-        ) as *mut Barrier);
-    }
-    (*(*w).blocks.offset({
-        let old = (*w).n;
-        (*w).n += 1;
-        old
-    } as isize)) = Barrier {
-        a: a,
-        b: b,
-        half: thick * 0.5f64,
-        low: low,
-        high: high,
-    };
+    p: *mut Json,
+    site: *mut WalkSite,
+    blocks: Vec<Barrier>,
+    tree: Vec<Branch>,
+    surfaces: Vec<SurfacePatch>,
+    points: Vec<V>,
+    limited: bool,
 }
 
-unsafe extern "C" fn horizontal_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let p: *mut Barrier = a as *mut Barrier;
-    let q: *mut Barrier = b as *mut Barrier;
-    let x: f64 = (*p).a.x + (*p).b.x;
-    let y: f64 = (*q).a.x + (*q).b.x;
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-unsafe extern "C" fn vertical_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let p: *mut Barrier = a as *mut Barrier;
-    let q: *mut Barrier = b as *mut Barrier;
-    let x: f64 = (*p).a.y + (*p).b.y;
-    let y: f64 = (*q).a.y + (*q).b.y;
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-unsafe fn partition_blocks(w: *mut WalkWorld, first: i32, n: i32) -> i32 {
-    let slot: i32 = {
-        let old = (*w).nodes;
-        (*w).nodes += 1;
-        old
-    };
-    let b: *mut Branch = (*w).tree.offset(slot as isize);
-    let mut a: V = v(f64::INFINITY, f64::INFINITY);
-    let mut z: V = v(-(1e+300f64 as f32) as f64, -(1e+300f64 as f32) as f64);
-    {
-        let mut i: i32 = first;
-        while i < first + n {
-            {
-                let r: Barrier = *(*w).blocks.offset(i as isize);
-                a.x = fmin(a.x, fmin(r.a.x, r.b.x) - r.half);
-                a.y = fmin(a.y, fmin(r.a.y, r.b.y) - r.half);
-                z.x = fmax(z.x, fmax(r.a.x, r.b.x) + r.half);
-                z.y = fmax(z.y, fmax(r.a.y, r.b.y) + r.half);
-            }
-            i += 1;
+impl WalkWorld {
+    fn block(&mut self, a: V, b: V, thick: f64, low: f64, high: f64) {
+        if high <= low + 0.0001
+            || thick < 0.
+            || !(a.x + a.y + b.x + b.y + thick + low + high).is_finite()
+        {
+            return;
+        }
+        if self.blocks.len() >= MAX_BARRIERS {
+            self.limited = true;
+            return;
+        }
+        self.blocks.push(Barrier {
+            a,
+            b,
+            half: thick * 0.5,
+            low,
+            high,
+        });
+    }
+    fn index_barriers(&mut self) {
+        self.tree.clear();
+        if !self.blocks.is_empty() {
+            self.tree.reserve(4 * self.blocks.len() / LEAF_SIZE + 1);
+            partition_blocks(&mut self.tree, &mut self.blocks, 0);
         }
     }
-    (*b) = Branch {
-        lo: a,
-        hi: z,
-        first: first,
-        n: n,
-        ..Default::default()
-    };
-    if n > LEAF_SIZE {
-        qsort(
-            (*w).blocks.offset(first as isize) as *mut c_void,
-            n as usize,
-            size_of::<Barrier>(),
-            if z.x - a.x > z.y - a.y {
-                (horizontal_order as *mut c_void)
-            } else {
-                (vertical_order as *mut c_void)
-            },
-        );
-        (*b).left = partition_blocks(w, first, n / 2);
-        (*b).right = partition_blocks(w, first + n / 2, n - n / 2);
+    fn patch(&mut self, points: &[V], z: f64, origin: V, slope: V, deck: bool) {
+        if points.len() < 3 || !z.is_finite() {
+            return;
+        }
+        if points.len() > MAX_WALK_POINTS - self.points.len() {
+            self.limited = true;
+            return;
+        }
+        let mut bounds = Bounds::default();
+        for &point in points {
+            grow(&mut bounds, point);
+        }
+        let first = self.points.len();
+        self.points.extend_from_slice(points);
+        self.surfaces.push(SurfacePatch {
+            bounds,
+            range: first..self.points.len(),
+            origin,
+            slope,
+            z,
+            deck,
+        });
     }
-    return slot;
+    fn surface_at(&self, q: V, last: f64, deck: bool) -> f64 {
+        let mut best = f64::NEG_INFINITY;
+        let tol = if deck { 0.26 } else { 1e-5 };
+        for s in &self.surfaces {
+            let b = s.bounds;
+            if s.deck != deck
+                || q.x < b.lo.x - tol
+                || q.x > b.hi.x + tol
+                || q.y < b.lo.y - tol
+                || q.y > b.hi.y + tol
+            {
+                continue;
+            }
+            let points = &self.points[s.range.clone()];
+            if !contains(points, q)
+                && !points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .any(|(&a, &b)| dist(q, closest(q, a, b)) <= tol)
+            {
+                continue;
+            }
+            let z = s.z + dot(s.slope, sub(q, s.origin));
+            if (z - last).abs() < (best - last).abs() {
+                best = z;
+            }
+        }
+        best
+    }
+}
+
+fn partition_blocks(tree: &mut Vec<Branch>, items: &mut [Barrier], first: usize) -> usize {
+    let slot = tree.len();
+    let mut lo = v(f64::INFINITY, f64::INFINITY);
+    let mut hi = v(f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for r in items.iter() {
+        lo.x = lo.x.min(r.a.x.min(r.b.x) - r.half);
+        lo.y = lo.y.min(r.a.y.min(r.b.y) - r.half);
+        hi.x = hi.x.max(r.a.x.max(r.b.x) + r.half);
+        hi.y = hi.y.max(r.a.y.max(r.b.y) + r.half);
+    }
+    let n = items.len();
+    tree.push(Branch {
+        lo,
+        hi,
+        first,
+        n,
+        children: None,
+    });
+    if n > LEAF_SIZE {
+        let horizontal = hi.x - lo.x > hi.y - lo.y;
+        let center = |r: &Barrier| {
+            if horizontal {
+                r.a.x + r.b.x
+            } else {
+                r.a.y + r.b.y
+            }
+        };
+        crt_sort(items, |a, b| compare_measure(center(a), center(b)));
+        let (left, right) = items.split_at_mut(n / 2);
+        let l = partition_blocks(tree, left, first);
+        let r = partition_blocks(tree, right, first + n / 2);
+        tree[slot].children = Some((l, r));
+    }
+    slot
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn camera_crosses(from: V, to: V, a: V, b: V, clearance: f64) -> bool {
+pub extern "C" fn camera_crosses(from: V, to: V, a: V, b: V, clearance: f64) -> bool {
     let d: f64 = dist(to, closest(to, a, b));
     if d < clearance && d < dist(from, closest(from, a, b)) - 1e-06f64 {
         return true;
@@ -178,205 +182,63 @@ struct Sweep {
     pub radius: f64,
     pub moving: bool,
 }
-unsafe fn obstructed(w: *mut WalkWorld, k: i32, s: *mut Sweep) -> bool {
-    let b: *mut Branch = (*w).tree.offset(k as isize);
-    if (*b).hi.x < (*s).lo.x
-        || (*b).hi.y < (*s).lo.y
-        || (*b).lo.x > (*s).hi.x
-        || (*b).lo.y > (*s).hi.y
-    {
+fn hits_barrier(r: &Barrier, s: &Sweep) -> bool {
+    if r.high <= s.foot || r.low >= s.head {
         return false;
     }
-    if (*b).n > LEAF_SIZE {
-        return (obstructed(w, (*b).left, s) as i32) != 0
-            || (obstructed(w, (*b).right, s) as i32) != 0;
+    let clear = r.half + s.radius;
+    if s.moving {
+        camera_crosses(s.from, s.to, r.a, r.b, clear)
+    } else {
+        dist(s.to, closest(s.to, r.a, r.b)) < clear
     }
-    {
-        let mut j: i32 = (*b).first;
-        'cycle1: while j < (*b).first + (*b).n {
-            {
-                let r: *mut Barrier = (*w).blocks.offset(j as isize);
-                if (*r).high <= (*s).foot || (*r).low >= (*s).head {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let clear: f64 = (*r).half + (*s).radius;
-                if ((if ((*s).moving as i32) != 0 {
-                    (camera_crosses((*s).from, (*s).to, (*r).a, (*r).b, clear) as i32)
-                } else {
-                    ((dist((*s).to, closest((*s).to, (*r).a, (*r).b)) < clear) as i32)
-                }) != 0)
-                {
-                    return true;
-                }
-            }
-            j += 1;
-        }
-    }
-    return false;
 }
 
-unsafe fn blocked(
-    w: *mut WalkWorld,
-    from: V,
-    to: V,
-    low: f64,
-    high: f64,
-    radius: f64,
-    moving: bool,
-) -> bool {
-    if w.is_null() {
+fn obstructed(w: &WalkWorld, k: usize, s: &Sweep) -> bool {
+    let b = &w.tree[k];
+    if b.hi.x < s.lo.x || b.hi.y < s.lo.y || b.lo.x > s.hi.x || b.lo.y > s.hi.y {
         return false;
     }
-    if (*w).limited {
-        return true;
+    if let Some((left, right)) = b.children {
+        return obstructed(w, left, s) || obstructed(w, right, s);
     }
-    let mut test: Sweep = Sweep {
-        from: from,
-        to: to,
-        lo: v(fmin(from.x, to.x) - radius, fmin(from.y, to.y) - radius),
-        hi: v(fmax(from.x, to.x) + radius, fmax(from.y, to.y) + radius),
+    w.blocks[b.first..b.first + b.n]
+        .iter()
+        .any(|r| hits_barrier(r, s))
+}
+
+fn blocked(w: &WalkWorld, from: V, to: V, low: f64, high: f64, radius: f64, moving: bool) -> bool {
+    let sweep = Sweep {
+        from,
+        to,
+        lo: v(from.x.min(to.x) - radius, from.y.min(to.y) - radius),
+        hi: v(from.x.max(to.x) + radius, from.y.max(to.y) + radius),
         foot: low,
         head: high,
-        radius: radius,
-        moving: moving,
+        radius,
+        moving,
     };
-    return (*w).n != 0 && (obstructed(w, 0, &raw mut test) as i32) != 0;
+    w.limited || (!w.tree.is_empty() && obstructed(w, 0, &sweep))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn camera_bump(w: *mut WalkWorld, from: V, to: V, eye: f64) -> bool {
-    return blocked(
-        w,
-        from,
-        to,
-        eye - 6.000001f64,
-        eye + 6.000001f64,
-        6.0f64,
-        true,
-    );
+    w.as_ref()
+        .is_some_and(|world| blocked(world, from, to, eye - 6.000001, eye + 6.000001, 6.0, true))
 }
 
 unsafe fn patch(w: *mut WalkWorld, q: *mut V, n: i32, z: f64, origin: V, slope: V, deck: bool) {
-    if (n < 3 || !(fpclassify(2, 1, -1i32, -2i32, 0, z as f64) <= 0)) {
+    if n < 3 || q.is_null() {
         return;
     }
-    if n > MAX_WALK_POINTS - (*w).vertices {
-        (*w).limited = true;
-        return;
-    }
-    if (*w).patches == (*w).patch_capacity {
-        (*w).patch_capacity = if (*w).patch_capacity != 0 {
-            ((*w).patch_capacity * 2)
-        } else {
-            32
-        };
-        (*w).surfaces = (resize(
-            (*w).surfaces as *mut c_void,
-            (size_of::<SurfacePatch>() * ((*w).patch_capacity as usize)),
-        ) as *mut SurfacePatch);
-    }
-    if (*w).vertices + n > (*w).point_capacity {
-        let mut capacity: i32 = if (*w).point_capacity != 0 {
-            (*w).point_capacity
-        } else {
-            128
-        };
-        while capacity < (*w).vertices + n {
-            capacity *= 2;
-        }
-        (*w).points = (resize(
-            (*w).points as *mut c_void,
-            (size_of::<V>() * (capacity as usize)),
-        ) as *mut V);
-        (*w).point_capacity = capacity;
-    }
-    let f: *mut SurfacePatch = (*w).surfaces.offset({
-        let old = (*w).patches;
-        (*w).patches += 1;
-        old
-    } as isize);
-    (*f) = SurfacePatch {
-        first: (*w).vertices,
-        n: n,
-        origin: origin,
-        slope: slope,
-        z: z,
-        deck: deck,
-        ..Default::default()
-    };
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                include(&raw mut (*f).box_, *q.offset(i as isize));
-                (*(*w).points.offset({
-                    let old = (*w).vertices;
-                    (*w).vertices += 1;
-                    old
-                } as isize)) = *q.offset(i as isize);
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn surface_at(w: *mut WalkWorld, q: V, last: f64, deck: bool) -> f64 {
-    let mut best: f64 = -(1e+300f64 as f32) as f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*w).patches {
-            {
-                let s: *mut SurfacePatch = (*w).surfaces.offset(i as isize);
-                let tol: f64 = if (deck as i32) != 0 {
-                    0.26f64
-                } else {
-                    1e-05f64
-                };
-                if (((*s).deck as i32) != (deck as i32)
-                    || q.x < (*s).box_.lo.x - tol
-                    || q.x > (*s).box_.hi.x + tol
-                    || q.y < (*s).box_.lo.y - tol
-                    || q.y > (*s).box_.hi.y + tol)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let points: *mut V = (*w).points.offset((*s).first as isize);
-                let mut hit: bool = inside(q, points, (*s).n);
-                {
-                    let mut k: i32 = 0;
-                    while k < (*s).n && !hit {
-                        hit = (dist(
-                            q,
-                            closest(
-                                q,
-                                *points.offset(k as isize),
-                                *points.offset(((k + 1) % (*s).n) as isize),
-                            ),
-                        ) <= tol);
-                        k += 1;
-                    }
-                }
-                if !hit {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let z: f64 = (*s).z + dot((*s).slope, sub(q, (*s).origin));
-                if fabs(z - last) < fabs(best - last) {
-                    best = z;
-                }
-            }
-            i += 1;
-        }
-    }
-    return best;
+    // SAFETY: callers supply the n initialized points of a tread or deck.
+    (*w).patch(
+        std::slice::from_raw_parts(q, n as usize),
+        z,
+        origin,
+        slope,
+        deck,
+    );
 }
 
 unsafe extern "C" fn stair_patch(ctx: *mut c_void, t: *mut Tread) {
@@ -395,8 +257,7 @@ unsafe extern "C" fn stair_patch(ctx: *mut c_void, t: *mut Tread) {
         {
             let mut i: i32 = 0;
             while i < 2 {
-                block(
-                    w,
+                (*w).block(
                     (*t).front[i as usize],
                     (*t).back[i as usize],
                     1.5f64,
@@ -428,8 +289,7 @@ unsafe fn rails(w: *mut WalkWorld, list: *mut RailList) {
                     while j < n {
                         {
                             let z: f64 = r.za + (j as f64) * dz;
-                            block(
-                                w,
+                            (*w).block(
                                 add(r.a, mul(d, j as f64)),
                                 add(r.a, mul(d, (j + 1) as f64)),
                                 if (r.guard as i32) != 0 {
@@ -477,8 +337,7 @@ unsafe fn deck_patches(w: *mut WalkWorld, d: *mut Deck) {
                         true,
                     );
                 } else if (*p).type_ == DK_COLUMN {
-                    block(
-                        w,
+                    (*w).block(
                         mul(add((*p).q[0], (*p).q[3]), 0.5f64),
                         mul(add((*p).q[1], (*p).q[2]), 0.5f64),
                         dist((*p).q[0], (*p).q[3]),
@@ -494,21 +353,11 @@ unsafe fn deck_patches(w: *mut WalkWorld, d: *mut Deck) {
     free_deck(d);
 }
 
-unsafe extern "C" fn opening_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let u: *mut Json = *(a as *mut *mut Json);
-    let z: *mut Json = *(b as *mut *mut Json);
-    let order: i32 = strcmp(
-        text(u, c"wallId".as_ptr().cast_mut()),
-        text(z, c"wallId".as_ptr().cast_mut()),
-    );
-    if order != 0 {
-        return order;
-    }
-    let x: f64 =
-        num(u, c"offset".as_ptr().cast_mut()) - 0.5f64 * num(u, c"width".as_ptr().cast_mut());
-    let y: f64 =
-        num(z, c"offset".as_ptr().cast_mut()) - 0.5f64 * num(z, c"width".as_ptr().cast_mut());
-    return (((x > y) as i32) - ((x < y) as i32));
+fn opening_order(a: PlanRef<'_>, b: PlanRef<'_>) -> std::cmp::Ordering {
+    let start = |o: PlanRef<'_>| o.num(c"offset") - 0.5 * o.num(c"width");
+    a.text(c"wallId")
+        .cmp(b.text(c"wallId"))
+        .then_with(|| compare_measure(start(a), start(b)))
 }
 
 unsafe fn wall_span(
@@ -555,12 +404,11 @@ unsafe fn wall_span(
         ) as i32)
             != 0
     {
-        block(world, a, b, width, base, top);
+        (*world).block(a, b, width, base, top);
     } else {
         let sill: f64 = base + num(gap, c"sill".as_ptr().cast_mut());
-        block(world, a, b, width, base, fmin(sill, top));
-        block(
-            world,
+        (*world).block(a, b, width, base, fmin(sill, top));
+        (*world).block(
             a,
             b,
             width,
@@ -575,64 +423,29 @@ unsafe fn wall_blocks(
     wall: *mut Json,
     profile: Profiles,
     base: f64,
-    slots: *mut *mut Json,
-    n: i32,
+    slots: &[*mut Json],
 ) {
-    if (is(
-        wall,
-        c"kind".as_ptr().cast_mut(),
-        c"divider".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            wall,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
+    let view = PlanRef::from_raw(wall);
+    if view.is(c"kind", c"divider") || view.is(c"kind", c"slab-footing") {
         return;
     }
-    let mut first: i32 = 0;
-    let mut limit: i32 = n;
-    while first < limit {
-        let j: i32 = first + (limit - first) / 2;
-        if (strcmp(
-            text(*slots.offset(j as isize), c"wallId".as_ptr().cast_mut()),
-            id(wall),
-        ) < 0)
-        {
-            first = j + 1;
-        } else {
-            limit = j;
+    let first = slots.partition_point(|&o| PlanRef::from_raw(o).text(c"wallId") < view.id());
+    let len = length(view.direction());
+    let mut start = 0.;
+    for &gap in &slots[first..] {
+        let opening = PlanRef::from_raw(gap);
+        if !opening.is(c"wallId", view.id()) {
+            break;
         }
+        let mid = opening.num(c"offset");
+        let half = opening.num(c"width") * 0.5;
+        let a = clamp(mid - half, start, len);
+        let b = clamp(mid + half, a, len);
+        wall_span(world, wall, profile, base, start, a, null_mut());
+        wall_span(world, wall, profile, base, a, b, gap);
+        start = b;
     }
-    let mut start: f64 = 0.0f64;
-    let len: f64 = length(vec(wall));
-    {
-        let mut j: i32 = first;
-        while (j < n
-            && (is(
-                *slots.offset(j as isize),
-                c"wallId".as_ptr().cast_mut(),
-                id(wall),
-            ) as i32)
-                != 0)
-        {
-            {
-                let gap: *mut Json = *slots.offset(j as isize);
-                let mid: f64 = num(gap, c"offset".as_ptr().cast_mut());
-                let half: f64 = num(gap, c"width".as_ptr().cast_mut()) * 0.5f64;
-                let a: f64 = clamp(mid - half, start, len);
-                let b: f64 = clamp(mid + half, a, len);
-                wall_span(world, wall, profile, base, start, a, null_mut::<Json>());
-                wall_span(world, wall, profile, base, a, b, gap);
-                start = b;
-            }
-            j += 1;
-        }
-    }
-    wall_span(world, wall, profile, base, start, len, null_mut::<Json>());
+    wall_span(world, wall, profile, base, start, len, null_mut());
 }
 
 unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
@@ -663,8 +476,7 @@ unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
                     {
                         let mut j: i32 = 0;
                         while j < shape.n {
-                            block(
-                                w,
+                            (*w).block(
                                 shape.pt[j as usize],
                                 shape.pt[((j + 1) % shape.n) as usize],
                                 1.0f64,
@@ -690,14 +502,7 @@ unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
                     );
                     let mid: V = add(c.center, mul(c.d, (depth - c.depth) * 0.5f64));
                     let r: V = mul(c.u, c.width * 0.5f64);
-                    block(
-                        w,
-                        sub(mid, r),
-                        add(mid, r),
-                        depth,
-                        bottom,
-                        bottom + c.height,
-                    );
+                    (*w).block(sub(mid, r), add(mid, r), depth, bottom, bottom + c.height);
                 }
             }
             i += 1;
@@ -728,8 +533,7 @@ unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
                                 let mut a: i32 = 0;
                                 while !t.waterfall.is_null() && a < n {
                                     if *t.waterfall.offset(a as isize) {
-                                        block(
-                                            w,
+                                        (*w).block(
                                             xy(at(t.outline, a)),
                                             xy(at(t.outline, (a + 1) % n)),
                                             t.thickness,
@@ -752,13 +556,7 @@ unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
     }
 }
 
-unsafe fn level_blocks(
-    w: *mut WalkWorld,
-    index: i32,
-    slots: *mut *mut Json,
-    n: i32,
-    rail: *mut RailList,
-) {
+unsafe fn level_blocks(w: *mut WalkWorld, index: i32, slots: &[*mut Json], rail: *mut RailList) {
     let p: *mut Json = (*w).p;
     let level: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), index);
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
@@ -792,7 +590,7 @@ unsafe fn level_blocks(
                     let mut d: Deck = deck_railing(p, wall, &raw mut faces);
                     deck_patches(w, &raw mut d);
                 } else {
-                    wall_blocks(w, wall, wall_profile(prof, wall), base, slots, n);
+                    wall_blocks(w, wall, wall_profile(prof, wall), base, slots);
                 }
             }
             i += 1;
@@ -815,8 +613,7 @@ unsafe fn level_blocks(
                     }
                 }
                 let top: f64 = base + beam_top(app.lib, p, level, &raw mut faces, o);
-                block(
-                    w,
+                (*w).block(
                     pt(o, c"a".as_ptr().cast_mut()),
                     pt(o, c"b".as_ptr().cast_mut()),
                     num(o, c"width".as_ptr().cast_mut()),
@@ -887,8 +684,7 @@ unsafe fn boundary_blocks(w: *mut WalkWorld) {
                             let b: V = (*f.post.offset(((j + 1) % f.n) as isize)).p;
                             let x: f64 = landscape_height(field, a, grade);
                             let y: f64 = landscape_height(field, b, grade);
-                            block(
-                                w,
+                            (*w).block(
                                 a,
                                 b,
                                 4.0f64,
@@ -925,8 +721,7 @@ unsafe fn boundary_blocks(w: *mut WalkWorld) {
                             let b: V = xy(at(line, (j + 1) % count(line)));
                             let x: f64 = landscape_height(field, a, grade);
                             let y: f64 = landscape_height(field, b, grade);
-                            block(
-                                w,
+                            (*w).block(
                                 a,
                                 b,
                                 number(o, c"thickness".as_ptr().cast_mut(), 4.0f64),
@@ -947,37 +742,23 @@ unsafe fn boundary_blocks(w: *mut WalkWorld) {
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut WalkWorld {
-    let w: *mut WalkWorld =
-        (resize(null_mut::<c_void>(), size_of::<WalkWorld>()) as *mut WalkWorld);
-    (*w) = WalkWorld {
-        p: p,
-        site: site,
-        ..Default::default()
-    };
+    let w = Box::into_raw(Box::new(WalkWorld {
+        p,
+        site,
+        ..WalkWorld::default()
+    }));
     let mut runs: RailList = RailList::default();
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
     let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
-    let mut slots: *mut *mut Json = null_mut::<*mut Json>();
-    if count(ops) != 0 {
-        let bytes: usize = ((count(ops) as usize) * size_of::<*mut Json>());
-        slots = (resize(null_mut::<c_void>(), bytes) as *mut *mut Json);
-        memcpy(slots as *mut c_void, (*ops).child as *mut c_void, bytes);
-        qsort(
-            slots as *mut c_void,
-            count(ops) as usize,
-            size_of::<*mut Json>(),
-            opening_order as *mut c_void,
-        );
+    let mut slots: Vec<_> = (0..count(ops)).map(|i| at(ops, i)).collect();
+    crt_sort(&mut slots, |&a, &b| {
+        opening_order(PlanRef::from_raw(a), PlanRef::from_raw(b))
+    });
+    for i in 0..count(levels) {
+        level_blocks(w, i, &slots, &raw mut runs);
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            level_blocks(w, i, slots, count(ops), &raw mut runs);
-            i += 1;
-        }
-    }
-    free(slots as *mut c_void);
+    std::mem::drop(slots);
     {
         let mut i: i32 = 0;
         while i < count(stairs) {
@@ -1005,8 +786,7 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
                 {
                     let mut j: i32 = 0;
                     while j < c.n {
-                        block(
-                            w,
+                        (*w).block(
                             c.q[j as usize],
                             c.q[((j + 1) % c.n) as usize],
                             0.0f64,
@@ -1022,26 +802,16 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
     }
     free(scene.stacks as *mut c_void);
     boundary_blocks(w);
-    if (*w).n != 0 {
-        (*w).tree = (resize(
-            null_mut::<c_void>(),
-            (((4usize * ((*w).n as usize)) / (LEAF_SIZE as usize) + 1usize) * size_of::<Branch>()),
-        ) as *mut Branch);
-        partition_blocks(w, 0, (*w).n);
-    }
+    (*w).index_barriers();
     return w;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn free_walk_world(w: *mut WalkWorld) {
-    if w.is_null() {
-        return;
+    if !w.is_null() {
+        // SAFETY: walk_world transfers one Box to the caller for this release.
+        std::mem::drop(Box::from_raw(w));
     }
-    free((*w).tree as *mut c_void);
-    free((*w).blocks as *mut c_void);
-    free((*w).points as *mut c_void);
-    free((*w).surfaces as *mut c_void);
-    free(w as *mut c_void);
 }
 
 #[no_mangle]
@@ -1053,7 +823,7 @@ pub unsafe extern "C" fn walkable(p: *mut Json, level: *mut i8, pos: V) -> bool 
     let w: *mut WalkWorld = walk_world(p, null_mut::<WalkSite>());
     let base: f64 = num(floor, c"elevation".as_ptr().cast_mut());
     let ok: bool = !blocked(
-        w,
+        &*w,
         pos,
         pos,
         base + 14.0f64,
@@ -1092,7 +862,7 @@ pub unsafe extern "C" fn walking_step(
     let last: f64 = *height;
     if (bump as i32) != 0
         && (blocked(
-            world,
+            &*world,
             start,
             end,
             last + 14.0f64,
@@ -1104,13 +874,13 @@ pub unsafe extern "C" fn walking_step(
     {
         return false;
     }
-    let mut candidate: f64 = surface_at(world, end, last, false);
+    let mut candidate: f64 = (*world).surface_at(end, last, false);
     if fabs(candidate - last) > 14.0001f64 {
         candidate = -(1e+300f64 as f32) as f64;
     }
-    let on_stair: bool = fabs(surface_at(world, start, last, false) - last) < 0.1f64;
+    let on_stair: bool = fabs((*world).surface_at(start, last, false) - last) < 0.1f64;
     if !(fpclassify(2, 1, -1i32, -2i32, 0, candidate as f64) <= 0) {
-        let porch: f64 = surface_at(world, end, last, true);
+        let porch: f64 = (*world).surface_at(end, last, true);
         if (fpclassify(2, 1, -1i32, -2i32, 0, porch as f64) <= 0
             && fabs(porch - last) <= 14.0001f64)
         {
@@ -1182,7 +952,7 @@ pub unsafe extern "C" fn walking_step(
     if nearest != (*floor_index) && fabs(candidate - ground) < 10.0f64 {
         if (bump as i32) != 0
             && (blocked(
-                world,
+                &*world,
                 start,
                 end,
                 candidate + 14.0f64,
@@ -1239,4 +1009,53 @@ pub unsafe extern "C" fn walk_step_on(
     );
     free_walk_world(w);
     return ok;
+}
+
+#[cfg(test)]
+mod walking_tests {
+    use super::*;
+    #[test]
+    fn tree_matches_a_linear_scan() {
+        let mut w = WalkWorld::default();
+        for i in 0..128 {
+            let x = (i % 16) as f64 * 50.;
+            let y = (i / 16) as f64 * 40.;
+            w.block(v(x, y), v(x + 30., y + 15.), 4., 0., 72.);
+        }
+        w.index_barriers();
+        for i in 0..500 {
+            let from = v((i * 127 % 820) as f64, (i * 53 % 370) as f64);
+            let to = add(from, v(-18., 7.));
+            for moving in [true, false] {
+                let s = Sweep {
+                    from,
+                    to,
+                    foot: 12.,
+                    head: 66.,
+                    radius: 6.,
+                    lo: V::default(),
+                    hi: V::default(),
+                    moving,
+                };
+                assert_eq!(
+                    blocked(&w, from, to, s.foot, s.head, s.radius, moving),
+                    w.blocks.iter().any(|b| hits_barrier(b, &s))
+                );
+                assert!(!blocked(&w, from, to, 72., 90., 6., moving));
+            }
+        }
+    }
+    #[test]
+    fn nearest_height_and_tolerance_depend_on_surface() {
+        let mut w = WalkWorld::default();
+        let ring = [v(0., 0.), v(10., 0.), v(10., 10.), v(0., 10.)];
+        for z in [0., 10.] {
+            w.patch(&ring, z, v(0., 0.), v(0.5, 0.), false);
+        }
+        w.patch(&ring, 20., V::default(), V::default(), true);
+        assert_eq!(w.surface_at(v(2., 1.), 10., false), 11.);
+        assert_eq!(w.surface_at(v(2., 1.), 0., false), 1.);
+        assert_eq!(w.surface_at(v(-0.2, 2.), 0., true), 20.);
+        assert_eq!(w.surface_at(v(-0.2, 2.), 0., false), f64::NEG_INFINITY);
+    }
 }

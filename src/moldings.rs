@@ -485,11 +485,6 @@ unsafe fn gap(r: *mut Runs, mut a: f64, mut b: f64, len: f64) {
     } as isize)) = Range1 { lo: a, hi: b };
 }
 
-unsafe extern "C" fn gap_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut Range1)).lo - (*(b as *mut Range1)).lo;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
-}
-
 unsafe fn blocks_trim(s: *mut Scene, o: *mut Json) -> bool {
     let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
     if !get(props, c"suppressRoomMoldings".as_ptr().cast_mut()).is_null() {
@@ -640,12 +635,9 @@ unsafe fn wall_piece(
         }
     }
     if (*r).ng > 1 {
-        qsort(
-            (*r).gap as *mut c_void,
-            (*r).ng as usize,
-            size_of::<Range1>(),
-            gap_order as *mut c_void,
-        );
+        // SAFETY: the gap collector initialized ng entries on this run.
+        let gaps = std::slice::from_raw_parts_mut((*r).gap, (*r).ng as usize);
+        crt_sort(gaps, |a, b| compare_measure(a.lo, b.lo));
     }
     let mut from: f64 = 0.0f64;
     {
@@ -1630,24 +1622,6 @@ unsafe fn tally(
     drop(seen);
 }
 
-unsafe extern "C" fn total_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Json = *(a as *mut *mut Json);
-    let y: *mut Json = *(b as *mut *mut Json);
-    let mut diff: i32 = kind_index(PlanRef::from_raw(x)) - kind_index(PlanRef::from_raw(y));
-    if diff == 0 {
-        diff = strcmp(
-            text(x, c"profile".as_ptr().cast_mut()),
-            text(y, c"profile".as_ptr().cast_mut()),
-        );
-    }
-    let d: f64 = num(x, c"height".as_ptr().cast_mut()) - num(y, c"height".as_ptr().cast_mut());
-    return (if diff != 0 {
-        diff
-    } else {
-        (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32))
-    });
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn molding_report(p: *mut Json) -> *mut Json {
     return molding_totals(p, null_mut::<i8>(), null_mut::<Json>());
@@ -1835,12 +1809,12 @@ pub unsafe extern "C" fn molding_totals(
         }
     }
     if count(rows) > 1 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            total_order as *mut c_void,
-        );
+        PlanEdit::from_raw(rows).sort_rows(|x, y| {
+            kind_index(x)
+                .cmp(&kind_index(y))
+                .then_with(|| x.text(c"profile").cmp(y.text(c"profile")))
+                .then_with(|| compare_measure(x.num(c"height"), y.num(c"height")))
+        });
     }
     {
         let mut i: i32 = 0;

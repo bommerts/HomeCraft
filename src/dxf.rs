@@ -1,14 +1,28 @@
+//! Reads ASCII DXF drawings. A drawing owns the storage behind its native view.
+//! Keep the view read-only until free_dxf releases the drawing.
 use crate::*;
 use core::ffi::CStr;
-const MAX_PAIRS: i32 = 2000000;
-const MAX_RECORDS: i32 = 500000;
-const MAX_ITEMS: i32 = 400000;
-const MAX_VERTICES: i32 = 1000000;
-const MAX_BLOCKS: i32 = 16384;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, OsString};
+use std::io::Read;
+use std::ops::Range;
+use std::os::windows::ffi::OsStringExt;
+
+const MAX_PAIRS: usize = 2000000;
+const MAX_RECORDS: usize = 500000;
+const MAX_ITEMS: usize = 400000;
+const MAX_VERTICES: usize = 1000000;
+const MAX_BLOCKS: usize = 16384;
 const MAX_VISITS: i32 = 3200000;
-const MAX_NESTING: i32 = 16;
-const MAX_LABEL: i32 = 1048576;
-const MAX_LABEL_BYTES: i32 = 8388608;
+const MAX_NESTING: usize = 16;
+const MAX_LABEL: usize = 1048576;
+const MAX_LABEL_BYTES: usize = 8388608;
+/// Most boundaries in one hatch.
+const MAX_LOOPS: usize = 8192;
+/// Highest spline degree evaluated exactly.
+const MAX_DEGREE: usize = 32;
+
 #[no_mangle]
 pub static mut dxf_units: [DxfUnit; 6] = [
     DxfUnit {
@@ -42,53 +56,57 @@ pub static mut dxf_units: [DxfUnit; 6] = [
         scale: 36.0f64,
     },
 ];
-#[no_mangle]
-pub unsafe extern "C" fn dxf_unit(name: *mut i8) -> *mut DxfUnit {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[DxfUnit; 6]>() / size_of::<DxfUnit>()) as i32)) {
-            if !name.is_null() && strcmp(name, dxf_units[i as usize].id) == 0 {
-                return (&raw mut dxf_units as *mut DxfUnit).offset(i as isize);
-            }
-            i += 1;
-        }
+
+/// Index in `dxf_units` of a drawing's units: its own code when known, or else
+/// the likeliest unit for its size.
+fn guessed_unit(codes: [i32; 6], units: i32, measurement: i32, extent: Bounds) -> usize {
+    if let Some(i) = codes.iter().position(|&code| code == units) {
+        return i;
     }
-    return &raw mut dxf_units as *mut DxfUnit;
+    let size = sub(extent.hi, extent.lo);
+    let span = fmax(size.x, size.y);
+    let metric = measurement == 1;
+    if span <= 0.0 {
+        return if metric { 2 } else { 0 };
+    }
+    match (metric, span < 200.0, span < 5000.0) {
+        (true, true, _) => 4,
+        (true, false, true) => 3,
+        (false, true, _) => 1,
+        (false, false, true) => 0,
+        _ => 2,
+    }
 }
 
+/// # Safety
+/// `name` must be null or NUL-terminated text.
+#[no_mangle]
+pub unsafe extern "C" fn dxf_unit(name: *mut i8) -> *mut DxfUnit {
+    let first = (&raw mut dxf_units).cast::<DxfUnit>();
+    if name.is_null() {
+        return first;
+    }
+    // SAFETY: the caller passes terminated text. Every unit has a static name,
+    // the table is never edited, and the index stays inside it.
+    unsafe {
+        let name = CStr::from_ptr(name);
+        let units = (&raw const dxf_units).read();
+        let found = units.iter().position(|u| CStr::from_ptr(u.id) == name);
+        first.add(found.unwrap_or(0))
+    }
+}
+
+/// # Safety
+/// `d` must point to a live drawing.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_guess(d: *mut DxfFile) -> *mut DxfUnit {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[DxfUnit; 6]>() / size_of::<DxfUnit>()) as i32)) {
-            if (*d).units == dxf_units[i as usize].code {
-                return (&raw mut dxf_units as *mut DxfUnit).offset(i as isize);
-            }
-            i += 1;
-        }
+    // SAFETY: the caller passes a live drawing. The table is never edited, and
+    // `guessed_unit` returns an index inside it.
+    unsafe {
+        let codes = (&raw const dxf_units).read().map(|unit| unit.code);
+        let i = guessed_unit(codes, (*d).units, (*d).measurement, (*d).extent);
+        (&raw mut dxf_units).cast::<DxfUnit>().add(i)
     }
-    let size: V = sub((*d).extent.hi, (*d).extent.lo);
-    let span0: f64 = fmax(size.x, size.y);
-    if span0 <= 0.0f64 {
-        return (&raw mut dxf_units as *mut DxfUnit)
-            .offset((if (*d).measurement == 1 { 2 } else { 0 }) as isize);
-    }
-    if (*d).measurement == 1 {
-        return (&raw mut dxf_units as *mut DxfUnit).offset(
-            ((if span0 < 200.0f64 {
-                4
-            } else {
-                (if span0 < 5000.0f64 { 3 } else { 2 })
-            }) as isize),
-        );
-    }
-    return (&raw mut dxf_units as *mut DxfUnit).offset(
-        ((if span0 < 200.0f64 {
-            1
-        } else {
-            (if span0 < 5000.0f64 { 0 } else { 2 })
-        }) as isize),
-    );
 }
 
 /// One DXF group: its code and the offset of its NUL-terminated value in
@@ -109,13 +127,12 @@ struct Records {
 }
 
 impl Records {
-    fn len(&self) -> i32 {
-        self.heads.len() as i32
+    fn len(&self) -> usize {
+        self.heads.len()
     }
 
     /// Record `i`: the groups after its code 0 group, up to the next record.
-    fn get(&self, i: i32) -> Rec<'_> {
-        let i = i as usize;
+    fn get(&self, i: usize) -> Rec<'_> {
         let head = self.heads[i] as usize;
         let end = self
             .heads
@@ -145,8 +162,8 @@ struct Rec<'a> {
 }
 
 impl<'a> Rec<'a> {
-    fn len(self) -> i32 {
-        self.pairs.len() as i32
+    fn len(self) -> usize {
+        self.pairs.len()
     }
 
     fn value(self, p: Pair) -> &'a CStr {
@@ -158,90 +175,106 @@ impl<'a> Rec<'a> {
         self.pairs.iter().map(move |&p| (p.code, self.value(p)))
     }
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Block {
-    pub name: *mut i8,
-    pub base: V,
-    pub first: i32,
-    pub end: i32,
+
+/// A block definition: its name, base point and the records it holds.
+#[derive(Copy, Clone)]
+struct Block<'a> {
+    name: &'a CStr,
+    base: V,
+    first: usize,
+    end: usize,
 }
-#[repr(C)]
+
 #[derive(Copy, Clone, Default)]
 struct Map2 {
-    pub u: V,
-    pub v: V,
-    pub origin: V,
+    u: V,
+    v: V,
+    origin: V,
 }
 const IDENTITY: Map2 = Map2 {
     u: V { x: 1.0, y: 0.0 },
     v: V { x: 0.0, y: 1.0 },
     origin: V { x: 0.0, y: 0.0 },
 };
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+/// What an entity inherits from the block insertion it is drawn through.
+#[derive(Copy, Clone)]
 struct Instance {
-    pub map: Map2,
-    pub layer: i32,
-    pub weight: i32,
-    pub depth: i32,
-    pub color: u32,
-    pub dash: *mut i8,
+    map: Map2,
+    layer: usize,
+    weight: i32,
+    depth: usize,
+    color: u32,
+    dash: &'static CStr,
 }
+
+/// One drawing layer. `layer_list` writes it out as a JSON object.
+struct Layer<'a> {
+    name: &'a CStr,
+    rgb: u32,
+    on: bool,
+    /// Frozen flag and line type, once a LAYER table entry gives them.
+    table: Option<(bool, &'a CStr)>,
+    weight: Option<i32>,
+    dash: &'static CStr,
+    /// Items on this layer.
+    used: u32,
+}
+
+/// One imported item with its own storage. The pointers and the vertex count in
+/// `item` stay unset until `finish` builds the native view.
+#[derive(Clone, Default)]
+struct Shape {
+    item: DxfItem,
+    dash: &'static CStr,
+    path: Vec<DxfVertex>,
+    label: Option<CString>,
+}
+
+/// The state of one decode. `failed` marks a corrupt or oversized drawing, and
+/// every loop stops once it is set.
 struct Decoder<'a> {
-    pub file: *mut DxfFile,
-    pub records: &'a Records,
-    pub blocks: *mut Block,
-    pub nb: i32,
-    pub visits: i32,
-    pub budget: i32,
-    pub chain: [*mut Block; 16],
-    pub linetypes: *mut Json,
-    pub layer_hash: [i32; 8192],
-    pub failed: bool,
+    records: &'a Records,
+    blocks: Vec<Block<'a>>,
+    visits: i32,
+    budget: usize,
+    /// The blocks being expanded, outermost first, as indices in `blocks`.
+    chain: [usize; MAX_NESTING],
+    /// Upper-cased names of line types with gaps.
+    dashed: HashSet<Vec<u8>>,
+    layers: Vec<Layer<'a>>,
+    /// Index in `layers` of each layer name.
+    layer_index: HashMap<&'a CStr, usize>,
+    items: Vec<Shape>,
+    units: i32,
+    measurement: i32,
+    skipped: i32,
+    points: usize,
+    text_bytes: usize,
+    extent: Bounds,
+    version: [i8; 48],
+    failed: bool,
 }
+
 /// Decode `\U+XXXX` escapes in a name, in place. `s` holds the name up to its
 /// first NUL; names without a NUL, or longer than 64 KiB, are left alone.
 fn decode_name(s: &mut [u8]) {
     let Some(len) = s.iter().position(|&b| b == 0) else {
         return;
     };
-    if !s[..len].windows(3).any(|w| w == b"\\U+") {
+    if len >= 65536 || !s[..len].windows(3).any(|w| w == b"\\U+") {
         return;
     }
-    let capacity = len + 1;
-    if capacity > 65536 {
+    let Ok(name) = std::str::from_utf8(&s[..len]) else {
         return;
-    }
-    let mut w: Vec<u16> = vec![0; capacity];
-    // SAFETY: `s` is NUL-terminated within its slice, so the -1 length reads at
-    // most `capacity` bytes, and `w` has room for `capacity` units.
-    let units = unsafe {
-        MultiByteToWideChar(
-            65001u32,
-            8u32,
-            s.as_mut_ptr().cast(),
-            -1i32,
-            w.as_mut_ptr(),
-            capacity as i32,
-        )
     };
-    if units > 0 {
-        decode_codes(&mut w[..units as usize], false);
-        // SAFETY: decode_codes leaves `w` NUL-terminated within its slice, and the
-        // output is limited to `capacity` bytes, which `s` holds.
-        unsafe {
-            WideCharToMultiByte(
-                65001u32,
-                0u32,
-                w.as_mut_ptr(),
-                -1i32,
-                s.as_mut_ptr().cast(),
-                capacity as i32,
-                null_mut::<i8>(),
-                null_mut::<i32>(),
-            );
-        }
+    let mut units: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let n = decode_codes(&mut units, false);
+    let decoded = String::from_utf16_lossy(&units[..n]);
+    // Seven escape bytes become at most three, so the result always fits.
+    if decoded.len() <= len {
+        s[..decoded.len()].copy_from_slice(decoded.as_bytes());
+        s[decoded.len()] = 0;
     }
 }
 
@@ -429,6 +462,21 @@ fn drawing_codepage(text: &[u8]) -> u32 {
 /// Largest drawing accepted, before and after conversion to UTF-8.
 const MAX_SOURCE: usize = 32 * 1024 * 1024;
 
+/// Convert text in a Windows code page to UTF-16. None when Windows rejects the
+/// text or memory runs out.
+fn from_codepage(text: &[u8], codepage: u32) -> Option<Vec<u16>> {
+    let size = i32::try_from(text.len()).ok()?;
+    let mut wide: Vec<u16> = Vec::new();
+    wide.try_reserve_exact(text.len()).ok()?;
+    wide.resize(text.len(), 0);
+    let source = text.as_ptr().cast_mut().cast();
+    // SAFETY: reads `size` bytes of `text` and writes at most `size` units to
+    // `wide`, which holds that many.
+    let n = unsafe { MultiByteToWideChar(codepage, 0, source, size, wide.as_mut_ptr(), size) };
+    wide.truncate(usize::try_from(n).ok().filter(|&n| n > 0)?);
+    Some(wide)
+}
+
 /// Convert a text drawing to NUL-terminated UTF-8. Bytes that are not valid
 /// UTF-8 are read in the drawing's code page (or 1252). None for empty, binary,
 /// oversized or NUL-containing input, or when memory runs out.
@@ -436,78 +484,36 @@ fn drawing_utf8(input: &[u8]) -> Option<Vec<u8>> {
     if input.is_empty() || input.len() > MAX_SOURCE || input.contains(&0) {
         return None;
     }
-    let marked = input.starts_with(b"\xef\xbb\xbf");
-    let s = if marked { &input[3..] } else { input };
+    let unmarked = input.strip_prefix(b"\xef\xbb\xbf");
+    let s = unmarked.unwrap_or(input);
     if s.is_empty() || s.starts_with(b"AutoCAD Binary DXF") {
         return None;
     }
-    let size = s.len();
-    let source: *mut i8 = s.as_ptr().cast_mut().cast();
-    // SAFETY: reads `size` bytes of `s`; with no output buffer it only counts.
-    let chars = unsafe { MultiByteToWideChar(65001u32, 8u32, source, size as i32, null_mut(), 0) };
-    let codepage = if marked || chars as usize == size {
-        0u32
+    let codepage = if unmarked.is_some() || s.is_ascii() {
+        0
     } else {
         drawing_codepage(s)
     };
-    if codepage == 0 && chars != 0 {
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(size + 1).ok()?;
-        copy.extend_from_slice(s);
-        copy.push(0);
-        return Some(copy);
+    let mut out = Vec::new();
+    if codepage == 0 && std::str::from_utf8(s).is_ok() {
+        out.try_reserve_exact(s.len() + 1).ok()?;
+        out.extend_from_slice(s);
+        out.push(0);
+        return Some(out);
     }
-    let mut wide: Vec<u16> = Vec::new();
-    wide.try_reserve_exact(size).ok()?;
-    wide.resize(size, 0);
-    // SAFETY: reads `size` bytes of `s` and writes at most `size` units to `wide`.
-    let n = unsafe {
-        MultiByteToWideChar(
-            if codepage != 0 { codepage } else { 1252u32 },
-            0u32,
-            source,
-            size as i32,
-            wide.as_mut_ptr(),
-            size as i32,
-        )
+    let wide = from_codepage(s, if codepage != 0 { codepage } else { 1252 })?;
+    let chars = || {
+        char::decode_utf16(wide.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
     };
-    let length = if n > 0 {
-        // SAFETY: reads the `n` units just written; with no output it only counts.
-        unsafe {
-            WideCharToMultiByte(
-                65001u32,
-                0u32,
-                wide.as_mut_ptr(),
-                n,
-                null_mut(),
-                0,
-                null_mut(),
-                null_mut(),
-            )
-        }
-    } else {
-        0
-    };
-    if length <= 0 || length as usize > MAX_SOURCE {
+    let length: usize = chars().map(char::len_utf8).sum();
+    if length > MAX_SOURCE {
         return None;
     }
-    let mut out: Vec<u8> = Vec::new();
-    out.try_reserve_exact(length as usize + 1).ok()?;
-    out.resize(length as usize + 1, 0);
-    // SAFETY: reads `n` units of `wide` and writes at most `length` bytes, leaving
-    // the final zero byte of `out` as the terminator.
-    unsafe {
-        WideCharToMultiByte(
-            65001u32,
-            0u32,
-            wide.as_mut_ptr(),
-            n,
-            out.as_mut_ptr().cast(),
-            length,
-            null_mut(),
-            null_mut(),
-        );
+    out.try_reserve_exact(length + 1).ok()?;
+    for c in chars() {
+        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
     }
+    out.push(0);
     Some(out)
 }
 
@@ -569,7 +575,7 @@ fn read_records(mut text: Vec<u8>) -> Option<Records> {
         if key == 999 {
             continue;
         }
-        if pairs.len() >= MAX_PAIRS as usize {
+        if pairs.len() >= MAX_PAIRS {
             return None;
         }
         pairs.try_reserve(1).ok()?;
@@ -578,7 +584,7 @@ fn read_records(mut text: Vec<u8>) -> Option<Records> {
             at: at as u32,
         });
         if key == 0 {
-            if heads.len() >= MAX_RECORDS as usize {
+            if heads.len() >= MAX_RECORDS {
                 return None;
             }
             heads.try_reserve(1).ok()?;
@@ -647,6 +653,12 @@ fn composition(outer: Map2, inner: Map2) -> Map2 {
         v: map_dir(outer, inner.v),
         origin: map_pos(outer, inner.origin),
     };
+}
+
+/// Name order like `_stricmp` in the C locale, which only folds ASCII letters.
+pub(crate) fn name_order(a: &CStr, b: &CStr) -> Ordering {
+    let folded = a.to_bytes().iter().map(u8::to_ascii_lowercase);
+    folded.cmp(b.to_bytes().iter().map(u8::to_ascii_lowercase))
 }
 
 fn similarity(m: Map2) -> f64 {
@@ -783,468 +795,6 @@ fn item_bounds(out: &mut Bounds, item: &DxfItem, vertices: &[DxfVertex]) {
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dxf_bounds(out: *mut Bounds, item: *mut DxfItem) {
-    // SAFETY: callers pass valid bounds and item pointers, and a path item owns
-    // `n` initialized vertices at `v`.
-    let item = &*item;
-    let vertices: &[DxfVertex] = if item.kind == IMPORT_PATH && item.n > 0 && !item.v.is_null() {
-        core::slice::from_raw_parts(item.v, item.n as usize)
-    } else {
-        &[]
-    };
-    item_bounds(&mut *out, item, vertices);
-}
-
-unsafe fn store_color(o: *mut Json, key: *mut i8, rgb: u32) {
-    let mut value: [i8; 8] = [0; 8];
-    snprintf(
-        &raw mut value as *mut i8,
-        size_of::<[i8; 8]>(),
-        c"#%06x".as_ptr().cast_mut(),
-        rgb & 16777215u32,
-    );
-    setstr(o, key, &raw mut value as *mut i8);
-}
-
-unsafe fn layer_index(d: *mut Decoder, mut name: *mut i8) -> i32 {
-    let a: *mut Json = (*(*d).file).layers;
-    let mut h: u32 = 0u32;
-    if (*name) == 0 {
-        name = c"0".as_ptr().cast_mut();
-    }
-    if strlen(name) > 480usize {
-        (*d).failed = true;
-        return 0;
-    }
-    {
-        let mut s: *mut i8 = name;
-        while (*s) != 0 {
-            h = (h ^ u32::from(*s as u8)).wrapping_mul(16777619);
-            s = s.add(1);
-        }
-    }
-    h %= (((size_of::<[i32; 8192]>() / size_of::<i32>()) as i32) as u32);
-    while (*d).layer_hash[h as usize] != 0 {
-        let index: i32 = (*d).layer_hash[h as usize] - 1;
-        if is(at(a, index), c"name".as_ptr().cast_mut(), name) {
-            return index;
-        }
-        h = ((h + 1u32) % (((size_of::<[i32; 8192]>() / size_of::<i32>()) as i32) as u32));
-    }
-    if count(a) >= IMPORT_LAYER_LIMIT {
-        (*d).failed = true;
-        return 0;
-    }
-    let l: *mut Json = push(a, node(OBJECT));
-    setstr(l, c"name".as_ptr().cast_mut(), name);
-    setstr(
-        l,
-        c"color".as_ptr().cast_mut(),
-        c"#1f1f1f".as_ptr().cast_mut(),
-    );
-    setbool(l, c"on".as_ptr().cast_mut(), true);
-    (*d).layer_hash[h as usize] = count(a);
-    return count(a) - 1;
-}
-
-unsafe fn dash_style(d: *mut Decoder, name: *mut i8) -> *mut i8 {
-    let mut key: [i8; 256] = [0; 256];
-    let mut n: i32 = 0;
-    while ((*name.offset(n as isize) as i32) != 0
-        && n < ((size_of::<[i8; 256]>() / size_of::<i8>()) as i32) - 1)
-    {
-        key[n as usize] = toupper((*name.offset(n as isize) as u8) as i32) as i8;
-        n += 1;
-    }
-    key[n as usize] = 0 as i8;
-    if n == 0
-        || strcmp(&raw mut key as *mut i8, c"CONTINUOUS".as_ptr().cast_mut()) == 0
-        || strcmp(&raw mut key as *mut i8, c"BYLAYER".as_ptr().cast_mut()) == 0
-        || strcmp(&raw mut key as *mut i8, c"BYBLOCK".as_ptr().cast_mut()) == 0
-    {
-        return c"".as_ptr().cast_mut();
-    }
-    if !strstr(&raw mut key as *mut i8, c"HIDDEN".as_ptr().cast_mut()).is_null() {
-        return c"hidden".as_ptr().cast_mut();
-    }
-    if !strstr(&raw mut key as *mut i8, c"CENTER".as_ptr().cast_mut()).is_null()
-        || !strstr(&raw mut key as *mut i8, c"CENTRE".as_ptr().cast_mut()).is_null()
-        || !strstr(&raw mut key as *mut i8, c"PHANTOM".as_ptr().cast_mut()).is_null()
-        || !strstr(&raw mut key as *mut i8, c"DASHDOT".as_ptr().cast_mut()).is_null()
-        || !strstr(&raw mut key as *mut i8, c"DIVIDE".as_ptr().cast_mut()).is_null()
-    {
-        return c"center".as_ptr().cast_mut();
-    }
-    if !strstr(&raw mut key as *mut i8, c"DOT".as_ptr().cast_mut()).is_null() {
-        return c"dot".as_ptr().cast_mut();
-    }
-    if !strstr(&raw mut key as *mut i8, c"DASH".as_ptr().cast_mut()).is_null()
-        || (flag((*d).linetypes, &raw mut key as *mut i8) as i32) != 0
-    {
-        return c"dashed".as_ptr().cast_mut();
-    }
-    return c"".as_ptr().cast_mut();
-}
-
-fn true_rgb(r: Rec) -> u32 {
-    clamp(value_at(r, 420), 0.0f64, 16777215.0f64) as u32
-}
-
-unsafe fn table_entry(d: *mut Decoder, r: Rec) {
-    let name = token(r, 2);
-    if name.is_empty() {
-        return;
-    }
-    if entity(r, c"LAYER") {
-        let index: i32 = layer_index(d, name.as_ptr().cast_mut());
-        if (*d).failed {
-            return;
-        }
-        let l: *mut Json = at((*(*d).file).layers, index);
-        let aci: i32 = integer(r, 62, 7);
-        let lw: i32 = integer(r, 370, -3i32);
-        store_color(
-            l,
-            c"color".as_ptr().cast_mut(),
-            if field_value(r, 420).is_some() {
-                true_rgb(r)
-            } else {
-                cad_aci(aci)
-            },
-        );
-        setbool(l, c"on".as_ptr().cast_mut(), aci >= 0);
-        setbool(
-            l,
-            c"frozen".as_ptr().cast_mut(),
-            (integer(r, 70, 0) & 1) != 0,
-        );
-        setstr(
-            l,
-            c"ltype".as_ptr().cast_mut(),
-            token(r, 6).as_ptr().cast_mut(),
-        );
-        if lw >= 0 {
-            setnum(l, c"lw".as_ptr().cast_mut(), lw as f64);
-        }
-    } else if entity(r, c"LTYPE") {
-        let name = name.to_bytes();
-        if count((*d).linetypes) >= IMPORT_LAYER_LIMIT || name.len() > 255 {
-            return;
-        }
-        if r.groups()
-            .any(|(code, value)| code == 49 && real_value(Some(value), 0.0f64) < 0.0f64)
-        {
-            // Upper-cased like dash_style's key; the name fits with its NUL.
-            let mut key: [i8; 256] = [0; 256];
-            for (k, &b) in key.iter_mut().zip(name) {
-                *k = b.to_ascii_uppercase() as i8;
-            }
-            setbool((*d).linetypes, key.as_mut_ptr(), true);
-        }
-    }
-}
-
-unsafe fn read_header(d: *mut Decoder, r: Rec) {
-    let mut key: &CStr = c"";
-    for (code, value) in r.groups() {
-        if code == 9 {
-            key = value;
-        } else if code == 70 {
-            let x: i32 = clamp(real_value(Some(value), 0.0f64), 0.0f64, 10000.0f64) as i32;
-            if same_name(key, c"$INSUNITS") {
-                (*(*d).file).units = x;
-            } else if same_name(key, c"$MEASUREMENT") {
-                (*(*d).file).measurement = x;
-            }
-        } else if code == 1 && same_name(key, c"$ACADVER") {
-            snprintf(
-                &raw mut (*(*d).file).version as *mut i8,
-                size_of::<[i8; 48]>(),
-                c"%s".as_ptr().cast_mut(),
-                value.as_ptr(),
-            );
-        }
-    }
-}
-
-unsafe extern "C" fn by_block(a: *mut c_void, b: *mut c_void) -> i32 {
-    return _stricmp((*(a as *mut Block)).name, (*(b as *mut Block)).name);
-}
-
-/// False when a coordinate group (codes 10-59, 110-149, 210-239) does not hold a
-/// finite number within range, which marks a corrupt drawing.
-fn finite_coordinates(r: Rec) -> bool {
-    r.groups().all(|(key, value)| {
-        !matches!(key, 10..=59 | 110..=149 | 210..=239)
-            || real_value(Some(value), f64::NAN).is_finite()
-    })
-}
-
-unsafe fn scan_file(d: *mut Decoder, first: *mut i32, end: *mut i32) -> bool {
-    (*first) = {
-        let value = 0;
-        (*end) = value;
-        value
-    };
-    let mut section: bool = false;
-    let mut cap: i32 = 0;
-    let recs: &Records = (*d).records;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < recs.len() && !(*d).failed {
-            {
-                let r: Rec = recs.get(i);
-                if !entity(r, c"SECTION") {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                section = true;
-                let name = token(r, 2);
-                let from: i32 = i + 1;
-                while i + 1 < recs.len()
-                    && !entity(recs.get(i + 1), c"ENDSEC")
-                    && !entity(recs.get(i + 1), c"SECTION")
-                    && !entity(recs.get(i + 1), c"EOF")
-                {
-                    i += 1;
-                }
-                if same_name(name, c"ENTITIES") || same_name(name, c"BLOCKS") {
-                    if !(from..=i).all(|k| finite_coordinates(recs.get(k))) {
-                        return false;
-                    }
-                }
-                if same_name(name, c"HEADER") {
-                    read_header(d, r);
-                } else if same_name(name, c"TABLES") {
-                    {
-                        let mut k: i32 = from;
-                        while k <= i && !(*d).failed {
-                            table_entry(d, recs.get(k));
-                            k += 1;
-                        }
-                    }
-                } else if same_name(name, c"BLOCKS") {
-                    {
-                        let mut k: i32 = from;
-                        'cycle6: while k <= i {
-                            {
-                                let head: Rec = recs.get(k);
-                                if !entity(head, c"BLOCK") {
-                                    {
-                                        k += 1;
-                                        continue 'cycle6;
-                                    }
-                                }
-                                let start: i32 = k + 1;
-                                while k <= i && !entity(recs.get(k), c"ENDBLK") {
-                                    k += 1;
-                                }
-                                let mut key = token(head, 2);
-                                if key.is_empty() {
-                                    key = token(head, 3);
-                                }
-                                if key.is_empty() || (integer(head, 70, 0) & 4) != 0 {
-                                    {
-                                        k += 1;
-                                        continue 'cycle6;
-                                    }
-                                }
-                                if (*d).nb >= MAX_BLOCKS {
-                                    return false;
-                                }
-                                if (*d).nb == cap {
-                                    cap = if cap != 0 { (cap * 2) } else { 16 };
-                                    (*d).blocks = (resize(
-                                        (*d).blocks as *mut c_void,
-                                        ((cap as usize) * size_of::<Block>()),
-                                    )
-                                        as *mut Block);
-                                }
-                                (*(*d).blocks.offset({
-                                    let old = (*d).nb;
-                                    (*d).nb += 1;
-                                    old
-                                } as isize)) = Block {
-                                    name: key.as_ptr().cast_mut(),
-                                    base: position(head, 10),
-                                    first: start,
-                                    end: k,
-                                };
-                            }
-                            k += 1;
-                        }
-                    }
-                } else if same_name(name, c"ENTITIES") {
-                    (*first) = from;
-                    (*end) = i + 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    if (*d).nb > 1 {
-        qsort(
-            (*d).blocks as *mut c_void,
-            (*d).nb as usize,
-            size_of::<Block>(),
-            by_block as *mut c_void,
-        );
-    }
-    let layers: *mut Json = (*(*d).file).layers;
-    {
-        let mut i: i32 = 0;
-        while i < count(layers) {
-            {
-                let l: *mut Json = at(layers, i);
-                let dash: *mut i8 = dash_style(d, text(l, c"ltype".as_ptr().cast_mut()));
-                if (*dash) != 0 {
-                    setstr(l, c"dash".as_ptr().cast_mut(), dash);
-                }
-            }
-            i += 1;
-        }
-    }
-    return (section as i32) != 0 && !(*d).failed;
-}
-
-unsafe fn style_item(d: *mut Decoder, r: Rec, ctx: Instance) -> DxfItem {
-    let name = token(r, 8);
-    let line = token(r, 6);
-    let layer: i32 = if ctx.depth != 0 && (name.is_empty() || name == c"0") {
-        ctx.layer
-    } else {
-        layer_index(d, name.as_ptr().cast_mut())
-    };
-    let l: *mut Json = at((*(*d).file).layers, layer);
-    let aci: i32 = integer(r, 62, 256);
-    let lw: i32 = integer(r, 370, -1i32);
-    let mut rgb: u32 = color(text(l, c"color".as_ptr().cast_mut()), 2039583u32);
-    if field_value(r, 420).is_some() {
-        rgb = true_rgb(r);
-    } else if aci == 0 && ctx.depth != 0 {
-        rgb = ctx.color;
-    } else if aci != 0 && aci != 256 {
-        rgb = cad_aci(aci);
-    }
-    let dash: *mut i8 = if same_name(line, c"BYBLOCK") {
-        ctx.dash
-    } else {
-        dash_style(d, line.as_ptr().cast_mut())
-    };
-    return DxfItem {
-        layer: layer,
-        weight: if lw == (-2i32) { ctx.weight } else { lw },
-        rgb: rgb,
-        dash: if !dash.is_null() {
-            dash
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        ..Default::default()
-    };
-}
-
-unsafe fn dispose_item(e: *mut DxfItem) {
-    free((*e).v as *mut c_void);
-    (*e).v = null_mut::<DxfVertex>();
-    free((*e).label as *mut c_void);
-    (*e).label = null_mut::<i8>();
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn free_dxf(f: *mut DxfFile) {
-    if f.is_null() {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*f).count {
-            dispose_item((*f).items.offset(i as isize));
-            i += 1;
-        }
-    }
-    free((*f).items as *mut c_void);
-    drop((*f).layers);
-    free(f as *mut c_void);
-}
-
-unsafe fn emit_item(d: *mut Decoder, mut e: DxfItem) {
-    let f: *mut DxfFile = (*d).file;
-    let bytes: usize = if !e.label.is_null() {
-        strlen(e.label)
-    } else {
-        0usize
-    };
-    if e.kind == IMPORT_PATH && e.n < 2 {
-        dispose_item(&raw mut e);
-        return;
-    }
-    let mut box_: Bounds = Bounds::default();
-    dxf_bounds(&raw mut box_, &raw mut e);
-    if (((*d).failed as i32) != 0
-        || !box_.valid
-        || !(fpclassify(
-            2,
-            1,
-            -1i32,
-            -2i32,
-            0,
-            (box_.hi.x + box_.hi.y + box_.lo.x + box_.lo.y + e.radius + e.angle + e.height) as f64,
-        ) <= 0)
-        || length(box_.hi) > 1000000000000.0f64
-        || length(box_.lo) > 1000000000000.0f64
-        || (*f).count >= MAX_ITEMS
-        || (e.n as usize) > (MAX_VERTICES as usize) - (*f).points
-        || bytes > (MAX_LABEL_BYTES as usize) - (*f).text_bytes)
-    {
-        (*d).failed = true;
-        dispose_item(&raw mut e);
-        return;
-    }
-    if (*f).count == (*f).capacity {
-        (*f).capacity = if (*f).capacity != 0 {
-            ((*f).capacity * 2)
-        } else {
-            256
-        };
-        if (*f).capacity > MAX_ITEMS {
-            (*f).capacity = MAX_ITEMS;
-        }
-        (*f).items = (resize(
-            (*f).items as *mut c_void,
-            (((*f).capacity as usize) * size_of::<DxfItem>()),
-        ) as *mut DxfItem);
-    }
-    (*(*f).items.offset({
-        let old = (*f).count;
-        (*f).count += 1;
-        old
-    } as isize)) = e;
-    (*f).points += e.n as usize;
-    (*f).text_bytes += bytes;
-    include(&raw mut (*f).extent, box_.lo);
-    include(&raw mut (*f).extent, box_.hi);
-    let l: *mut Json = at((*f).layers, e.layer);
-    let n: *mut Json = get(l, c"count".as_ptr().cast_mut());
-    if n.is_null() {
-        setnum(l, c"count".as_ptr().cast_mut(), 1.0f64);
-    } else {
-        update_number(n, (*n).number + 1.0f64);
-    }
-}
-
-unsafe fn spend(d: *mut Decoder, n: i32) -> bool {
-    if n > (*d).budget {
-        (*d).failed = true;
-    } else {
-        (*d).budget -= n;
-    }
-    return !(*d).failed;
-}
-
 fn norm_angle(mut a: f64) -> f64 {
     a = fmod(a, 2.0f64 * 3.141592653589793f64);
     if a < 0.0f64 {
@@ -1265,520 +815,15 @@ fn same_pos(a: V, b: V) -> bool {
     return fabs(a.x - b.x) < 1e-09f64 && fabs(a.y - b.y) < 1e-09f64;
 }
 
-unsafe fn append_vertex(d: *mut Decoder, e: *mut DxfItem, vertex: DxfVertex, unique: bool) {
-    if (*d).failed {
-        return;
-    }
-    if (unique as i32) != 0
-        && (*e).n != 0
-        && (same_pos((*(*e).v.offset(((*e).n - 1) as isize)).pos, vertex.pos) as i32) != 0
-    {
-        (*(*e).v.offset(((*e).n - 1) as isize)).bulge = vertex.bulge;
-        return;
-    }
-    if (*e).n >= MAX_VERTICES || !spend(d, 1) {
-        (*d).failed = true;
-        return;
-    }
-    if (*e).n == 0 || ((*e).n & ((*e).n - 1)) == 0 {
-        (*e).v = (resize(
-            (*e).v as *mut c_void,
-            (((if (*e).n != 0 { ((*e).n * 2) } else { 1 }) as usize) * size_of::<DxfVertex>()),
-        ) as *mut DxfVertex);
-    }
-    (*(*e).v.offset({
-        let old = (*e).n;
-        (*e).n += 1;
-        old
-    } as isize)) = vertex;
-}
-
-unsafe fn add_pos(d: *mut Decoder, e: *mut DxfItem, pos: V) {
-    append_vertex(
-        d,
-        e,
-        DxfVertex {
-            pos: pos,
-            ..Default::default()
-        },
-        true,
-    );
-}
-
-unsafe fn flatten_path(d: *mut Decoder, e: *mut DxfItem) {
-    let mut flat: DxfItem = DxfItem::default();
-    {
-        let mut i: i32 = 0;
-        while i < (*e).n && !(*d).failed {
-            {
-                let a: DxfVertex = *(*e).v.offset(i as isize);
-                let b: DxfVertex = *(*e).v.offset(((i + 1) % (*e).n) as isize);
-                append_vertex(
-                    d,
-                    &raw mut flat,
-                    DxfVertex {
-                        pos: a.pos,
-                        z: a.z,
-                        bulge: 0.0f64,
-                    },
-                    false,
-                );
-                let mut c: V = V::default();
-                let mut rad: f64 = 0.0;
-                let mut start: f64 = 0.0;
-                let mut sweep: f64 = 0.0;
-                if ((i + 1 < (*e).n || ((*e).closed as i32) != 0)
-                    && (dxf_bulge(
-                        a.pos,
-                        b.pos,
-                        a.bulge,
-                        &raw mut c,
-                        &raw mut rad,
-                        &raw mut start,
-                        &raw mut sweep,
-                    ) as i32)
-                        != 0)
-                {
-                    let n: i32 =
-                        fmax(2.0f64, ceil((fabs(sweep) * 24.0f64) / 3.141592653589793f64)) as i32;
-                    {
-                        let mut k: i32 = 1;
-                        while k < n {
-                            {
-                                let pt0: V = add(
-                                    c,
-                                    rotate(
-                                        v(rad, 0.0f64),
-                                        start + (sweep * (k as f64)) / (n as f64),
-                                    ),
-                                );
-                                append_vertex(
-                                    d,
-                                    &raw mut flat,
-                                    DxfVertex {
-                                        pos: pt0,
-                                        z: a.z + ((b.z - a.z) * (k as f64)) / (n as f64),
-                                        bulge: 0.0f64,
-                                    },
-                                    false,
-                                );
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    free((*e).v as *mut c_void);
-    (*e).v = flat.v;
-    (*e).n = flat.n;
-}
-
-unsafe fn transform_path(d: *mut Decoder, e: *mut DxfItem, m: Map2) {
-    if similarity(m) == 0.0 {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < (*e).n {
-                if (*(*e).v.offset(i as isize)).bulge != 0.0 {
-                    flatten_path(d, e);
-                    break 'cycle1;
-                }
-                i += 1;
-            }
-        }
-    }
-    let reversed: bool = cross(m.u, m.v) < 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < (*e).n {
-            {
-                (*(*e).v.offset(i as isize)).pos = map_pos(m, (*(*e).v.offset(i as isize)).pos);
-                if reversed {
-                    (*(*e).v.offset(i as isize)).bulge = -(*(*e).v.offset(i as isize)).bulge;
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn conic(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
-    let ellipse: bool = entity(r, c"ELLIPSE");
-    let arc: bool = entity(r, c"ARC");
-    let c: V = position(r, 10);
-    let major: V = if (ellipse as i32) != 0 {
-        position(r, 11)
-    } else {
-        v(value_at(r, 40), 0.0f64)
-    };
-    let ratio: f64 = if (ellipse as i32) != 0 {
-        value_or(r, 40, 1.0f64)
-    } else {
-        1.0f64
-    };
-    let scale: f64 = similarity(m);
-    if length(major) < 1e-12f64 || ratio <= 0.0f64 || (!ellipse && major.x <= 0.0f64) {
-        (*(*d).file).skipped += 1;
-        return;
-    }
-    let minor: V = mul(
-        perp(major),
-        (if ((ellipse as i32) != 0 && value_or(r, 230, 1.0f64) < 0.0f64) {
-            (-ratio)
-        } else {
-            ratio
-        }),
-    );
-    let mut start: f64 = if (ellipse as i32) != 0 {
-        value_at(r, 41)
-    } else {
-        (if (arc as i32) != 0 {
-            ((value_at(r, 50) * 3.141592653589793f64) / 180.0f64)
-        } else {
-            0.0f64
-        })
-    };
-    let end: f64 = if (ellipse as i32) != 0 {
-        value_or(r, 42, 2.0f64 * 3.141592653589793f64)
-    } else {
-        (if (arc as i32) != 0 {
-            ((value_at(r, 51) * 3.141592653589793f64) / 180.0f64)
-        } else {
-            (2.0f64 * 3.141592653589793f64)
-        })
-    };
-    let mut sweep: f64 = positive_sweep(end - start);
-    e.anchor = map_pos(m, c);
-    e.radius = length(map_dir(m, major));
-    if !ellipse && scale > 0.0f64 {
-        e.kind = if (arc as i32) != 0 {
-            IMPORT_ARC
-        } else {
-            IMPORT_CIRCLE
-        };
-        if arc {
-            e.sweep = sweep;
-            e.angle = direction_of(map_dir(
-                m,
-                rotate(major, if cross(m.u, m.v) < 0.0f64 { end } else { start }),
-            ));
-        }
-    } else {
-        e.closed = !arc && sweep >= 2.0f64 * 3.141592653589793f64 - 1e-06f64;
-        if e.closed {
-            start = 0.0f64;
-            sweep = 2.0f64 * 3.141592653589793f64;
-            if scale > 0.0f64 {
-                e.ellipse = true;
-                e.angle = direction_of(map_dir(m, major));
-                e.height = length(map_dir(m, minor));
-            }
-        }
-        let n: i32 = fmax(
-            (if (ellipse as i32) != 0 { 8 } else { 4 }) as f64,
-            ceil((sweep * 36.0f64) / 3.141592653589793f64 - 1e-12f64),
-        ) as i32;
-        e.n = n + (!e.closed as i32);
-        e.v = (resize(
-            null_mut::<c_void>(),
-            ((e.n as usize) * size_of::<DxfVertex>()),
-        ) as *mut DxfVertex);
-        {
-            let mut k: i32 = 0;
-            while k < e.n {
-                {
-                    let a: f64 = start + (sweep * (k as f64)) / (n as f64);
-                    let point: V = add(c, add(mul(major, cos(a)), mul(minor, sin(a))));
-                    (*e.v.offset(k as isize)) = DxfVertex {
-                        pos: map_pos(m, point),
-                        ..Default::default()
-                    };
-                }
-                k += 1;
-            }
-        }
-    }
-    emit_item(d, e);
-}
-
 fn upright(r: Rec) -> bool {
     value_or(r, 230, 1.0f64) > 0.0f64
         && fabs(value_at(r, 210)) < 1e-09f64
         && fabs(value_at(r, 220)) < 1e-09f64
 }
 
-unsafe fn lightweight_path(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance, leader: bool) {
-    e.closed = !leader && (integer(r, 70, 0) & 1) != 0;
-    let mut a: DxfVertex = DxfVertex::default();
-    let mut pending: bool = false;
-    let z: f64 = if ctx.depth == 0 && !leader && (upright(r) as i32) != 0 {
-        value_at(r, 38)
-    } else {
-        0.0f64
-    };
-    for (code, value) in r.groups() {
-        if (*d).failed {
-            break;
-        }
-        if code == 10 {
-            if pending {
-                append_vertex(d, &raw mut e, a, !leader);
-            }
-            a = DxfVertex {
-                pos: v(real_value(Some(value), 0.0f64), 0.0f64),
-                z: z,
-                bulge: 0.0f64,
-            };
-            pending = true;
-        } else if code == 20 {
-            a.pos.y = real_value(Some(value), 0.0f64);
-        } else if !leader && code == 42 {
-            a.bulge = real_value(Some(value), 0.0f64);
-        }
-    }
-    if pending {
-        append_vertex(d, &raw mut e, a, !leader);
-    }
-    transform_path(
-        d,
-        &raw mut e,
-        if (leader as i32) != 0 {
-            ctx.map
-        } else {
-            composition(ctx.map, extrusion(r))
-        },
-    );
-    emit_item(d, e);
-}
-
 fn mesh_face(r: Rec) -> bool {
     let vf: i32 = integer(r, 70, 0);
     return (vf & 128) != 0 && (vf & 64) == 0;
-}
-
-unsafe fn poly_mesh(
-    d: *mut Decoder,
-    mut style: DxfItem,
-    r: Rec,
-    ctx: Instance,
-    flags: i32,
-    start: i32,
-    end: i32,
-) {
-    let mut verts: DxfItem = DxfItem::default();
-    style.mesh = ctx.depth == 0;
-    {
-        let mut i: i32 = start;
-        while i < end && !(*d).failed {
-            {
-                let vtx: Rec = (*d).records.get(i);
-                if !((flags & 64) != 0 && (mesh_face(vtx) as i32) != 0) {
-                    append_vertex(
-                        d,
-                        &raw mut verts,
-                        DxfVertex {
-                            pos: map_pos(ctx.map, position(vtx, 10)),
-                            z: if ctx.depth != 0 {
-                                0.0f64
-                            } else {
-                                value_at(vtx, 30)
-                            },
-                            ..Default::default()
-                        },
-                        false,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    if (flags & 64) != 0 {
-        {
-            let mut i: i32 = start;
-            'cycle2: while i < end && !(*d).failed {
-                {
-                    let face: Rec = (*d).records.get(i);
-                    if !mesh_face(face) {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let mut e: DxfItem = style;
-                    e.closed = true;
-                    {
-                        let mut j: i32 = 71;
-                        while j <= 74 {
-                            {
-                                let index: i32 = abs(integer(face, j, 0)) - 1;
-                                if index >= 0 && index < verts.n {
-                                    append_vertex(
-                                        d,
-                                        &raw mut e,
-                                        *verts.v.offset(index as isize),
-                                        false,
-                                    );
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    emit_item(d, e);
-                }
-                i += 1;
-            }
-        }
-    } else if verts.n != 0 {
-        let cols: i32 = clamp(integer(r, 72, 1) as f64, 1.0f64, verts.n as f64) as i32;
-        let rows: i32 = clamp(
-            integer(r, 71, 1) as f64,
-            1.0f64,
-            (((verts.n + cols) - 1) / cols) as f64,
-        ) as i32;
-        {
-            let mut k: i32 = 0;
-            while k < rows + cols && !(*d).failed {
-                {
-                    let row: bool = k < rows;
-                    let mut e: DxfItem = style;
-                    e.closed = (flags & (if (row as i32) != 0 { 32 } else { 1 })) != 0;
-                    {
-                        let mut i: i32 = 0;
-                        'cycle5: while (i < (if (row as i32) != 0 { cols } else { rows })) {
-                            {
-                                let j: i32 = if (row as i32) != 0 {
-                                    (k * cols + i)
-                                } else {
-                                    (i * cols + (k - rows))
-                                };
-                                if j >= verts.n {
-                                    break 'cycle5;
-                                }
-                                append_vertex(d, &raw mut e, *verts.v.offset(j as isize), false);
-                            }
-                            i += 1;
-                        }
-                    }
-                    emit_item(d, e);
-                }
-                k += 1;
-            }
-        }
-    }
-    dispose_item(&raw mut verts);
-}
-
-unsafe fn polyline(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance, start: i32, end: i32) {
-    let flags: i32 = integer(r, 70, 0);
-    if (flags & (16 | 64)) != 0 {
-        poly_mesh(d, e, r, ctx, flags, start, end);
-        return;
-    }
-    let poly3d: bool = (flags & 8) != 0;
-    let elev: f64 = if ctx.depth == 0 && (upright(r) as i32) != 0 {
-        value_at(r, 30)
-    } else {
-        0.0f64
-    };
-    e.closed = (flags & 1) != 0;
-    {
-        let mut i: i32 = start;
-        'cycle1: while i < end && !(*d).failed {
-            {
-                let vr: Rec = (*d).records.get(i);
-                if (integer(vr, 70, 0) & 16) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let z: f64 = if ctx.depth == 0 && (poly3d as i32) != 0 {
-                    value_at(vr, 30)
-                } else {
-                    elev
-                };
-                append_vertex(
-                    d,
-                    &raw mut e,
-                    DxfVertex {
-                        pos: position(vr, 10),
-                        z: z,
-                        bulge: if (poly3d as i32) != 0 {
-                            0.0f64
-                        } else {
-                            value_at(vr, 42)
-                        },
-                    },
-                    true,
-                );
-            }
-            i += 1;
-        }
-    }
-    transform_path(
-        d,
-        &raw mut e,
-        if (poly3d as i32) != 0 {
-            ctx.map
-        } else {
-            composition(ctx.map, extrusion(r))
-        },
-    );
-    emit_item(d, e);
-}
-
-unsafe fn solid_face(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance) {
-    let m: Map2 = ctx.map;
-    e.fill = !entity(r, c"3DFACE");
-    e.mesh = ctx.depth == 0 && !e.fill;
-    e.closed = true;
-    let fourth: bool = field_value(r, 13).is_some()
-        && (!same_pos(position(r, 12), position(r, 13))
-            || ((e.mesh as i32) != 0
-                && field_value(r, 33).is_some()
-                && value_at(r, 32) != value_at(r, 33)));
-    let mut keys: [i32; 4] = [
-        10,
-        11,
-        if (e.fill as i32) != 0 && (fourth as i32) != 0 {
-            13
-        } else {
-            12
-        },
-        if (e.fill as i32) != 0 { 12 } else { 13 },
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < 3 + (fourth as i32)) {
-            append_vertex(
-                d,
-                &raw mut e,
-                DxfVertex {
-                    pos: position(r, keys[i as usize]),
-                    z: if (e.mesh as i32) != 0 {
-                        value_at(r, keys[i as usize] + 20)
-                    } else {
-                        0.0f64
-                    },
-                    ..Default::default()
-                },
-                false,
-            );
-            i += 1;
-        }
-    }
-    transform_path(
-        d,
-        &raw mut e,
-        if (e.fill as i32) != 0 {
-            composition(m, extrusion(r))
-        } else {
-            m
-        },
-    );
-    emit_item(d, e);
 }
 
 /* Work in UTF-16 so pairs of DXF Unicode escapes survive as one character. */
@@ -1804,16 +849,6 @@ fn unit_at(s: &[u16], i: usize) -> u16 {
 /// True when `c` is one of the ASCII characters in `set` (like `wcschr` for a non-NUL `c`).
 fn among(set: &[u8], c: u16) -> bool {
     c != 0 && c < 128 && set.contains(&(c as u8))
-}
-
-/// Borrow a writable NUL-terminated UTF-16 string as a slice that includes the terminator.
-///
-/// # Safety
-/// `s` must be non-null, point to a writable NUL-terminated UTF-16 string, and not be
-/// accessed through any other path while the returned slice is in use.
-unsafe fn wide_text<'a>(s: *mut u16) -> &'a mut [u16] {
-    // SAFETY: the caller guarantees a terminated buffer, so wcslen(s) + 1 units are valid.
-    core::slice::from_raw_parts_mut(s, wcslen(s) + 1)
 }
 
 /// Decode `\U+XXXX` escapes and, for labels, `%%` control codes in place. Text ends at
@@ -2015,383 +1050,6 @@ fn wrap_label(s: &mut [u16], limit: i32) {
     }
 }
 
-unsafe fn label_value(d: *mut Decoder, r: Rec, multi: bool, height: f64) -> *mut i8 {
-    let last = token(r, 1).to_bytes();
-    let parts = || {
-        r.groups()
-            .filter(|&(code, _)| multi && code == 3)
-            .map(|(_, value)| value.to_bytes())
-    };
-    let bytes: usize = last.len() + parts().map(<[u8]>::len).sum::<usize>();
-    if bytes == 0 {
-        return null_mut::<i8>();
-    }
-    if bytes > (MAX_LABEL as usize) || !spend(d, bytes as i32) {
-        (*d).failed = true;
-        return null_mut::<i8>();
-    }
-    let mut raw: Vec<u8> = Vec::with_capacity(bytes + 1);
-    parts().for_each(|part| raw.extend_from_slice(part));
-    raw.extend_from_slice(last);
-    raw.push(0);
-    let w: *mut u16 =
-        (resize(null_mut::<c_void>(), (bytes + 1usize) * size_of::<u16>()) as *mut u16);
-    wide(w, (bytes as i32) + 1, raw.as_mut_ptr().cast());
-    core::mem::drop(raw);
-    // SAFETY: `wide` wrote a terminated string into `w`, and only `text` touches it
-    // until the conversion below.
-    let text = wide_text(w);
-    decode_codes(text, true);
-    if multi {
-        strip_mtext(text);
-        if height > 0.0f64 {
-            wrap_label(
-                text,
-                clamp(
-                    value_at(r, 41) / (height * 0.62f64),
-                    0.0f64,
-                    MAX_LABEL as f64,
-                ) as i32,
-            );
-        }
-    }
-    let size: i32 = WideCharToMultiByte(
-        65001u32,
-        0u32,
-        w,
-        -1i32,
-        null_mut::<i8>(),
-        0,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    );
-    let mut value: *mut i8 = null_mut::<i8>();
-    if size > 1 && (*w.offset(wcsspn(w, wide_ptr!(" \r\n\t")) as isize) as i32) != 0 {
-        value = (resize(null_mut::<c_void>(), size as usize) as *mut i8);
-        WideCharToMultiByte(
-            65001u32,
-            0u32,
-            w,
-            -1i32,
-            value,
-            size,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        );
-    }
-    free(w as *mut c_void);
-    return value;
-}
-
-unsafe fn text_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, mut m: Map2) {
-    let multi: bool = entity(r, c"MTEXT");
-    if (entity(r, c"ATTRIB") as i32) != 0 && (integer(r, 70, 0) & 1) != 0 {
-        return;
-    }
-    let h: f64 = value_or(r, 40, 1.0f64);
-    let mut a: f64 = (value_at(r, 50) * 3.141592653589793f64) / 180.0f64;
-    e.label = label_value(d, r, multi, h);
-    if e.label.is_null() {
-        return;
-    }
-    e.kind = IMPORT_LABEL;
-    let mut pivot: V = position(r, 10);
-    if multi {
-        let attachment: i32 = (clamp(integer(r, 71, 1) as f64, 1.0f64, 9.0f64) as i32) - 1;
-        e.align = attachment % 3;
-        e.baseline = 2 - attachment / 3;
-        if field_value(r, 11).is_some() {
-            a = atan2(value_at(r, 21), value_at(r, 11));
-        }
-    } else {
-        let horizontal: i32 = integer(r, 72, 0);
-        let vertical: i32 = integer(r, 73, 0);
-        if (horizontal != 0 || vertical != 0)
-            && horizontal != 3
-            && horizontal != 5
-            && field_value(r, 11).is_some()
-        {
-            pivot = position(r, 11);
-        }
-        e.align = if horizontal == 1 || horizontal == 4 {
-            1
-        } else {
-            (if horizontal == 2 { 2 } else { 0 })
-        };
-        e.baseline = if horizontal == 4 || vertical == 2 {
-            1
-        } else {
-            (if vertical == 3 { 2 } else { 0 })
-        };
-        m = composition(m, extrusion(r));
-    }
-    let dir: V = v(cos(a), sin(a));
-    e.anchor = map_pos(m, pivot);
-    e.angle = direction_of(map_dir(m, dir));
-    let scale: f64 = length(map_dir(m, perp(dir)));
-    e.height = if h > 0.0f64 {
-        (h * (if scale > 0.0f64 { scale } else { 1.0f64 }))
-    } else {
-        1.0f64
-    };
-    emit_item(d, e);
-}
-
-/* Evaluate rational splines in homogeneous coordinates with de Boor's algorithm.
-Control vertices here use z as the weight, not a survey elevation. */
-
-unsafe fn sample_spline(
-    d: *mut Decoder,
-    out: *mut DxfItem,
-    ctrl: DxfItem,
-    degree: i32,
-    knots: *mut f64,
-    nk: i32,
-    limit: i32,
-    unique: bool,
-) {
-    if (degree < 1
-        || degree > 32
-        || ctrl.n <= degree
-        || nk != ctrl.n + degree + 1
-        || (*knots.offset(ctrl.n as isize)) <= (*knots.offset(degree as isize)))
-    {
-        {
-            let mut i: i32 = 0;
-            while i < ctrl.n {
-                append_vertex(
-                    d,
-                    out,
-                    DxfVertex {
-                        pos: (*ctrl.v.offset(i as isize)).pos,
-                        ..Default::default()
-                    },
-                    unique,
-                );
-                i += 1;
-            }
-        }
-        return;
-    }
-    let n: i32 = clamp((ctrl.n * 8) as f64, 16.0f64, limit as f64) as i32;
-    if !spend(d, ((n + 1) * degree * (degree + 1)) / 2) {
-        return;
-    }
-    let start: f64 = *knots.offset(degree as isize);
-    let dt: f64 = (*knots.offset(ctrl.n as isize)) - start;
-    let mut k: i32 = degree;
-    {
-        let mut s: i32 = 0;
-        while s <= n && !(*d).failed {
-            {
-                let t: f64 = if s == n {
-                    (*knots.offset(ctrl.n as isize))
-                } else {
-                    (start + (dt * (s as f64)) / (n as f64))
-                };
-                while (k < ctrl.n - 1
-                    && (*knots.offset((k + 1) as isize)) <= t
-                    && (*knots.offset((k + 1) as isize)) < (*knots.offset(ctrl.n as isize)))
-                {
-                    k += 1;
-                }
-                let mut coords: [V; 33] = [V::default(); 33];
-                let mut w: [f64; 33] = [0.0; 33];
-                {
-                    let mut j: i32 = 0;
-                    while j <= degree {
-                        {
-                            let vertex: DxfVertex = *ctrl.v.offset(((k - degree) + j) as isize);
-                            w[j as usize] = vertex.z;
-                            coords[j as usize] = mul(vertex.pos, w[j as usize]);
-                        }
-                        j += 1;
-                    }
-                }
-                {
-                    let mut step: i32 = 1;
-                    while step <= degree {
-                        {
-                            {
-                                let mut j: i32 = degree;
-                                while j >= step {
-                                    {
-                                        let i: i32 = (k - degree) + j;
-                                        let delta: f64 = (*knots
-                                            .offset((((i + degree) - step) + 1) as isize))
-                                            - (*knots.offset(i as isize));
-                                        let u: f64 = if delta != 0.0 {
-                                            ((t - (*knots.offset(i as isize))) / delta)
-                                        } else {
-                                            0.0f64
-                                        };
-                                        coords[j as usize] = add(
-                                            mul(coords[(j - 1) as usize], 1.0f64 - u),
-                                            mul(coords[j as usize], u),
-                                        );
-                                        w[j as usize] =
-                                            (1.0f64 - u) * w[(j - 1) as usize] + u * w[j as usize];
-                                    }
-                                    j -= 1;
-                                }
-                            }
-                        }
-                        step += 1;
-                    }
-                }
-                let point: V = mul(
-                    coords[degree as usize],
-                    if w[degree as usize] != 0.0 {
-                        (1.0f64 / w[degree as usize])
-                    } else {
-                        1.0f64
-                    },
-                );
-                append_vertex(
-                    d,
-                    out,
-                    DxfVertex {
-                        pos: point,
-                        ..Default::default()
-                    },
-                    unique,
-                );
-            }
-            s += 1;
-        }
-    }
-}
-
-unsafe fn sample_fit_points(d: *mut Decoder, out: *mut DxfItem, fit: DxfItem) {
-    if fit.n < 3 {
-        {
-            let mut i: i32 = 0;
-            while i < fit.n {
-                add_pos(d, out, (*fit.v.offset(i as isize)).pos);
-                i += 1;
-            }
-        }
-        return;
-    }
-    add_pos(d, out, (*fit.v.offset(0isize)).pos);
-    {
-        let mut i: i32 = 0;
-        while i + 1 < fit.n && !(*d).failed {
-            {
-                let a: V = (*fit.v.offset((if i != 0 { (i - 1) } else { 0 }) as isize)).pos;
-                let b: V = (*fit.v.offset(i as isize)).pos;
-                let c: V = (*fit.v.offset((i + 1) as isize)).pos;
-                let end: V = (*fit
-                    .v
-                    .offset((if i + 2 < fit.n { (i + 2) } else { (i + 1) }) as isize))
-                .pos;
-                {
-                    let mut s: i32 = 1;
-                    while s <= 8 {
-                        {
-                            let t: f64 = (s as f64) / 8.0f64;
-                            let t2: f64 = t * t;
-                            let t3: f64 = t2 * t;
-                            let pos: V = add(
-                                add(
-                                    mul(a, ((-t) + 2.0f64 * t2) - t3),
-                                    mul(b, (2.0f64 - 5.0f64 * t2) + 3.0f64 * t3),
-                                ),
-                                add(
-                                    mul(c, (t + 4.0f64 * t2) - 3.0f64 * t3),
-                                    mul(end, (-t2) + t3),
-                                ),
-                            );
-                            append_vertex(
-                                d,
-                                out,
-                                DxfVertex {
-                                    pos: mul(pos, 0.5f64),
-                                    ..Default::default()
-                                },
-                                false,
-                            );
-                        }
-                        s += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn spline_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
-    let mut ctrl: DxfItem = DxfItem::default();
-    let mut fit: DxfItem = DxfItem::default();
-    let degree: i32 = integer(r, 71, 3);
-    let mut nk: i32 = 0;
-    let mut nw: i32 = 0;
-    // Knots fill from the front and weights from the back; a record has at most
-    // r.len() of them combined, so the two never meet.
-    let mut values: Vec<f64> = vec![0.0f64; r.pairs.len() + 1];
-    let last = r.pairs.len().saturating_sub(1);
-    for (code, value) in r.groups() {
-        if (*d).failed {
-            break;
-        }
-        if code == 10 || code == 11 {
-            append_vertex(
-                d,
-                if code == 10 {
-                    (&raw mut ctrl)
-                } else {
-                    (&raw mut fit)
-                },
-                DxfVertex {
-                    pos: v(real_value(Some(value), 0.0f64), 0.0f64),
-                    z: 1.0f64,
-                    bulge: 0.0f64,
-                },
-                false,
-            );
-        } else if code == 20 && ctrl.n != 0 {
-            (*ctrl.v.offset((ctrl.n - 1) as isize)).pos.y = real_value(Some(value), 0.0f64);
-        } else if code == 21 && fit.n != 0 {
-            (*fit.v.offset((fit.n - 1) as isize)).pos.y = real_value(Some(value), 0.0f64);
-        } else if code == 40 {
-            values[nk as usize] = real_value(Some(value), 0.0f64);
-            nk += 1;
-        } else if code == 41 {
-            values[last - nw as usize] = real_value(Some(value), 1.0f64);
-            nw += 1;
-        }
-    }
-    if nw == ctrl.n {
-        {
-            let mut i: i32 = 0;
-            while i < ctrl.n {
-                (*ctrl.v.offset(i as isize)).z = values[last - i as usize];
-                i += 1;
-            }
-        }
-    }
-    e.closed = (integer(r, 70, 0) & 1) != 0;
-    if fit.n >= 2 && (degree < 1 || degree > 32 || ctrl.n <= degree || nk != ctrl.n + degree + 1) {
-        sample_fit_points(d, &raw mut e, fit);
-    } else {
-        sample_spline(
-            d,
-            &raw mut e,
-            ctrl,
-            degree,
-            values.as_mut_ptr(),
-            nk,
-            512,
-            false,
-        );
-    }
-    dispose_item(&raw mut fit);
-    dispose_item(&raw mut ctrl);
-    transform_path(d, &raw mut e, m);
-    emit_item(d, e);
-}
-
 /// The groups of a record not yet read, consumed in order like HATCH data.
 struct Cursor<'a> {
     rest: Rec<'a>,
@@ -2427,798 +1085,1542 @@ fn pair_pos(s: &mut Cursor, key: i32) -> V {
     v(x, consume(s, key + 10, 0.0f64))
 }
 
-unsafe fn boundary_spline(d: *mut Decoder, s: &mut Cursor, e: *mut DxfItem) {
-    let degree: i32 = clamp(consume(s, 94, 3.0f64), 1.0f64, 33.0f64) as i32;
-    let rational: bool = consume(s, 73, 0.0f64) != 0.0f64;
-    consume(s, 74, 0.0f64);
-    let nk: i32 = qty(s, 95);
-    let nc: i32 = qty(s, 96);
-    let mut used: i32 = 0;
-    let mut knots: *mut f64 = null_mut::<f64>();
-    let mut ctrl: DxfItem = DxfItem::default();
-    while (used < nk && (next_key(s, 40) as i32) != 0) {
-        if used == 0 || (used & (used - 1)) == 0 {
-            knots = (resize(
-                knots as *mut c_void,
-                (((if used != 0 { (2 * used) } else { 1 }) as usize) * size_of::<f64>()),
-            ) as *mut f64);
-        }
-        (*knots.offset({
-            let old = used;
-            used += 1;
-            old
-        } as isize)) = consume(s, 40, 0.0f64);
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < nc && (next_key(s, 10) as i32) != 0 && !(*d).failed) {
-            {
-                let c: V = pair_pos(s, 10);
-                append_vertex(
-                    d,
-                    &raw mut ctrl,
-                    DxfVertex {
-                        pos: c,
-                        z: if (rational as i32) != 0 {
-                            consume(s, 42, 1.0f64)
-                        } else {
-                            1.0f64
-                        },
-                        bulge: 0.0f64,
-                    },
-                    false,
-                );
-            }
-            i += 1;
-        }
-    }
-    let mut fit: DxfItem = DxfItem::default();
-    if next_key(s, 97)
-        && (real_value(s.rest.groups().next().map(|(_, value)| value), -1.0f64) == 0.0f64
-            || s.rest.pairs.get(1).is_some_and(|p| p.code == 11))
-    {
-        let nf: i32 = qty(s, 97);
-        {
-            let mut i: i32 = 0;
-            while (i < nf && (next_key(s, 11) as i32) != 0 && !(*d).failed) {
-                append_vertex(
-                    d,
-                    &raw mut fit,
-                    DxfVertex {
-                        pos: pair_pos(s, 11),
-                        ..Default::default()
-                    },
-                    false,
-                );
-                i += 1;
-            }
-        }
-    }
-    if next_key(s, 12) {
-        pair_pos(s, 12);
-    }
-    if next_key(s, 13) {
-        pair_pos(s, 13);
-    }
-    if fit.n >= 2 && (degree > 32 || ctrl.n <= degree || used != ctrl.n + degree + 1) {
-        sample_fit_points(d, e, fit);
-    } else {
-        sample_spline(d, e, ctrl, degree, knots, used, 256, true);
-    }
-    dispose_item(&raw mut fit);
-    free(knots as *mut c_void);
-    dispose_item(&raw mut ctrl);
+/// One closed boundary of a hatch.
+struct Loop {
+    shape: Shape,
+    bounds: Bounds,
+    /// Twice the signed area.
+    area: f64,
+    /// The smallest boundary around this one.
+    parent: Option<usize>,
+    /// Whether an odd number of boundaries surround this one.
+    hole: bool,
 }
 
-unsafe fn boundary_arc(d: *mut Decoder, s: &mut Cursor, e: *mut DxfItem, ellipse: bool) {
-    let c: V = pair_pos(s, 10);
-    let major: V = if (ellipse as i32) != 0 {
-        pair_pos(s, 11)
-    } else {
-        v(consume(s, 40, 0.0f64), 0.0f64)
+fn in_loop(p: V, path: &[DxfVertex]) -> bool {
+    let Some(last) = path.last() else {
+        return false;
     };
-    let ratio: f64 = if (ellipse as i32) != 0 {
-        consume(s, 40, 1.0f64)
-    } else {
-        1.0f64
-    };
-    let minor: V = mul(perp(major), ratio);
-    let mut a: f64 = (consume(s, 50, 0.0f64) * 3.141592653589793f64) / 180.0f64;
-    let mut end: f64 = (consume(s, 51, 0.0f64) * 3.141592653589793f64) / 180.0f64;
-    if (ellipse as i32) != 0 && ratio > 0.0f64 {
-        a = atan2(sin(a), ratio * cos(a));
-        end = atan2(sin(end), ratio * cos(end));
-    }
-    let dir: f64 = (if consume(s, 73, 1.0f64) != 0.0 {
-        1
-    } else {
-        (-1i32)
-    }) as f64;
-    let sweep: f64 = positive_sweep(end - a);
-    let count0: i32 = fmax(
-        (if (ellipse as i32) != 0 { 6 } else { 4 }) as f64,
-        ceil((sweep * 30.0f64) / 3.141592653589793f64 - 1e-12f64),
-    ) as i32;
-    {
-        let mut i: i32 = 0;
-        while i <= count0 {
-            {
-                let t: f64 = dir * (a + (sweep * (i as f64)) / (count0 as f64));
-                add_pos(d, e, add(c, add(mul(major, cos(t)), mul(minor, sin(t)))));
-            }
-            i += 1;
+    let mut inside = false;
+    let mut b = last.pos;
+    for vertex in path {
+        let a = vertex.pos;
+        if (a.y > p.y) != (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x {
+            inside = !inside;
         }
+        b = a;
     }
+    inside
 }
 
-unsafe fn boundary(d: *mut Decoder, s: &mut Cursor, e: *mut DxfItem) {
-    let flags: i32 = clamp(consume(s, 92, 0.0f64), 0.0f64, 65535.0f64) as i32;
-    (*e).closed = true;
-    if (flags & 2) != 0 {
-        let bulges: bool = consume(s, 72, 0.0f64) != 0.0f64;
-        consume(s, 73, 0.0f64);
-        let n: i32 = qty(s, 93);
-        {
-            let mut i: i32 = 0;
-            while (i < n && (next_key(s, 10) as i32) != 0 && !(*d).failed) {
-                {
-                    let pos: V = pair_pos(s, 10);
-                    let b: f64 = if (bulges as i32) != 0 {
-                        consume(s, 42, 0.0f64)
-                    } else {
-                        0.0f64
-                    };
-                    append_vertex(
-                        d,
-                        e,
-                        DxfVertex {
-                            pos: pos,
-                            z: 0.0f64,
-                            bulge: b,
-                        },
-                        false,
-                    );
-                }
-                i += 1;
-            }
-        }
-        if bulges {
-            flatten_path(d, e);
-        }
-    } else {
-        let n: i32 = qty(s, 93);
-        {
-            let mut i: i32 = 0;
-            'cycle2: while (i < n && (next_key(s, 72) as i32) != 0 && !(*d).failed) {
-                {
-                    let type_: f64 = consume(s, 72, 0.0f64);
-                    if type_ == 1.0f64 {
-                        add_pos(d, e, pair_pos(s, 10));
-                        add_pos(d, e, pair_pos(s, 11));
-                    } else if type_ == 2.0f64 || type_ == 3.0f64 {
-                        boundary_arc(d, s, e, type_ == 3.0f64);
-                    } else if type_ == 4.0f64 {
-                        boundary_spline(d, s, e);
-                    } else {
-                        break 'cycle2;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    if (*e).n > 1
-        && (same_pos(
-            (*(*e).v.offset(0isize)).pos,
-            (*(*e).v.offset(((*e).n - 1) as isize)).pos,
-        ) as i32)
-            != 0
-    {
-        (*e).n -= 1;
-    }
-    if next_key(s, 97) {
-        let n: i32 = qty(s, 97);
-        {
-            let mut i: i32 = 0;
-            while (i < n && (next_key(s, 330) as i32) != 0) {
-                consume(s, 330, 0.0f64);
-                i += 1;
-            }
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct DxfLoop {
-    pub path: DxfItem,
-    pub box_: Bounds,
-    pub area: f64,
-    pub parent: i32,
-    pub depth: i32,
-}
-unsafe fn in_loop(p: V, loop_: *mut DxfLoop) -> bool {
-    let e: *mut DxfItem = &raw mut (*loop_).path;
-    let mut inside: bool = false;
-    {
-        let mut i: i32 = 0;
-        let mut j: i32 = (*e).n - 1;
-        while i < (*e).n {
-            {
-                let a: V = (*(*e).v.offset(i as isize)).pos;
-                let b: V = (*(*e).v.offset(j as isize)).pos;
-                if (((a.y > p.y) as i32) != ((b.y > p.y) as i32)
-                    && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x)
-                {
-                    inside = !inside;
-                }
-            }
-            j = {
-                let old = i;
-                i += 1;
-                old
-            };
-        }
-    }
-    return inside;
-}
-
-unsafe fn reverse_path(e: *mut DxfItem) {
-    {
-        let mut i: i32 = 0;
-        let mut j: i32 = (*e).n - 1;
-        while i < j {
-            {
-                let temp: DxfVertex = *(*e).v.offset(i as isize);
-                (*(*e).v.offset(i as isize)) = *(*e).v.offset(j as isize);
-                (*(*e).v.offset(j as isize)) = temp;
-            }
-            {
-                i += 1;
-                j -= 1
-            };
-        }
-    }
-}
-
-/* Join holes to the nearest outer vertex with a doubled, zero-area edge.
-The resulting contour retains islands under even-odd and winding fills. */
-
-unsafe fn bridge_hole(d: *mut Decoder, outer: *mut DxfItem, hole: *mut DxfItem) {
-    let n: i32 = (*outer).n + (*hole).n + 2;
-    if n > MAX_VERTICES || !spend(d, n) {
-        (*d).failed = true;
-        return;
-    }
-    let mut best: i32 = 0;
-    let mut bestD: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        while i < (*outer).n {
-            {
-                let distance: f64 = dist(
-                    (*(*outer).v.offset(i as isize)).pos,
-                    (*(*hole).v.offset(0isize)).pos,
-                );
-                if distance < bestD {
-                    bestD = distance;
-                    best = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    let vtx: *mut DxfVertex = (resize(
-        (*outer).v as *mut c_void,
-        ((n as usize) * size_of::<DxfVertex>()),
-    ) as *mut DxfVertex);
-    memmove(
-        vtx.offset(best as isize)
-            .offset((*hole).n as isize)
-            .offset(2isize) as *mut c_void,
-        vtx.offset(best as isize) as *mut c_void,
-        ((((*outer).n - best) as usize) * size_of::<DxfVertex>()),
-    );
-    memcpy(
-        vtx.offset(best as isize).offset(1isize) as *mut c_void,
-        (*hole).v as *mut c_void,
-        (((*hole).n as usize) * size_of::<DxfVertex>()),
-    );
-    (*vtx.offset((best + (*hole).n + 1) as isize)) = *(*hole).v.offset(0isize);
-    (*outer).v = vtx;
-    (*outer).n = n;
-}
-
-unsafe fn emit_hatches(d: *mut Decoder, loops: *mut DxfLoop, n: i32) {
-    if n > 8192 || !spend(d, n * n) {
-        (*d).failed = true;
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: *mut DxfLoop = loops.offset(i as isize);
-                let probe: V = (*(*a).path.v.offset(0isize)).pos;
-                (*a).parent = -1i32;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < n {
-                        {
-                            let b: *mut DxfLoop = loops.offset(j as isize);
-                            if fabs((*b).area) <= fabs((*a).area)
-                                || probe.x < (*b).box_.lo.x
-                                || probe.x > (*b).box_.hi.x
-                                || probe.y < (*b).box_.lo.y
-                                || probe.y > (*b).box_.hi.y
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !spend(d, (*b).path.n) {
-                                return;
-                            }
-                            if !in_loop(probe, b) {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            (*a).depth += 1;
-                            if ((*a).parent < 0
-                                || fabs((*b).area)
-                                    < fabs((*loops.offset((*a).parent as isize)).area))
-                            {
-                                (*a).parent = j;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < n && !(*d).failed {
-            {
-                if ((*loops.offset(i as isize)).depth % 2) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let outer: *mut DxfItem = &raw mut (*loops.offset(i as isize)).path;
-                let mut has_holes: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < n && !(*d).failed {
-                        {
-                            if (*loops.offset(j as isize)).parent != i
-                                || ((*loops.offset(j as isize)).depth % 2) == 0
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if (!has_holes && (*loops.offset(i as isize)).area < 0.0f64) {
-                                reverse_path(outer);
-                            }
-                            has_holes = true;
-                            if (*loops.offset(j as isize)).area >= 0.0f64 {
-                                reverse_path(&raw mut (*loops.offset(j as isize)).path);
-                            }
-                            bridge_hole(d, outer, &raw mut (*loops.offset(j as isize)).path);
-                        }
-                        j += 1;
-                    }
-                }
-                emit_item(d, *outer);
-                (*outer).v = null_mut::<DxfVertex>();
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn hatch_entity(d: *mut Decoder, style: DxfItem, r: Rec, m: Map2) {
-    let mut s: Cursor = Cursor { rest: r };
-    if !seek_key(&mut s, 91) {
-        return;
-    }
-    let paths: i32 = qty(&mut s, 91);
-    let mut n: i32 = 0;
-    let mut loops: *mut DxfLoop = null_mut::<DxfLoop>();
-    let mut total: usize = 0usize;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < paths && !(*d).failed && seek_key(&mut s, 92)) {
-            {
-                let mut path: DxfItem = style;
-                boundary(d, &mut s, &raw mut path);
-                if (path.n < 3 || ((*d).failed as i32) != 0) {
-                    dispose_item(&raw mut path);
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                total += path.n as usize;
-                if total > (MAX_VERTICES as usize) || n >= 8192 {
-                    dispose_item(&raw mut path);
-                    (*d).failed = true;
-                    break 'cycle1;
-                }
-                transform_path(d, &raw mut path, m);
-                if n == 0 || (n & (n - 1)) == 0 {
-                    loops = (resize(
-                        loops as *mut c_void,
-                        (((if n != 0 { (2 * n) } else { 1 }) as usize) * size_of::<DxfLoop>()),
-                    ) as *mut DxfLoop);
-                }
-                let loop_: *mut DxfLoop = loops.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize);
-                (*loop_) = DxfLoop {
-                    path: path,
-                    ..Default::default()
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < path.n {
-                        {
-                            include(&raw mut (*loop_).box_, (*path.v.offset(j as isize)).pos);
-                            (*loop_).area += cross(
-                                (*path.v.offset(j as isize)).pos,
-                                (*path.v.offset(((j + 1) % path.n) as isize)).pos,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let lines: Rec = Rec {
-        name: c"",
-        ..s.rest
-    };
-    let solid: bool =
-        integer(r, 70, 0) == 1 || same_name(token(r, 2), c"SOLID") || integer(lines, 450, 0) == 1;
-    let angle: f64 =
-        (value_or(lines, 53, value_or(lines, 52, 45.0f64)) * 3.141592653589793f64) / 180.0f64;
-    let dir: V = v(cos(angle), sin(angle));
-    let mut spacing: f64 = fabs(cross(dir, v(value_at(lines, 45), value_at(lines, 46))));
-    if !(spacing > 0.0f64) {
-        spacing = fmax(value_or(lines, 41, 1.0f64), 1e-06f64);
-    }
-    let scale: f64 = sqrt(fabs(cross(m.u, m.v)));
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let e: *mut DxfItem = &raw mut (*loops.offset(i as isize)).path;
-                (*e).fill = solid;
-                if !solid {
-                    (*e).hatch = true;
-                    (*e).angle = direction_of(map_dir(m, dir));
-                    (*e).spacing = spacing * (if scale != 0.0 { scale } else { 1.0f64 });
-                }
-            }
-            i += 1;
-        }
-    }
-    if !(*d).failed {
-        emit_hatches(d, loops, n);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            dispose_item(&raw mut (*loops.offset(i as isize)).path);
-            i += 1;
-        }
-    }
-    free(loops as *mut c_void);
-}
-
-unsafe fn insert_block(d: *mut Decoder, e: DxfItem, r: Rec, ctx: Instance) {
-    let mut key: Block = Block {
-        name: token(r, 2).as_ptr().cast_mut(),
+fn flat_vertex(pos: V) -> DxfVertex {
+    DxfVertex {
+        pos,
         ..Default::default()
-    };
-    let block: *mut Block = ((if (*d).nb != 0 {
-        bsearch(
-            &raw mut key as *mut c_void,
-            (*d).blocks as *mut c_void,
-            (*d).nb as usize,
-            size_of::<Block>(),
-            by_block as *mut c_void,
-        )
-    } else {
-        null_mut::<c_void>()
-    }) as *mut Block);
-    if block.is_null() || ctx.depth >= MAX_NESTING {
-        (*(*d).file).skipped += 1;
-        return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < ctx.depth {
-            if (*d).chain[i as usize] == block {
-                (*(*d).file).skipped += 1;
+}
+
+/// Whether a spline has a supported degree and the knots its points require.
+fn spline_fits(degree: usize, points: usize, knots: usize) -> bool {
+    (1..=MAX_DEGREE).contains(&degree) && points > degree && knots == points + degree + 1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dxf_bounds(out: *mut Bounds, item: *mut DxfItem) {
+    // SAFETY: callers pass valid bounds and item pointers, and a path item owns
+    // `n` initialized vertices at `v`.
+    let (out, item, vertices) = unsafe {
+        let item = &*item;
+        let path = item.kind == IMPORT_PATH && item.n > 0 && !item.v.is_null();
+        let vertices: &[DxfVertex] = if path {
+            std::slice::from_raw_parts(item.v, item.n as usize)
+        } else {
+            &[]
+        };
+        (&mut *out, item, vertices)
+    };
+    item_bounds(out, item, vertices);
+}
+
+/// The dash style for a line type name, judged by the words in it. `dashed` holds
+/// the drawing's own line types that have gaps.
+fn dash_style(dashed: &HashSet<Vec<u8>>, name: &CStr) -> &'static CStr {
+    let name = name.to_bytes();
+    let key = name[..name.len().min(255)].to_ascii_uppercase();
+    let has = |words: &[&str]| {
+        words
+            .iter()
+            .any(|word| key.windows(word.len()).any(|w| w == word.as_bytes()))
+    };
+    if matches!(&key[..], b"" | b"CONTINUOUS" | b"BYLAYER" | b"BYBLOCK") {
+        c""
+    } else if has(&["HIDDEN"]) {
+        c"hidden"
+    } else if has(&["CENTER", "CENTRE", "PHANTOM", "DASHDOT", "DIVIDE"]) {
+        c"center"
+    } else if has(&["DOT"]) {
+        c"dot"
+    } else if has(&["DASH"]) || dashed.contains(&key) {
+        c"dashed"
+    } else {
+        c""
+    }
+}
+
+fn true_rgb(r: Rec) -> u32 {
+    clamp(value_at(r, 420), 0.0f64, 16777215.0f64) as u32
+}
+
+/// False when a coordinate group (codes 10-59, 110-149, 210-239) does not hold a
+/// finite number within range, which marks a corrupt drawing.
+fn finite_coordinates(r: Rec) -> bool {
+    r.groups().all(|(key, value)| {
+        !matches!(key, 10..=59 | 110..=149 | 210..=239)
+            || real_value(Some(value), f64::NAN).is_finite()
+    })
+}
+
+impl<'a> Decoder<'a> {
+    fn new(records: &'a Records) -> Self {
+        Self {
+            records,
+            blocks: Vec::new(),
+            visits: 0,
+            budget: 64000000,
+            chain: [0; MAX_NESTING],
+            dashed: HashSet::new(),
+            layers: Vec::new(),
+            layer_index: HashMap::new(),
+            items: Vec::new(),
+            units: 0,
+            measurement: -1,
+            skipped: 0,
+            points: 0,
+            text_bytes: 0,
+            extent: Bounds::default(),
+            version: [0; 48],
+            failed: false,
+        }
+    }
+
+    /// The index of a layer, added when the drawing has not named it yet. Fails
+    /// the decode and returns None for a name or layer count over the limits.
+    fn layer(&mut self, name: &'a CStr) -> Option<usize> {
+        let name = if name.is_empty() { c"0" } else { name };
+        if name.count_bytes() > 480 {
+            self.failed = true;
+            return None;
+        }
+        if let Some(&index) = self.layer_index.get(name) {
+            return Some(index);
+        }
+        let index = self.layers.len();
+        if index >= IMPORT_LAYER_LIMIT as usize {
+            self.failed = true;
+            return None;
+        }
+        self.layers.push(Layer {
+            name,
+            rgb: 0x1f1f1f,
+            on: true,
+            table: None,
+            weight: None,
+            dash: c"",
+            used: 0,
+        });
+        self.layer_index.insert(name, index);
+        Some(index)
+    }
+
+    fn table_entry(&mut self, r: Rec<'a>) {
+        let name = token(r, 2);
+        if name.is_empty() {
+            return;
+        }
+        if entity(r, c"LAYER") {
+            let Some(index) = self.layer(name) else {
+                return;
+            };
+            let l = &mut self.layers[index];
+            let aci = integer(r, 62, 7);
+            let lw = integer(r, 370, -3);
+            l.rgb = if field_value(r, 420).is_some() {
+                true_rgb(r)
+            } else {
+                cad_aci(aci)
+            };
+            l.on = aci >= 0;
+            l.table = Some(((integer(r, 70, 0) & 1) != 0, token(r, 6)));
+            if lw >= 0 {
+                l.weight = Some(lw);
+            }
+        } else if entity(r, c"LTYPE") {
+            let name = name.to_bytes();
+            if self.dashed.len() >= IMPORT_LAYER_LIMIT as usize || name.len() > 255 {
                 return;
             }
-            i += 1;
+            let gap = |(code, value)| code == 49 && real_value(Some(value), 0.0) < 0.0;
+            if r.groups().any(gap) {
+                // Upper-cased like the key in `dash_style`.
+                self.dashed.insert(name.to_ascii_uppercase());
+            }
         }
     }
-    (*d).chain[ctx.depth as usize] = block;
-    let mut child: Instance = Instance {
-        map: ctx.map,
-        layer: e.layer,
-        weight: e.weight,
-        depth: ctx.depth + 1,
-        color: e.rgb,
-        dash: e.dash,
-    };
-    if entity(r, c"DIMENSION") {
-        expand(d, (*block).first, (*block).end, child);
-        return;
-    }
-    let angle: f64 = (value_at(r, 50) * 3.141592653589793f64) / 180.0f64;
-    let mut sx: f64 = value_or(r, 41, 1.0f64);
-    let mut sy: f64 = value_or(r, 42, 1.0f64);
-    if sx == 0.0 {
-        sx = 1.0f64;
-    }
-    if sy == 0.0 {
-        sy = 1.0f64;
-    }
-    let dir: V = v(cos(angle), sin(angle));
-    let base: Map2 = composition(
-        composition(ctx.map, extrusion(r)),
-        Map2 {
-            u: dir,
-            v: perp(dir),
-            origin: position(r, 10),
-        },
-    );
-    let cols: i32 = clamp(integer(r, 70, 1) as f64, 1.0f64, 100.0f64) as i32;
-    let rows: i32 = clamp(integer(r, 71, 1) as f64, 1.0f64, 100.0f64) as i32;
-    let dx: f64 = value_at(r, 44);
-    let dy: f64 = value_at(r, 45);
-    if !spend(d, rows * cols) {
-        return;
-    }
-    {
-        let mut j: i32 = 0;
-        while j < rows && !(*d).failed {
-            {
-                {
-                    let mut k: i32 = 0;
-                    while k < cols && !(*d).failed {
-                        {
-                            let offset: V = v(
-                                (k as f64) * dx - sx * (*block).base.x,
-                                (j as f64) * dy - sy * (*block).base.y,
-                            );
-                            child.map = composition(
-                                base,
-                                Map2 {
-                                    u: v(sx, 0.0f64),
-                                    v: v(0.0f64, sy),
-                                    origin: offset,
-                                },
-                            );
-                            expand(d, (*block).first, (*block).end, child);
-                        }
-                        k += 1;
-                    }
+
+    fn read_header(&mut self, r: Rec) {
+        let mut key: &CStr = c"";
+        for (code, value) in r.groups() {
+            if code == 9 {
+                key = value;
+            } else if code == 70 {
+                let x = clamp(real_value(Some(value), 0.0), 0.0, 10000.0) as i32;
+                if same_name(key, c"$INSUNITS") {
+                    self.units = x;
+                } else if same_name(key, c"$MEASUREMENT") {
+                    self.measurement = x;
+                }
+            } else if code == 1 && same_name(key, c"$ACADVER") {
+                self.version = [0; 48];
+                // Keep the last byte as the terminator.
+                for (out, &b) in self.version[..47].iter_mut().zip(value.to_bytes()) {
+                    *out = b as i8;
                 }
             }
-            j += 1;
         }
     }
-}
 
-unsafe fn expand(d: *mut Decoder, first: i32, end: i32, ctx: Instance) {
-    {
-        let mut i: i32 = first;
-        'cycle1: while i < end && !(*d).failed {
+    /// Add the block definitions among the records in `range`. False when there
+    /// are too many.
+    fn read_blocks(&mut self, range: Range<usize>) -> bool {
+        let recs = self.records;
+        let mut k = range.start;
+        while k < range.end {
+            let head = recs.get(k);
+            if !entity(head, c"BLOCK") {
+                k += 1;
+                continue;
+            }
+            let first = k + 1;
+            while k < range.end && !entity(recs.get(k), c"ENDBLK") {
+                k += 1;
+            }
+            let mut name = token(head, 2);
+            if name.is_empty() {
+                name = token(head, 3);
+            }
+            if !name.is_empty() && (integer(head, 70, 0) & 4) == 0 {
+                if self.blocks.len() >= MAX_BLOCKS {
+                    return false;
+                }
+                self.blocks.push(Block {
+                    name,
+                    base: position(head, 10),
+                    first,
+                    end: k,
+                });
+            }
+            k += 1;
+        }
+        true
+    }
+
+    /// Read the header, tables and blocks. Returns the records of the last
+    /// ENTITIES section, or None when the drawing cannot be used.
+    fn scan_file(&mut self) -> Option<Range<usize>> {
+        let recs = self.records;
+        let mut section = false;
+        let mut entities = 0..0;
+        let mut i = 0;
+        while i < recs.len() && !self.failed {
+            let r = recs.get(i);
+            i += 1;
+            if !entity(r, c"SECTION") {
+                continue;
+            }
+            section = true;
+            let name = token(r, 2);
+            let from = i;
+            while i < recs.len() {
+                let next = recs.get(i);
+                if entity(next, c"ENDSEC") || entity(next, c"SECTION") || entity(next, c"EOF") {
+                    break;
+                }
+                i += 1;
+            }
+            let body = from..i;
+            if (same_name(name, c"ENTITIES") || same_name(name, c"BLOCKS"))
+                && !body.clone().all(|k| finite_coordinates(recs.get(k)))
             {
-                let r: Rec = (*d).records.get(i);
-                if {
-                    (*d).visits += 1;
-                    (*d).visits
-                } > MAX_VISITS
-                    || !spend(d, r.len() + 1)
-                {
-                    (*d).failed = true;
-                    return;
+                return None;
+            }
+            if same_name(name, c"HEADER") {
+                self.read_header(r);
+            } else if same_name(name, c"TABLES") {
+                for k in body {
+                    if self.failed {
+                        break;
+                    }
+                    self.table_entry(recs.get(k));
                 }
-                let poly: bool = entity(r, c"POLYLINE");
-                let start: i32 = i + 1;
-                if poly {
-                    while i + 1 < end && entity((*d).records.get(i + 1), c"VERTEX") {
-                        i += 1;
-                        if !spend(d, (*d).records.get(i).len() + 1) {
-                            return;
-                        }
+            } else if same_name(name, c"BLOCKS") {
+                if !self.read_blocks(body) {
+                    return None;
+                }
+            } else if same_name(name, c"ENTITIES") {
+                entities = body;
+            }
+        }
+        // The order of repeated names decides which definition `crt_search` returns.
+        crt_sort(&mut self.blocks, |a, b| name_order(a.name, b.name));
+        for l in &mut self.layers {
+            if let Some((_, linetype)) = l.table {
+                l.dash = dash_style(&self.dashed, linetype);
+            }
+        }
+        (section && !self.failed).then_some(entities)
+    }
+
+    /// The layer, color and line style of an entity. None once the decode fails.
+    fn style_item(&mut self, r: Rec<'a>, ctx: &Instance) -> Option<Shape> {
+        let name = token(r, 8);
+        let line = token(r, 6);
+        let layer = if ctx.depth != 0 && (name.is_empty() || name == c"0") {
+            ctx.layer
+        } else {
+            self.layer(name)?
+        };
+        let aci = integer(r, 62, 256);
+        let lw = integer(r, 370, -1);
+        let rgb = if field_value(r, 420).is_some() {
+            true_rgb(r)
+        } else if aci == 0 && ctx.depth != 0 {
+            ctx.color
+        } else if aci != 0 && aci != 256 {
+            cad_aci(aci)
+        } else {
+            self.layers[layer].rgb
+        };
+        Some(Shape {
+            item: DxfItem {
+                layer: layer as i32,
+                weight: if lw == -2 { ctx.weight } else { lw },
+                rgb,
+                ..Default::default()
+            },
+            dash: if same_name(line, c"BYBLOCK") {
+                ctx.dash
+            } else {
+                dash_style(&self.dashed, line)
+            },
+            ..Default::default()
+        })
+    }
+
+    /// Keep a finished item. Paths with fewer than two points are dropped, and an
+    /// item without finite bounds or over the limits fails the decode.
+    fn emit_item(&mut self, e: Shape) {
+        if e.item.kind == IMPORT_PATH && e.path.len() < 2 {
+            return;
+        }
+        let bytes = e.label.as_ref().map_or(0, |s| s.count_bytes());
+        let mut b = Bounds::default();
+        item_bounds(&mut b, &e.item, &e.path);
+        let sum = b.hi.x + b.hi.y + b.lo.x + b.lo.y + e.item.radius + e.item.angle + e.item.height;
+        if self.failed
+            || !b.valid
+            || !sum.is_finite()
+            || length(b.hi) > 1e12
+            || length(b.lo) > 1e12
+            || self.items.len() >= MAX_ITEMS
+            || e.path.len() > MAX_VERTICES - self.points
+            || bytes > MAX_LABEL_BYTES - self.text_bytes
+        {
+            self.failed = true;
+            return;
+        }
+        self.points += e.path.len();
+        self.text_bytes += bytes;
+        grow(&mut self.extent, b.lo);
+        grow(&mut self.extent, b.hi);
+        self.layers[e.item.layer as usize].used += 1;
+        self.items.push(e);
+    }
+
+    /// Take `n` steps from the work budget. False once the decode has failed.
+    fn spend(&mut self, n: usize) -> bool {
+        match self.budget.checked_sub(n) {
+            Some(left) => self.budget = left,
+            None => self.failed = true,
+        }
+        !self.failed
+    }
+
+    /// Add a vertex. With `unique`, one at the position of the last vertex only
+    /// replaces its bulge.
+    fn append_vertex(&mut self, path: &mut Vec<DxfVertex>, vertex: DxfVertex, unique: bool) {
+        if self.failed {
+            return;
+        }
+        if let Some(last) = path.last_mut() {
+            if unique && same_pos(last.pos, vertex.pos) {
+                last.bulge = vertex.bulge;
+                return;
+            }
+        }
+        if path.len() >= MAX_VERTICES || !self.spend(1) {
+            self.failed = true;
+            return;
+        }
+        path.push(vertex);
+    }
+
+    fn add_pos(&mut self, path: &mut Vec<DxfVertex>, pos: V) {
+        self.append_vertex(path, flat_vertex(pos), true);
+    }
+
+    /// Replace every bulge with short straight segments.
+    fn flatten_path(&mut self, path: &mut Vec<DxfVertex>, closed: bool) {
+        let source = std::mem::take(path);
+        for (i, a) in source.iter().enumerate() {
+            if self.failed {
+                break;
+            }
+            self.append_vertex(path, DxfVertex { bulge: 0.0, ..*a }, false);
+            if i + 1 == source.len() && !closed {
+                continue;
+            }
+            let b = source[(i + 1) % source.len()];
+            let Some((c, radius, start, sweep)) = bulge_arc(a.pos, b.pos, a.bulge) else {
+                continue;
+            };
+            let n = fmax(2.0, ceil((fabs(sweep) * 24.0) / 3.141592653589793)) as i32;
+            for k in 1..n {
+                let angle = start + (sweep * (k as f64)) / (n as f64);
+                let vertex = DxfVertex {
+                    pos: add(c, rotate(v(radius, 0.0), angle)),
+                    z: a.z + ((b.z - a.z) * (k as f64)) / (n as f64),
+                    bulge: 0.0,
+                };
+                self.append_vertex(path, vertex, false);
+            }
+        }
+    }
+
+    /// Map a path to the drawing. Arcs only survive a map that keeps circles round.
+    fn transform_path(&mut self, path: &mut Vec<DxfVertex>, closed: bool, m: Map2) {
+        if similarity(m) == 0.0 && path.iter().any(|p| p.bulge != 0.0) {
+            self.flatten_path(path, closed);
+        }
+        let reversed = cross(m.u, m.v) < 0.0;
+        for p in path {
+            p.pos = map_pos(m, p.pos);
+            if reversed {
+                p.bulge = -p.bulge;
+            }
+        }
+    }
+
+    fn conic(&mut self, mut e: Shape, r: Rec, m: Map2) {
+        let ellipse = entity(r, c"ELLIPSE");
+        let arc = entity(r, c"ARC");
+        let c = position(r, 10);
+        let major = if ellipse {
+            position(r, 11)
+        } else {
+            v(value_at(r, 40), 0.0)
+        };
+        let ratio = if ellipse { value_or(r, 40, 1.0) } else { 1.0 };
+        let scale = similarity(m);
+        if length(major) < 1e-12 || ratio <= 0.0 || (!ellipse && major.x <= 0.0) {
+            self.skipped += 1;
+            return;
+        }
+        let flipped = ellipse && value_or(r, 230, 1.0) < 0.0;
+        let minor = mul(perp(major), if flipped { -ratio } else { ratio });
+        let full = 2.0 * 3.141592653589793;
+        let (mut start, end) = if ellipse {
+            (value_at(r, 41), value_or(r, 42, full))
+        } else if arc {
+            (
+                (value_at(r, 50) * 3.141592653589793) / 180.0,
+                (value_at(r, 51) * 3.141592653589793) / 180.0,
+            )
+        } else {
+            (0.0, full)
+        };
+        let mut sweep = positive_sweep(end - start);
+        e.item.anchor = map_pos(m, c);
+        e.item.radius = length(map_dir(m, major));
+        if !ellipse && scale > 0.0 {
+            e.item.kind = if arc { IMPORT_ARC } else { IMPORT_CIRCLE };
+            if arc {
+                e.item.sweep = sweep;
+                let from = if cross(m.u, m.v) < 0.0 { end } else { start };
+                e.item.angle = direction_of(map_dir(m, rotate(major, from)));
+            }
+        } else {
+            e.item.closed = !arc && sweep >= full - 1e-06;
+            if e.item.closed {
+                start = 0.0;
+                sweep = full;
+                if scale > 0.0 {
+                    e.item.ellipse = true;
+                    e.item.angle = direction_of(map_dir(m, major));
+                    e.item.height = length(map_dir(m, minor));
+                }
+            }
+            let n = fmax(
+                if ellipse { 8.0 } else { 4.0 },
+                ceil((sweep * 36.0) / 3.141592653589793 - 1e-12),
+            ) as i32;
+            let points = n + i32::from(!e.item.closed);
+            e.path = (0..points)
+                .map(|k| {
+                    let a = start + (sweep * (k as f64)) / (n as f64);
+                    let point = add(c, add(mul(major, cos(a)), mul(minor, sin(a))));
+                    flat_vertex(map_pos(m, point))
+                })
+                .collect();
+        }
+        self.emit_item(e);
+    }
+
+    fn lightweight_path(&mut self, mut e: Shape, r: Rec, ctx: &Instance, leader: bool) {
+        e.item.closed = !leader && (integer(r, 70, 0) & 1) != 0;
+        let z = if ctx.depth == 0 && !leader && upright(r) {
+            value_at(r, 38)
+        } else {
+            0.0
+        };
+        let mut pending: Option<DxfVertex> = None;
+        for (code, value) in r.groups() {
+            if self.failed {
+                break;
+            }
+            if code == 10 {
+                let next = DxfVertex {
+                    pos: v(real_value(Some(value), 0.0), 0.0),
+                    z,
+                    bulge: 0.0,
+                };
+                if let Some(done) = pending.replace(next) {
+                    self.append_vertex(&mut e.path, done, !leader);
+                }
+            } else if let Some(a) = &mut pending {
+                if code == 20 {
+                    a.pos.y = real_value(Some(value), 0.0);
+                } else if !leader && code == 42 {
+                    a.bulge = real_value(Some(value), 0.0);
+                }
+            }
+        }
+        if let Some(done) = pending {
+            self.append_vertex(&mut e.path, done, !leader);
+        }
+        let map = if leader {
+            ctx.map
+        } else {
+            composition(ctx.map, extrusion(r))
+        };
+        self.transform_path(&mut e.path, e.item.closed, map);
+        self.emit_item(e);
+    }
+
+    /// A polygon mesh (rows and columns) or a polyface mesh (indexed faces).
+    fn poly_mesh(
+        &mut self,
+        mut style: Shape,
+        r: Rec,
+        ctx: &Instance,
+        flags: i32,
+        body: Range<usize>,
+    ) {
+        let recs = self.records;
+        let mut verts: Vec<DxfVertex> = Vec::new();
+        style.item.mesh = ctx.depth == 0;
+        for i in body.clone() {
+            if self.failed {
+                break;
+            }
+            let vtx = recs.get(i);
+            if (flags & 64) != 0 && mesh_face(vtx) {
+                continue;
+            }
+            let z = if ctx.depth != 0 {
+                0.0
+            } else {
+                value_at(vtx, 30)
+            };
+            let vertex = DxfVertex {
+                pos: map_pos(ctx.map, position(vtx, 10)),
+                z,
+                bulge: 0.0,
+            };
+            self.append_vertex(&mut verts, vertex, false);
+        }
+        if (flags & 64) != 0 {
+            for i in body {
+                if self.failed {
+                    break;
+                }
+                let face = recs.get(i);
+                if !mesh_face(face) {
+                    continue;
+                }
+                let mut e = style.clone();
+                e.item.closed = true;
+                for key in 71..=74 {
+                    // Vertices count from 1, and a minus sign marks a hidden edge.
+                    let index = integer(face, key, 0).unsigned_abs() as usize;
+                    if let Some(&vertex) = index.checked_sub(1).and_then(|i| verts.get(i)) {
+                        self.append_vertex(&mut e.path, vertex, false);
                     }
                 }
-                if (entity(r, c"SEQEND") as i32) != 0
-                    || (entity(r, c"ATTDEF") as i32) != 0
-                    || integer(r, 60, 0) == 1
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+                self.emit_item(e);
+            }
+        } else if !verts.is_empty() {
+            let count = verts.len();
+            let cols = clamp(integer(r, 72, 1) as f64, 1.0, count as f64) as usize;
+            let most = (count + cols - 1) / cols;
+            let rows = clamp(integer(r, 71, 1) as f64, 1.0, most as f64) as usize;
+            for k in 0..rows + cols {
+                if self.failed {
+                    break;
                 }
-                if ctx.depth == 0 && integer(r, 67, 0) == 1 {
-                    (*(*d).file).skipped += 1;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut e: DxfItem = style_item(d, r, ctx);
-                if (*d).failed {
-                    return;
-                }
-                let m: Map2 = ctx.map;
-                if entity(r, c"LINE") {
-                    e.v = (resize(null_mut::<c_void>(), 2usize * size_of::<DxfVertex>())
-                        as *mut DxfVertex);
-                    e.n = 2;
-                    {
-                        let mut k: i32 = 0;
-                        while k < 2 {
-                            (*e.v.offset(k as isize)) = DxfVertex {
-                                pos: map_pos(m, position(r, 10 + k)),
-                                z: if ctx.depth != 0 {
-                                    0.0f64
-                                } else {
-                                    value_at(r, 30 + k)
-                                },
-                                bulge: 0.0f64,
-                            };
-                            k += 1;
-                        }
-                    }
-                    emit_item(d, e);
-                } else if entity(r, c"POINT") {
-                    e.kind = IMPORT_POINT;
-                    e.anchor = map_pos(m, position(r, 10));
-                    e.z = if ctx.depth != 0 {
-                        0.0f64
-                    } else {
-                        value_at(r, 30)
-                    };
-                    emit_item(d, e);
-                } else if poly {
-                    polyline(d, e, r, ctx, start, i + 1);
-                } else if (entity(r, c"LWPOLYLINE") as i32) != 0
-                    || (entity(r, c"LEADER") as i32) != 0
-                {
-                    lightweight_path(d, e, r, ctx, entity(r, c"LEADER"));
-                } else if (entity(r, c"CIRCLE") as i32) != 0 || (entity(r, c"ARC") as i32) != 0 {
-                    conic(d, e, r, composition(m, extrusion(r)));
-                } else if entity(r, c"ELLIPSE") {
-                    conic(d, e, r, m);
-                } else if (entity(r, c"TEXT") as i32) != 0
-                    || (entity(r, c"MTEXT") as i32) != 0
-                    || (entity(r, c"ATTRIB") as i32) != 0
-                {
-                    text_entity(d, e, r, m);
-                } else if (entity(r, c"3DFACE") as i32) != 0
-                    || (entity(r, c"SOLID") as i32) != 0
-                    || (entity(r, c"TRACE") as i32) != 0
-                {
-                    solid_face(d, e, r, ctx);
-                } else if entity(r, c"SPLINE") {
-                    spline_entity(d, e, r, m);
-                } else if entity(r, c"HATCH") {
-                    hatch_entity(d, e, r, composition(m, extrusion(r)));
-                } else if (entity(r, c"INSERT") as i32) != 0
-                    || (entity(r, c"DIMENSION") as i32) != 0
-                {
-                    insert_block(d, e, r, ctx);
+                let mut e = style.clone();
+                let (first, step, n, closed) = if k < rows {
+                    (k * cols, 1, cols, 32)
                 } else {
-                    (*(*d).file).skipped += 1;
+                    (k - rows, cols, rows, 1)
+                };
+                e.item.closed = (flags & closed) != 0;
+                for vertex in verts.iter().skip(first).step_by(step).take(n) {
+                    self.append_vertex(&mut e.path, *vertex, false);
+                }
+                self.emit_item(e);
+            }
+        }
+    }
+
+    /// An old-style polyline, whose vertices are the records in `body`.
+    fn polyline(&mut self, mut e: Shape, r: Rec, ctx: &Instance, body: Range<usize>) {
+        let flags = integer(r, 70, 0);
+        if (flags & (16 | 64)) != 0 {
+            self.poly_mesh(e, r, ctx, flags, body);
+            return;
+        }
+        let recs = self.records;
+        let poly3d = (flags & 8) != 0;
+        let elevation = if ctx.depth == 0 && upright(r) {
+            value_at(r, 30)
+        } else {
+            0.0
+        };
+        e.item.closed = (flags & 1) != 0;
+        for i in body {
+            if self.failed {
+                break;
+            }
+            let vertex = recs.get(i);
+            if (integer(vertex, 70, 0) & 16) != 0 {
+                continue;
+            }
+            let vertex = DxfVertex {
+                pos: position(vertex, 10),
+                z: if ctx.depth == 0 && poly3d {
+                    value_at(vertex, 30)
+                } else {
+                    elevation
+                },
+                bulge: if poly3d { 0.0 } else { value_at(vertex, 42) },
+            };
+            self.append_vertex(&mut e.path, vertex, true);
+        }
+        let map = if poly3d {
+            ctx.map
+        } else {
+            composition(ctx.map, extrusion(r))
+        };
+        self.transform_path(&mut e.path, e.item.closed, map);
+        self.emit_item(e);
+    }
+
+    fn solid_face(&mut self, mut e: Shape, r: Rec, ctx: &Instance) {
+        let fill = !entity(r, c"3DFACE");
+        let mesh = ctx.depth == 0 && !fill;
+        e.item.fill = fill;
+        e.item.mesh = mesh;
+        e.item.closed = true;
+        let fourth = field_value(r, 13).is_some()
+            && (!same_pos(position(r, 12), position(r, 13))
+                || (mesh && field_value(r, 33).is_some() && value_at(r, 32) != value_at(r, 33)));
+        // Solids list their corners in a Z pattern, faces in order.
+        let keys: &[i32] = match (fourth, fill) {
+            (false, _) => &[10, 11, 12],
+            (true, true) => &[10, 11, 13, 12],
+            (true, false) => &[10, 11, 12, 13],
+        };
+        for &key in keys {
+            let vertex = DxfVertex {
+                pos: position(r, key),
+                z: if mesh { value_at(r, key + 20) } else { 0.0 },
+                bulge: 0.0,
+            };
+            self.append_vertex(&mut e.path, vertex, false);
+        }
+        let map = if fill {
+            composition(ctx.map, extrusion(r))
+        } else {
+            ctx.map
+        };
+        self.transform_path(&mut e.path, true, map);
+        self.emit_item(e);
+    }
+
+    /// The text of a label without its formatting codes. None when it is blank or
+    /// over the limits.
+    fn label_value(&mut self, r: Rec, multi: bool, height: f64) -> Option<CString> {
+        let parts = || {
+            let more = r.groups().filter(|&(code, _)| multi && code == 3);
+            more.map(|(_, value)| value).chain([token(r, 1)])
+        };
+        let bytes: usize = parts().map(CStr::count_bytes).sum();
+        if bytes == 0 {
+            return None;
+        }
+        if bytes > MAX_LABEL || !self.spend(bytes) {
+            self.failed = true;
+            return None;
+        }
+        let mut raw: Vec<u8> = Vec::with_capacity(bytes);
+        parts().for_each(|part| raw.extend_from_slice(part.to_bytes()));
+        let mut units: Vec<u16> = String::from_utf8_lossy(&raw)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut n = decode_codes(&mut units, true);
+        if multi {
+            n = strip_mtext(&mut units);
+            if height > 0.0 {
+                let limit = value_at(r, 41) / (height * 0.62);
+                wrap_label(&mut units, clamp(limit, 0.0, MAX_LABEL as f64) as i32);
+            }
+        }
+        let text = &units[..n];
+        if text.iter().all(|&c| among(b" \r\n\t", c)) {
+            return None;
+        }
+        CString::new(String::from_utf16_lossy(text)).ok()
+    }
+
+    fn text_entity(&mut self, mut e: Shape, r: Rec, mut m: Map2) {
+        let multi = entity(r, c"MTEXT");
+        if entity(r, c"ATTRIB") && (integer(r, 70, 0) & 1) != 0 {
+            return;
+        }
+        let h = value_or(r, 40, 1.0);
+        let mut a = (value_at(r, 50) * 3.141592653589793) / 180.0;
+        e.label = self.label_value(r, multi, h);
+        if e.label.is_none() {
+            return;
+        }
+        e.item.kind = IMPORT_LABEL;
+        let mut pivot = position(r, 10);
+        if multi {
+            let attachment = integer(r, 71, 1).clamp(1, 9) - 1;
+            e.item.align = attachment % 3;
+            e.item.baseline = 2 - attachment / 3;
+            if field_value(r, 11).is_some() {
+                a = atan2(value_at(r, 21), value_at(r, 11));
+            }
+        } else {
+            let horizontal = integer(r, 72, 0);
+            let vertical = integer(r, 73, 0);
+            if (horizontal != 0 || vertical != 0)
+                && horizontal != 3
+                && horizontal != 5
+                && field_value(r, 11).is_some()
+            {
+                pivot = position(r, 11);
+            }
+            e.item.align = match horizontal {
+                1 | 4 => 1,
+                2 => 2,
+                _ => 0,
+            };
+            e.item.baseline = match (horizontal, vertical) {
+                (4, _) | (_, 2) => 1,
+                (_, 3) => 2,
+                _ => 0,
+            };
+            m = composition(m, extrusion(r));
+        }
+        let dir = v(cos(a), sin(a));
+        e.item.anchor = map_pos(m, pivot);
+        e.item.angle = direction_of(map_dir(m, dir));
+        let scale = length(map_dir(m, perp(dir)));
+        e.item.height = if h > 0.0 {
+            h * (if scale > 0.0 { scale } else { 1.0 })
+        } else {
+            1.0
+        };
+        self.emit_item(e);
+    }
+
+    /// Evaluate a rational spline in homogeneous coordinates with de Boor's
+    /// algorithm. Control vertices use z as the weight, not a survey elevation.
+    /// Without usable knots the control points become a plain path.
+    fn sample_spline(
+        &mut self,
+        out: &mut Vec<DxfVertex>,
+        ctrl: &[DxfVertex],
+        degree: i32,
+        knots: &[f64],
+        limit: usize,
+        unique: bool,
+    ) {
+        let count = ctrl.len();
+        let degree = usize::try_from(degree).unwrap_or(0);
+        if !spline_fits(degree, count, knots.len()) || knots[count] <= knots[degree] {
+            for c in ctrl {
+                self.append_vertex(out, flat_vertex(c.pos), unique);
+            }
+            return;
+        }
+        let n = (count * 8).max(16).min(limit);
+        if !self.spend(((n + 1) * degree * (degree + 1)) / 2) {
+            return;
+        }
+        let start = knots[degree];
+        let end = knots[count];
+        let dt = end - start;
+        let mut k = degree;
+        for s in 0..=n {
+            if self.failed {
+                break;
+            }
+            let t = if s == n {
+                end
+            } else {
+                start + (dt * (s as f64)) / (n as f64)
+            };
+            while k < count - 1 && knots[k + 1] <= t && knots[k + 1] < end {
+                k += 1;
+            }
+            let mut coords = [V::default(); MAX_DEGREE + 1];
+            let mut w = [0.0f64; MAX_DEGREE + 1];
+            for (j, vertex) in ctrl[k - degree..=k].iter().enumerate() {
+                w[j] = vertex.z;
+                coords[j] = mul(vertex.pos, vertex.z);
+            }
+            for step in 1..=degree {
+                for j in (step..=degree).rev() {
+                    let i = k - degree + j;
+                    let delta = knots[i + degree - step + 1] - knots[i];
+                    let u = if delta != 0.0 {
+                        (t - knots[i]) / delta
+                    } else {
+                        0.0
+                    };
+                    coords[j] = add(mul(coords[j - 1], 1.0 - u), mul(coords[j], u));
+                    w[j] = (1.0 - u) * w[j - 1] + u * w[j];
                 }
             }
-            i += 1;
+            let weight = w[degree];
+            let divisor = if weight != 0.0 { 1.0 / weight } else { 1.0 };
+            let point = mul(coords[degree], divisor);
+            self.append_vertex(out, flat_vertex(point), unique);
         }
+    }
+
+    /// Draw a smooth curve through fit points, eight segments between each pair.
+    fn sample_fit_points(&mut self, out: &mut Vec<DxfVertex>, fit: &[DxfVertex]) {
+        if fit.len() < 3 {
+            for p in fit {
+                self.add_pos(out, p.pos);
+            }
+            return;
+        }
+        self.add_pos(out, fit[0].pos);
+        for i in 0..fit.len() - 1 {
+            if self.failed {
+                break;
+            }
+            let a = fit[i.saturating_sub(1)].pos;
+            let b = fit[i].pos;
+            let c = fit[i + 1].pos;
+            let end = fit[(i + 2).min(fit.len() - 1)].pos;
+            for s in 1..=8 {
+                let t = (s as f64) / 8.0;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let pos = add(
+                    add(
+                        mul(a, ((-t) + 2.0 * t2) - t3),
+                        mul(b, (2.0 - 5.0 * t2) + 3.0 * t3),
+                    ),
+                    add(mul(c, (t + 4.0 * t2) - 3.0 * t3), mul(end, (-t2) + t3)),
+                );
+                self.append_vertex(out, flat_vertex(mul(pos, 0.5)), false);
+            }
+        }
+    }
+
+    fn spline_entity(&mut self, mut e: Shape, r: Rec, m: Map2) {
+        let mut ctrl: Vec<DxfVertex> = Vec::new();
+        let mut fit: Vec<DxfVertex> = Vec::new();
+        let mut knots: Vec<f64> = Vec::new();
+        let mut weights: Vec<f64> = Vec::new();
+        let degree = integer(r, 71, 3);
+        for (code, value) in r.groups() {
+            if self.failed {
+                break;
+            }
+            let x = |fallback| real_value(Some(value), fallback);
+            match code {
+                10 | 11 => {
+                    let vertex = DxfVertex {
+                        pos: v(x(0.0), 0.0),
+                        z: 1.0,
+                        bulge: 0.0,
+                    };
+                    let path = if code == 10 { &mut ctrl } else { &mut fit };
+                    self.append_vertex(path, vertex, false);
+                }
+                20 | 21 => {
+                    let path = if code == 20 { &mut ctrl } else { &mut fit };
+                    if let Some(last) = path.last_mut() {
+                        last.pos.y = x(0.0);
+                    }
+                }
+                40 => knots.push(x(0.0)),
+                41 => weights.push(x(1.0)),
+                _ => {}
+            }
+        }
+        if weights.len() == ctrl.len() {
+            for (c, &weight) in ctrl.iter_mut().zip(&weights) {
+                c.z = weight;
+            }
+        }
+        e.item.closed = (integer(r, 70, 0) & 1) != 0;
+        let order = usize::try_from(degree).unwrap_or(0);
+        if fit.len() >= 2 && !spline_fits(order, ctrl.len(), knots.len()) {
+            self.sample_fit_points(&mut e.path, &fit);
+        } else {
+            self.sample_spline(&mut e.path, &ctrl, degree, &knots, 512, false);
+        }
+        self.transform_path(&mut e.path, e.item.closed, m);
+        self.emit_item(e);
+    }
+
+    fn boundary_spline(&mut self, s: &mut Cursor, path: &mut Vec<DxfVertex>) {
+        let degree = clamp(consume(s, 94, 3.0), 1.0, 33.0) as i32;
+        let rational = consume(s, 73, 0.0) != 0.0;
+        consume(s, 74, 0.0);
+        let nk = qty(s, 95) as usize;
+        let nc = qty(s, 96);
+        let mut knots: Vec<f64> = Vec::new();
+        let mut ctrl: Vec<DxfVertex> = Vec::new();
+        let mut fit: Vec<DxfVertex> = Vec::new();
+        while knots.len() < nk && next_key(s, 40) {
+            knots.push(consume(s, 40, 0.0));
+        }
+        for _ in 0..nc {
+            if !next_key(s, 10) || self.failed {
+                break;
+            }
+            let vertex = DxfVertex {
+                pos: pair_pos(s, 10),
+                z: if rational { consume(s, 42, 1.0) } else { 1.0 },
+                bulge: 0.0,
+            };
+            self.append_vertex(&mut ctrl, vertex, false);
+        }
+        // Group 97 counts fit points here, or the boundary's source objects later.
+        if next_key(s, 97)
+            && (real_value(s.rest.groups().next().map(|(_, value)| value), -1.0) == 0.0
+                || s.rest.pairs.get(1).is_some_and(|p| p.code == 11))
+        {
+            for _ in 0..qty(s, 97) {
+                if !next_key(s, 11) || self.failed {
+                    break;
+                }
+                let pos = pair_pos(s, 11);
+                self.append_vertex(&mut fit, flat_vertex(pos), false);
+            }
+        }
+        if next_key(s, 12) {
+            pair_pos(s, 12);
+        }
+        if next_key(s, 13) {
+            pair_pos(s, 13);
+        }
+        if fit.len() >= 2 && !spline_fits(degree as usize, ctrl.len(), knots.len()) {
+            self.sample_fit_points(path, &fit);
+        } else {
+            self.sample_spline(path, &ctrl, degree, &knots, 256, true);
+        }
+    }
+
+    fn boundary_arc(&mut self, s: &mut Cursor, path: &mut Vec<DxfVertex>, ellipse: bool) {
+        let c = pair_pos(s, 10);
+        let major = if ellipse {
+            pair_pos(s, 11)
+        } else {
+            v(consume(s, 40, 0.0), 0.0)
+        };
+        let ratio = if ellipse { consume(s, 40, 1.0) } else { 1.0 };
+        let minor = mul(perp(major), ratio);
+        let mut a = (consume(s, 50, 0.0) * 3.141592653589793) / 180.0;
+        let mut end = (consume(s, 51, 0.0) * 3.141592653589793) / 180.0;
+        if ellipse && ratio > 0.0 {
+            a = atan2(sin(a), ratio * cos(a));
+            end = atan2(sin(end), ratio * cos(end));
+        }
+        let dir = if consume(s, 73, 1.0) != 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let sweep = positive_sweep(end - a);
+        let n = fmax(
+            if ellipse { 6.0 } else { 4.0 },
+            ceil((sweep * 30.0) / 3.141592653589793 - 1e-12),
+        ) as i32;
+        for i in 0..=n {
+            let t = dir * (a + (sweep * (i as f64)) / (n as f64));
+            self.add_pos(path, add(c, add(mul(major, cos(t)), mul(minor, sin(t)))));
+        }
+    }
+
+    /// Read one closed HATCH boundary from its groups.
+    fn boundary(&mut self, s: &mut Cursor, path: &mut Vec<DxfVertex>) {
+        let flags = clamp(consume(s, 92, 0.0), 0.0, 65535.0) as i32;
+        if (flags & 2) != 0 {
+            let bulges = consume(s, 72, 0.0) != 0.0;
+            consume(s, 73, 0.0);
+            for _ in 0..qty(s, 93) {
+                if !next_key(s, 10) || self.failed {
+                    break;
+                }
+                let vertex = DxfVertex {
+                    pos: pair_pos(s, 10),
+                    z: 0.0,
+                    bulge: if bulges { consume(s, 42, 0.0) } else { 0.0 },
+                };
+                self.append_vertex(path, vertex, false);
+            }
+            if bulges {
+                self.flatten_path(path, true);
+            }
+        } else {
+            for _ in 0..qty(s, 93) {
+                if !next_key(s, 72) || self.failed {
+                    break;
+                }
+                let kind = consume(s, 72, 0.0);
+                if kind == 1.0 {
+                    self.add_pos(path, pair_pos(s, 10));
+                    self.add_pos(path, pair_pos(s, 11));
+                } else if kind == 2.0 || kind == 3.0 {
+                    self.boundary_arc(s, path, kind == 3.0);
+                } else if kind == 4.0 {
+                    self.boundary_spline(s, path);
+                } else {
+                    break;
+                }
+            }
+        }
+        if let [first, .., last] = &path[..] {
+            if same_pos(first.pos, last.pos) {
+                path.pop();
+            }
+        }
+        if next_key(s, 97) {
+            for _ in 0..qty(s, 97) {
+                if !next_key(s, 330) {
+                    break;
+                }
+                consume(s, 330, 0.0);
+            }
+        }
+    }
+
+    /// Join a hole to the nearest outer vertex with a doubled, zero-area edge.
+    /// The resulting contour retains islands under even-odd and winding fills.
+    fn bridge_hole(&mut self, outer: &mut Vec<DxfVertex>, hole: &[DxfVertex]) {
+        let Some(&entry) = hole.first() else {
+            return;
+        };
+        let n = outer.len() + hole.len() + 2;
+        if n > MAX_VERTICES || !self.spend(n) {
+            self.failed = true;
+            return;
+        }
+        let mut best = 0;
+        let mut shortest = f64::INFINITY;
+        for (i, p) in outer.iter().enumerate() {
+            let distance = dist(p.pos, entry.pos);
+            if distance < shortest {
+                shortest = distance;
+                best = i;
+            }
+        }
+        let exit = outer[best];
+        let detour = hole.iter().copied().chain([entry, exit]);
+        outer.splice(best + 1..best + 1, detour);
+    }
+
+    /// Nest the boundaries of a hatch, then emit each outer one with its holes cut.
+    fn emit_hatches(&mut self, mut loops: Vec<Loop>) {
+        let n = loops.len();
+        if n > MAX_LOOPS || !self.spend(n * n) {
+            self.failed = true;
+            return;
+        }
+        for i in 0..n {
+            let area = fabs(loops[i].area);
+            let probe = loops[i].shape.path[0].pos;
+            let mut hole = false;
+            let mut parent: Option<usize> = None;
+            for (j, b) in loops.iter().enumerate() {
+                if fabs(b.area) <= area
+                    || probe.x < b.bounds.lo.x
+                    || probe.x > b.bounds.hi.x
+                    || probe.y < b.bounds.lo.y
+                    || probe.y > b.bounds.hi.y
+                {
+                    continue;
+                }
+                if !self.spend(b.shape.path.len()) {
+                    return;
+                }
+                if !in_loop(probe, &b.shape.path) {
+                    continue;
+                }
+                hole = !hole;
+                if parent.map_or(true, |p| fabs(b.area) < fabs(loops[p].area)) {
+                    parent = Some(j);
+                }
+            }
+            loops[i].hole = hole;
+            loops[i].parent = parent;
+        }
+        for i in 0..n {
+            if self.failed {
+                break;
+            }
+            if loops[i].hole {
+                continue;
+            }
+            let mut outer = std::mem::take(&mut loops[i].shape);
+            // Holes run against their outer boundary.
+            let mut turn = loops[i].area < 0.0;
+            for hole in &mut loops {
+                if self.failed {
+                    break;
+                }
+                if hole.parent != Some(i) || !hole.hole {
+                    continue;
+                }
+                if std::mem::take(&mut turn) {
+                    outer.path.reverse();
+                }
+                if hole.area >= 0.0 {
+                    hole.shape.path.reverse();
+                }
+                self.bridge_hole(&mut outer.path, &hole.shape.path);
+            }
+            self.emit_item(outer);
+        }
+    }
+
+    fn hatch_entity(&mut self, style: Shape, r: Rec, m: Map2) {
+        let mut s = Cursor { rest: r };
+        if !seek_key(&mut s, 91) {
+            return;
+        }
+        let paths = qty(&mut s, 91);
+        let mut loops: Vec<Loop> = Vec::new();
+        let mut total = 0;
+        for _ in 0..paths {
+            if self.failed || !seek_key(&mut s, 92) {
+                break;
+            }
+            let mut shape = style.clone();
+            shape.item.closed = true;
+            self.boundary(&mut s, &mut shape.path);
+            if shape.path.len() < 3 || self.failed {
+                continue;
+            }
+            total += shape.path.len();
+            if total > MAX_VERTICES || loops.len() >= MAX_LOOPS {
+                self.failed = true;
+                break;
+            }
+            self.transform_path(&mut shape.path, true, m);
+            let path = &shape.path;
+            let mut bounds = Bounds::default();
+            let mut area = 0.0;
+            for (i, p) in path.iter().enumerate() {
+                grow(&mut bounds, p.pos);
+                area += cross(p.pos, path[(i + 1) % path.len()].pos);
+            }
+            loops.push(Loop {
+                shape,
+                bounds,
+                area,
+                parent: None,
+                hole: false,
+            });
+        }
+        // The pattern follows the boundaries.
+        let lines = Rec {
+            name: c"",
+            ..s.rest
+        };
+        let solid = integer(r, 70, 0) == 1
+            || same_name(token(r, 2), c"SOLID")
+            || integer(lines, 450, 0) == 1;
+        let degrees = value_or(lines, 53, value_or(lines, 52, 45.0));
+        let angle = (degrees * 3.141592653589793) / 180.0;
+        let dir = v(cos(angle), sin(angle));
+        let mut spacing = fabs(cross(dir, v(value_at(lines, 45), value_at(lines, 46))));
+        if !(spacing > 0.0) {
+            spacing = fmax(value_or(lines, 41, 1.0), 1e-06);
+        }
+        let scale = sqrt(fabs(cross(m.u, m.v)));
+        for l in &mut loops {
+            let e = &mut l.shape.item;
+            e.fill = solid;
+            if !solid {
+                e.hatch = true;
+                e.angle = direction_of(map_dir(m, dir));
+                e.spacing = spacing * (if scale != 0.0 { scale } else { 1.0 });
+            }
+        }
+        if !self.failed {
+            self.emit_hatches(loops);
+        }
+    }
+
+    /// Draw a block reference or dimension. Unknown blocks, blocks inside
+    /// themselves and references nested too deeply are skipped.
+    fn insert_block(&mut self, e: Shape, r: Rec, ctx: &Instance) {
+        let name = token(r, 2);
+        let index = crt_search(&self.blocks, |b| name_order(name, b.name))
+            .filter(|index| ctx.depth < MAX_NESTING && !self.chain[..ctx.depth].contains(index));
+        let Some(index) = index else {
+            self.skipped += 1;
+            return;
+        };
+        let block = self.blocks[index];
+        self.chain[ctx.depth] = index;
+        let mut child = Instance {
+            map: ctx.map,
+            layer: e.item.layer as usize,
+            weight: e.item.weight,
+            depth: ctx.depth + 1,
+            color: e.item.rgb,
+            dash: e.dash,
+        };
+        if entity(r, c"DIMENSION") {
+            self.expand(block.first..block.end, &child);
+            return;
+        }
+        let angle = (value_at(r, 50) * 3.141592653589793) / 180.0;
+        let scale = |key| {
+            let x = value_or(r, key, 1.0);
+            if x == 0.0 {
+                1.0
+            } else {
+                x
+            }
+        };
+        let (sx, sy) = (scale(41), scale(42));
+        let dir = v(cos(angle), sin(angle));
+        let base = composition(
+            composition(ctx.map, extrusion(r)),
+            Map2 {
+                u: dir,
+                v: perp(dir),
+                origin: position(r, 10),
+            },
+        );
+        let cols = integer(r, 70, 1).clamp(1, 100);
+        let rows = integer(r, 71, 1).clamp(1, 100);
+        let dx = value_at(r, 44);
+        let dy = value_at(r, 45);
+        if !self.spend((rows * cols) as usize) {
+            return;
+        }
+        for j in 0..rows {
+            for k in 0..cols {
+                if self.failed {
+                    return;
+                }
+                let offset = v(
+                    (k as f64) * dx - sx * block.base.x,
+                    (j as f64) * dy - sy * block.base.y,
+                );
+                let cell = Map2 {
+                    u: v(sx, 0.0),
+                    v: v(0.0, sy),
+                    origin: offset,
+                };
+                child.map = composition(base, cell);
+                self.expand(block.first..block.end, &child);
+            }
+        }
+    }
+
+    /// Decode the entities in a range of records.
+    fn expand(&mut self, range: Range<usize>, ctx: &Instance) {
+        let recs = self.records;
+        let mut i = range.start;
+        while i < range.end && !self.failed {
+            let r = recs.get(i);
+            i += 1;
+            self.visits += 1;
+            if self.visits > MAX_VISITS || !self.spend(r.len() + 1) {
+                self.failed = true;
+                return;
+            }
+            let poly = entity(r, c"POLYLINE");
+            let start = i;
+            while poly && i < range.end && entity(recs.get(i), c"VERTEX") {
+                if !self.spend(recs.get(i).len() + 1) {
+                    return;
+                }
+                i += 1;
+            }
+            if entity(r, c"SEQEND") || entity(r, c"ATTDEF") || integer(r, 60, 0) == 1 {
+                continue;
+            }
+            if ctx.depth == 0 && integer(r, 67, 0) == 1 {
+                self.skipped += 1;
+                continue;
+            }
+            let Some(mut e) = self.style_item(r, ctx) else {
+                return;
+            };
+            let m = ctx.map;
+            // Only top-level entities carry survey elevations.
+            let elevation = |key| {
+                if ctx.depth != 0 {
+                    0.0
+                } else {
+                    value_at(r, key)
+                }
+            };
+            if entity(r, c"LINE") {
+                let end = |k| DxfVertex {
+                    pos: map_pos(m, position(r, 10 + k)),
+                    z: elevation(30 + k),
+                    bulge: 0.0,
+                };
+                e.path = vec![end(0), end(1)];
+                self.emit_item(e);
+            } else if entity(r, c"POINT") {
+                e.item.kind = IMPORT_POINT;
+                e.item.anchor = map_pos(m, position(r, 10));
+                e.item.z = elevation(30);
+                self.emit_item(e);
+            } else if poly {
+                self.polyline(e, r, ctx, start..i);
+            } else if entity(r, c"LWPOLYLINE") {
+                self.lightweight_path(e, r, ctx, false);
+            } else if entity(r, c"LEADER") {
+                self.lightweight_path(e, r, ctx, true);
+            } else if entity(r, c"CIRCLE") || entity(r, c"ARC") {
+                self.conic(e, r, composition(m, extrusion(r)));
+            } else if entity(r, c"ELLIPSE") {
+                self.conic(e, r, m);
+            } else if entity(r, c"TEXT") || entity(r, c"MTEXT") || entity(r, c"ATTRIB") {
+                self.text_entity(e, r, m);
+            } else if entity(r, c"3DFACE") || entity(r, c"SOLID") || entity(r, c"TRACE") {
+                self.solid_face(e, r, ctx);
+            } else if entity(r, c"SPLINE") {
+                self.spline_entity(e, r, m);
+            } else if entity(r, c"HATCH") {
+                self.hatch_entity(e, r, composition(m, extrusion(r)));
+            } else if entity(r, c"INSERT") || entity(r, c"DIMENSION") {
+                self.insert_block(e, r, ctx);
+            } else {
+                self.skipped += 1;
+            }
+        }
+    }
+
+    /// Decode the whole drawing. False when it is corrupt, over a limit or empty.
+    fn run(&mut self) -> bool {
+        let Some(entities) = self.scan_file() else {
+            return false;
+        };
+        let Some(layer) = self.layer(c"0") else {
+            return false;
+        };
+        let top = Instance {
+            map: IDENTITY,
+            layer,
+            weight: -1,
+            depth: 0,
+            color: 0,
+            dash: c"",
+        };
+        self.expand(entities, &top);
+        !self.failed && !self.items.is_empty()
+    }
+
+    /// Hand the drawing over in the native layout. `free_dxf` releases it.
+    fn finish(self) -> *mut DxfFile {
+        let count = self.items.len() as i32;
+        let layers = layer_list(&self.layers);
+        let mut paths = Vec::new();
+        let mut labels = Vec::new();
+        // The vectors and strings move. Their heap buffers stay put and are
+        // never resized after the item takes its pointer.
+        let mut items: Vec<DxfItem> = self
+            .items
+            .into_iter()
+            .map(|mut shape| {
+                let mut item = shape.item;
+                item.dash = shape.dash.as_ptr().cast_mut();
+                item.n = shape.path.len() as i32;
+                if !shape.path.is_empty() {
+                    item.v = shape.path.as_mut_ptr();
+                    paths.push(shape.path);
+                }
+                if let Some(label) = shape.label {
+                    item.label = label.as_ptr().cast_mut();
+                    labels.push(label);
+                }
+                item
+            })
+            .collect();
+        let file = DxfFile {
+            layers,
+            items: items.as_mut_ptr(),
+            count,
+            capacity: count,
+            units: self.units,
+            measurement: self.measurement,
+            skipped: self.skipped,
+            points: self.points,
+            text_bytes: self.text_bytes,
+            extent: self.extent,
+            version: self.version,
+        };
+        Box::into_raw(Box::new(Drawing {
+            file,
+            items,
+            paths,
+            labels,
+        }))
+        .cast()
     }
 }
 
+// The first field is the view used by the existing DXF and DWG callers.
+// Keep ownership independent of the pointers and counts in that view.
+#[repr(C)]
+struct Drawing {
+    file: DxfFile,
+    items: Vec<DxfItem>,
+    paths: Vec<Vec<DxfVertex>>,
+    labels: Vec<CString>,
+}
+
+/// The drawing's layers as a new JSON array, which the caller owns.
+fn layer_list(layers: &[Layer]) -> *mut Json {
+    let list = node(ARRAY);
+    // SAFETY: `node` returned a new tree that nothing else refers to yet.
+    let mut rows = unsafe { PlanEdit::from_raw(list) };
+    for l in layers {
+        let mut row = rows.append_object();
+        let color = CString::new(format!("#{:06x}", l.rgb & 0xffffff)).unwrap_or_default();
+        row.set_text(c"name", l.name);
+        row.set_text(c"color", &color);
+        row.set_flag(c"on", l.on);
+        if let Some((frozen, linetype)) = l.table {
+            row.set_flag(c"frozen", frozen);
+            row.set_text(c"ltype", linetype);
+        }
+        if let Some(weight) = l.weight {
+            row.set_number(c"lw", weight as f64);
+        }
+        if !l.dash.is_empty() {
+            row.set_text(c"dash", l.dash);
+        }
+        if l.used != 0 {
+            row.set_number(c"count", l.used as f64);
+        }
+    }
+    list
+}
+
+/// # Safety
+/// `f` must be null or a drawing from `parse_dxf` or `read_dxf` that has not been
+/// released. Nothing may use it afterwards.
+#[no_mangle]
+pub unsafe extern "C" fn free_dxf(f: *mut DxfFile) {
+    if !f.is_null() {
+        // SAFETY: finish returns the address of the first field of this
+        // repr(C) drawing, and the caller transfers ownership back once.
+        let drawing = unsafe { Box::from_raw(f.cast::<Drawing>()) };
+        // SAFETY: layer_list allocated a separate JSON tree for this drawing.
+        unsafe { drop(drawing.file.layers) };
+    }
+}
+
+/// Decode a drawing in memory. Null when it is unreadable, over a limit or empty.
+fn decode_drawing(input: &[u8]) -> *mut DxfFile {
+    let Some(records) = drawing_utf8(input).and_then(read_records) else {
+        return null_mut();
+    };
+    let mut decoder = Decoder::new(&records);
+    if decoder.run() {
+        decoder.finish()
+    } else {
+        null_mut()
+    }
+}
+
+/// # Safety
+/// `data` must be null or point to `size` readable bytes that do not change during
+/// the call. The caller releases the result with `free_dxf`.
 #[no_mangle]
 pub unsafe extern "C" fn parse_dxf(data: *mut i8, size: usize) -> *mut DxfFile {
     if data.is_null() || size == 0 || size > MAX_SOURCE {
-        return null_mut::<DxfFile>();
+        return null_mut();
     }
-    // SAFETY: the caller passes `size` readable bytes at `data`, which stay
-    // untouched while this call reads them.
-    let input = core::slice::from_raw_parts(data as *const u8, size);
-    let Some(records) = drawing_utf8(input).and_then(read_records) else {
-        return null_mut::<DxfFile>();
-    };
-    let mut file: *mut DxfFile = (calloc(1usize, size_of::<DxfFile>()) as *mut DxfFile);
-    if file.is_null() {
-        return null_mut::<DxfFile>();
-    }
-    (*file).layers = node(ARRAY);
-    (*file).measurement = -1i32;
-    // Every helper takes the decoder by raw pointer, so own it through one.
-    let d: *mut Decoder = Box::into_raw(Box::new(Decoder {
-        file,
-        records: &records,
-        blocks: null_mut(),
-        nb: 0,
-        visits: 0,
-        budget: 64000000,
-        chain: [null_mut(); 16],
-        linetypes: node(OBJECT),
-        layer_hash: [0; 8192],
-        failed: false,
-    }));
-    let mut first: i32 = 0;
-    let mut end: i32 = 0;
-    if scan_file(d, &raw mut first, &raw mut end) {
-        let base: i32 = layer_index(d, c"0".as_ptr().cast_mut());
-        expand(
-            d,
-            first,
-            end,
-            Instance {
-                map: IDENTITY,
-                layer: base,
-                weight: -1i32,
-                ..Default::default()
-            },
-        );
-    } else {
-        (*d).failed = true;
-    }
-    if ((*d).failed as i32) != 0 || (*file).count == 0 {
-        free_dxf(file);
-        file = null_mut::<DxfFile>();
-    }
-    free((*d).blocks as *mut c_void);
-    drop((*d).linetypes);
-    // SAFETY: `d` came from Box::into_raw above and nothing uses it after this.
-    core::mem::drop(Box::from_raw(d));
-    return file;
+    // SAFETY: the caller passes `size` readable bytes at `data`.
+    decode_drawing(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) })
 }
 
+/// Read a whole file of at most `MAX_SOURCE` bytes.
+fn read_source(path: &[u16]) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(OsString::from_wide(path)).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if len == 0 || len > MAX_SOURCE {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).ok()?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// # Safety
+/// `path` must be null or NUL-terminated UTF-16. The caller releases the result
+/// with `free_dxf`.
 #[no_mangle]
 pub unsafe extern "C" fn read_dxf(path: *mut u16) -> *mut DxfFile {
-    let stream: *mut c_void = _wfopen(path, wide_ptr!("rb"));
-    if stream.is_null() {
-        return null_mut::<DxfFile>();
-    }
-    let len: i64 = _filelengthi64(_fileno(stream));
-    let bytes: *mut i8 = ((if (len > 0i64 && len <= ((32u32 * 1024u32 * 1024u32) as i64)) {
-        malloc(len as usize)
-    } else {
-        null_mut::<c_void>()
-    }) as *mut i8);
-    let mut result: *mut DxfFile = null_mut::<DxfFile>();
-    if !bytes.is_null()
-        && fread(bytes as *mut c_void, 1usize, len as usize, stream) == (len as usize)
-    {
-        result = parse_dxf(bytes, len as usize);
-    }
-    free(bytes as *mut c_void);
-    fclose(stream);
-    return result;
+    // SAFETY: the caller passes terminated text that does not change during the call.
+    let path = unsafe { crate::files::wide_units(path) };
+    read_source(path).map_or(null_mut(), |bytes| decode_drawing(&bytes))
 }
 
 #[cfg(test)]
@@ -3452,5 +2854,220 @@ mod tests {
         assert!(drawing_utf8(b"\xef\xbb\xbf").is_none());
         assert!(drawing_utf8(b"0\n\0").is_none());
         assert!(drawing_utf8(b"").is_none());
+    }
+
+    unsafe extern "C" fn by_tag(a: *mut c_void, b: *mut c_void) -> i32 {
+        // SAFETY: the search below only passes pairs from its own arrays.
+        unsafe { (*a.cast::<[i32; 2]>())[0] - (*b.cast::<[i32; 2]>())[0] }
+    }
+
+    #[test]
+    fn searches_like_the_windows_crt() {
+        for n in 0..40i32 {
+            for run in 1..6 {
+                // Sorted keys with repeats, and gaps between them.
+                let mut items: Vec<[i32; 2]> = (0..n).map(|i| [i / run * 2, i]).collect();
+                for key in -1..=2 * n {
+                    let mut wanted = [key, -1];
+                    let first = items.as_mut_ptr();
+                    // SAFETY: the array holds `n` pairs, and `by_tag` reads pairs.
+                    let hit = unsafe {
+                        bsearch(
+                            (&raw mut wanted).cast(),
+                            first.cast(),
+                            n as usize,
+                            size_of::<[i32; 2]>(),
+                            by_tag as *mut c_void,
+                        )
+                    };
+                    let expected = (!hit.is_null())
+                        .then(|| (hit as usize - first as usize) / size_of::<[i32; 2]>());
+                    assert_eq!(crt_search(&items, |item| key.cmp(&item[0])), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn orders_names_like_stricmp() {
+        assert!(name_order(c"Door_1", c"DOOR_1").is_eq());
+        // `_` sorts before lower case letters, which both sides fold to.
+        assert!(name_order(c"A_", c"AB").is_lt());
+        assert!(name_order(c"a", c"AB").is_lt());
+        assert!(name_order(c"\xc3\xa9", c"z").is_gt());
+        assert!(name_order(c"", c"").is_eq());
+    }
+
+    #[test]
+    fn picks_dash_styles_by_name() {
+        let dashed = HashSet::from([b"FENCE".to_vec()]);
+        for (name, style) in [
+            (c"", c""),
+            (c"Continuous", c""),
+            (c"ByLayer", c""),
+            (c"hidden2", c"hidden"),
+            (c"ACAD_DashDot", c"center"),
+            (c"Centre", c"center"),
+            (c"DOTX2", c"dot"),
+            (c"dashed", c"dashed"),
+            (c"fence", c"dashed"),
+            (c"wall", c""),
+        ] {
+            assert_eq!(dash_style(&dashed, name), style, "{name:?}");
+        }
+    }
+
+    /// Decode a drawing made of space-separated groups, one `code value` per line.
+    fn decode(groups: &str) -> Option<(Vec<Shape>, Vec<(String, u32, &'static CStr)>, i32)> {
+        let text = groups.trim().replace('|', "\n");
+        let records = records(text.as_bytes());
+        let mut d = Decoder::new(&records);
+        d.run().then(|| {
+            let layer = |l: &Layer| (l.name.to_str().unwrap().to_owned(), l.used, l.dash);
+            (
+                std::mem::take(&mut d.items),
+                d.layers.iter().map(layer).collect(),
+                d.skipped,
+            )
+        })
+    }
+
+    fn places(shape: &Shape) -> Vec<(f64, f64)> {
+        shape.path.iter().map(|p| (p.pos.x, p.pos.y)).collect()
+    }
+
+    #[test]
+    fn expands_blocks_with_inherited_layers() {
+        let (items, layers, skipped) = decode(
+            "0|SECTION|2|TABLES|0|LAYER|2|Doors|62|1|6|HIDDEN|0|ENDSEC|\
+             0|SECTION|2|BLOCKS|0|BLOCK|2|Door|10|1|20|1|0|LINE|8|0|10|1|20|1|11|3|21|1|\
+             0|INSERT|2|DOOR|0|ENDBLK|0|ENDSEC|\
+             0|SECTION|2|ENTITIES|0|INSERT|8|Doors|2|door|10|10|20|5|41|2|0|INSERT|2|None|\
+             0|ENDSEC|0|EOF",
+        )
+        .unwrap();
+        // The unknown block and the block inside itself are both skipped.
+        assert_eq!(skipped, 2);
+        assert_eq!(items.len(), 1);
+        assert_eq!(places(&items[0]), [(10.0, 5.0), (14.0, 5.0)]);
+        assert_eq!(items[0].item.rgb, 0xff0000);
+        assert_eq!(
+            layers,
+            [("Doors".to_owned(), 1, c"hidden"), ("0".to_owned(), 0, c"")]
+        );
+    }
+
+    #[test]
+    fn bridges_hatch_holes() {
+        let square = |lo: f64, hi: f64| {
+            format!("92|2|72|0|73|1|93|4|10|{lo}|20|{lo}|10|{hi}|20|{lo}|10|{hi}|20|{hi}|10|{lo}|20|{hi}|97|0|")
+        };
+        let (items, _, _) = decode(&format!(
+            "0|SECTION|2|ENTITIES|0|HATCH|2|SOLID|70|1|91|2|{}{}0|ENDSEC|0|EOF",
+            square(0.0, 10.0),
+            square(2.0, 4.0)
+        ))
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].item.fill && items[0].item.closed);
+        assert_eq!(
+            places(&items[0]),
+            [
+                (0.0, 0.0),
+                (2.0, 4.0),
+                (4.0, 4.0),
+                (4.0, 2.0),
+                (2.0, 2.0),
+                (2.0, 4.0),
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (10.0, 10.0),
+                (0.0, 10.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn samples_splines_through_their_ends() {
+        let (items, _, _) = decode(
+            "0|SECTION|2|ENTITIES|0|SPLINE|71|2|40|0|40|0|40|0|40|1|40|1|40|1|\
+             10|0|20|0|10|1|20|2|10|2|20|0|0|SPLINE|71|3|11|0|21|0|11|1|21|1|0|ENDSEC|0|EOF",
+        )
+        .unwrap();
+        let curve = places(&items[0]);
+        assert_eq!(curve.len(), 25);
+        assert_eq!(
+            (curve[0], curve[12], curve[24]),
+            ((0.0, 0.0), (1.0, 1.0), (2.0, 0.0))
+        );
+        // Too few knots: the fit points are joined directly.
+        assert_eq!(places(&items[1]), [(0.0, 0.0), (1.0, 1.0)]);
+    }
+
+    #[test]
+    fn stops_at_the_layer_limits() {
+        let long = "x".repeat(481);
+        let line = "10|0|20|0|11|1|21|1|";
+        let entity = |layer: &str| format!("0|LINE|8|{layer}|{line}");
+        let wrap = |body: String| format!("0|SECTION|2|ENTITIES|{body}0|ENDSEC|0|EOF");
+        assert!(decode(&wrap(entity(&long))).is_none());
+        assert!(decode(&wrap(entity(&long[1..]))).is_some());
+        // The default layer takes one of the places.
+        let many = |n: i32| wrap((1..n).map(|i| entity(&format!("L{i}"))).collect());
+        assert!(decode(&many(IMPORT_LAYER_LIMIT)).is_some());
+        assert!(decode(&many(IMPORT_LAYER_LIMIT + 1)).is_none());
+    }
+
+    #[test]
+    fn hands_over_native_drawings() {
+        let text =
+            b"0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n\
+            0\nSECTION\n2\nENTITIES\n0\nTEXT\n8\nNotes\n10\n1\n20\n2\n40\n3\n1\nCaf\\U+00E9 %%d\n\
+            0\nLINE\n10\n0\n20\n0\n11\n4\n21\n0\n0\nENDSEC\n0\nEOF\n";
+        let file = decode_drawing(text);
+        assert!(!file.is_null());
+        // SAFETY: the drawing stays live until free_dxf, and nothing edits it.
+        unsafe {
+            let items = std::slice::from_raw_parts((*file).items, (*file).count as usize);
+            assert_eq!(items.len(), 2);
+            assert_eq!(CStr::from_ptr(items[0].label), c"Caf\xc3\xa9 \xc2\xb0");
+            assert!(items[0].v.is_null() && items[1].label.is_null());
+            assert_eq!((items[1].n, (*file).points), (2, 2));
+            assert_eq!((*items[1].v.add(1)).pos.x, 4.0);
+            assert_eq!(
+                CStr::from_ptr((&raw const (*file).version).cast()),
+                c"AC1015"
+            );
+            assert_eq!(CStr::from_ptr((*dxf_guess(file)).id), c"mm");
+            let layers = PlanRef::from_raw((*file).layers);
+            assert_eq!(layers.count(), 2);
+            assert_eq!(layers.at(0).text(c"name"), c"0");
+            assert_eq!(layers.at(1).text(c"color"), c"#1f1f1f");
+            assert_eq!(layers.at(1).num(c"count"), 1.0);
+            free_dxf(file);
+        }
+        assert!(decode_drawing(b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n").is_null());
+    }
+
+    #[test]
+    fn guesses_units_from_size() {
+        let codes = [1, 2, 4, 5, 6, 10];
+        let guess = |units, measurement, span| {
+            let mut extent = Bounds::default();
+            grow(&mut extent, v(0.0, 0.0));
+            grow(&mut extent, v(span, 1.0));
+            guessed_unit(codes, units, measurement, extent)
+        };
+        assert_eq!(guess(10, 1, 50.0), 5);
+        assert_eq!(
+            [50.0, 900.0, 9000.0].map(|span| guess(0, 1, span)),
+            [4, 3, 2]
+        );
+        assert_eq!(
+            [50.0, 900.0, 9000.0].map(|span| guess(0, -1, span)),
+            [1, 0, 2]
+        );
+        assert_eq!(guessed_unit(codes, 0, 1, Bounds::default()), 2);
+        assert_eq!(guessed_unit(codes, 0, 0, Bounds::default()), 0);
     }
 }

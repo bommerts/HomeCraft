@@ -1,4 +1,6 @@
 use crate::*;
+use core::cmp::Ordering;
+use core::ffi::CStr;
 /* Ports use object-local coordinates. A double vanity has two distinct drain
 keys, so changing its size or rotation keeps both connections attached. */
 
@@ -524,603 +526,573 @@ unsafe fn follow_ends(p: *mut Json) {
     drop(index);
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct RouteWall {
-    pub a: V,
-    pub b: V,
-    pub out: V,
-    pub half: f64,
-    pub exterior: bool,
+    a: V,
+    b: V,
+    out: V,
+    half: f64,
+    exterior: bool,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+/// Collinear walls merged into one line, with the spans they cover.
+#[derive(Clone, Default)]
 struct WallLine {
-    pub base: f64,
-    pub half: f64,
-    pub ext: f64,
-    pub in_: f64,
-    pub side: i32,
-    pub n: i32,
-    pub segments: *mut Range1,
+    base: f64,
+    half: f64,
+    ext: f64,
+    in_: f64,
+    side: i32,
+    segments: Vec<Range1>,
 }
-#[repr(C)]
+
 #[derive(Copy, Clone, Default)]
 struct Trunk {
-    pub vertical: bool,
-    pub side: i32,
-    pub base: f64,
-    pub half: f64,
+    vertical: bool,
+    side: i32,
+    base: f64,
+    half: f64,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+/// The wall geometry of one level. It owns every work buffer of the route
+/// calculation, which is safe code and never touches the plan.
+#[derive(Default)]
+struct WallMap {
+    walls: Vec<RouteWall>,
+    /// Horizontal lines first, then vertical ones.
+    groups: [Vec<WallLine>; 2],
+    budget: u64,
+    limit: bool,
+}
+
+/// One routing request. The pointers are only passed along to the plan
+/// functions. `runs` and `ports` are owned here until `free_network`.
+#[derive(Default)]
 struct Network {
-    pub walls: *mut RouteWall,
-    pub n: i32,
-    pub ng: [i32; 2],
-    pub groups: [*mut WallLine; 2],
-    pub p: *mut Json,
-    pub level: *mut Json,
-    pub runs: *mut Json,
-    pub ports: *mut Json,
-    pub opts: *mut Json,
-    pub budget: u64,
-    pub limit: bool,
+    map: WallMap,
+    p: *mut Json,
+    level: *mut Json,
+    runs: *mut Json,
+    ports: *mut Json,
+    opts: *mut Json,
 }
+
 fn axis(a: V, vertical: bool) -> f64 {
-    return if (vertical as i32) != 0 { a.y } else { a.x };
+    if vertical {
+        a.y
+    } else {
+        a.x
+    }
 }
 
 fn coord(s: f64, c: f64, vertical: bool) -> V {
-    return if (vertical as i32) != 0 {
+    if vertical {
         v(c, s)
     } else {
         v(s, c)
-    };
+    }
 }
 
-unsafe extern "C" fn compare_range(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = (*(a as *mut Range1)).lo;
-    let y: f64 = (*(b as *mut Range1)).lo;
-    return (((x > y) as i32) - ((x < y) as i32));
+/// The C comparison `(x > y) - (x < y)`. A NaN is equal to every number.
+fn number_order(x: f64, y: f64) -> Ordering {
+    if x > y {
+        Ordering::Greater
+    } else if x < y {
+        Ordering::Less
+    } else {
+        Ordering::Equal
+    }
 }
 
-unsafe extern "C" fn compare_number(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-unsafe fn group_lines(net: *mut Network, vertical: bool) {
-    let groups: *mut WallLine = (resize(
-        null_mut::<c_void>(),
-        ((((*net).n as usize) + 1usize) * size_of::<WallLine>()),
-    ) as *mut WallLine);
-    let mut n: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < (*net).n {
-            {
-                let w: RouteWall = *(*net).walls.offset(j as isize);
-                let len: f64 = dist(w.a, w.b);
-                if len < 12.0f64 || fabs(axis(sub(w.b, w.a), !vertical)) > len * 0.02f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let base: f64 = floor(axis(add(w.a, w.b), !vertical) + 0.5f64) * 0.5f64;
-                let mut i: i32 = 0;
-                while (i < n && (*groups.offset(i as isize)).base != base) {
-                    i += 1;
-                }
-                if i == n {
-                    (*groups.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = WallLine {
-                        base: base,
-                        ..Default::default()
-                    };
-                }
-                let g: *mut WallLine = groups.offset(i as isize);
-                (*g).half = fmax((*g).half, w.half);
-                if w.exterior {
-                    (*g).ext += len;
-                    let out: f64 = axis(w.out, !vertical);
-                    if fabs(out) > 0.5f64 {
-                        (*g).side = if out > 0.0f64 { 1 } else { (-1i32) };
-                    }
-                } else {
-                    (*g).in_ += len;
-                }
-                let a: f64 = axis(w.a, vertical);
-                let b: f64 = axis(w.b, vertical);
-                (*g).segments = (resize(
-                    (*g).segments as *mut c_void,
-                    ((((*g).n as usize) + 1usize) * size_of::<Range1>()),
-                ) as *mut Range1);
-                (*(*g).segments.offset({
-                    let old = (*g).n;
-                    (*g).n += 1;
-                    old
-                } as isize)) = Range1 {
-                    lo: fmin(a, b),
-                    hi: fmax(a, b),
-                };
+fn group_lines(walls: &[RouteWall], vertical: bool) -> Vec<WallLine> {
+    let mut groups: Vec<WallLine> = Vec::new();
+    for w in walls {
+        let len = dist(w.a, w.b);
+        if len < 12.0 || fabs(axis(sub(w.b, w.a), !vertical)) > len * 0.02 {
+            continue;
+        }
+        let base = floor(axis(add(w.a, w.b), !vertical) + 0.5) * 0.5;
+        let found = groups.iter().position(|g| g.base == base);
+        let i = found.unwrap_or_else(|| {
+            groups.push(WallLine {
+                base,
+                ..Default::default()
+            });
+            groups.len() - 1
+        });
+        let g = &mut groups[i];
+        g.half = fmax(g.half, w.half);
+        if w.exterior {
+            g.ext += len;
+            let out = axis(w.out, !vertical);
+            if fabs(out) > 0.5 {
+                g.side = if out > 0.0 { 1 } else { -1 };
             }
-            j += 1;
+        } else {
+            g.in_ += len;
         }
+        let a = axis(w.a, vertical);
+        let b = axis(w.b, vertical);
+        g.segments.push(Range1 {
+            lo: fmin(a, b),
+            hi: fmax(a, b),
+        });
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            qsort(
-                (*groups.offset(i as isize)).segments as *mut c_void,
-                (*groups.offset(i as isize)).n as usize,
-                size_of::<Range1>(),
-                compare_range as *mut c_void,
-            );
-            i += 1;
-        }
+    for g in &mut groups {
+        crt_sort(&mut g.segments, |a, b| number_order(a.lo, b.lo));
     }
-    (*net).groups[vertical as usize] = groups;
-    (*net).ng[vertical as usize] = n;
+    groups
 }
 
-unsafe fn read_walls(net: *mut Network) {
-    let mut f: Faces = detect((*net).p, id((*net).level));
-    if (f.limited as i32) != 0 || f.edges > 8192 {
-        (*net).limit = true;
-        free_faces(&raw mut f);
-        return;
-    }
-    (*net).walls = (resize(
-        null_mut::<c_void>(),
-        (((f.edges as usize) + 1usize) * size_of::<RouteWall>()),
-    ) as *mut RouteWall);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < f.edges {
-            {
-                let e: Stretch = *f.edge.offset(i as isize);
-                let wall: *mut Json = e.wall;
-                if (is(
-                    wall,
-                    c"kind".as_ptr().cast_mut(),
-                    c"invisible".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || (is(
-                        wall,
-                        c"kind".as_ptr().cast_mut(),
-                        c"divider".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        wall,
-                        c"kind".as_ptr().cast_mut(),
-                        c"railing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        wall,
-                        c"kind".as_ptr().cast_mut(),
-                        c"fence".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let n: V = perp(unit(sub(e.b, e.a)));
-                let ext: bool = ((e.left >= 0) as i32) != ((e.right >= 0) as i32);
-                (*(*net).walls.offset({
-                    let old = (*net).n;
-                    (*net).n += 1;
-                    old
-                } as isize)) = RouteWall {
-                    a: e.a,
-                    b: e.b,
-                    out: if e.left >= 0 { mul(n, -1i32 as f64) } else { n },
-                    half: num(wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                    exterior: ext,
-                };
+impl WallLine {
+    fn coverage(&self, mut lo: f64, hi: f64) -> f64 {
+        let mut total = 0.0;
+        for s in &self.segments {
+            if !(lo < hi) {
+                break;
             }
-            i += 1;
+            let a = fmax(lo, s.lo);
+            let b = fmin(hi, s.hi);
+            if b > a {
+                total += b - a;
+                lo = b;
+            }
         }
+        total
     }
-    free_faces(&raw mut f);
-    group_lines(net, false);
-    group_lines(net, true);
 }
 
-unsafe fn free_network(net: *mut Network) {
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                {
-                    let mut i: i32 = 0;
-                    while (i < (*net).ng[k as usize]) {
-                        free(
-                            (*(*net).groups[k as usize].offset(i as isize)).segments as *mut c_void,
-                        );
-                        i += 1;
-                    }
-                }
-                free((*net).groups[k as usize] as *mut c_void);
-            }
-            k += 1;
-        }
-    }
-    free((*net).walls as *mut c_void);
-    drop((*net).ports);
-    drop((*net).runs);
+/// Legs already placed along a header. `index` is the leg being placed.
+#[derive(Copy, Clone, Default)]
+struct LegSet<'a> {
+    leg: &'a [f64],
+    avoid: &'a [f64],
+    index: usize,
 }
 
-unsafe fn coverage(g: *mut WallLine, mut lo: f64, hi: f64) -> f64 {
-    let mut total: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < (*g).n && lo < hi {
-            {
-                let s: Range1 = *(*g).segments.offset(i as isize);
-                let a: f64 = fmax(lo, s.lo);
-                let b: f64 = fmin(hi, s.hi);
-                if b > a {
-                    total += b - a;
-                    lo = b;
-                }
-            }
-            i += 1;
+impl LegSet<'_> {
+    fn occupied(&self, c: f64, eps: f64, only_avoid: bool) -> bool {
+        if self.avoid.iter().any(|&a| fabs(a - c) < eps) {
+            return true;
         }
+        !only_avoid
+            && self
+                .leg
+                .iter()
+                .enumerate()
+                .any(|(i, &leg)| i != self.index && fabs(leg - c) < eps)
     }
-    return total;
 }
 
-unsafe fn crossings(net: *mut Network, a: V, b: V) -> i32 {
-    let r: V = sub(b, a);
-    let len: f64 = length(r);
-    if len < 0.5f64 {
-        return 0;
-    }
-    if ((*net).budget < (((*net).n as u32) as u64)) {
-        (*net).limit = true;
-        return 0;
-    }
-    (*net).budget -= ((*net).n as u32) as u64;
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*net).n {
-            {
-                let w: RouteWall = *(*net).walls.offset(i as isize);
-                let d: V = sub(w.a, a);
-                let s: V = sub(w.b, w.a);
-                let det: f64 = cross(r, s);
-                if fabs(det) < 1e-09f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = cross(d, s) / det;
-                let u: f64 = cross(d, r) / det;
-                let et: f64 = 0.5f64 / len;
-                let eu: f64 = 0.5f64 / length(s);
-                if t > et && t < 1.0f64 - et && u > (-eu) && u < 1.0f64 + eu {
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    return n;
+#[derive(Copy, Clone, Default)]
+struct Service {
+    kind: &'static CStr,
+    route: &'static CStr,
+    gap: f64,
+    shift: f64,
+    size: f64,
+    rise: f64,
+    width: f64,
+    drain: bool,
+    avoid_inlet: bool,
+    inlet: V,
 }
 
 fn trunk_at(t: Trunk, gap: f64, shift: f64) -> f64 {
-    return t.base
-        + (if t.side != 0 {
-            ((t.side as f64) * (t.half + gap))
+    t.base
+        + if t.side != 0 {
+            (t.side as f64) * (t.half + gap)
         } else {
             shift
-        });
+        }
 }
 
-unsafe fn choose_trunk(
-    net: *mut Network,
-    source: V,
-    ports: *mut *mut Json,
-    n: i32,
-    gap: f64,
-) -> Trunk {
-    let mut best: f64 = f64::INFINITY;
-    let mut line: Trunk = Trunk::default();
-    let values: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((n as usize) + 1usize) * size_of::<f64>()),
-    ) as *mut f64);
-    {
-        let mut k: i32 = 0;
-        while k < 2 && !(*net).limit {
-            {
-                let vert: bool = k != 0;
-                let mut lo: f64 = axis(source, vert);
-                let mut hi: f64 = lo;
-                (*values.offset(0isize)) = axis(source, !vert);
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            let q: V = xy(*ports.offset(j as isize));
-                            (*values.offset((j + 1) as isize)) = axis(q, !vert);
-                            lo = fmin(lo, axis(q, vert));
-                            hi = fmax(hi, axis(q, vert));
+fn clear_header(targets: &[V], vert: bool, at0: f64) -> bool {
+    targets.iter().all(|&q| !(fabs(axis(q, !vert) - at0) < 1.0))
+}
+
+fn crosses_inlet(q: &[V], inlet: V) -> bool {
+    q.windows(2).any(|leg| {
+        let near0 = closest(inlet, leg[0], leg[1]);
+        dist(near0, q[0]) > 0.01 && dist(near0, inlet) < 0.75
+    })
+}
+
+impl WallMap {
+    fn read(&mut self, walls: Vec<RouteWall>) {
+        self.groups = [group_lines(&walls, false), group_lines(&walls, true)];
+        self.walls = walls;
+    }
+
+    /// Count the walls a straight leg passes through. The budget bounds the
+    /// total work of one request. When it runs out the request is abandoned.
+    fn crossings(&mut self, a: V, b: V) -> i32 {
+        let r = sub(b, a);
+        let len = length(r);
+        if len < 0.5 {
+            return 0;
+        }
+        let work = self.walls.len() as u64;
+        if self.budget < work {
+            self.limit = true;
+            return 0;
+        }
+        self.budget -= work;
+        let mut n = 0;
+        for w in &self.walls {
+            let d = sub(w.a, a);
+            let s = sub(w.b, w.a);
+            let det = cross(r, s);
+            if fabs(det) < 1e-09 {
+                continue;
+            }
+            let t = cross(d, s) / det;
+            let u = cross(d, r) / det;
+            let et = 0.5 / len;
+            let eu = 0.5 / length(s);
+            if t > et && t < 1.0 - et && u > -eu && u < 1.0 + eu {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn choose_trunk(&mut self, source: V, targets: &[V], gap: f64) -> Trunk {
+        let n = targets.len();
+        let mut best = f64::INFINITY;
+        let mut line = Trunk::default();
+        let mut values = vec![0.0; n + 1];
+        for k in 0..2 {
+            if self.limit {
+                break;
+            }
+            let vert = k != 0;
+            let mut lo = axis(source, vert);
+            let mut hi = lo;
+            values[0] = axis(source, !vert);
+            for (value, &q) in values[1..].iter_mut().zip(targets) {
+                *value = axis(q, !vert);
+                lo = fmin(lo, axis(q, vert));
+                hi = fmax(hi, axis(q, vert));
+            }
+            crt_sort(&mut values, |&a, &b| number_order(a, b));
+            let median = (values[n / 2] + values[(n + 1) / 2]) * 0.5;
+            // The first candidate is a free trunk through the median.
+            let count = self.groups[k].len();
+            for slot in core::iter::once(None).chain((0..count).map(Some)) {
+                if self.limit {
+                    break;
+                }
+                let wall = slot.map(|i| {
+                    let g = &self.groups[k][i];
+                    (g.base, g.half, g.side, g.ext > g.in_, g.coverage(lo, hi))
+                });
+                let (base, half, outside, ext, covered) =
+                    wall.unwrap_or((median, 0.0, 0, false, 0.0));
+                if wall.is_some() && covered < fmin((hi - lo) * 0.3, 36.0) {
+                    continue;
+                }
+                let sides: &[i32] = if wall.is_some() { &[-1, 1] } else { &[0] };
+                for &side in sides {
+                    if ext && side == outside {
+                        continue;
+                    }
+                    let t = Trunk {
+                        vertical: vert,
+                        side,
+                        base,
+                        half,
+                    };
+                    let c = trunk_at(t, gap, 0.0);
+                    let mut cost = (hi - lo)
+                        + 0.6 * fmax(0.0, hi - lo - covered)
+                        + if ext { 0.15 * covered } else { 0.0 };
+                    cost += (24 * self.crossings(coord(lo, c, vert), coord(hi, c, vert))) as f64;
+                    for q in core::iter::once(source).chain(targets.iter().copied()) {
+                        if !(cost < best) {
+                            break;
                         }
-                        j += 1;
+                        cost += fabs(axis(q, !vert) - c)
+                            + (24 * self.crossings(q, coord(axis(q, vert), c, vert))) as f64;
                     }
-                }
-                qsort(
-                    values as *mut c_void,
-                    (n as usize) + 1usize,
-                    size_of::<f64>(),
-                    compare_number as *mut c_void,
-                );
-                let median: f64 = ((*values.offset((n / 2) as isize))
-                    + (*values.offset(((n + 1) / 2) as isize)))
-                    * 0.5f64;
-                {
-                    let mut i: i32 = -1i32;
-                    'cycle3: while (i < (*net).ng[k as usize] && !(*net).limit) {
-                        {
-                            let g: *mut WallLine = (if i < 0 {
-                                null_mut::<WallLine>()
-                            } else {
-                                (*net).groups[k as usize].offset(i as isize)
-                            });
-                            let covered: f64 = if !g.is_null() {
-                                coverage(g, lo, hi)
-                            } else {
-                                0.0f64
-                            };
-                            if !g.is_null() && covered < fmin((hi - lo) * 0.3f64, 36.0f64) {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let ext: bool = !g.is_null() && (*g).ext > (*g).in_;
-                            {
-                                let mut side: i32 = if !g.is_null() { (-1i32) } else { 0 };
-                                'cycle4: while side <= 1 {
-                                    {
-                                        if (ext as i32) != 0 && side == (*g).side {
-                                            {
-                                                side += 2;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        let t: Trunk = Trunk {
-                                            vertical: vert,
-                                            side: side,
-                                            base: if !g.is_null() { (*g).base } else { median },
-                                            half: if !g.is_null() { (*g).half } else { 0.0f64 },
-                                        };
-                                        let c: f64 = trunk_at(t, gap, 0.0f64);
-                                        let mut cost: f64 = (hi - lo)
-                                            + 0.6f64 * fmax(0.0f64, hi - lo - covered)
-                                            + (if (ext as i32) != 0 {
-                                                (0.15f64 * covered)
-                                            } else {
-                                                0.0f64
-                                            });
-                                        cost +=
-                                            (24 * crossings(
-                                                net,
-                                                coord(lo, c, vert),
-                                                coord(hi, c, vert),
-                                            )) as f64;
-                                        {
-                                            let mut j: i32 = -1i32;
-                                            while j < n && cost < best {
-                                                {
-                                                    let q: V = (if j < 0 {
-                                                        source
-                                                    } else {
-                                                        xy(*ports.offset(j as isize))
-                                                    });
-                                                    cost += fabs(axis(q, !vert) - c)
-                                                        + ((24
-                                                            * crossings(
-                                                                net,
-                                                                q,
-                                                                coord(axis(q, vert), c, vert),
-                                                            ))
-                                                            as f64);
-                                                }
-                                                j += 1;
-                                            }
-                                        }
-                                        if cost < best - 1e-06f64 {
-                                            best = cost;
-                                            line = t;
-                                        }
-                                    }
-                                    side += 2;
-                                }
-                            }
-                        }
-                        i += 1;
+                    if cost < best - 1e-06 {
+                        best = cost;
+                        line = t;
                     }
                 }
             }
-            k += 1;
         }
+        line
     }
-    free(values as *mut c_void);
-    return line;
-}
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct LegSet {
-    pub leg: *mut f64,
-    pub avoid: *mut f64,
-    pub n: i32,
-    pub m: i32,
-    pub index: i32,
-}
-unsafe fn occupied(used: LegSet, c: f64, eps: f64, only_avoid: bool) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < used.m {
-            if (fabs((*used.avoid.offset(i as isize)) - c) < eps) {
-                return true;
-            }
-            i += 1;
+    fn wall_leg(&mut self, a: V, b: V, vert: bool, gap: f64, used: LegSet<'_>) -> f64 {
+        let start = axis(a, vert);
+        let end = axis(b, vert);
+        let lo = fmin(start, end);
+        let hi = fmax(start, end);
+        let span = hi - lo;
+        let original = axis(a, !vert);
+        let mut choice = original;
+        if span < 96.0 {
+            return original;
         }
-    }
-    if !only_avoid {
-        {
-            let mut i: i32 = 0;
-            while i < used.n {
-                if (i != used.index && fabs((*used.leg.offset(i as isize)) - c) < eps) {
-                    return true;
+        let mut best = 0.6 * span + (24 * self.crossings(a, b)) as f64;
+        for j in 0..self.groups[vert as usize].len() {
+            if self.limit {
+                break;
+            }
+            let g = &self.groups[vert as usize][j];
+            let covered = g.coverage(lo, hi);
+            if covered < span * 0.5 {
+                continue;
+            }
+            let (base, half, outside, ext) = (g.base, g.half, g.side, g.ext > g.in_);
+            for side in [-1, 1] {
+                if ext && side == outside {
+                    continue;
                 }
-                i += 1;
-            }
-        }
-    }
-    return false;
-}
-
-unsafe fn wall_leg(net: *mut Network, a: V, b: V, vert: bool, gap: f64, used: LegSet) -> f64 {
-    let start: f64 = axis(a, vert);
-    let end: f64 = axis(b, vert);
-    let lo: f64 = fmin(start, end);
-    let hi: f64 = fmax(start, end);
-    let span: f64 = hi - lo;
-    let original: f64 = axis(a, !vert);
-    let mut choice: f64 = original;
-    if span < 96.0f64 {
-        return original;
-    }
-    let mut best: f64 = 0.6f64 * span + ((24 * crossings(net, a, b)) as f64);
-    {
-        let mut j: i32 = 0;
-        'cycle1: while (j < (*net).ng[vert as usize] && !(*net).limit) {
-            {
-                let g: *mut WallLine = (*net).groups[vert as usize].offset(j as isize);
-                let covered: f64 = coverage(g, lo, hi);
-                if covered < span * 0.5f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
+                let mut c = quarter(base + (side as f64) * (half + gap));
+                for _ in 0..3 {
+                    if !used.occupied(c, 2.5, false) {
+                        break;
                     }
+                    c += (side * 3) as f64;
                 }
-                let ext: bool = (*g).ext > (*g).in_;
-                {
-                    let mut side: i32 = -1i32;
-                    'cycle2: while side <= 1 {
-                        {
-                            if (ext as i32) != 0 && side == (*g).side {
-                                {
-                                    side += 2;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut c: f64 = quarter((*g).base + (side as f64) * ((*g).half + gap));
-                            {
-                                let mut i: i32 = 0;
-                                while (i < 3 && (occupied(used, c, 2.5f64, false) as i32) != 0) {
-                                    c += (side * 3) as f64;
-                                    i += 1;
-                                }
-                            }
-                            if occupied(used, c, 2.5f64, false) {
-                                {
-                                    side += 2;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let jog: f64 = fabs(c - original);
-                            if jog < 0.5f64 || jog > fmax(48.0f64, span * 0.25f64) {
-                                {
-                                    side += 2;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let u: V = coord(start, c, vert);
-                            let v0: V = coord(end, c, vert);
-                            let cost: f64 = 2.0f64 * jog
-                                + 0.6f64 * (span - covered)
-                                + (if (ext as i32) != 0 {
-                                    (0.15f64 * covered)
-                                } else {
-                                    0.0f64
-                                })
-                                + ((24
-                                    * (crossings(net, a, u)
-                                        + crossings(net, u, v0)
-                                        + crossings(net, v0, b)))
-                                    as f64);
-                            if cost < best - 1e-06f64 {
-                                best = cost;
-                                choice = c;
-                            }
-                        }
-                        side += 2;
-                    }
+                if used.occupied(c, 2.5, false) {
+                    continue;
+                }
+                let jog = fabs(c - original);
+                if jog < 0.5 || jog > fmax(48.0, span * 0.25) {
+                    continue;
+                }
+                let u = coord(start, c, vert);
+                let v0 = coord(end, c, vert);
+                let cost = 2.0 * jog
+                    + 0.6 * (span - covered)
+                    + if ext { 0.15 * covered } else { 0.0 }
+                    + (24 * (self.crossings(a, u) + self.crossings(u, v0) + self.crossings(v0, b)))
+                        as f64;
+                if cost < best - 1e-06 {
+                    best = cost;
+                    choice = c;
                 }
             }
-            j += 1;
         }
+        choice
     }
-    return choice;
-}
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Service {
-    pub kind: *mut i8,
-    pub route: *mut i8,
-    pub gap: f64,
-    pub shift: f64,
-    pub size: f64,
-    pub rise: f64,
-    pub width: f64,
-    pub drain: bool,
-    pub avoid_inlet: bool,
-    pub inlet: V,
-}
-unsafe fn lay(net: *mut Network, spec: Service, q: *mut V, n: i32, branch: *mut Json, feed: bool) {
-    let pts: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            push(
-                pts,
-                point(*q.offset(
-                    (if (spec.drain as i32) != 0 {
-                        (n - i - 1)
-                    } else {
-                        i
-                    }) as isize,
-                )),
+    /// Without a meter, gas enters through the nearest exterior wall.
+    fn service_entry(&self, port: V) -> V {
+        let mut source = port;
+        let mut best = f64::INFINITY;
+        for w in self.walls.iter().filter(|w| w.exterior) {
+            let ab = sub(w.b, w.a);
+            let t = clamp(dot(sub(port, w.a), ab) / fmax(dot(ab, ab), 1e-09), 0.1, 0.9);
+            let q = sub(add(w.a, mul(ab, t)), mul(w.out, w.half + 2.0));
+            if dist(q, port) < best {
+                best = dist(q, port);
+                source = v(quarter(q.x), quarter(q.y));
+            }
+        }
+        source
+    }
+
+    /// Plan a header with one branch to each target. Every finished path goes
+    /// to `lay` in drawing order, with the target index of a branch and whether
+    /// the path starts at the source. Returns where each branch leaves the
+    /// header, or nothing when there was no work or the budget ran out first.
+    fn route(
+        &mut self,
+        spec: &Service,
+        source: V,
+        targets: &[V],
+        line: Trunk,
+        avoid: &[f64],
+        lay: &mut dyn FnMut(&[V], Option<usize>, bool),
+    ) -> Vec<f64> {
+        if targets.is_empty() || self.limit {
+            return Vec::new();
+        }
+        let vert = line.vertical;
+        let mut c = quarter(trunk_at(line, spec.gap, spec.shift));
+        let away = if line.side != 0 {
+            line.side
+        } else if spec.shift < 0.0 {
+            -1
+        } else {
+            1
+        };
+        for step in 0..400 {
+            if clear_header(targets, vert, c + (step * away) as f64) {
+                c += (step * away) as f64;
+                break;
+            }
+        }
+        let mut legs: Vec<f64> = targets.iter().map(|&q| axis(q, vert)).collect();
+        let low = legs.iter().fold(f64::INFINITY, |low, &leg| fmin(low, leg));
+        let high = legs
+            .iter()
+            .fold(f64::NEG_INFINITY, |high, &leg| fmax(high, leg));
+        let mut start = source;
+        let mut entry = 0.0;
+        let mut lo = 0.0;
+        let mut hi = 0.0;
+        let mut main_path = [V::default(); 5];
+        let mut m = 0;
+        for attempt in 0..2 {
+            entry = self.wall_leg(
+                start,
+                coord(axis(start, vert), c, vert),
+                !vert,
+                spec.gap,
+                LegSet::default(),
             );
-            i += 1;
+            hi = fmax(high, entry);
+            lo = fmin(low, entry);
+            let to_high = hi - entry >= entry - lo;
+            m = 0;
+            if attempt != 0 {
+                main_path[0] = source;
+                m = 1;
+            }
+            main_path[m..m + 4].copy_from_slice(&[
+                start,
+                coord(entry, axis(start, !vert), vert),
+                coord(entry, c, vert),
+                coord(if to_high { hi } else { lo }, c, vert),
+            ]);
+            m += 4;
+            if !spec.avoid_inlet || !crosses_inlet(&main_path[..m], spec.inlet) {
+                break;
+            }
+            start = coord(
+                axis(source, vert),
+                axis(source, !vert)
+                    + if axis(source, !vert) - c < 0.0 {
+                        -4.0
+                    } else {
+                        4.0
+                    },
+                vert,
+            );
         }
+        lay(&main_path[..m], None, true);
+        let second = if hi - entry >= entry - lo { lo } else { hi };
+        if fabs(second - entry) > 0.5 {
+            lay(
+                &[coord(entry, c, vert), coord(second, c, vert)],
+                None,
+                false,
+            );
+        }
+        for (i, &target) in targets.iter().enumerate() {
+            if self.limit {
+                break;
+            }
+            let s = legs[i];
+            let used = LegSet {
+                leg: &legs,
+                avoid,
+                index: i,
+            };
+            let mut k = self.wall_leg(coord(s, c, vert), target, !vert, spec.gap, used);
+            if k == s && used.occupied(s, 1.0, true) {
+                if let Some(offset) = [3.0, -3.0, 6.0, -6.0]
+                    .into_iter()
+                    .find(|&offset| !used.occupied(s + offset, 1.5, false))
+                {
+                    k = s + offset;
+                }
+            }
+            lay(
+                &[
+                    coord(clamp(k, lo, hi), c, vert),
+                    coord(k, c, vert),
+                    coord(k, axis(target, !vert), vert),
+                    target,
+                ],
+                Some(i),
+                false,
+            );
+            legs[i] = k;
+        }
+        legs
     }
-    let r: *mut Json = new_run((*net).runs, id((*net).level), spec.kind, pts, true);
+}
+
+/// # Safety
+/// `net.p` and `net.level` must be live. The walls returned by `detect` are
+/// copied before its buffers are released.
+unsafe fn read_walls(net: &mut Network) {
+    let mut f: Faces = detect(net.p, id(net.level));
+    if f.limited || f.edges > 8192 {
+        net.map.limit = true;
+        free_faces(&raw mut f);
+        return;
+    }
+    // SAFETY: `detect` returns `edges` initialized entries at `edge`, which
+    // stay allocated until `free_faces` below.
+    let edges: &[Stretch] = if f.edge.is_null() || f.edges <= 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(f.edge, f.edges as usize)
+    };
+    let mut walls = Vec::with_capacity(edges.len());
+    for e in edges {
+        let wall = PlanRef::from_raw(e.wall);
+        if [c"invisible", c"divider", c"railing", c"fence"]
+            .into_iter()
+            .any(|kind| wall.is(c"kind", kind))
+        {
+            continue;
+        }
+        let n = perp(unit(sub(e.b, e.a)));
+        walls.push(RouteWall {
+            a: e.a,
+            b: e.b,
+            out: if e.left >= 0 { mul(n, -1.0) } else { n },
+            half: wall.num(c"thickness") * 0.5,
+            exterior: (e.left >= 0) != (e.right >= 0),
+        });
+    }
+    free_faces(&raw mut f);
+    net.map.read(walls);
+}
+
+/// # Safety
+/// `net.ports` and `net.runs` must be owned trees or null. Neither may be
+/// used afterwards. The wall buffers are released when `net` is dropped.
+unsafe fn free_network(net: &mut Network) {
+    drop(net.ports);
+    drop(net.runs);
+    net.ports = null_mut();
+    net.runs = null_mut();
+}
+
+/// # Safety
+/// `runs` and `level` must be live, and `branch` must be live or null.
+unsafe fn lay(
+    runs: *mut Json,
+    level: *mut Json,
+    spec: &Service,
+    q: &[V],
+    branch: *mut Json,
+    feed: bool,
+) {
+    let pts: *mut Json = node(ARRAY);
+    for i in 0..q.len() {
+        push(pts, point(q[if spec.drain { q.len() - i - 1 } else { i }]));
+    }
+    let r: *mut Json = new_run(runs, id(level), spec.kind.as_ptr().cast_mut(), pts, true);
     drop(pts);
     if r.is_null() {
         return;
     }
-    setstr(r, c"elevation".as_ptr().cast_mut(), spec.route);
+    setstr(
+        r,
+        c"elevation".as_ptr().cast_mut(),
+        spec.route.as_ptr().cast_mut(),
+    );
     setnum(
         r,
         c"size".as_ptr().cast_mut(),
@@ -1156,332 +1128,126 @@ unsafe fn lay(net: *mut Network, spec: Service, q: *mut V, n: i32, branch: *mut 
     } else {
         spec.rise
     };
-    if ((!branch.is_null() || (feed as i32) != 0)
-        && fpclassify(2, 1, -1i32, -2i32, 0, h as f64) <= 0)
-    {
+    if (!branch.is_null() || feed) && h.is_finite() {
         setnum(
             r,
-            (if (((branch != (null_mut::<c_void>() as *mut Json)) as i32) != (spec.drain as i32)) {
+            if !branch.is_null() != spec.drain {
                 c"riseEnd".as_ptr().cast_mut()
             } else {
                 c"riseStart".as_ptr().cast_mut()
-            }),
+            },
             h,
         );
     }
 }
 
-unsafe fn clear_header(ports: *mut *mut Json, n: i32, vert: bool, at0: f64) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if (fabs(axis(xy(*ports.offset(i as isize)), !vert) - at0) < 1.0f64) {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    return true;
+/// # Safety
+/// Every port must be a live node.
+unsafe fn spots(ports: &[*mut Json]) -> Vec<V> {
+    ports.iter().map(|&q| xy(q)).collect()
 }
 
-unsafe fn crosses_inlet(q: *mut V, n: i32, inlet: V) -> bool {
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                let near0: V = closest(inlet, *q.offset((i - 1) as isize), *q.offset(i as isize));
-                if dist(near0, *q.offset(0isize)) > 0.01f64 && dist(near0, inlet) < 0.75f64 {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
-}
-
+/// Route one service and add its runs to `net.runs`.
+///
+/// # Safety
+/// The network trees and every port must be live. `targets` holds the
+/// position of each port.
 unsafe fn route_lines(
-    net: *mut Network,
-    spec: Service,
+    net: &mut Network,
+    spec: &Service,
     source: V,
-    ports: *mut *mut Json,
-    n: i32,
+    ports: &[*mut Json],
+    targets: &[V],
     line: Trunk,
-    output: *mut f64,
-    avoid: *mut f64,
-    other: i32,
-) {
-    if n == 0 || ((*net).limit as i32) != 0 {
-        return;
-    }
-    let vert: bool = line.vertical;
-    let mut c: f64 = quarter(trunk_at(line, spec.gap, spec.shift));
-    let away: i32 = if line.side != 0 {
-        line.side
-    } else {
-        (if spec.shift < 0.0f64 { (-1i32) } else { 1 })
-    };
-    {
-        let mut step: i32 = 0;
-        'cycle1: while step < 400 {
-            if clear_header(ports, n, vert, c + ((step * away) as f64)) {
-                c += (step * away) as f64;
-                break 'cycle1;
-            }
-            step += 1;
-        }
-    }
-    let legs: *mut f64 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<f64>())) as *mut f64);
-    let mut low: f64 = f64::INFINITY;
-    let mut high: f64 = -(1e+300f64 as f32) as f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*legs.offset(i as isize)) = axis(xy(*ports.offset(i as isize)), vert);
-                low = fmin(low, *legs.offset(i as isize));
-                high = fmax(high, *legs.offset(i as isize));
-            }
-            i += 1;
-        }
-    }
-    let mut start: V = source;
-    let mut entry: f64 = 0.0f64;
-    let mut lo: f64 = 0.0f64;
-    let mut hi: f64 = 0.0f64;
-    let mut main_path: [V; 5] = [V::default(); 5];
-    let mut m: i32 = 0;
-    {
-        let mut attempt: i32 = 0;
-        'cycle3: while attempt < 2 {
-            {
-                entry = wall_leg(
-                    net,
-                    start,
-                    coord(axis(start, vert), c, vert),
-                    !vert,
-                    spec.gap,
-                    LegSet::default(),
-                );
-                hi = fmax(high, entry);
-                lo = fmin(low, entry);
-                let to_high: bool = hi - entry >= entry - lo;
-                m = 0;
-                if attempt != 0 {
-                    main_path[{
-                        let old = m;
-                        m += 1;
-                        old
-                    } as usize] = source;
-                }
-                main_path[{
-                    let old = m;
-                    m += 1;
-                    old
-                } as usize] = start;
-                main_path[{
-                    let old = m;
-                    m += 1;
-                    old
-                } as usize] = coord(entry, axis(start, !vert), vert);
-                main_path[{
-                    let old = m;
-                    m += 1;
-                    old
-                } as usize] = coord(entry, c, vert);
-                main_path[{
-                    let old = m;
-                    m += 1;
-                    old
-                } as usize] = coord(if (to_high as i32) != 0 { hi } else { lo }, c, vert);
-                if !spec.avoid_inlet || !crosses_inlet(&raw mut main_path as *mut V, m, spec.inlet)
-                {
-                    break 'cycle3;
-                }
-                start = coord(
-                    axis(source, vert),
-                    (axis(source, !vert)
-                        + ((if axis(source, !vert) - c < 0.0f64 {
-                            (-4i32)
-                        } else {
-                            4
-                        }) as f64)),
-                    vert,
-                );
-            }
-            attempt += 1;
-        }
-    }
-    lay(
-        net,
+    avoid: &[f64],
+) -> Vec<f64> {
+    let (runs, level) = (net.runs, net.level);
+    net.map.route(
         spec,
-        &raw mut main_path as *mut V,
-        m,
-        null_mut::<Json>(),
-        true,
-    );
-    let second: f64 = if hi - entry >= entry - lo { lo } else { hi };
-    if fabs(second - entry) > 0.5f64 {
-        let mut path: [V; 2] = [coord(entry, c, vert), coord(second, c, vert)];
-        lay(
-            net,
-            spec,
-            &raw mut path as *mut V,
-            2,
-            null_mut::<Json>(),
-            false,
-        );
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n && !(*net).limit {
-            {
-                let target: V = xy(*ports.offset(i as isize));
-                let s: f64 = *legs.offset(i as isize);
-                let used: LegSet = LegSet {
-                    leg: legs,
-                    avoid: avoid,
-                    n: n,
-                    m: other,
-                    index: i,
-                };
-                let mut k: f64 = wall_leg(net, coord(s, c, vert), target, !vert, spec.gap, used);
-                if k == s && (occupied(used, s, 1.0f64, true) as i32) != 0 {
-                    let mut offsets: [f64; 4] = [3.0f64, -3i32 as f64, 6.0f64, -6i32 as f64];
-                    {
-                        let mut j: i32 = 0;
-                        'cycle5: while (j < ((size_of::<[f64; 4]>() / size_of::<f64>()) as i32)) {
-                            if !occupied(used, s + offsets[j as usize], 1.5f64, false) {
-                                k = s + offsets[j as usize];
-                                break 'cycle5;
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                let mut path: [V; 4] = [
-                    coord(clamp(k, lo, hi), c, vert),
-                    coord(k, c, vert),
-                    coord(k, axis(target, !vert), vert),
-                    target,
-                ];
-                lay(
-                    net,
-                    spec,
-                    &raw mut path as *mut V,
-                    4,
-                    *ports.offset(i as isize),
-                    false,
-                );
-                (*legs.offset(i as isize)) = k;
-                if !output.is_null() {
-                    (*output.offset(i as isize)) = k;
-                }
-            }
-            i += 1;
-        }
-    }
-    free(legs as *mut c_void);
+        source,
+        targets,
+        line,
+        avoid,
+        &mut |path, branch, feed| {
+            let branch = branch.map_or(null_mut(), |i| ports[i]);
+            // SAFETY: the caller keeps the trees and ports alive. Laying a
+            // run only adds to `runs`, which the calculation never reads.
+            unsafe { lay(runs, level, spec, path, branch, feed) }
+        },
+    )
 }
 
-unsafe fn near_unit(net: *mut Network, kind: *mut i8) -> *mut Json {
-    let levels: *mut Json = get((*net).p, c"levels".as_ptr().cast_mut());
-    let objs: *mut Json = get((*net).p, c"objects".as_ptr().cast_mut());
+unsafe fn near_unit(net: &Network, kind: &CStr) -> *mut Json {
+    let levels: *mut Json = get(net.p, c"levels".as_ptr().cast_mut());
+    let objs: *mut Json = get(net.p, c"objects".as_ptr().cast_mut());
     let mut floor0: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if at(levels, i) == (*net).level {
-                floor0 = i;
-            }
-            i += 1;
+    for i in 0..count(levels) {
+        if at(levels, i) == net.level {
+            floor0 = i;
         }
     }
-    {
-        let mut k: i32 = 0;
-        while k < count(levels) {
-            {
-                let l: *mut Json = at(levels, if k <= floor0 { (floor0 - k) } else { k });
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(objs) {
-                        {
-                            let o: *mut Json = at(objs, i);
-                            if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if (if strcmp(kind, c"air".as_ptr().cast_mut()) == 0 {
-                                (handler(o) as i32)
-                            } else {
-                                (if strcmp(kind, c"heater".as_ptr().cast_mut()) == 0 {
-                                    (is(
-                                        mech(o),
-                                        c"role".as_ptr().cast_mut(),
-                                        c"water-heater".as_ptr().cast_mut(),
-                                    ) as i32)
-                                } else {
-                                    (is(o, c"catalogId".as_ptr().cast_mut(), kind) as i32)
-                                })
-                            }) != 0
-                            {
-                                return o;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+    for k in 0..count(levels) {
+        let l: *mut Json = at(levels, if k <= floor0 { floor0 - k } else { k });
+        for i in 0..count(objs) {
+            let o: *mut Json = at(objs, i);
+            if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
+                continue;
             }
-            k += 1;
+            let found = if kind == c"air" {
+                handler(o)
+            } else if kind == c"heater" {
+                is(
+                    mech(o),
+                    c"role".as_ptr().cast_mut(),
+                    c"water-heater".as_ptr().cast_mut(),
+                )
+            } else {
+                is(
+                    o,
+                    c"catalogId".as_ptr().cast_mut(),
+                    kind.as_ptr().cast_mut(),
+                )
+            };
+            if found {
+                return o;
+            }
         }
     }
-    return null_mut::<Json>();
+    null_mut::<Json>()
 }
 
-unsafe fn height_at(net: *mut Network, o: *mut Json, h: f64) -> f64 {
+unsafe fn height_at(net: &Network, o: *mut Json, h: f64) -> f64 {
     let l: *mut Json = find_id(
-        get((*net).p, c"levels".as_ptr().cast_mut()),
+        get(net.p, c"levels".as_ptr().cast_mut()),
         text(o, c"levelId".as_ptr().cast_mut()),
     );
-    return (num(l, c"elevation".as_ptr().cast_mut())
-        - num((*net).level, c"elevation".as_ptr().cast_mut()))
+    (num(l, c"elevation".as_ptr().cast_mut()) - num(net.level, c"elevation".as_ptr().cast_mut()))
         + num(o, c"elevation".as_ptr().cast_mut())
-        + h;
+        + h
 }
 
-unsafe fn select_ports(net: *mut Network, kind: *mut i8, out: *mut *mut Json) -> i32 {
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count((*net).ports) {
-            if is(at((*net).ports, i), c"type".as_ptr().cast_mut(), kind) {
-                (*out.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = at((*net).ports, i);
-            }
-            i += 1;
-        }
-    }
-    return n;
+/// The ports of one type, in plan order. They stay owned by `net.ports`.
+unsafe fn select_ports(net: &Network, kind: &CStr) -> Vec<*mut Json> {
+    (0..count(net.ports))
+        .map(|i| at(net.ports, i))
+        .filter(|&port| is(port, c"type".as_ptr().cast_mut(), kind.as_ptr().cast_mut()))
+        .collect()
 }
 
-unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json) {
-    let heater: *mut Json = near_unit(net, c"heater".as_ptr().cast_mut());
-    let valve: *mut Json = near_unit(net, c"mep-main-shutoff".as_ptr().cast_mut());
+unsafe fn water_supply(net: &mut Network, route: &'static CStr) {
+    let heater: *mut Json = near_unit(net, c"heater");
+    let valve: *mut Json = near_unit(net, c"mep-main-shutoff");
     if heater.is_null() && valve.is_null() {
         return;
     }
-    let nh: i32 = if !heater.is_null() {
-        select_ports(net, c"hot".as_ptr().cast_mut(), ports)
+    // Hot ports first, then cold ones, then the heater inlet.
+    let mut ports: Vec<*mut Json> = if !heater.is_null() {
+        select_ports(net, c"hot")
     } else {
-        0
+        Vec::new()
     };
-    let mut nc: i32 = select_ports(net, c"cold".as_ptr().cast_mut(), ports.offset(nh as isize));
+    let nh = ports.len();
+    ports.extend(select_ports(net, c"cold"));
     let radius: f64 = fmin(
         num(heater, c"width".as_ptr().cast_mut()),
         num(heater, c"depth".as_ptr().cast_mut()),
@@ -1489,12 +1255,12 @@ unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json)
     let hot: V = local_point(
         PlanRef::from_raw(heater),
         radius * 0.62f64,
-        (-radius) * 0.2f64,
+        -radius * 0.2f64,
     );
     let cold: V = local_point(
         PlanRef::from_raw(heater),
-        (-radius) * 0.62f64,
-        (-radius) * 0.2f64,
+        -radius * 0.62f64,
+        -radius * 0.2f64,
     );
     let top: f64 = height_at(
         net,
@@ -1506,32 +1272,20 @@ unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json)
         inlet = point(cold);
         setnum(inlet, c"rise".as_ptr().cast_mut(), top);
         setnum(inlet, c"size".as_ptr().cast_mut(), 0.75f64);
-        (*ports.offset(
-            (nh + {
-                let old = nc;
-                nc += 1;
-                old
-            }) as isize,
-        )) = inlet;
+        ports.push(inlet);
     }
-    if nh + nc != 0 {
-        let t: Trunk = choose_trunk(
-            net,
+    if !ports.is_empty() {
+        let targets = spots(&ports);
+        let t: Trunk = net.map.choose_trunk(
             xy(if !heater.is_null() { heater } else { valve }),
-            ports,
-            nh + nc,
+            &targets,
             6.0f64,
         );
-        let legs: *mut f64 = ((if nh != 0 {
-            resize(null_mut::<c_void>(), ((nh as usize) * size_of::<f64>()))
-        } else {
-            null_mut::<c_void>()
-        }) as *mut f64);
-        let warm: Service = Service {
-            kind: c"hot".as_ptr().cast_mut(),
-            route: route,
+        let warm = Service {
+            kind: c"hot",
+            route,
             gap: 3.0f64,
-            shift: -3i32 as f64,
+            shift: -3.0f64,
             size: 0.75f64,
             rise: top,
             width: 0.0f64,
@@ -1539,7 +1293,7 @@ unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json)
             avoid_inlet: true,
             inlet: cold,
         };
-        route_lines(net, warm, hot, ports, nh, t, legs, null_mut::<f64>(), 0);
+        let legs = route_lines(net, &warm, hot, &ports[..nh], &targets[..nh], t, &[]);
         let h: f64 = if !valve.is_null() {
             height_at(
                 net,
@@ -1549,9 +1303,9 @@ unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json)
         } else {
             top
         };
-        let cool: Service = Service {
-            kind: c"cold".as_ptr().cast_mut(),
-            route: route,
+        let cool = Service {
+            kind: c"cold",
+            route,
             gap: 6.0f64,
             shift: 3.0f64,
             size: 0.75f64,
@@ -1560,174 +1314,117 @@ unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json)
         };
         route_lines(
             net,
-            cool,
+            &cool,
             if !valve.is_null() { xy(valve) } else { cold },
-            ports.offset(nh as isize),
-            nc,
+            &ports[nh..],
+            &targets[nh..],
             t,
-            null_mut::<f64>(),
-            legs,
-            nh,
+            &legs,
         );
-        free(legs as *mut c_void);
     }
     drop(inlet);
 }
 
-unsafe fn drainage(net: *mut Network, ports: *mut *mut Json) {
-    let mut n: i32 = select_ports(net, c"drain".as_ptr().cast_mut(), ports);
-    if n == 0 {
+unsafe fn drainage(net: &mut Network) {
+    let ports = select_ports(net, c"drain");
+    if ports.is_empty() {
         return;
     }
+    let targets = spots(&ports);
     let mut main_size: f64 = 2.0f64;
     let mut center: V = V::default();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                center = add(center, xy(*ports.offset(i as isize)));
-                main_size = fmax(
-                    main_size,
-                    num(*ports.offset(i as isize), c"size".as_ptr().cast_mut()),
-                );
-            }
-            i += 1;
-        }
+    for (&port, &q) in ports.iter().zip(&targets) {
+        center = add(center, q);
+        main_size = fmax(main_size, num(port, c"size".as_ptr().cast_mut()));
     }
-    center = mul(center, 1.0f64 / (n as f64));
+    center = mul(center, 1.0f64 / (ports.len() as f64));
     let mut unit0: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                let q: *mut Json = *ports.offset(i as isize);
-                if is(
-                    q,
-                    c"key".as_ptr().cast_mut(),
-                    text((*net).opts, c"stack".as_ptr().cast_mut()),
-                ) {
-                    unit0 = q;
-                    break 'cycle2;
-                }
-                if unit0.is_null()
-                    || num(q, c"size".as_ptr().cast_mut()) > num(unit0, c"size".as_ptr().cast_mut())
-                    || (num(q, c"size".as_ptr().cast_mut())
-                        == num(unit0, c"size".as_ptr().cast_mut())
-                        && dist(xy(q), center) < dist(xy(unit0), center))
-                {
-                    unit0 = q;
-                }
-            }
-            i += 1;
+    for &q in &ports {
+        if is(
+            q,
+            c"key".as_ptr().cast_mut(),
+            text(net.opts, c"stack".as_ptr().cast_mut()),
+        ) {
+            unit0 = q;
+            break;
+        }
+        if unit0.is_null()
+            || num(q, c"size".as_ptr().cast_mut()) > num(unit0, c"size".as_ptr().cast_mut())
+            || (num(q, c"size".as_ptr().cast_mut()) == num(unit0, c"size".as_ptr().cast_mut())
+                && dist(xy(q), center) < dist(xy(unit0), center))
+        {
+            unit0 = q;
         }
     }
     let stack: V = pt(unit0, c"vent".as_ptr().cast_mut());
-    let mut t: Trunk = choose_trunk(net, stack, ports, n, 13.0f64);
-    let drain: Service = Service {
-        kind: c"drain".as_ptr().cast_mut(),
-        route: c"joists".as_ptr().cast_mut(),
+    let t: Trunk = net.map.choose_trunk(stack, &targets, 13.0f64);
+    let drain = Service {
+        kind: c"drain",
+        route: c"joists",
         gap: 13.0f64,
-        shift: -9i32 as f64,
+        shift: -9.0f64,
         size: main_size,
-        rise: (-num((*net).level, c"floorThickness".as_ptr().cast_mut())) - 12.0f64,
+        rise: -num(net.level, c"floorThickness".as_ptr().cast_mut()) - 12.0f64,
         width: 0.0f64,
         drain: true,
         ..Default::default()
     };
-    route_lines(
-        net,
-        drain,
-        stack,
-        ports,
-        n,
-        t,
-        null_mut::<f64>(),
-        null_mut::<f64>(),
-        0,
-    );
-    if !option((*net).opts, c"vents".as_ptr().cast_mut(), true) {
+    route_lines(net, &drain, stack, &ports, &targets, t, &[]);
+    if !option(net.opts, c"vents".as_ptr().cast_mut(), true) {
         return;
     }
-    let nv: i32 = select_ports(net, c"vent".as_ptr().cast_mut(), ports);
-    n = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < nv {
-            {
-                let q: V = xy(*ports.offset(i as isize));
-                if dist(q, stack) < 0.5f64 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut j: i32 = 0;
-                while (j < n && dist(q, xy(*ports.offset(j as isize))) > 0.01f64) {
-                    j += 1;
-                }
-                if j == n {
-                    (*ports.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = *ports.offset(i as isize);
-                }
-            }
-            i += 1;
+    // One vent per place, and none at the stack itself.
+    let mut vents: Vec<*mut Json> = Vec::new();
+    let mut places: Vec<V> = Vec::new();
+    for port in select_ports(net, c"vent") {
+        let q: V = xy(port);
+        if dist(q, stack) < 0.5f64 {
+            continue;
+        }
+        if places.iter().all(|&place| dist(q, place) > 0.01f64) {
+            vents.push(port);
+            places.push(q);
         }
     }
-    if n == 0 {
+    if vents.is_empty() {
         return;
     }
-    let levels: *mut Json = get((*net).p, c"levels".as_ptr().cast_mut());
+    let levels: *mut Json = get(net.p, c"levels".as_ptr().cast_mut());
     let mut above: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if at(levels, i) == (*net).level {
-                above = at(levels, i + 1);
-            }
-            i += 1;
+    for i in 0..count(levels) {
+        if at(levels, i) == net.level {
+            above = at(levels, i + 1);
         }
     }
     let h: f64 = if !above.is_null() {
-        ((num(above, c"elevation".as_ptr().cast_mut())
-            - num((*net).level, c"elevation".as_ptr().cast_mut()))
-            + num(above, c"height".as_ptr().cast_mut()))
+        (num(above, c"elevation".as_ptr().cast_mut())
+            - num(net.level, c"elevation".as_ptr().cast_mut()))
+            + num(above, c"height".as_ptr().cast_mut())
     } else {
-        (num((*net).level, c"height".as_ptr().cast_mut()) + 48.0f64)
+        num(net.level, c"height".as_ptr().cast_mut()) + 48.0f64
     };
-    let vent: Service = Service {
-        kind: c"vent".as_ptr().cast_mut(),
-        route: c"ceiling".as_ptr().cast_mut(),
+    let vent = Service {
+        kind: c"vent",
+        route: c"ceiling",
         gap: 17.0f64,
-        shift: -14i32 as f64,
+        shift: -14.0f64,
         size: 2.0f64,
         rise: h,
         ..Default::default()
     };
-    t = choose_trunk(net, stack, ports, n, 17.0f64);
-    route_lines(
-        net,
-        vent,
-        stack,
-        ports,
-        n,
-        t,
-        null_mut::<f64>(),
-        null_mut::<f64>(),
-        0,
-    );
+    let t: Trunk = net.map.choose_trunk(stack, &places, 17.0f64);
+    route_lines(net, &vent, stack, &vents, &places, t, &[]);
 }
 
-unsafe fn gas_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json) {
-    let n: i32 = select_ports(net, c"gas".as_ptr().cast_mut(), ports);
-    if n == 0 {
+unsafe fn gas_supply(net: &mut Network, route: &'static CStr) {
+    let ports = select_ports(net, c"gas");
+    if ports.is_empty() {
         return;
     }
-    let meter: *mut Json = near_unit(net, c"mep-gas-meter".as_ptr().cast_mut());
+    let targets = spots(&ports);
+    let meter: *mut Json = near_unit(net, c"mep-gas-meter");
     let mut source: V = xy(meter);
-    let mut rise: f64 = f32::NAN as f64;
+    let mut rise: f64 = f64::NAN;
     if !meter.is_null() {
         rise = height_at(
             net,
@@ -1735,182 +1432,106 @@ unsafe fn gas_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json) {
             num(meter, c"height".as_ptr().cast_mut()) * 0.5f64,
         );
     } else {
-        let mut port: V = xy(*ports.offset(0isize));
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < n {
-                if flag(*ports.offset(i as isize), c"equipment".as_ptr().cast_mut()) {
-                    port = xy(*ports.offset(i as isize));
-                    break 'cycle1;
-                }
-                i += 1;
+        let mut port: V = targets[0];
+        for (&p, &q) in ports.iter().zip(&targets) {
+            if flag(p, c"equipment".as_ptr().cast_mut()) {
+                port = q;
+                break;
             }
         }
-        source = port;
-        let mut best: f64 = f64::INFINITY;
-        {
-            let mut j: i32 = 0;
-            'cycle2: while j < (*net).n {
-                {
-                    let w: RouteWall = *(*net).walls.offset(j as isize);
-                    if !w.exterior {
-                        {
-                            j += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let ab: V = sub(w.b, w.a);
-                    let t: f64 = clamp(
-                        dot(sub(port, w.a), ab) / fmax(dot(ab, ab), 1e-09f64),
-                        0.1f64,
-                        0.9f64,
-                    );
-                    let q: V = sub(add(w.a, mul(ab, t)), mul(w.out, w.half + 2.0f64));
-                    if dist(q, port) < best {
-                        best = dist(q, port);
-                        source = v(quarter(q.x), quarter(q.y));
-                    }
-                }
-                j += 1;
-            }
-        }
+        source = net.map.service_entry(port);
     }
-    let t: Trunk = choose_trunk(net, source, ports, n, 9.0f64);
-    let gas: Service = Service {
-        kind: c"gas".as_ptr().cast_mut(),
-        route: route,
+    let t: Trunk = net.map.choose_trunk(source, &targets, 9.0f64);
+    let gas = Service {
+        kind: c"gas",
+        route,
         gap: 9.0f64,
         shift: 8.0f64,
-        size: if n > 4 { 1.0f64 } else { 0.75f64 },
-        rise: rise,
+        size: if ports.len() > 4 { 1.0f64 } else { 0.75f64 },
+        rise,
         ..Default::default()
     };
-    route_lines(
-        net,
-        gas,
-        source,
-        ports,
-        n,
-        t,
-        null_mut::<f64>(),
-        null_mut::<f64>(),
-        0,
-    );
+    route_lines(net, &gas, source, &ports, &targets, t, &[]);
 }
 
-unsafe fn ventilation(net: *mut Network, ports: *mut *mut Json) {
-    let unit0: *mut Json = near_unit(net, c"air".as_ptr().cast_mut());
+unsafe fn ventilation(net: &mut Network) {
+    let unit0: *mut Json = near_unit(net, c"air");
     if unit0.is_null() {
         return;
     }
-    let supply: i32 = if (option((*net).opts, c"supply".as_ptr().cast_mut(), true) as i32) != 0 {
-        select_ports(net, c"supply-duct".as_ptr().cast_mut(), ports)
+    let supply = if option(net.opts, c"supply".as_ptr().cast_mut(), true) {
+        select_ports(net, c"supply-duct")
     } else {
-        0
+        Vec::new()
     };
-    let returns: i32 = if (option((*net).opts, c"returns".as_ptr().cast_mut(), true) as i32) != 0 {
-        select_ports(
+    let returns = if option(net.opts, c"returns".as_ptr().cast_mut(), true) {
+        select_ports(net, c"return-duct")
+    } else {
+        Vec::new()
+    };
+    let mut high: usize = 0;
+    for &port in supply.iter().chain(&returns) {
+        if flag(port, c"ceiling".as_ptr().cast_mut()) {
+            high += 1;
+        }
+    }
+    let chosen: *mut i8 = text(net.opts, c"route".as_ptr().cast_mut());
+    let route: &'static CStr = if strcmp(chosen, c"joists".as_ptr().cast_mut()) == 0 {
+        c"joists"
+    } else if strcmp(chosen, c"ceiling".as_ptr().cast_mut()) == 0 {
+        c"ceiling"
+    } else if high * 2 >= supply.len() + returns.len() {
+        c"ceiling"
+    } else {
+        c"joists"
+    };
+    for k in 0..2 {
+        let all: &[*mut Json] = if k != 0 { &returns } else { &supply };
+        if all.is_empty() {
+            continue;
+        }
+        let targets = spots(all);
+        let side: i32 = if k != 0 { 1 } else { -1 };
+        let mut total: f64 = 0.0f64;
+        for &port in all {
+            total += num(port, c"cfm".as_ptr().cast_mut());
+        }
+        let w: f64 = clamp(
+            ceil((8.0f64 + total / 60.0f64) * 0.5f64) * 2.0f64,
+            10.0f64,
+            30.0f64,
+        );
+        let h: f64 = num(unit0, c"height".as_ptr().cast_mut());
+        let source: V = local_point(
+            PlanRef::from_raw(unit0),
+            0.0f64,
+            (side as f64) * num(unit0, c"depth".as_ptr().cast_mut()) * 0.25f64,
+        );
+        let rise: f64 = height_at(
             net,
-            c"return-duct".as_ptr().cast_mut(),
-            ports.offset(supply as isize),
-        )
-    } else {
-        0
-    };
-    let mut high: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < supply + returns {
-            if flag(*ports.offset(i as isize), c"ceiling".as_ptr().cast_mut()) {
-                high += 1;
-            }
-            i += 1;
-        }
-    }
-    let mut route: *mut i8 = text((*net).opts, c"route".as_ptr().cast_mut());
-    if !(strcmp(route, c"joists".as_ptr().cast_mut()) == 0)
-        && !(strcmp(route, c"ceiling".as_ptr().cast_mut()) == 0)
-    {
-        route = if high * 2 >= supply + returns {
-            c"ceiling".as_ptr().cast_mut()
-        } else {
-            c"joists".as_ptr().cast_mut()
+            unit0,
+            if k != 0 {
+                fmin(12.0f64, h * 0.25f64)
+            } else {
+                h
+            },
+        );
+        let spec = Service {
+            kind: if k != 0 {
+                c"return-duct"
+            } else {
+                c"supply-duct"
+            },
+            route,
+            gap: w * 0.5f64 + 3.0f64,
+            shift: (side as f64) * (w * 0.5f64 + 6.0f64),
+            size: 8.0f64,
+            rise,
+            width: w,
+            ..Default::default()
         };
-    }
-    {
-        let mut k: i32 = 0;
-        'cycle2: while k < 2 {
-            {
-                let all: *mut *mut Json = if k != 0 {
-                    ports.offset(supply as isize)
-                } else {
-                    ports
-                };
-                let n: i32 = if k != 0 { returns } else { supply };
-                if n == 0 {
-                    {
-                        k += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let side: i32 = if k != 0 { 1 } else { (-1i32) };
-                let mut total: f64 = 0.0f64;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        total += num(*all.offset(i as isize), c"cfm".as_ptr().cast_mut());
-                        i += 1;
-                    }
-                }
-                let w: f64 = clamp(
-                    ceil((8.0f64 + total / 60.0f64) * 0.5f64) * 2.0f64,
-                    10.0f64,
-                    30.0f64,
-                );
-                let h: f64 = num(unit0, c"height".as_ptr().cast_mut());
-                let source: V = local_point(
-                    PlanRef::from_raw(unit0),
-                    0.0f64,
-                    (side as f64) * num(unit0, c"depth".as_ptr().cast_mut()) * 0.25f64,
-                );
-                let rise: f64 = height_at(
-                    net,
-                    unit0,
-                    if k != 0 {
-                        fmin(12.0f64, h * 0.25f64)
-                    } else {
-                        h
-                    },
-                );
-                let spec: Service = Service {
-                    kind: if k != 0 {
-                        c"return-duct".as_ptr().cast_mut()
-                    } else {
-                        c"supply-duct".as_ptr().cast_mut()
-                    },
-                    route: route,
-                    gap: w * 0.5f64 + 3.0f64,
-                    shift: (side as f64) * (w * 0.5f64 + 6.0f64),
-                    size: 8.0f64,
-                    rise: rise,
-                    width: w,
-                    ..Default::default()
-                };
-                let t: Trunk = choose_trunk(net, source, all, n, spec.gap);
-                route_lines(
-                    net,
-                    spec,
-                    source,
-                    all,
-                    n,
-                    t,
-                    null_mut::<f64>(),
-                    null_mut::<f64>(),
-                    0,
-                );
-            }
-            k += 1;
-        }
+        let t: Trunk = net.map.choose_trunk(source, &targets, spec.gap);
+        route_lines(net, &spec, source, all, &targets, t, &[]);
     }
 }
 
@@ -2058,17 +1679,19 @@ unsafe fn generate(p: *mut Json, level: *mut i8, hvac: bool, opts: *mut Json) ->
     if l.is_null() {
         return null_mut::<Json>();
     }
-    let mut net: Network = Network {
-        p: p,
+    let mut net = Network {
+        map: WallMap {
+            budget: 30000000u64,
+            ..Default::default()
+        },
+        p,
         level: l,
         runs: node(OBJECT),
         ports: level_ports(p, level),
-        opts: opts,
-        budget: 30000000u64,
-        ..Default::default()
+        opts,
     };
     if count(net.ports) > 4096 {
-        free_network(&raw mut net);
+        free_network(&mut net);
         return null_mut::<Json>();
     }
     push(
@@ -2076,51 +1699,41 @@ unsafe fn generate(p: *mut Json, level: *mut i8, hvac: bool, opts: *mut Json) ->
         copy(l),
     );
     let a: *mut Json = put(net.runs, c"mepRuns".as_ptr().cast_mut(), node(ARRAY));
-    let ports: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        (((count(net.ports) as usize) + 1usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    read_walls(&raw mut net);
-    if !net.limit {
+    read_walls(&mut net);
+    if !net.map.limit {
         if hvac {
-            ventilation(&raw mut net, ports);
+            ventilation(&mut net);
         } else {
-            let route: *mut i8 = if (is(
+            let route: &'static CStr = if is(
                 opts,
                 c"route".as_ptr().cast_mut(),
                 c"ceiling".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"ceiling".as_ptr().cast_mut()
+            ) {
+                c"ceiling"
             } else {
-                c"joists".as_ptr().cast_mut()
+                c"joists"
             };
             if option(opts, c"supply".as_ptr().cast_mut(), true) {
-                water_supply(&raw mut net, route, ports);
+                water_supply(&mut net, route);
             }
             if option(opts, c"drains".as_ptr().cast_mut(), true) {
-                drainage(&raw mut net, ports);
+                drainage(&mut net);
             }
             if option(opts, c"gas".as_ptr().cast_mut(), true) {
-                gas_supply(&raw mut net, route, ports);
+                gas_supply(&mut net, route);
             }
         }
     }
     let mut out: *mut Json = null_mut::<Json>();
-    if !net.limit {
+    if !net.map.limit {
         out = node(ARRAY);
-        {
-            let mut i: i32 = 0;
-            while i < count(a) {
-                push(out, at(a, i));
-                i += 1;
-            }
+        for i in 0..count(a) {
+            push(out, at(a, i));
         }
+        // The runs now belong to `out`. Leave the temporary plan empty.
         (*a).n = 0;
     }
-    free(ports as *mut c_void);
-    free_network(&raw mut net);
+    free_network(&mut net);
     return out;
 }
 
@@ -2782,22 +2395,16 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
         drop(opts);
         return;
     }
-    let mut net: Network = Network {
-        p: p,
+    // Only the plan and level are needed to look for equipment.
+    let net = Network {
+        p,
         level: floor_data(),
         ..Default::default()
     };
-    let unit: *mut Json = near_unit(
-        &raw mut net,
-        if (hvac as i32) != 0 {
-            c"air".as_ptr().cast_mut()
-        } else {
-            c"heater".as_ptr().cast_mut()
-        },
-    );
+    let unit: *mut Json = near_unit(&net, if hvac { c"air" } else { c"heater" });
     d.equipment = (unit != (null_mut::<c_void>() as *mut Json));
-    d.valve = !hvac && !near_unit(&raw mut net, c"mep-main-shutoff".as_ptr().cast_mut()).is_null();
-    d.meter = !hvac && !near_unit(&raw mut net, c"mep-gas-meter".as_ptr().cast_mut()).is_null();
+    d.valve = !hvac && !near_unit(&net, c"mep-main-shutoff").is_null();
+    d.meter = !hvac && !near_unit(&net, c"mep-gas-meter").is_null();
     let mut equipment: [i8; 240] = [0; 240];
     let mut devices: [i8; 112] = [0; 112];
     route_unit_name(
@@ -3087,4 +2694,226 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
     drop(d.runs);
     drop(stacks);
     drop(opts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wall(a: V, b: V, exterior: bool) -> RouteWall {
+        RouteWall {
+            a,
+            b,
+            out: v(0.0, -1.0),
+            half: 2.0,
+            exterior,
+        }
+    }
+
+    fn map(walls: Vec<RouteWall>, budget: u64) -> WallMap {
+        let mut map = WallMap {
+            budget,
+            ..Default::default()
+        };
+        map.read(walls);
+        map
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn number_order_matches_the_c_comparison() {
+        assert_eq!(number_order(1.0, 2.0), Ordering::Less);
+        assert_eq!(number_order(2.0, 1.0), Ordering::Greater);
+        assert_eq!(number_order(-0.0, 0.0), Ordering::Equal);
+        assert_eq!(number_order(f64::NAN, 1.0), Ordering::Equal);
+        assert_eq!(number_order(1.0, f64::NAN), Ordering::Equal);
+    }
+
+    #[test]
+    fn collinear_walls_share_a_line_with_sorted_spans() {
+        let walls = vec![
+            wall(v(200.0, 0.0), v(300.0, 0.0), true),
+            wall(v(100.0, 0.0), v(0.0, 0.0), false),
+            // Too short, diagonal and vertical walls do not join the line.
+            wall(v(0.0, 0.0), v(6.0, 0.0), false),
+            wall(v(0.0, 0.0), v(50.0, 50.0), false),
+            wall(v(0.0, 0.0), v(0.0, 120.0), false),
+        ];
+        let lines = group_lines(&walls, false);
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(near(line.base, 0.0) && near(line.half, 2.0));
+        assert!(near(line.ext, 100.0) && near(line.in_, 100.0));
+        assert_eq!(line.side, -1);
+        let spans: Vec<(f64, f64)> = line.segments.iter().map(|s| (s.lo, s.hi)).collect();
+        assert_eq!(spans, [(0.0, 100.0), (200.0, 300.0)]);
+        assert!(near(line.coverage(50.0, 250.0), 100.0));
+        assert!(near(line.coverage(100.0, 200.0), 0.0));
+        assert!(near(line.coverage(250.0, 50.0), 0.0));
+
+        let upright = group_lines(&walls, true);
+        assert_eq!(upright.len(), 1);
+        assert!(near(upright[0].in_, 120.0));
+    }
+
+    #[test]
+    fn crossings_count_walls_and_stop_at_the_budget() {
+        let walls = vec![
+            wall(v(50.0, -50.0), v(50.0, 50.0), false),
+            wall(v(80.0, -50.0), v(80.0, 50.0), false),
+            wall(v(0.0, 90.0), v(100.0, 90.0), false),
+        ];
+        let mut m = map(walls.clone(), 7);
+        assert_eq!(m.crossings(v(0.0, 0.0), v(100.0, 0.0)), 2);
+        assert_eq!(m.crossings(v(0.0, 0.0), v(60.0, 0.0)), 1);
+        // A leg shorter than half an inch is free.
+        assert_eq!(m.crossings(v(0.0, 0.0), v(0.25, 0.0)), 0);
+        assert_eq!(m.budget, 1);
+        assert!(!m.limit);
+        assert_eq!(m.crossings(v(0.0, 0.0), v(100.0, 0.0)), 0);
+        assert!(m.limit);
+        assert_eq!(m.budget, 1);
+    }
+
+    #[test]
+    fn open_floor_trunk_runs_through_the_median() {
+        let mut m = map(Vec::new(), 1000);
+        let targets = [v(100.0, 0.0), v(200.0, 0.0)];
+        let t = m.choose_trunk(v(0.0, 0.0), &targets, 6.0);
+        assert!(t.vertical);
+        assert_eq!(t.side, 0);
+        assert!(near(t.base, 100.0) && near(t.half, 0.0));
+        assert!(near(trunk_at(t, 6.0, -3.0), 97.0));
+        let beside = Trunk {
+            side: -1,
+            half: 2.0,
+            ..t
+        };
+        assert!(near(trunk_at(beside, 6.0, -3.0), 92.0));
+    }
+
+    #[test]
+    fn trunk_follows_an_interior_wall() {
+        let mut m = map(vec![wall(v(0.0, 40.0), v(400.0, 40.0), false)], 1_000_000);
+        let targets = [v(100.0, 60.0), v(200.0, 62.0), v(300.0, 58.0)];
+        let t = m.choose_trunk(v(0.0, 60.0), &targets, 6.0);
+        assert!(!t.vertical);
+        assert_eq!(t.side, 1);
+        assert!(near(t.base, 40.0) && near(t.half, 2.0));
+        assert!(!m.limit);
+    }
+
+    #[test]
+    fn occupied_legs_ignore_the_one_being_placed() {
+        let legs = [10.0, 20.0];
+        let avoid = [30.0];
+        let used = LegSet {
+            leg: &legs,
+            avoid: &avoid,
+            index: 0,
+        };
+        assert!(!used.occupied(10.0, 1.0, false));
+        assert!(used.occupied(20.5, 1.0, false));
+        assert!(!used.occupied(20.5, 1.0, true));
+        assert!(used.occupied(30.5, 1.0, true));
+        assert!(!LegSet::default().occupied(0.0, 1.0, false));
+    }
+
+    #[test]
+    fn inlet_blocks_a_path_that_passes_over_it() {
+        let path = [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0)];
+        assert!(crosses_inlet(&path, v(5.0, 0.5)));
+        assert!(!crosses_inlet(&path, v(5.0, 3.0)));
+        // Touching the inlet at the first point is the connection itself.
+        assert!(!crosses_inlet(&path, v(0.0, 0.0)));
+    }
+
+    #[test]
+    fn route_lays_a_header_and_one_branch_per_target() {
+        let mut m = map(Vec::new(), 1_000_000);
+        let source = v(0.0, 0.0);
+        let targets = [v(100.0, 40.0), v(200.0, -30.0), v(300.0, 40.0)];
+        let spec = Service {
+            kind: c"cold",
+            route: c"joists",
+            gap: 6.0,
+            shift: 3.0,
+            ..Default::default()
+        };
+        let line = m.choose_trunk(source, &targets, spec.gap);
+        let mut laid: Vec<(Vec<V>, Option<usize>, bool)> = Vec::new();
+        let legs = m.route(
+            &spec,
+            source,
+            &targets,
+            line,
+            &[],
+            &mut |path, branch, feed| laid.push((path.to_vec(), branch, feed)),
+        );
+        assert_eq!(legs.len(), targets.len());
+        assert!(!m.limit);
+        let (first, branch, feed) = &laid[0];
+        assert!(branch.is_none() && *feed);
+        assert!(near(first[0].x, source.x) && near(first[0].y, source.y));
+        let branches: Vec<_> = laid.iter().filter(|(_, b, _)| b.is_some()).collect();
+        assert_eq!(branches.len(), targets.len());
+        for (i, (path, branch, feed)) in branches.iter().enumerate() {
+            assert_eq!(*branch, Some(i));
+            assert!(!feed);
+            assert_eq!(path.len(), 4);
+            assert!(near(path[3].x, targets[i].x) && near(path[3].y, targets[i].y));
+        }
+        // Every leg is parallel to an axis.
+        for (path, _, _) in &laid {
+            for leg in path.windows(2) {
+                assert!(near(leg[0].x, leg[1].x) || near(leg[0].y, leg[1].y));
+            }
+        }
+    }
+
+    #[test]
+    fn route_does_nothing_without_targets_or_budget() {
+        let spec = Service::default();
+        let mut calls = 0;
+        let mut m = map(Vec::new(), 10);
+        let legs = m.route(
+            &spec,
+            v(0.0, 0.0),
+            &[],
+            Trunk::default(),
+            &[],
+            &mut |_, _, _| calls += 1,
+        );
+        assert!(legs.is_empty());
+        m.limit = true;
+        let legs = m.route(
+            &spec,
+            v(0.0, 0.0),
+            &[v(10.0, 10.0)],
+            Trunk::default(),
+            &[],
+            &mut |_, _, _| calls += 1,
+        );
+        assert!(legs.is_empty());
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn gas_enters_through_the_nearest_exterior_wall() {
+        let m = map(
+            vec![
+                wall(v(0.0, 0.0), v(100.0, 0.0), true),
+                wall(v(0.0, 20.0), v(100.0, 20.0), false),
+            ],
+            0,
+        );
+        let q = m.service_entry(v(50.0, 30.0));
+        // Two inches inside the wall face, opposite its outward normal.
+        assert!(near(q.x, 50.0) && near(q.y, 4.0));
+        let none = map(Vec::new(), 0).service_entry(v(7.0, 8.0));
+        assert!(near(none.x, 7.0) && near(none.y, 8.0));
+    }
 }

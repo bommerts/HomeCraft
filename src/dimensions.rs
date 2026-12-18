@@ -35,7 +35,10 @@ fn position(d: PlanRef<'_>, i: i32) -> Position {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_point(d: *mut Json, i: i32) -> V {
-    let d = PlanRef::from_raw(d);
+    dimension_point(PlanRef::from_raw(d), i)
+}
+
+fn dimension_point(d: PlanRef<'_>, i: i32) -> V {
     match position(d, i) {
         Position::Named(key) => d.point(key),
         Position::Middle(index) => d.field(c"mid").at(index).xy(),
@@ -742,20 +745,6 @@ unsafe fn dim_label(
     );
 }
 
-unsafe extern "C" fn by_position(a: *mut c_void, b: *mut c_void) -> i32 {
-    let aa: *mut DimFoot = a as *mut DimFoot;
-    let bb: *mut DimFoot = b as *mut DimFoot;
-    return if (*aa).s < (*bb).s {
-        (-1i32)
-    } else {
-        (if (*aa).s > (*bb).s {
-            1
-        } else {
-            ((*aa).index - (*bb).index)
-        })
-    };
-}
-
 unsafe fn width_pair(a: *mut Json, b: *mut Json) -> bool {
     return (*text(a, c"w".as_ptr().cast_mut()) as i32) != 0
         && (is(
@@ -931,106 +920,57 @@ unsafe fn resolved_style(p: *mut Json, d: *mut Json) -> *mut Json {
     return s;
 }
 
-unsafe fn linear_feet(d: *mut Json, l: *mut DimLayout, n: i32) {
-    let s: *mut Json = (*l).style;
-    let exts: *mut Json = get(d, c"exts".as_ptr().cast_mut());
-    (*l).u = dim_axis(d);
-    (*l).normal = perp((*l).u);
-    (*l).angle = upright(atan2((*l).u.y, (*l).u.x));
-    let line: f64 =
-        dot(pt(d, c"a".as_ptr().cast_mut()), (*l).normal) + num(d, c"offset".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let f: *mut DimFoot = (*l).feet.offset(i as isize);
-                (*f).index = i;
-                (*f).p = dim_point(d, i);
-                (*f).s = dot((*f).p, (*l).u);
-                (*f).foot = add(mul((*l).u, (*f).s), mul((*l).normal, line));
+fn linear_feet(d: PlanRef<'_>, style: PlanRef<'_>, u: V, normal: V, feet: &mut [DimFoot]) -> usize {
+    let line = dot(d.point(c"a"), normal) + d.num(c"offset");
+    for (i, f) in feet.iter_mut().enumerate() {
+        f.index = i as i32;
+        f.p = dimension_point(d, f.index);
+        f.s = dot(f.p, u);
+        f.foot = add(mul(u, f.s), mul(normal, line));
+    }
+    crt_sort(feet, |a, b| {
+        compare_measure(a.s, b.s).then_with(|| a.index.cmp(&b.index))
+    });
+    let mut used = 0;
+    for i in 0..feet.len() {
+        let f = feet[i];
+        if used > 0 && (f.s - feet[used - 1].s).abs() < 0.001 {
+            let prev = &mut feet[used - 1];
+            if dist(f.p, f.foot) < dist(prev.p, prev.foot) {
+                *prev = f;
             }
-            i += 1;
+        } else {
+            feet[used] = f;
+            used += 1;
         }
     }
-    qsort(
-        (*l).feet as *mut c_void,
-        n as usize,
-        size_of::<DimFoot>(),
-        by_position as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let f: DimFoot = *(*l).feet.offset(i as isize);
-                if ((*l).n != 0
-                    && fabs(f.s - (*(*l).feet.offset(((*l).n - 1) as isize)).s) < 0.001f64)
-                {
-                    let prev: *mut DimFoot = (*l).feet.offset(((*l).n - 1) as isize);
-                    if dist(f.p, f.foot) < dist((*prev).p, (*prev).foot) {
-                        (*prev) = f;
-                    }
-                } else {
-                    (*(*l).feet.offset({
-                        let old = (*l).n;
-                        (*l).n += 1;
-                        old
-                    } as isize)) = f;
-                }
-            }
-            i += 1;
+    let exts = d.field(c"exts");
+    let default_gap = style.number(c"extGap", 3.0);
+    let default_over = style.number(c"extOver", 3.0);
+    let toward = if style.is(c"extMode", c"toward") {
+        style.num(c"extToward")
+    } else {
+        0.0
+    };
+    for f in &mut feet[..used] {
+        let e = exts.at(f.index);
+        let gap = e.number(c"gap", default_gap);
+        let over = e.number(c"over", default_over);
+        let dd = line - dot(f.p, normal);
+        f.center = e.flag(c"center");
+        if dd.abs() <= gap + 0.25 && !f.center {
+            continue;
         }
+        let dir = mul(normal, if dd < 0.0 { -1.0 } else { 1.0 });
+        f.start = if toward > 0.0 && dd.abs() - gap > toward {
+            sub(f.foot, mul(dir, toward))
+        } else {
+            add(f.p, mul(dir, gap))
+        };
+        f.end = add(f.foot, mul(dir, over));
+        f.extension = true;
     }
-    {
-        let mut k: i32 = 0;
-        'cycle3: while k < (*l).n {
-            {
-                let f: *mut DimFoot = (*l).feet.offset(k as isize);
-                let e: *mut Json = at(exts, (*f).index);
-                let gap: f64 = number(
-                    e,
-                    c"gap".as_ptr().cast_mut(),
-                    number(s, c"extGap".as_ptr().cast_mut(), 3.0f64),
-                );
-                let over: f64 = number(
-                    e,
-                    c"over".as_ptr().cast_mut(),
-                    number(s, c"extOver".as_ptr().cast_mut(), 3.0f64),
-                );
-                let dd: f64 = line - dot((*f).p, (*l).normal);
-                (*f).center = flag(e, c"center".as_ptr().cast_mut());
-                if fabs(dd) <= gap + 0.25f64 && !(*f).center {
-                    {
-                        k += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let u: V = mul(
-                    (*l).normal,
-                    ((if dd < 0.0f64 { (-1i32) } else { 1 }) as f64),
-                );
-                let toward: f64 = if (is(
-                    s,
-                    c"extMode".as_ptr().cast_mut(),
-                    c"toward".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    num(s, c"extToward".as_ptr().cast_mut())
-                } else {
-                    0.0f64
-                };
-                (*f).start = if toward > 0.0f64 && fabs(dd) - gap > toward {
-                    sub((*f).foot, mul(u, toward))
-                } else {
-                    add((*f).p, mul(u, gap))
-                };
-                (*f).end = add((*f).foot, mul(u, over));
-                (*f).extension = true;
-            }
-            k += 1;
-        }
-    }
+    used
 }
 
 fn snap_dist(value: f64, step: f64) -> f64 {
@@ -1089,7 +1029,13 @@ pub unsafe extern "C" fn dim_layout(p: *mut Json, d: *mut Json) -> DimLayout {
         dim_arc(p, d, &raw mut l);
         return l;
     }
-    linear_feet(d, &raw mut l, n);
+    let view = PlanRef::from_raw(d);
+    l.u = dimension_axis(view);
+    l.normal = perp(l.u);
+    l.angle = upright(atan2(l.u.y, l.u.x));
+    // SAFETY: calloc above returned n zeroed, valid DimFoot values.
+    let feet = std::slice::from_raw_parts_mut(l.feet, n as usize);
+    l.n = linear_feet(view, PlanRef::from_raw(l.style), l.u, l.normal, feet) as i32;
     if l.n < 2 {
         return l;
     }

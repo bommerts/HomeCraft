@@ -1134,23 +1134,6 @@ unsafe fn load_plant_icons(h: *mut c_void, d: *mut PlantChooser) {
     }
 }
 
-unsafe extern "C" fn compare_plants(a: *mut c_void, b: *mut c_void) -> i32 {
-    let p: *mut PlantRow = a as *mut PlantRow;
-    let q: *mut PlantRow = b as *mut PlantRow;
-    let order: i32 = CompareStringOrdinal(
-        &raw mut (*p).sort as *mut u16,
-        -1i32,
-        &raw mut (*q).sort as *mut u16,
-        -1i32,
-        1,
-    );
-    return if order == 2 {
-        strcmp(id((*p).item), id((*q).item))
-    } else {
-        (order - 2)
-    };
-}
-
 unsafe fn select_plant(h: *mut c_void, d: *mut PlantChooser) {
     let i: i32 = (SendMessageW(
         GetDlgItem(h, 20),
@@ -1246,12 +1229,25 @@ unsafe fn fill_plants(h: *mut c_void, d: *mut PlantChooser) {
             i += 1;
         }
     }
-    qsort(
-        (*d).rows as *mut c_void,
-        (*d).matches as usize,
-        size_of::<PlantRow>(),
-        compare_plants as *mut c_void,
-    );
+    if (*d).matches > 1 {
+        // SAFETY: each match contains a terminated sort label and a live catalog item.
+        let rows = std::slice::from_raw_parts_mut((*d).rows, (*d).matches as usize);
+        crt_sort(rows, |a, b| {
+            CompareStringOrdinal(
+                a.sort.as_ptr().cast_mut(),
+                -1,
+                b.sort.as_ptr().cast_mut(),
+                -1,
+                1,
+            )
+            .cmp(&2)
+            .then_with(|| {
+                PlanRef::from_raw(a.item)
+                    .id()
+                    .cmp(PlanRef::from_raw(b.item).id())
+            })
+        });
+    }
     let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
         mask: 4u32,
         pszText: if (scientific as i32) != 0 {

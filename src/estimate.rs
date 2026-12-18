@@ -1,4 +1,6 @@
 use crate::*;
+use std::cmp::Ordering;
+use std::ffi::CStr;
 unsafe fn value(o: *mut Json, key: *mut i8, def: *mut i8) -> *mut i8 {
     let s: *mut i8 = text(o, key);
     return if (*s as i32) != 0 { s } else { def };
@@ -5137,57 +5139,66 @@ pub unsafe extern "C" fn line_amounts(r: *mut Json) {
     price_row(&mut PlanEdit::from_raw(r));
 }
 
-const CATEGORIES: [*mut i8; 22] = [
-    c"Subfloor".as_ptr().cast_mut(),
-    c"Framing".as_ptr().cast_mut(),
-    c"Roofing".as_ptr().cast_mut(),
-    c"Siding".as_ptr().cast_mut(),
-    c"Insulation".as_ptr().cast_mut(),
-    c"Wallboard".as_ptr().cast_mut(),
-    c"Flooring".as_ptr().cast_mut(),
-    c"Foundation".as_ptr().cast_mut(),
-    c"Doors".as_ptr().cast_mut(),
-    c"Windows".as_ptr().cast_mut(),
-    c"Cabinets".as_ptr().cast_mut(),
-    c"Appliance".as_ptr().cast_mut(),
-    c"Fixtures".as_ptr().cast_mut(),
-    c"Furniture".as_ptr().cast_mut(),
-    c"Electrical".as_ptr().cast_mut(),
-    c"Hardware".as_ptr().cast_mut(),
-    c"Interior Trim".as_ptr().cast_mut(),
-    c"Exterior Trim".as_ptr().cast_mut(),
-    c"Decks-Walks".as_ptr().cast_mut(),
-    c"Landscaping".as_ptr().cast_mut(),
-    c"Masonry".as_ptr().cast_mut(),
-    c"General".as_ptr().cast_mut(),
+const CATEGORIES: [&CStr; 22] = [
+    c"Subfloor",
+    c"Framing",
+    c"Roofing",
+    c"Siding",
+    c"Insulation",
+    c"Wallboard",
+    c"Flooring",
+    c"Foundation",
+    c"Doors",
+    c"Windows",
+    c"Cabinets",
+    c"Appliance",
+    c"Fixtures",
+    c"Furniture",
+    c"Electrical",
+    c"Hardware",
+    c"Interior Trim",
+    c"Exterior Trim",
+    c"Decks-Walks",
+    c"Landscaping",
+    c"Masonry",
+    c"General",
 ];
-#[no_mangle]
-pub unsafe extern "C" fn cost_category(index: i32) -> *mut i8 {
-    return (if (index >= 0 && index < ((size_of::<[*mut i8; 22]>() / size_of::<*mut i8>()) as i32))
-    {
-        CATEGORIES[index as usize]
-    } else {
-        null_mut::<i8>()
-    });
+
+/// The built-in categories in report order. The last one takes unknown names.
+pub(crate) fn cost_categories() -> &'static [&'static CStr] {
+    &CATEGORIES
 }
 
-unsafe fn category_index(s: *mut i8) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 22]>() / size_of::<*mut i8>()) as i32)) {
-            if _stricmp(s, CATEGORIES[i as usize]) == 0 {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return (((size_of::<[*mut i8; 22]>() / size_of::<*mut i8>()) as i32) - 1);
+/// Order text as `_stricmp` does in the C locale: ASCII letters fold to lower
+/// case and all other bytes compare unsigned, with a prefix first.
+pub(crate) fn caseless_order(a: &CStr, b: &CStr) -> Ordering {
+    let left = a.to_bytes().iter().map(u8::to_ascii_lowercase);
+    let right = b.to_bytes().iter().map(u8::to_ascii_lowercase);
+    left.cmp(right)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cost_category(index: i32) -> *mut i8 {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| CATEGORIES.get(i))
+        .map_or(null_mut(), |name| name.as_ptr().cast_mut())
+}
+
+fn category_index(name: &CStr) -> usize {
+    CATEGORIES
+        .iter()
+        .position(|known| caseless_order(name, known).is_eq())
+        .unwrap_or(CATEGORIES.len() - 1)
 }
 
 unsafe fn classify_line(r: *mut Json) {
     let s: *mut i8 = text(r, c"category".as_ptr().cast_mut());
     let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
-    let mut mapped: *mut i8 = CATEGORIES[category_index(s) as usize];
+    // SAFETY: `text` returns a terminated string, never null.
+    let mut mapped: *mut i8 = CATEGORIES[category_index(CStr::from_ptr(s))]
+        .as_ptr()
+        .cast_mut();
     let mut aliases: [[*mut i8; 2]; 20] = [
         [
             c"Appliances".as_ptr().cast_mut(),
@@ -5591,25 +5602,14 @@ pub unsafe extern "C" fn list_summary(report: *mut Json, tax: f64) {
     summarize(&mut PlanEdit::from_raw(report), tax);
 }
 
-unsafe extern "C" fn category_order(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Json = *(x as *mut *mut Json);
-    let b: *mut Json = *(y as *mut *mut Json);
-    let mut c: i32 = category_index(text(a, c"category".as_ptr().cast_mut()))
-        - category_index(text(b, c"category".as_ptr().cast_mut()));
-    if c == 0 {
-        c = _stricmp(
-            text(a, c"category".as_ptr().cast_mut()),
-            text(b, c"category".as_ptr().cast_mut()),
-        );
-    }
-    return if c != 0 {
-        c
-    } else {
-        _stricmp(
-            text(a, c"description".as_ptr().cast_mut()),
-            text(b, c"description".as_ptr().cast_mut()),
-        )
-    };
+/// Report order: built-in categories first in their fixed order, then by
+/// category name and description.
+fn category_order(a: PlanRef<'_>, b: PlanRef<'_>) -> Ordering {
+    let (left, right) = (a.text(c"category"), b.text(c"category"));
+    category_index(left)
+        .cmp(&category_index(right))
+        .then_with(|| caseless_order(left, right))
+        .then_with(|| caseless_order(a.text(c"description"), b.text(c"description")))
 }
 
 unsafe fn board_rate(stock: *mut Lumber, inches: f64) -> f64 {
@@ -7851,14 +7851,7 @@ unsafe fn calculate(
             i += 1;
         }
     }
-    if count(rows) > 1 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            category_order as *mut c_void,
-        );
-    }
+    PlanEdit::from_raw(rows).sort_rows(category_order);
     list_summary(
         report,
         setting(
@@ -7945,132 +7938,93 @@ unsafe fn report_copy(p: *mut Json, src: *mut Json) -> *mut Json {
     return report;
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct OrderFraction {
-    pub part: *mut Json,
-    pub fraction: f64,
-    pub order: i32,
+    fraction: f64,
+    order: i32,
 }
-unsafe extern "C" fn order_fraction(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut OrderFraction = x as *mut OrderFraction;
-    let b: *mut OrderFraction = y as *mut OrderFraction;
-    let delta: f64 = (*a).fraction - (*b).fraction;
-    return if fabs(delta) < 1e-12f64 {
-        ((*a).order - (*b).order)
+
+/// Largest remainder first. Matching remainders keep level order.
+fn order_fraction(a: &OrderFraction, b: &OrderFraction) -> Ordering {
+    let delta = a.fraction - b.fraction;
+    if delta.abs() < 1e-12 {
+        a.order.cmp(&b.order)
+    } else if delta > 0.0 {
+        Ordering::Less
     } else {
-        (if delta > 0.0f64 { (-1i32) } else { 1 })
-    };
+        Ordering::Greater
+    }
 }
 
-/* Keep the plan order authoritative. Round whole pieces only after the
-shares are known, with matching fractions awarded in level order. */
-
-unsafe fn allocate_order(g: *mut Json, line: *mut Json) {
-    let n: i32 = count(g);
+/// Keep the plan order authoritative. Round whole pieces only after the
+/// shares are known, with matching fractions awarded in level order.
+fn share_order(parts: &mut PlanEdit<'_>, line: PlanRef<'_>) {
+    let n = parts.view().count();
     if n == 0 {
         return;
     }
-    let total: f64 = num(line, c"qty".as_ptr().cast_mut());
-    let mut raw: f64 = 0.0f64;
-    let mut largest: *mut Json = at(g, 0);
-    {
-        let mut i: i32 = 0;
-        while i < count(g) {
-            {
-                let part: *mut Json = at(g, i);
-                raw += num(part, c"qty".as_ptr().cast_mut());
-                if num(part, c"qty".as_ptr().cast_mut()) > num(largest, c"qty".as_ptr().cast_mut())
-                {
-                    largest = part;
-                }
-            }
-            i += 1;
+    let total = line.num(c"qty");
+    let mut raw = 0.0;
+    let mut largest = 0;
+    for (i, part) in (0..n).zip(parts.view().children()) {
+        raw += part.num(c"qty");
+        if part.num(c"qty") > parts.view().at(largest).num(c"qty") {
+            largest = i;
         }
     }
     if total > raw {
-        setnum(
-            largest,
-            c"qty".as_ptr().cast_mut(),
-            (num(largest, c"qty".as_ptr().cast_mut()) + total) - raw,
-        );
+        let grown = (parts.view().at(largest).num(c"qty") + total) - raw;
+        parts.at(largest).set_number(c"qty", grown);
         raw = total;
     }
-    let pieces: bool = is(line, c"unit".as_ptr().cast_mut(), c"ea".as_ptr().cast_mut());
-    let order: *mut OrderFraction = ((if (pieces as i32) != 0 {
-        resize(
-            null_mut::<c_void>(),
-            ((n as usize) * size_of::<OrderFraction>()),
-        )
-    } else {
-        null_mut::<c_void>()
-    }) as *mut OrderFraction);
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                let key: *mut i8 = if pass != 0 {
-                    c"extra".as_ptr().cast_mut()
-                } else {
-                    c"qty".as_ptr().cast_mut()
-                };
-                let budget: f64 = num(line, key);
-                let den: f64 = if pass != 0 { total } else { raw };
-                let mut left: f64 = budget;
-                {
-                    let mut k: i32 = 0;
-                    while k < count(g) {
-                        {
-                            let part: *mut Json = at(g, k);
-                            let q: f64 = if den > 0.0f64 {
-                                ((budget * num(part, c"qty".as_ptr().cast_mut())) / den)
-                            } else {
-                                (if k == 0 { budget } else { 0.0f64 })
-                            };
-                            let given: f64 = if (pieces as i32) != 0 {
-                                floor(q + 1e-06f64)
-                            } else {
-                                (if k == n - 1 { left } else { q })
-                            };
-                            setnum(part, key, given);
-                            left -= given;
-                            if pieces {
-                                (*order.offset(k as isize)) = OrderFraction {
-                                    part: part,
-                                    fraction: q - given,
-                                    order: k,
-                                };
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if (pieces as i32) != 0 && left > 0.5f64 {
-                    qsort(
-                        order as *mut c_void,
-                        n as usize,
-                        size_of::<OrderFraction>(),
-                        order_fraction as *mut c_void,
-                    );
-                    {
-                        let mut k: i32 = 0;
-                        while k < n && left > 0.5f64 {
-                            {
-                                let part: *mut Json = (*order.offset(k as isize)).part;
-                                setnum(part, key, num(part, key) + 1.0f64);
-                            }
-                            {
-                                k += 1;
-                                left -= 1.0
-                            };
-                        }
-                    }
-                }
+    let pieces = line.is(c"unit", c"ea");
+    let mut order: Vec<OrderFraction> = Vec::new();
+    for (key, den) in [(c"qty", raw), (c"extra", total)] {
+        let budget = line.num(key);
+        let mut left = budget;
+        order.clear();
+        for k in 0..n {
+            let q = if den > 0.0 {
+                (budget * parts.view().at(k).num(c"qty")) / den
+            } else if k == 0 {
+                budget
+            } else {
+                0.0
+            };
+            let given = if pieces {
+                (q + 1e-06).floor()
+            } else if k == n - 1 {
+                left
+            } else {
+                q
+            };
+            parts.at(k).set_number(key, given);
+            left -= given;
+            if pieces {
+                order.push(OrderFraction {
+                    fraction: q - given,
+                    order: k,
+                });
             }
-            pass += 1;
+        }
+        if pieces && left > 0.5 {
+            crt_sort(&mut order, order_fraction);
+            for item in &order {
+                if left <= 0.5 || left.is_nan() {
+                    break;
+                }
+                let more = parts.view().at(item.order).num(key) + 1.0;
+                parts.at(item.order).set_number(key, more);
+                left -= 1.0;
+            }
         }
     }
-    free(order as *mut c_void);
+}
+
+unsafe fn allocate_order(g: *mut Json, line: *mut Json) {
+    // SAFETY: the shares or room parts and the report rows are separate
+    // trees, so the edit and the view never overlap.
+    share_order(&mut PlanEdit::from_raw(g), PlanRef::from_raw(line));
 }
 
 unsafe fn apply_order(p: *mut Json, r: *mut Json, part: *mut Json) {
@@ -8749,5 +8703,123 @@ mod amount_tests {
             assert_eq!(r.num(c"missing"), 1.);
             drop(p);
         }
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    struct Tree(*mut Json);
+
+    impl Tree {
+        fn new(input: &str) -> Self {
+            // SAFETY: the parser copies what it needs from the input.
+            let p = unsafe { parse(input.as_ptr().cast_mut().cast(), input.len()) };
+            assert!(!p.is_null());
+            Self(p)
+        }
+
+        fn view(&self) -> PlanRef<'_> {
+            // SAFETY: we own the tree, and edits need an exclusive borrow.
+            unsafe { PlanRef::from_raw(self.0) }
+        }
+
+        fn edit(&mut self) -> PlanEdit<'_> {
+            // SAFETY: we own the tree and lend it for one exclusive borrow.
+            unsafe { PlanEdit::from_raw(self.0) }
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            // SAFETY: the tree is ours and no view outlives it.
+            unsafe { super::drop(self.0) }
+        }
+    }
+
+    fn numbers(list: PlanRef<'_>, key: &CStr) -> Vec<f64> {
+        list.children().map(|part| part.num(key)).collect()
+    }
+
+    #[test]
+    fn text_orders_like_the_c_locale() {
+        assert_eq!(caseless_order(c"Framing", c"FRAMING"), Ordering::Equal);
+        assert_eq!(caseless_order(c"Deck", c"Decks"), Ordering::Less);
+        assert_eq!(caseless_order(c"b", c"A"), Ordering::Greater);
+        // Letters fold down, so they follow an underscore whatever their case.
+        assert_eq!(caseless_order(c"Z", c"_"), Ordering::Greater);
+        assert_eq!(caseless_order(c"\xe9", c"z"), Ordering::Greater);
+        assert_eq!(caseless_order(c"", c""), Ordering::Equal);
+    }
+
+    #[test]
+    fn categories_fall_back_to_the_last_entry() {
+        assert_eq!(category_index(c"subfloor"), 0);
+        assert_eq!(category_index(c"GENERAL"), CATEGORIES.len() - 1);
+        assert_eq!(category_index(c"Pool"), CATEGORIES.len() - 1);
+        // SAFETY: the lookup only reads the constant table.
+        unsafe {
+            assert_eq!(CStr::from_ptr(cost_category(1)), c"Framing");
+            assert!(cost_category(-1).is_null());
+            assert!(cost_category(CATEGORIES.len() as i32).is_null());
+        }
+    }
+
+    #[test]
+    fn keyed_rows_sort_by_category_then_description() {
+        let rows = Tree::new(
+            r#"{"d":{"category":"Pool","description":"Pump"},
+                "c":{"category":"general","description":"Zinc"},
+                "b":{"category":"Roofing","description":"shingle"},
+                "a":{"category":"Roofing","description":"Felt"},
+                "e":{"category":"Framing","description":"Stud"}}"#,
+        );
+        // SAFETY: the test owns the rows and holds no view during the sort.
+        unsafe { PlanEdit::from_raw(rows.0).sort_rows(category_order) };
+        let order: Vec<&CStr> = rows.view().children().filter_map(PlanRef::key).collect();
+        assert_eq!(order, [c"e", c"a", c"b", c"c", c"d"]);
+        // Fields are still found by name after the lines move.
+        assert_eq!(rows.view().field(c"d").text(c"description"), c"Pump");
+        // SAFETY: empty and missing lists are left alone.
+        unsafe { PlanEdit::from_raw(null_mut()).sort_rows(category_order) };
+    }
+
+    #[test]
+    fn equal_remainders_keep_level_order() {
+        let fraction = |fraction, order| OrderFraction { fraction, order };
+        assert_eq!(
+            order_fraction(&fraction(0.5, 0), &fraction(0.25, 1)),
+            Ordering::Less
+        );
+        assert_eq!(
+            order_fraction(&fraction(0.5, 2), &fraction(0.5, 1)),
+            Ordering::Greater
+        );
+        assert_eq!(
+            order_fraction(&fraction(f64::NAN, 0), &fraction(0.5, 1)),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
+    fn whole_pieces_go_to_the_largest_remainders() {
+        let line = Tree::new(r#"{"qty":10,"extra":1,"unit":"ea"}"#);
+        let mut parts = Tree::new(r#"[{"qty":2.5},{"qty":2.5},{"qty":5}]"#);
+        share_order(&mut parts.edit(), line.view());
+        assert_eq!(numbers(parts.view(), c"qty"), [3., 2., 5.]);
+        assert_eq!(numbers(parts.view(), c"extra"), [0., 0., 1.]);
+    }
+
+    #[test]
+    fn measured_shares_give_the_remainder_to_the_last_level() {
+        let line = Tree::new(r#"{"qty":8,"extra":2,"unit":"sf"}"#);
+        let mut parts = Tree::new(r#"[{"qty":1},{"qty":3}]"#);
+        share_order(&mut parts.edit(), line.view());
+        assert_eq!(numbers(parts.view(), c"qty"), [1., 7.]);
+        assert_eq!(numbers(parts.view(), c"extra"), [0.25, 1.75]);
+        let mut none = Tree::new("[]");
+        share_order(&mut none.edit(), line.view());
+        assert_eq!(none.view().count(), 0);
     }
 }

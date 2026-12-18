@@ -45,21 +45,40 @@ The geometry is released when the owner goes out of scope.
 
 When a tie can affect a roof outline, a joint or the order of exported
 faces, use `crt_sort` to preserve the Windows sort order on a Rust slice.
-Schedule builders use `PlanEdit::sort_rows` for the same reason.
+Use `crt_search` if the choice among duplicate keys matters. Both helpers
+are safe Rust. Only the comparison tests call the Windows sort and search
+routines. Schedule builders use `PlanEdit::sort_rows` on a list or keyed
+report, or `sort_rows_from` for rows belonging to a single floor.
 
 Each joist bay owns its floor panels, including their corner, edge and
 rim data. Support cuts finish before panels are grouped. A shared open
 edge joins two panels, while a bearing edge keeps them separate.
 Dimension hits keep their anchors until ranking finishes. Ranking moves
 rejected hits to the end so the caller can release each anchor once.
+Roof framing keeps each plane's range in a shared edge vector. Finish
+matching beams before borrowing the slices used to cut the rafters.
 
 Walkthroughs build paths in Rust vectors. The finished route owns its
 sample arrays, but its keys still refer to the original plan points.
 Keep those points alive until playback ends and call `release_route`
 before reusing the route, including after a rejected path.
+The opaque `WalkWorld` owns its collision index and borrows its plan and
+site. Release it with `free_walk_world` before releasing those inputs.
+Each plot projection owns its temporary depth, surface and edge buffers.
+The cache keeps eight finished plots. Drawing takes a shared handle so
+that replacing a plot leaves active draws intact. Release the cache lock
+before calling the renderer or Windows.
 
-DXF records use offsets into owned text. The drawing and its layer data
-must remain live and unchanged while the importer builds the new objects.
+DXF records use offsets into owned text. The finished drawing exposes a
+read-only `DxfFile` view of its items, vertices, labels and layer tree.
+Never free individual fields or resize their backing storage. Pass the
+original file pointer to `free_dxf` once after importing the drawing.
+
+Mesh export borrows the active plan for visible layers or owns a copy
+for all layers. The export owns its batch buffers, material book and
+temporary file. Scene callbacks borrow it only for the duration of the
+callback.
+
 Plant meshes are shared while drawing. The cache keeps up to 256 meshes
 and 24 MiB of mesh data. Eviction leaves active draws intact.
 Each drawing thread caches up to 32 plan picture tiles with a combined

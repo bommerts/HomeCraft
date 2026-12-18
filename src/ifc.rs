@@ -175,440 +175,432 @@ unsafe fn quoted(f: *mut c_void, s: *mut i8) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct ObjectClass {
-    pub category: *mut i8,
-    pub terms: *mut i8,
-    pub entity: *mut i8,
-    pub kind: *mut i8,
+    category: &'static CStr,
+    terms: &'static CStr,
+    entity: &'static CStr,
+    kind: Option<&'static CStr>,
 }
-static mut classes: [ObjectClass; 70] = [
+const CLASSES: &[ObjectClass] = &[
     ObjectClass {
-        category: c"Plants".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCGEOGRAPHICELEMENT".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Plants",
+        terms: c"",
+        entity: c"IFCGEOGRAPHICELEMENT",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Electrical/Outlets".as_ptr().cast_mut(),
-        terms: c"data|cat 5|cat 6|cat5|cat6|ethernet|network"
-            .as_ptr()
-            .cast_mut(),
-        entity: c"IFCOUTLET".as_ptr().cast_mut(),
-        kind: c"DATAOUTLET".as_ptr().cast_mut(),
+        category: c"Electrical/Outlets",
+        terms: c"data|cat 5|cat 6|cat5|cat6|ethernet|network",
+        entity: c"IFCOUTLET",
+        kind: Some(c"DATAOUTLET"),
     },
     ObjectClass {
-        category: c"Electrical/Outlets".as_ptr().cast_mut(),
-        terms: c"phone".as_ptr().cast_mut(),
-        entity: c"IFCOUTLET".as_ptr().cast_mut(),
-        kind: c"TELEPHONEOUTLET".as_ptr().cast_mut(),
+        category: c"Electrical/Outlets",
+        terms: c"phone",
+        entity: c"IFCOUTLET",
+        kind: Some(c"TELEPHONEOUTLET"),
     },
     ObjectClass {
-        category: c"Electrical/Outlets".as_ptr().cast_mut(),
-        terms: c"tv|coax|cable|audio|video".as_ptr().cast_mut(),
-        entity: c"IFCOUTLET".as_ptr().cast_mut(),
-        kind: c"AUDIOVISUALOUTLET".as_ptr().cast_mut(),
+        category: c"Electrical/Outlets",
+        terms: c"tv|coax|cable|audio|video",
+        entity: c"IFCOUTLET",
+        kind: Some(c"AUDIOVISUALOUTLET"),
     },
     ObjectClass {
-        category: c"Electrical/Outlets".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCOUTLET".as_ptr().cast_mut(),
-        kind: c"POWEROUTLET".as_ptr().cast_mut(),
+        category: c"Electrical/Outlets",
+        terms: c"",
+        entity: c"IFCOUTLET",
+        kind: Some(c"POWEROUTLET"),
     },
     ObjectClass {
-        category: c"Electrical/Switches".as_ptr().cast_mut(),
-        terms: c"dimmer".as_ptr().cast_mut(),
-        entity: c"IFCSWITCHINGDEVICE".as_ptr().cast_mut(),
-        kind: c"DIMMERSWITCH".as_ptr().cast_mut(),
+        category: c"Electrical/Switches",
+        terms: c"dimmer",
+        entity: c"IFCSWITCHINGDEVICE",
+        kind: Some(c"DIMMERSWITCH"),
     },
     ObjectClass {
-        category: c"Electrical/Switches".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCSWITCHINGDEVICE".as_ptr().cast_mut(),
-        kind: c"TOGGLESWITCH".as_ptr().cast_mut(),
+        category: c"Electrical/Switches",
+        terms: c"",
+        entity: c"IFCSWITCHINGDEVICE",
+        kind: Some(c"TOGGLESWITCH"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"smoke".as_ptr().cast_mut(),
-        entity: c"IFCSENSOR".as_ptr().cast_mut(),
-        kind: c"SMOKESENSOR".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"smoke",
+        entity: c"IFCSENSOR",
+        kind: Some(c"SMOKESENSOR"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"co |carbon monoxide".as_ptr().cast_mut(),
-        entity: c"IFCSENSOR".as_ptr().cast_mut(),
-        kind: c"COSENSOR".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"co |carbon monoxide",
+        entity: c"IFCSENSOR",
+        kind: Some(c"COSENSOR"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"bell|chime".as_ptr().cast_mut(),
-        entity: c"IFCALARM".as_ptr().cast_mut(),
-        kind: c"BELL".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"bell|chime",
+        entity: c"IFCALARM",
+        kind: Some(c"BELL"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"thermostat".as_ptr().cast_mut(),
-        entity: c"IFCUNITARYCONTROLELEMENT".as_ptr().cast_mut(),
-        kind: c"THERMOSTAT".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"thermostat",
+        entity: c"IFCUNITARYCONTROLELEMENT",
+        kind: Some(c"THERMOSTAT"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"panel|breaker|load center".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICDISTRIBUTIONBOARD".as_ptr().cast_mut(),
-        kind: c"DISTRIBUTIONBOARD".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"panel|breaker|load center",
+        entity: c"IFCELECTRICDISTRIBUTIONBOARD",
+        kind: Some(c"DISTRIBUTIONBOARD"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"meter".as_ptr().cast_mut(),
-        entity: c"IFCFLOWMETER".as_ptr().cast_mut(),
-        kind: c"ENERGYMETER".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"meter",
+        entity: c"IFCFLOWMETER",
+        kind: Some(c"ENERGYMETER"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"speaker".as_ptr().cast_mut(),
-        entity: c"IFCAUDIOVISUALAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"SPEAKER".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"speaker",
+        entity: c"IFCAUDIOVISUALAPPLIANCE",
+        kind: Some(c"SPEAKER"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"fan".as_ptr().cast_mut(),
-        entity: c"IFCFAN".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"fan",
+        entity: c"IFCFAN",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Electrical/Devices".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Electrical/Devices",
+        terms: c"",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Lighting".as_ptr().cast_mut(),
-        terms: c"ceiling fan|fan with light".as_ptr().cast_mut(),
-        entity: c"IFCFAN".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Lighting",
+        terms: c"ceiling fan|fan with light",
+        entity: c"IFCFAN",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Lighting".as_ptr().cast_mut(),
-        terms: c"flood|track|spot".as_ptr().cast_mut(),
-        entity: c"IFCLIGHTFIXTURE".as_ptr().cast_mut(),
-        kind: c"DIRECTIONSOURCE".as_ptr().cast_mut(),
+        category: c"Lighting",
+        terms: c"flood|track|spot",
+        entity: c"IFCLIGHTFIXTURE",
+        kind: Some(c"DIRECTIONSOURCE"),
     },
     ObjectClass {
-        category: c"Lighting".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCLIGHTFIXTURE".as_ptr().cast_mut(),
-        kind: c"POINTSOURCE".as_ptr().cast_mut(),
+        category: c"Lighting",
+        terms: c"",
+        entity: c"IFCLIGHTFIXTURE",
+        kind: Some(c"POINTSOURCE"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"dishwasher".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"DISHWASHER".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"dishwasher",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"DISHWASHER"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"refrigerator|fridge|wine|beverage".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"REFRIGERATOR".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"refrigerator|fridge|wine|beverage",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"REFRIGERATOR"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"freezer".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"FREEZER".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"freezer",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"FREEZER"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"microwave".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"MICROWAVE".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"microwave",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"MICROWAVE"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"range hood|stove hood".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"range hood|stove hood",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"range|cooktop|oven|stove".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"ELECTRICCOOKER".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"range|cooktop|oven|stove",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"ELECTRICCOOKER"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"washer".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"WASHINGMACHINE".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"washer",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"WASHINGMACHINE"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"dryer".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"TUMBLEDRYER".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"dryer",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"TUMBLEDRYER"),
     },
     ObjectClass {
-        category: c"Appliances".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Appliances",
+        terms: c"",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Plumbing".as_ptr().cast_mut(),
-        terms: c"toilet|water closet|wc ".as_ptr().cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"TOILETPAN".as_ptr().cast_mut(),
+        category: c"Plumbing",
+        terms: c"toilet|water closet|wc ",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"TOILETPAN"),
     },
     ObjectClass {
-        category: c"Plumbing".as_ptr().cast_mut(),
-        terms: c"bidet".as_ptr().cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"BIDET".as_ptr().cast_mut(),
+        category: c"Plumbing",
+        terms: c"bidet",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"BIDET"),
     },
     ObjectClass {
-        category: c"Plumbing".as_ptr().cast_mut(),
-        terms: c"urinal".as_ptr().cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"URINAL".as_ptr().cast_mut(),
+        category: c"Plumbing",
+        terms: c"urinal",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"URINAL"),
     },
     ObjectClass {
-        category: c"Plumbing".as_ptr().cast_mut(),
-        terms: c"shower".as_ptr().cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"SHOWER".as_ptr().cast_mut(),
+        category: c"Plumbing",
+        terms: c"shower",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"SHOWER"),
     },
     ObjectClass {
-        category: c"Plumbing".as_ptr().cast_mut(),
-        terms: c"tub|bath".as_ptr().cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"BATH".as_ptr().cast_mut(),
+        category: c"Plumbing",
+        terms: c"tub|bath",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"BATH"),
     },
     ObjectClass {
-        category: c"Plumbing".as_ptr().cast_mut(),
-        terms: c"kitchen|bar sink|utility|farmhouse|laundry"
-            .as_ptr()
-            .cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"SINK".as_ptr().cast_mut(),
+        category: c"Plumbing",
+        terms: c"kitchen|bar sink|utility|farmhouse|laundry",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"SINK"),
     },
     ObjectClass {
-        category: c"Plumbing".as_ptr().cast_mut(),
-        terms: c"sink|basin|lavatory".as_ptr().cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"WASHHANDBASIN".as_ptr().cast_mut(),
+        category: c"Plumbing",
+        terms: c"sink|basin|lavatory",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"WASHHANDBASIN"),
     },
     ObjectClass {
-        category: c"Plumbing".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Plumbing",
+        terms: c"",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-        terms: c"water heater".as_ptr().cast_mut(),
-        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-        kind: c"FREESTANDINGWATERHEATER".as_ptr().cast_mut(),
+        category: c"Mechanical/Plumbing",
+        terms: c"water heater",
+        entity: c"IFCELECTRICAPPLIANCE",
+        kind: Some(c"FREESTANDINGWATERHEATER"),
     },
     ObjectClass {
-        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-        terms: c"pressure tank".as_ptr().cast_mut(),
-        entity: c"IFCTANK".as_ptr().cast_mut(),
-        kind: c"PRESSUREVESSEL".as_ptr().cast_mut(),
+        category: c"Mechanical/Plumbing",
+        terms: c"pressure tank",
+        entity: c"IFCTANK",
+        kind: Some(c"PRESSUREVESSEL"),
     },
     ObjectClass {
-        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-        terms: c"softener".as_ptr().cast_mut(),
-        entity: c"IFCTANK".as_ptr().cast_mut(),
-        kind: c"VESSEL".as_ptr().cast_mut(),
+        category: c"Mechanical/Plumbing",
+        terms: c"softener",
+        entity: c"IFCTANK",
+        kind: Some(c"VESSEL"),
     },
     ObjectClass {
-        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-        terms: c"sump|pump".as_ptr().cast_mut(),
-        entity: c"IFCPUMP".as_ptr().cast_mut(),
-        kind: c"SUMPPUMP".as_ptr().cast_mut(),
+        category: c"Mechanical/Plumbing",
+        terms: c"sump|pump",
+        entity: c"IFCPUMP",
+        kind: Some(c"SUMPPUMP"),
     },
     ObjectClass {
-        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-        terms: c"floor drain".as_ptr().cast_mut(),
-        entity: c"IFCWASTETERMINAL".as_ptr().cast_mut(),
-        kind: c"FLOORWASTE".as_ptr().cast_mut(),
+        category: c"Mechanical/Plumbing",
+        terms: c"floor drain",
+        entity: c"IFCWASTETERMINAL",
+        kind: Some(c"FLOORWASTE"),
     },
     ObjectClass {
-        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-        terms: c"hose bib|spigot".as_ptr().cast_mut(),
-        entity: c"IFCVALVE".as_ptr().cast_mut(),
-        kind: c"DRAWOFFCOCK".as_ptr().cast_mut(),
+        category: c"Mechanical/Plumbing",
+        terms: c"hose bib|spigot",
+        entity: c"IFCVALVE",
+        kind: Some(c"DRAWOFFCOCK"),
     },
     ObjectClass {
-        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-        terms: c"shut-off|shutoff|valve".as_ptr().cast_mut(),
-        entity: c"IFCVALVE".as_ptr().cast_mut(),
-        kind: c"ISOLATING".as_ptr().cast_mut(),
+        category: c"Mechanical/Plumbing",
+        terms: c"shut-off|shutoff|valve",
+        entity: c"IFCVALVE",
+        kind: Some(c"ISOLATING"),
     },
     ObjectClass {
-        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Mechanical/Plumbing",
+        terms: c"",
+        entity: c"IFCBUILDINGELEMENTPROXY",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"air handler".as_ptr().cast_mut(),
-        entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
-        kind: c"AIRHANDLER".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"air handler",
+        entity: c"IFCUNITARYEQUIPMENT",
+        kind: Some(c"AIRHANDLER"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"condenser|heat pump|mini-split|minisplit"
-            .as_ptr()
-            .cast_mut(),
-        entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
-        kind: c"SPLITSYSTEM".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"condenser|heat pump|mini-split|minisplit",
+        entity: c"IFCUNITARYEQUIPMENT",
+        kind: Some(c"SPLITSYSTEM"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"dehumidifier".as_ptr().cast_mut(),
-        entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
-        kind: c"DEHUMIDIFIER".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"dehumidifier",
+        entity: c"IFCUNITARYEQUIPMENT",
+        kind: Some(c"DEHUMIDIFIER"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"boiler".as_ptr().cast_mut(),
-        entity: c"IFCBOILER".as_ptr().cast_mut(),
-        kind: c"WATER".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"boiler",
+        entity: c"IFCBOILER",
+        kind: Some(c"WATER"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"baseboard".as_ptr().cast_mut(),
-        entity: c"IFCSPACEHEATER".as_ptr().cast_mut(),
-        kind: c"CONVECTOR".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"baseboard",
+        entity: c"IFCSPACEHEATER",
+        kind: Some(c"CONVECTOR"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"radiator".as_ptr().cast_mut(),
-        entity: c"IFCSPACEHEATER".as_ptr().cast_mut(),
-        kind: c"RADIATOR".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"radiator",
+        entity: c"IFCSPACEHEATER",
+        kind: Some(c"RADIATOR"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"diffuser".as_ptr().cast_mut(),
-        entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
-        kind: c"DIFFUSER".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"diffuser",
+        entity: c"IFCAIRTERMINAL",
+        kind: Some(c"DIFFUSER"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"grille|return".as_ptr().cast_mut(),
-        entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
-        kind: c"GRILLE".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"grille|return",
+        entity: c"IFCAIRTERMINAL",
+        kind: Some(c"GRILLE"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"register|supply".as_ptr().cast_mut(),
-        entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
-        kind: c"REGISTER".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"register|supply",
+        entity: c"IFCAIRTERMINAL",
+        kind: Some(c"REGISTER"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"erv|hrv|heat recovery".as_ptr().cast_mut(),
-        entity: c"IFCAIRTOAIRHEATRECOVERY".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"erv|hrv|heat recovery",
+        entity: c"IFCAIRTOAIRHEATRECOVERY",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Mechanical/HVAC",
+        terms: c"",
+        entity: c"IFCUNITARYEQUIPMENT",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Cabinets".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Cabinets",
+        terms: c"",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"hot tub|spa".as_ptr().cast_mut(),
-        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-        kind: c"BATH".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"hot tub|spa",
+        entity: c"IFCSANITARYTERMINAL",
+        kind: Some(c"BATH"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"bed | bed|crib|bunk".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"BED".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"bed | bed|crib|bunk",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"BED"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"sofa|loveseat|sectional|couch|futon".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"SOFA".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"sofa|loveseat|sectional|couch|futon",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"SOFA"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"desk".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"DESK".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"desk",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"DESK"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"chair|stool|bench|recliner|ottoman".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"CHAIR".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"chair|stool|bench|recliner|ottoman",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"CHAIR"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"table|dining set|bistro".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"TABLE".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"table|dining set|bistro",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"TABLE"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"shel|bookcase|rod".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"SHELF".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"shel|bookcase|rod",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"SHELF"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"file cabinet|filing".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"FILECABINET".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"file cabinet|filing",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"FILECABINET"),
     },
     ObjectClass {
-        category: c"Furniture".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Furniture",
+        terms: c"",
+        entity: c"IFCFURNITURE",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Structure/Columns".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCCOLUMN".as_ptr().cast_mut(),
-        kind: c"COLUMN".as_ptr().cast_mut(),
+        category: c"Structure/Columns",
+        terms: c"",
+        entity: c"IFCCOLUMN",
+        kind: Some(c"COLUMN"),
     },
     ObjectClass {
-        category: c"Structure".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Structure",
+        terms: c"",
+        entity: c"IFCBUILDINGELEMENTPROXY",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Fireplaces".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Fireplaces",
+        terms: c"",
+        entity: c"IFCBUILDINGELEMENTPROXY",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"Shapes".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
-        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+        category: c"Shapes",
+        terms: c"",
+        entity: c"IFCBUILDINGELEMENTPROXY",
+        kind: Some(c"NOTDEFINED"),
     },
     ObjectClass {
-        category: c"".as_ptr().cast_mut(),
-        terms: c"".as_ptr().cast_mut(),
-        entity: c"IFCFURNISHINGELEMENT".as_ptr().cast_mut(),
-        kind: null_mut::<i8>(),
+        category: c"",
+        terms: c"",
+        entity: c"IFCFURNISHINGELEMENT",
+        kind: None,
     },
 ];
 /// Whether `name` contains any of the terms separated by `|`, in any case. No
@@ -635,41 +627,24 @@ unsafe fn has_term(name: *mut i8, terms: *mut i8) -> bool {
     terms.is_empty() || contains_term(c_bytes(name), terms)
 }
 
-unsafe fn object_class(mut category: *mut i8, name: *mut i8) -> *mut ObjectClass {
-    if _strnicmp(category, c"Outdoor".as_ptr().cast_mut(), 7usize) == 0 {
-        category = c"Furniture".as_ptr().cast_mut();
-    }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[ObjectClass; 70]>() / size_of::<ObjectClass>()) as i32)) {
-            {
-                let rule: *mut ObjectClass =
-                    (&raw mut classes as *mut ObjectClass).offset(i as isize);
-                if _strnicmp(category, (*rule).category, strlen((*rule).category)) == 0
-                    && (has_term(name, (*rule).terms) as i32) != 0
-                {
-                    return rule;
-                }
-            }
-            i += 1;
-        }
-    }
-    return (&raw mut classes as *mut ObjectClass).offset(
-        (((size_of::<[ObjectClass; 70]>() / size_of::<ObjectClass>()) as i32) - 1) as isize,
-    );
+fn object_class(category: &[u8], name: &[u8]) -> &'static ObjectClass {
+    let starts = |s: &[u8], p: &[u8]| s.get(..p.len()).is_some_and(|x| x.eq_ignore_ascii_case(p));
+    let category = if starts(category, b"Outdoor") {
+        b"Furniture"
+    } else {
+        category
+    };
+    CLASSES
+        .iter()
+        .find(|rule| {
+            starts(category, rule.category.to_bytes()) && contains_term(name, rule.terms.to_bytes())
+        })
+        .expect("last class matches every object")
 }
 
 unsafe fn object_entity(cls: *mut i8) -> bool {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[ObjectClass; 70]>() / size_of::<ObjectClass>()) as i32)) {
-            if strcmp(classes[i as usize].entity, cls) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    let entity = CStr::from_ptr(cls);
+    CLASSES.iter().any(|rule| rule.entity == entity)
 }
 
 const GUID_DIGITS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
@@ -1242,157 +1217,158 @@ unsafe fn style_item(w: *mut Writer, item: i32, kind: i32) {
         pub b: f64,
         pub transparency: f64,
     }
-    static mut finishes: [IfcRecord473; 18] = unsafe {
-        [
-            IfcRecord473 {
-                label: c"".as_ptr().cast_mut(),
-                r: 0.0f64,
-                g: 0.0f64,
-                b: 0.0f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Wall".as_ptr().cast_mut(),
-                r: 0.93f64,
-                g: 0.92f64,
-                b: 0.89f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Railing".as_ptr().cast_mut(),
-                r: 0.42f64,
-                g: 0.4f64,
-                b: 0.37f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Door".as_ptr().cast_mut(),
-                r: 0.58f64,
-                g: 0.43f64,
-                b: 0.29f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Window".as_ptr().cast_mut(),
-                r: 0.62f64,
-                g: 0.8f64,
-                b: 0.92f64,
-                transparency: 0.55f64,
-            },
-            IfcRecord473 {
-                label: c"Floor".as_ptr().cast_mut(),
-                r: 0.74f64,
-                g: 0.73f64,
-                b: 0.7f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Roof".as_ptr().cast_mut(),
-                r: 0.33f64,
-                g: 0.32f64,
-                b: 0.31f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Space".as_ptr().cast_mut(),
-                r: 0.55f64,
-                g: 0.75f64,
-                b: 0.95f64,
-                transparency: 0.85f64,
-            },
-            IfcRecord473 {
-                label: c"Furnishing".as_ptr().cast_mut(),
-                r: 0.8f64,
-                g: 0.74f64,
-                b: 0.64f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Fixture".as_ptr().cast_mut(),
-                r: 0.95f64,
-                g: 0.95f64,
-                b: 0.93f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Equipment".as_ptr().cast_mut(),
-                r: 0.72f64,
-                g: 0.74f64,
-                b: 0.76f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Stair".as_ptr().cast_mut(),
-                r: 0.66f64,
-                g: 0.5f64,
-                b: 0.34f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Decking".as_ptr().cast_mut(),
-                r: 0.55f64,
-                g: 0.42f64,
-                b: 0.3f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Terrain".as_ptr().cast_mut(),
-                r: 0.45f64,
-                g: 0.6f64,
-                b: 0.32f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Paving".as_ptr().cast_mut(),
-                r: 0.7f64,
-                g: 0.69f64,
-                b: 0.66f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Fence".as_ptr().cast_mut(),
-                r: 0.6f64,
-                g: 0.47f64,
-                b: 0.32f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Foliage".as_ptr().cast_mut(),
-                r: 0.3f64,
-                g: 0.52f64,
-                b: 0.24f64,
-                ..zeroed()
-            },
-            IfcRecord473 {
-                label: c"Trunk".as_ptr().cast_mut(),
-                r: 0.42f64,
-                g: 0.3f64,
-                b: 0.2f64,
-                ..zeroed()
-            },
-        ]
+    const FINISHES: &[IfcRecord473] = &[
+        IfcRecord473 {
+            label: c"".as_ptr().cast_mut(),
+            r: 0.0f64,
+            g: 0.0f64,
+            b: 0.0f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Wall".as_ptr().cast_mut(),
+            r: 0.93f64,
+            g: 0.92f64,
+            b: 0.89f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Railing".as_ptr().cast_mut(),
+            r: 0.42f64,
+            g: 0.4f64,
+            b: 0.37f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Door".as_ptr().cast_mut(),
+            r: 0.58f64,
+            g: 0.43f64,
+            b: 0.29f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Window".as_ptr().cast_mut(),
+            r: 0.62f64,
+            g: 0.8f64,
+            b: 0.92f64,
+            transparency: 0.55f64,
+        },
+        IfcRecord473 {
+            label: c"Floor".as_ptr().cast_mut(),
+            r: 0.74f64,
+            g: 0.73f64,
+            b: 0.7f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Roof".as_ptr().cast_mut(),
+            r: 0.33f64,
+            g: 0.32f64,
+            b: 0.31f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Space".as_ptr().cast_mut(),
+            r: 0.55f64,
+            g: 0.75f64,
+            b: 0.95f64,
+            transparency: 0.85f64,
+        },
+        IfcRecord473 {
+            label: c"Furnishing".as_ptr().cast_mut(),
+            r: 0.8f64,
+            g: 0.74f64,
+            b: 0.64f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Fixture".as_ptr().cast_mut(),
+            r: 0.95f64,
+            g: 0.95f64,
+            b: 0.93f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Equipment".as_ptr().cast_mut(),
+            r: 0.72f64,
+            g: 0.74f64,
+            b: 0.76f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Stair".as_ptr().cast_mut(),
+            r: 0.66f64,
+            g: 0.5f64,
+            b: 0.34f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Decking".as_ptr().cast_mut(),
+            r: 0.55f64,
+            g: 0.42f64,
+            b: 0.3f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Terrain".as_ptr().cast_mut(),
+            r: 0.45f64,
+            g: 0.6f64,
+            b: 0.32f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Paving".as_ptr().cast_mut(),
+            r: 0.7f64,
+            g: 0.69f64,
+            b: 0.66f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Fence".as_ptr().cast_mut(),
+            r: 0.6f64,
+            g: 0.47f64,
+            b: 0.32f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Foliage".as_ptr().cast_mut(),
+            r: 0.3f64,
+            g: 0.52f64,
+            b: 0.24f64,
+            transparency: 0.0,
+        },
+        IfcRecord473 {
+            label: c"Trunk".as_ptr().cast_mut(),
+            r: 0.42f64,
+            g: 0.3f64,
+            b: 0.2f64,
+            transparency: 0.0,
+        },
+    ];
+    let Some(finish) = FINISHES.get(kind as usize) else {
+        return;
     };
     if (*w).style[kind as usize] == 0 {
         let c: i32 = entity!(
             w,
             c"IFCCOLOURRGB".as_ptr().cast_mut(),
             c"$,%.3f,%.3f,%.3f".as_ptr().cast_mut(),
-            (*((&raw mut finishes) as *mut IfcRecord473).offset(kind as isize)).r,
-            (*((&raw mut finishes) as *mut IfcRecord473).offset(kind as isize)).g,
-            (*((&raw mut finishes) as *mut IfcRecord473).offset(kind as isize)).b
+            finish.r,
+            finish.g,
+            finish.b
         );
         let sh: i32 = entity!(
             w,
             c"IFCSURFACESTYLESHADING".as_ptr().cast_mut(),
             c"#%d,%.3f".as_ptr().cast_mut(),
             c,
-            (*((&raw mut finishes) as *mut IfcRecord473).offset(kind as isize)).transparency
+            finish.transparency
         );
         (*w).style[kind as usize] = entity!(
             w,
             c"IFCSURFACESTYLE".as_ptr().cast_mut(),
             c"'%s',.BOTH.,(#%d)".as_ptr().cast_mut(),
-            (*((&raw mut finishes) as *mut IfcRecord473).offset(kind as isize)).label,
+            finish.label,
             sh
         );
     }
@@ -1530,29 +1506,29 @@ struct Design {
     pub name: *mut i8,
     pub fields: *mut i8,
 }
-static mut stair_design: Design = Design { name: c"O3HD_Stair".as_ptr().cast_mut(), fields: c"stype dx dy rrotation dwidth dtread dnosing drise rrisers dlength dbottom dgap douterRadius dinnerRadius rtreadAngle rsplit sturn bdown brailLeft brailRight dskirtInset drailingHeight drailHeight dtreadThickness bopenRisers bclosedBottom bfullHeight bshowArrow ssupport".as_ptr().cast_mut() };
-static mut deck_design: Design = Design { name: c"O3HD_Deck".as_ptr().cast_mut(), fields: c"skind bslab dthickness dheight brailing drailingHeight drailOffset rsteps.edge rsteps.at dsteps.width dsteps.tread dsteps.rise rsteps.count bsteps.railLeft bsteps.railRight sdeckMaterial srailingMaterial srailingStyle dboardWidth dboardGap rboardAngle rborderPlanks bnoBorderAgainstWalls dmaxPlankLength doverhang sjoistSize djoistSpacing bbeams sbeamSize rbeamPlies sbeamPosition dbeamSpacing dbeamEdgeOffset bposts spostSize dpostSpacing bfootings bskirt smaterial".as_ptr().cast_mut() };
-static mut deck_edge_design: Design = Design { name: c"O3HD_DeckEdge".as_ptr().cast_mut(), fields: c"dheight dthickness sdeckRail.edge sdeckRail.style ddeckRail.postSpacing bdeckRail.postToBeam slabel".as_ptr().cast_mut() };
-static mut slab_design: Design = Design { name: c"O3HD_Slab".as_ptr().cast_mut(), fields: c"dfooting.depth dfooting.width dfooting.offset dfooting.chamferWidth dfooting.chamferHeight".as_ptr().cast_mut() };
-static mut paving_design: Design = Design { name: c"O3HD_Paving".as_ptr().cast_mut(), fields: c"skind sshape dwidth draise dthickness smaterial slabel bcurb dcurbHeight dcurbWidth bspline".as_ptr().cast_mut() };
-static mut fence_design: Design = Design {
+const STAIR_DESIGN: Design = Design { name: c"O3HD_Stair".as_ptr().cast_mut(), fields: c"stype dx dy rrotation dwidth dtread dnosing drise rrisers dlength dbottom dgap douterRadius dinnerRadius rtreadAngle rsplit sturn bdown brailLeft brailRight dskirtInset drailingHeight drailHeight dtreadThickness bopenRisers bclosedBottom bfullHeight bshowArrow ssupport".as_ptr().cast_mut() };
+const DECK_DESIGN: Design = Design { name: c"O3HD_Deck".as_ptr().cast_mut(), fields: c"skind bslab dthickness dheight brailing drailingHeight drailOffset rsteps.edge rsteps.at dsteps.width dsteps.tread dsteps.rise rsteps.count bsteps.railLeft bsteps.railRight sdeckMaterial srailingMaterial srailingStyle dboardWidth dboardGap rboardAngle rborderPlanks bnoBorderAgainstWalls dmaxPlankLength doverhang sjoistSize djoistSpacing bbeams sbeamSize rbeamPlies sbeamPosition dbeamSpacing dbeamEdgeOffset bposts spostSize dpostSpacing bfootings bskirt smaterial".as_ptr().cast_mut() };
+const DECK_EDGE_DESIGN: Design = Design { name: c"O3HD_DeckEdge".as_ptr().cast_mut(), fields: c"dheight dthickness sdeckRail.edge sdeckRail.style ddeckRail.postSpacing bdeckRail.postToBeam slabel".as_ptr().cast_mut() };
+const SLAB_DESIGN: Design = Design { name: c"O3HD_Slab".as_ptr().cast_mut(), fields: c"dfooting.depth dfooting.width dfooting.offset dfooting.chamferWidth dfooting.chamferHeight".as_ptr().cast_mut() };
+const PAVING_DESIGN: Design = Design { name: c"O3HD_Paving".as_ptr().cast_mut(), fields: c"skind sshape dwidth draise dthickness smaterial slabel bcurb dcurbHeight dcurbWidth bspline".as_ptr().cast_mut() };
+const FENCE_DESIGN: Design = Design {
     name: c"O3HD_Fence".as_ptr().cast_mut(),
     fields: c"sstyle dheight dpostSpacing bclosed smaterial bsmooth"
         .as_ptr()
         .cast_mut(),
 };
-static mut terrain_design: Design = Design { name: c"O3HD_Terrain".as_ptr().cast_mut(), fields: c"ddatum bpad dpadMargin dcontourInterval rprimaryEvery bshowContours blabelContours smaterial sskirtMaterial dskirt squality".as_ptr().cast_mut() };
-static mut opening_design: Design = Design {
+const TERRAIN_DESIGN: Design = Design { name: c"O3HD_Terrain".as_ptr().cast_mut(), fields: c"ddatum bpad dpadMargin dcontourInterval rprimaryEvery bshowContours blabelContours smaterial sskirtMaterial dskirt squality".as_ptr().cast_mut() };
+const OPENING_DESIGN: Design = Design {
     name: c"O3HD_Opening".as_ptr().cast_mut(),
     fields: c"sstyle bhingeAtB bswingRight bleftHand breversed soperation"
         .as_ptr()
         .cast_mut(),
 };
-static mut wall_design: Design = Design {
+const WALL_DESIGN: Design = Design {
     name: c"O3HD_Wall".as_ptr().cast_mut(),
     fields: c"skind dheightB bnoRoomDef bnoLocate".as_ptr().cast_mut(),
 };
-static mut plane_design: Design = Design { name: c"O3HD_RoofPlane".as_ptr().cast_mut(), fields: c"smaterial drafterDepth drafterSpacing dthickness rpitch dbaseHeight dbaseA.x dbaseA.y dbaseB.x dbaseB.y rup.x rup.y".as_ptr().cast_mut() };
+const PLANE_DESIGN: Design = Design { name: c"O3HD_RoofPlane".as_ptr().cast_mut(), fields: c"smaterial drafterDepth drafterSpacing dthickness rpitch dbaseHeight dbaseA.x dbaseA.y dbaseB.x dbaseB.y rup.x rup.y".as_ptr().cast_mut() };
 unsafe fn design_field(fields: *mut *mut i8, key: *mut i8) -> i8 {
     let start: *mut i8 = *fields;
     if (*start) == 0 {
@@ -1638,7 +1614,7 @@ unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Desi
         } as i32)
             != 0)
     {
-        if strcmp(spec.name, paving_design.name) == 0
+        if strcmp(spec.name, PAVING_DESIGN.name) == 0
             && strcmp(&raw mut key as *mut i8, c"material".as_ptr().cast_mut()) == 0
         {
             items[{
@@ -1711,7 +1687,7 @@ unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Desi
             );
         }
     }
-    if strcmp(spec.name, terrain_design.name) == 0 {
+    if strcmp(spec.name, TERRAIN_DESIGN.name) == 0 {
         let border: i32 = control_points(
             w,
             c"Perimeter".as_ptr().cast_mut(),
@@ -1738,8 +1714,8 @@ unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Desi
                 old
             } as usize] = samples;
         }
-    } else if strcmp(spec.name, fence_design.name) == 0
-        || strcmp(spec.name, paving_design.name) == 0
+    } else if strcmp(spec.name, FENCE_DESIGN.name) == 0
+        || strcmp(spec.name, PAVING_DESIGN.name) == 0
     {
         let path: i32 = control_points(
             w,
@@ -2144,7 +2120,7 @@ unsafe fn export_opening(
         opening,
     );
     if empty {
-        write_design(w, opening, o, opening_design);
+        write_design(w, opening, o, OPENING_DESIGN);
         return;
     }
     let reverse: bool = (door as i32) != 0 && !flag(o, c"swingRight".as_ptr().cast_mut());
@@ -2235,7 +2211,7 @@ unsafe fn export_opening(
     } else {
         (*w).windows += 1;
     }
-    write_design(w, fill, o, opening_design);
+    write_design(w, fill, o, OPENING_DESIGN);
     relate(
         w,
         c"IFCRELFILLSELEMENT".as_ptr().cast_mut(),
@@ -2441,9 +2417,9 @@ unsafe fn export_walls(w: *mut Writer, parts: &mut Refs, level: *mut Json, rooms
                     (*w).file,
                 );
                 parts.push(ref_);
-                write_design(w, ref_, obj, wall_design);
+                write_design(w, ref_, obj, WALL_DESIGN);
                 if deck {
-                    write_design(w, ref_, obj, deck_edge_design);
+                    write_design(w, ref_, obj, DECK_EDGE_DESIGN);
                 }
                 if rail {
                     (*w).railings += 1;
@@ -2935,7 +2911,7 @@ unsafe fn export_roofs(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
                     id(o),
                 );
                 fputs(c",.ROOF.);\n".as_ptr().cast_mut(), (*w).file);
-                write_design(w, slab, o, plane_design);
+                write_design(w, slab, o, PLANE_DESIGN);
                 slabs.push(slab);
                 (*w).roofs += 1;
             }
@@ -3280,7 +3256,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: &mut Refs, s: &mut StairParts) {
         != 0
         && s.parts.len() == 1
     {
-        write_design(w, s.parts[0], s.o, stair_design);
+        write_design(w, s.parts[0], s.o, STAIR_DESIGN);
         parts.push(s.parts[0]);
     } else {
         #[repr(C)]
@@ -3290,7 +3266,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: &mut Refs, s: &mut StairParts) {
             pub label: *mut i8,
             pub kind: *mut i8,
         }
-        static mut stairs: [IfcRecord1221; 8] = [
+        const STAIRS: [IfcRecord1221; 8] = [
             IfcRecord1221 {
                 type_: c"straight".as_ptr().cast_mut(),
                 label: c"Straight Stair".as_ptr().cast_mut(),
@@ -3341,7 +3317,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: &mut Refs, s: &mut StairParts) {
         {
             let mut i: i32 = 1;
             while (i < ((size_of::<[IfcRecord1221; 8]>() / size_of::<IfcRecord1221>()) as i32)) {
-                if is(s.o, c"type".as_ptr().cast_mut(), stairs[i as usize].type_) {
+                if is(s.o, c"type".as_ptr().cast_mut(), STAIRS[i as usize].type_) {
                     k = i;
                 }
                 i += 1;
@@ -3350,7 +3326,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: &mut Refs, s: &mut StairParts) {
         let label0: *mut i8 = if (s.deck as i32) != 0 {
             c"Deck Steps".as_ptr().cast_mut()
         } else {
-            stairs[k as usize].label
+            STAIRS[k as usize].label
         };
         let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), 0.0f64, v(1.0f64, 0.0f64));
         let whole: i32 = product(
@@ -3375,10 +3351,10 @@ unsafe fn finish_stair(w: *mut Writer, parts: &mut Refs, s: &mut StairParts) {
         fprintf(
             (*w).file,
             c",.%s.);\n".as_ptr().cast_mut(),
-            stairs[k as usize].kind,
+            STAIRS[k as usize].kind,
         );
         if !s.deck {
-            write_design(w, whole, s.o, stair_design);
+            write_design(w, whole, s.o, STAIR_DESIGN);
         }
         group(w, whole, &mut s.parts, false);
         parts.push(whole);
@@ -3531,7 +3507,7 @@ unsafe fn export_decks(w: *mut Writer, parts: &mut Refs, l: *mut Json, rooms: *m
                 );
                 fputs(c",.FLOOR.);\n".as_ptr().cast_mut(), (*w).file);
                 parts.push(ref_);
-                write_design(w, ref_, d.cfg, deck_design);
+                write_design(w, ref_, d.cfg, DECK_DESIGN);
                 export_finish(w, ref_, o, d.surface_slot);
                 (*w).decks += 1;
                 export_rail(w, parts, o, d.rails, base, true);
@@ -3692,7 +3668,7 @@ unsafe fn export_slab(w: *mut Writer, parts: &mut Refs, slab: *mut Json) {
     parts.push(ref_);
     (*w).slabs += 1;
     export_finish(w, ref_, slab, c"surface".as_ptr().cast_mut());
-    write_design(w, ref_, slab, slab_design);
+    write_design(w, ref_, slab, SLAB_DESIGN);
     let width: f64 = num(edge, c"width".as_ptr().cast_mut());
     let extra: f64 = num(edge, c"depth".as_ptr().cast_mut()) - depth;
     let offset: f64 = num(edge, c"offset".as_ptr().cast_mut());
@@ -3915,32 +3891,26 @@ unsafe fn export_parts(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
                 } else {
                     text(def, c"name".as_ptr().cast_mut())
                 };
-                let cls: *mut ObjectClass = object_class(
-                    category,
-                    if (*text(def, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                        text(def, c"name".as_ptr().cast_mut())
+                let catalog_name = c_bytes(text(def, c"name".as_ptr().cast_mut()));
+                let cls = object_class(
+                    c_bytes(category),
+                    if catalog_name.is_empty() {
+                        c_bytes(name)
                     } else {
-                        name
+                        catalog_name
                     },
                 );
-                if strcmp((*cls).entity, c"IFCGEOGRAPHICELEMENT".as_ptr().cast_mut()) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
+                if cls.entity == c"IFCGEOGRAPHICELEMENT" {
+                    i += 1;
+                    continue 'cycle2;
                 }
-                let kind: i32 =
-                    if strncmp((*cls).entity, c"IFCFURN".as_ptr().cast_mut(), 7usize) == 0 {
-                        IS_OBJECT
-                    } else {
-                        (if strcmp((*cls).entity, c"IFCSANITARYTERMINAL".as_ptr().cast_mut()) == 0
-                            || strcmp((*cls).entity, c"IFCLIGHTFIXTURE".as_ptr().cast_mut()) == 0
-                        {
-                            IS_FIXTURE
-                        } else {
-                            IS_EQUIPMENT
-                        })
-                    };
+                let kind = if cls.entity.to_bytes().starts_with(b"IFCFURN") {
+                    IS_OBJECT
+                } else if cls.entity == c"IFCSANITARYTERMINAL" || cls.entity == c"IFCLIGHTFIXTURE" {
+                    IS_FIXTURE
+                } else {
+                    IS_EQUIPMENT
+                };
                 let pl: i32 = local(
                     w,
                     (*w).floor,
@@ -3950,7 +3920,7 @@ unsafe fn export_parts(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
                 );
                 let ref_: i32 = product(
                     w,
-                    (*cls).entity,
+                    cls.entity.as_ptr().cast_mut(),
                     id(o),
                     text(o, c"ifcGuid".as_ptr().cast_mut()),
                     if (*name as i32) != 0 {
@@ -3963,8 +3933,8 @@ unsafe fn export_parts(w: *mut Writer, parts: &mut Refs, l: *mut Json) {
                     box_(w, (-width) / 2.0f64, width, d, h, kind),
                     text(o, c"catalogId".as_ptr().cast_mut()),
                 );
-                if !(*cls).kind.is_null() {
-                    fprintf((*w).file, c",.%s.".as_ptr().cast_mut(), (*cls).kind);
+                if let Some(kind) = cls.kind {
+                    fprintf((*w).file, c",.%s.".as_ptr().cast_mut(), kind.as_ptr());
                 }
                 fputs(c");\n".as_ptr().cast_mut(), (*w).file);
                 parts.push(ref_);
@@ -4388,7 +4358,7 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                 );
                 fputs(c",.USERDEFINED.);\n".as_ptr().cast_mut(), (*w).file);
                 parts.push(slab);
-                write_design(w, slab, o, paving_design);
+                write_design(w, slab, o, PAVING_DESIGN);
                 (*w).paving += 1;
             }
             i += 1;
@@ -4486,7 +4456,7 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                 );
                 fputs(c",.USERDEFINED.);\n".as_ptr().cast_mut(), (*w).file);
                 parts.push(ref_);
-                write_design(w, ref_, o, fence_design);
+                write_design(w, ref_, o, FENCE_DESIGN);
                 (*w).fences += 1;
             }
             i += 1;
@@ -4880,7 +4850,7 @@ unsafe fn building_model(
             &raw mut w,
             w.site,
             get(plan(), c"terrain".as_ptr().cast_mut()),
-            terrain_design,
+            TERRAIN_DESIGN,
         );
     }
     let buildingpl: i32 = local(&raw mut w, w.site_pl, zero, 0.0f64, east);
@@ -5846,7 +5816,7 @@ unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f6
             pub prefix: *mut i8,
             pub factor: f64,
         }
-        static mut prefixes: [IfcRecord2349; 9] = [
+        const PREFIXES: [IfcRecord2349; 9] = [
             IfcRecord2349 {
                 prefix: c"$".as_ptr().cast_mut(),
                 factor: 1.0f64,
@@ -5887,8 +5857,8 @@ unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f6
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[IfcRecord2349; 9]>() / size_of::<IfcRecord2349>()) as i32)) {
-                if eq(arg(e, 2), prefixes[i as usize].prefix) {
-                    return prefixes[i as usize].factor;
+                if eq(arg(e, 2), PREFIXES[i as usize].prefix) {
+                    return PREFIXES[i as usize].factor;
                 }
                 i += 1;
             }
@@ -6236,25 +6206,27 @@ struct Frame {
     pub y: V3,
     pub z: V3,
 }
-static mut identity: Frame = unsafe {
-    Frame {
-        start: zeroed::<V3>(),
-        x: V3 {
-            x: 1.0f64,
-            y: 0.0f64,
-            z: 0.0f64,
-        },
-        y: V3 {
-            x: 0.0f64,
-            y: 1.0f64,
-            z: 0.0f64,
-        },
-        z: V3 {
-            x: 0.0f64,
-            y: 0.0f64,
-            z: 1.0f64,
-        },
-    }
+const IDENTITY: Frame = Frame {
+    start: V3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    },
+    x: V3 {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    },
+    y: V3 {
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+    },
+    z: V3 {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    },
 };
 fn flat(q: V3) -> V {
     return v(q.x, -q.y);
@@ -6295,13 +6267,13 @@ unsafe fn axes(s: *mut Step, parent: *mut Frame, e: *mut Item) -> bool {
     }
     let start: V3 = coords(arg(loc, 0), (*s).scale);
     let z: V3 = if (two as i32) != 0 {
-        identity.z
+        IDENTITY.z
     } else {
-        direction(link_to(s, e, 1), identity.z)
+        direction(link_to(s, e, 1), IDENTITY.z)
     };
     let mut x: V3 = direction(
         link_to(s, e, if (two as i32) != 0 { 1 } else { 2 }),
-        identity.x,
+        IDENTITY.x,
     );
     let y: V3 = normalized(normal3(z, x));
     if hypot(y.x, y.y) + fabs(y.z) < 0.1f64 {
@@ -6365,11 +6337,11 @@ unsafe fn mapping(s: *mut Step, f: *mut Frame, op: *mut Item) -> bool {
     {
         return false;
     }
-    let x: V3 = direction(link_to(s, op, 0), identity.x);
+    let x: V3 = direction(link_to(s, op, 0), IDENTITY.x);
     let z: V3 = if (two as i32) != 0 {
-        identity.z
+        IDENTITY.z
     } else {
-        direction(link_to(s, op, 4), identity.z)
+        direction(link_to(s, op, 4), IDENTITY.z)
     };
     let y: V3 = direction(link_to(s, op, 1), normalized(normal3(z, x)));
     let a: f64 = if (eq(arg(op, 3), c"$".as_ptr().cast_mut()) as i32) != 0 {
@@ -6670,7 +6642,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
         if (isa(basis, c"IFCCIRCLE".as_ptr().cast_mut()) as i32) != 0
             || (isa(basis, c"IFCELLIPSE".as_ptr().cast_mut()) as i32) != 0
         {
-            let mut pos: Frame = identity;
+            let mut pos: Frame = IDENTITY;
             if !axes(s, &raw mut pos, link_to(s, basis, 0)) {
                 return;
             }
@@ -6736,7 +6708,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: &mut Curve, dep
                 let origin: V3 = coords(arg(link_to(s, basis, 0), 0), (*s).scale);
                 let b: *mut Item = link_to(s, basis, 1);
                 let vector: V3 = times(
-                    direction(link_to(s, b, 0), identity.x),
+                    direction(link_to(s, b, 0), IDENTITY.x),
                     real(arg(b, 1)) * (*s).scale,
                 );
                 {
@@ -7136,7 +7108,7 @@ unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body) {
     }
     let profile: *mut Item = link_to(s, e, 0);
     let mut outline: Curve = Curve::default();
-    profile_points(s, profile, identity, &mut outline, 0);
+    profile_points(s, profile, IDENTITY, &mut outline, 0);
     let mut ring: Vec<V3> = outline.points;
     if outline.failed || ring.len() < 3 {
         return;
@@ -7147,7 +7119,7 @@ unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body) {
     if isa(e, c"IFCREVOLVEDAREASOLID".as_ptr().cast_mut()) {
         let op: *mut Item = link_to(s, e, 2);
         let pivot: V3 = coords(arg(link_to(s, op, 0), 0), (*s).scale);
-        let axis: V3 = direction(link_to(s, op, 1), identity.z);
+        let axis: V3 = direction(link_to(s, op, 1), IDENTITY.z);
         let mut angle: f64 = real(arg(e, 3));
         if (*s).angle_scale != 0.0 {
             angle *= (*s).angle_scale;
@@ -7165,7 +7137,7 @@ unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body) {
     if len <= 0.0f64 || len > 10000000.0f64 {
         return;
     }
-    let dir: V3 = times(vector_at(f, direction(link_to(s, e, 2), identity.z)), len);
+    let dir: V3 = times(vector_at(f, direction(link_to(s, e, 2), IDENTITY.z)), len);
     let tapered: bool = isa(e, c"IFCEXTRUDEDAREASOLIDTAPERED".as_ptr().cast_mut());
     let flatbase: bool = b.total == 0
         && !tapered
@@ -7193,7 +7165,7 @@ unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: &mut Body) {
     }
     if tapered {
         let mut outline: Curve = Curve::default();
-        profile_points(s, link_to(s, e, 4), identity, &mut outline, 0);
+        profile_points(s, link_to(s, e, 4), IDENTITY, &mut outline, 0);
         ring = outline.points;
     }
     for &p in &ring {
@@ -7364,7 +7336,7 @@ unsafe fn pad_type(e: *mut Item) -> bool {
 
 unsafe fn read_geometry(s: *mut Step, e: *mut Item, g: &mut Geometry) -> bool {
     *g = Geometry {
-        f: identity,
+        f: IDENTITY,
         ..Default::default()
     };
     if !eq(arg(e, 5), c"$".as_ptr().cast_mut()) && !placement(s, &raw mut g.f, link_to(s, e, 5), 0)
@@ -7467,10 +7439,6 @@ struct Floor {
     pub slab: f64,
     pub has_placement: bool,
 }
-unsafe extern "C" fn by_height(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut Floor)).elevation - (*(b as *mut Floor)).elevation;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
-}
 
 unsafe fn door_item(e: *mut Item) -> bool {
     return (isa(e, c"IFCDOOR".as_ptr().cast_mut()) as i32) != 0
@@ -7520,7 +7488,7 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                     return 0;
                 }
                 let z: f64 = real(arg(e, 9)) * (*s).scale;
-                let mut f: Frame = identity;
+                let mut f: Frame = IDENTITY;
                 let placed: bool = placement(s, &raw mut f, link_to(s, e, 5), 0);
                 if !valid_coord(f.start) || fabs(z) > 100000000.0f64 {
                     return 0;
@@ -7571,12 +7539,13 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
             i += 1;
         }
     }
-    qsort(
-        floors as *mut c_void,
-        n as usize,
-        size_of::<Floor>(),
-        by_height as *mut c_void,
-    );
+    if n > 1 {
+        // SAFETY: storeys filled the first n entries of the caller's floor buffer.
+        crt_sort(
+            std::slice::from_raw_parts_mut(floors, n as usize),
+            |a, b| compare_measure(a.elevation, b.elevation),
+        );
+    }
     let mut kept: i32 = 0;
     let mut base: i32 = 0;
     let own: bool = (eq(
@@ -8001,13 +7970,13 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                     label(arg(prop, 0), &mut name);
                     let data: *mut Token = arg(prop, 2);
                     if isa(prop, c"IFCPROPERTYLISTVALUE".as_ptr().cast_mut()) {
-                        let terrain: bool = strcmp(spec.name, terrain_design.name) == 0;
+                        let terrain: bool = strcmp(spec.name, TERRAIN_DESIGN.name) == 0;
                         let survey: bool = (terrain as i32) != 0
                             && strcmp(&raw mut name as *mut i8, c"Survey".as_ptr().cast_mut()) == 0;
                         let path: bool =
                             strcmp(&raw mut name as *mut i8, c"Path".as_ptr().cast_mut()) == 0
-                                && (strcmp(spec.name, paving_design.name) == 0
-                                    || strcmp(spec.name, fence_design.name) == 0);
+                                && (strcmp(spec.name, PAVING_DESIGN.name) == 0
+                                    || strcmp(spec.name, FENCE_DESIGN.name) == 0);
                         if ((terrain as i32) != 0
                             && strcmp(&raw mut name as *mut i8, c"Perimeter".as_ptr().cast_mut())
                                 == 0)
@@ -8045,7 +8014,7 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                         continue 'cycle2;
                     }
                     let mut fields: *mut i8 = spec.fields;
-                    if strcmp(spec.name, paving_design.name) == 0
+                    if strcmp(spec.name, PAVING_DESIGN.name) == 0
                         && strcmp(&raw mut name as *mut i8, c"smooth".as_ptr().cast_mut()) == 0
                     {
                         strcpy(&raw mut name as *mut i8, c"spline".as_ptr().cast_mut());
@@ -8132,7 +8101,7 @@ unsafe fn read_layer(s: *mut Step, layer: *mut Item, i: i32, width: f64) -> *mut
         pub id: *mut i8,
         pub role: *mut i8,
     }
-    static mut rules: [IfcRecord3541; 13] = [IfcRecord3541 { match_: c" air |cavity|air gap|airspace".as_ptr().cast_mut(), id: c"default".as_ptr().cast_mut(), role: c"air".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"brick".as_ptr().cast_mut(), id: c"brick-red".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stone|veneer".as_ptr().cast_mut(), id: c"stone-ledgestone".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stucco|render".as_ptr().cast_mut(), id: c"stucco-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"siding|cladding|clapboard|weatherboard|shingle".as_ptr().cast_mut(), id: c"siding-lap-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"gypsum|drywall|plasterboard|gyp|sheetrock|plaster".as_ptr().cast_mut(), id: c"drywall".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"insul|mineral wool|rockwool|rock wool|glass wool|glasswool|batt|eps|xps|polystyrene|foam".as_ptr().cast_mut(), id: c"insulation".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"osb|oriented strand".as_ptr().cast_mut(), id: c"osb".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"plywood|sheathing".as_ptr().cast_mut(), id: c"plywood".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"membrane|wrap|vapor|vapour|barrier|tyvek".as_ptr().cast_mut(), id: c"house-wrap".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stud|timber|wood|lumber|framing|softwood".as_ptr().cast_mut(), id: c"lumber-spf".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"cmu|concrete block|masonry|block".as_ptr().cast_mut(), id: c"block-concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"concrete|cement".as_ptr().cast_mut(), id: c"concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }];
+    const RULES: [IfcRecord3541; 13] = [IfcRecord3541 { match_: c" air |cavity|air gap|airspace".as_ptr().cast_mut(), id: c"default".as_ptr().cast_mut(), role: c"air".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"brick".as_ptr().cast_mut(), id: c"brick-red".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stone|veneer".as_ptr().cast_mut(), id: c"stone-ledgestone".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stucco|render".as_ptr().cast_mut(), id: c"stucco-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"siding|cladding|clapboard|weatherboard|shingle".as_ptr().cast_mut(), id: c"siding-lap-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"gypsum|drywall|plasterboard|gyp|sheetrock|plaster".as_ptr().cast_mut(), id: c"drywall".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"insul|mineral wool|rockwool|rock wool|glass wool|glasswool|batt|eps|xps|polystyrene|foam".as_ptr().cast_mut(), id: c"insulation".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"osb|oriented strand".as_ptr().cast_mut(), id: c"osb".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"plywood|sheathing".as_ptr().cast_mut(), id: c"plywood".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"membrane|wrap|vapor|vapour|barrier|tyvek".as_ptr().cast_mut(), id: c"house-wrap".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stud|timber|wood|lumber|framing|softwood".as_ptr().cast_mut(), id: c"lumber-spf".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"cmu|concrete block|masonry|block".as_ptr().cast_mut(), id: c"block-concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"concrete|cement".as_ptr().cast_mut(), id: c"concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }];
     let mut name: [i8; 1024] = [0; 1024];
     let mut material: [i8; 1024] = [0; 1024];
     let mut role: [i8; 1024] = [0; 1024];
@@ -8166,9 +8135,9 @@ unsafe fn read_layer(s: *mut Step, layer: *mut Item, i: i32, width: f64) -> *mut
         'cycle1: while (j
             < ((size_of::<[IfcRecord3541; 13]>() / size_of::<IfcRecord3541>()) as i32))
         {
-            if has_term(&raw mut key as *mut i8, rules[j as usize].match_) {
-                mat = rules[j as usize].id;
-                use_ = rules[j as usize].role;
+            if has_term(&raw mut key as *mut i8, RULES[j as usize].match_) {
+                mat = RULES[j as usize].id;
+                use_ = RULES[j as usize].role;
                 break 'cycle1;
             }
             j += 1;
@@ -8647,13 +8616,13 @@ unsafe fn import_wall(
                         c"railing".as_ptr().cast_mut(),
                     );
                 }
-                read_design(s, e, obj, wall_design);
+                read_design(s, e, obj, WALL_DESIGN);
                 if is(
                     obj,
                     c"kind".as_ptr().cast_mut(),
                     c"deck-railing".as_ptr().cast_mut(),
                 ) {
-                    read_design(s, e, obj, deck_edge_design);
+                    read_design(s, e, obj, DECK_EDGE_DESIGN);
                 }
                 if arc {
                     let c: *mut Json = put(obj, c"curve".as_ptr().cast_mut(), node(OBJECT));
@@ -8858,7 +8827,7 @@ unsafe fn guess_room(name: *mut i8) -> *mut i8 {
         pub terms: *mut i8,
         pub id: *mut i8,
     }
-    static mut rooms: [IfcRecord3941; 13] = [
+    const ROOMS: [IfcRecord3941; 13] = [
         IfcRecord3941 {
             terms: c"bed|bdrm| br |sleep|nursery".as_ptr().cast_mut(),
             id: c"bedroom".as_ptr().cast_mut(),
@@ -8930,14 +8899,14 @@ unsafe fn guess_room(name: *mut i8) -> *mut i8 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[IfcRecord3941; 13]>() / size_of::<IfcRecord3941>()) as i32)) {
-            if (has_term(&raw mut key as *mut i8, rooms[i as usize].terms) as i32) != 0
+            if (has_term(&raw mut key as *mut i8, ROOMS[i as usize].terms) as i32) != 0
                 && !find_id(
                     get(app.lib.data, c"rooms".as_ptr().cast_mut()),
-                    rooms[i as usize].id,
+                    ROOMS[i as usize].id,
                 )
                 .is_null()
             {
-                return rooms[i as usize].id;
+                return ROOMS[i as usize].id;
             }
             i += 1;
         }
@@ -9047,7 +9016,7 @@ unsafe fn import_space(
 
 unsafe fn import_stair(s: *mut Step, p: *mut Json, e: *mut Item, l: *mut Floor) -> bool {
     let stair: *mut Json = node(OBJECT);
-    let known: bool = read_design(s, e, stair, stair_design);
+    let known: bool = read_design(s, e, stair, STAIR_DESIGN);
     let mut valid: bool = false;
     {
         let mut i: i32 = 0;
@@ -9292,7 +9261,7 @@ unsafe fn import_slab(
             },
         );
         read_id(tag, e, c"ifcPlatformGuid".as_ptr().cast_mut());
-        read_design(s, e, cfg, deck_design);
+        read_design(s, e, cfg, DECK_DESIGN);
         setnum(
             cfg,
             c"height".as_ptr().cast_mut(),
@@ -9401,11 +9370,11 @@ unsafe fn import_slab(
             c"material".as_ptr().cast_mut(),
             c"roof-shingle-charcoal".as_ptr().cast_mut(),
         );
-        read_design(s, e, obj, plane_design);
+        read_design(s, e, obj, PLANE_DESIGN);
         profile_cuts(s, g, obj, null_mut::<Json>());
     } else if foundation {
         setnum(obj, c"top".as_ptr().cast_mut(), top - (*l).elevation);
-        read_design(s, e, obj, slab_design);
+        read_design(s, e, obj, SLAB_DESIGN);
         import_finish(s, p, e, obj, c"surface".as_ptr().cast_mut());
         profile_cuts(s, g, obj, p);
     } else if deck {
@@ -9423,7 +9392,7 @@ unsafe fn import_slab(
                 })
             },
         );
-        read_design(s, e, obj, deck_design);
+        read_design(s, e, obj, DECK_DESIGN);
         import_finish(
             s,
             p,
@@ -9452,7 +9421,7 @@ unsafe fn import_slab(
             c"kind".as_ptr().cast_mut(),
             c"patio".as_ptr().cast_mut(),
         );
-        if !read_design(s, e, obj, paving_design) {
+        if !read_design(s, e, obj, PAVING_DESIGN) {
             setnum(obj, c"raise".as_ptr().cast_mut(), top - grade_height(p));
         }
     }
@@ -9567,7 +9536,7 @@ unsafe fn import_fence(s: *mut Step, p: *mut Json, e: *mut Item) -> bool {
     );
     setnum(obj, c"height".as_ptr().cast_mut(), 72.0f64);
     setnum(obj, c"postSpacing".as_ptr().cast_mut(), 96.0f64);
-    if !read_design(s, e, obj, fence_design) || count(get(obj, c"pts".as_ptr().cast_mut())) < 2 {
+    if !read_design(s, e, obj, FENCE_DESIGN) || count(get(obj, c"pts".as_ptr().cast_mut())) < 2 {
         drop(obj);
         return false;
     }
@@ -9582,14 +9551,14 @@ unsafe fn import_site(s: *mut Step, p: *mut Json) {
     if e.is_null() {
         return;
     }
-    let mut f: Frame = identity;
+    let mut f: Frame = IDENTITY;
     if !eq(arg(e, 5), c"$".as_ptr().cast_mut()) && !placement(s, &raw mut f, link_to(s, e, 5), 0) {
         return;
     }
     f.start.x -= (*s).shift.x;
     f.start.y += (*s).shift.y;
     let terrain: *mut Json = node(OBJECT);
-    if (read_design(s, e, terrain, terrain_design) as i32) != 0
+    if (read_design(s, e, terrain, TERRAIN_DESIGN) as i32) != 0
         && count(get(terrain, c"perimeter".as_ptr().cast_mut())) >= 3
     {
         put(p, c"terrain".as_ptr().cast_mut(), terrain);
@@ -9666,7 +9635,7 @@ unsafe fn import_opening(
     let mut g: Geometry = Geometry::default();
     let mut ok: bool = !opening.is_null() && (read_geometry(s, opening, &mut g) as i32) != 0;
     if !fill.is_null() && (!ok || g.n() == 0) {
-        let old: Frame = if (ok as i32) != 0 { g.f } else { identity };
+        let old: Frame = if (ok as i32) != 0 { g.f } else { IDENTITY };
         if read_geometry(s, fill, &mut g) {
             if (ok as i32) != 0
                 && g.n() == 0
@@ -9834,7 +9803,7 @@ unsafe fn import_opening(
     }
     read_id(o, e, c"ifcGuid".as_ptr().cast_mut());
     if door {
-        let mut f: Frame = identity;
+        let mut f: Frame = IDENTITY;
         placement(s, &raw mut f, link_to(s, fill, 5), 0);
         let swing: bool = dot(flat(f.y), perp(u)) < 0.0f64;
         setbool(o, c"swingRight".as_ptr().cast_mut(), swing);
@@ -9876,7 +9845,7 @@ unsafe fn import_opening(
             }
         }
     }
-    read_design(s, e, o, opening_design);
+    read_design(s, e, o, OPENING_DESIGN);
     if !opening.is_null() {
         (*opening).consumed = true;
     }
@@ -9891,16 +9860,9 @@ unsafe fn furnishing(e: *mut Item) -> bool {
     {
         return true;
     }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[ObjectClass; 70]>() / size_of::<ObjectClass>()) as i32)) {
-            if isa(e, classes[i as usize].entity) {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    CLASSES
+        .iter()
+        .any(|rule| isa(e, rule.entity.as_ptr().cast_mut()))
 }
 
 unsafe fn omit_item(s: *mut Step, e: *mut Item) {
@@ -10456,6 +10418,21 @@ pub unsafe extern "C" fn read_ifc(path: *mut u16, skipped: *mut i32) -> *mut Jso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn class_rules_keep_prefix_order_and_fallback() {
+        assert_eq!(
+            object_class(b"PLANTS/Trees", b"oak").entity,
+            c"IFCGEOGRAPHICELEMENT"
+        );
+        assert_eq!(
+            object_class(b"Outdoor", b"chair").entity,
+            object_class(b"Furniture", b"chair").entity
+        );
+        let fallback = object_class(b"Unknown", b"");
+        assert_eq!(fallback.entity, c"IFCFURNISHINGELEMENT");
+        assert!(fallback.kind.is_none());
+    }
 
     #[test]
     fn slab_bottom_can_be_reversed_and_shifted() {

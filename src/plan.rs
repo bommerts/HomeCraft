@@ -133,6 +133,134 @@ unsafe fn raw_slice_mut<'a, T>(p: *mut T, n: i32) -> &'a mut [T] {
     }
 }
 
+/// Every side of a closed ring in order, ending with the side from the last
+/// point back to the first. An empty ring has no sides.
+fn ring_sides(points: &[V]) -> impl Iterator<Item = (V, V)> + '_ {
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, &a)| (a, points[(i + 1) % points.len()]))
+}
+
+/// Mean of a ring's points, added in order with one shared scale.
+fn ring_mean(points: &[V]) -> V {
+    let scale = 1.0 / points.len() as f64;
+    points
+        .iter()
+        .fold(V::default(), |c, &p| add(c, mul(p, scale)))
+}
+
+/// First centroid of three consecutive ring points that `accept` takes. A
+/// concave ring whose mean falls outside still gets an interior anchor.
+fn ring_ear_anchor(points: &[V], mut accept: impl FnMut(V) -> bool) -> Option<V> {
+    let n = points.len();
+    (0..n)
+        .map(|i| {
+            mul(
+                add(add(points[i], points[(i + 1) % n]), points[(i + 2) % n]),
+                1.0 / 3.0,
+            )
+        })
+        .find(|&p| accept(p))
+}
+
+/// Distance a ray from `c` along `u` travels before it leaves the ring, capped
+/// at `limit`. Sides parallel to the ray are skipped.
+fn ring_ray_reach(points: &[V], c: V, u: V, limit: f64) -> f64 {
+    let mut span = limit;
+    for (a, b) in ring_sides(points) {
+        let dir = sub(b, a);
+        let det = cross(u, dir);
+        if fabs(det) < 1e-07 {
+            continue;
+        }
+        let t = cross(sub(a, c), dir) / det;
+        let w = cross(sub(a, c), u) / det;
+        if t > 0.0 && w >= 0.0 && w <= 1.0 {
+            span = fmin(span, t);
+        }
+    }
+    span
+}
+
+/// Smaller of `best` and the distance from `pos` to the nearest ring side.
+fn ring_clearance(points: &[V], pos: V, best: f64) -> f64 {
+    ring_sides(points).fold(best, |best, (a, b)| {
+        fmin(best, dist(pos, closest(pos, a, b)))
+    })
+}
+
+/// Lowest and highest projection of the points on `axis`. No points gives an
+/// inverted, infinite range.
+fn axis_extent(points: &[V], axis: V) -> (f64, f64) {
+    points
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &p| {
+            let t = dot(p, axis);
+            (fmin(lo, t), fmax(hi, t))
+        })
+}
+
+/// Scales every point toward or away from `center`, in place.
+fn scale_about(points: &mut [V], center: V, scale: f64) {
+    for p in points {
+        *p = add(center, mul(sub(*p, center), scale));
+    }
+}
+
+/// Total length of an open polyline.
+fn polyline_length(points: &[V]) -> f64 {
+    points
+        .windows(2)
+        .fold(0.0, |sum, pair| sum + dist(pair[0], pair[1]))
+}
+
+/// Most points one stroke call receives.
+const STROKE_RUN: usize = 4096;
+
+/// Splits a long polyline into runs of at most [`STROKE_RUN`] points. Each run
+/// starts on the last point of the one before, so the stroke has no gaps.
+fn stroke_runs(points: &[V]) -> impl Iterator<Item = &[V]> {
+    (0..points.len().saturating_sub(1))
+        .step_by(STROKE_RUN - 1)
+        .map(move |i| &points[i..points.len().min(i + STROKE_RUN)])
+}
+
+/// Forward-only cursor that finds stations at growing distances along an open
+/// polyline without rescanning it.
+struct PolylineWalk {
+    /// End index of the segment under the cursor.
+    j: usize,
+    /// Path length up to the start of that segment.
+    start: f64,
+}
+
+impl PolylineWalk {
+    fn new() -> Self {
+        Self { j: 1, start: 0.0 }
+    }
+
+    /// Point at path distance `wanted` and the unit direction of its segment.
+    /// A polyline with fewer than two points has no stations.
+    fn station(&mut self, points: &[V], wanted: f64) -> Option<(V, V)> {
+        if points.len() < 2 {
+            return None;
+        }
+        while self.j < points.len() - 1 {
+            let step = dist(points[self.j - 1], points[self.j]);
+            // Written as a negated less-than so a NaN step stops the walk,
+            // as the drawing loop always did.
+            if !(self.start + step < wanted) {
+                break;
+            }
+            self.start += step;
+            self.j += 1;
+        }
+        let u = unit(sub(points[self.j], points[self.j - 1]));
+        Some((add(points[self.j - 1], mul(u, wanted - self.start)), u))
+    }
+}
+
 /// Most label boxes one drawing pass records for collision tests.
 const OBSTACLE_LIMIT: i32 = 8192;
 /// Most objects one marquee pass tracks before asking for a smaller area.
@@ -1830,18 +1958,9 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
     );
     let mut edge: [V; 13] = [V::default(); 13];
     let mut roof: [V; 13] = [V::default(); 13];
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            edge[i as usize] = add(
-                center,
-                add(
-                    mul(axis, (*points.offset(i as isize)).x),
-                    mul(out, (*points.offset(i as isize)).y),
-                ),
-            );
-            i += 1;
-        }
+    // SAFETY: the caller supplies n + 1 profile points, read only here.
+    for (i, p) in raw_slice(points, n + 1).iter().enumerate() {
+        edge[i] = add(center, add(mul(axis, p.x), mul(out, p.y)));
     }
     let sign: f64 = ((if cross(axis, out) < 0.0f64 {
         (-1i32)
@@ -4595,18 +4714,15 @@ unsafe extern "C" fn draw_tread(ctx: *mut c_void, step: *mut Tread) {
                     }
                 }
                 if strcmp(mode, c"outline".as_ptr().cast_mut()) == 0 && !(*d).dc.is_null() {
-                    {
-                        let mut j: i32 = 0;
-                        while j < n {
-                            dashed(
-                                d,
-                                *q.offset(j as isize),
-                                *q.offset(((j + 1) % n) as isize),
-                                ((((119u8 as i32) | (((117u8 as u16) as i32) << 8)) as u32)
-                                    | ((110u8 as u32) << 16)),
-                            );
-                            j += 1;
-                        }
+                    // SAFETY: q holds the n ring points read just above.
+                    for (a, b) in ring_sides(raw_slice(q, n)) {
+                        dashed(
+                            d,
+                            a,
+                            b,
+                            ((((119u8 as i32) | (((117u8 as u16) as i32) << 8)) as u32)
+                                | ((110u8 as u32) << 16)),
+                        );
                     }
                 } else {
                     path(
@@ -5145,37 +5261,14 @@ unsafe fn pitch_arrow(d: *mut Draw, r: *mut Json, q: *mut V, n: i32, ink: u32, d
     {
         return;
     }
-    let mut c: V = V::default();
     let u: V = unit(pt(r, c"up".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            c = add(c, mul(*q.offset(i as isize), 1.0f64 / (n as f64)));
-            i += 1;
-        }
-    }
+    // SAFETY: the caller supplies n ring points, read only during this draw.
+    let ring = raw_slice(q, n);
+    let mut c: V = ring_mean(ring);
     if !inside(c, q, n) {
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < n {
-                {
-                    let p: V = mul(
-                        add(
-                            add(*q.offset(i as isize), *q.offset(((i + 1) % n) as isize)),
-                            *q.offset(((i + 2) % n) as isize),
-                        ),
-                        1.0f64 / 3.0f64,
-                    );
-                    if inside(p, q, n) {
-                        c = p;
-                        break 'cycle2;
-                    }
-                }
-                i += 1;
-            }
-        }
-        if !inside(c, q, n) {
-            return;
+        match ring_ear_anchor(ring, |p| inside(p, q, n)) {
+            Some(p) => c = p,
+            None => return,
         }
     }
     let pitch: f64 = num(r, c"pitch".as_ptr().cast_mut());
@@ -5211,28 +5304,7 @@ unsafe fn pitch_arrow(d: *mut Draw, r: *mut Json, q: *mut V, n: i32, ink: u32, d
     if pitch < 0.01f64 {
         return;
     }
-    let mut span: f64 = 38.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < n {
-            {
-                let dir: V = sub(*q.offset(((i + 1) % n) as isize), *q.offset(i as isize));
-                let det: f64 = cross(u, dir);
-                if fabs(det) < 1e-07f64 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let t: f64 = cross(sub(*q.offset(i as isize), c), dir) / det;
-                let w: f64 = cross(sub(*q.offset(i as isize), c), u) / det;
-                if t > 0.0f64 && w >= 0.0f64 && w <= 1.0f64 {
-                    span = fmin(span, t);
-                }
-            }
-            i += 1;
-        }
-    }
+    let span: f64 = ring_ray_reach(ring, c, u, 38.0f64);
     let font: f64 = (px_height as f64) / fmax(0.001f64, tool_zoom());
     let gap: f64 = fmax(
         7.0f64,
@@ -7161,20 +7233,19 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
     } else {
         ((((179u8 as i32) | (((171u8 as u16) as i32) << 8)) as u32) | ((149u8 as u32) << 16))
     });
-    {
-        let mut i: i32 = 0;
-        while i < n - 1 {
-            path(
-                d,
-                pts.offset(i as isize),
-                if n - i < 4096 { (n - i) } else { 4096 },
-                false,
-                ink,
-                4294967295u32,
-                if (primary as i32) != 0 { 2 } else { 1 },
-            );
-            i += 4095;
-        }
+    // SAFETY: the contour tracer supplies n points that stay put for this call.
+    let line = raw_slice(pts, n);
+    for run in stroke_runs(line) {
+        // The stroke only reads its points.
+        path(
+            d,
+            run.as_ptr().cast_mut(),
+            run.len() as i32,
+            false,
+            ink,
+            4294967295u32,
+            if (primary as i32) != 0 { 2 } else { 1 },
+        );
     }
     let show: bool = (if (primary as i32) != 0 {
         (option(t, c"labelContours".as_ptr().cast_mut(), true) as i32)
@@ -7184,14 +7255,7 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
     if (!show || (*c).count >= ((size_of::<[V; 128]>() / size_of::<V>()) as i32)) {
         return;
     }
-    let mut length0: f64 = 0.0f64;
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            length0 += dist(*pts.offset((i - 1) as isize), *pts.offset(i as isize));
-            i += 1;
-        }
-    }
+    let length0: f64 = polyline_length(line);
     let pxs: f64 = 1.0f64 / fmax(0.02f64, tool_zoom());
     let size: f64 = fmax(
         7.0f64,
@@ -7214,8 +7278,7 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
     if (z < (-1e-06f64) && (flag(t, c"highlightNegative".as_ptr().cast_mut()) as i32) != 0) {
         ink = ((((211u8 as i32) | (((47u8 as u16) as i32) << 8)) as u32) | ((47u8 as u32) << 16));
     }
-    let mut start: f64 = 0.0f64;
-    let mut j: i32 = 1;
+    let mut walk = PolylineWalk::new();
     {
         let mut k: i32 = 0;
         'cycle3: while (k < labels
@@ -7223,15 +7286,9 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
         {
             {
                 let wanted: f64 = (length0 * ((k as f64) + 0.5f64)) / (labels as f64);
-                while (j < n - 1
-                    && start + dist(*pts.offset((j - 1) as isize), *pts.offset(j as isize))
-                        < wanted)
-                {
-                    start += dist(*pts.offset((j - 1) as isize), *pts.offset(j as isize));
-                    j += 1;
-                }
-                let mut u: V = unit(sub(*pts.offset(j as isize), *pts.offset((j - 1) as isize)));
-                let mid: V = add(*pts.offset((j - 1) as isize), mul(u, wanted - start));
+                let Some((mid, mut u)) = walk.station(line, wanted) else {
+                    break 'cycle3;
+                };
                 let p: V = screen(mid);
                 if (p.x < 24.0f64
                     || p.y < 12.0f64
@@ -7414,14 +7471,9 @@ unsafe fn modifier_plan(d: *mut Draw, o: *mut Json, q: *mut V, n: i32) {
             while i < 2 {
                 {
                     let scale: f64 = if i != 0 { 0.5f64 } else { 0.66f64 };
-                    {
-                        let mut j: i32 = 0;
-                        while j < n {
-                            (*q.offset(j as isize)) =
-                                add(center, mul(sub(*q.offset(j as isize), center), scale));
-                            j += 1;
-                        }
-                    }
+                    // SAFETY: the caller owns these n points and nothing else
+                    // reads them until the borrow ends on this line.
+                    scale_about(raw_slice_mut(q, n), center, scale);
                     path(d, q, n, true, col, 4294967295u32, 1);
                 }
                 i += 1;
@@ -7836,24 +7888,8 @@ unsafe fn parcel_clearance(q: *mut V, n: i32, pos: V) -> f64 {
     if !inside(pos, q, n) {
         return -(1e+300f64 as f32) as f64;
     }
-    let mut best: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            best = fmin(
-                best,
-                dist(
-                    pos,
-                    closest(
-                        pos,
-                        *q.offset(i as isize),
-                        *q.offset(((i + 1) % n) as isize),
-                    ),
-                ),
-            );
-            i += 1;
-        }
-    }
+    // SAFETY: the caller supplies n parcel points, read only here.
+    let mut best: f64 = ring_clearance(raw_slice(q, n), pos, f64::INFINITY);
     {
         let mut i: i32 = 0;
         'cycle2: while i < app.faces.n {
@@ -7868,23 +7904,8 @@ unsafe fn parcel_clearance(q: *mut V, n: i32, pos: V) -> f64 {
                 if inside(pos, (*r).p, (*r).n) {
                     return -1i32 as f64;
                 }
-                {
-                    let mut j: i32 = 0;
-                    while j < (*r).n {
-                        best = fmin(
-                            best,
-                            dist(
-                                pos,
-                                closest(
-                                    pos,
-                                    *(*r).p.offset(j as isize),
-                                    *(*r).p.offset(((j + 1) % (*r).n) as isize),
-                                ),
-                            ),
-                        );
-                        j += 1;
-                    }
-                }
+                // SAFETY: a room owns n outline points for the life of the face table.
+                best = ring_clearance(raw_slice((*r).p, (*r).n), pos, best);
             }
             i += 1;
         }
@@ -7899,12 +7920,9 @@ unsafe fn parcel_label(q: *mut V, n: i32, area: f64, size: f64) -> V {
         return center;
     }
     let mut b: Bounds = Bounds::default();
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            include(&raw mut b, *q.offset(j as isize));
-            j += 1;
-        }
+    // SAFETY: the caller supplies n parcel points, read only here.
+    for &p in raw_slice(q, n) {
+        include(&raw mut b, p);
     }
     let step: V = mul(sub(b.hi, b.lo), 1.0f64 / 14.0f64);
     {
@@ -9204,21 +9222,14 @@ unsafe fn ceiling_guides(d: *mut Draw) {
 }
 
 unsafe fn draw_ceiling_slope(d: *mut Draw, q: *mut V, pitch: f64, c: u32) {
-    segment(d, *q.offset(0isize), *q.offset(1isize), c, 2);
-    {
-        let mut j: i32 = 1;
-        while j < 4 {
-            dashed(
-                d,
-                *q.offset(j as isize),
-                *q.offset(((j + 1) % 4) as isize),
-                c,
-            );
-            j += 1;
-        }
+    // SAFETY: the caller supplies the four corners of the sloped area.
+    let quad = raw_slice(q, 4);
+    segment(d, quad[0], quad[1], c, 2);
+    for (a, b) in ring_sides(quad).skip(1) {
+        dashed(d, a, b, c);
     }
-    let span: f64 = dist(*q.offset(0isize), *q.offset(1isize));
-    let depth: f64 = dist(*q.offset(0isize), *q.offset(3isize));
+    let span: f64 = dist(quad[0], quad[1]);
+    let depth: f64 = dist(quad[0], quad[3]);
     if span < 12.0f64 || depth < 12.0f64 {
         return;
     }
@@ -12369,18 +12380,8 @@ unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
         return;
     }
     let axis: V = perp(dir);
-    let mut lo: f64 = f64::INFINITY;
-    let mut hi: f64 = -(1e+300f64 as f32) as f64;
-    {
-        let mut k: i32 = 0;
-        while k < 4 {
-            {
-                lo = fmin(lo, dot(*q.offset(k as isize), axis));
-                hi = fmax(hi, dot(*q.offset(k as isize), axis));
-            }
-            k += 1;
-        }
-    }
+    // SAFETY: a wall layer outline always has four corners.
+    let (mut lo, mut hi) = axis_extent(raw_slice(q, 4), axis);
     if !app.printing && app.width > 0 && app.height > 0 {
         let mid: V = world(v((app.width as f64) * 0.5f64, (app.height as f64) * 0.5f64));
         let extent: f64 =
@@ -12465,12 +12466,9 @@ unsafe extern "C" fn draw_layer_strip(
         c"solid".as_ptr().cast_mut(),
     ) {
         let mut polygon: [tagPOINT; 4] = [tagPOINT::default(); 4];
-        {
-            let mut k: i32 = 0;
-            while k < 4 {
-                polygon[k as usize] = pixel(*q.offset(k as isize));
-                k += 1;
-            }
+        // SAFETY: a wall layer outline always has four corners.
+        for (slot, &corner) in polygon.iter_mut().zip(raw_slice(q, 4)) {
+            *slot = pixel(corner);
         }
         let brush: *mut c_void = CreateSolidBrush(display_color(
             d,
@@ -12536,18 +12534,16 @@ unsafe fn region_linework(d: *mut Draw, w: *mut Json, r: *mut Json, ink: u32) {
         }) as f64)
             * (num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 1.0f64 / tool_zoom()),
     );
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            segment(
-                d,
-                add(along(w, (*spans.offset(j as isize)).lo), shift),
-                add(along(w, (*spans.offset(j as isize)).hi), shift),
-                ink,
-                3,
-            );
-            j += 1;
-        }
+    // SAFETY: region_spans returns n spans in a buffer this function owns
+    // until the free below.
+    for span in raw_slice(spans, n) {
+        segment(
+            d,
+            add(along(w, span.lo), shift),
+            add(along(w, span.hi), shift),
+            ink,
+            3,
+        );
     }
     free(spans as *mut c_void);
 }
@@ -14411,12 +14407,9 @@ unsafe fn preview_wall_band(d: *mut Draw, band: *mut V, n: i32) {
     if (n < 3 || n > ((size_of::<[tagPOINT; 722]>() / size_of::<tagPOINT>()) as i32)) {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            pixels[i as usize] = pixel(*band.offset(i as isize));
-            i += 1;
-        }
+    // SAFETY: the caller supplies n band points; n fits the table, checked above.
+    for (slot, &p) in pixels.iter_mut().zip(raw_slice(band, n)) {
+        *slot = pixel(p);
     }
     let mut filled: bool = false;
     let mask: *mut c_void = CreatePolygonRgn(&raw mut pixels as *mut tagPOINT, n, 1);
@@ -17362,5 +17355,123 @@ mod outline_tests {
         assert_eq!(rows, [(0., 6., 0.), (0., 2., 2.), (4., 6., 2.)]);
         assert_eq!(budget, 0);
         assert!(!hatch_lines(&q, 0., 1., 1., &mut budget, |_, _| panic!()));
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::*;
+
+    fn xy(p: V) -> (f64, f64) {
+        (p.x, p.y)
+    }
+
+    fn square(size: f64) -> Vec<V> {
+        vec![v(0., 0.), v(size, 0.), v(size, size), v(0., size)]
+    }
+
+    #[test]
+    fn ring_sides_close_the_ring_and_tolerate_empty_input() {
+        let sides: Vec<_> = ring_sides(&[v(0., 0.), v(1., 0.), v(1., 1.)])
+            .map(|(a, b)| (xy(a), xy(b)))
+            .collect();
+        assert_eq!(
+            sides,
+            [
+                ((0., 0.), (1., 0.)),
+                ((1., 0.), (1., 1.)),
+                ((1., 1.), (0., 0.))
+            ]
+        );
+        assert_eq!(ring_sides(&[]).count(), 0);
+        assert_eq!(ring_sides(&square(2.)).skip(1).count(), 3);
+    }
+
+    #[test]
+    fn mean_and_ear_anchor_find_an_interior_point() {
+        assert_eq!(xy(ring_mean(&square(4.))), (2., 2.));
+        let ring = [v(0., 0.), v(6., 0.), v(6., 3.), v(0., 3.)];
+        let mut asked = 0;
+        let found = ring_ear_anchor(&ring, |p| {
+            asked += 1;
+            p.x < 3.
+        });
+        // Ears 0 and 1 lean right; ear 2 wraps to the first point and leans left.
+        assert_eq!(asked, 3);
+        let found = found.unwrap();
+        assert!((found.x - 2.).abs() < 1e-12 && (found.y - 2.).abs() < 1e-12);
+        assert!(ring_ear_anchor(&ring, |_| false).is_none());
+        assert!(ring_ear_anchor(&[], |_| true).is_none());
+    }
+
+    #[test]
+    fn ray_reach_stops_at_the_ring_or_the_limit() {
+        let ring = square(20.);
+        assert_eq!(ring_ray_reach(&ring, v(10., 10.), v(1., 0.), 38.), 10.);
+        assert_eq!(ring_ray_reach(&ring, v(4., 10.), v(0., -1.), 38.), 10.);
+        assert_eq!(
+            ring_ray_reach(&square(200.), v(100., 100.), v(1., 0.), 38.),
+            38.
+        );
+        assert_eq!(ring_ray_reach(&[], v(0., 0.), v(1., 0.), 38.), 38.);
+    }
+
+    #[test]
+    fn clearance_keeps_the_nearest_side_or_the_running_best() {
+        let ring = square(10.);
+        assert_eq!(ring_clearance(&ring, v(3., 5.), f64::INFINITY), 3.);
+        assert_eq!(ring_clearance(&ring, v(3., 5.), 1.), 1.);
+        assert_eq!(ring_clearance(&[], v(3., 5.), 7.), 7.);
+    }
+
+    #[test]
+    fn extent_and_scale_work_on_plain_slices() {
+        let mut ring = square(4.);
+        assert_eq!(axis_extent(&ring, v(0., 1.)), (0., 4.));
+        assert_eq!(axis_extent(&ring, v(-1., 0.)), (-4., 0.));
+        assert_eq!(
+            axis_extent(&[], v(1., 0.)),
+            (f64::INFINITY, f64::NEG_INFINITY)
+        );
+        scale_about(&mut ring, v(2., 2.), 0.5);
+        assert_eq!(
+            ring.iter().map(|&p| xy(p)).collect::<Vec<_>>(),
+            [(1., 1.), (3., 1.), (3., 3.), (1., 3.)]
+        );
+        scale_about(&mut [], v(2., 2.), 0.5);
+    }
+
+    #[test]
+    fn stroke_runs_overlap_by_one_point_and_cover_the_line() {
+        let line = |n: usize| (0..n).map(|i| v(i as f64, 0.)).collect::<Vec<_>>();
+        let lens = |n: usize| stroke_runs(&line(n)).map(|r| r.len()).collect::<Vec<_>>();
+        assert_eq!(lens(0), []);
+        assert_eq!(lens(1), []);
+        assert_eq!(lens(2), [2]);
+        assert_eq!(lens(4096), [4096]);
+        assert_eq!(lens(4097), [4096, 2]);
+        assert_eq!(lens(8191), [4096, 4096]);
+        assert_eq!(lens(8192), [4096, 4096, 2]);
+        let long = line(8192);
+        let runs: Vec<_> = stroke_runs(&long).collect();
+        assert_eq!(runs[0][4095].x, runs[1][0].x);
+        assert_eq!(runs[2][1].x, 8191.);
+    }
+
+    #[test]
+    fn walk_places_stations_in_order_along_the_polyline() {
+        let line = [v(0., 0.), v(10., 0.), v(10., 10.)];
+        assert_eq!(polyline_length(&line), 20.);
+        assert_eq!(polyline_length(&line[..1]), 0.);
+        let mut walk = PolylineWalk::new();
+        let (p, u) = walk.station(&line, 5.).unwrap();
+        assert_eq!((xy(p), xy(u)), ((5., 0.), (1., 0.)));
+        let (p, u) = walk.station(&line, 15.).unwrap();
+        assert_eq!((xy(p), xy(u)), ((10., 5.), (0., 1.)));
+        // Past the end the last segment is extended, never indexed past.
+        let (p, _) = walk.station(&line, 25.).unwrap();
+        assert_eq!(xy(p), (10., 15.));
+        assert!(PolylineWalk::new().station(&line[..1], 1.).is_none());
+        assert!(PolylineWalk::new().station(&[], 1.).is_none());
     }
 }

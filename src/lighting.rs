@@ -2710,22 +2710,6 @@ struct LightEdit {
     pub maximum: i32,
     pub layout: DialogLayout,
 }
-unsafe extern "C" fn light_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut LightRow = a as *mut LightRow;
-    let y: *mut LightRow = b as *mut LightRow;
-    if (*x).level != (*y).level {
-        return (*x).level - (*y).level;
-    }
-    let mut r: i32 = _stricmp((*x).room, (*y).room);
-    if r == 0 {
-        r = _stricmp((*x).name, (*y).name);
-    }
-    return if r != 0 {
-        r
-    } else {
-        strcmp(id((*x).o), id((*y).o))
-    };
-}
 
 // Back up just the editable fields. Rendering can use the live values without a second plan.
 
@@ -2828,12 +2812,15 @@ unsafe fn start_lights(e: *mut LightEdit) {
         }
     }
     if (*e).n > 1 {
-        qsort(
-            (*e).rows as *mut c_void,
-            (*e).n as usize,
-            size_of::<LightRow>(),
-            light_order as *mut c_void,
-        );
+        // SAFETY: the editor owns n initialized rows, with live labels and objects.
+        let rows = std::slice::from_raw_parts_mut((*e).rows, (*e).n as usize);
+        crt_sort(rows, |a, b| {
+            a.level
+                .cmp(&b.level)
+                .then_with(|| _stricmp(a.room, b.room).cmp(&0))
+                .then_with(|| _stricmp(a.name, b.name).cmp(&0))
+                .then_with(|| PlanRef::from_raw(a.o).id().cmp(PlanRef::from_raw(b.o).id()))
+        });
     }
 }
 

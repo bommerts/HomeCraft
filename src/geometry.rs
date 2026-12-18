@@ -83,82 +83,115 @@ fn order(a: f64, b: f64) -> Ordering {
     (a + 0.0).total_cmp(&(b + 0.0))
 }
 
+/// The probe order of the Windows CRT `bsearch`, which decides the match among
+/// equal keys. `compare` orders the key against an item. Returns its index.
+pub(crate) fn crt_search<T>(items: &[T], compare: impl Fn(&T) -> Ordering) -> Option<usize> {
+    let mut lo = 0;
+    let mut num = items.len();
+    while num != 0 {
+        let half = num / 2;
+        if half == 0 {
+            return compare(&items[lo]).is_eq().then_some(lo);
+        }
+        let below = if num & 1 != 0 { half } else { half - 1 };
+        let mid = lo + below;
+        match compare(&items[mid]) {
+            Ordering::Equal => return Some(mid),
+            Ordering::Less => num = below,
+            Ordering::Greater => {
+                lo = mid + 1;
+                num = half;
+            }
+        }
+    }
+    None
+}
+
 /// The order of equal elements decides which branch wins at a through junction,
 /// and is visible in saved wall regions. Follow the Windows CRT `qsort` exactly
 /// so existing plans keep their joints. Indices stay in bounds even when a
 /// comparison is inconsistent.
 pub(crate) fn crt_sort<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
-    if items.len() < 2 {
-        return;
-    }
-    let above = |items: &[T], a: usize, b: usize| compare(&items[a], &items[b]).is_gt();
-    let same = |items: &[T], a: usize, b: usize| compare(&items[a], &items[b]).is_eq();
-    let mut ranges = vec![items];
-    while let Some(items) = ranges.pop() {
-        if items.len() <= 8 {
-            for hi in (1..items.len()).rev() {
-                let mut max = 0;
-                for i in 1..=hi {
-                    if above(items, i, max) {
-                        max = i;
+    // Sorting only the smaller half recursively bounds stack use to log2(n).
+    // This also keeps the many short sorts off the heap.
+    fn sort<T>(mut items: &mut [T], compare: &impl Fn(&T, &T) -> Ordering) {
+        let above = |items: &[T], a: usize, b: usize| compare(&items[a], &items[b]).is_gt();
+        let same = |items: &[T], a: usize, b: usize| compare(&items[a], &items[b]).is_eq();
+        while items.len() >= 2 {
+            if items.len() <= 8 {
+                for hi in (1..items.len()).rev() {
+                    let mut max = 0;
+                    for i in 1..=hi {
+                        if above(items, i, max) {
+                            max = i;
+                        }
+                    }
+                    items.swap(max, hi);
+                }
+                return;
+            }
+            let hi = items.len() - 1;
+            let mut mid = items.len() / 2;
+            for (a, b) in [(0, mid), (0, hi), (mid, hi)] {
+                if above(items, a, b) {
+                    items.swap(a, b);
+                }
+            }
+            let mut left = 0;
+            let mut right = hi;
+            loop {
+                if mid > left {
+                    left += 1;
+                    while left < mid && !above(items, left, mid) {
+                        left += 1;
                     }
                 }
-                items.swap(max, hi);
-            }
-            continue;
-        }
-        let hi = items.len() - 1;
-        let mut mid = items.len() / 2;
-        for (a, b) in [(0, mid), (0, hi), (mid, hi)] {
-            if above(items, a, b) {
-                items.swap(a, b);
-            }
-        }
-        let mut left = 0;
-        let mut right = hi;
-        loop {
-            if mid > left {
-                left += 1;
-                while left < mid && !above(items, left, mid) {
+                if mid <= left {
                     left += 1;
+                    while left <= hi && !above(items, left, mid) {
+                        left += 1;
+                    }
+                }
+                right -= 1;
+                while right > mid && above(items, right, mid) {
+                    right -= 1;
+                }
+                if right < left {
+                    break;
+                }
+                items.swap(left, right);
+                if mid == right {
+                    mid = left;
                 }
             }
-            if mid <= left {
-                left += 1;
-                while left <= hi && !above(items, left, mid) {
-                    left += 1;
+            // Elements equal to the pivot are already in place.
+            right += 1;
+            if mid < right {
+                right -= 1;
+                while right > mid && same(items, right, mid) {
+                    right -= 1;
                 }
             }
-            right -= 1;
-            while right > mid && above(items, right, mid) {
+            if mid >= right {
                 right -= 1;
+                while right > 0 && same(items, right, mid) {
+                    right -= 1;
+                }
             }
-            if right < left {
-                break;
+            let (low, high) = items.split_at_mut(left);
+            let low = &mut low[..=right];
+            let (short, long) = if low.len() < high.len() {
+                (low, high)
+            } else {
+                (high, low)
+            };
+            if short.len() > 1 {
+                sort(short, compare);
             }
-            items.swap(left, right);
-            if mid == right {
-                mid = left;
-            }
+            items = long;
         }
-        // Elements equal to the pivot are already in place.
-        right += 1;
-        if mid < right {
-            right -= 1;
-            while right > mid && same(items, right, mid) {
-                right -= 1;
-            }
-        }
-        if mid >= right {
-            right -= 1;
-            while right > 0 && same(items, right, mid) {
-                right -= 1;
-            }
-        }
-        let (low, high) = items.split_at_mut(left);
-        ranges.push(&mut low[..=right]);
-        ranges.push(high);
     }
+    sort(items, &compare);
 }
 
 /// Each side of a closed ring, starting with the first two points.

@@ -1278,82 +1278,53 @@ struct WallSpan {
     pub lo: f64,
     pub hi: f64,
 }
-unsafe extern "C" fn by_start(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut WallSpan)).lo - (*(b as *mut WallSpan)).lo;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+fn covers_span(list: &mut [WallSpan], len: f64) -> bool {
+    crt_sort(list, |a, b| compare_measure(a.lo, b.lo));
+    let mut reach: f64 = 0.;
+    for part in list {
+        if part.lo > reach + 0.5 {
+            break;
+        }
+        reach = reach.max(part.hi);
+    }
+    reach >= len - 0.5
+}
+
+fn covered_by_walls(walls: PlanRef<'_>, level: &std::ffi::CStr, a: V, b: V, divider: bool) -> bool {
+    let len = dist(a, b);
+    if len < 1. || walls.count() == 0 {
+        return false;
+    }
+    let dir = unit(sub(b, a));
+    let mut spans = Vec::new();
+    for wall in walls.children() {
+        if !wall.is(c"levelId", level) || (!divider && wall.is(c"kind", c"divider")) {
+            continue;
+        }
+        let x = sub(wall.point(c"a"), a);
+        let y = sub(wall.point(c"b"), a);
+        if cross(x, dir).abs() >= 0.5 || cross(y, dir).abs() >= 0.5 {
+            continue;
+        }
+        let (u, v) = (dot(x, dir), dot(y, dir));
+        let lo = u.min(v).max(0.);
+        let hi = u.max(v).min(len);
+        if hi - lo >= 1. {
+            spans.push(WallSpan { lo, hi });
+        }
+    }
+    covers_span(&mut spans, len)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_covered(a: V, b: V, divider: bool) -> bool {
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let len: f64 = dist(a, b);
-    if len < 1.0f64 || count(walls) == 0 {
-        return false;
-    }
-    let dir: V = unit(sub(b, a));
-    let list: *mut WallSpan = (resize(
-        null_mut::<c_void>(),
-        ((count(walls) as usize) * size_of::<WallSpan>()),
-    ) as *mut WallSpan);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !here(w)
-                    || (!divider
-                        && (is(
-                            w,
-                            c"kind".as_ptr().cast_mut(),
-                            c"divider".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: V = sub(pt(w, c"a".as_ptr().cast_mut()), a);
-                let y: V = sub(pt(w, c"b".as_ptr().cast_mut()), a);
-                if fabs(cross(x, dir)) >= 0.5f64 || fabs(cross(y, dir)) >= 0.5f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let u: f64 = dot(x, dir);
-                let v0: f64 = dot(y, dir);
-                let lo: f64 = fmax(0.0f64, fmin(u, v0));
-                let hi: f64 = fmin(len, fmax(u, v0));
-                if hi - lo >= 1.0f64 {
-                    (*list.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = WallSpan { lo: lo, hi: hi };
-                }
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        list as *mut c_void,
-        n as usize,
-        size_of::<WallSpan>(),
-        by_start as *mut c_void,
-    );
-    let mut reach: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while (i < n && (*list.offset(i as isize)).lo <= reach + 0.5f64) {
-            reach = fmax(reach, (*list.offset(i as isize)).hi);
-            i += 1;
-        }
-    }
-    free(list as *mut c_void);
-    return reach >= len - 0.5f64;
+    covered_by_walls(
+        PlanRef::from_raw(plan()).field(c"walls"),
+        std::ffi::CStr::from_ptr(level_id()),
+        a,
+        b,
+        divider,
+    )
 }
 
 #[no_mangle]
@@ -5986,4 +5957,16 @@ pub unsafe extern "C" fn wall_click(p: V) -> bool {
         return true;
     }
     return false;
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    #[test]
+    fn coverage_preserves_half_inch_tolerance() {
+        let mut spans = [WallSpan { lo: 6.5, hi: 9.5 }, WallSpan { lo: 0.5, hi: 6.0 }];
+        assert!(covers_span(&mut spans, 10.0));
+        spans[1].lo += 0.001;
+        assert!(!covers_span(&mut spans, 10.0));
+    }
 }

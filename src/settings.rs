@@ -2080,23 +2080,6 @@ unsafe fn device_selection(d: *mut DeviceTable) {
     InvalidateRect(GetDlgItem((*d).h, 15), null_mut::<tagRECT>(), 0);
 }
 
-unsafe extern "C" fn order_devices(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Json = *(a as *mut *mut Json);
-    let y: *mut Json = *(b as *mut *mut Json);
-    let c: i32 = _stricmp(
-        text(x, c"category".as_ptr().cast_mut()),
-        text(y, c"category".as_ptr().cast_mut()),
-    );
-    return if c != 0 {
-        c
-    } else {
-        _stricmp(
-            text(x, c"name".as_ptr().cast_mut()),
-            text(y, c"name".as_ptr().cast_mut()),
-        )
-    };
-}
-
 unsafe fn device_fill(d: *mut DeviceTable, mut focus: i32) {
     let grid: *mut c_void = (*d).grid;
     (*d).busy = true;
@@ -2145,12 +2128,13 @@ unsafe fn device_fill(d: *mut DeviceTable, mut focus: i32) {
             }
         }
         if (*d).n > 1 {
-            qsort(
-                (*d).rows as *mut c_void,
-                (*d).n as usize,
-                size_of::<*mut Json>(),
-                order_devices as *mut c_void,
-            );
+            // SAFETY: the picker owns n initialized pointers until the next refresh.
+            let items = std::slice::from_raw_parts_mut((*d).rows, (*d).n as usize);
+            crt_sort(items, |&x, &y| {
+                let (a, b) = (PlanRef::from_raw(x), PlanRef::from_raw(y));
+                compare_names(a.text(c"category"), b.text(c"category"))
+                    .then_with(|| compare_names(a.text(c"name"), b.text(c"name")))
+            });
         }
     } else {
         let slots: *mut Json = property(app.lib.data, c"electrical.slots".as_ptr().cast_mut());

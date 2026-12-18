@@ -2358,21 +2358,42 @@ pub unsafe extern "C" fn along(w: *mut Json, s: f64) -> V {
     PlanRef::from_raw(w).along(s)
 }
 
+/// Keep the existing sort order for ties, signed zero and unordered values.
+pub(crate) fn compare_measure(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+/// Windows case comparison used by the original schedules and pickers.
+pub(crate) fn compare_names(a: &std::ffi::CStr, b: &std::ffi::CStr) -> std::cmp::Ordering {
+    // SAFETY: both strings are terminated and the CRT only reads them.
+    unsafe { _stricmp(a.as_ptr().cast_mut(), b.as_ptr().cast_mut()) }.cmp(&0)
+}
+
 impl PlanEdit<'_> {
-    /// Reorder a schedule without exposing its backing array to the caller.
+    /// Reorder a schedule or keyed report without exposing its child slots.
     pub(crate) fn sort_rows(
         &mut self,
         compare: impl Fn(PlanRef<'_>, PlanRef<'_>) -> std::cmp::Ordering,
     ) {
+        self.sort_rows_from(0, compare);
+    }
+
+    /// Sort just the new rows when a schedule is built one floor at a time.
+    pub(crate) fn sort_rows_from(
+        &mut self,
+        start: i32,
+        compare: impl Fn(PlanRef<'_>, PlanRef<'_>) -> std::cmp::Ordering,
+    ) {
+        let start = start.max(0);
         let count = self.view().count();
-        if self.view().kind() != ARRAY || count < 2 {
+        if !matches!(self.view().kind(), ARRAY | OBJECT) || count < 2 || start >= count {
             return;
         }
         // SAFETY: the exclusive edit keeps the array live. Each comparison
         // borrows two children only until the sorter resumes moving slots.
         unsafe {
             let slots = std::slice::from_raw_parts_mut((*self.as_mut_ptr()).child, count as usize);
-            crt_sort(slots, |&a, &b| {
+            crt_sort(&mut slots[start as usize..], |&a, &b| {
                 compare(PlanRef::from_raw(a), PlanRef::from_raw(b))
             });
         }

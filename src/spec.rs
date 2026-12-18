@@ -323,16 +323,36 @@ unsafe fn matching(ui: *mut Inspector, m: *mut Json) -> *mut Setting {
     return null_mut::<Setting>();
 }
 
-unsafe fn option_id(item: *mut Json) -> *mut i8 {
-    return if (*item).kind == STRING {
-        str(item)
+fn choice_key(item: PlanRef<'_>) -> &std::ffi::CStr {
+    if item.kind() == STRING {
+        item.as_text()
     } else {
-        id(item)
-    };
+        item.id()
+    }
 }
 
-unsafe extern "C" fn compare_option(a: *mut c_void, b: *mut c_void) -> i32 {
-    return strcmp(*(a as *mut *mut i8), *(b as *mut *mut i8));
+fn intersect_choices(mut items: PlanEdit<'_>, other: PlanRef<'_>) -> bool {
+    let n = other.count().min(4096);
+    if n <= 0 {
+        return false;
+    }
+    let list = items.view();
+    let prefix = list
+        .children()
+        .zip(other.children().take(n as usize))
+        .take_while(|(left, right)| left.id() == choice_key(*right))
+        .count();
+    if prefix < list.count() as usize {
+        let mut keys: Vec<_> = other.children().take(n as usize).map(choice_key).collect();
+        keys.sort_unstable();
+        let keep: Vec<_> = list
+            .children()
+            .enumerate()
+            .map(|(i, o)| i < prefix || keys.binary_search(&o.id()).is_ok())
+            .collect();
+        items.retain_slots(&keep);
+    }
+    items.view().count() > 0
 }
 
 unsafe fn common_choices(items: *mut Json, field0: *mut Setting) -> bool {
@@ -346,65 +366,9 @@ unsafe fn common_choices(items: *mut Json, field0: *mut Setting) -> bool {
     } else {
         (*field0).items
     };
-    let n: i32 = if count(other) < 4096 {
-        count(other)
-    } else {
-        4096
-    };
-    let mut i: i32 = 0;
-    while i < count(items) && i < n && strcmp(id(at(items, i)), option_id(at(other, i))) == 0 {
-        i += 1;
-    }
-    if i < count(items) {
-        if n == 0 {
-            drop(owned);
-            return false;
-        }
-        let keys: *mut *mut i8 =
-            (resize(null_mut::<c_void>(), ((n as usize) * size_of::<*mut i8>())) as *mut *mut i8);
-        {
-            let mut j: i32 = 0;
-            while j < n {
-                (*keys.offset(j as isize)) = option_id(at(other, j));
-                j += 1;
-            }
-        }
-        qsort(
-            keys as *mut c_void,
-            n as usize,
-            size_of::<*mut i8>(),
-            compare_option as *mut c_void,
-        );
-        let mut kept: i32 = i;
-        while i < count(items) {
-            {
-                let choice: *mut Json = at(items, i);
-                let mut key: *mut i8 = id(choice);
-                if !bsearch(
-                    &raw mut key as *mut c_void,
-                    keys as *mut c_void,
-                    n as usize,
-                    size_of::<*mut i8>(),
-                    compare_option as *mut c_void,
-                )
-                .is_null()
-                {
-                    (*(*items).child.offset({
-                        let old = kept;
-                        kept += 1;
-                        old
-                    } as isize)) = choice;
-                } else {
-                    drop(choice);
-                }
-            }
-            i += 1;
-        }
-        (*items).n = kept;
-        free(keys as *mut c_void);
-    }
+    let result = intersect_choices(PlanEdit::from_raw(items), PlanRef::from_raw(other));
     drop(owned);
-    return count(items) > 0;
+    result
 }
 
 unsafe fn intersect(m: *mut Json, ui: *mut Inspector) -> bool {

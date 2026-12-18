@@ -1,288 +1,199 @@
 use crate::*;
+fn search_label(action: PlanRef<'_>) -> &std::ffi::CStr {
+    for key in [c"search", c"toolbar"] {
+        let name = action.text(key);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    action.text(c"label")
+}
+
 unsafe fn search_name(a: *mut Json) -> *mut i8 {
-    return if (*text(a, c"search".as_ptr().cast_mut()) as i32) != 0 {
-        text(a, c"search".as_ptr().cast_mut())
-    } else {
-        (if (*text(a, c"toolbar".as_ptr().cast_mut()) as i32) != 0 {
-            text(a, c"toolbar".as_ptr().cast_mut())
-        } else {
-            text(a, c"label".as_ptr().cast_mut())
-        })
-    };
+    search_label(PlanRef::from_raw(a)).as_ptr().cast_mut()
 }
 
-unsafe fn substring(line: *mut u16, word: *mut u16) -> bool {
-    return (*line as i32) != 0 && FindStringOrdinal(4194304u32, line, -1i32, word, -1i32, 1) >= 0;
+fn search_space(c: u16) -> bool {
+    // SAFETY: the runtime classifies a single UTF-16 code unit by value.
+    (unsafe { iswctype(c, 8) != 0 })
+        || matches!(
+            c,
+            160 | 5760 | 8192..=8202 | 8232 | 8233 | 8239 | 8287 | 12288 | 65279
+        )
 }
 
-fn word_char(c: u16) -> bool {
-    return (((c as i32) >= (48u16 as i32) && (c as i32) <= (57u16 as i32))
-        || ((c as i32) >= (65u16 as i32) && (c as i32) <= (90u16 as i32))
-        || ((c as i32) >= (97u16 as i32) && (c as i32) <= (122u16 as i32))
-        || (c as i32) == (176u16 as i32));
+fn search_text<const N: usize>(source: &std::ffi::CStr, buf: &mut [u16; N]) -> usize {
+    // SAFETY: wide respects the buffer length and reads a terminated string.
+    unsafe { wide(buf.as_mut_ptr(), N as i32, source.as_ptr().cast_mut()) };
+    buf.iter().position(|&c| c == 0).unwrap_or(N)
 }
 
-unsafe fn word_prefix(line: *mut u16, word: *mut u16) -> bool {
-    let n: usize = wcslen(word);
-    {
-        let mut s: *mut u16 = line;
-        while (*s) != 0 {
-            while (*s as i32) != 0 && !word_char(*s) {
-                s = s.add(1);
-            }
-            let first: *mut u16 = s;
-            while word_char(*s) {
-                s = s.add(1);
-            }
-            if (s.offset_from(first) as usize) >= n && _wcsnicmp(first, word, n) == 0 {
-                return true;
-            }
+fn compare_units(a: &[u16], b: &[u16]) -> std::cmp::Ordering {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return a.len().cmp(&b.len());
+    }
+    // SAFETY: both slices contain at least n code units. The bounded
+    // comparison reads at most n and does not modify either string.
+    let order = unsafe { _wcsnicmp(a.as_ptr().cast_mut(), b.as_ptr().cast_mut(), n) };
+    order.cmp(&0).then_with(|| a.len().cmp(&b.len()))
+}
+
+fn substring(line: &[u16], word: &[u16]) -> bool {
+    if word.is_empty() || line.len() < word.len() {
+        return false;
+    }
+    // SAFETY: both arguments are nonempty and passed with explicit lengths.
+    unsafe {
+        FindStringOrdinal(
+            4194304,
+            line.as_ptr().cast_mut(),
+            line.len() as i32,
+            word.as_ptr().cast_mut(),
+            word.len() as i32,
+            1,
+        ) >= 0
+    }
+}
+
+fn starts(line: &[u16], word: &[u16]) -> bool {
+    line.get(..word.len())
+        .is_some_and(|s| compare_units(s, word).is_eq())
+}
+
+fn word_prefix(line: &[u16], word: &[u16]) -> bool {
+    line.split(|&c| !matches!(c,48..=57|65..=90|97..=122|176))
+        .any(|part| starts(part, word))
+}
+
+struct ToolQuery<'a> {
+    line: &'a [u16],
+    words: Vec<&'a [u16]>,
+}
+
+impl<'a> ToolQuery<'a> {
+    fn parse(line: &'a [u16]) -> Option<Self> {
+        let first = line.iter().position(|&c| !search_space(c))?;
+        let last = line.iter().rposition(|&c| !search_space(c))?;
+        let line = &line[first..=last];
+        if line.len() >= 256 {
+            return None;
         }
+        let words = line
+            .split(|&c| search_space(c))
+            .filter(|w| !w.is_empty())
+            .collect();
+        Some(Self { line, words })
     }
-    return false;
-}
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Match {
-    pub action: *mut Json,
-    pub score: i32,
-    pub sequence: i32,
-    pub name: [u16; 512],
-}
-unsafe fn rank_tool(
-    a: *mut Json,
-    name: *mut u16,
-    query: *mut u16,
-    words: *mut *mut u16,
-    n: i32,
-) -> i32 {
-    if (*text(a, c"search".as_ptr().cast_mut())) == 0 {
-        return 0;
-    }
-    wide(name, 512, search_name(a));
-    let mut score: i32 = 0;
-    if _wcsicmp(name, query) == 0 {
-        score = 100;
-    } else if _wcsnicmp(name, query, wcslen(query)) == 0 {
-        score = 80;
-    } else {
-        let mut prefix: bool = true;
+    fn rank(&self, a: PlanRef<'_>, name: &[u16]) -> i32 {
+        let mut score = if compare_units(name, self.line).is_eq() {
+            100
+        } else if starts(name, self.line) {
+            80
+        } else if self.words.iter().all(|w| word_prefix(name, w)) {
+            60
+        } else if substring(name, self.line) {
+            40
+        } else {
+            let mut path = [0; 512];
+            let mut hint = [0; 1536];
+            let plen = search_text(a.text(c"path"), &mut path);
+            let hlen = search_text(a.text(c"hint"), &mut hint);
+            if !self.words.iter().all(|w| {
+                substring(name, w) || substring(&path[..plen], w) || substring(&hint[..hlen], w)
+            }) {
+                return 0;
+            }
+            20
+        };
+        if a.is(c"category", c"tool") {
+            score += 2;
+        }
+        if a.flag(c"family")
+            && a.text(c"path")
+                .to_bytes()
+                .windows(3)
+                .any(|w| w == "›".as_bytes())
         {
-            let mut j: i32 = 0;
-            'cycle1: while j < n {
-                if !word_prefix(name, *words.offset(j as isize)) {
-                    prefix = false;
-                    break 'cycle1;
-                }
-                j += 1;
-            }
+            score += 1;
         }
-        if prefix {
-            score = 60;
-        } else if substring(name, query) {
-            score = 40;
-        } else {
-            let mut path: [u16; 512] = [0; 512];
-            let mut hint: [u16; 1536] = [0; 1536];
-            wide(
-                &raw mut path as *mut u16,
-                ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                text(a, c"path".as_ptr().cast_mut()),
-            );
-            wide(
-                &raw mut hint as *mut u16,
-                ((size_of::<[u16; 1536]>() / size_of::<u16>()) as i32),
-                text(a, c"hint".as_ptr().cast_mut()),
-            );
-            {
-                let mut j: i32 = 0;
-                while j < n {
-                    if !substring(name, *words.offset(j as isize))
-                        && !substring(&raw mut path as *mut u16, *words.offset(j as isize))
-                        && !substring(&raw mut hint as *mut u16, *words.offset(j as isize))
-                    {
-                        return 0;
-                    }
-                    j += 1;
-                }
-            }
-            score = 20;
-        }
+        score
     }
-    if is(
-        a,
-        c"category".as_ptr().cast_mut(),
-        c"tool".as_ptr().cast_mut(),
-    ) {
-        score += 2;
-    }
-    if (flag(a, c"family".as_ptr().cast_mut()) as i32) != 0
-        && !strstr(
-            text(a, c"path".as_ptr().cast_mut()),
-            c"\xe2\x80\xba".as_ptr().cast_mut(),
-        )
-        .is_null()
-    {
-        score += 1;
-    }
-    return score;
 }
 
-unsafe extern "C" fn compare_matches(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Match = a as *mut Match;
-    let y: *mut Match = b as *mut Match;
-    if (*x).score != (*y).score {
-        return (*y).score - (*x).score;
-    }
-    let len: i32 = (wcslen(&raw mut (*x).name as *mut u16) as i32)
-        - (wcslen(&raw mut (*y).name as *mut u16) as i32);
-    let order: i32 = if len != 0 {
-        len
-    } else {
-        _wcsicmp(
-            &raw mut (*x).name as *mut u16,
-            &raw mut (*y).name as *mut u16,
-        )
-    };
-    return if order != 0 {
-        order
-    } else {
-        ((*x).sequence - (*y).sequence)
-    };
+struct ToolMatch<'a> {
+    sequence: i32,
+    score: i32,
+    name: Vec<u16>,
+    label: &'a std::ffi::CStr,
 }
 
-unsafe fn search_space(c: u16) -> bool {
-    return (iswctype(c, 8u16) != 0
-        || (c as i32) == 160
-        || (c as i32) == 5760
-        || ((c as i32) >= 8192 && (c as i32) <= 8202)
-        || (c as i32) == 8232
-        || (c as i32) == 8233
-        || (c as i32) == 8239
-        || (c as i32) == 8287
-        || (c as i32) == 12288
-        || (c as i32) == 65279);
+fn matching_actions(
+    query: ToolQuery<'_>,
+    actions: PlanRef<'_>,
+    limit: usize,
+    enabled: impl Fn(&std::ffi::CStr) -> bool,
+) -> Vec<i32> {
+    let mut ranked = Vec::new();
+    let mut name = [0; 512];
+    for (i, a) in actions.children().enumerate() {
+        let label = a.text(c"search");
+        if label.is_empty() {
+            continue;
+        }
+        let n = search_text(label, &mut name);
+        let score = query.rank(a, &name[..n]);
+        if score > 0 && enabled(a.id()) {
+            ranked.push(ToolMatch {
+                sequence: i as i32,
+                score,
+                name: name[..n].to_vec(),
+                label,
+            });
+        }
+    }
+    ranked.sort_unstable_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| compare_units(&a.name, &b.name))
+            .then_with(|| a.sequence.cmp(&b.sequence))
+    });
+    let mut chosen: Vec<ToolMatch<'_>> = Vec::new();
+    for item in ranked {
+        if chosen.len() == limit {
+            break;
+        }
+        if !chosen
+            .iter()
+            .any(|prior| compare_names(prior.label, item.label).is_eq())
+        {
+            chosen.push(item);
+        }
+    }
+    chosen.into_iter().map(|m| m.sequence).collect()
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn tool_matches(mut query: *mut u16, out: *mut *mut Json, limit: i32) -> i32 {
+pub unsafe extern "C" fn tool_matches(query: *mut u16, out: *mut *mut Json, limit: i32) -> i32 {
     if query.is_null() || out.is_null() || limit <= 0 {
         return 0;
     }
-    while search_space(*query) {
-        query = query.add(1);
-    }
-    let mut len: usize = wcslen(query);
-    while len != 0 && (search_space(*query.offset((len - 1usize) as isize)) as i32) != 0 {
-        len -= 1;
-    }
-    if len == 0 || len >= 256usize {
+    // SAFETY: the toolbar supplies a live, terminated UTF-16 query.
+    let line = std::slice::from_raw_parts(query, wcslen(query));
+    let Some(search) = ToolQuery::parse(line) else {
         return 0;
+    };
+    let actions = get(app.lib.data, c"actions".as_ptr().cast_mut());
+    let results = matching_actions(search, PlanRef::from_raw(actions), limit as usize, |id| {
+        command_id(id.as_ptr().cast_mut()) != 0
+    });
+    // SAFETY: at most limit pointers are written into the caller's output.
+    for (i, &index) in results.iter().enumerate() {
+        out.add(i).write(at(actions, index));
     }
-    let mut line: [u16; 256] = [0; 256];
-    let mut tokens: [u16; 256] = [0; 256];
-    let mut words: [*mut u16; 128] = [null_mut::<u16>(); 128];
-    let mut context: *mut u16 = null_mut::<u16>();
-    wmemcpy(&raw mut line as *mut u16, query, len);
-    line[len as usize] = 0u16;
-    wcscpy(&raw mut tokens as *mut u16, &raw mut line as *mut u16);
-    {
-        let mut i: usize = 0usize;
-        while i < len {
-            if search_space(tokens[i as usize]) {
-                tokens[i as usize] = 32u16;
-            }
-            i += 1;
-        }
-    }
-    let mut n: i32 = 0;
-    {
-        let mut w: *mut u16 = wcstok_s(
-            &raw mut tokens as *mut u16,
-            wide_ptr!(" \r\n\t"),
-            &raw mut context,
-        );
-        while (!w.is_null() && n < ((size_of::<[*mut u16; 128]>() / size_of::<*mut u16>()) as i32))
-        {
-            words[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = w;
-            w = wcstok_s(null_mut::<u16>(), wide_ptr!(" \r\n\t"), &raw mut context);
-        }
-    }
-    if n == 0 {
-        return 0;
-    }
-    let actions: *mut Json = get(app.lib.data, c"actions".as_ptr().cast_mut());
-    let ranked: *mut Match = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Match>() * ((count(actions) + 1) as usize)),
-    ) as *mut Match);
-    let mut matches: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(actions) {
-            {
-                let a: *mut Json = at(actions, i);
-                let m: *mut Match = ranked.offset(matches as isize);
-                (*m).action = a;
-                (*m).sequence = i;
-                (*m).score = rank_tool(
-                    a,
-                    &raw mut (*m).name as *mut u16,
-                    &raw mut line as *mut u16,
-                    &raw mut words as *mut *mut u16,
-                    n,
-                );
-                if (*m).score > 0 && command_id(id(a)) != 0 {
-                    matches += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        ranked as *mut c_void,
-        matches as usize,
-        size_of::<Match>(),
-        compare_matches as *mut c_void,
-    );
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < matches && used < limit {
-            {
-                let mut seen: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle7: while j < used {
-                        if _stricmp(
-                            search_name(*out.offset(j as isize)),
-                            search_name((*ranked.offset(i as isize)).action),
-                        ) == 0
-                        {
-                            seen = true;
-                            break 'cycle7;
-                        }
-                        j += 1;
-                    }
-                }
-                if !seen {
-                    (*out.offset({
-                        let old = used;
-                        used += 1;
-                        old
-                    } as isize)) = (*ranked.offset(i as isize)).action;
-                }
-            }
-            i += 1;
-        }
-    }
-    free(ranked as *mut c_void);
-    return used;
+    results.len() as i32
 }
 
 unsafe fn toolbars() -> *mut Json {
@@ -3217,4 +3128,45 @@ pub unsafe extern "C" fn tools_arrange(mut width: i32) -> i32 {
     bars.busy = false;
     tools_refresh();
     return bars.height;
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    #[test]
+    fn unicode_spaces_and_max_length() {
+        let text: Vec<_> = "\t wall\u{2003}clock\u{a0}".encode_utf16().collect();
+        let query = ToolQuery::parse(&text).unwrap();
+        assert_eq!(query.words.len(), 2);
+        assert!(ToolQuery::parse(&[32; 10]).is_none());
+        assert!(ToolQuery::parse(&[65; 255]).is_some());
+        assert!(ToolQuery::parse(&[65; 256]).is_none());
+    }
+    #[test]
+    fn rank_exact_prefix_and_hint_and_remove_duplicates() {
+        let src = br#"[
+            {"search":"Light","id":"l","hint":"wall"},
+            {"search":"Wall tool","id":"a"},
+            {"search":"Wall","id":"b"},
+            {"search":"WALL","id":"c"},
+            {"search":"Build Wall","id":"d"},
+            {"search":"Drywall","id":"e"}
+        ]"#;
+        // SAFETY: all borrowed names belong to this private test array.
+        unsafe {
+            let tree = parse(src.as_ptr().cast_mut().cast(), src.len());
+            let text: Vec<_> = " wall ".encode_utf16().collect();
+            let matched = |n| {
+                matching_actions(
+                    ToolQuery::parse(&text).unwrap(),
+                    PlanRef::from_raw(tree),
+                    n,
+                    |_| true,
+                )
+            };
+            assert_eq!(matched(10), [2, 1, 4, 5, 0]);
+            assert_eq!(matched(2), [2, 1]);
+            crate::drop(tree);
+        }
+    }
 }

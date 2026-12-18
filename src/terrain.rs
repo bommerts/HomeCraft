@@ -529,7 +529,7 @@ unsafe fn path_points(o: *mut Json, closed: bool) -> Vec<V> {
 // These walk a path of `n` points through a lookup, so plan nodes can be
 // measured in place and the solver can use slices.
 
-fn path_length(n: usize, closed: bool, point_at: impl Fn(usize) -> V) -> f64 {
+pub(crate) fn path_length(n: usize, closed: bool, point_at: impl Fn(usize) -> V) -> f64 {
     let mut s = 0.0;
     for i in 1..n + usize::from(closed) {
         s += dist(point_at(i - 1), point_at(i % n));
@@ -538,7 +538,7 @@ fn path_length(n: usize, closed: bool, point_at: impl Fn(usize) -> V) -> f64 {
 }
 
 /// The point at distance `s` and the direction of travel there.
-fn path_at(n: usize, closed: bool, mut s: f64, point_at: impl Fn(usize) -> V) -> (V, V) {
+pub(crate) fn path_at(n: usize, closed: bool, mut s: f64, point_at: impl Fn(usize) -> V) -> (V, V) {
     let end = n + usize::from(closed);
     for i in 1..end {
         let a = point_at(i - 1);

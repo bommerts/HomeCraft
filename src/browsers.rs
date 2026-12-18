@@ -4915,18 +4915,6 @@ unsafe fn panel_floor_scope() -> bool {
     );
 }
 
-unsafe extern "C" fn category_cost_order(lhs: *mut c_void, rhs: *mut c_void) -> i32 {
-    let a: *mut Json = *(lhs as *mut *mut Json);
-    let b: *mut Json = *(rhs as *mut *mut Json);
-    let x: f64 = num(a, c"subtotal".as_ptr().cast_mut());
-    let y: f64 = num(b, c"subtotal".as_ptr().cast_mut());
-    return if x > y {
-        (-1i32)
-    } else {
-        (if x < y { 1 } else { _stricmp(id(a), id(b)) })
-    };
-}
-
 unsafe fn cost_area(floor_only: bool) -> f64 {
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     let mut area: f64 = 0.0f64;
@@ -5013,12 +5001,10 @@ unsafe fn category_rows(b: *mut Browser, report: *mut Json) {
         }
     }
     if count(cats) > 1 {
-        qsort(
-            (*cats).child as *mut c_void,
-            count(cats) as usize,
-            size_of::<*mut Json>(),
-            category_cost_order as *mut c_void,
-        );
+        PlanEdit::from_raw(cats).sort_rows(|x, y| {
+            compare_measure(y.num(c"subtotal"), x.num(c"subtotal"))
+                .then_with(|| compare_names(x.id(), y.id()))
+        });
     }
     let max_cost: f64 = fmax(1.0f64, num(at(cats, 0), c"subtotal".as_ptr().cast_mut()));
     let folder: *mut Json = if count(cats) != 0 {
@@ -6390,37 +6376,38 @@ unsafe fn catalog_go(b: *mut Browser, delta: i32) {
     catalog_results(b);
 }
 
-unsafe extern "C" fn catalog_order(left: *mut c_void, right: *mut c_void) -> i32 {
-    let a: *mut Json = *(left as *mut *mut Json);
-    let b: *mut Json = *(right as *mut *mut Json);
-    let mut x: [u16; 1024] = [0; 1024];
-    let mut y: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut x as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        text(a, c"label".as_ptr().cast_mut()),
-    );
-    wide(
-        &raw mut y as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        text(b, c"label".as_ptr().cast_mut()),
-    );
-    let n: i32 = CompareStringEx(
-        null_mut::<u16>(),
-        1u32,
-        &raw mut x as *mut u16,
-        -1i32,
-        &raw mut y as *mut u16,
-        -1i32,
-        null_mut::<_nlsversioninfo>(),
-        null_mut::<c_void>(),
-        0i64,
-    );
-    return if n == 2 || n == 0 {
-        strcmp(id(a), id(b))
-    } else {
-        (n - 2)
+fn catalog_order(a: PlanRef<'_>, b: PlanRef<'_>) -> std::cmp::Ordering {
+    let mut x = [0u16; 1024];
+    let mut y = [0u16; 1024];
+    // SAFETY: wide writes at most the supplied capacity, ending with zero.
+    // CompareStringEx borrows the two completed labels for this call.
+    let n = unsafe {
+        wide(
+            x.as_mut_ptr(),
+            x.len() as i32,
+            a.text(c"label").as_ptr().cast_mut(),
+        );
+        wide(
+            y.as_mut_ptr(),
+            y.len() as i32,
+            b.text(c"label").as_ptr().cast_mut(),
+        );
+        CompareStringEx(
+            null_mut(),
+            1,
+            x.as_mut_ptr(),
+            -1,
+            y.as_mut_ptr(),
+            -1,
+            null_mut(),
+            null_mut(),
+            0,
+        )
     };
+    match n {
+        0 | 2 => a.id().cmp(b.id()),
+        _ => n.cmp(&2),
+    }
 }
 
 unsafe fn catalog_collect(b: *mut Browser) {
@@ -6522,12 +6509,7 @@ unsafe fn catalog_collect(b: *mut Browser) {
         }
     }
     if count((*c).items) > 1 {
-        qsort(
-            (*(*c).items).child as *mut c_void,
-            count((*c).items) as usize,
-            size_of::<*mut Json>(),
-            catalog_order as *mut c_void,
-        );
+        PlanEdit::from_raw((*c).items).sort_rows(catalog_order);
     }
     {
         let mut i: i32 = 0;

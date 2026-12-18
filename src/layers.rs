@@ -1884,23 +1884,6 @@ unsafe fn deletable(group: *mut i8, o: *mut Json, scope: i32, keep: *mut Json) -
     return key;
 }
 
-unsafe extern "C" fn by_layer_name(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Json = *(x as *mut *mut Json);
-    let b: *mut Json = *(y as *mut *mut Json);
-    let n: i32 = _stricmp(
-        text(a, c"group".as_ptr().cast_mut()),
-        text(b, c"group".as_ptr().cast_mut()),
-    );
-    return if n != 0 {
-        n
-    } else {
-        _stricmp(
-            text(a, c"name".as_ptr().cast_mut()),
-            text(b, c"name".as_ptr().cast_mut()),
-        )
-    };
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn delete_categories(scope: i32) -> *mut Json {
     let rows: *mut Json = node(ARRAY);
@@ -1970,12 +1953,10 @@ pub unsafe extern "C" fn delete_categories(scope: i32) -> *mut Json {
         }
     }
     if count(rows) > 1 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            by_layer_name as *mut c_void,
-        );
+        PlanEdit::from_raw(rows).sort_rows(|x, y| {
+            compare_names(x.text(c"group"), y.text(c"group"))
+                .then_with(|| compare_names(x.text(c"name"), y.text(c"name")))
+        });
     }
     drop(keep);
     return rows;
@@ -2707,35 +2688,20 @@ unsafe fn layer_columns(list: *mut c_void, p: *mut LayerPanel) {
     }
 }
 
-unsafe extern "C" fn layer_compare(ctx: *mut c_void, a: *mut c_void, b: *mut c_void) -> i32 {
-    let p: *mut LayerPanel = ctx as *mut LayerPanel;
-    let x: *mut Json = *(a as *mut *mut Json);
-    let y: *mut Json = *(b as *mut *mut Json);
-    let k: i32 = (*p).key;
-    let key: *mut i8 = LAYER_FIELDS[k as usize].key;
-    let mut delta: f64 = 0.0;
-    if k == LC_USED || k == LC_PLAN || k == LC_LOCK || k == LC_3D {
-        delta = number(y, key, -1i32 as f64) - number(x, key, -1i32 as f64);
-    } else if k == LC_WEIGHT || k == LC_TEXT {
-        delta = number(x, key, 1000000000.0f64) - number(y, key, 1000000000.0f64);
-    } else {
-        delta = _stricmp(text(x, key), text(y, key)) as f64;
-    }
-    if delta == 0.0 {
-        delta = _stricmp(
-            text(x, c"name".as_ptr().cast_mut()),
-            text(y, c"name".as_ptr().cast_mut()),
-        ) as f64;
-    }
-    return ((if ((*p).reverse as i32) != 0 {
-        (-1i32)
-    } else {
-        1
-    }) * (if delta < 0.0f64 {
-        (-1i32)
-    } else {
-        (if delta > 0.0f64 { 1 } else { 0 })
-    }));
+fn layer_compare(
+    k: i32,
+    key: &std::ffi::CStr,
+    x: PlanRef<'_>,
+    y: PlanRef<'_>,
+) -> std::cmp::Ordering {
+    let primary = match k {
+        LC_USED | LC_PLAN | LC_LOCK | LC_3D => {
+            compare_measure(y.number(key, -1.), x.number(key, -1.))
+        }
+        LC_WEIGHT | LC_TEXT => compare_measure(x.number(key, 1e9), y.number(key, 1e9)),
+        _ => compare_names(x.text(key), y.text(key)),
+    };
+    primary.then_with(|| compare_names(x.text(c"name"), y.text(c"name")))
 }
 
 unsafe fn layer_selection(h: *mut c_void, p: *mut LayerPanel) -> *mut Json {
@@ -2983,13 +2949,19 @@ unsafe fn layer_grid_data(h: *mut c_void, p: *mut LayerPanel, query: *mut u16) {
     drop(created);
     drop(stats);
     if count((*p).rows) > 1 {
-        qsort_s(
-            (*(*p).rows).child as *mut c_void,
-            count((*p).rows) as usize,
-            size_of::<*mut Json>(),
-            layer_compare as *mut c_void,
-            p as *mut c_void,
-        );
+        let k = (*p).key;
+        let reverse = (*p).reverse;
+        if let Some(field) = LAYER_FIELDS.get(k as usize) {
+            let key = std::ffi::CStr::from_ptr(field.key);
+            PlanEdit::from_raw((*p).rows).sort_rows(|x, y| {
+                let order = layer_compare(k, key, x, y);
+                if reverse {
+                    order.reverse()
+                } else {
+                    order
+                }
+            });
+        }
     }
 }
 

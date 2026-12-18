@@ -1,4 +1,12 @@
+//! Imported CAD drawings: placing, repairing, layer mapping and drawing them.
+//!
+//! Plan data is read and edited through `PlanRef` and `PlanEdit`. Raw pointers
+//! remain at the exported entry points, the visitor callback and the dialogs.
+use crate::dxf::name_order;
+use crate::scene::parse_color;
 use crate::*;
+use std::collections::HashSet;
+use std::ffi::{CStr, CString};
 
 /// Build the AutoCAD Color Index palette: ten fixed colors, 240 hue ramps and
 /// six greys. Computed at compile time, so lookups need no lazy setup.
@@ -131,6 +139,11 @@ pub extern "C" fn cad_paper_color(c: u32, fill: bool, mono: bool) -> u32 {
     ((round(r * k) as u32) << 16) | ((round(g * k) as u32) << 8) | (round(b * k) as u32)
 }
 
+/// The shared drawing data an imported object refers to.
+fn source_data<'a>(p: PlanRef<'a>, o: PlanRef<'_>) -> PlanRef<'a> {
+    p.field(c"cadData").field(o.text(c"src"))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn cad_source_data(p: *mut Json, o: *mut Json) -> *mut Json {
     return get(
@@ -152,51 +165,58 @@ fn imported_point(imp: PlanRef<'_>, mut local: V) -> V {
     );
 }
 
+/// The corners of a placed drawing, starting at its origin. None without data.
+fn outline(p: PlanRef<'_>, o: PlanRef<'_>) -> Option<[V; 4]> {
+    let d = source_data(p, o);
+    if d.is_null() {
+        return None;
+    }
+    let size = v(d.num(c"w"), d.num(c"h"));
+    Some([
+        o.xy(),
+        imported_point(o, v(size.x, 0.0)),
+        imported_point(o, size),
+        imported_point(o, v(0.0, size.y)),
+    ])
+}
+
+/// # Safety
+/// `p` and `o` must be null or live trees, and `q` must have room for four points.
 #[no_mangle]
 pub unsafe extern "C" fn import_outline(p: *mut Json, o: *mut Json, q: *mut V) -> bool {
-    let d: *mut Json = cad_source_data(p, o);
-    if d.is_null() {
-        return false;
+    // SAFETY: the views end before the result is written, and the caller provides
+    // room for four points.
+    unsafe {
+        let Some(corners) = outline(PlanRef::from_raw(p), PlanRef::from_raw(o)) else {
+            return false;
+        };
+        q.cast::<[V; 4]>().write(corners);
     }
-    let size: V = v(
-        num(d, c"w".as_ptr().cast_mut()),
-        num(d, c"h".as_ptr().cast_mut()),
-    );
-    (*q.offset(0isize)) = xy(o);
-    (*q.offset(1isize)) = imported_point(PlanRef::from_raw(o), v(size.x, 0.0f64));
-    (*q.offset(2isize)) = imported_point(PlanRef::from_raw(o), size);
-    (*q.offset(3isize)) = imported_point(PlanRef::from_raw(o), v(0.0f64, size.y));
-    return true;
+    true
 }
 
+/// # Safety
+/// `p` and `o` must be null or live trees that do not change during the call.
 #[no_mangle]
 pub unsafe extern "C" fn imported_bounds(p: *mut Json, o: *mut Json) -> Bounds {
-    let mut b: Bounds = Bounds::default();
-    let mut q: [V; 4] = [V::default(); 4];
-    if import_outline(p, o, &raw mut q as *mut V) {
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                include(&raw mut b, q[i as usize]);
-                i += 1;
-            }
-        }
+    let mut b = Bounds::default();
+    // SAFETY: both trees stay unchanged while they are read.
+    let corners = unsafe { outline(PlanRef::from_raw(p), PlanRef::from_raw(o)) };
+    for corner in corners.into_iter().flatten() {
+        grow(&mut b, corner);
     }
-    return b;
+    b
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn resize_import(
-    o: *mut Json,
+/// Turn or scale a placed drawing whose corners are at `q`.
+fn resize_placed(
+    o: &mut PlanEdit<'_>,
+    q: [V; 4],
     grip: i32,
     start: V,
     dest: V,
     shift: bool,
 ) -> bool {
-    let mut q: [V; 4] = [V::default(); 4];
-    if !import_outline(plan(), o, &raw mut q as *mut V) {
-        return false;
-    }
     if grip == GRIP_ROTATE {
         let center: V = mul(add(q[0], q[2]), 0.5f64);
         let a: V = sub(start, center);
@@ -204,19 +224,17 @@ pub unsafe extern "C" fn resize_import(
         if length(a) < 1e-08f64 || length(b) < 1e-08f64 {
             return false;
         }
-        let initial: f64 = num(o, c"rotation".as_ptr().cast_mut());
+        let initial: f64 = o.view().num(c"rotation");
         let mut angle: f64 = initial + atan2(cross(a, b), dot(a, b));
         if !shift {
             angle = (floor((angle * 12.0f64) / 3.141592653589793f64 + 0.5f64)
                 * 3.141592653589793f64)
                 / 12.0f64;
         }
-        setxy(o, add(center, rotate(sub(q[0], center), angle - initial)));
-        setnum(
-            o,
-            c"rotation".as_ptr().cast_mut(),
-            remainder(angle, 2.0f64 * 3.141592653589793f64),
-        );
+        o.set_xy(add(center, rotate(sub(q[0], center), angle - initial)));
+        // SAFETY: this CRT function only computes a value from its arguments.
+        let angle = unsafe { remainder(angle, 2.0f64 * 3.141592653589793f64) };
+        o.set_number(c"rotation", angle);
         return true;
     }
     if grip == GRIP_EDGE {
@@ -225,204 +243,179 @@ pub unsafe extern "C" fn resize_import(
             return false;
         }
         let ratio: f64 = dot(sub(dest, q[0]), axis) / dot(axis, axis);
-        setnum(
-            o,
-            c"scale".as_ptr().cast_mut(),
-            clamp(
-                num(o, c"scale".as_ptr().cast_mut()) * ratio,
-                0.0001f64,
-                100000.0f64,
-            ),
-        );
+        let scale = o.view().num(c"scale") * ratio;
+        o.set_number(c"scale", clamp(scale, 0.0001f64, 100000.0f64));
         return true;
     }
-    return false;
+    false
 }
 
-unsafe fn upgrade_colors(data: *mut Json) {
-    if num(data, c"v".as_ptr().cast_mut()) >= 2.0f64 {
+/// # Safety
+/// `o` must be null or a live, editable import.
+#[no_mangle]
+pub unsafe extern "C" fn resize_import(
+    o: *mut Json,
+    grip: i32,
+    start: V,
+    dest: V,
+    shift: bool,
+) -> bool {
+    // SAFETY: the views end with the statement, before the edit starts, and
+    // nothing else uses the import during the edit.
+    unsafe {
+        let Some(q) = outline(PlanRef::from_raw(plan()), PlanRef::from_raw(o)) else {
+            return false;
+        };
+        resize_placed(&mut PlanEdit::from_raw(o), q, grip, start, dest, shift)
+    }
+}
+
+/// Older files stored white ink for dark paper. Change it to the usual near-black
+/// once, and mark the data as upgraded.
+fn upgrade_colors(data: &mut PlanEdit<'_>) {
+    if data.view().num(c"v") >= 2.0 {
         return;
     }
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let items: *mut Json = get(
-                    data,
-                    if k != 0 {
-                        c"shapes".as_ptr().cast_mut()
-                    } else {
-                        c"layers".as_ptr().cast_mut()
-                    },
-                );
-                let field: *mut i8 = if k != 0 {
-                    c"c".as_ptr().cast_mut()
-                } else {
-                    c"color".as_ptr().cast_mut()
-                };
-                {
-                    let mut i: i32 = 0;
-                    while i < count(items) {
-                        {
-                            let o: *mut Json = at(items, i);
-                            if (k == 0 && (*text(o, field)) == 0)
-                                || _stricmp(text(o, field), c"#ffffff".as_ptr().cast_mut()) == 0
-                            {
-                                setstr(o, field, c"#1f1f1f".as_ptr().cast_mut());
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+    for (list, field, blank) in [(c"layers", c"color", true), (c"shapes", c"c", false)] {
+        let mut items = data.field(list);
+        for i in 0..items.view().count() {
+            let color = items.view().at(i).text(field).to_bytes();
+            if (blank && color.is_empty()) || color.eq_ignore_ascii_case(b"#ffffff") {
+                items.at(i).set_text(field, c"#1f1f1f");
             }
-            k += 1;
         }
     }
-    setnum(data, c"v".as_ptr().cast_mut(), 2.0f64);
+    data.set_number(c"v", 2.0);
 }
 
+/// The rest of terminated text after `prefix`.
+fn after<'a>(s: &'a CStr, prefix: &[u8]) -> Option<&'a CStr> {
+    CStr::from_bytes_with_nul(s.to_bytes_with_nul().strip_prefix(prefix)?).ok()
+}
+
+/// The given name, or a default for an unnamed drawing.
+fn drawing_name(name: &CStr) -> &CStr {
+    if name.is_empty() {
+        c"Drawing"
+    } else {
+        name
+    }
+}
+
+/// Whether the import at `index` still has a drawing to show.
+fn usable_import(p: PlanRef<'_>, index: i32, valid_level: bool, loading: bool) -> bool {
+    let o = p.field(c"cadImports").at(index);
+    let d = source_data(p, o);
+    d.kind() == OBJECT
+        && d.field(c"shapes").kind() == ARRAY
+        && d.field(c"layers").kind() == ARRAY
+        && !o.text(c"src").is_empty()
+        && (valid_level || loading)
+}
+
+/// Drop mappings to nothing or to a deleted user layer.
+fn prune_layer_map(p: &mut PlanEdit<'_>, index: i32) {
+    let map = p.view().field(c"cadImports").at(index).field(c"layerMap");
+    if map.is_null() {
+        return;
+    }
+    if map.kind() == OBJECT {
+        for j in (0..map.count()).rev() {
+            let view = p.view();
+            let map = view.field(c"cadImports").at(index).field(c"layerMap");
+            let target = map.at(j).as_text();
+            let deleted = after(target, b"user:")
+                .is_some_and(|id| view.field(c"userLayers").find_id(id).is_null());
+            if target.is_empty() || deleted {
+                let mut items = p.field(c"cadImports");
+                items.at(index).field(c"layerMap").remove(j);
+            }
+        }
+    }
+    let map = p.view().field(c"cadImports").at(index).field(c"layerMap");
+    if map.count() == 0 || map.kind() != OBJECT {
+        p.field(c"cadImports").at(index).unset(c"layerMap");
+    }
+}
+
+/// Repair imports after a load or edit, and release drawing data no longer used.
+fn repair_imports(p: &mut PlanEdit<'_>, loading: bool) {
+    let view = p.view();
+    if view.field(c"cadImports").is_null() && view.field(c"cadData").is_null() {
+        return;
+    }
+    let levels = view.field(c"levels");
+    let floor = levels.children().find(|l| l.is(c"kind", c"floor"));
+    let base = floor.unwrap_or(levels.at(0)).id().to_owned();
+    let mut used: HashSet<CString> = HashSet::new();
+    for i in (0..view.field(c"cadImports").count()).rev() {
+        let view = p.view();
+        let o = view.field(c"cadImports").at(i);
+        let level = view.field(c"levels").find_id(o.text(c"levelId"));
+        let valid_level = !level.is_null();
+        if !usable_import(view, i, valid_level, loading) {
+            p.field(c"cadImports").remove(i);
+            continue;
+        }
+        let src = o.text(c"src").to_owned();
+        let name = drawing_name(source_data(view, o).text(c"name")).to_owned();
+        if !used.contains(&src) {
+            if loading {
+                upgrade_colors(&mut p.field(c"cadData").field(&src));
+            }
+            used.insert(src);
+        }
+        let mut items = p.field(c"cadImports");
+        let mut o = items.at(i);
+        if o.view().id().is_empty() {
+            // SAFETY: this edit has exclusive use of the import, and the call only
+            // sets its ID.
+            unsafe { assign_entity_id(o.as_mut_ptr(), c"cadImports".as_ptr().cast_mut()) };
+        }
+        if !valid_level {
+            o.set_text(c"levelId", &base);
+        }
+        if o.view().text(c"name").is_empty() {
+            o.set_text(c"name", &name);
+        }
+        let scale = o.view().num(c"scale");
+        if scale <= 0.0 || scale > 100000.0 {
+            o.set_number(c"scale", 1.0);
+        }
+        for key in [c"x", c"y", c"rotation"] {
+            if o.view().field(key).kind() != NUMBER || fabs(o.view().num(key)) > 1e10 {
+                o.set_number(key, 0.0);
+            }
+        }
+        prune_layer_map(p, i);
+    }
+    let mut files = p.field(c"cadData");
+    if files.view().kind() == OBJECT {
+        for j in (0..files.view().count()).rev() {
+            if !files
+                .view()
+                .at(j)
+                .key()
+                .is_some_and(|key| used.contains(key))
+            {
+                files.remove(j);
+            }
+        }
+    }
+    if files.view().kind() != OBJECT || files.view().count() == 0 {
+        p.unset(c"cadData");
+    }
+    if p.view().field(c"cadImports").count() == 0 {
+        p.unset(c"cadImports");
+    }
+}
+
+/// # Safety
+/// `p` must be null or a live, editable plan that nothing else is using.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_imports(p: *mut Json, loading: bool) {
-    let items: *mut Json = get(p, c"cadImports".as_ptr().cast_mut());
-    let files: *mut Json = get(p, c"cadData".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if items.is_null() && files.is_null() {
-        return;
-    }
-    let mut base: *mut Json = at(levels, 0);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            if is(
-                at(levels, i),
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ) {
-                base = at(levels, i);
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-    let used: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = count(items) - 1;
-        'cycle2: while i >= 0 {
-            {
-                let o: *mut Json = at(items, i);
-                let d: *mut Json = cad_source_data(p, o);
-                let shapes: *mut Json = get(d, c"shapes".as_ptr().cast_mut());
-                let layers: *mut Json = get(d, c"layers".as_ptr().cast_mut());
-                let valid_level: bool = (find_id(levels, text(o, c"levelId".as_ptr().cast_mut()))
-                    != (null_mut::<c_void>() as *mut Json));
-                if d.is_null()
-                    || (*d).kind != OBJECT
-                    || shapes.is_null()
-                    || (*shapes).kind != ARRAY
-                    || layers.is_null()
-                    || (*layers).kind != ARRAY
-                    || (*text(o, c"src".as_ptr().cast_mut())) == 0
-                    || (!valid_level && !loading)
-                {
-                    remove_at(items, i);
-                    {
-                        i -= 1;
-                        continue 'cycle2;
-                    }
-                }
-                if get(used, text(o, c"src".as_ptr().cast_mut())).is_null() {
-                    if loading {
-                        upgrade_colors(d);
-                    }
-                    setbool(used, text(o, c"src".as_ptr().cast_mut()), true);
-                }
-                if (*id(o)) == 0 {
-                    assign_entity_id(o, c"cadImports".as_ptr().cast_mut());
-                }
-                if !valid_level {
-                    setstr(o, c"levelId".as_ptr().cast_mut(), id(base));
-                }
-                if (*text(o, c"name".as_ptr().cast_mut())) == 0 {
-                    setstr(
-                        o,
-                        c"name".as_ptr().cast_mut(),
-                        if (*text(d, c"name".as_ptr().cast_mut()) as i32) != 0 {
-                            text(d, c"name".as_ptr().cast_mut())
-                        } else {
-                            c"Drawing".as_ptr().cast_mut()
-                        },
-                    );
-                }
-                if num(o, c"scale".as_ptr().cast_mut()) <= 0.0f64
-                    || num(o, c"scale".as_ptr().cast_mut()) > 100000.0f64
-                {
-                    setnum(o, c"scale".as_ptr().cast_mut(), 1.0f64);
-                }
-                let mut keys: [*mut i8; 3] = [
-                    c"x".as_ptr().cast_mut(),
-                    c"y".as_ptr().cast_mut(),
-                    c"rotation".as_ptr().cast_mut(),
-                ];
-                {
-                    let mut k: i32 = 0;
-                    while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        {
-                            let field: *mut Json = get(o, keys[k as usize]);
-                            if field.is_null()
-                                || (*field).kind != NUMBER
-                                || fabs((*field).number) > 10000000000.0f64
-                            {
-                                setnum(o, keys[k as usize], 0.0f64);
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                let map: *mut Json = get(o, c"layerMap".as_ptr().cast_mut());
-                if !map.is_null() && (*map).kind == OBJECT {
-                    {
-                        let mut j: i32 = count(map) - 1;
-                        while j >= 0 {
-                            if (*str(at(map, j))) == 0
-                                || (strncmp(str(at(map, j)), c"user:".as_ptr().cast_mut(), 5usize)
-                                    == 0
-                                    && find_id(
-                                        get(p, c"userLayers".as_ptr().cast_mut()),
-                                        str(at(map, j)).offset(5isize),
-                                    )
-                                    .is_null())
-                            {
-                                remove_at(map, j);
-                            }
-                            j -= 1;
-                        }
-                    }
-                }
-                if !map.is_null() && (count(map) == 0 || (*map).kind != OBJECT) {
-                    unset(o, c"layerMap".as_ptr().cast_mut());
-                }
-            }
-            i -= 1;
-        }
-    }
-    if !files.is_null() && (*files).kind == OBJECT {
-        {
-            let mut j: i32 = count(files) - 1;
-            while j >= 0 {
-                if get(used, (*at(files, j)).key).is_null() {
-                    remove_at(files, j);
-                }
-                j -= 1;
-            }
-        }
-    }
-    if files.is_null() || (*files).kind != OBJECT || count(files) == 0 {
-        unset(p, c"cadData".as_ptr().cast_mut());
-    }
-    if count(items) == 0 {
-        unset(p, c"cadImports".as_ptr().cast_mut());
-    }
-    drop(used);
+    // SAFETY: the caller provides exclusive use of the plan.
+    repair_imports(&mut unsafe { PlanEdit::from_raw(p) }, loading);
 }
 
 #[no_mangle]
@@ -477,100 +470,88 @@ pub unsafe extern "C" fn place_import(
     return o;
 }
 
+fn layer_hidden(o: PlanRef<'_>, name: &CStr) -> bool {
+    o.field(c"hidden").children().any(|h| h.as_text() == name)
+}
+
+/// # Safety
+/// `o` must be null or a live tree, and `name` must be terminated text.
 #[no_mangle]
 pub unsafe extern "C" fn cad_layer_hidden(o: *mut Json, name: *mut i8) -> bool {
-    let hidden: *mut Json = get(o, c"hidden".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(hidden) {
-            if strcmp(str(at(hidden, i)), name) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    // SAFETY: the caller keeps both unchanged during the call.
+    unsafe { layer_hidden(PlanRef::from_raw(o), CStr::from_ptr(name)) }
 }
 
-unsafe fn mapped_layer(o: *mut Json, name: *mut i8) -> *mut i8 {
-    let mapped: *mut i8 = text(get(o, c"layerMap".as_ptr().cast_mut()), name);
-    return if (*mapped as i32) != 0 {
-        mapped
+/// The plan layer an imported layer is drawn on.
+fn mapped_layer<'a>(o: PlanRef<'a>, name: &CStr) -> &'a CStr {
+    let mapped = o.field(c"layerMap").text(name);
+    if mapped.is_empty() {
+        c"cad-import"
     } else {
-        c"cad-import".as_ptr().cast_mut()
-    };
+        mapped
+    }
 }
 
+/// The distinct `cad:` layers that imports map to, in plan order.
+fn created_layers<'a>(p: PlanRef<'a>) -> Vec<&'a CStr> {
+    let mut used: HashSet<&CStr> = HashSet::new();
+    p.field(c"cadImports")
+        .children()
+        .flat_map(|o| o.field(c"layerMap").children())
+        .map(PlanRef::as_text)
+        .filter(|&key| after(key, b"cad:").is_some_and(|name| !name.is_empty()))
+        .filter(|&key| used.insert(key))
+        .take(IMPORT_LAYER_LIMIT as usize)
+        .collect()
+}
+
+/// # Safety
+/// `p` must be null or a live plan. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn import_layers(p: *mut Json) -> *mut Json {
-    let items: *mut Json = get(p, c"cadImports".as_ptr().cast_mut());
-    let result: *mut Json = node(ARRAY);
-    let used: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let map: *mut Json = get(at(items, i), c"layerMap".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(map) {
-                        {
-                            let key: *mut i8 = str(at(map, j));
-                            if strncmp(key, c"cad:".as_ptr().cast_mut(), 4usize) != 0
-                                || (*key.offset(4isize)) == 0
-                                || (flag(used, key) as i32) != 0
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            setbool(used, key, true);
-                            let r: *mut Json = push(result, node(OBJECT));
-                            setstr(r, c"id".as_ptr().cast_mut(), key);
-                            setstr(r, c"name".as_ptr().cast_mut(), key.offset(4isize));
-                            setstr(
-                                r,
-                                c"group".as_ptr().cast_mut(),
-                                c"Imported CAD".as_ptr().cast_mut(),
-                            );
-                            if count(result) >= IMPORT_LAYER_LIMIT {
-                                break 'cycle2;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if count(result) >= IMPORT_LAYER_LIMIT {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
+    let result = node(ARRAY);
+    // SAFETY: the plan does not change during the call, and the new list is
+    // separate from it.
+    let (p, mut rows) = unsafe { (PlanRef::from_raw(p), PlanEdit::from_raw(result)) };
+    for key in created_layers(p) {
+        let mut row = rows.append_object();
+        row.set_text(c"id", key);
+        row.set_text(c"name", after(key, b"cad:").unwrap_or(c""));
+        row.set_text(c"group", c"Imported CAD");
     }
-    drop(used);
-    return result;
+    result
 }
 
+/// Entry `i` of a list of coordinates, limited to a safe range. Zero when absent.
+///
+/// # Safety
+/// `values` must be null or a live list.
 unsafe fn numeric(values: *mut Json, i: i32) -> f64 {
-    let value: *mut Json = at(values, i);
-    return if !value.is_null() && (*value).kind == NUMBER {
-        clamp((*value).number, -10000000000.0f64, 10000000000.0f64)
-    } else {
-        0.0f64
-    };
+    // SAFETY: `at` checks the index, and children of a live list are live.
+    match unsafe { at(values, i).as_ref() } {
+        Some(value) if value.kind == NUMBER => clamp(value.number, -1e10, 1e10),
+        _ => 0.0,
+    }
 }
 
-#[repr(C)]
+/// How one layer of an import is drawn. The pointers borrow the plan.
 #[derive(Copy, Clone)]
 struct CadDisplay {
-    pub name: *mut i8,
-    pub mapped: *mut i8,
-    pub dash: *mut i8,
-    pub rgb: u32,
-    pub weight: f64,
-    pub on: bool,
+    name: *mut i8,
+    mapped: *mut i8,
+    dash: *mut i8,
+    rgb: u32,
+    weight: f64,
+    on: bool,
 }
+
+/// Pass each drawable shape of an import to `visit` in plan coordinates. False
+/// when the visitor stops or `remaining` runs out.
+///
+/// # Safety
+/// `p` and `imp` must be null or live trees and `remaining` null or writable.
+/// `visit` must accept `ctx`, and must not change or release the import or its
+/// drawing data. Element pointers are only valid during each call.
 #[no_mangle]
 pub unsafe extern "C" fn visit_import(
     p: *mut Json,
@@ -589,195 +570,131 @@ pub unsafe extern "C" fn visit_import(
     let Some(visit) = visit else {
         return true;
     };
-    let style: *mut CadDisplay =
-        (calloc(count(layers) as usize, size_of::<CadDisplay>()) as *mut CadDisplay);
-    if style.is_null() {
-        return false;
-    }
+    // SAFETY: the visitor leaves the import and its data alone, so both views stay
+    // valid. There is no view of the whole plan, which the visitor may add to.
+    let (imported, data) = (PlanRef::from_raw(imp), PlanRef::from_raw(d));
     let override_: *mut i8 = object_layer(p, imp, c"".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 0;
-        while k < count(layers) {
-            {
-                let l: *mut Json = at(layers, k);
-                let name: *mut i8 = text(l, c"name".as_ptr().cast_mut());
-                let key: *mut i8 = if (*override_ as i32) != 0 {
-                    override_
-                } else {
-                    mapped_layer(imp, name)
-                };
-                (*style.offset(k as isize)) = CadDisplay {
-                    name: name,
-                    mapped: key,
-                    dash: text(l, c"dash".as_ptr().cast_mut()),
-                    rgb: color(text(l, c"color".as_ptr().cast_mut()), 2039583u32),
-                    weight: number(l, c"lw".as_ptr().cast_mut(), -1i32 as f64),
-                    on: !displayed
-                        || (!cad_layer_hidden(imp, name) && (visible(p, key, false) as i32) != 0),
-                };
+    let mut styles: Vec<CadDisplay> = Vec::with_capacity(count(layers) as usize);
+    for l in data.field(c"layers").children() {
+        let name = l.text(c"name");
+        let mapped = if *override_ != 0 {
+            override_
+        } else {
+            mapped_layer(imported, name).as_ptr().cast_mut()
+        };
+        styles.push(CadDisplay {
+            name: name.as_ptr().cast_mut(),
+            mapped,
+            dash: l.text(c"dash").as_ptr().cast_mut(),
+            rgb: parse_color(l.text(c"color").to_bytes(), true).unwrap_or(2039583),
+            weight: l.number(c"lw", -1.0),
+            on: !displayed || (!layer_hidden(imported, name) && visible(p, mapped, false)),
+        });
+    }
+    let rot = imported.num(c"rotation");
+    let scale = imported.number(c"scale", 1.0);
+    let sign = if imported.flag(c"mirrorY") { -1.0 } else { 1.0 };
+    let origin = imported.xy();
+    let x = rotate(v(scale, 0.0), rot);
+    let y = mul(perp(x), sign);
+    let mut points: Vec<V> = Vec::new();
+    for i in 0..count(shapes) {
+        let source = at(shapes, i);
+        let s = PlanRef::from_raw(source);
+        let index = s.num(c"l");
+        if index < 0.0 || floor(index) != index {
+            continue;
+        }
+        let Some(&l) = styles.get(index as usize).filter(|l| l.on) else {
+            continue;
+        };
+        if !remaining.is_null() && *remaining <= 0 {
+            return false;
+        }
+        let set = |name: &CStr| s.num(name) == 1.0 || s.flag(name);
+        let mut e = ImportElement {
+            source,
+            owner: imp,
+            layer: l.name,
+            mapped: l.mapped,
+            dash: if s.field(c"dash").is_null() {
+                l.dash
+            } else {
+                s.text(c"dash").as_ptr().cast_mut()
+            },
+            color: parse_color(s.text(c"c").to_bytes(), true).unwrap_or(l.rgb),
+            weight: s.number(c"lw", l.weight),
+            fill: set(c"fill"),
+            closed: set(c"closed"),
+            ..Default::default()
+        };
+        let kind = s.text(c"t").to_bytes();
+        if kind == b"pl" {
+            let a = get(source, c"p".as_ptr().cast_mut());
+            let h = get(source, c"h".as_ptr().cast_mut());
+            e.kind = IMPORT_PATH;
+            e.n = count(a) / 2;
+            if e.n < 2 {
+                continue;
             }
-            k += 1;
+            points.clear();
+            points.extend((0..e.n).map(|k| {
+                add(
+                    origin,
+                    add(mul(x, numeric(a, 2 * k)), mul(y, numeric(a, 2 * k + 1))),
+                )
+            }));
+            e.points = points.as_mut_ptr();
+            e.hatch = !e.fill && count(h) >= 2;
+            if e.hatch {
+                e.angle = rot - (sign * numeric(h, 0) * 3.141592653589793) / 180.0;
+                e.spacing = fmax(0.01, scale * numeric(h, 1));
+            }
+        } else {
+            e.anchor = imported_point(imported, s.xy());
+            match kind {
+                b"pt" => {
+                    e.kind = IMPORT_POINT;
+                    e.radius = 1.25 * fmin(scale, 1.0) + 0.25;
+                }
+                b"tx" => {
+                    e.kind = IMPORT_LABEL;
+                    e.angle = rot + sign * s.num(c"r");
+                    e.height = s.num(c"h") * scale;
+                }
+                b"ci" | b"ar" => {
+                    e.radius = s.num(c"r") * scale;
+                    if !(e.radius > 0.0 && e.radius < 1e12) {
+                        continue;
+                    }
+                    e.kind = if kind == b"ci" {
+                        IMPORT_CIRCLE
+                    } else {
+                        IMPORT_ARC
+                    };
+                    let full = 2.0 * 3.141592653589793;
+                    e.angle = rot + sign * s.num(c"a0");
+                    let mut span0 = s.num(c"a1") - s.num(c"a0");
+                    if span0 <= 0.0 {
+                        span0 = fmod(span0, full) + full;
+                    }
+                    e.sweep = sign * fmin(full, span0);
+                }
+                _ => continue,
+            }
+            let sum = e.anchor.x + e.anchor.y + e.angle + e.height + e.sweep;
+            if !sum.is_finite() || fabs(e.anchor.x) > 1e14 || fabs(e.anchor.y) > 1e14 {
+                continue;
+            }
+        }
+        if !remaining.is_null() {
+            *remaining -= 1;
+        }
+        if !visit(ctx, &raw mut e) {
+            return false;
         }
     }
-    let mut ok: bool = true;
-    let rot: f64 = num(imp, c"rotation".as_ptr().cast_mut());
-    let scale: f64 = number(imp, c"scale".as_ptr().cast_mut(), 1.0f64);
-    let sign: f64 = if (flag(imp, c"mirrorY".as_ptr().cast_mut()) as i32) != 0 {
-        (-1.0f64)
-    } else {
-        1.0f64
-    };
-    let origin: V = xy(imp);
-    let x: V = rotate(v(scale, 0.0f64), rot);
-    let y: V = mul(perp(x), sign);
-    let mut pts: *mut V = null_mut::<V>();
-    let mut cap: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(shapes) {
-            {
-                let s: *mut Json = at(shapes, i);
-                let index: f64 = num(s, c"l".as_ptr().cast_mut());
-                if (index < 0.0f64 || index >= (count(layers) as f64) || floor(index) != index) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let l: CadDisplay = *style.offset((index as i32) as isize);
-                if !l.on {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if !remaining.is_null() && (*remaining) <= 0 {
-                    ok = false;
-                    break 'cycle2;
-                }
-                let mut e: ImportElement = ImportElement {
-                    source: s,
-                    owner: imp,
-                    layer: l.name,
-                    mapped: l.mapped,
-                    dash: if !get(s, c"dash".as_ptr().cast_mut()).is_null() {
-                        text(s, c"dash".as_ptr().cast_mut())
-                    } else {
-                        l.dash
-                    },
-                    color: color(text(s, c"c".as_ptr().cast_mut()), l.rgb),
-                    weight: number(s, c"lw".as_ptr().cast_mut(), l.weight),
-                    fill: num(s, c"fill".as_ptr().cast_mut()) == 1.0f64
-                        || (flag(s, c"fill".as_ptr().cast_mut()) as i32) != 0,
-                    closed: num(s, c"closed".as_ptr().cast_mut()) == 1.0f64
-                        || (flag(s, c"closed".as_ptr().cast_mut()) as i32) != 0,
-                    ..Default::default()
-                };
-                if is(s, c"t".as_ptr().cast_mut(), c"pl".as_ptr().cast_mut()) {
-                    let a: *mut Json = get(s, c"p".as_ptr().cast_mut());
-                    let h: *mut Json = get(s, c"h".as_ptr().cast_mut());
-                    e.kind = IMPORT_PATH;
-                    e.n = count(a) / 2;
-                    if e.n < 2 {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    if e.n > cap {
-                        cap = e.n + 64;
-                        pts = (resize(pts as *mut c_void, ((cap as usize) * size_of::<V>()))
-                            as *mut V);
-                    }
-                    {
-                        let mut k: i32 = 0;
-                        while k < e.n {
-                            (*pts.offset(k as isize)) = add(
-                                origin,
-                                add(mul(x, numeric(a, 2 * k)), mul(y, numeric(a, 2 * k + 1))),
-                            );
-                            k += 1;
-                        }
-                    }
-                    e.points = pts;
-                    e.hatch = !e.fill && count(h) >= 2;
-                    if e.hatch {
-                        e.angle = rot - (sign * numeric(h, 0) * 3.141592653589793f64) / 180.0f64;
-                        e.spacing = fmax(0.01f64, scale * numeric(h, 1));
-                    }
-                } else {
-                    e.anchor = imported_point(PlanRef::from_raw(imp), xy(s));
-                    if is(s, c"t".as_ptr().cast_mut(), c"pt".as_ptr().cast_mut()) {
-                        e.kind = IMPORT_POINT;
-                        e.radius = 1.25f64 * fmin(scale, 1.0f64) + 0.25f64;
-                    } else if is(s, c"t".as_ptr().cast_mut(), c"tx".as_ptr().cast_mut()) {
-                        e.kind = IMPORT_LABEL;
-                        e.angle = rot + sign * num(s, c"r".as_ptr().cast_mut());
-                        e.height = num(s, c"h".as_ptr().cast_mut()) * scale;
-                    } else if (is(s, c"t".as_ptr().cast_mut(), c"ci".as_ptr().cast_mut()) as i32)
-                        != 0
-                        || (is(s, c"t".as_ptr().cast_mut(), c"ar".as_ptr().cast_mut()) as i32) != 0
-                    {
-                        e.radius = num(s, c"r".as_ptr().cast_mut()) * scale;
-                        if !(e.radius > 0.0f64 && e.radius < 1000000000000.0f64) {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        e.kind = if (is(s, c"t".as_ptr().cast_mut(), c"ci".as_ptr().cast_mut())
-                            as i32)
-                            != 0
-                        {
-                            IMPORT_CIRCLE
-                        } else {
-                            IMPORT_ARC
-                        };
-                        e.angle = rot + sign * num(s, c"a0".as_ptr().cast_mut());
-                        let mut span0: f64 =
-                            num(s, c"a1".as_ptr().cast_mut()) - num(s, c"a0".as_ptr().cast_mut());
-                        if span0 <= 0.0f64 {
-                            span0 = fmod(span0, 2.0f64 * 3.141592653589793f64)
-                                + 2.0f64 * 3.141592653589793f64;
-                        }
-                        e.sweep = sign * fmin(2.0f64 * 3.141592653589793f64, span0);
-                    } else {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    if (!(fpclassify(
-                        2,
-                        1,
-                        -1i32,
-                        -2i32,
-                        0,
-                        (e.anchor.x + e.anchor.y + e.angle + e.height + e.sweep) as f64,
-                    ) <= 0)
-                        || fabs(e.anchor.x) > 100000000000000.0f64
-                        || fabs(e.anchor.y) > 100000000000000.0f64)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                }
-                if !remaining.is_null() {
-                    *remaining -= 1;
-                }
-                if !visit(ctx, &raw mut e) {
-                    ok = false;
-                    break 'cycle2;
-                }
-            }
-            i += 1;
-        }
-    }
-    free(pts as *mut c_void);
-    free(style as *mut c_void);
-    return ok;
+    true
 }
 
 #[repr(C)]
@@ -791,175 +708,145 @@ struct ImportLayers {
     pub mode: i32,
     pub updating: bool,
 }
-unsafe extern "C" fn order_targets(a: *mut c_void, b: *mut c_void) -> i32 {
-    return _stricmp(
-        text(*(a as *mut *mut Json), c"name".as_ptr().cast_mut()),
-        text(*(b as *mut *mut Json), c"name".as_ptr().cast_mut()),
-    );
+/// A plan layer that imported layers can be mapped to.
+struct Target {
+    id: CString,
+    name: CString,
 }
 
-unsafe fn plan_targets() -> *mut Json {
-    let items: *mut Json = node(ARRAY);
-    let built: *mut Json = get(app.lib.data, c"layers".as_ptr().cast_mut());
-    let custom: *mut Json = get(plan(), c"userLayers".as_ptr().cast_mut());
-    let extra: *mut Json = import_layers(plan());
-    let first: *mut Json = push(items, node(OBJECT));
-    setstr(
-        first,
-        c"name".as_ptr().cast_mut(),
-        c"Imported CAD".as_ptr().cast_mut(),
-    );
-    setstr(
-        first,
-        c"id".as_ptr().cast_mut(),
-        c"cad-import".as_ptr().cast_mut(),
-    );
-    {
-        let mut k: i32 = 0;
-        while k < 3 {
-            {
-                let a: *mut Json = if k == 0 {
-                    built
-                } else {
-                    (if k == 1 { custom } else { extra })
-                };
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(a) {
-                        {
-                            let o: *mut Json = at(a, i);
-                            if (is(
-                                o,
-                                c"id".as_ptr().cast_mut(),
-                                c"cad-import".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                                || (is(
-                                    o,
-                                    c"id".as_ptr().cast_mut(),
-                                    c"walls-ghost".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let r: *mut Json = push(items, node(OBJECT));
-                            let mut key: [i8; 512] = [0; 512];
-                            snprintf(
-                                &raw mut key as *mut i8,
-                                size_of::<[i8; 512]>(),
-                                c"%s%s".as_ptr().cast_mut(),
-                                if k == 1 {
-                                    c"user:".as_ptr().cast_mut()
-                                } else {
-                                    c"".as_ptr().cast_mut()
-                                },
-                                id(o),
-                            );
-                            setstr(r, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                            setstr(
-                                r,
-                                c"name".as_ptr().cast_mut(),
-                                text(o, c"name".as_ptr().cast_mut()),
-                            );
-                        }
-                        i += 1;
-                    }
-                }
+/// Every plan layer an import can use: "Imported CAD" first, then the rest by
+/// name. `custom` holds the user's own layers, and `extra` the imported ones.
+fn mapping_targets(built: PlanRef<'_>, custom: PlanRef<'_>, extra: PlanRef<'_>) -> Vec<Target> {
+    let mut targets = vec![Target {
+        id: c"cad-import".to_owned(),
+        name: c"Imported CAD".to_owned(),
+    }];
+    for (list, prefix) in [(built, ""), (custom, "user:"), (extra, "")] {
+        for o in list.children() {
+            if o.is(c"id", c"cad-import") || o.is(c"id", c"walls-ghost") {
+                continue;
             }
-            k += 1;
+            let mut id = [prefix.as_bytes(), o.id().to_bytes()].concat();
+            id.truncate(511);
+            targets.push(Target {
+                id: CString::new(id).unwrap_or_default(),
+                name: o.text(c"name").to_owned(),
+            });
         }
     }
+    // Layers may share a name, and their order is visible in the list.
+    crt_sort(&mut targets[1..], |a, b| name_order(&a.name, &b.name));
+    targets
+}
+
+/// The mapping targets of the open plan.
+unsafe fn plan_targets() -> Vec<Target> {
+    let extra: *mut Json = import_layers(plan());
+    // SAFETY: the catalog, plan and new list stay unchanged while they are read,
+    // and no view is used after the list is released.
+    let targets = mapping_targets(
+        PlanRef::from_raw(app.lib.data).field(c"layers"),
+        PlanRef::from_raw(plan()).field(c"userLayers"),
+        PlanRef::from_raw(extra),
+    );
     drop(extra);
-    if count(items) > 2 {
-        qsort(
-            (*items).child.offset(1isize) as *mut c_void,
-            (count(items) as usize) - 1usize,
-            size_of::<*mut Json>(),
-            order_targets as *mut c_void,
-        );
+    targets
+}
+
+/// The same targets as JSON rows for the dialog. The caller owns the result.
+unsafe fn target_rows() -> *mut Json {
+    let items: *mut Json = node(ARRAY);
+    let targets = plan_targets();
+    // SAFETY: nothing else refers to the new list yet.
+    let mut rows = PlanEdit::from_raw(items);
+    for target in &targets {
+        let mut row = rows.append_object();
+        row.set_text(c"name", &target.name);
+        row.set_text(c"id", &target.id);
     }
-    return items;
+    items
+}
+
+/// Map one imported layer to a plan layer. The default needs no entry.
+fn map_layer(o: &mut PlanEdit<'_>, name: &CStr, key: &CStr) {
+    if key == c"cad-import" {
+        o.field(c"layerMap").unset(name);
+        if o.view().field(c"layerMap").count() == 0 {
+            o.unset(c"layerMap");
+        }
+        return;
+    }
+    if o.view().field(c"layerMap").kind() == NIL {
+        o.replace_object(c"layerMap");
+    }
+    o.field(c"layerMap").set_text(name, key);
 }
 
 unsafe fn map_one(o: *mut Json, name: *mut i8, key: *mut i8) {
-    let map: *mut Json = get(o, c"layerMap".as_ptr().cast_mut());
-    if strcmp(key, c"cad-import".as_ptr().cast_mut()) == 0 {
-        unset(map, name);
-        if count(map) == 0 {
-            unset(o, c"layerMap".as_ptr().cast_mut());
-        }
-    } else {
-        setstr(
-            ensure(o, c"layerMap".as_ptr().cast_mut(), OBJECT),
-            name,
-            key,
-        );
+    // SAFETY: callers pass a live draft and terminated text from outside it.
+    unsafe {
+        map_layer(
+            &mut PlanEdit::from_raw(o),
+            CStr::from_ptr(name),
+            CStr::from_ptr(key),
+        )
     }
 }
 
+/// The target with the same name as an imported layer, ignoring case and space
+/// around it, or else a new `cad:` layer.
+fn matching_layer(targets: &[Target], name: &CStr) -> CString {
+    let space = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    let mut trimmed = name.to_bytes();
+    while let Some((_, rest)) = trimmed.split_first().filter(|(b, _)| space(b)) {
+        trimmed = rest;
+    }
+    while let Some((_, rest)) = trimmed.split_last().filter(|(b, _)| space(b)) {
+        trimmed = rest;
+    }
+    if let Some(target) = targets
+        .iter()
+        .find(|t| t.name.to_bytes().eq_ignore_ascii_case(trimmed))
+    {
+        return target.id.clone();
+    }
+    // Keep whole characters within the 511 byte limit on layer keys.
+    let name = name.to_bytes();
+    let mut key = b"cad:".to_vec();
+    for chunk in name[..name.len().min(506)].utf8_chunks() {
+        key.extend_from_slice(chunk.valid().as_bytes());
+    }
+    CString::new(key).unwrap_or_default()
+}
+
+/// Map every imported layer to `key`, or by name when it is null.
+///
+/// # Safety
+/// `o` must be null or a live, editable tree. `layers` and `key` must be null or
+/// live, unchanged during the call and not part of `o`'s layer map.
 #[no_mangle]
 pub unsafe extern "C" fn map_cad_layers(o: *mut Json, layers: *mut Json, key: *mut i8) {
-    let targets: *mut Json = if !key.is_null() {
-        null_mut::<Json>()
+    // SAFETY: the caller keeps `key` and `layers` separate from what is edited.
+    let (key, layers, mut o) = unsafe {
+        (
+            (!key.is_null()).then(|| CStr::from_ptr(key)),
+            PlanRef::from_raw(layers),
+            PlanEdit::from_raw(o),
+        )
+    };
+    let targets = if key.is_some() {
+        Vec::new()
     } else {
         plan_targets()
     };
-    unset(o, c"layerMap".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(layers) {
-            {
-                let name: *mut i8 = text(at(layers, i), c"name".as_ptr().cast_mut());
-                let mut dest: *mut i8 = key;
-                if dest.is_null() {
-                    let s: *mut i8 =
-                        name.offset(strspn(name, c" \t\r\n".as_ptr().cast_mut()) as isize);
-                    let mut n: usize = strlen(s);
-                    while n != 0
-                        && !strchr(
-                            c" \t\r\n".as_ptr().cast_mut(),
-                            *s.offset((n - 1usize) as isize) as i32,
-                        )
-                        .is_null()
-                    {
-                        n -= 1;
-                    }
-                    {
-                        let mut k: i32 = 0;
-                        'cycle3: while k < count(targets) {
-                            {
-                                let r: *mut Json = at(targets, k);
-                                if strlen(text(r, c"name".as_ptr().cast_mut())) == n
-                                    && _strnicmp(s, text(r, c"name".as_ptr().cast_mut()), n) == 0
-                                {
-                                    dest = id(r);
-                                    break 'cycle3;
-                                }
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                let mut custom: [i8; 512] = [0; 512];
-                if dest.is_null() {
-                    format_utf8!(
-                        ((&raw mut custom) as *mut i8),
-                        size_of::<[i8; 512]>(),
-                        c"cad:%.506s".as_ptr().cast_mut(),
-                        name
-                    );
-                    dest = &raw mut custom as *mut i8;
-                }
-                map_one(o, name, dest);
-            }
-            i += 1;
+    o.unset(c"layerMap");
+    for l in layers.children() {
+        let name = l.text(c"name");
+        match key {
+            Some(key) => map_layer(&mut o, name, key),
+            None => map_layer(&mut o, name, &matching_layer(&targets, name)),
         }
     }
-    drop(targets);
 }
 
 static mut convert_titles: [*mut u16; 3] = [
@@ -972,17 +859,15 @@ const CONVERT_KEYS: [*mut i8; 3] = [
     c"perimeter".as_ptr().cast_mut(),
     c"elevation".as_ptr().cast_mut(),
 ];
+/// What to convert a layer to, as an index in `CONVERT_KEYS`.
 unsafe fn conversion(opts: *mut Json, name: *mut i8) -> i32 {
-    let m: *mut Json = get(opts, c"convert".as_ptr().cast_mut());
-    return if (is(m, name, c"perimeter".as_ptr().cast_mut()) as i32) != 0 {
-        1
-    } else {
-        (if (is(m, name, c"elevation".as_ptr().cast_mut()) as i32) != 0 {
-            2
-        } else {
-            0
-        })
-    };
+    // SAFETY: callers pass a live draft and terminated text.
+    let (opts, name) = unsafe { (PlanRef::from_raw(opts), CStr::from_ptr(name)) };
+    match opts.field(c"convert").text(name).to_bytes() {
+        b"perimeter" => 1,
+        b"elevation" => 2,
+        _ => 0,
+    }
 }
 
 unsafe fn layer_columns(h: *mut c_void, state: *mut ImportLayers) {
@@ -1083,7 +968,10 @@ unsafe fn layer_controls(h: *mut c_void, s: *mut ImportLayers) {
         return;
     }
     let name: *mut i8 = text(at((*s).layers, i), c"name".as_ptr().cast_mut());
-    let key: *mut i8 = mapped_layer((*s).draft, name);
+    // SAFETY: the draft and name stay unchanged while this key is in use.
+    let key: *mut i8 = mapped_layer(PlanRef::from_raw((*s).draft), CStr::from_ptr(name))
+        .as_ptr()
+        .cast_mut();
     let mut n: i32 = 0;
     {
         let mut j: i32 = 0;
@@ -1112,7 +1000,11 @@ unsafe fn layer_cells(h: *mut c_void, s: *mut ImportLayers) {
         while i < count((*s).layers) {
             {
                 let name: *mut i8 = text(at((*s).layers, i), c"name".as_ptr().cast_mut());
-                let key: *mut i8 = mapped_layer((*s).draft, name);
+                // SAFETY: the draft and name stay unchanged while this key is in use.
+                let key: *mut i8 =
+                    mapped_layer(PlanRef::from_raw((*s).draft), CStr::from_ptr(name))
+                        .as_ptr()
+                        .cast_mut();
                 let target: *mut Json = find_id((*s).targets, key);
                 let mut value: [u16; 512] = [0; 512];
                 wide(
@@ -1146,6 +1038,18 @@ unsafe fn layer_cells(h: *mut c_void, s: *mut ImportLayers) {
     }
     (*s).updating = false;
     layer_controls(h, s);
+}
+
+/// How many shapes each of `n` layers holds.
+fn layer_counts(shapes: PlanRef<'_>, n: i32) -> Vec<i32> {
+    let mut counts = vec![0; n.max(0) as usize];
+    for shape in shapes.children() {
+        let index = shape.num(c"l");
+        if index >= 0.0 && index < n as f64 {
+            counts[index as usize] += 1;
+        }
+    }
+    counts
 }
 
 unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
@@ -1216,23 +1120,8 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
             }
         }
     }
-    let counts: *mut i32 = (calloc(count((*s).layers) as usize, size_of::<i32>()) as *mut i32);
-    if counts.is_null() {
-        EndDialog(h, 2i64);
-        return;
-    }
-    {
-        let mut k: i32 = 0;
-        while k < count((*s).shapes) {
-            {
-                let index: f64 = num(at((*s).shapes, k), c"l".as_ptr().cast_mut());
-                if (index >= 0.0f64 && index < (count((*s).layers) as f64)) {
-                    *counts.offset((index as i32) as isize) += 1;
-                }
-            }
-            k += 1;
-        }
-    }
+    // SAFETY: the dialog's layers and shapes stay unchanged while it is open.
+    let counts = layer_counts(PlanRef::from_raw((*s).shapes), count((*s).layers));
     let mut value: [u16; 512] = [0; 512];
     {
         let mut i: i32 = 0;
@@ -1278,7 +1167,7 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
                             10000000.0f64,
                         ) as i32)
                     } else {
-                        (*counts.offset(i as isize))
+                        counts[i as usize]
                     },
                 );
                 {
@@ -1312,7 +1201,6 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
             i += 1;
         }
     }
-    free(counts as *mut c_void);
     {
         let mut i: i32 = 0;
         while i < count((*s).targets) {
@@ -1604,7 +1492,7 @@ pub unsafe extern "C" fn edit_import_layers(
         layers: layers,
         shapes: shapes,
         draft: draft,
-        targets: plan_targets(),
+        targets: target_rows(),
         mode: mode,
         ..Default::default()
     };
@@ -1925,5 +1813,203 @@ mod tests {
         assert_eq!(cad_paper_color(0x000080, false, false), 0x000080);
         let dark = cad_paper_color(0xffff00, false, false);
         assert!(dark != 0xffff00 && (dark & 0xff) == 0);
+    }
+
+    /// A parsed tree that frees itself.
+    struct Doc(*mut Json);
+
+    impl Doc {
+        fn new(text: &str) -> Self {
+            let mut bytes = CString::new(text).unwrap().into_bytes_with_nul();
+            // SAFETY: parse reads the text before its terminator and returns a new tree.
+            let root = unsafe { parse(bytes.as_mut_ptr().cast(), bytes.len() - 1) };
+            assert!(!root.is_null(), "valid JSON");
+            Self(root)
+        }
+
+        fn view(&self) -> PlanRef<'_> {
+            // SAFETY: this guard owns the tree, and edits borrow it exclusively.
+            unsafe { PlanRef::from_raw(self.0) }
+        }
+
+        fn edit(&mut self) -> PlanEdit<'_> {
+            // SAFETY: as above.
+            unsafe { PlanEdit::from_raw(self.0) }
+        }
+    }
+
+    impl Drop for Doc {
+        fn drop(&mut self) {
+            // SAFETY: the guard is the only owner.
+            unsafe { crate::drop(self.0) }
+        }
+    }
+
+    #[test]
+    fn outlines_mirrored_and_turned_drawings() {
+        let mut p = Doc::new(
+            r#"{"cadData":{"d":{"w":10,"h":4}},"cadImports":[
+                {"src":"d","x":1,"y":2,"scale":2,"mirrorY":true},{"src":"gone"}]}"#,
+        );
+        let imports = p.view().field(c"cadImports");
+        let q = outline(p.view(), imports.at(0)).unwrap();
+        assert_eq!(
+            q.map(|p| (p.x, p.y)),
+            [(1.0, 2.0), (21.0, 2.0), (21.0, -6.0), (1.0, -6.0)]
+        );
+        assert!(outline(p.view(), imports.at(1)).is_none());
+        let mut root = p.edit();
+        let mut items = root.field(c"cadImports");
+        let mut o = items.at(0);
+        assert!(resize_placed(
+            &mut o,
+            q,
+            GRIP_EDGE,
+            q[2],
+            v(11.0, -2.0),
+            false
+        ));
+        assert!((o.view().num(c"scale") - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn repairs_imports_and_drops_unused_data() {
+        let mut p = Doc::new(
+            r##"{"levels":[{"id":"L0","kind":"site"},{"id":"L1","kind":"floor"}],
+            "userLayers":[{"id":"mine"}],
+            "cadData":{"a":{"name":"Site","layers":[{"name":"0"},{"color":"#FFFFFF"}],
+                "shapes":[{"c":"#ffffff"},{}]},"spare":{}},
+            "cadImports":[{"id":"i1","src":"a","levelId":"old","x":"bad","scale":0,
+                "layerMap":{"A":"user:mine","B":"user:gone","C":"","D":"walls"}},
+                {"id":"i2","src":"missing","levelId":"L1"},
+                {"src":"a","levelId":"L1","name":"Kept","scale":3,"layerMap":{"B":"user:gone"}}]}"##,
+        );
+        repair_imports(&mut p.edit(), true);
+        let root = p.view();
+        let imports = root.field(c"cadImports");
+        assert_eq!(imports.count(), 2);
+        let first = imports.at(0);
+        assert_eq!(first.text(c"levelId"), c"L1");
+        assert_eq!(first.text(c"name"), c"Site");
+        assert_eq!((first.num(c"scale"), first.num(c"x")), (1.0, 0.0));
+        assert_eq!(first.field(c"x").kind(), NUMBER);
+        let map = first.field(c"layerMap");
+        assert_eq!(map.count(), 2);
+        assert_eq!((map.text(c"A"), map.text(c"D")), (c"user:mine", c"walls"));
+        let second = imports.at(1);
+        assert!(!second.id().is_empty());
+        assert_eq!((second.text(c"name"), second.num(c"scale")), (c"Kept", 3.0));
+        assert!(second.field(c"layerMap").is_null());
+        assert_eq!(root.field(c"cadData").count(), 1);
+        let data = root.field(c"cadData").field(c"a");
+        assert_eq!(data.num(c"v"), 2.0);
+        for i in 0..2 {
+            assert_eq!(data.field(c"layers").at(i).text(c"color"), c"#1f1f1f");
+        }
+        assert_eq!(data.field(c"shapes").at(0).text(c"c"), c"#1f1f1f");
+        assert!(data.field(c"shapes").at(1).field(c"c").is_null());
+
+        // Outside a load, an import whose floor is gone is removed with its data.
+        p.edit().field(c"levels").remove(1);
+        repair_imports(&mut p.edit(), false);
+        assert!(p.view().field(c"cadImports").is_null());
+        assert!(p.view().field(c"cadData").is_null());
+    }
+
+    #[test]
+    fn maps_layers_by_name() {
+        let built = Doc::new(
+            r#"[{"id":"walls","name":"walls"},{"id":"cad-import","name":"x"},
+                {"id":"walls-ghost","name":"y"},{"id":"doors","name":"Doors"}]"#,
+        );
+        let custom = Doc::new(r#"[{"id":"u1","name":"Deck"}]"#);
+        let extra = Doc::new(r#"[{"id":"cad:Beam","name":"Beam"}]"#);
+        let targets = mapping_targets(built.view(), custom.view(), extra.view());
+        let ids: Vec<&CStr> = targets.iter().map(|t| &*t.id).collect();
+        assert_eq!(
+            ids,
+            [c"cad-import", c"cad:Beam", c"user:u1", c"doors", c"walls"]
+        );
+        assert_eq!(&*matching_layer(&targets, c" \tWALLS\r\n"), c"walls");
+        assert_eq!(&*matching_layer(&targets, c"deck"), c"user:u1");
+        assert_eq!(&*matching_layer(&targets, c" New "), c"cad: New ");
+        // A character cut by the length limit is dropped whole.
+        let long = CString::new(format!("{}\u{e9}", "x".repeat(505))).unwrap();
+        assert_eq!(matching_layer(&targets, &long).count_bytes(), 4 + 505);
+
+        let mut o = Doc::new("{}");
+        map_layer(&mut o.edit(), c"A", c"walls");
+        map_layer(&mut o.edit(), c"A", c"cad:A");
+        assert_eq!(mapped_layer(o.view(), c"A"), c"cad:A");
+        assert_eq!(mapped_layer(o.view(), c"B"), c"cad-import");
+        map_layer(&mut o.edit(), c"A", c"cad-import");
+        assert!(o.view().field(c"layerMap").is_null());
+    }
+
+    #[test]
+    fn lists_created_layers_once() {
+        let p = Doc::new(
+            r#"{"cadImports":[{"layerMap":{"1":"cad:B","2":"cad:","3":"walls","4":7}},{},
+                {"layerMap":{"1":"cad:A","2":"cad:B"}}]}"#,
+        );
+        assert_eq!(created_layers(p.view()), [c"cad:B", c"cad:A"]);
+        let hidden = Doc::new(r#"{"hidden":["Walls","Notes"]}"#);
+        assert!(layer_hidden(hidden.view(), c"Notes"));
+        assert!(!layer_hidden(hidden.view(), c"notes"));
+        let shapes = Doc::new(r#"[{"l":0},{"l":1},{"l":1},{"l":2},{"l":-1},{}]"#);
+        assert_eq!(layer_counts(shapes.view(), 2), [2, 2]);
+    }
+
+    unsafe extern "C" fn collect(ctx: *mut c_void, e: *mut ImportElement) -> bool {
+        // SAFETY: the test passes a list of rows, and the element is live.
+        unsafe {
+            let (rows, e) = (&mut *ctx.cast::<Vec<(i32, u32, Vec<(f64, f64)>)>>(), &*e);
+            let points = if e.points.is_null() {
+                vec![(e.anchor.x, e.anchor.y)]
+            } else {
+                let points = std::slice::from_raw_parts(e.points, e.n as usize);
+                points.iter().map(|p| (p.x, p.y)).collect()
+            };
+            rows.push((e.kind, e.color, points));
+        }
+        true
+    }
+
+    #[test]
+    fn visits_shapes_in_plan_coordinates() {
+        let p = Doc::new(
+            r##"{"cadData":{"d":{"layers":[{"name":"A","color":"#102030"}],"shapes":[
+                {"l":0,"t":"pl","p":[0,0,1,2,"x",3]},{"l":1,"t":"pt"},{"l":0.5,"t":"pt"},
+                {"l":0,"t":"pl","p":[0,0]},{"l":0,"t":"ci","r":0},{"l":0,"t":"??"},
+                {"l":0,"t":"pt","x":3,"y":4,"c":"#f00"},{"l":0,"t":"pt"}]}},
+                "cadImports":[{"src":"d","x":10,"y":20,"scale":2}]}"##,
+        );
+        // SAFETY: the tree outlives the call, and `collect` takes a list of rows.
+        let visit = |remaining: &mut i32| unsafe {
+            let mut rows: Vec<(i32, u32, Vec<(f64, f64)>)> = Vec::new();
+            let imp = at(get(p.0, c"cadImports".as_ptr().cast_mut()), 0);
+            let ctx = (&raw mut rows).cast();
+            let complete = visit_import(p.0, imp, false, remaining, Some(collect), ctx);
+            (complete, rows)
+        };
+        let mut remaining = 5;
+        let (complete, rows) = visit(&mut remaining);
+        assert!(complete);
+        assert_eq!(remaining, 2);
+        assert_eq!(
+            rows,
+            [
+                (
+                    IMPORT_PATH,
+                    0x102030,
+                    vec![(10.0, 20.0), (12.0, 24.0), (10.0, 26.0)]
+                ),
+                (IMPORT_POINT, 0xff0000, vec![(16.0, 28.0)]),
+                (IMPORT_POINT, 0x102030, vec![(10.0, 20.0)]),
+            ]
+        );
+        let (complete, rows) = visit(&mut 1);
+        assert!(!complete);
+        assert_eq!(rows.len(), 1);
     }
 }

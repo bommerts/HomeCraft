@@ -317,15 +317,6 @@ struct Facade {
     pub ext: f64,
     pub used: bool,
 }
-unsafe extern "C" fn outward_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Facade = a as *mut Facade;
-    let y: *mut Facade = b as *mut Facade;
-    return if (*x).ext > (*y).ext {
-        (-1i32)
-    } else {
-        (if (*x).ext < (*y).ext { 1 } else { 0 })
-    };
-}
 
 unsafe fn exterior_row(f: *mut DimFloor, hits: *mut DimHits, u: V, n: V, base: f64) {
     if (*hits).limited {
@@ -345,28 +336,14 @@ unsafe fn exterior_row(f: *mut DimFloor, hits: *mut DimHits, u: V, n: V, base: f
     add_row(f, row);
 }
 
-unsafe fn on_facade(set: *mut Facade, count0: i32, x: V) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            if (dist(
-                x,
-                closest(x, (*set.offset(i as isize)).a, (*set.offset(i as isize)).b),
-            ) < 0.75f64)
-            {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+fn on_facade(set: &[Facade], x: V) -> bool {
+    set.iter().any(|e| dist(x, closest(x, e.a, e.b)) < 0.75)
 }
 
 unsafe fn exterior_side(
     f: *mut DimFloor,
     ring: *mut Json,
-    set: *mut Facade,
-    count0: i32,
+    set: &mut [Facade],
     n: V,
     principal: bool,
 ) {
@@ -397,52 +374,28 @@ unsafe fn exterior_side(
         }
     }
     let pushout: f64 = deck_offset(f, u, n, dot(lo, u), dot(hi, u), extent);
-    qsort(
-        set as *mut c_void,
-        count0 as usize,
-        size_of::<Facade>(),
-        outward_order as *mut c_void,
-    );
+    crt_sort(set, |x, y| compare_measure(y.ext, x.ext));
     {
-        let mut i: i32 = 0;
-        while i < count0 && !(*f).limited {
-            let mut end: i32 = i + 1;
-            while (end < count0
-                && (*set.offset(i as isize)).ext - (*set.offset(end as isize)).ext
-                    <= reach + 0.5f64)
-            {
+        let mut i = 0;
+        while i < set.len() && !(*f).limited {
+            let mut end = i + 1;
+            while end < set.len() && set[i].ext - set[end].ext <= reach + 0.5 {
                 end += 1;
             }
             let mut base: f64 =
                 (if i != 0 {
-                    (*set.offset(i as isize)).ext
+                    set[i].ext
                 } else {
-                    (fmax(extent, (*set.offset(i as isize)).ext) + pushout)
+                    (fmax(extent, set[i].ext) + pushout)
                 }) + number((*f).style, c"firstOffset".as_ptr().cast_mut(), 40.0f64);
             let overall: bool = option((*f).style, c"overall".as_ptr().cast_mut(), true);
             let inner: bool = option((*f).style, c"inner".as_ptr().cast_mut(), true);
             let mut corners: DimHits = DimHits::default();
             let mut openings: DimHits = DimHits::default();
             let mut all: DimHits = DimHits::default();
-            {
-                let mut k: i32 = i;
-                while k < end {
-                    {
-                        dim_hit(
-                            &raw mut corners,
-                            (*set.offset(k as isize)).a,
-                            corner_ref(f, (*set.offset(k as isize)).a),
-                            false,
-                        );
-                        dim_hit(
-                            &raw mut corners,
-                            (*set.offset(k as isize)).b,
-                            corner_ref(f, (*set.offset(k as isize)).b),
-                            false,
-                        );
-                    }
-                    k += 1;
-                }
+            for edge in &set[i..end] {
+                dim_hit(&raw mut corners, edge.a, corner_ref(f, edge.a), false);
+                dim_hit(&raw mut corners, edge.b, corner_ref(f, edge.b), false);
             }
             {
                 let mut j: i32 = 0;
@@ -470,7 +423,7 @@ unsafe fn exterior_side(
                                 num(st.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
                             ),
                         );
-                        if !on_facade(set.offset(i as isize), end - i, face) {
+                        if !on_facade(&set[i..end], face) {
                             {
                                 j += 1;
                                 continue 'cycle5;
@@ -596,86 +549,82 @@ unsafe fn clean_boundary(ring: *mut Json) {
     }
 }
 
+fn facade_edges(ring: PlanRef<'_>) -> Option<(Vec<Facade>, V)> {
+    let m = ring.count();
+    let mut edges = Vec::new();
+    edges.try_reserve_exact(m as usize).ok()?;
+    let mut main_axis = V::default();
+    let mut longest = 0.;
+    for i in 0..m {
+        let a = ring.at(i).xy();
+        let b = ring.at((i + 1) % m).xy();
+        let n = perp(unit(sub(a, b)));
+        if dist(a, b) > longest {
+            longest = dist(a, b);
+            main_axis = n;
+        }
+        edges.push(Facade {
+            a,
+            b,
+            n,
+            ext: dot(a, n),
+            used: false,
+        });
+    }
+    Some((edges, main_axis))
+}
+
+fn group_facades(
+    edges: &mut [Facade],
+    axis: V,
+    mut visit: impl FnMut(&mut [Facade], V, bool) -> bool,
+) -> bool {
+    let mut group = Vec::new();
+    if group.try_reserve_exact(edges.len()).is_err() {
+        return false;
+    }
+    for i in 0..edges.len() {
+        if edges[i].used {
+            continue;
+        }
+        let n = edges[i].n;
+        group.clear();
+        for e in &mut edges[i..] {
+            if !e.used && dot(e.n, n) > 0.9998 {
+                e.used = true;
+                group.push(Facade {
+                    ext: dot(e.a, n),
+                    ..*e
+                });
+            }
+        }
+        let principal = cross(axis, n).abs() < 0.01 || dot(axis, n).abs() < 0.01;
+        if !visit(&mut group, n, principal) {
+            return false;
+        }
+    }
+    true
+}
+
 unsafe fn exterior_polygon(f: *mut DimFloor, ring: *mut Json) {
     clean_boundary(ring);
-    let m: i32 = count(ring);
-    if m < 3
-        || fabs(polygon_signed_area(ring))
-            < number((*f).style, c"minArea".as_ptr().cast_mut(), 144.0f64)
+    if (*f).limited
+        || count(ring) < 3
+        || polygon_signed_area(ring).abs()
+            < number((*f).style, c"minArea".as_ptr().cast_mut(), 144.)
     {
         return;
     }
-    let edges: *mut Facade = (calloc(m as usize, size_of::<Facade>()) as *mut Facade);
-    let set: *mut Facade = (calloc(m as usize, size_of::<Facade>()) as *mut Facade);
-    if edges.is_null() || set.is_null() {
-        free(edges as *mut c_void);
-        free(set as *mut c_void);
+    let Some((mut edges, axis)) = facade_edges(PlanRef::from_raw(ring)) else {
         (*f).limited = true;
         return;
+    };
+    if !group_facades(&mut edges, axis, |group, n, principal| {
+        exterior_side(f, ring, group, n, principal);
+        !(*f).limited
+    }) {
+        (*f).limited = true;
     }
-    let mut main_axis: V = V::default();
-    let mut longest: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < m {
-            {
-                let a: V = xy(at(ring, i));
-                let b: V = xy(at(ring, (i + 1) % m));
-                let n: V = perp(unit(sub(a, b)));
-                if dist(a, b) > longest {
-                    longest = dist(a, b);
-                    main_axis = n;
-                }
-                (*edges.offset(i as isize)) = Facade {
-                    a: a,
-                    b: b,
-                    n: n,
-                    ext: dot(a, n),
-                    ..Default::default()
-                };
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < m && !(*f).limited {
-            {
-                if (*edges.offset(i as isize)).used {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let n: V = (*edges.offset(i as isize)).n;
-                let mut count0: i32 = 0;
-                {
-                    let mut j: i32 = i;
-                    while j < m {
-                        if !(*edges.offset(j as isize)).used
-                            && dot((*edges.offset(j as isize)).n, n) > 0.9998f64
-                        {
-                            (*edges.offset(j as isize)).used = true;
-                            (*set.offset(count0 as isize)) = *edges.offset(j as isize);
-                            (*set.offset({
-                                let old = count0;
-                                count0 += 1;
-                                old
-                            } as isize))
-                            .ext = dot((*edges.offset(j as isize)).a, n);
-                        }
-                        j += 1;
-                    }
-                }
-                let principal: bool =
-                    fabs(cross(main_axis, n)) < 0.01f64 || fabs(dot(main_axis, n)) < 0.01f64;
-                exterior_side(f, ring, set, count0, n, principal);
-            }
-            i += 1;
-        }
-    }
-    free(edges as *mut c_void);
-    free(set as *mut c_void);
 }
 
 unsafe fn room_hit(faces: *mut Faces, r: *mut Room, q: V, dir: V, result: *mut V) -> *mut Json {
@@ -1615,5 +1564,28 @@ pub unsafe extern "C" fn refresh_dimensions(p: *mut Json) {
             }
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod facade_tests {
+    use super::*;
+    #[test]
+    fn parallel_walls_group_by_outward_direction() {
+        let mut edges = [v(0., 1.), v(1., 0.), v(0., 1.), v(0., -1.)].map(|n| Facade {
+            n,
+            ..Default::default()
+        });
+        let mut sizes = Vec::new();
+        assert!(group_facades(
+            &mut edges,
+            v(0., 1.),
+            |group, _, principal| {
+                assert!(principal);
+                sizes.push(group.len());
+                true
+            }
+        ));
+        assert_eq!(sizes, [2, 1, 1]);
     }
 }

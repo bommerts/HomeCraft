@@ -2,12 +2,6 @@ use crate::*;
 /* The document stores a mulled unit as one cut in the wall. Material keys
 continue to address each of its components independently. */
 
-unsafe extern "C" fn compare_openings(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = num(*(a as *mut *mut Json), c"offset".as_ptr().cast_mut())
-        - num(*(b as *mut *mut Json), c"offset".as_ptr().cast_mut());
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
-}
-
 unsafe fn move_finish(materials: *mut Json, from: *mut i8, to: *mut i8) {
     let start: usize = strlen(from);
     let pending: *mut Json = node(OBJECT);
@@ -1337,12 +1331,12 @@ unsafe fn mull_draft(apply: bool) -> *mut Json {
             i += 1;
         }
     }
-    qsort(
-        (&raw mut list as *mut *mut Json) as *mut c_void,
-        n as usize,
-        size_of::<*mut Json>(),
-        compare_openings as *mut c_void,
-    );
+    crt_sort(&mut list[..n as usize], |&a, &b| {
+        compare_measure(
+            PlanRef::from_raw(a).num(c"offset"),
+            PlanRef::from_raw(b).num(c"offset"),
+        )
+    });
     {
         let mut i: i32 = 1;
         while i < n {

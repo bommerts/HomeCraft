@@ -1167,16 +1167,14 @@ struct Support {
     pub b: V,
     pub width: f64,
 }
-#[repr(C)]
 #[derive(Copy, Clone, Default)]
-struct Platform {
+struct Platform<'a> {
     pub p: *mut Json,
     pub level: *mut Json,
     pub owner: *mut Json,
     pub holes: *mut Json,
     pub f: *mut HouseFrame,
-    pub supports: *mut Support,
-    pub supports_n: i32,
+    pub supports: &'a [Support],
     pub stock: *mut Lumber,
     pub z: f64,
     pub spacing: f64,
@@ -1274,86 +1272,62 @@ fn lines_meet(a: V, u: V, b: V, n: V) -> V {
     };
 }
 
+/// Where a side, given as a point and a direction, meets the side before it.
+/// Sides in line with each other but offset also get the point where the step
+/// starts, which comes first.
+fn side_joint(before: (V, V), side: (V, V)) -> (Option<V>, V) {
+    let prev: V = add(
+        before.0,
+        mul(before.1, dot(sub(side.0, before.0), before.1)),
+    );
+    let step: bool = dot(before.1, side.1) > 0.999999f64 && dist(prev, side.0) > 0.001f64;
+    (
+        step.then_some(prev),
+        lines_meet(prev, before.1, side.0, side.1),
+    )
+}
+
 unsafe fn platform_ring(p: *mut Json, l: *mut Json, faces: *mut Faces, r: Room) -> *mut Json {
     if r.n < 3 || r.edges.is_null() {
         return null_mut::<Json>();
     }
-    let a: *mut V = (resize(
-        null_mut::<c_void>(),
-        ((r.n as usize) * 2usize * size_of::<V>()),
-    ) as *mut V);
-    let u: *mut V = a.offset(r.n as isize);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < r.n {
-            {
-                let k: i32 = *r.edges.offset(i as isize);
-                let e: Stretch = *(*faces).edge.offset((k / 2) as isize);
-                let w: *mut Json = e.wall;
-                (*a.offset(i as isize)) = if (k & 1) != 0 { e.b } else { e.a };
-                (*u.offset(i as isize)) = unit(sub(
-                    if (k & 1) != 0 { e.a } else { e.b },
-                    *a.offset(i as isize),
-                ));
-                let outer: bool = (((e.left < 0) as i32) != ((e.right < 0) as i32));
-                if !outer {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let out: V = mul(perp(*u.offset(i as isize)), -1i32 as f64);
-                let mut offset: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-                if framed_wall(p, w) {
-                    let st: Strip = wall_strip(p, l, w, true);
-                    offset = (*st.size).depth * 0.5f64 + dot(st.n, out) * st.offset;
-                }
-                (*a.offset(i as isize)) = add(*a.offset(i as isize), mul(out, offset));
+    // SAFETY: a room lists `n` edge references into the `edges` stretches of
+    // its faces, and neither list changes while the ring is built.
+    let (refs, stretches): (&[i32], &[Stretch]) =
+        unsafe { (list(r.edges, r.n), list((*faces).edge, (*faces).edges)) };
+    let mut sides: Vec<(V, V, bool)> = Vec::with_capacity(refs.len());
+    for &k in refs {
+        // A reference outside the faces cannot be framed.
+        let Some(&e) = stretches.get((k / 2) as usize) else {
+            return null_mut::<Json>();
+        };
+        let w: *mut Json = e.wall;
+        let mut start: V = if (k & 1) != 0 { e.b } else { e.a };
+        let dir: V = unit(sub(if (k & 1) != 0 { e.a } else { e.b }, start));
+        let outer: bool = (e.left < 0) != (e.right < 0);
+        if outer {
+            let out: V = mul(perp(dir), -1i32 as f64);
+            let mut offset: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
+            if framed_wall(p, w) {
+                let st: Strip = wall_strip(p, l, w, true);
+                offset = (*st.size).depth * 0.5f64 + dot(st.n, out) * st.offset;
             }
-            i += 1;
+            start = add(start, mul(out, offset));
         }
+        sides.push((start, dir, outer));
     }
     let ring: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < r.n {
-            {
-                let j: i32 = ((i + r.n) - 1) % r.n;
-                let prev: V = add(
-                    *a.offset(j as isize),
-                    mul(
-                        *u.offset(j as isize),
-                        dot(
-                            sub(*a.offset(i as isize), *a.offset(j as isize)),
-                            *u.offset(j as isize),
-                        ),
-                    ),
-                );
-                if dot(*u.offset(j as isize), *u.offset(i as isize)) > 0.999999f64
-                    && dist(prev, *a.offset(i as isize)) > 0.001f64
-                {
-                    push(ring, point(prev));
-                }
-                let corner: *mut Json = push(
-                    ring,
-                    point(lines_meet(
-                        prev,
-                        *u.offset(j as isize),
-                        *a.offset(i as isize),
-                        *u.offset(i as isize),
-                    )),
-                );
-                let e: Stretch = *(*faces)
-                    .edge
-                    .offset(((*r.edges.offset(i as isize)) / 2) as isize);
-                if (((e.left < 0) as i32) != ((e.right < 0) as i32)) {
-                    setbool(corner, c"outer".as_ptr().cast_mut(), true);
-                }
-            }
-            i += 1;
+    for (i, &(start, dir, outer)) in sides.iter().enumerate() {
+        let (before, before_dir, _) = sides[(i + sides.len() - 1) % sides.len()];
+        let (step, meet) = side_joint((before, before_dir), (start, dir));
+        if let Some(step) = step {
+            push(ring, point(step));
+        }
+        let corner: *mut Json = push(ring, point(meet));
+        if outer {
+            setbool(corner, c"outer".as_ptr().cast_mut(), true);
         }
     }
-    free(a as *mut c_void);
     if polygon_signed_area(ring) < 1.0f64 {
         drop(ring);
         return null_mut::<Json>();
@@ -1407,67 +1381,64 @@ pub unsafe extern "C" fn room_subfloor_area(
     return area;
 }
 
-unsafe fn support_add(g: *mut Platform, mut a: V, mut b: V, mut width: f64) {
+/// Most bearing lines kept for one platform.
+const SUPPORT_LIMIT: usize = 2048;
+
+/// Keeps a bearing line, first joining it with every kept line that lies along
+/// it and touches it. Lines under an inch are ignored. Returns false, and keeps
+/// nothing, once the list is full.
+fn merge_support(supports: &mut Vec<Support>, mut a: V, mut b: V, mut width: f64) -> bool {
     if dist(a, b) < 1.0f64 {
-        return;
+        return true;
     }
-    if (*g).supports_n >= 2048 {
-        (*(*g).f).limited = true;
-        return;
+    if supports.len() >= SUPPORT_LIMIT {
+        return false;
     }
     let u: V = unit(sub(b, a));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*g).supports_n {
-            {
-                let s: Support = *(*g).supports.offset(i as isize);
-                if fabs(cross(sub(s.b, a), u)) > 0.5f64 || fabs(cross(sub(s.a, a), u)) > 0.5f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: f64 = dot(sub(s.a, a), u);
-                let y: f64 = dot(sub(s.b, a), u);
-                let lo: f64 = fmin(x, y);
-                let hi: f64 = fmax(x, y);
-                if lo > dist(a, b) + 0.5f64 || hi < (-0.5f64) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                b = add(a, mul(u, fmax(hi, dist(a, b))));
-                a = add(a, mul(u, fmin(lo, 0.0f64)));
-                width = fmax(width, s.width);
-                (*(*g).supports.offset(i as isize)) = *(*g).supports.offset({
-                    (*g).supports_n -= 1;
-                    (*g).supports_n
-                }
-                    as isize);
-                i = -1i32;
-            }
+    let mut i = 0usize;
+    while i < supports.len() {
+        let s: Support = supports[i];
+        if fabs(cross(sub(s.b, a), u)) > 0.5f64 || fabs(cross(sub(s.a, a), u)) > 0.5f64 {
             i += 1;
+            continue;
         }
+        let x: f64 = dot(sub(s.a, a), u);
+        let y: f64 = dot(sub(s.b, a), u);
+        let lo: f64 = fmin(x, y);
+        let hi: f64 = fmax(x, y);
+        if lo > dist(a, b) + 0.5f64 || hi < -0.5f64 {
+            i += 1;
+            continue;
+        }
+        b = add(a, mul(u, fmax(hi, dist(a, b))));
+        a = add(a, mul(u, fmin(lo, 0.0f64)));
+        width = fmax(width, s.width);
+        // The longer line may now reach lines passed over earlier.
+        supports.swap_remove(i);
+        i = 0;
     }
-    (*(*g).supports.offset({
-        let old = (*g).supports_n;
-        (*g).supports_n += 1;
-        old
-    } as isize)) = Support {
+    supports.push(Support {
         a: a,
         b: b,
         width: width,
-    };
+    });
+    true
 }
 
-unsafe fn find_supports(g: *mut Platform, first_floor: bool) {
+unsafe fn support_add(g: *mut Platform, supports: &mut Vec<Support>, a: V, b: V, width: f64) {
+    if !merge_support(supports, a, b, width) {
+        (*(*g).f).limited = true;
+    }
+}
+
+/// Frees the bearing lines that `find_supports` handed to a platform.
+///
+unsafe fn find_supports(g: *mut Platform<'_>, first_floor: bool) -> Vec<Support> {
     let p: *mut Json = (*g).p;
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
     let beams: *mut Json = get(p, c"beams".as_ptr().cast_mut());
-    (*g).supports =
-        (resize(null_mut::<c_void>(), 2048usize * size_of::<Support>()) as *mut Support);
+    let mut supports: Vec<Support> = Vec::new();
     if !first_floor {
         let mut faces: Faces = detect(p, id((*g).level));
         if faces.limited {
@@ -1500,6 +1471,7 @@ unsafe fn find_supports(g: *mut Platform, first_floor: bool) {
                     {
                         support_add(
                             g,
+                            &mut supports,
                             pt(w, c"a".as_ptr().cast_mut()),
                             pt(w, c"b".as_ptr().cast_mut()),
                             num(w, c"thickness".as_ptr().cast_mut()),
@@ -1510,19 +1482,22 @@ unsafe fn find_supports(g: *mut Platform, first_floor: bool) {
             }
         }
         {
-            let mut i: i32 = 0;
-            while i < faces.edges {
+            // SAFETY: the faces hold `edges` stretches until they are freed below.
+            let stretches: &[Stretch] = unsafe { list(faces.edge, faces.edges) };
+            for &e in stretches {
+                let w: *mut Json = e.wall;
+                if (e.left < 0) != (e.right < 0)
+                    && !flag(w, c"bearing".as_ptr().cast_mut())
+                    && framed_wall(p, w)
                 {
-                    let e: Stretch = *faces.edge.offset(i as isize);
-                    let w: *mut Json = e.wall;
-                    if (((e.left < 0) as i32) != ((e.right < 0) as i32)
-                        && !flag(w, c"bearing".as_ptr().cast_mut())
-                        && (framed_wall(p, w) as i32) != 0)
-                    {
-                        support_add(g, e.a, e.b, num(w, c"thickness".as_ptr().cast_mut()));
-                    }
+                    support_add(
+                        g,
+                        &mut supports,
+                        e.a,
+                        e.b,
+                        num(w, c"thickness".as_ptr().cast_mut()),
+                    );
                 }
-                i += 1;
             }
         }
         free_faces(&raw mut faces);
@@ -1534,6 +1509,7 @@ unsafe fn find_supports(g: *mut Platform, first_floor: bool) {
                     if is(o, c"levelId".as_ptr().cast_mut(), id((*g).level)) {
                         support_add(
                             g,
+                            &mut supports,
                             pt(o, c"a".as_ptr().cast_mut()),
                             pt(o, c"b".as_ptr().cast_mut()),
                             num(o, c"width".as_ptr().cast_mut()),
@@ -1575,6 +1551,7 @@ unsafe fn find_supports(g: *mut Platform, first_floor: bool) {
                 ) {
                     support_add(
                         g,
+                        &mut supports,
                         pt(o, c"a".as_ptr().cast_mut()),
                         pt(o, c"b".as_ptr().cast_mut()),
                         0.0f64,
@@ -1595,6 +1572,7 @@ unsafe fn find_supports(g: *mut Platform, first_floor: bool) {
             j += 1;
         }
     }
+    supports
 }
 
 const PANEL_BOUNDARY: i32 = 0;
@@ -1651,15 +1629,6 @@ unsafe fn list<'a, T>(p: *const T, n: i32) -> &'a [T] {
     }
     // SAFETY: the caller guarantees `n` live items.
     unsafe { core::slice::from_raw_parts(p, n as usize) }
-}
-
-/// The lines that carry a platform's joists.
-///
-/// # Safety
-/// The platform's supports must stay live and unchanged while in use.
-unsafe fn bearings<'a>(g: *mut Platform) -> &'a [Support] {
-    // SAFETY: `supports` holds `supports_n` items.
-    unsafe { list((*g).supports, (*g).supports_n) }
 }
 
 impl FloorPanel {
@@ -2182,7 +2151,7 @@ unsafe fn choose_span(g: *mut Platform, bay: &JoistBay, work: &mut BayWork) -> V
     if !bay.marker.is_null() {
         return forward_span(unit(vec(bay.marker)));
     }
-    let supports: &[Support] = bearings(g);
+    let supports: &[Support] = (*g).supports;
     let mut dirs: Vec<(V, f64)> = Vec::new();
     for pc in &bay.panels {
         tally_directions(&pc.p, &mut dirs);
@@ -2278,7 +2247,7 @@ unsafe fn frame_joist_line(
     } else {
         c"ceiling-joist".as_ptr().cast_mut()
     };
-    let supports: &[Support] = bearings(g);
+    let supports: &[Support] = (*g).supports;
     let lap: f64 = (*g).lap;
     let mut holes = [Range1::default(); GAP_LIMIT];
     let origin: V = mul(axis, pos);
@@ -2318,6 +2287,37 @@ unsafe fn frame_joist_line(
     }
 }
 
+/// Members `lo` up to `hi` of a frame, or none when the range does not fit.
+fn members(items: &[Timber], lo: i32, hi: i32) -> &[Timber] {
+    match (usize::try_from(lo), usize::try_from(hi)) {
+        (Ok(lo), Ok(hi)) => items.get(lo..hi).unwrap_or(&[]),
+        _ => &[],
+    }
+}
+
+/// Where blocks go between two joist lines, measured along `dir`. Each joist
+/// of the first line longer than 96 inches gets a block at its middle when a
+/// joist of the second line runs past that point. Alternate rows are offset to
+/// each side so the blocks can be end nailed.
+fn block_offsets(prev: &[Timber], next: &[Timber], dir: V, parity: i32) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for m in prev {
+        let a: V = flat(m.a);
+        let b: V = flat(m.b);
+        if dist(a, b) <= 96.0f64 {
+            continue;
+        }
+        let t: f64 = dot(midpoint(a, b), dir);
+        let beside = next.iter().any(|other| {
+            !(t <= dot(flat(other.a), dir) + 1.0f64 || t >= dot(flat(other.b), dir) - 1.0f64)
+        });
+        if beside {
+            out.push(t + if (parity & 1) != 0 { 0.75f64 } else { -0.75f64 });
+        }
+    }
+    out
+}
+
 unsafe fn block_between(
     g: *mut Platform,
     dir: V,
@@ -2331,52 +2331,25 @@ unsafe fn block_between(
     s1: f64,
 ) {
     let f: *mut HouseFrame = (*g).f;
-    {
-        let mut i: i32 = start;
-        'cycle1: while i < prev_end {
-            {
-                let m: Timber = *(*f).items.offset(i as isize);
-                let a: V = flat(m.a);
-                let b: V = flat(m.b);
-                if dist(a, b) <= 96.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let center: V = midpoint(a, b);
-                {
-                    let mut j: i32 = mid;
-                    'cycle2: while j < end {
-                        {
-                            let other: Timber = *(*f).items.offset(j as isize);
-                            let mut t: f64 = dot(center, dir);
-                            if s1 - s0 > (*g).spacing * 1.6f64
-                                || s1 - s0 < (*(*g).stock).width + 2.0f64
-                                || t <= dot(flat(other.a), dir) + 1.0f64
-                                || t >= dot(flat(other.b), dir) - 1.0f64
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            t += if (parity & 1) != 0 {
-                                0.75f64
-                            } else {
-                                (-0.75f64)
-                            };
-                            let x: V = position2(dir, axis, t, s0 + (*(*g).stock).width * 0.5f64);
-                            let y: V = position2(dir, axis, t, s1 - (*(*g).stock).width * 0.5f64);
-                            add_joist(g, x, y, c"blocking".as_ptr().cast_mut(), 1.5f64);
-                            break 'cycle2;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+    let width: f64 = (*(*g).stock).width;
+    if s1 - s0 > (*g).spacing * 1.6f64 || s1 - s0 < width + 2.0f64 {
+        return;
+    }
+    let offsets: Vec<f64> = {
+        // SAFETY: the frame holds `n` members. Both lines were placed before
+        // this call, and the view ends before any block is added.
+        let items: &[Timber] = unsafe { list((*f).items, (*f).n) };
+        block_offsets(
+            members(items, start, prev_end),
+            members(items, mid, end),
+            dir,
+            parity,
+        )
+    };
+    for t in offsets {
+        let x: V = position2(dir, axis, t, s0 + width * 0.5f64);
+        let y: V = position2(dir, axis, t, s1 - width * 0.5f64);
+        add_joist(g, x, y, c"blocking".as_ptr().cast_mut(), 1.5f64);
     }
 }
 
@@ -2879,12 +2852,13 @@ unsafe fn platform_group(
         ),
         ..Default::default()
     };
-    find_supports(&raw mut g, !ceiling && below.is_null());
+    let supports = find_supports(&raw mut g, !ceiling && below.is_null());
+    g.supports = &supports;
     let mut work = BayWork::default();
     let mut bays = if (*f).limited {
         Vec::new()
     } else {
-        match panel_groups(PlanRef::from_raw(lines), bearings(&raw mut g)) {
+        match panel_groups(PlanRef::from_raw(lines), g.supports) {
             Some(bays) => bays,
             None => {
                 (*f).limited = true;
@@ -2908,7 +2882,6 @@ unsafe fn platform_group(
         }
         frame_bay(g, &mut bays[i], &mut work, ref_, parity);
     }
-    free(g.supports as *mut c_void);
     drop(lines);
     drop(holes);
 }
@@ -3222,15 +3195,12 @@ unsafe fn frame_plate(p: *mut Json, l: *mut Json, mut known: *mut Faces) -> f64 
     }
     let mut h: f64 = 0.0f64;
     {
-        let mut j: i32 = 0;
-        while j < (*known).edges {
-            {
-                let e: Stretch = *(*known).edge.offset(j as isize);
-                if (((e.left < 0) as i32) != ((e.right < 0) as i32)) {
-                    h = fmax(h, stretch_height(p, e, true));
-                }
+        // SAFETY: the faces hold `edges` stretches until they are freed below.
+        let stretches: &[Stretch] = unsafe { list((*known).edge, (*known).edges) };
+        for &e in stretches {
+            if (e.left < 0) != (e.right < 0) {
+                h = fmax(h, stretch_height(p, e, true));
             }
-            j += 1;
         }
     }
     free_faces(&raw mut owned);
@@ -3298,74 +3268,57 @@ unsafe fn truss_label(m: *mut Timber, kind: *mut i8, span: f64, pitch: f64) {
     );
 }
 
-#[repr(C)]
 #[derive(Copy, Clone, Default)]
-struct RoofLayout {
+struct RoofLayout<'a> {
     pub plane: PitchFrame,
     pub l: *mut Json,
     pub s: *mut Json,
     pub f: *mut HouseFrame,
-    pub edges: *mut RoofLine,
-    pub n: i32,
+    pub edges: &'a [RoofLine],
     pub plate: f64,
     pub spacing: f64,
     pub ridge: bool,
     pub fascia: bool,
 }
-unsafe fn roof_end(layout: RoofLayout, q: V) -> *mut RoofLine {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < layout.n {
-            {
-                let e: *mut RoofLine = layout.edges.offset(i as isize);
-                if (*e).plane != layout.plane.o && (*e).other != layout.plane.o {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let d: V = sub((*e).b, (*e).a);
-                let t: f64 = clamp(
-                    dot(sub(q, (*e).a), d) / fmax(0.0001f64, dot(d, d)),
-                    0.0f64,
-                    1.0f64,
-                );
-                if dist(q, interpolate((*e).a, (*e).b, t)) < 0.05f64 {
-                    return e;
-                }
-            }
-            i += 1;
+/// The first roof edge of `plane` that passes through `q`.
+fn edge_near(edges: &[RoofLine], plane: *mut Json, q: V) -> Option<RoofLine> {
+    edges.iter().copied().find(|e| {
+        if e.plane != plane && e.other != plane {
+            return false;
         }
-    }
-    return null_mut::<RoofLine>();
+        let d: V = sub(e.b, e.a);
+        let t: f64 = clamp(
+            dot(sub(q, e.a), d) / fmax(0.0001f64, dot(d, d)),
+            0.0f64,
+            1.0f64,
+        );
+        dist(q, interpolate(e.a, e.b, t)) < 0.05f64
+    })
 }
 
-unsafe fn end_cut(layout: RoofLayout, e: *mut RoofLine) -> f64 {
-    if e.is_null() {
+fn roof_end(layout: RoofLayout, q: V) -> Option<RoofLine> {
+    edge_near(layout.edges, layout.plane.o, q)
+}
+
+/// How much a rafter or chord stops short of the roof edge it ends on.
+fn end_cut(layout: RoofLayout, e: Option<RoofLine>) -> f64 {
+    let Some(e) = e else {
         return 0.0f64;
-    }
-    if (*e).kind == EDGE_RIDGE || (*e).kind == EDGE_TOP {
-        return if (layout.plane.truss as i32) != 0 || !layout.ridge {
+    };
+    if e.kind == EDGE_RIDGE || e.kind == EDGE_TOP {
+        return if layout.plane.truss || !layout.ridge {
             0.0f64
         } else {
             0.75f64
         };
     }
-    if (*e).kind == EDGE_EAVE {
-        return if (layout.fascia as i32) != 0 {
-            1.5f64
-        } else {
-            0.0f64
-        };
+    if e.kind == EDGE_EAVE {
+        return if layout.fascia { 1.5f64 } else { 0.0f64 };
     }
-    if (*e).kind == EDGE_HIP || (*e).kind == EDGE_VALLEY {
-        return 0.75f64
-            / fmax(
-                0.2f64,
-                fabs(cross(layout.plane.u, unit(sub((*e).b, (*e).a)))),
-            );
+    if e.kind == EDGE_HIP || e.kind == EDGE_VALLEY {
+        return 0.75f64 / fmax(0.2f64, fabs(cross(layout.plane.u, unit(sub(e.b, e.a)))));
     }
-    return 0.0f64;
+    0.0f64
 }
 
 unsafe fn tie_rafters(layout: RoofLayout, other: *mut Json, mut x: f64, peak: f64) {
@@ -3404,6 +3357,43 @@ unsafe fn tie_rafters(layout: RoofLayout, other: *mut Json, mut x: f64, peak: f6
             y,
         ),
     );
+}
+
+/// The webs of half a truss and how many there are. Each is the distance up
+/// the slope of its end on the bottom chord, then of its end on the top chord.
+/// A `lone` half has no partner across the ridge, and of two partners only the
+/// `first` gets the shared king post.
+fn truss_webs(
+    raised: bool,
+    lone: bool,
+    first: bool,
+    heel: f64,
+    peak: f64,
+    run: f64,
+) -> ([[f64; 2]; 3], usize) {
+    let mut webs = [[0.0f64; 2]; 3];
+    let mut n = 0usize;
+    let mut web = |low: f64, high: f64| {
+        webs[n] = [low, high];
+        n += 1;
+    };
+    if raised {
+        web(heel + 0.75f64, heel + 0.75f64);
+    }
+    if lone {
+        web(peak - 0.75f64, peak - 0.75f64);
+        if run > 120.0f64 {
+            web(peak - 0.75f64, heel + run * 0.5f64);
+        }
+    } else if run <= 96.0f64 {
+        if first {
+            web(peak, peak);
+        }
+    } else {
+        web(heel + (2.0f64 * run) / 3.0f64, heel + run * 0.5f64);
+        web(heel + (2.0f64 * run) / 3.0f64, peak - 1.0f64);
+    }
+    (webs, n)
 }
 
 unsafe fn truss_half(
@@ -3447,104 +3437,32 @@ unsafe fn truss_half(
         );
     }
     frame_add(layout.f, m);
-    let mut ab: [[f64; 2]; 3] = [[0.0; 2]; 3];
-    let mut n: i32 = 0;
-    if raised {
-        (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(0isize)) = {
-            let value = heel + 0.75f64;
-            (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(1isize)) =
-                value;
-            value
-        };
-        n += 1;
-    }
-    if other.is_null() {
-        (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(0isize)) = {
-            let value = peak - 0.75f64;
-            (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(1isize)) =
-                value;
-            value
-        };
-        n += 1;
-        if run > 120.0f64 {
-            (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(0isize)) =
-                peak - 0.75f64;
-            (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(1isize)) =
-                heel + run * 0.5f64;
-            n += 1;
-        }
-    } else if run <= 96.0f64 {
-        if first {
-            (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(0isize)) = {
-                let value = peak;
-                (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(1isize)) =
-                    value;
-                value
-            };
-            n += 1;
-        }
-    } else {
-        (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(0isize)) =
-            heel + (2.0f64 * run) / 3.0f64;
-        (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(1isize)) =
-            heel + run * 0.5f64;
-        n += 1;
-        (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(0isize)) =
-            heel + (2.0f64 * run) / 3.0f64;
-        (*((&raw mut ab as *mut [f64; 2]).offset(n as isize) as *mut f64).offset(1isize)) =
-            peak - 1.0f64;
-        n += 1;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: V = on_slope(
-                    g,
-                    x,
-                    *((&raw mut ab as *mut [f64; 2]).offset(i as isize) as *mut f64).offset(0isize),
-                );
-                let b: V = on_slope(
-                    g,
-                    x,
-                    *((&raw mut ab as *mut [f64; 2]).offset(i as isize) as *mut f64).offset(1isize),
-                );
-                web_member(
-                    layout.f,
-                    m,
-                    g.u,
-                    a,
-                    b,
-                    bc,
-                    below
-                        + ((*((&raw mut ab as *mut [f64; 2]).offset(i as isize) as *mut f64)
-                            .offset(1isize))
-                            - base)
-                            * g.slope,
-                );
-            }
-            i += 1;
-        }
+    let (webs, n) = truss_webs(raised, other.is_null(), first, heel, peak, run);
+    for &[lo, hi] in &webs[..n] {
+        let a: V = on_slope(g, x, lo);
+        let b: V = on_slope(g, x, hi);
+        web_member(layout.f, m, g.u, a, b, bc, below + (hi - base) * g.slope);
     }
 }
 
 unsafe fn rafter_interval(layout: RoofLayout, x: f64, lo: f64, hi: f64, index: i32) {
     let g: PitchFrame = layout.plane;
-    let e0: *mut RoofLine = roof_end(layout, on_slope(g, x, lo));
-    let e1: *mut RoofLine = roof_end(layout, on_slope(g, x, hi));
+    let e0: Option<RoofLine> = roof_end(layout, on_slope(g, x, lo));
+    let e1: Option<RoofLine> = roof_end(layout, on_slope(g, x, hi));
     let start: f64 = lo + end_cut(layout, e0);
     let end: f64 = hi - end_cut(layout, e1);
     if end - start < 6.0f64 {
         return;
     }
-    let mut other: *mut Json = if !e1.is_null() && (*e1).kind == EDGE_RIDGE {
-        (if (*e1).plane == g.o {
-            (*e1).other
-        } else {
-            (*e1).plane
-        })
-    } else {
-        null_mut::<Json>()
+    let mut other: *mut Json = match e1 {
+        Some(e) if e.kind == EDGE_RIDGE => {
+            if e.plane == g.o {
+                e.other
+            } else {
+                e.plane
+            }
+        }
+        _ => null_mut::<Json>(),
     };
     if !other.is_null() && dot(g.u, unit(pt(other, c"up".as_ptr().cast_mut()))) > (-0.5f64) {
         other = null_mut::<Json>();
@@ -3584,7 +3502,7 @@ unsafe fn rafter_interval(layout: RoofLayout, x: f64, lo: f64, hi: f64, index: i
         return;
     }
     if g.truss {
-        if !e0.is_null() && (*e0).kind == EDGE_EAVE {
+        if e0.is_some_and(|e| e.kind == EDGE_EAVE) {
             truss_half(
                 layout,
                 m,
@@ -3816,18 +3734,18 @@ fn slanted(kind: i32) -> bool {
     return kind == EDGE_HIP || kind == EDGE_VALLEY;
 }
 
-unsafe fn same_beam(edge: *mut RoofLine, line: RoofLine) -> bool {
-    let u: V = unit(sub((*edge).b, (*edge).a));
-    let a: V = sub(line.a, (*edge).a);
-    let b: V = sub(line.b, (*edge).a);
-    if (*edge).kind != line.kind
+fn same_beam(edge: &mut RoofLine, rise: V, line: RoofLine, line_up: V) -> bool {
+    let u: V = unit(sub(edge.b, edge.a));
+    let a: V = sub(line.a, edge.a);
+    let b: V = sub(line.b, edge.a);
+    if edge.kind != line.kind
         || fabs(cross(u, unit(sub(b, a)))) > 0.02f64
         || fabs(cross(u, a)) > 2.0f64
         || fabs(cross(u, b)) > 2.0f64
     {
         return false;
     }
-    let len: f64 = dist((*edge).a, (*edge).b);
+    let len: f64 = dist(edge.a, edge.b);
     let x: f64 = dot(a, u);
     let y: f64 = dot(b, u);
     let lo: f64 = fmin(x, y);
@@ -3835,205 +3753,157 @@ unsafe fn same_beam(edge: *mut RoofLine, line: RoofLine) -> bool {
     if fmin(len, hi) - fmax(0.0f64, lo) <= 0.5f64 * fmin(len, hi - lo) {
         return false;
     }
-    let z: f64 = (*edge).ha;
-    let slope: f64 = ((*edge).hb - z) / len;
+    let z: f64 = edge.ha;
+    let slope: f64 = (edge.hb - z) / len;
     if fabs((z + slope * x) - line.ha) > 2.0f64 || fabs((z + slope * y) - line.hb) > 2.0f64 {
         return false;
     }
-    let base: V = (*edge).a;
+    let base: V = edge.a;
     if lo < 0.0f64 {
-        (*edge).a = add(base, mul(u, lo));
-        (*edge).ha = z + slope * lo;
+        edge.a = add(base, mul(u, lo));
+        edge.ha = z + slope * lo;
     }
     if hi > len {
-        (*edge).b = add(base, mul(u, hi));
-        (*edge).hb = z + slope * hi;
+        edge.b = add(base, mul(u, hi));
+        edge.hb = z + slope * hi;
     }
-    if (*edge).plane != line.plane
-        && ((*edge).other.is_null()
-            || dot(
-                pt((*edge).plane, c"up".as_ptr().cast_mut()),
-                pt(line.plane, c"up".as_ptr().cast_mut()),
-            ) < (-0.5f64))
-    {
-        (*edge).other = line.plane;
+    if edge.plane != line.plane && (edge.other.is_null() || dot(rise, line_up) < -0.5) {
+        edge.other = line.plane;
     }
-    return true;
+    true
 }
 
-unsafe fn pitch_edges(
-    p: *mut Json,
-    l: *mut Json,
-    result: *mut *mut RoofLine,
-    f: *mut HouseFrame,
-) -> i32 {
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    let mut count0: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(planes) {
-            if is(at(planes, i), c"levelId".as_ptr().cast_mut(), id(l)) {
-                let n: i32 = count(get(at(planes, i), c"outline".as_ptr().cast_mut()));
-                if n > 16384 - count0 {
-                    (*f).limited = true;
-                    return 0;
-                }
-                if n >= 3 {
-                    count0 += n;
-                }
+fn finish_eaves(edges: &mut [RoofLine]) {
+    let n = edges.len();
+    for j in 0..n {
+        let line = edges[j];
+        if line.kind != EDGE_EAVE || dist(line.a, line.b) < 6.0 {
+            continue;
+        }
+        let dir = unit(sub(line.b, line.a));
+        if dir.x.abs() < dir.y.abs() {
+            if slanted(edges[(j + n - 1) % n].kind) {
+                edges[j].ma = mul(dir, 1.5);
             }
-            i += 1;
+            if slanted(edges[(j + 1) % n].kind) {
+                edges[j].mb = mul(dir, -1.5);
+            }
         }
     }
-    if count0 == 0 {
-        return 0;
+}
+
+struct RoofEdges {
+    planes: Vec<(PitchFrame, std::ops::Range<usize>)>,
+    edges: Vec<RoofLine>,
+    beams: Vec<(RoofLine, V)>,
+}
+
+fn share_beam(beams: &mut Vec<(RoofLine, V)>, line: RoofLine, rise: V) -> Option<usize> {
+    if !(line.kind == EDGE_RIDGE || slanted(line.kind)) || !(dist(line.a, line.b) >= 3.0) {
+        return None;
     }
-    let all: *mut RoofLine = (resize(
-        null_mut::<c_void>(),
-        ((count0 as usize) * 2usize * size_of::<RoofLine>()),
-    ) as *mut RoofLine);
-    let beam: *mut RoofLine = all.offset(count0 as isize);
-    let shared: *mut i32 =
-        (resize(null_mut::<c_void>(), ((count0 as usize) * size_of::<i32>())) as *mut i32);
-    let mut n: i32 = 0;
-    let mut b: i32 = 0;
+    if let Some(i) = beams
+        .iter_mut()
+        .position(|(edge, u)| same_beam(edge, *u, line, rise))
     {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l))
-                    || count(get(o, c"outline".as_ptr().cast_mut())) < 3
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let g: PitchFrame = pitch_frame(o);
-                let sign: f64 = (if polygon_signed_area(g.ring) >= 0.0f64 {
-                    1
-                } else {
-                    (-1i32)
-                }) as f64;
-                let start: i32 = n;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(g.ring) {
-                        {
-                            let a: V = xy(at(g.ring, j));
-                            let end: V = xy(at(g.ring, (j + 1) % count(g.ring)));
-                            let dir: V = unit(sub(end, a));
-                            let inside0: V = mul(perp(dir), sign);
-                            let k: f64 = dot(inside0, g.u);
-                            let kind: i32 = if fabs(dot(dir, g.t)) > 0.985f64 {
-                                (if k > 0.0f64 { EDGE_EAVE } else { EDGE_RIDGE })
-                            } else {
-                                (if fabs(dot(dir, g.u)) > 0.985f64 {
-                                    EDGE_RAKE
-                                } else {
-                                    (if k < 0.0f64 { EDGE_HIP } else { EDGE_VALLEY })
-                                })
-                            };
-                            let line: RoofLine = RoofLine {
-                                a: a,
-                                b: end,
-                                out: mul(inside0, -1i32 as f64),
-                                ha: roof_z(o, a),
-                                hb: roof_z(o, end),
-                                plane: o,
-                                kind: kind,
-                                ..Default::default()
-                            };
-                            (*shared.offset(n as isize)) = -1i32;
-                            if (kind == EDGE_RIDGE || (slanted(kind) as i32) != 0)
-                                && dist(a, end) >= 3.0f64
-                            {
-                                let mut t: i32 = 0;
-                                while (t < b && !same_beam(beam.offset(t as isize), line)) {
-                                    t += 1;
-                                }
-                                if t == b {
-                                    (*beam.offset({
-                                        let old = b;
-                                        b += 1;
-                                        old
-                                    }
-                                        as isize)) = line;
-                                }
-                                (*shared.offset(n as isize)) = t;
-                            }
-                            (*all.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = line;
-                        }
-                        j += 1;
-                    }
-                }
-                {
-                    let mut j: i32 = start;
-                    'cycle5: while j < n {
-                        {
-                            let e: *mut RoofLine = all.offset(j as isize);
-                            if (*e).kind != EDGE_EAVE || dist((*e).a, (*e).b) < 6.0f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let dir: V = unit(sub((*e).b, (*e).a));
-                            if fabs(dir.x) < fabs(dir.y) {
-                                if slanted(
-                                    (*all.offset(
-                                        (if j == start { (n - 1) } else { (j - 1) }) as isize,
-                                    ))
-                                    .kind,
-                                ) {
-                                    (*e).ma = mul(dir, 1.5f64);
-                                }
-                                if slanted(
-                                    (*all.offset(
-                                        (if j == n - 1 { start } else { (j + 1) }) as isize,
-                                    ))
-                                    .kind,
-                                ) {
-                                    (*e).mb = mul(dir, -1.5f64);
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+        return Some(i);
+    }
+    beams.push((line, rise));
+    Some(beams.len() - 1)
+}
+
+fn pitch_line(g: PitchFrame, sign: f64, a: V, b: V, ha: f64, hb: f64) -> RoofLine {
+    let dir = unit(sub(b, a));
+    let inside = mul(perp(dir), sign);
+    let k = dot(inside, g.u);
+    let kind = if dot(dir, g.t).abs() > 0.985 {
+        if k > 0.0 {
+            EDGE_EAVE
+        } else {
+            EDGE_RIDGE
+        }
+    } else if dot(dir, g.u).abs() > 0.985 {
+        EDGE_RAKE
+    } else if k < 0.0 {
+        EDGE_HIP
+    } else {
+        EDGE_VALLEY
+    };
+    RoofLine {
+        a,
+        b,
+        out: mul(inside, -1.0),
+        ha,
+        hb,
+        plane: g.o,
+        kind,
+        ..Default::default()
+    }
+}
+
+unsafe fn pitch_edges(p: *mut Json, l: *mut Json, f: *mut HouseFrame) -> Option<RoofEdges> {
+    let planes = get(p, c"roofPlanes".as_ptr().cast_mut());
+    let mut frames = Vec::new();
+    let mut total = 0;
+    for i in 0..count(planes) {
+        let o = at(planes, i);
+        if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
+            continue;
+        }
+        let n = count(get(o, c"outline".as_ptr().cast_mut())) as usize;
+        if n > 16384 - total {
+            (*f).limited = true;
+            return None;
+        }
+        if n >= 3 {
+            frames.push((pitch_frame(o), total..total + n));
+            total += n;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if (*shared.offset(i as isize)) >= 0 {
-                let e: RoofLine = *beam.offset(*shared.offset(i as isize) as isize);
-                (*all.offset(i as isize)).other = if (*all.offset(i as isize)).plane == e.plane {
-                    e.other
-                } else {
-                    e.plane
-                };
-            }
-            i += 1;
+    if total == 0 {
+        return None;
+    }
+    let mut edges = Vec::with_capacity(total);
+    let mut beams = Vec::new();
+    let mut shared = Vec::with_capacity(total);
+    for (g, range) in &frames {
+        let sign = if polygon_signed_area(g.ring) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let rise = pt(g.o, c"up".as_ptr().cast_mut());
+        let n = range.len() as i32;
+        for j in 0..n {
+            let a = xy(at(g.ring, j));
+            let b = xy(at(g.ring, (j + 1) % n));
+            let line = pitch_line(*g, sign, a, b, roof_z(g.o, a), roof_z(g.o, b));
+            shared.push(share_beam(&mut beams, line, rise));
+            edges.push(line);
+        }
+        finish_eaves(&mut edges[range.clone()]);
+    }
+    for (line, beam) in edges.iter_mut().zip(shared) {
+        if let Some(i) = beam {
+            let (edge, _) = beams[i];
+            line.other = if line.plane == edge.plane {
+                edge.other
+            } else {
+                edge.plane
+            };
         }
     }
-    free(shared as *mut c_void);
-    (*result) = all;
-    return b;
+    Some(RoofEdges {
+        planes: frames,
+        edges,
+        beams,
+    })
 }
 
 unsafe fn frame_roofs(f: *mut HouseFrame, p: *mut Json, l: *mut Json, faces: *mut Faces) {
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
     let s: *mut Json = settings(p);
     let lines: *mut Json = get(p, c"framingLines".as_ptr().cast_mut());
-    let mut layout: RoofLayout = RoofLayout {
+    let mut layout = RoofLayout {
         l: l,
         s: s,
         f: f,
@@ -4047,161 +3917,113 @@ unsafe fn frame_roofs(f: *mut HouseFrame, p: *mut Json, l: *mut Json, faces: *mu
         fascia: option(s, c"subfascia".as_ptr().cast_mut(), true),
         ..Default::default()
     };
-    let mut all: *mut RoofLine = null_mut::<RoofLine>();
-    let seams: i32 = pitch_edges(p, l, &raw mut all, f);
-    if all.is_null() {
+    let Some(roof) = pitch_edges(p, l, f) else {
         return;
-    }
-    let mut offset: i32 = 0;
-    let mut ref_: V = v(0.0f64, 0.0f64);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(lines) {
-            {
-                let o: *mut Json = at(lines, i);
-                if (is(o, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-                    && (is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"reference-marker".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                {
-                    ref_ = pt(o, c"a".as_ptr().cast_mut());
-                    break 'cycle1;
-                }
-            }
-            i += 1;
+    };
+    let mut reference = v(0.0, 0.0);
+    for i in 0..count(lines) {
+        let o = at(lines, i);
+        if is(o, c"levelId".as_ptr().cast_mut(), id(l))
+            && is(
+                o,
+                c"kind".as_ptr().cast_mut(),
+                c"reference-marker".as_ptr().cast_mut(),
+            )
+        {
+            reference = pt(o, c"a".as_ptr().cast_mut());
+            break;
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(planes) {
-            {
-                let o: *mut Json = at(planes, i);
-                if (!is(o, c"levelId".as_ptr().cast_mut(), id(l))
-                    || count(get(o, c"outline".as_ptr().cast_mut())) < 3
-                    || ((*f).limited as i32) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                layout.plane = pitch_frame(o);
-                layout.edges = all.offset(offset as isize);
-                layout.n = count(layout.plane.ring);
-                offset += layout.n;
-                roof_plane_frame(layout, ref_);
-            }
-            i += 1;
+    for (plane, range) in &roof.planes {
+        if (*f).limited {
+            return;
         }
+        layout.plane = *plane;
+        layout.edges = &roof.edges[range.clone()];
+        roof_plane_frame(layout, reference);
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < offset + seams && !(*f).limited {
+    let eaves = roof.edges.iter().filter(|e| e.kind == EDGE_EAVE);
+    for &e in eaves.chain(roof.beams.iter().map(|(e, _)| e)) {
+        if (*f).limited {
+            break;
+        }
+        let len = dist(e.a, e.b);
+        if len < 3.0 {
+            continue;
+        }
+        let g: PitchFrame = pitch_frame(e.plane);
+        if e.kind == EDGE_EAVE && (layout.fascia as i32) != 0 && len >= 6.0f64 {
+            let shift: V = mul(e.out, -0.75f64);
+            let y: f64 = rafter_top(g, e.a) - (*g.stock).depth * 0.5f64;
+            frame_add(
+                f,
+                board(
+                    l,
+                    g.o,
+                    FRAME_ROOF,
+                    c"subfascia".as_ptr().cast_mut(),
+                    g.stock,
+                    add(add(e.a, e.ma), shift),
+                    add(add(e.b, e.mb), shift),
+                    y,
+                    y,
+                ),
+            );
+            continue;
+        }
+        let ridge: bool = e.kind == EDGE_RIDGE || e.kind == EDGE_TOP;
+        if ridge {
+            if !layout.ridge
+                || ((g.truss as i32) != 0
+                    && (e.other.is_null()
+                        || (is(
+                            e.other,
+                            c"framing".as_ptr().cast_mut(),
+                            c"trusses".as_ptr().cast_mut(),
+                        ) as i32)
+                            != 0))
             {
-                let e: RoofLine = *all.offset(i as isize);
-                if i < offset && e.kind != EDGE_EAVE {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let len: f64 = dist(e.a, e.b);
-                if len < 3.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let g: PitchFrame = pitch_frame(e.plane);
-                if e.kind == EDGE_EAVE && (layout.fascia as i32) != 0 && len >= 6.0f64 {
-                    let shift: V = mul(e.out, -0.75f64);
-                    let y: f64 = rafter_top(g, e.a) - (*g.stock).depth * 0.5f64;
-                    frame_add(
-                        f,
-                        board(
-                            l,
-                            g.o,
-                            FRAME_ROOF,
-                            c"subfascia".as_ptr().cast_mut(),
-                            g.stock,
-                            add(add(e.a, e.ma), shift),
-                            add(add(e.b, e.mb), shift),
-                            y,
-                            y,
-                        ),
-                    );
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let ridge: bool = e.kind == EDGE_RIDGE || e.kind == EDGE_TOP;
-                if ridge {
-                    if !layout.ridge
-                        || ((g.truss as i32) != 0
-                            && (e.other.is_null()
-                                || (is(
-                                    e.other,
-                                    c"framing".as_ptr().cast_mut(),
-                                    c"trusses".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0))
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                } else if e.kind != EDGE_HIP && e.kind != EDGE_VALLEY {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut stock: *mut Lumber = if g.stock >= lumber(c"2x12".as_ptr().cast_mut()) {
-                    lumber(c"2x12".as_ptr().cast_mut())
+                continue;
+            }
+        } else if e.kind != EDGE_HIP && e.kind != EDGE_VALLEY {
+            continue;
+        }
+        let mut stock: *mut Lumber = if g.stock >= lumber(c"2x12".as_ptr().cast_mut()) {
+            lumber(c"2x12".as_ptr().cast_mut())
+        } else {
+            g.stock.offset(1isize)
+        };
+        if ridge {
+            while stock < lumber(c"2x12".as_ptr().cast_mut())
+                && (*stock).depth < (*g.stock).depth * g.secant
+            {
+                stock = stock.add(1);
+            }
+        }
+        let drop: f64 = (*stock).depth * hypot(1.0f64, (e.hb - e.ha) / len) * 0.5f64 + g.drop;
+        frame_add(
+            f,
+            board(
+                l,
+                e.plane,
+                FRAME_ROOF,
+                if (ridge as i32) != 0 {
+                    c"ridge".as_ptr().cast_mut()
                 } else {
-                    g.stock.offset(1isize)
-                };
-                if ridge {
-                    while stock < lumber(c"2x12".as_ptr().cast_mut())
-                        && (*stock).depth < (*g.stock).depth * g.secant
-                    {
-                        stock = stock.add(1);
-                    }
-                }
-                let drop: f64 =
-                    (*stock).depth * hypot(1.0f64, (e.hb - e.ha) / len) * 0.5f64 + g.drop;
-                frame_add(
-                    f,
-                    board(
-                        l,
-                        e.plane,
-                        FRAME_ROOF,
-                        if (ridge as i32) != 0 {
-                            c"ridge".as_ptr().cast_mut()
-                        } else {
-                            (if e.kind == EDGE_HIP {
-                                c"hip".as_ptr().cast_mut()
-                            } else {
-                                c"valley".as_ptr().cast_mut()
-                            })
-                        },
-                        stock,
-                        e.a,
-                        e.b,
-                        e.ha - drop,
-                        e.hb - drop,
-                    ),
-                );
-            }
-            i += 1;
-        }
+                    (if e.kind == EDGE_HIP {
+                        c"hip".as_ptr().cast_mut()
+                    } else {
+                        c"valley".as_ptr().cast_mut()
+                    })
+                },
+                stock,
+                e.a,
+                e.b,
+                e.ha - drop,
+                e.hb - drop,
+            ),
+        );
     }
-    free(all as *mut c_void);
 }
 
 #[no_mangle]
@@ -4562,6 +4384,35 @@ unsafe fn drawn_floor_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line
     }
 }
 
+/// The longest unbroken run of points under a roof, as its first and last
+/// index. The first run wins a tie.
+fn longest_cover(tops: &[Option<f64>]) -> (usize, usize) {
+    let (mut first, mut last, mut start) = (0usize, 0usize, 0usize);
+    for (i, top) in tops.iter().enumerate() {
+        if top.is_none() {
+            start = i + 1;
+            continue;
+        }
+        if i - start > last - first {
+            first = start;
+            last = i;
+        }
+    }
+    (first, last)
+}
+
+/// Whether the top chord runs straight through point `i`, which must have a
+/// point on each side.
+fn chord_straight(tops: &[f64], i: usize, step: f64) -> bool {
+    fabs((tops[i + 1] + tops[i - 1]) - 2.0f64 * tops[i]) <= 0.03f64 * step
+}
+
+/// Whether point `i`, which must have a point on each side, is no lower than
+/// both of them.
+fn chord_peak(tops: &[f64], i: usize) -> bool {
+    tops[i] >= tops[i - 1] && tops[i] >= tops[i + 1]
+}
+
 unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mut Json) {
     let a: V = pt(line, c"a".as_ptr().cast_mut());
     let b: V = pt(line, c"b".as_ptr().cast_mut());
@@ -4578,41 +4429,24 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
         .size,
     );
     let n: i32 = clamp(ceil(len / 3.0f64), 2.0f64, 8192.0f64) as i32;
-    let mut first: i32 = 0;
-    let mut last: i32 = 0;
-    let mut start: i32 = 0;
     let step: f64 = len / (n as f64);
-    let tops: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((n + 1) as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i <= n {
-            {
-                let pos: V = add(a, mul(u, (i as f64) * step));
-                let g: PitchFrame = high_roof(p, pos);
-                if g.o.is_null() {
-                    start = i + 1;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*tops.offset(i as isize)) =
-                    rafter_top(g, pos) - (*stock).depth * g.secant * 0.5f64;
-                if i - start > last - first {
-                    first = start;
-                    last = i;
-                }
-            }
-            i += 1;
-        }
+    let mut cover: Vec<Option<f64>> = Vec::with_capacity((n + 1) as usize);
+    for i in 0..=n {
+        let pos: V = add(a, mul(u, (i as f64) * step));
+        let g: PitchFrame = high_roof(p, pos);
+        cover.push(if g.o.is_null() {
+            None
+        } else {
+            Some(rafter_top(g, pos) - (*stock).depth * g.secant * 0.5f64)
+        });
     }
+    let (first, last) = longest_cover(&cover);
+    let (first, last) = (first as i32, last as i32);
     if last - first < 2 {
-        free(tops as *mut c_void);
         return;
     }
+    // Points off the roof are never read: only the covered run is framed.
+    let tops: Vec<f64> = cover.iter().map(|top| top.unwrap_or(0.0f64)).collect();
     let plate: f64 = frame_plate(p, l, null_mut::<Faces>());
     let bc: f64 = plate + (*stock).depth;
     let girder: bool = is(
@@ -4679,26 +4513,14 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
                     let mut i: i32 = first;
                     'cycle3: while i <= last && !(*f).limited {
                         {
-                            if (i > first
-                                && i < last
-                                && fabs(
-                                    ((*tops.offset((i + 1) as isize))
-                                        + (*tops.offset((i - 1) as isize)))
-                                        - 2.0f64 * (*tops.offset(i as isize)),
-                                ) <= 0.03f64 * step)
-                            {
+                            if i > first && i < last && chord_straight(&tops, i as usize, step) {
                                 {
                                     i += 1;
                                     continue 'cycle3;
                                 }
                             }
                             let end: V = add(base, mul(u, (i as f64) * step));
-                            if i == first
-                                || i == last
-                                || ((*tops.offset(i as isize)) >= (*tops.offset((i - 1) as isize))
-                                    && (*tops.offset(i as isize))
-                                        >= (*tops.offset((i + 1) as isize)))
-                            {
+                            if i == first || i == last || chord_peak(&tops, i as usize) {
                                 let pos: V = add(
                                     end,
                                     mul(
@@ -4710,9 +4532,7 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
                                         },
                                     ),
                                 );
-                                if (*tops.offset(i as isize)) - (*stock).depth * 0.5f64
-                                    > bc + 2.0f64
-                                {
+                                if tops[i as usize] - (*stock).depth * 0.5f64 > bc + 2.0f64 {
                                     web_member(
                                         f,
                                         m,
@@ -4720,7 +4540,7 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
                                         pos,
                                         pos,
                                         bc,
-                                        (*tops.offset(i as isize)) - (*stock).depth * 0.5f64,
+                                        tops[i as usize] - (*stock).depth * 0.5f64,
                                     );
                                 }
                             }
@@ -4739,15 +4559,14 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
                                 stock,
                                 from,
                                 end,
-                                *tops.offset(previous as isize),
-                                *tops.offset(i as isize),
+                                tops[previous as usize],
+                                tops[i as usize],
                             );
                             chord.chord = c"top".as_ptr().cast_mut();
                             chord.source = line;
                             frame_add(f, chord);
                             if dist(from, end) >= 72.0f64 {
-                                let rising: bool =
-                                    (*tops.offset(i as isize)) > (*tops.offset(previous as isize));
+                                let rising: bool = tops[i as usize] > tops[previous as usize];
                                 let lo: V = if (rising as i32) != 0 { from } else { end };
                                 let hi: V = if (rising as i32) != 0 { end } else { from };
                                 {
@@ -4755,13 +4574,12 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
                                     while j < 2 {
                                         {
                                             let t: f64 = 0.5f64 + (j as f64) / 3.0f64;
-                                            let h: f64 = (fmin(
-                                                *tops.offset(previous as isize),
-                                                *tops.offset(i as isize),
-                                            ) + t * fabs(
-                                                (*tops.offset(previous as isize))
-                                                    - (*tops.offset(i as isize)),
-                                            )) - (*stock).depth * 0.5f64;
+                                            let h: f64 =
+                                                (fmin(tops[previous as usize], tops[i as usize])
+                                                    + t * fabs(
+                                                        tops[previous as usize] - tops[i as usize],
+                                                    ))
+                                                    - (*stock).depth * 0.5f64;
                                             if h > bc + 6.0f64 {
                                                 web_member(
                                                     f,
@@ -4787,10 +4605,8 @@ unsafe fn drawn_roof_truss(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line:
             k += 1;
         }
     }
-    free(tops as *mut c_void);
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct BlockPoint {
     pub t: f64,
@@ -4799,6 +4615,35 @@ struct BlockPoint {
     pub depth: f64,
     pub group: i32,
     pub size: *mut i8,
+}
+
+/// Where a member running from `ma` to `mb` crosses a blocking line that starts
+/// at `a`, runs along `u` and is `len` long: the distance along the line and
+/// the fraction along the member.
+fn block_crossing(a: V, u: V, len: f64, ma: V, mb: V) -> Option<(f64, f64)> {
+    let delta: V = sub(ma, a);
+    let e: V = sub(mb, ma);
+    let den: f64 = cross(u, e);
+    if fabs(den) < 1e-05f64 {
+        return None;
+    }
+    let t: f64 = cross(delta, e) / den;
+    let k: f64 = cross(delta, u) / den;
+    if t < -1.0f64 || t > len + 1.0f64 || k < -0.001f64 || k > 1.001f64 {
+        return None;
+    }
+    Some((t, k))
+}
+
+/// The clear length between two crossed members and the height of a block
+/// there, when a block fits: start, end and height.
+fn block_gap(x: &BlockPoint, y: &BlockPoint) -> Option<(f64, f64, f64)> {
+    let start: f64 = x.t + x.width * 0.5f64;
+    let end: f64 = y.t - y.width * 0.5f64;
+    if end - start < 2.0f64 || end - start > 48.0f64 || x.group != y.group {
+        return None;
+    }
+    Some((start, end, (x.y + y.y) * 0.5f64))
 }
 
 unsafe fn drawn_blocks(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mut Json) {
@@ -4818,122 +4663,66 @@ unsafe fn drawn_blocks(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mu
         },
         c"inline".as_ptr().cast_mut(),
     );
-    let xs: *mut BlockPoint = (resize(
-        null_mut::<c_void>(),
-        ((((*f).n + 1) as usize) * size_of::<BlockPoint>()),
-    ) as *mut BlockPoint);
-    let mut n: i32 = 0;
+    let mut xs: Vec<BlockPoint> = Vec::new();
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*f).n {
+        // SAFETY: the frame holds `n` members. The view ends before a block is
+        // added, which is the only thing that can move them.
+        let items: &[Timber] = unsafe { list((*f).items, (*f).n) };
+        for m in items {
+            if m.level != l
+                || (!(strcmp(m.role, c"floor-joist".as_ptr().cast_mut()) == 0)
+                    && !(strcmp(m.role, c"ceiling-joist".as_ptr().cast_mut()) == 0)
+                    && !(strcmp(m.role, c"rafter".as_ptr().cast_mut()) == 0)
+                    && !(strcmp(m.role, c"trimmer-joist".as_ptr().cast_mut()) == 0)
+                    && (m.chord.is_null() || !(strcmp(m.chord, c"top".as_ptr().cast_mut()) == 0)))
             {
-                let m: Timber = *(*f).items.offset(i as isize);
-                if m.level != l
-                    || (!(strcmp(m.role, c"floor-joist".as_ptr().cast_mut()) == 0)
-                        && !(strcmp(m.role, c"ceiling-joist".as_ptr().cast_mut()) == 0)
-                        && !(strcmp(m.role, c"rafter".as_ptr().cast_mut()) == 0)
-                        && !(strcmp(m.role, c"trimmer-joist".as_ptr().cast_mut()) == 0)
-                        && (m.chord.is_null()
-                            || !(strcmp(m.chord, c"top".as_ptr().cast_mut()) == 0)))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let delta: V = sub(flat(m.a), a);
-                let e: V = sub(flat(m.b), flat(m.a));
-                let den: f64 = cross(u, e);
-                if fabs(den) < 1e-05f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = cross(delta, e) / den;
-                let k: f64 = cross(delta, u) / den;
-                if (t < (-1i32 as f64) || t > len + 1.0f64 || k < (-0.001f64) || k > 1.001f64) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*xs.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = BlockPoint {
-                    t: t,
-                    y: m.a.y + k * (m.b.y - m.a.y),
-                    width: m.width,
-                    depth: m.depth,
-                    group: m.group,
-                    size: m.size,
-                };
+                continue;
             }
-            i += 1;
+            let Some((t, k)) = block_crossing(a, u, len, flat(m.a), flat(m.b)) else {
+                continue;
+            };
+            xs.push(BlockPoint {
+                t: t,
+                y: m.a.y + k * (m.b.y - m.a.y),
+                width: m.width,
+                depth: m.depth,
+                group: m.group,
+                size: m.size,
+            });
         }
     }
-    // SAFETY: `xs` holds `f.n + 1` points and the first `n` were written above.
-    unsafe { core::slice::from_raw_parts_mut(xs, n as usize) }
-        .sort_unstable_by(|a, b| by_offset(a.t, b.t));
+    xs.sort_unstable_by(|a, b| by_offset(a.t, b.t));
     let mut index: i32 = 0;
-    {
-        let mut i: i32 = 1;
-        'cycle2: while i < n && !(*f).limited {
-            {
-                let x: BlockPoint = *xs.offset((i - 1) as isize);
-                let y: BlockPoint = *xs.offset(i as isize);
-                let start: f64 = x.t + x.width * 0.5f64;
-                let end: f64 = y.t - y.width * 0.5f64;
-                let h: f64 = (x.y + y.y) * 0.5f64;
-                if end - start < 2.0f64 || end - start > 48.0f64 || x.group != y.group {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let origin: V = add(
-                    a,
-                    mul(
-                        perp(u),
-                        if (stagger as i32) != 0 {
-                            (if ({
-                                let old = index;
-                                index += 1;
-                                old
-                            } % 2)
-                                != 0
-                            {
-                                0.75f64
-                            } else {
-                                (-0.75f64)
-                            })
-                        } else {
-                            0.0f64
-                        },
-                    ),
-                );
-                let mut m: Timber = board(
-                    l,
-                    null_mut::<Json>(),
-                    x.group,
-                    c"blocking".as_ptr().cast_mut(),
-                    specified_size(line, c"size".as_ptr().cast_mut(), x.size),
-                    add(origin, mul(u, start)),
-                    add(origin, mul(u, end)),
-                    h,
-                    h,
-                );
-                m.source = line;
-                m.width = 1.5f64;
-                m.depth = fmin(x.depth, y.depth);
-                frame_add(f, m);
-            }
-            i += 1;
+    for pair in xs.windows(2) {
+        if (*f).limited {
+            break;
         }
+        let (x, y) = (pair[0], pair[1]);
+        let Some((start, end, h)) = block_gap(&x, &y) else {
+            continue;
+        };
+        let mut shift: f64 = 0.0f64;
+        if stagger {
+            shift = if (index % 2) != 0 { 0.75f64 } else { -0.75f64 };
+            index += 1;
+        }
+        let origin: V = add(a, mul(perp(u), shift));
+        let mut m: Timber = board(
+            l,
+            null_mut::<Json>(),
+            x.group,
+            c"blocking".as_ptr().cast_mut(),
+            specified_size(line, c"size".as_ptr().cast_mut(), x.size),
+            add(origin, mul(u, start)),
+            add(origin, mul(u, end)),
+            h,
+            h,
+        );
+        m.source = line;
+        m.width = 1.5f64;
+        m.depth = fmin(x.depth, y.depth);
+        frame_add(f, m);
     }
-    free(xs as *mut c_void);
 }
 
 #[no_mangle]
@@ -5342,5 +5131,243 @@ mod tests {
             assert!(list(SQUARE.as_ptr(), 0).is_empty());
             assert_eq!(list(SQUARE.as_ptr(), 4).len(), 4);
         }
+    }
+    #[test]
+    fn merge_support_joins_lines_that_touch_end_to_end() {
+        let mut kept = Vec::new();
+        assert!(merge_support(&mut kept, v(0.0, 0.0), v(40.0, 0.0), 4.0));
+        assert!(merge_support(&mut kept, v(0.0, 30.0), v(40.0, 30.0), 4.0));
+        assert!(merge_support(&mut kept, v(60.0, 0.0), v(100.0, 0.0), 6.0));
+        assert_eq!(kept.len(), 3);
+        // The bridge touches both lines on y = 0 and takes the widest width.
+        assert!(merge_support(&mut kept, v(40.0, 0.0), v(60.0, 0.0), 2.0));
+        assert_eq!(kept.len(), 2);
+        let joined = kept[1];
+        assert_eq!((joined.a.x, joined.b.x, joined.width), (0.0, 100.0, 6.0));
+        assert_eq!(kept[0].a.y, 30.0);
+    }
+
+    #[test]
+    fn merge_support_skips_short_lines_and_stops_at_the_limit() {
+        let mut kept = Vec::new();
+        assert!(merge_support(&mut kept, v(0.0, 0.0), v(0.5, 0.0), 4.0));
+        assert!(kept.is_empty());
+        for i in 0..SUPPORT_LIMIT {
+            let y = i as f64 * 10.0;
+            assert!(merge_support(&mut kept, v(0.0, y), v(20.0, y), 1.0));
+        }
+        assert_eq!(kept.len(), SUPPORT_LIMIT);
+        assert!(!merge_support(
+            &mut kept,
+            v(0.0, -10.0),
+            v(20.0, -10.0),
+            1.0
+        ));
+        assert_eq!(kept.len(), SUPPORT_LIMIT);
+    }
+
+    #[test]
+    fn side_joint_adds_a_step_between_offset_sides_in_line() {
+        let east = v(1.0, 0.0);
+        let north = v(0.0, 1.0);
+        let (step, corner) = side_joint((v(0.0, 0.0), east), (v(10.0, 0.0), north));
+        assert!(step.is_none());
+        assert_eq!((corner.x, corner.y), (10.0, 0.0));
+        let (step, _) = side_joint((v(0.0, 0.0), east), (v(10.0, 2.0), east));
+        let step = step.expect("a step where the offset changes");
+        assert_eq!((step.x, step.y), (10.0, 0.0));
+        let (step, _) = side_joint((v(0.0, 0.0), east), (v(10.0, 0.0), east));
+        assert!(step.is_none());
+    }
+
+    fn timber(a: V, b: V) -> Timber {
+        // SAFETY: a timber is plain numbers and nullable pointers.
+        let mut m: Timber = unsafe { core::mem::zeroed() };
+        m.a = here3(a, 0.0);
+        m.b = here3(b, 0.0);
+        m
+    }
+
+    #[test]
+    fn block_offsets_needs_a_long_joist_and_a_neighbor_beside_it() {
+        let dir = v(1.0, 0.0);
+        let prev = [
+            timber(v(0.0, 0.0), v(200.0, 0.0)),
+            timber(v(300.0, 0.0), v(390.0, 0.0)),
+            timber(v(400.0, 0.0), v(600.0, 0.0)),
+        ];
+        let next = [timber(v(0.0, 16.0), v(250.0, 16.0))];
+        assert_eq!(block_offsets(&prev, &next, dir, 0), vec![99.25]);
+        assert_eq!(block_offsets(&prev, &next, dir, 1), vec![100.75]);
+        assert!(block_offsets(&prev, &[], dir, 0).is_empty());
+    }
+
+    #[test]
+    fn members_gives_nothing_for_a_bad_range() {
+        let items = [timber(v(0.0, 0.0), v(1.0, 0.0)); 3];
+        assert_eq!(members(&items, 1, 3).len(), 2);
+        assert!(members(&items, 2, 1).is_empty());
+        assert!(members(&items, -1, 2).is_empty());
+        assert!(members(&items, 0, 4).is_empty());
+    }
+
+    #[test]
+    fn truss_webs_follow_the_truss_shape() {
+        let (webs, n) = truss_webs(false, false, true, 0.0, 90.0, 90.0);
+        assert_eq!(&webs[..n], &[[90.0, 90.0]]);
+        let (_, n) = truss_webs(false, false, false, 0.0, 90.0, 90.0);
+        assert_eq!(n, 0);
+        let (webs, n) = truss_webs(true, false, false, 6.0, 156.0, 150.0);
+        assert_eq!(&webs[..n], &[[6.75, 6.75], [106.0, 81.0], [106.0, 155.0]]);
+        let (webs, n) = truss_webs(true, true, true, 0.0, 130.0, 130.0);
+        assert_eq!(
+            &webs[..n],
+            &[[0.75, 0.75], [129.25, 129.25], [129.25, 65.0]]
+        );
+        let (webs, n) = truss_webs(false, true, true, 0.0, 100.0, 100.0);
+        assert_eq!(&webs[..n], &[[99.25, 99.25]]);
+    }
+
+    fn roof_line(a: V, b: V, kind: i32, plane: *mut Json) -> RoofLine {
+        RoofLine {
+            a,
+            b,
+            kind,
+            plane,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn edge_near_finds_only_edges_of_the_plane() {
+        let mut here = 0u8;
+        let mut there = 0u8;
+        let plane = (&raw mut here).cast::<Json>();
+        let far = (&raw mut there).cast::<Json>();
+        let mut shared = roof_line(v(0.0, 100.0), v(50.0, 100.0), EDGE_RIDGE, far);
+        shared.other = plane;
+        let edges = [
+            roof_line(v(0.0, 0.0), v(50.0, 0.0), EDGE_EAVE, far),
+            roof_line(v(0.0, 0.0), v(50.0, 0.0), EDGE_EAVE, plane),
+            shared,
+        ];
+        let eave = edge_near(&edges, plane, v(20.0, 0.02)).expect("the eave");
+        assert_eq!((eave.kind, eave.plane), (EDGE_EAVE, plane));
+        let ridge = edge_near(&edges, plane, v(50.0, 100.0)).expect("the ridge");
+        assert_eq!(ridge.kind, EDGE_RIDGE);
+        assert!(edge_near(&edges, plane, v(20.0, 1.0)).is_none());
+        assert!(edge_near(&edges, plane, v(51.0, 0.0)).is_none());
+        assert!(edge_near(&[], plane, v(0.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn roof_beams_merge_reversed_edges_but_keep_different_heights() {
+        let mut beams = Vec::new();
+        let rise = v(0.0, 1.0);
+        let mut edge = roof_line(v(0.0, 0.0), v(10.0, 0.0), EDGE_RIDGE, null_mut());
+        assert_eq!(share_beam(&mut beams, edge, rise), Some(0));
+        edge.a.x = 12.0;
+        edge.b.x = 2.0;
+        assert_eq!(share_beam(&mut beams, edge, rise), Some(0));
+        assert_eq!(beams[0].0.b.x, 12.0);
+        edge.ha += 10.0;
+        edge.hb += 10.0;
+        assert_eq!(share_beam(&mut beams, edge, rise), Some(1));
+        edge.kind = EDGE_EAVE;
+        assert_eq!(share_beam(&mut beams, edge, rise), None);
+    }
+
+    #[test]
+    fn eave_trims_wrap_at_both_ends_of_an_outline() {
+        let mut line = roof_line(v(0.0, 0.0), v(0.0, 10.0), EDGE_EAVE, null_mut());
+        let mut ring = [line; 3];
+        line.kind = EDGE_HIP;
+        ring[1] = line;
+        ring[2] = line;
+        finish_eaves(&mut ring);
+        assert_eq!(ring[0].ma.y, 1.5);
+        assert_eq!(ring[0].mb.y, -1.5);
+    }
+
+    #[test]
+    fn end_cut_depends_on_the_edge_and_the_roof_options() {
+        let mut layout = RoofLayout {
+            ridge: true,
+            fascia: true,
+            ..Default::default()
+        };
+        layout.plane.u = v(0.0, 1.0);
+        let none = null_mut::<Json>();
+        let edge = |kind| Some(roof_line(v(0.0, 0.0), v(10.0, 0.0), kind, none));
+        assert_eq!(end_cut(layout, None), 0.0);
+        assert_eq!(end_cut(layout, edge(EDGE_RIDGE)), 0.75);
+        assert_eq!(end_cut(layout, edge(EDGE_TOP)), 0.75);
+        assert_eq!(end_cut(layout, edge(EDGE_EAVE)), 1.5);
+        assert_eq!(end_cut(layout, edge(EDGE_HIP)), 0.75);
+        let steep = Some(roof_line(v(0.0, 0.0), v(0.0, 10.0), EDGE_VALLEY, none));
+        assert_eq!(end_cut(layout, steep), 0.75 / 0.2);
+        layout.ridge = false;
+        layout.fascia = false;
+        assert_eq!(end_cut(layout, edge(EDGE_RIDGE)), 0.0);
+        assert_eq!(end_cut(layout, edge(EDGE_EAVE)), 0.0);
+        layout.ridge = true;
+        layout.plane.truss = true;
+        assert_eq!(end_cut(layout, edge(EDGE_RIDGE)), 0.0);
+    }
+
+    #[test]
+    fn longest_cover_prefers_the_first_of_equal_runs() {
+        let t = Some(1.0);
+        assert_eq!(longest_cover(&[]), (0, 0));
+        assert_eq!(longest_cover(&[None, None]), (0, 0));
+        assert_eq!(longest_cover(&[t, t, t]), (0, 2));
+        assert_eq!(longest_cover(&[None, t, t, None, t, t, t, None]), (4, 6));
+        assert_eq!(longest_cover(&[t, t, None, t, t]), (0, 1));
+    }
+
+    #[test]
+    fn chord_shape_finds_straight_runs_and_peaks() {
+        let tops = [0.0, 3.0, 6.0, 9.0, 6.0, 3.0, 3.0];
+        assert!(chord_straight(&tops, 1, 3.0));
+        assert!(chord_straight(&tops, 2, 3.0));
+        assert!(!chord_straight(&tops, 3, 3.0));
+        assert!(chord_peak(&tops, 3));
+        assert!(!chord_peak(&tops, 2));
+        assert!(!chord_peak(&tops, 4));
+        assert!(!chord_peak(&tops, 5));
+    }
+
+    fn block_point(t: f64, y: f64, width: f64, group: i32) -> BlockPoint {
+        BlockPoint {
+            t,
+            y,
+            width,
+            depth: 9.25,
+            group,
+            size: null_mut::<i8>(),
+        }
+    }
+
+    #[test]
+    fn block_crossing_reports_distance_and_fraction() {
+        let a = v(0.0, 0.0);
+        let u = v(1.0, 0.0);
+        let hit = block_crossing(a, u, 100.0, v(16.0, -50.0), v(16.0, 150.0));
+        assert_eq!(hit, Some((16.0, 0.25)));
+        // Parallel, past the end of the line, and not reaching the line.
+        assert!(block_crossing(a, u, 100.0, v(0.0, 5.0), v(50.0, 5.0)).is_none());
+        assert!(block_crossing(a, u, 100.0, v(102.0, -5.0), v(102.0, 5.0)).is_none());
+        assert!(block_crossing(a, u, 100.0, v(16.0, 5.0), v(16.0, 50.0)).is_none());
+        assert!(block_crossing(a, u, 100.0, v(100.5, -5.0), v(100.5, 5.0)).is_some());
+    }
+
+    #[test]
+    fn block_gap_needs_room_and_one_group() {
+        let x = block_point(0.0, 100.0, 1.5, 1);
+        let y = block_point(16.0, 102.0, 1.5, 1);
+        assert_eq!(block_gap(&x, &y), Some((0.75, 15.25, 101.0)));
+        assert!(block_gap(&x, &block_point(3.0, 100.0, 1.5, 1)).is_none());
+        assert!(block_gap(&x, &block_point(60.0, 100.0, 1.5, 1)).is_none());
+        assert!(block_gap(&x, &block_point(16.0, 100.0, 1.5, 2)).is_none());
     }
 }

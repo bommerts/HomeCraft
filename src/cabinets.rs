@@ -6132,37 +6132,39 @@ unsafe extern "C" fn cabinet_face_action(h: *mut c_void, edits: *mut Json, conte
     drop(draft);
 }
 
-unsafe extern "C" fn cabinet_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Json = *(a as *mut *mut Json);
-    let y: *mut Json = *(b as *mut *mut Json);
-    let mut l: *mut i8 = text(x, c"code".as_ptr().cast_mut());
-    let mut r: *mut i8 = text(y, c"code".as_ptr().cast_mut());
-    while (*l as i32) != 0 && (*r as i32) != 0 {
-        if ((*l as i32) >= 48 && (*l as i32) <= 57 && (*r as i32) >= 48 && (*r as i32) <= 57) {
-            let mut end1: *mut i8 = null_mut::<i8>();
-            let mut end2: *mut i8 = null_mut::<i8>();
-            let x0: f64 = strtod(l, &raw mut end1);
-            let y0: f64 = strtod(r, &raw mut end2);
-            if x0 != y0 {
-                return if x0 < y0 { (-1i32) } else { 1 };
+/// Preserve decimal, exponent and hexadecimal parts accepted by Windows.
+fn numeric_code(code: &std::ffi::CStr, start: usize) -> (f64, usize) {
+    let tail = &code.to_bytes_with_nul()[start..];
+    let mut end = null_mut();
+    // SAFETY: tail ends at the original NUL. strtod only reads and returns
+    // the end of the number within that same string.
+    let number = unsafe { strtod(tail.as_ptr().cast_mut().cast(), &raw mut end) };
+    let used = (end as usize)
+        .saturating_sub(tail.as_ptr() as usize)
+        .clamp(1, tail.len() - 1);
+    (number, start + used)
+}
+
+fn compare_codes(a: &std::ffi::CStr, b: &std::ffi::CStr) -> std::cmp::Ordering {
+    let (left, right) = (a.to_bytes(), b.to_bytes());
+    let (mut i, mut j) = (0, 0);
+    while let (Some(&l), Some(&r)) = (left.get(i), right.get(j)) {
+        if l.is_ascii_digit() && r.is_ascii_digit() {
+            let (x, next_i) = numeric_code(a, i);
+            let (y, next_j) = numeric_code(b, j);
+            if x != y {
+                return compare_measure(x, y);
             }
-            l = end1;
-            r = end2;
-        } else if (*l as i32) != (*r as i32) {
-            return ((*l as u8) as i32) - ((*r as u8) as i32);
+            (i, j) = (next_i, next_j);
         } else {
-            l = l.add(1);
-            r = r.add(1);
+            if l != r {
+                return l.cmp(&r);
+            }
+            i += 1;
+            j += 1;
         }
     }
-    return if (*l as i32) != 0 || (*r as i32) != 0 {
-        ((*l as i32) - (*r as i32))
-    } else {
-        _stricmp(
-            text(x, c"type".as_ptr().cast_mut()),
-            text(y, c"type".as_ptr().cast_mut()),
-        )
-    };
+    (left.get(i).copied().unwrap_or(0) as i8).cmp(&(right.get(j).copied().unwrap_or(0) as i8))
 }
 
 #[no_mangle]
@@ -6315,12 +6317,10 @@ pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut 
         }
     }
     if count(rows) > 1 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            cabinet_order as *mut c_void,
-        );
+        PlanEdit::from_raw(rows).sort_rows(|x, y| {
+            compare_codes(x.text(c"code"), y.text(c"code"))
+                .then_with(|| compare_names(x.text(c"type"), y.text(c"type")))
+        });
     }
     return rows;
 }
@@ -6500,4 +6500,18 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn cabinet_draw(a: V, b: V) -> bool {
     return custom_counter_draw(a, b);
+}
+
+#[cfg(test)]
+mod cabinet_code_tests {
+    use super::*;
+    #[test]
+    fn sort_by_width_then_suffix() {
+        assert!(compare_codes(c"B9", c"B12").is_lt());
+        assert!(compare_codes(c"B09", c"B9").is_eq());
+        assert!(compare_codes(c"W24.5D2", c"W24.5D10").is_lt());
+        assert!(compare_codes(c"W0x10", c"W16").is_eq());
+        assert!(compare_codes(c"W1e2", c"W99").is_gt());
+        assert!(compare_codes(c"W", c"W1").is_lt());
+    }
 }

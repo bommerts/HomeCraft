@@ -3167,6 +3167,7 @@ extern "C" {
     pub fn abs(a0: i32) -> i32;
     pub fn atof(a0: *mut i8) -> f64;
     pub fn atoi(a0: *mut i8) -> i32;
+    #[cfg(test)]
     pub fn bsearch(
         a0: *mut c_void,
         a1: *mut c_void,
@@ -3328,8 +3329,8 @@ extern "C" {
     pub fn memcpy(a0: *mut c_void, a1: *const c_void, a2: usize) -> *mut c_void;
     pub fn memmove(a0: *mut c_void, a1: *const c_void, a2: usize) -> *mut c_void;
     pub fn memset(a0: *mut c_void, a1: i32, a2: usize) -> *mut c_void;
+    #[cfg(test)]
     pub fn qsort(a0: *mut c_void, a1: usize, a2: usize, a3: *mut c_void);
-    pub fn qsort_s(a0: *mut c_void, a1: usize, a2: usize, a3: *mut c_void, a4: *mut c_void);
     pub fn realloc(a0: *mut c_void, a1: usize) -> *mut c_void;
     pub fn remainder(a0: f64, a1: f64) -> f64;
     pub fn snprintf(a0: *mut i8, a1: usize, a2: *mut i8, ...) -> i32;

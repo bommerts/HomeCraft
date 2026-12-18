@@ -930,11 +930,6 @@ unsafe fn mark(e: *mut Edge, lo: f64, hi: f64, z: f64, kind: i32, source: *mut J
     };
 }
 
-unsafe extern "C" fn by_start(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut Mark)).lo - (*(b as *mut Mark)).lo;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
-}
-
 unsafe fn usable(pieces: *mut Pieces, index: i32, a: f64, b: f64) {
     if b - a <= 0.5f64 || (*pieces).n >= 65536 {
         return;
@@ -1120,12 +1115,9 @@ unsafe fn edges_of(ctx: *mut Context, r: Room, pieces: *mut Pieces) -> *mut Edge
                     }
                 }
                 if (*e).count > 1 {
-                    qsort(
-                        (*e).mark as *mut c_void,
-                        (*e).count as usize,
-                        size_of::<Mark>(),
-                        by_start as *mut c_void,
-                    );
+                    // SAFETY: marks are appended before increasing the count.
+                    let marks = std::slice::from_raw_parts_mut((*e).mark, (*e).count as usize);
+                    crt_sort(marks, |a, b| compare_measure(a.lo, b.lo));
                 }
                 let mut start: f64 = 0.0f64;
                 {

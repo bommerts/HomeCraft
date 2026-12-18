@@ -1,672 +1,617 @@
+//! Schedule tables: columns, filters, sorting, totals, layout and export.
+//!
+//! Table assembly works on borrowed plan views and owned trees. Raw pointers
+//! remain at the exported functions, the CRT report text and the Win32 dialog.
+
+use crate::schedule_rows::*;
 use crate::*;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::ffi::{CStr, CString};
+
 const MAX_COLUMNS: i32 = 72;
 const MAX_SCHEDULE_ROWS: i32 = 8192;
 const MAX_CELLS: i32 = 131072;
-unsafe fn contains(list: *mut Json, s: *mut i8) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            if strcmp(str(at(list, i)), s) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+const TABLE_BYTES: usize = 8 * 1024 * 1024;
+const CELL_BYTES: usize = 65536;
+const REPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes accepted by `isspace` in the C locale.
+fn is_space(b: &u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-unsafe fn mark_key(key: *mut i8) -> bool {
-    const NAMES: [*mut i8; 8] = [
-        c"no".as_ptr().cast_mut(),
-        c"num".as_ptr().cast_mut(),
-        c"number".as_ptr().cast_mut(),
-        c"mark".as_ptr().cast_mut(),
-        c"#".as_ptr().cast_mut(),
-        c"tag".as_ptr().cast_mut(),
-        c"id".as_ptr().cast_mut(),
-        c"ref".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if _stricmp(key, NAMES[i as usize]) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+fn trimmed(s: &[u8]) -> &[u8] {
+    let start = s.iter().position(|b| !is_space(b)).unwrap_or(s.len());
+    let end = s
+        .iter()
+        .rposition(|b| !is_space(b))
+        .map_or(start, |i| i + 1);
+    &s[start..end]
 }
 
-unsafe fn quantity_key(key: *mut i8) -> bool {
-    return _stricmp(key, c"qty".as_ptr().cast_mut()) == 0
-        || _stricmp(key, c"quantity".as_ptr().cast_mut()) == 0
-        || _stricmp(key, c"count".as_ptr().cast_mut()) == 0;
+fn holds_text(list: PlanRef<'_>, s: &CStr) -> bool {
+    list.children().any(|item| item.as_text() == s)
 }
 
-unsafe fn column_for(columns: *mut Json, key: *mut i8) -> *mut Json {
-    {
-        let mut i: i32 = 0;
-        while i < count(columns) {
-            if is(at(columns, i), c"key".as_ptr().cast_mut(), key) {
-                return at(columns, i);
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
+fn key_among(key: &CStr, names: &[&str]) -> bool {
+    let key = key.to_bytes();
+    names.iter().any(|n| key.eq_ignore_ascii_case(n.as_bytes()))
 }
 
-unsafe fn available_columns(
-    p: *mut Json,
-    def: *mut Json,
-    rows: *mut Json,
+fn mark_key(key: &CStr) -> bool {
+    let names = ["no", "num", "number", "mark", "#", "tag", "id", "ref"];
+    key_among(key, &names)
+}
+
+fn quantity_key(key: &CStr) -> bool {
+    key_among(key, &["qty", "quantity", "count"])
+}
+
+fn column_for<'a>(columns: PlanItem<'a>, key: &CStr) -> Option<PlanItem<'a>> {
+    columns.items().find(|c| c.is(c"key", key))
+}
+
+/// Put an independent tree in a field, replacing its old contents.
+fn put_tree(object: &mut PlanEdit<'_>, key: &CStr, tree: ScheduleTree) {
+    // SAFETY: put copies the key and takes ownership, even when it refuses.
+    unsafe {
+        put(
+            object.as_mut_ptr(),
+            key.as_ptr().cast_mut(),
+            tree.into_raw(),
+        )
+    };
+}
+
+fn available_columns(
+    p: PlanRef<'_>,
+    def: PlanItem<'_>,
+    rows: PlanRef<'_>,
     extra: bool,
-) -> *mut Json {
-    let cols: *mut Json = node(ARRAY);
-    let base: *mut Json = get(def, c"columns".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(base) {
-            {
-                let c: *mut Json = at(base, i);
-                if (is(
-                    def,
-                    c"id".as_ptr().cast_mut(),
-                    c"electrical-schedule".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && (is(c, c"key".as_ptr().cast_mut(), c"total".as_ptr().cast_mut()) as i32) != 0
-                {
-                    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < count(levels) {
-                            {
-                                let l: *mut Json = at(levels, j);
-                                let mut path: [i8; 320] = [0; 320];
-                                snprintf(
-                                    &raw mut path as *mut i8,
-                                    size_of::<[i8; 320]>(),
-                                    c"level:%s".as_ptr().cast_mut(),
-                                    id(l),
-                                );
-                                let mut used: bool = false;
-                                {
-                                    let mut k: i32 = 0;
-                                    'cycle3: while k < count(rows) {
-                                        if num(at(rows, k), &raw mut path as *mut i8) > 0.0f64 {
-                                            used = true;
-                                            break 'cycle3;
-                                        }
-                                        k += 1;
-                                    }
-                                }
-                                if !used || count(cols) >= MAX_COLUMNS - 2 {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                let col: *mut Json = push(cols, node(OBJECT));
-                                setstr(col, c"key".as_ptr().cast_mut(), &raw mut path as *mut i8);
-                                setstr(
-                                    col,
-                                    c"label".as_ptr().cast_mut(),
-                                    text(l, c"name".as_ptr().cast_mut()),
-                                );
-                                setstr(
-                                    col,
-                                    c"align".as_ptr().cast_mut(),
-                                    c"right".as_ptr().cast_mut(),
-                                );
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                if count(cols) < MAX_COLUMNS - 1 {
-                    push(cols, copy(c));
-                }
-            }
-            i += 1;
+) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    for c in def.item(c"columns").items() {
+        if def.is(c"id", c"electrical-schedule") && c.is(c"key", c"total") {
+            floor_columns(p, rows, &mut tree.edit());
+        }
+        if tree.item().count() < MAX_COLUMNS - 1 {
+            push_tree(&mut tree.edit(), c.duplicate());
         }
     }
     if extra {
-        let extras: *mut Json = get(def, c"extraColumns".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(extras) {
-                {
-                    let col: *mut Json = at(extras, i);
-                    if count(cols) < MAX_COLUMNS - 1
-                        && column_for(cols, text(col, c"key".as_ptr().cast_mut())).is_null()
-                    {
-                        push(cols, copy(col));
-                    }
-                }
-                i += 1;
+        for c in def.item(c"extraColumns").items() {
+            if tree.item().count() < MAX_COLUMNS - 1
+                && column_for(tree.item(), c.text(c"key")).is_none()
+            {
+                push_tree(&mut tree.edit(), c.duplicate());
             }
         }
     }
-    return cols;
+    tree
 }
 
-unsafe fn set_heading(o: *mut Json, key: *mut i8, mut value: *mut i8, fallback: *mut i8) {
-    while isspace((*value as u8) as i32) != 0 {
-        value = value.add(1);
-    }
-    let label: *mut Json = string_value(value);
-    let mut n: usize = strlen(value);
-    while n != 0 && isspace((*value.offset((n - 1usize) as isize) as u8) as i32) != 0 {
-        (*(*label).value.offset({
-            n -= 1;
-            n
-        } as isize)) = 0 as i8;
-    }
-    if n != 0 {
-        put(o, key, label);
-    } else {
-        drop(label);
-        if !fallback.is_null() {
-            setstr(o, key, fallback);
+/// One count column for each floor that has a device.
+fn floor_columns(p: PlanRef<'_>, rows: PlanRef<'_>, cols: &mut PlanEdit<'_>) {
+    for l in p.field(c"levels").children() {
+        let path = joined_text(320, &[c"level:", l.id()]);
+        let used = rows.children().any(|r| r.num(&path) > 0.0);
+        if used && cols.view().count() < MAX_COLUMNS - 2 {
+            let mut col = cols.append_object();
+            col.set_text(c"key", &path);
+            col.set_text(c"label", l.text(c"name"));
+            col.set_text(c"align", c"right");
         }
     }
 }
 
-unsafe fn chosen_columns(
-    p: *mut Json,
-    def: *mut Json,
-    rows: *mut Json,
-    all: *mut Json,
-    spec: *mut Json,
+/// Store a trimmed heading. A blank one uses the fallback, if there is one.
+fn set_heading(o: &mut PlanEdit<'_>, key: &CStr, value: &CStr, fallback: Option<&CStr>) {
+    let value = trimmed(value.to_bytes());
+    if !value.is_empty() {
+        o.set_text(key, &CString::new(value).unwrap_or_default());
+    } else if let Some(fallback) = fallback {
+        o.set_text(key, fallback);
+    }
+}
+
+/// Apply the saved heading, total and alignment choices to one column.
+fn style_column(c: &mut PlanEdit<'_>, spec: PlanRef<'_>, sum: bool) {
+    let key = c.view().text(c"key").to_owned();
+    let label = spec.field(c"labels").text(&key);
+    if !label.is_empty() {
+        set_heading(c, c"label", label, None);
+    }
+    let totals = spec.field(c"totals");
+    if totals.kind() == ARRAY {
+        c.set_flag(c"total", holds_text(totals, &key));
+    }
+    let format = c.view().field(c"format");
+    let plain = format.is_null();
+    if c.view().text(c"align").is_empty() {
+        let number = !plain && format.as_text() != c"length";
+        c.set_text(c"align", if number { c"right" } else { c"left" });
+    }
+    if quantity_key(&key) && sum && plain {
+        c.set_text(c"format", c"count");
+    }
+}
+
+fn chosen_columns(
+    p: PlanRef<'_>,
+    def: PlanItem<'_>,
+    rows: PlanRef<'_>,
+    all: PlanItem<'_>,
+    spec: PlanRef<'_>,
     sum: bool,
-) -> *mut Json {
-    let mut cols: *mut Json = node(ARRAY);
-    let keys: *mut Json = get(spec, c"columns".as_ptr().cast_mut());
-    let totals: *mut Json = get(spec, c"totals".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(keys) {
-            {
-                let key: *mut i8 = str(at(keys, i));
-                let c: *mut Json = column_for(all, key);
-                if !c.is_null() && column_for(cols, key).is_null() {
-                    push(cols, copy(c));
-                }
+) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    for key in spec.field(c"columns").children() {
+        let key = key.as_text();
+        if let Some(c) = column_for(all, key) {
+            if column_for(tree.item(), key).is_none() {
+                push_tree(&mut tree.edit(), c.duplicate());
             }
-            i += 1;
         }
     }
-    if count(cols) == 0 {
-        drop(cols);
-        cols = available_columns(p, def, rows, false);
+    if tree.item().count() == 0 {
+        tree = available_columns(p, def, rows, false);
     }
-    let mut qty: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < count(cols) {
-            {
-                let c: *mut Json = at(cols, i);
-                let key: *mut i8 = text(c, c"key".as_ptr().cast_mut());
-                let label: *mut i8 = text(get(spec, c"labels".as_ptr().cast_mut()), key);
-                if (*label) != 0 {
-                    set_heading(c, c"label".as_ptr().cast_mut(), label, null_mut::<i8>());
-                }
-                if !totals.is_null() && (*totals).kind == ARRAY {
-                    setbool(c, c"total".as_ptr().cast_mut(), contains(totals, key));
-                }
-                if (*text(c, c"align".as_ptr().cast_mut())) == 0 {
-                    setstr(
-                        c,
-                        c"align".as_ptr().cast_mut(),
-                        if !get(c, c"format".as_ptr().cast_mut()).is_null()
-                            && !is(
-                                c,
-                                c"format".as_ptr().cast_mut(),
-                                c"length".as_ptr().cast_mut(),
-                            )
-                        {
-                            c"right".as_ptr().cast_mut()
-                        } else {
-                            c"left".as_ptr().cast_mut()
-                        },
-                    );
-                }
-                if quantity_key(key) {
-                    qty = true;
-                    if (sum as i32) != 0 && get(c, c"format".as_ptr().cast_mut()).is_null() {
-                        setstr(
-                            c,
-                            c"format".as_ptr().cast_mut(),
-                            c"count".as_ptr().cast_mut(),
-                        );
-                    }
-                }
-            }
-            i += 1;
-        }
+    let mut cols = tree.edit();
+    for i in 0..cols.view().count() {
+        style_column(&mut cols.at(i), spec, sum);
     }
-    if (sum as i32) != 0 && !qty {
-        let c: *mut Json = push(cols, node(OBJECT));
-        setstr(c, c"key".as_ptr().cast_mut(), c"qty".as_ptr().cast_mut());
-        setstr(c, c"label".as_ptr().cast_mut(), c"Qty".as_ptr().cast_mut());
-        setstr(
-            c,
-            c"align".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-        );
-        setstr(
-            c,
-            c"format".as_ptr().cast_mut(),
-            c"count".as_ptr().cast_mut(),
-        );
-        setbool(c, c"total".as_ptr().cast_mut(), true);
-        let n: i32 = count(cols) - 1;
-        let mut k: i32 = 0;
-        while (k < n && (mark_key(text(at(cols, k), c"key".as_ptr().cast_mut())) as i32) != 0) {
-            k += 1;
-        }
-        memmove(
-            (*cols).child.offset(k as isize).offset(1isize) as *mut c_void,
-            (*cols).child.offset(k as isize) as *mut c_void,
-            (((n - k) as usize) * size_of::<*mut Json>()),
-        );
-        (*(*cols).child.offset(k as isize)) = c;
+    let quantity = |c: PlanRef<'_>| quantity_key(c.text(c"key"));
+    if sum && !cols.view().children().any(quantity) {
+        add_quantity(&mut cols);
     }
-    return cols;
+    tree
 }
 
-/* Compare complete UTF-8 fields. Windows' natural sort keeps D2 before D10
-and treats accents as equivalent for sorting, but not for room filters. */
-
-unsafe fn compare_names(a: *mut i8, na: usize, b: *mut i8, nb: usize, sort: bool) -> i32 {
-    if na == 0 || nb == 0 {
-        return ((nb != 0usize) as i32) - ((na != 0usize) as i32);
+/// Insert a quantity column after the leading marks.
+fn add_quantity(cols: &mut PlanEdit<'_>) {
+    let marks = cols
+        .view()
+        .children()
+        .take_while(|c| mark_key(c.text(c"key")))
+        .count();
+    let mut c = cols.append_object();
+    c.set_text(c"key", c"qty");
+    c.set_text(c"label", c"Qty");
+    c.set_text(c"align", c"right");
+    c.set_text(c"format", c"count");
+    c.set_flag(c"total", true);
+    let count = cols.view().count().max(0) as usize;
+    if marks >= count {
+        return;
     }
-    if na <= 65536usize && nb <= 65536usize {
-        let mut local: [u16; 512] = [0; 512];
-        let w: *mut u16 =
-            ((if (na + nb <= (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize)) {
-                ((&raw mut local as *mut u16) as *mut c_void)
-            } else {
-                resize(null_mut::<c_void>(), (na + nb) * size_of::<u16>())
-            }) as *mut u16);
-        let x: i32 = MultiByteToWideChar(65001u32, 8u32, a, na as i32, w, na as i32);
-        let y: i32 = MultiByteToWideChar(
-            65001u32,
-            8u32,
-            b,
-            nb as i32,
-            w.offset(na as isize),
-            nb as i32,
-        );
-        let mut order: i32 = 0;
-        if x != 0 && y != 0 {
-            order = (if (sort as i32) != 0 {
-                CompareStringEx(
-                    null_mut::<u16>(),
-                    ((1 | 2) | 8) as u32,
-                    w,
-                    x,
-                    w.offset(na as isize),
-                    y,
-                    null_mut::<_nlsversioninfo>(),
-                    null_mut::<c_void>(),
-                    0i64,
-                )
-            } else {
-                CompareStringOrdinal(w, x, w.offset(na as isize), y, 1)
-            });
-        }
-        if w != (&raw mut local as *mut u16) {
-            free(w as *mut c_void);
-        }
-        if order != 0 {
-            return order - 2;
-        }
+    // SAFETY: the exclusive edit keeps the array of `count` slots live, and
+    // rotating them keeps every child owned exactly once.
+    unsafe {
+        let child = (*cols.as_mut_ptr()).child;
+        std::slice::from_raw_parts_mut(child, count)[marks..].rotate_right(1);
     }
-    let diff: i32 = memcmp(
-        a as *mut c_void,
-        b as *mut c_void,
-        if na < nb { na } else { nb },
-    );
-    return (if diff != 0 {
-        diff
-    } else {
-        (((na > nb) as i32) - ((na < nb) as i32))
-    });
 }
 
-unsafe fn part_end(s: *mut i8, next: *mut *mut i8) -> *mut i8 {
-    let mut e: *mut i8 = s.offset(strcspn(s, c",/".as_ptr().cast_mut()) as isize);
-    (*next) = if (*e as i32) != 0 {
-        e.offset(1isize)
+/// Compare complete UTF-8 fields. Windows' natural sort keeps D2 before D10
+/// and treats accents as equivalent for sorting, but not for room filters.
+fn compare_text(a: &[u8], b: &[u8], sort: bool) -> Ordering {
+    if a.is_empty() || b.is_empty() {
+        return (!b.is_empty()).cmp(&!a.is_empty());
+    }
+    let order = if a.len() <= CELL_BYTES && b.len() <= CELL_BYTES {
+        windows_order(a, b, sort)
     } else {
-        e
+        None
     };
-    while e > s && isspace((*e.offset(-1i32 as isize) as u8) as i32) != 0 {
-        e = e.sub(1);
-    }
-    return e;
+    order.unwrap_or_else(|| a.cmp(b))
 }
 
-unsafe fn match_name(mut s: *mut i8, mut name: *mut i8) -> bool {
-    while (*s as i32) != 0 && (*name as i32) != 0 {
-        while isspace((*s as u8) as i32) != 0 {
-            s = s.add(1);
+/// The system's order, or nothing when either name is not valid UTF-8. The
+/// caller limits both lengths, and neither is empty.
+fn windows_order(a: &[u8], b: &[u8], sort: bool) -> Option<Ordering> {
+    let mut local = [0u16; 512];
+    let mut large = Vec::new();
+    let buffer = if a.len() + b.len() <= local.len() {
+        &mut local[..]
+    } else {
+        large.resize(a.len() + b.len(), 0);
+        &mut large[..]
+    };
+    let (left, right) = buffer.split_at_mut(a.len());
+    let mut decode = |s: &[u8], out: &mut [u16]| {
+        let (n, room) = (s.len() as i32, out.len() as i32);
+        let s = s.as_ptr().cast::<i8>().cast_mut();
+        // SAFETY: both lengths describe live slices, and the text is only read.
+        unsafe { MultiByteToWideChar(65001, 8, s, n, out.as_mut_ptr(), room) }
+    };
+    // UTF-16 never needs more units than UTF-8 has bytes.
+    let (x, y) = (decode(a, left), decode(b, right));
+    if x == 0 || y == 0 {
+        return None;
+    }
+    let (w, z) = (left.as_mut_ptr(), right.as_mut_ptr());
+    const NATURAL: u32 = 1 | 2 | 8;
+    // SAFETY: x and y units were written to each half, and are only read.
+    let order = unsafe {
+        if sort {
+            let (locale, version) = (null_mut(), null_mut());
+            CompareStringEx(locale, NATURAL, w, x, z, y, version, null_mut(), 0)
+        } else {
+            CompareStringOrdinal(w, x, z, y, 1)
         }
-        while isspace((*name as u8) as i32) != 0 {
-            name = name.add(1);
-        }
-        let mut a: *mut i8 = null_mut::<i8>();
-        let mut b: *mut i8 = null_mut::<i8>();
-        let end: *mut i8 = part_end(s, &raw mut a);
-        let last: *mut i8 = part_end(name, &raw mut b);
-        if s == end
-            || compare_names(
-                s,
-                end.offset_from(s) as usize,
-                name,
-                last.offset_from(name) as usize,
-                false,
-            ) != 0
-        {
+    };
+    (order != 0).then(|| order.cmp(&2))
+}
+
+/// Split at the first comma or slash. The rest starts after it.
+fn next_name(s: &[u8]) -> (&[u8], &[u8]) {
+    let end = s.iter().position(|b| matches!(b, b',' | b'/'));
+    let (part, rest) = match end {
+        Some(i) => (&s[..i], &s[i + 1..]),
+        None => (s, &[][..]),
+    };
+    (trimmed(part), rest)
+}
+
+/// Whether `s` starts with every part of a name, in order.
+fn match_name(mut s: &[u8], mut name: &[u8]) -> bool {
+    while !s.is_empty() && !name.is_empty() {
+        let (part, rest) = next_name(s);
+        let (wanted, more) = next_name(name);
+        if part.is_empty() || compare_text(part, wanted, false).is_ne() {
             return false;
         }
-        if (*b) == 0 {
+        if more.is_empty() {
             return true;
         }
-        s = a;
-        name = b;
+        s = rest;
+        name = more;
     }
-    return false;
+    false
 }
 
-unsafe fn match_names(mut s: *mut i8, wanted: *mut Json) -> bool {
-    if wanted.is_null() || (*wanted).kind != ARRAY {
+/// Whether any listed name appears in a joined field. No list accepts all.
+fn match_names(s: &CStr, wanted: PlanRef<'_>) -> bool {
+    if wanted.kind() != ARRAY {
         return true;
     }
-    while (*s) != 0 {
+    let mut s = s.to_bytes();
+    while !s.is_empty() {
+        if wanted
+            .children()
+            .any(|name| match_name(s, name.as_text().to_bytes()))
         {
-            let mut i: i32 = 0;
-            while i < count(wanted) {
-                if match_name(s, str(at(wanted, i))) {
-                    return true;
-                }
-                i += 1;
-            }
+            return true;
         }
-        {
-            let place = &raw mut s;
-            *place = (*place).offset(strcspn(s, c",/".as_ptr().cast_mut()) as isize);
-            *place
-        };
-        if (*s) != 0 {
-            s = s.add(1);
-        }
+        s = next_name(s).1;
     }
-    return false;
+    false
 }
 
-unsafe fn cell_text(field: *mut Json, col: *mut Json, p: *mut Json, buf: *mut i8) -> *mut i8 {
-    if field.is_null() || (*field).kind != NUMBER {
-        return str(field);
-    }
-    let n: f64 = (*field).number;
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, n as f64) <= 0) {
-        return c"".as_ptr().cast_mut();
-    }
-    if is(
-        col,
-        c"format".as_ptr().cast_mut(),
-        c"length".as_ptr().cast_mut(),
-    ) {
-        plan_length(buf, n, p);
-    } else if is(
-        col,
-        c"format".as_ptr().cast_mut(),
-        c"area".as_ptr().cast_mut(),
-    ) {
-        format_area(buf, n, units(p));
+/// Show a number in the units of the plan. Infinite values are left blank.
+fn number_text(n: f64, format: &CStr, p: PlanItem<'_>) -> TextBuf<64> {
+    let shown = if format == c"count" {
+        n.round()
+    } else if n.abs() < 10000000000000.0 {
+        (n * 100.0).round() / 100.0
     } else {
-        snprintf(
-            buf,
-            64usize,
-            c"%.14g".as_ptr().cast_mut(),
-            (if (is(
-                col,
-                c"format".as_ptr().cast_mut(),
-                c"count".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                round(n)
-            } else {
-                (if fabs(n) < 10000000000000.0f64 {
-                    (round(n * 100.0f64) / 100.0f64)
-                } else {
-                    n
-                })
-            }),
-        );
-    }
-    return buf;
-}
-
-unsafe fn natural_order(a: *mut i8, b: *mut i8) -> i32 {
-    return compare_names(a, strlen(a), b, strlen(b), true);
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct TableRow {
-    pub row: *mut Json,
-    pub sort: *mut Json,
-    pub index: i32,
-    pub desc: bool,
-}
-unsafe extern "C" fn order_rows(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut TableRow = x as *mut TableRow;
-    let b: *mut TableRow = y as *mut TableRow;
-    let mut diff: i32 = 0;
-    if !(*a).sort.is_null()
-        && !(*b).sort.is_null()
-        && (*(*a).sort).kind == NUMBER
-        && (*(*b).sort).kind == NUMBER
-    {
-        let d: f64 = (*(*a).sort).number - (*(*b).sort).number;
-        diff = (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
-    } else {
-        let mut a0: [i8; 64] = [0; 64];
-        let mut b0: [i8; 64] = [0; 64];
-        diff = natural_order(
-            cell_text(
-                (*a).sort,
-                null_mut::<Json>(),
-                null_mut::<Json>(),
-                &raw mut a0 as *mut i8,
-            ),
-            cell_text(
-                (*b).sort,
-                null_mut::<Json>(),
-                null_mut::<Json>(),
-                &raw mut b0 as *mut i8,
-            ),
-        );
-    }
-    return if diff != 0 {
-        (if ((*a).desc as i32) != 0 {
-            (-diff)
-        } else {
-            diff
-        })
-    } else {
-        ((*a).index - (*b).index)
+        n
     };
-}
-
-unsafe fn grouped_column(c: *mut Json) -> bool {
-    let key: *mut i8 = text(c, c"key".as_ptr().cast_mut());
-    return !flag(c, c"total".as_ptr().cast_mut()) && !quantity_key(key) && !mark_key(key);
-}
-
-unsafe fn same_group(cols: *mut Json, a: *mut Json, b: *mut Json) -> bool {
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(cols) {
-            {
-                let c: *mut Json = at(cols, i);
-                if !grouped_column(c) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let key: *mut i8 = text(c, c"key".as_ptr().cast_mut());
-                let x: *mut Json = get(a, key);
-                let y: *mut Json = get(b, key);
-                if (!x.is_null() && (*x).kind == NUMBER) || (!y.is_null() && (*y).kind == NUMBER) {
-                    if x.is_null()
-                        || y.is_null()
-                        || (*x).kind != (*y).kind
-                        || (*x).number != (*y).number
-                    {
-                        return false;
-                    }
-                } else if !(strcmp(str(x), str(y)) == 0) {
-                    return false;
-                }
+    // SAFETY: each formatter is limited to these 64 bytes, and the plan is a
+    // live node or null.
+    unsafe {
+        TextBuf::fill(|out| match format.to_bytes() {
+            _ if !n.is_finite() => {}
+            b"length" => plan_length(out, n, p.raw()),
+            b"area" => format_area(out, n, units(p.raw())),
+            _ => {
+                snprintf(out, 64, c"%.14g".as_ptr().cast_mut(), shown);
             }
-            i += 1;
+        })
+    }
+}
+
+fn cell_text<'a>(row: PlanRef<'a>, key: &CStr, format: &CStr, p: PlanItem<'_>) -> Cow<'a, CStr> {
+    if row.field(key).kind() == NUMBER {
+        Cow::Owned(number_text(row.num(key), format, p).text().to_owned())
+    } else {
+        Cow::Borrowed(row.text(key))
+    }
+}
+
+/// One filtered row with its value in the sort column.
+struct SortRow<'a> {
+    row: PlanItem<'a>,
+    number: Option<f64>,
+    text: Cow<'a, CStr>,
+}
+
+impl<'a> SortRow<'a> {
+    fn new(row: PlanItem<'a>, key: &CStr) -> Self {
+        Self {
+            row,
+            number: (row.field(key).kind() == NUMBER).then(|| row.num(key)),
+            text: cell_text(row.view(), key, c"", PlanItem::none()),
         }
     }
-    return true;
-}
 
-unsafe fn group_rows(
-    order: *mut TableRow,
-    n: i32,
-    cols: *mut Json,
-    limited: *mut bool,
-) -> *mut Json {
-    let mut cap: u32 = 8u32;
-    while (cap < (n as u32) * 2u32) {
-        cap *= 2u32;
-    }
-    let slots: *mut *mut Json = (calloc(cap as usize, size_of::<*mut Json>()) as *mut *mut Json);
-    let groups: *mut Json = node(ARRAY);
-    if slots.is_null() {
-        (*limited) = true;
-        return groups;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let r: *mut Json = (*order.offset(i as isize)).row;
-                let mut h: u64 = 0u64;
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < count(cols) {
-                        {
-                            let c: *mut Json = at(cols, j);
-                            if !grouped_column(c) {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let f: *mut Json = get(r, text(c, c"key".as_ptr().cast_mut()));
-                            h = json_stamp(
-                                h,
-                                (if !f.is_null() && ((*f).kind == NUMBER || (*str(f) as i32) != 0) {
-                                    f
-                                } else {
-                                    null_mut::<Json>()
-                                }),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                let mut pos: u32 = (h as u32) & (cap - 1u32);
-                while !(*slots.offset(pos as isize)).is_null()
-                    && !same_group(cols, *slots.offset(pos as isize), r)
-                {
-                    pos = (pos + 1u32) & (cap - 1u32);
-                }
-                let mut g: *mut Json = *slots.offset(pos as isize);
-                let first: bool = g.is_null();
-                if g.is_null() {
-                    (*slots.offset(pos as isize)) = {
-                        let value = push(groups, node(OBJECT));
-                        g = value;
-                        value
-                    };
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle5: while j < count(cols) {
-                        {
-                            let c: *mut Json = at(cols, j);
-                            let key: *mut i8 = text(c, c"key".as_ptr().cast_mut());
-                            let a: *mut Json = get(g, key);
-                            let b: *mut Json = get(r, key);
-                            if quantity_key(key) {
-                                setnum(g, key, num(g, key) + number(r, key, 1.0f64));
-                            } else if mark_key(key) {
-                                let mut buf: [i8; 64] = [0; 64];
-                                let s: *mut i8 = cell_text(
-                                    b,
-                                    null_mut::<Json>(),
-                                    null_mut::<Json>(),
-                                    &raw mut buf as *mut i8,
-                                );
-                                let old: *mut i8 = str(a);
-                                let need: usize = strlen(s) + strlen(old) + 3usize;
-                                if need > 65536usize {
-                                    (*limited) = true;
-                                    {
-                                        j += 1;
-                                        continue 'cycle5;
-                                    }
-                                }
-                                if (*s) == 0 {
-                                    {
-                                        j += 1;
-                                        continue 'cycle5;
-                                    }
-                                }
-                                if (*old) == 0 {
-                                    setstr(g, key, s);
-                                } else {
-                                    let out: *mut i8 =
-                                        (resize(null_mut::<c_void>(), need) as *mut i8);
-                                    snprintf(out, need, c"%s, %s".as_ptr().cast_mut(), old, s);
-                                    setstr(g, key, out);
-                                    free(out as *mut c_void);
-                                }
-                            } else if (first as i32) != 0 && !b.is_null() {
-                                put(g, key, copy(b));
-                            } else if (flag(c, c"total".as_ptr().cast_mut()) as i32) != 0
-                                && !a.is_null()
-                                && (*a).kind == NUMBER
-                                && !b.is_null()
-                                && (*b).kind == NUMBER
-                            {
-                                setnum(g, key, (*a).number + (*b).number);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    fn order(&self, other: &Self) -> Ordering {
+        match (self.number, other.number) {
+            (Some(a), Some(b)) => number_sign(a - b),
+            _ => compare_text(self.text.to_bytes(), other.text.to_bytes(), true),
         }
     }
-    free(slots as *mut c_void);
-    return groups;
+}
+
+/// Sort by one column, in either direction. Equal rows keep their order.
+fn sort_table<'a>(rows: &mut Vec<PlanItem<'a>>, key: &CStr, descending: bool) {
+    let mut order: Vec<_> = rows
+        .iter()
+        .map(|&row| SortRow::new(row, key))
+        .enumerate()
+        .collect();
+    crt_sort(&mut order, |(i, a), (j, b)| {
+        let order = a.order(b);
+        let order = if descending { order.reverse() } else { order };
+        order.then(i.cmp(j))
+    });
+    *rows = order.into_iter().map(|(_, r)| r.row).collect();
+}
+
+fn grouped_column(c: PlanRef<'_>) -> bool {
+    let key = c.text(c"key");
+    !c.flag(c"total") && !quantity_key(key) && !mark_key(key)
+}
+
+fn same_group(cols: PlanRef<'_>, a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    cols.children().filter(|&c| grouped_column(c)).all(|c| {
+        let key = c.text(c"key");
+        let numbers = [a, b].map(|r| r.field(key).kind() == NUMBER);
+        match numbers {
+            [false, false] => a.text(key) == b.text(key),
+            [true, true] => a.num(key) == b.num(key),
+            _ => false,
+        }
+    })
+}
+
+fn group_hash(cols: PlanRef<'_>, r: PlanItem<'_>) -> u64 {
+    cols.children()
+        .filter(|&c| grouped_column(c))
+        .fold(0, |h, c| {
+            // An empty field is the same as a missing one.
+            let f = r.item(c.text(c"key"));
+            if f.kind() == NUMBER || !f.as_text().is_empty() {
+                f.stamp(h)
+            } else {
+                PlanItem::none().stamp(h)
+            }
+        })
+}
+
+/// Merge one column of a row into its group. Returns false when the joined
+/// marks would be too long.
+fn merge_cell(g: &mut PlanEdit<'_>, r: PlanItem<'_>, c: PlanRef<'_>, first: bool) -> bool {
+    let key = c.text(c"key");
+    if quantity_key(key) {
+        let quantity = g.view().num(key) + r.number(key, 1.0);
+        g.set_number(key, quantity);
+    } else if mark_key(key) {
+        let mark = cell_text(r.view(), key, c"", PlanItem::none());
+        let old = g.view().text(key);
+        let need = mark.count_bytes() + old.count_bytes() + 3;
+        if need > CELL_BYTES {
+            return false;
+        }
+        if !mark.is_empty() {
+            let separator = if old.is_empty() { c"" } else { c", " };
+            let joined = joined_text(need, &[old, separator, &mark]);
+            g.set_text(key, &joined);
+        }
+    } else if first && !r.field(key).is_null() {
+        put_tree(g, key, r.item(key).duplicate());
+    } else if c.flag(c"total")
+        && g.view().field(key).kind() == NUMBER
+        && r.field(key).kind() == NUMBER
+    {
+        let total = g.view().num(key) + r.num(key);
+        g.set_number(key, total);
+    }
+    true
+}
+
+/// Combine rows that agree on every descriptive column, in first-seen order.
+fn group_rows(rows: &[PlanItem<'_>], cols: PlanRef<'_>, limited: &mut bool) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    let mut groups = tree.edit();
+    // At most half full, so every search ends at an empty slot.
+    let mut slots = vec![None; (rows.len() * 2).max(8).next_power_of_two()];
+    let mask = slots.len() - 1;
+    for &r in rows {
+        let mut at = group_hash(cols, r) as usize & mask;
+        while slots[at].is_some_and(|g| !same_group(cols, groups.view().at(g), r.view())) {
+            at = (at + 1) & mask;
+        }
+        let first = slots[at].is_none();
+        let index = *slots[at].get_or_insert_with(|| groups.view().count());
+        if first {
+            groups.append_object();
+        }
+        let mut g = groups.at(index);
+        for c in cols.children() {
+            if !merge_cell(&mut g, r, c, first) {
+                *limited = true;
+            }
+        }
+    }
+    tree
+}
+
+/// A renumbered mark such as A-01.
+fn custom_mark(spec: PlanRef<'_>, row: usize) -> TextBuf<256> {
+    let start = clamp(
+        spec.number(c"start", 1.0).round(),
+        -100000000.0,
+        100000000.0,
+    );
+    let number = start as i32 + row as i32;
+    let zero = if spec.flag(c"leadingZero") && number < 10 {
+        c"0"
+    } else {
+        c""
+    };
+    let prefix = spec.text(c"prefix");
+    // SAFETY: the formatter is given the size of this buffer, and both strings
+    // stay live. It also repairs a character split by the limit.
+    unsafe {
+        TextBuf::fill(|out| {
+            let format = c"%.224s%s%d".as_ptr().cast_mut();
+            format_utf8!(
+                out,
+                256usize,
+                format,
+                prefix.as_ptr(),
+                zero.as_ptr(),
+                number
+            );
+        })
+    }
+}
+
+fn totals_line(cols: PlanRef<'_>, totals: &[f64], p: PlanItem<'_>) -> ScheduleTree {
+    let mut line = ScheduleTree::new(ARRAY);
+    let mut cells = line.edit();
+    for (i, (c, &total)) in cols.children().zip(totals).enumerate() {
+        if c.flag(c"total") {
+            let text = number_text(total, c.text(c"format"), p);
+            push_text(&mut cells, text.text());
+        } else {
+            push_text(&mut cells, if i != 0 { c"" } else { c"TOTAL" });
+        }
+    }
+    line
+}
+
+/// The name under which rows may be filtered by floor, or by room.
+fn filter_key(all: PlanItem<'_>, names: [&'static CStr; 2]) -> Option<&'static CStr> {
+    names
+        .into_iter()
+        .find(|name| column_for(all, name).is_some())
+}
+
+const FLOOR_KEYS: [&CStr; 2] = [c"floor", c"level"];
+const ROOM_KEYS: [&CStr; 2] = [c"room", c"location"];
+
+/// Rows that pass both filters, up to the row limit.
+fn filtered_rows<'a>(
+    rows: PlanItem<'a>,
+    all: PlanItem<'_>,
+    spec: PlanRef<'_>,
+    limited: &mut bool,
+) -> Vec<PlanItem<'a>> {
+    let filters = [
+        (filter_key(all, FLOOR_KEYS), spec.field(c"floors")),
+        (filter_key(all, ROOM_KEYS), spec.field(c"rooms")),
+    ];
+    let mut found = Vec::new();
+    for r in rows.items() {
+        let shown = filters
+            .iter()
+            .all(|&(key, wanted)| key.map_or(true, |key| match_names(r.text(key), wanted)));
+        if !shown {
+            continue;
+        }
+        if found.len() == MAX_SCHEDULE_ROWS as usize {
+            *limited = true;
+            break;
+        }
+        found.push(r);
+    }
+    found
+}
+
+fn build_table(
+    p: PlanItem<'_>,
+    def: PlanItem<'_>,
+    rows: PlanItem<'_>,
+    spec: PlanRef<'_>,
+    sum: bool,
+) -> ScheduleTree {
+    let all = available_columns(p.view(), def, rows.view(), true);
+    let columns = chosen_columns(p.view(), def, rows.view(), all.item(), spec, sum);
+    let cols = columns.item().view();
+    let mut limited = false;
+    let mut shown = filtered_rows(rows, all.item(), spec, &mut limited);
+    let sort = spec.text(c"sortBy");
+    if !sort.is_empty() {
+        sort_table(&mut shown, sort, spec.flag(c"sortDesc"));
+    }
+    let groups = sum.then(|| group_rows(&shown, cols, &mut limited));
+    if let Some(groups) = &groups {
+        shown = groups.item().items().collect();
+    }
+
+    let renumber = !spec.field(c"prefix").is_null() || !spec.field(c"start").is_null();
+    let mark = cols
+        .children()
+        .position(|c| mark_key(c.text(c"key")))
+        .filter(|_| renumber);
+    let mut totals = vec![0.0; cols.count().max(0) as usize];
+    let mut lines = ScheduleTree::new(ARRAY);
+    let mut out = lines.edit();
+    let mut bytes = 0;
+    for (i, r) in shown.iter().enumerate() {
+        if (i + 1) * totals.len() > MAX_CELLS as usize || bytes >= TABLE_BYTES {
+            limited = true;
+            break;
+        }
+        let mut line = push_tree(&mut out, ScheduleTree::new(ARRAY));
+        for (j, (c, total)) in cols.children().zip(&mut totals).enumerate() {
+            let key = c.text(c"key");
+            if r.field(key).kind() == NUMBER {
+                *total += r.num(key);
+            }
+            let number;
+            let mut text = cell_text(r.view(), key, c.text(c"format"), p);
+            if mark == Some(j) {
+                number = custom_mark(spec, i);
+                text = Cow::Borrowed(number.text());
+            }
+            if text.count_bytes() > CELL_BYTES {
+                limited = true;
+                text = Cow::Borrowed(c"(text too long)");
+            }
+            bytes += text.count_bytes();
+            push_text(&mut line, &text);
+        }
+    }
+    let minimum = clamp(spec.num(c"minRows").round(), 0.0, 200.0) as i32;
+    while out.view().count() < minimum {
+        let mut line = push_tree(&mut out, ScheduleTree::new(ARRAY));
+        for _ in &totals {
+            push_text(&mut line, c"");
+        }
+    }
+    let total = cols
+        .children()
+        .any(|c| c.flag(c"total"))
+        .then(|| totals_line(cols, &totals, p));
+
+    let mut table = ScheduleTree::new(OBJECT);
+    let mut t = table.edit();
+    put_tree(&mut t, c"columns", columns);
+    put_tree(&mut t, c"rows", lines);
+    let title = def.text(c"title");
+    set_heading(&mut t, c"title", spec.text(c"title"), Some(title));
+    t.set_flag(c"headings", spec.option(c"headings", true));
+    if let Some(total) = total {
+        put_tree(&mut t, c"totals", total);
+    }
+    if limited {
+        t.set_flag(c"limited", true);
+    }
+    table
 }
 
 #[no_mangle]
@@ -677,276 +622,35 @@ pub unsafe extern "C" fn schedule_build(
     spec: *mut Json,
     sum: bool,
 ) -> *mut Json {
-    let t: *mut Json = node(OBJECT);
-    let all: *mut Json = available_columns(p, def, rows, true);
-    let cols: *mut Json = put(
-        t,
-        c"columns".as_ptr().cast_mut(),
-        chosen_columns(p, def, rows, all, spec, sum),
-    );
-    let out: *mut Json = put(t, c"rows".as_ptr().cast_mut(), node(ARRAY));
-    let floor: *mut i8 = if !column_for(all, c"floor".as_ptr().cast_mut()).is_null() {
-        c"floor".as_ptr().cast_mut()
-    } else {
-        (if !column_for(all, c"level".as_ptr().cast_mut()).is_null() {
-            c"level".as_ptr().cast_mut()
-        } else {
-            null_mut::<i8>()
-        })
-    };
-    let room: *mut i8 = if !column_for(all, c"room".as_ptr().cast_mut()).is_null() {
-        c"room".as_ptr().cast_mut()
-    } else {
-        (if !column_for(all, c"location".as_ptr().cast_mut()).is_null() {
-            c"location".as_ptr().cast_mut()
-        } else {
-            null_mut::<i8>()
-        })
-    };
-    let sort: *mut i8 = text(spec, c"sortBy".as_ptr().cast_mut());
-    set_heading(
-        t,
-        c"title".as_ptr().cast_mut(),
-        text(spec, c"title".as_ptr().cast_mut()),
-        text(def, c"title".as_ptr().cast_mut()),
-    );
-    setbool(
-        t,
-        c"headings".as_ptr().cast_mut(),
-        option(spec, c"headings".as_ptr().cast_mut(), true),
-    );
-    let order: *mut TableRow = (resize(
-        null_mut::<c_void>(),
-        ((((if count(rows) < MAX_SCHEDULE_ROWS {
-            count(rows)
-        } else {
-            MAX_SCHEDULE_ROWS
-        }) as usize)
-            + 1usize)
-            * size_of::<TableRow>()),
-    ) as *mut TableRow);
-    let mut limited: bool = false;
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                if !floor.is_null()
-                    && !match_names(text(r, floor), get(spec, c"floors".as_ptr().cast_mut()))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if !room.is_null()
-                    && !match_names(text(r, room), get(spec, c"rooms".as_ptr().cast_mut()))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if n == MAX_SCHEDULE_ROWS {
-                    limited = true;
-                    break 'cycle1;
-                }
-                (*order.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = TableRow {
-                    row: r,
-                    sort: get(r, sort),
-                    index: i,
-                    desc: flag(spec, c"sortDesc".as_ptr().cast_mut()),
-                };
-            }
-            i += 1;
-        }
-    }
-    if (*sort) != 0 {
-        qsort(
-            order as *mut c_void,
-            n as usize,
-            size_of::<TableRow>(),
-            order_rows as *mut c_void,
-        );
-    }
-    let groups: *mut Json = (if (sum as i32) != 0 {
-        group_rows(order, n, cols, &raw mut limited)
-    } else {
-        null_mut::<Json>()
-    });
-    if !groups.is_null() {
-        n = count(groups);
-    }
-    let mut total: bool = false;
-    let renumber: bool = !get(spec, c"prefix".as_ptr().cast_mut()).is_null()
-        || !get(spec, c"start".as_ptr().cast_mut()).is_null();
-    let mut totals: [f64; 72] = [0.0; 72];
-    let mut mark: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        while i < count(cols) {
-            {
-                if (mark < 0
-                    && (mark_key(text(at(cols, i), c"key".as_ptr().cast_mut())) as i32) != 0)
-                {
-                    mark = i;
-                }
-                {
-                    let place = &raw mut total;
-                    *place = ((*place as i32)
-                        | (flag(at(cols, i), c"total".as_ptr().cast_mut()) as i32))
-                        != 0;
-                    *place
-                };
-            }
-            i += 1;
-        }
-    }
-    let mut bytes: usize = 0usize;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < n {
-            {
-                if (i + 1) * count(cols) > MAX_CELLS || bytes >= ((8 * 1024 * 1024) as usize) {
-                    limited = true;
-                    break 'cycle3;
-                }
-                let r: *mut Json = if !groups.is_null() {
-                    at(groups, i)
-                } else {
-                    (*order.offset(i as isize)).row
-                };
-                let line: *mut Json = push(out, node(ARRAY));
-                {
-                    let mut j: i32 = 0;
-                    while j < count(cols) {
-                        {
-                            let c: *mut Json = at(cols, j);
-                            let field: *mut Json = get(r, text(c, c"key".as_ptr().cast_mut()));
-                            if !field.is_null() && (*field).kind == NUMBER {
-                                totals[j as usize] += (*field).number;
-                            }
-                            let mut buf: [i8; 64] = [0; 64];
-                            let mut number0: [i8; 256] = [0; 256];
-                            let mut s: *mut i8 = cell_text(field, c, p, &raw mut buf as *mut i8);
-                            if j == mark && (renumber as i32) != 0 {
-                                let value0: i32 = (clamp(
-                                    round(number(spec, c"start".as_ptr().cast_mut(), 1.0f64)),
-                                    -100000000.0f64,
-                                    100000000.0f64,
-                                ) as i32)
-                                    + i;
-                                format_utf8!(
-                                    ((&raw mut number0) as *mut i8),
-                                    size_of::<[i8; 256]>(),
-                                    c"%.224s%s%d".as_ptr().cast_mut(),
-                                    text(spec, c"prefix".as_ptr().cast_mut()),
-                                    (if (((flag(spec, c"leadingZero".as_ptr().cast_mut()) as i32)
-                                        != 0)
-                                        && (value0 < 10))
-                                    {
-                                        c"0".as_ptr().cast_mut()
-                                    } else {
-                                        c"".as_ptr().cast_mut()
-                                    }),
-                                    value0
-                                );
-                                s = &raw mut number0 as *mut i8;
-                            }
-                            if strlen(s) > 65536usize {
-                                limited = true;
-                                s = c"(text too long)".as_ptr().cast_mut();
-                            }
-                            bytes += strlen(s);
-                            push(line, string_value(s));
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if total {
-        let line: *mut Json = put(t, c"totals".as_ptr().cast_mut(), node(ARRAY));
-        {
-            let mut i: i32 = 0;
-            while i < count(cols) {
-                {
-                    let mut buf: [i8; 64] = [0; 64];
-                    let c: *mut Json = at(cols, i);
-                    let mut f: Json = Json {
-                        number: totals[i as usize],
-                        kind: NUMBER,
-                        ..Default::default()
-                    };
-                    push(
-                        line,
-                        string_value(if (flag(c, c"total".as_ptr().cast_mut()) as i32) != 0 {
-                            cell_text(&raw mut f, c, p, &raw mut buf as *mut i8)
-                        } else {
-                            (if i != 0 {
-                                c"".as_ptr().cast_mut()
-                            } else {
-                                c"TOTAL".as_ptr().cast_mut()
-                            })
-                        }),
-                    );
-                }
-                i += 1;
-            }
-        }
-    }
-    let minimum: i32 = clamp(
-        round(num(spec, c"minRows".as_ptr().cast_mut())),
-        0.0f64,
-        200.0f64,
-    ) as i32;
-    while count(out) < minimum {
-        let r: *mut Json = push(out, node(ARRAY));
-        {
-            let mut i: i32 = 0;
-            while i < count(cols) {
-                push(r, string_value(c"".as_ptr().cast_mut()));
-                i += 1;
-            }
-        }
-    }
-    if limited {
-        setbool(t, c"limited".as_ptr().cast_mut(), true);
-    }
-    free(order as *mut c_void);
-    drop(groups);
-    drop(all);
-    return t;
+    let [p, def, rows] = [p, def, rows].map(|j| PlanItem::from_raw(j));
+    build_table(p, def, rows, PlanRef::from_raw(spec), sum).into_raw()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn schedule_table(
     p: *mut Json,
     key: *mut i8,
-    mut spec: *mut Json,
+    spec: *mut Json,
     sum: bool,
 ) -> *mut Json {
-    let mut limited: bool = false;
-    let def: *mut Json = schedule_definition(key);
-    let rows: *mut Json = schedule_data(p, key, &raw mut limited);
-    if spec.is_null() {
-        spec = get(get(p, c"scheduleSpecs".as_ptr().cast_mut()), key);
+    let mut limited = false;
+    let def = PlanItem::from_raw(schedule_definition(key));
+    let rows = ScheduleTree::from_raw(schedule_data(p, key, &raw mut limited));
+    let p = PlanItem::from_raw(p);
+    let spec = if spec.is_null() {
+        p.field(c"scheduleSpecs").field(CStr::from_ptr(key))
+    } else {
+        PlanRef::from_raw(spec)
+    };
+    let mut table = build_table(p, def, rows.item(), spec, sum);
+    if limited || def.is_null() {
+        table.edit().set_flag(c"limited", true);
     }
-    let t: *mut Json = schedule_build(p, def, rows, spec, sum);
-    if (limited as i32) != 0 || def.is_null() {
-        setbool(t, c"limited".as_ptr().cast_mut(), true);
-    }
-    drop(rows);
-    return t;
+    table.into_raw()
 }
 
+/// # Safety
+/// `headers` holds `n` terminated strings. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn report_table(
     title: *mut i8,
@@ -954,539 +658,444 @@ pub unsafe extern "C" fn report_table(
     n: i32,
     numeric: i32,
 ) -> *mut Json {
-    let t: *mut Json = node(OBJECT);
-    let columns: *mut Json = ensure(t, c"columns".as_ptr().cast_mut(), ARRAY);
-    setstr(t, c"title".as_ptr().cast_mut(), title);
-    ensure(t, c"rows".as_ptr().cast_mut(), ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let c: *mut Json = list_row(columns, *headers.offset(i as isize), null_mut::<i8>());
-                if i >= numeric {
-                    setstr(
-                        c,
-                        c"align".as_ptr().cast_mut(),
-                        c"right".as_ptr().cast_mut(),
-                    );
-                }
-            }
-            i += 1;
+    let mut table = ScheduleTree::new(OBJECT);
+    let mut t = table.edit();
+    t.default_array(c"columns");
+    setstr(t.as_mut_ptr(), c"title".as_ptr().cast_mut(), title);
+    t.default_array(c"rows");
+    let mut columns = t.field(c"columns");
+    for (i, &label) in report_cells(headers, n).iter().enumerate() {
+        let mut c = columns.append_object();
+        setstr(c.as_mut_ptr(), c"label".as_ptr().cast_mut(), label);
+        if i as i32 >= numeric {
+            c.set_text(c"align", c"right");
         }
     }
-    return t;
+    table.into_raw()
 }
 
-// Build tab-separated rows for native reports. Keep pasted cells on one
-// line and treat spreadsheet formula prefixes as literal text.
+/// # Safety
+/// `cells` holds `n` pointers which stay unchanged for `'a`, or `n` is zero.
+unsafe fn report_cells<'a>(cells: *mut *mut i8, n: i32) -> &'a [*mut i8] {
+    if cells.is_null() || n <= 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(cells, n as usize) }
+    }
+}
 
-unsafe fn append_report_cell(out: *mut ReportText, mut s: *mut i8, last: bool) {
-    if (*out).failed {
+/// One tab-separated cell for native reports. Keep pasted cells on one line
+/// and treat spreadsheet formula prefixes as literal text.
+fn report_cell(s: &[u8], last: bool) -> Vec<u8> {
+    let breaks = |b: &u8| matches!(b, b'\t' | b'\r' | b'\n');
+    let mut out = Vec::with_capacity(s.len() + 4);
+    let first = s.iter().find(|b| **b != b' ' && !breaks(b));
+    if matches!(first, Some(b'=' | b'+' | b'-' | b'@')) {
+        out.push(b'\'');
+    }
+    out.extend(s.iter().map(|b| if breaks(b) { b' ' } else { *b }));
+    out.extend_from_slice(if last { b"\r\n" } else { b"\t" });
+    out.push(0);
+    out
+}
+
+/// # Safety
+/// `out` is empty, or owns a CRT block of `capacity` bytes holding `size`
+/// bytes of text and a terminator. The caller later frees it.
+unsafe fn append_report_cell(out: &mut ReportText, s: &[u8], last: bool) {
+    if out.failed {
         return;
     }
-    let max: usize = (16u32 * 1024u32 * 1024u32) as usize;
-    let len: usize = strlen(s);
-    if len > max || (*out).size + len + 4usize > max {
-        free((*out).data as *mut c_void);
-        (*out) = ReportText {
+    // Allow for a quote, a line ending and the terminator.
+    let need = out.size + s.len() + 4;
+    if need > REPORT_BYTES {
+        free(out.data.cast());
+        *out = ReportText {
             failed: true,
             ..Default::default()
         };
         return;
     }
-    if (*out).size + len + 4usize > (*out).capacity {
-        (*out).capacity = ((*out).size + len + 4usize) * 2usize;
-        if (*out).capacity > max {
-            (*out).capacity = max;
-        }
-        (*out).data = resize((*out).data as *mut c_void, (*out).capacity) as *mut i8;
+    if need > out.capacity {
+        out.capacity = (need * 2).min(REPORT_BYTES);
+        out.data = resize(out.data.cast(), out.capacity).cast();
     }
-    let a: *mut i8 = s.offset(strspn(s, c" \t\r\n".as_ptr().cast_mut()) as isize);
-    let mut p: *mut i8 = (*out).data.offset((*out).size as isize);
-    if (*a as i32) != 0 && !strchr(c"=+-@".as_ptr().cast_mut(), *a as i32).is_null() {
-        (*{
-            let place = &raw mut p;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        }) = 39 as i8;
-    }
-    while (*s) != 0 {
-        (*{
-            let place = &raw mut p;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        }) = (if !strchr(c"\t\r\n".as_ptr().cast_mut(), *s as i32).is_null() {
-            32
-        } else {
-            (*s as i32)
-        }) as i8;
-        s = s.add(1);
-    }
-    if last {
-        (*{
-            let place = &raw mut p;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        }) = 13 as i8;
-        (*{
-            let place = &raw mut p;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        }) = 10 as i8;
-    } else {
-        (*{
-            let place = &raw mut p;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        }) = 9 as i8;
-    }
-    (*p) = 0 as i8;
-    (*out).size = p.offset_from((*out).data) as usize;
+    let cell = report_cell(s, last);
+    let end = out.data.add(out.size).cast::<u8>();
+    end.copy_from_nonoverlapping(cell.as_ptr(), cell.len());
+    out.size += cell.len() - 1;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn append_report_row(out: *mut ReportText, cells: *mut *mut i8, n: i32) {
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            append_report_cell(out, *cells.offset(i as isize), i == n - 1);
-            i += 1;
-        }
+    let Some(out) = out.as_mut() else {
+        return;
+    };
+    let cells = report_cells(cells, n);
+    for (i, &s) in cells.iter().enumerate() {
+        let s = CStr::from_ptr(s).to_bytes();
+        append_report_cell(out, s, i + 1 == cells.len());
     }
+}
+
+/// Data rows, then the totals when there are any.
+fn table_lines(t: PlanRef<'_>) -> impl Iterator<Item = PlanRef<'_>> {
+    let totals = t.field(c"totals");
+    let rows = t.field(c"rows").children();
+    rows.chain((!totals.is_null()).then_some(totals))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn report_tsv(t: *mut Json) -> *mut i8 {
-    let columns: *mut Json = get(t, c"columns".as_ptr().cast_mut());
-    let rows: *mut Json = get(t, c"rows".as_ptr().cast_mut());
-    let totals: *mut Json = get(t, c"totals".as_ptr().cast_mut());
-    if count(columns) == 0 || (flag(t, c"limited".as_ptr().cast_mut()) as i32) != 0 {
-        return null_mut::<i8>();
+    let t = PlanRef::from_raw(t);
+    let columns = t.field(c"columns");
+    let n = columns.count();
+    if n == 0 || t.flag(c"limited") {
+        return null_mut();
     }
-    let mut out: ReportText = ReportText::default();
-    {
-        let mut i: i32 = -1i32;
-        while (i < count(rows) + ((totals != (null_mut::<c_void>() as *mut Json)) as i32)
-            && !out.failed)
-        {
-            {
-                let row: *mut Json = if i < 0 {
-                    columns
-                } else {
-                    (if i == count(rows) {
-                        totals
-                    } else {
-                        at(rows, i)
-                    })
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < count(columns) {
-                        append_report_cell(
-                            &raw mut out,
-                            if i < 0 {
-                                text(at(row, j), c"label".as_ptr().cast_mut())
-                            } else {
-                                str(at(row, j))
-                            },
-                            j + 1 == count(columns),
-                        );
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    let mut out = ReportText::default();
+    for (i, c) in columns.children().enumerate() {
+        let last = i as i32 + 1 == n;
+        append_report_cell(&mut out, c.text(c"label").to_bytes(), last);
+    }
+    for row in table_lines(t) {
+        if out.failed {
+            break;
+        }
+        for j in 0..n {
+            append_report_cell(&mut out, row.at(j).as_text().to_bytes(), j + 1 == n);
         }
     }
-    return out.data;
+    out.data
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn schedule_csv(f: *mut c_void, table: *mut Json) -> bool {
-    let cols: *mut Json = get(table, c"columns".as_ptr().cast_mut());
-    let rows: *mut Json = get(table, c"rows".as_ptr().cast_mut());
-    let totals: *mut Json = get(table, c"totals".as_ptr().cast_mut());
-    if f.is_null()
-        || (flag(table, c"limited".as_ptr().cast_mut()) as i32) != 0
-        || count(cols) == 0
-        || count(cols) > MAX_COLUMNS
-    {
+    let table = PlanRef::from_raw(table);
+    let cols = table.field(c"columns");
+    let n = cols.count();
+    if f.is_null() || table.flag(c"limited") || n == 0 || n > MAX_COLUMNS {
         return false;
     }
-    let mut names: [*mut i8; 72] = [null_mut::<i8>(); 72];
-    {
-        let mut i: i32 = 0;
-        while i < count(cols) {
-            names[i as usize] = text(at(cols, i), c"label".as_ptr().cast_mut());
-            i += 1;
-        }
-    }
-    let mut t: TableWriter = TableWriter::default();
+    let mut names: Vec<*mut i8> = cols
+        .children()
+        .map(|c| c.text(c"label").as_ptr().cast_mut())
+        .collect();
+    let mut t = TableWriter::default();
     start_table(
         &raw mut t,
         f,
         c"csv".as_ptr().cast_mut(),
-        text(table, c"title".as_ptr().cast_mut()),
-        count(cols),
-        &raw mut names as *mut *mut i8,
-        null_mut::<i32>(),
+        table.text(c"title").as_ptr().cast_mut(),
+        n,
+        names.as_mut_ptr(),
+        null_mut(),
     );
-    {
-        let mut i: i32 = 0;
-        while (i < count(rows) + ((totals != (null_mut::<c_void>() as *mut Json)) as i32)) {
-            {
-                let r: *mut Json = if i == count(rows) {
-                    totals
-                } else {
-                    at(rows, i)
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < count(cols) {
-                        table_text(&raw mut t, str(at(r, j)));
-                        j += 1;
-                    }
-                }
-                table_end_row(&raw mut t);
-            }
-            i += 1;
+    for row in table_lines(table) {
+        for j in 0..n {
+            table_text(&raw mut t, row.at(j).as_text().as_ptr().cast_mut());
         }
+        table_end_row(&raw mut t);
     }
-    return end_table(&raw mut t, null_mut::<i8>());
+    end_table(&raw mut t, null_mut())
 }
 
-/* Borrowed until the document changes or the next schedule is requested. */
+fn cell_count(t: PlanRef<'_>) -> i32 {
+    t.field(c"rows").count() * t.field(c"columns").count()
+}
 
+/// Everything besides the plan that changes a placed schedule.
+fn content_signature(p: PlanItem<'_>, o: PlanRef<'_>, spec: PlanItem<'_>, sum: bool) -> CString {
+    let display = p.item(c"settings").item(c"unitDisplay");
+    let stamp = display.stamp(spec.stamp(0));
+    // SAFETY: the plan is a live node or null.
+    let units = unsafe { units(p.raw()) };
+    let similar = i32::from(o.flag(c"sumSimilar"));
+    let code = format!("{stamp:x}/{units}/{similar}/{}", i32::from(sum));
+    CString::new(code).unwrap_or_default()
+}
+
+/// Borrowed until the document changes or the next schedule is requested.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_content(p: *mut Json, o: *mut Json) -> *mut Json {
     if p != plan() {
-        return null_mut::<Json>();
+        return null_mut();
     }
-    let key: *mut i8 = text(o, c"scheduleId".as_ptr().cast_mut());
-    let mut spec: *mut Json = get(o, c"spec".as_ptr().cast_mut());
+    let (p, o) = (PlanItem::from_raw(p), PlanItem::from_raw(o));
+    let key = o.text(c"scheduleId");
+    let mut spec = o.item(c"spec");
     if spec.is_null() {
-        spec = get(get(p, c"scheduleSpecs".as_ptr().cast_mut()), key);
+        spec = p.item(c"scheduleSpecs").item(key);
     }
-    let stamp: u64 = json_stamp(
-        json_stamp(0u64, spec),
-        get(settings(p), c"unitDisplay".as_ptr().cast_mut()),
-    );
-    let mut code: [i8; 128] = [0; 128];
-    snprintf(
-        &raw mut code as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%llx/%d/%d/%d".as_ptr().cast_mut(),
-        stamp,
-        units(p),
-        flag(o, c"sumSimilar".as_ptr().cast_mut()) as i32,
-        option(
-            get(app.prefs, c"doorWindowLibrary".as_ptr().cast_mut()),
-            c"sumSimilar".as_ptr().cast_mut(),
-            option(
-                app.prefs,
-                c"doorWindowLibrary.sumSimilar".as_ptr().cast_mut(),
-                true,
-            ),
-        ) as i32,
-    );
+    let sum = sum_openings(PlanRef::from_raw(app.prefs));
+    let code = content_signature(p, o.view(), spec, sum);
     if app.doc.schedule_cache.is_null() {
         app.doc.schedule_cache = node(OBJECT);
     }
-    let cache: *mut Json = ensure(app.doc.schedule_cache, c"tables".as_ptr().cast_mut(), ARRAY);
-    let mut cells: i32 = 0;
+    let cache = ensure(app.doc.schedule_cache, c"tables".as_ptr().cast_mut(), ARRAY);
+    let tables = PlanItem::from_raw(cache);
+    if let Some(t) = tables
+        .items()
+        .find(|t| t.is(c"id", key) && t.is(c"signature", &code))
     {
-        let mut i: i32 = 0;
-        while i < count(cache) {
-            {
-                let t: *mut Json = at(cache, i);
-                if (is(t, c"id".as_ptr().cast_mut(), key) as i32) != 0
-                    && (is(
-                        t,
-                        c"signature".as_ptr().cast_mut(),
-                        &raw mut code as *mut i8,
-                    ) as i32)
-                        != 0
-                {
-                    return t;
-                }
-                cells += count(get(t, c"rows".as_ptr().cast_mut()))
-                    * count(get(t, c"columns".as_ptr().cast_mut()));
-            }
-            i += 1;
-        }
+        return t.raw();
     }
-    let t: *mut Json = schedule_table(p, key, spec, flag(o, c"sumSimilar".as_ptr().cast_mut()));
-    cells +=
-        count(get(t, c"rows".as_ptr().cast_mut())) * count(get(t, c"columns".as_ptr().cast_mut()));
-    while count(cache) != 0 && (count(cache) >= 8 || cells > MAX_CELLS) {
-        let first: *mut Json = at(cache, 0);
-        cells -= count(get(first, c"rows".as_ptr().cast_mut()))
-            * count(get(first, c"columns".as_ptr().cast_mut()));
-        remove_at(cache, 0);
+    let mut cells: i32 = tables.children().map(cell_count).sum();
+    let mut t = ScheduleTree::from_raw(schedule_table(
+        p.raw(),
+        key.as_ptr().cast_mut(),
+        spec.raw(),
+        o.flag(c"sumSimilar"),
+    ));
+    cells += cell_count(t.item().view());
+    let mut t_edit = t.edit();
+    t_edit.set_text(c"id", key);
+    t_edit.set_text(c"signature", &code);
+    // Keep the newest few tables, within the cell limit of a single one.
+    let mut tables = PlanEdit::from_raw(cache);
+    while tables.view().count() != 0 && (tables.view().count() >= 8 || cells > MAX_CELLS) {
+        cells -= cell_count(tables.view().at(0));
+        tables.remove(0);
     }
-    setstr(t, c"id".as_ptr().cast_mut(), key);
-    setstr(
-        t,
-        c"signature".as_ptr().cast_mut(),
-        &raw mut code as *mut i8,
-    );
-    return push(cache, t);
+    push_tree(&mut tables, t).as_mut_ptr()
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// The layout of a placed table. `x` holds the edges of every column.
 struct Grid {
-    pub first: i32,
-    pub end: i32,
-    pub per: i32,
-    pub blocks: i32,
-    pub w: f64,
-    pub h: f64,
-    pub size: f64,
-    pub title: f64,
-    pub header: f64,
-    pub row: f64,
-    pub gap: f64,
-    pub x: [f64; 73],
-    pub totals: bool,
+    first: i32,
+    end: i32,
+    per: i32,
+    blocks: i32,
+    w: f64,
+    h: f64,
+    size: f64,
+    title: f64,
+    header: f64,
+    row: f64,
+    gap: f64,
+    x: Vec<f64>,
+    totals: bool,
 }
-unsafe fn grid(t: *mut Json, o: *mut Json, on_sheet: bool) -> Grid {
-    let mut g: Grid = zeroed::<Grid>();
-    let cols: *mut Json = get(t, c"columns".as_ptr().cast_mut());
-    let rows: *mut Json = get(t, c"rows".as_ptr().cast_mut());
-    let totals: *mut Json = get(t, c"totals".as_ptr().cast_mut());
-    let requested: f64 = if (on_sheet as i32) != 0 {
-        (clamp(
-            number(o, c"fontSize".as_ptr().cast_mut(), 9.0f64),
-            4.0f64,
-            144.0f64,
-        ) / 72.0f64)
-    } else {
-        (clamp(
-            number(o, c"size".as_ptr().cast_mut(), 6.0f64),
-            0.125f64,
-            480.0f64,
-        ) / 0.718f64)
-    };
-    g.size = requested;
-    let headings: bool = option(t, c"headings".as_ptr().cast_mut(), true);
-    {
-        let mut j: i32 = 0;
-        while j < count(cols) {
-            {
-                let c: *mut Json = at(cols, j);
-                let mut w: f64 = num(c, c"_width".as_ptr().cast_mut());
-                if w <= 0.0f64 {
-                    w = if (headings as i32) != 0 {
-                        (paper_text_width(text(c, c"label".as_ptr().cast_mut()), true, true)
-                            * 0.92f64)
-                    } else {
-                        0.0f64
-                    };
-                    if !totals.is_null() {
-                        w = fmax(w, paper_text_width(str(at(totals, j)), true, false));
-                    }
-                    {
-                        let mut i: i32 = 0;
-                        while i < count(rows) {
-                            w = fmax(w, paper_text_width(str(at(at(rows, i), j)), false, false));
-                            i += 1;
-                        }
-                    }
-                    w = fmin(360.0f64, w) + 1.1f64;
-                    setnum(c, c"_width".as_ptr().cast_mut(), w);
-                }
-                g.x[(j + 1) as usize] = g.x[j as usize] + w;
+
+fn text_width(s: &CStr, bold: bool, upper: bool) -> f64 {
+    // SAFETY: the measurement only reads this terminated text.
+    unsafe { paper_text_width(s.as_ptr().cast_mut(), bold, upper) }
+}
+
+/// Natural column widths at unit text size. Measuring is slow, so each width
+/// stays in the table.
+fn column_widths(t: &mut PlanEdit<'_>) -> Vec<f64> {
+    let headings = t.view().option(c"headings", true);
+    let mut widths = Vec::new();
+    for j in 0..t.view().field(c"columns").count() {
+        let view = t.view();
+        let c = view.field(c"columns").at(j);
+        let mut w = c.num(c"_width");
+        if w <= 0.0 {
+            w = if headings {
+                text_width(c.text(c"label"), true, true) * 0.92
+            } else {
+                0.0
+            };
+            let totals = view.field(c"totals");
+            if !totals.is_null() {
+                w = w.max(text_width(totals.at(j).as_text(), true, false));
             }
-            j += 1;
+            for row in view.field(c"rows").children() {
+                w = w.max(text_width(row.at(j).as_text(), false, false));
+            }
+            w = w.min(360.0) + 1.1;
+            t.field(c"columns").at(j).set_number(c"_width", w);
         }
+        widths.push(w);
     }
-    let width: f64 = fmax(1.0f64, g.x[count(cols) as usize]);
-    let mut w: f64 = if (on_sheet as i32) != 0 {
-        number(o, c"w".as_ptr().cast_mut(), width * g.size)
+    widths
+}
+
+fn layout_grid(widths: &[f64], t: PlanRef<'_>, o: PlanRef<'_>, on_sheet: bool) -> Grid {
+    let rows = t.field(c"rows").count();
+    let requested = if on_sheet {
+        clamp(o.number(c"fontSize", 9.0), 4.0, 144.0) / 72.0
     } else {
-        num(o, c"width".as_ptr().cast_mut())
+        clamp(o.number(c"size", 6.0), 0.125, 480.0) / 0.718
     };
-    if w <= 0.0f64 {
-        w = fmax(
-            width * g.size,
-            g.size
-                * (if (on_sheet as i32) != 0 {
-                    0.0f64
-                } else {
-                    13.5f64
-                }),
-        );
+    let mut x = vec![0.0];
+    let mut edge = 0.0;
+    for w in widths {
+        edge += w;
+        x.push(edge);
     }
-    g.size = fmax(
-        if (on_sheet as i32) != 0 {
-            (4.0f64 / 72.0f64)
-        } else {
-            (requested * 0.5f64)
-        },
-        fmin(requested, w / width),
-    );
-    g.w = fmax(w, width * g.size);
-    {
-        let mut j: i32 = 1;
-        while j <= count(cols) {
-            g.x[j as usize] *= g.w / width;
-            j += 1;
-        }
-    }
-    g.row = 1.85f64 * g.size;
-    g.header = if (headings as i32) != 0 {
-        g.row
+    let width = edge.max(1.0);
+    let mut w = if on_sheet {
+        o.number(c"w", width * requested)
     } else {
-        0.0f64
+        o.num(c"width")
     };
-    g.title = if (option(o, c"showTitle".as_ptr().cast_mut(), true) as i32) != 0 {
-        (g.row * 1.3f64)
-    } else {
-        0.0f64
-    };
-    g.first = clamp(
-        num(o, c"rowFrom".as_ptr().cast_mut()),
-        0.0f64,
-        count(rows) as f64,
-    ) as i32;
-    g.end = clamp(
-        number(o, c"rowTo".as_ptr().cast_mut(), count(rows) as f64),
-        g.first as f64,
-        count(rows) as f64,
-    ) as i32;
-    g.totals = (g.end == count(rows) && totals != (null_mut::<c_void>() as *mut Json));
-    let n: i32 = g.end - g.first;
-    g.per = n + 1;
-    if (on_sheet as i32) != 0 && num(o, c"wrap".as_ptr().cast_mut()) > 0.0f64 {
-        g.per = clamp(
-            floor(((num(o, c"wrap".as_ptr().cast_mut()) - g.header - g.title) + 1e-09f64) / g.row),
-            1.0f64,
-            (n + 1) as f64,
-        ) as i32;
+    if w <= 0.0 {
+        let least = if on_sheet { 0.0 } else { 13.5 };
+        w = (width * requested).max(requested * least);
     }
-    g.blocks = if n != 0 {
-        (((n + g.per) - 1) / g.per)
+    let smallest = if on_sheet {
+        4.0 / 72.0
     } else {
-        1
+        requested * 0.5
     };
-    if (g.totals as i32) != 0 && n > 1 && g.per > 1 && (n % g.per) == 0 {
-        g.blocks += 1;
+    let size = requested.min(w / width).max(smallest);
+    let w = w.max(width * size);
+    for edge in &mut x[1..] {
+        *edge *= w / width;
     }
-    let mut lines: i32 = if g.blocks > 1 {
-        g.per
+    let row = 1.85 * size;
+    let header = if t.option(c"headings", true) {
+        row
     } else {
-        ((if n != 0 { n } else { 1 }) + (g.totals as i32))
+        0.0
     };
-    if (g.totals as i32) != 0 && n == g.per && g.blocks == 2 {
-        lines = if n > 3 { (n - 1) } else { 2 };
+    let title = if o.option(c"showTitle", true) {
+        row * 1.3
+    } else {
+        0.0
+    };
+    let first = clamp(o.num(c"rowFrom"), 0.0, f64::from(rows)) as i32;
+    let end = o.number(c"rowTo", f64::from(rows));
+    let end = clamp(end, f64::from(first), f64::from(rows)) as i32;
+    let totals = end == rows && !t.field(c"totals").is_null();
+    let n = end - first;
+    let mut per = n + 1;
+    let wrap = o.num(c"wrap");
+    if on_sheet && wrap > 0.0 {
+        let fit = ((wrap - header - title + 1e-9) / row).floor();
+        per = clamp(fit, 1.0, f64::from(n + 1)) as i32;
     }
-    if g.per == 1 && (g.totals as i32) != 0 {
+    let mut blocks = if n != 0 { (n + per - 1) / per } else { 1 };
+    // The total never starts a block without a data row above it.
+    if totals && n > 1 && per > 1 && n % per == 0 {
+        blocks += 1;
+    }
+    let mut lines = if blocks > 1 {
+        per
+    } else {
+        n.max(1) + i32::from(totals)
+    };
+    if totals && n == per && blocks == 2 {
+        lines = if n > 3 { n - 1 } else { 2 };
+    }
+    if per == 1 && totals {
         lines = 2;
     }
-    g.h = g.header + g.title + g.row * (lines as f64);
-    g.gap = 0.25f64;
-    return g;
+    Grid {
+        first,
+        end,
+        per,
+        blocks,
+        w,
+        h: header + title + row * f64::from(lines),
+        size,
+        title,
+        header,
+        row,
+        gap: 0.25,
+        x,
+        totals,
+    }
+}
+
+/// # Safety
+/// Both nodes are live or null, and nothing else is using the table.
+unsafe fn grid(t: *mut Json, o: *mut Json, on_sheet: bool) -> Grid {
+    let widths = column_widths(&mut PlanEdit::from_raw(t));
+    layout_grid(
+        &widths,
+        PlanRef::from_raw(t),
+        PlanRef::from_raw(o),
+        on_sheet,
+    )
+}
+
+impl Grid {
+    fn extent(&self) -> V {
+        let blocks = f64::from(self.blocks);
+        v(self.w * blocks + (blocks - 1.0) * self.gap, self.h)
+    }
+
+    /// Whole rows and blocks that fit a sheet, and the first row left over.
+    fn split(&self, space: V) -> Option<(i32, i32)> {
+        let most = f64::from(MAX_SCHEDULE_ROWS);
+        let per = (space.y - self.header - self.title + 1e-9) / self.row;
+        let per = clamp(per.floor(), 0.0, most) as i32;
+        let columns = (space.x + self.gap + 1e-6) / (self.w + self.gap);
+        let columns = clamp(columns.floor(), 0.0, most) as i32;
+        if per < 1 || columns < 1 || self.end == self.first || (self.totals && per < 2) {
+            return None;
+        }
+        let mut to = self.first + per * columns;
+        if self.totals && to == self.end {
+            to -= 1;
+        }
+        let to = to.min(self.end);
+        (to > self.first).then_some((columns, to))
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn schedule_dimensions(t: *mut Json, o: *mut Json, on_sheet: bool) -> V {
-    let g: Grid = grid(t, o, on_sheet);
-    return v(
-        g.w * (g.blocks as f64) + ((g.blocks - 1) as f64) * g.gap,
-        g.h,
-    );
+    grid(t, o, on_sheet).extent()
 }
 
-/* Size a sheet placement in complete blocks. Include the last data row on
-the same page as the total and reserve a title band on every column. */
-
+/// Size a sheet placement in complete blocks. Include the last data row on
+/// the same page as the total and reserve a title band on every column.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_split(table: *mut Json, o: *mut Json, space: V) -> i32 {
-    unset(o, c"wrap".as_ptr().cast_mut());
-    unset(o, c"rowTo".as_ptr().cast_mut());
-    let g: Grid = grid(table, o, true);
-    if g.w > space.x + 1e-06f64 {
-        return -1i32;
+    let mut edit = PlanEdit::from_raw(o);
+    edit.unset(c"wrap");
+    edit.unset(c"rowTo");
+    let g = grid(table, o, true);
+    if g.w > space.x + 1e-6 {
+        return -1;
     }
-    if g.h <= space.y + 1e-06f64 {
+    if g.h <= space.y + 1e-6 {
         return g.end;
     }
-    let per: i32 = clamp(
-        floor(((space.y - g.header - g.title) + 1e-09f64) / g.row),
-        0.0f64,
-        MAX_SCHEDULE_ROWS as f64,
-    ) as i32;
-    let columns: i32 = clamp(
-        floor((space.x + g.gap + 1e-06f64) / (g.w + g.gap)),
-        0.0f64,
-        MAX_SCHEDULE_ROWS as f64,
-    ) as i32;
-    if (per < 1 || columns < 1 || g.end == g.first || ((g.totals as i32) != 0 && per < 2)) {
-        return -1i32;
-    }
-    let mut to: i32 = g.first + per * columns;
-    if (g.totals as i32) != 0 && to == g.end {
-        to -= 1;
-    }
-    if to >= g.end {
-        to = g.end;
-    }
-    if to <= g.first {
-        return -1i32;
-    }
+    let Some((columns, to)) = g.split(space) else {
+        return -1;
+    };
+    let mut edit = PlanEdit::from_raw(o);
     if to < g.end {
-        setnum(o, c"rowTo".as_ptr().cast_mut(), to as f64);
+        edit.set_number(c"rowTo", f64::from(to));
     }
     if columns > 1 {
-        setnum(o, c"wrap".as_ptr().cast_mut(), space.y);
+        edit.set_number(c"wrap", space.y);
     }
-    return to;
+    to
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn schedule_columns(table: *mut Json, o: *mut Json) -> i32 {
-    return grid(table, o, true).blocks;
+    grid(table, o, true).blocks
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn schedule_bounds(p: *mut Json, o: *mut Json) -> Bounds {
-    let t: *mut Json = schedule_content(p, o);
-    let mut b: Bounds = Bounds::default();
-    let pos: V = pt(o, c"at".as_ptr().cast_mut());
+    let t = schedule_content(p, o);
+    let mut b = Bounds::default();
+    let pos = PlanRef::from_raw(o).point(c"at");
     include(&raw mut b, pos);
     include(&raw mut b, add(pos, schedule_dimensions(t, o, false)));
-    return b;
+    b
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn drawing_bounds(p: *mut Json, level: *mut i8) -> Bounds {
-    let mut b: Bounds = bounds(p, level);
-    let a: *mut Json = get(p, c"planSchedules".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(a) {
-            {
-                let o: *mut Json = at(a, i);
-                if !level.is_null() && !is(o, c"levelId".as_ptr().cast_mut(), level) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let bb: Bounds = schedule_bounds(p, o);
-                include(&raw mut b, bb.lo);
-                include(&raw mut b, bb.hi);
-            }
-            i += 1;
+    let mut b = bounds(p, level);
+    for o in PlanItem::from_raw(p).item(c"planSchedules").items() {
+        if !level.is_null() && !o.is(c"levelId", CStr::from_ptr(level)) {
+            continue;
         }
+        let placed = schedule_bounds(p, o.raw());
+        include(&raw mut b, placed.lo);
+        include(&raw mut b, placed.hi);
     }
-    return b;
+    b
 }
 
 #[no_mangle]
@@ -1496,69 +1105,96 @@ pub unsafe extern "C" fn plan_schedule(
     key: *mut i8,
     sum: bool,
 ) -> *mut Json {
+    let source = PlanItem::from_raw(p);
     if schedule_definition(key).is_null()
-        || find_id(get(p, c"levels".as_ptr().cast_mut()), level).is_null()
-        || count(get(p, c"planSchedules".as_ptr().cast_mut())) >= 256
+        || find_id(source.item(c"levels").raw(), level).is_null()
+        || source.field(c"planSchedules").count() >= 256
     {
-        return null_mut::<Json>();
+        return null_mut();
     }
-    let b: Bounds = drawing_bounds(p, level);
-    let o: *mut Json = create(p, c"planSchedules".as_ptr().cast_mut(), level);
-    let spec: *mut Json = get(get(p, c"scheduleSpecs".as_ptr().cast_mut()), key);
-    setpt(
-        o,
-        c"at".as_ptr().cast_mut(),
-        if (b.valid as i32) != 0 {
-            v(b.hi.x + 48.0f64, b.lo.y)
-        } else {
-            v(0.0f64, 0.0f64)
-        },
-    );
-    setstr(o, c"scheduleId".as_ptr().cast_mut(), key);
-    setnum(o, c"size".as_ptr().cast_mut(), 6.0f64);
-    setbool(o, c"sumSimilar".as_ptr().cast_mut(), sum);
-    if !spec.is_null() {
-        put(o, c"spec".as_ptr().cast_mut(), copy(spec));
+    let key = CStr::from_ptr(key);
+    let spec = source.item(c"scheduleSpecs").item(key);
+    let spec = (!spec.is_null()).then(|| spec.duplicate());
+    let b = drawing_bounds(p, level);
+    let at = if b.valid {
+        v(b.hi.x + 48.0, b.lo.y)
+    } else {
+        v(0.0, 0.0)
+    };
+    let mut o = PlanEdit::from_raw(create(p, c"planSchedules".as_ptr().cast_mut(), level));
+    o.set_point(c"at", at);
+    o.set_text(c"scheduleId", key);
+    o.set_number(c"size", 6.0);
+    o.set_flag(c"sumSimilar", sum);
+    if let Some(spec) = spec {
+        put_tree(&mut o, c"spec", spec);
     }
-    return o;
+    o.as_mut_ptr()
 }
 
 fn grid_pos(x: f64) -> i32 {
-    return clamp(round(x), -16000000i32 as f64, 16000000.0f64) as i32;
+    clamp(x.round(), -16000000.0, 16000000.0) as i32
 }
 
-unsafe fn grid_label(
-    dc: *mut c_void,
-    mut r: tagRECT,
-    s: *mut i8,
-    align: i32,
-    pad: i32,
-    upper: bool,
-) {
-    if (*s) == 0 {
+/// Headings are tinted, and alternate data rows are shaded.
+fn row_color(i: i32, last: bool) -> u32 {
+    let [r, g, b] = if i < 0 {
+        [232, 230, 224]
+    } else if !last && i % 2 != 0 {
+        [247, 246, 242]
+    } else {
+        [255; 3]
+    };
+    u32::from_le_bytes([r, g, b, 0])
+}
+
+fn grid_title(t: PlanRef<'_>, first: i32) -> CString {
+    let continued = if first != 0 { c" (continued)" } else { c"" };
+    let incomplete = if t.flag(c"limited") {
+        c" (incomplete)"
+    } else {
+        c""
+    };
+    joined_text(2048, &[t.text(c"title"), continued, incomplete])
+}
+
+unsafe fn grid_label(dc: *mut c_void, mut r: tagRECT, s: &CStr, align: i32, pad: i32, upper: bool) {
+    if s.is_empty() {
         return;
     }
-    let mut w: [u16; 4096] = [0; 4096];
-    wide_label(
-        &raw mut w as *mut u16,
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        s,
-    );
+    let mut w = [0u16; 4096];
+    wide_label(w.as_mut_ptr(), w.len() as i32, s.as_ptr().cast_mut());
+    let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
     if upper {
-        CharUpperBuffW(
-            &raw mut w as *mut u16,
-            wcslen(&raw mut w as *mut u16) as u32,
-        );
+        CharUpperBuffW(w.as_mut_ptr(), n as u32);
     }
     r.left += pad;
     r.right -= pad;
-    paper_line(
-        dc,
-        r,
-        &raw mut w as *mut u16,
-        wcslen(&raw mut w as *mut u16) as i32,
-        align,
-    );
+    paper_line(dc, r, w.as_mut_ptr(), n as i32, align);
+}
+
+/// Regular, bold, title and heading text at one size.
+struct GridFonts([*mut c_void; 4]);
+
+impl GridFonts {
+    fn new(px: i32) -> Self {
+        let heading = (f64::from(px) * 0.92).round().max(1.0) as i32;
+        let sizes = [(px, 400), (px, 700), (px * 13 / 10, 700), (heading, 700)];
+        Self(sizes.map(|(height, weight)| {
+            let face = wide_ptr!("Segoe UI");
+            // SAFETY: the face name is static, terminated text.
+            unsafe { CreateFontW(-height, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face) }
+        }))
+    }
+}
+
+impl Drop for GridFonts {
+    fn drop(&mut self) {
+        for font in self.0 {
+            // SAFETY: we own each font, and the drawing state was restored.
+            unsafe { DeleteObject(font) };
+        }
+    }
 }
 
 #[no_mangle]
@@ -1573,477 +1209,522 @@ pub unsafe extern "C" fn schedule_draw(
     if r.right <= r.left || r.bottom <= r.top || RectVisible(dc, &raw mut r) == 0 {
         return;
     }
-    let mut g: Grid = grid(t, o, on_sheet);
-    let scale: f64 =
-        ((r.right - r.left) as f64) / (g.w * (g.blocks as f64) + ((g.blocks - 1) as f64) * g.gap);
-    let sy: f64 = ((r.bottom - r.top) as f64) / g.h;
-    let px: i32 = clamp(round(g.size * fmin(scale, sy)), 1.0f64, 2048.0f64) as i32;
-    let save: i32 = SaveDC(dc);
+    let g = grid(t, o, on_sheet);
+    let t = PlanRef::from_raw(t);
+    let scale = f64::from(r.right - r.left) / g.extent().x;
+    let sy = f64::from(r.bottom - r.top) / g.h;
+    let px = clamp((g.size * scale.min(sy)).round(), 1.0, 2048.0) as i32;
+    let save = SaveDC(dc);
     if save == 0 {
         return;
     }
     IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
     SetTextColor(dc, ink);
-    SetTextAlign(dc, (0 | 0) as u32);
+    SetTextAlign(dc, 0);
     SetBkMode(dc, 1);
     SelectObject(dc, GetStockObject(19));
     SetDCPenColor(dc, ink);
     SelectObject(dc, GetStockObject(18));
-    let mut fonts: [*mut c_void; 4] = [null_mut::<c_void>(); 4];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut c_void; 4]>() / size_of::<*mut c_void>()) as i32)) {
-            fonts[i as usize] = CreateFontW(
-                if i == 2 {
-                    (((-px) * 13) / 10)
-                } else {
-                    (if i == 3 {
-                        (-(fmax(1.0f64, round((px as f64) * 0.92f64)) as i32))
-                    } else {
-                        (-px)
-                    })
-                },
-                0,
-                0,
-                0,
-                if i != 0 { 700 } else { 400 },
-                0u32,
-                0u32,
-                0u32,
-                1u32,
-                0u32,
-                0u32,
-                4u32,
-                0u32,
-                wide_ptr!("Segoe UI"),
-            );
-            i += 1;
+    let fonts = GridFonts::new(px);
+    let mut start = g.first;
+    for k in 0..g.blocks {
+        let left = f64::from(r.left) + (g.w + g.gap) * scale * f64::from(k);
+        let mut end = (start + g.per).min(g.end);
+        if g.totals && k + 1 < g.blocks && end == g.end {
+            end -= 1;
         }
-    }
-    let cols: *mut Json = get(t, c"columns".as_ptr().cast_mut());
-    let rows: *mut Json = get(t, c"rows".as_ptr().cast_mut());
-    let mut start: i32 = g.first;
-    {
-        let mut k: i32 = 0;
-        while k < g.blocks {
-            {
-                let left: f64 = (r.left as f64) + (g.w + g.gap) * scale * (k as f64);
-                let mut end: i32 = start + g.per;
-                if end > g.end {
-                    end = g.end;
-                }
-                if ((g.totals as i32) != 0 && k + 1 < g.blocks && end == g.end) {
-                    end -= 1;
-                }
-                let n: i32 = end - start;
-                let title: tagRECT = tagRECT {
-                    left: grid_pos(left),
-                    top: r.top,
-                    right: grid_pos(left + g.w * scale),
-                    bottom: grid_pos((r.top as f64) + g.title * sy),
-                };
-                if k == 0 && g.title > 0.0f64 && px >= 3 {
-                    let mut buf: [i8; 2048] = [0; 2048];
-                    snprintf(
-                        &raw mut buf as *mut i8,
-                        size_of::<[i8; 2048]>(),
-                        c"%s%s%s".as_ptr().cast_mut(),
-                        text(t, c"title".as_ptr().cast_mut()),
-                        if start != 0 {
-                            c" (continued)".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                        if (flag(t, c"limited".as_ptr().cast_mut()) as i32) != 0 {
-                            c" (incomplete)".as_ptr().cast_mut()
-                        } else {
-                            c"".as_ptr().cast_mut()
-                        },
-                    );
-                    SelectObject(dc, fonts[2]);
-                    grid_label(dc, title, &raw mut buf as *mut i8, 1, 0, true);
-                }
-                let totals: bool = (g.totals as i32) != 0 && k + 1 == g.blocks;
-                let lines: i32 = (if n != 0 { n } else { 1 }) + (totals as i32);
-                {
-                    let mut i: i32 = if g.header > 0.0f64 { (-1i32) } else { 0 };
-                    'cycle3: while i < lines {
-                        {
-                            let last: bool = (totals as i32) != 0 && i + 1 == lines;
-                            let y: f64 =
-                                (r.top as f64) + (g.title + g.header + g.row * (i as f64)) * sy;
-                            let mut row: tagRECT = tagRECT {
-                                left: title.left,
-                                top: grid_pos(y),
-                                right: title.right,
-                                bottom: grid_pos(y + g.row * sy),
-                            };
-                            if RectVisible(dc, &raw mut row) == 0 {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            SetDCBrushColor(
-                                dc,
-                                (if i < 0 {
-                                    ((((232u8 as i32) | (((230u8 as u16) as i32) << 8)) as u32)
-                                        | ((224u8 as u32) << 16))
-                                } else {
-                                    (if !last && (i % 2) != 0 {
-                                        ((((247u8 as i32) | (((246u8 as u16) as i32) << 8)) as u32)
-                                            | ((242u8 as u32) << 16))
-                                    } else {
-                                        ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                                            | ((255u8 as u32) << 16))
-                                    })
-                                }),
-                            );
-                            Rectangle(dc, row.left, row.top, row.right, row.bottom + 1);
-                            SelectObject(
-                                dc,
-                                fonts[(if i < 0 {
-                                    3
-                                } else {
-                                    (if (last as i32) != 0 { 1 } else { 0 })
-                                }) as usize],
-                            );
-                            if n == 0 && i == 0 && !last {
-                                grid_label(dc, row, c"No items".as_ptr().cast_mut(), 1, 0, false);
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let a: *mut Json = if (last as i32) != 0 {
-                                get(t, c"totals".as_ptr().cast_mut())
-                            } else {
-                                at(rows, start + i)
-                            };
-                            {
-                                let mut j: i32 = 0;
-                                'cycle4: while j < count(cols) {
-                                    {
-                                        let c: *mut Json = at(cols, j);
-                                        let cell: tagRECT = tagRECT {
-                                            left: grid_pos(left + scale * g.x[j as usize]),
-                                            top: row.top,
-                                            right: grid_pos(left + scale * g.x[(j + 1) as usize]),
-                                            bottom: row.bottom,
-                                        };
-                                        if j != 0 {
-                                            MoveToEx(
-                                                dc,
-                                                cell.left,
-                                                row.top,
-                                                null_mut::<tagPOINT>(),
-                                            );
-                                            LineTo(dc, cell.left, row.bottom);
-                                        }
-                                        if px < 3 {
-                                            {
-                                                j += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        let align: i32 = if (is(
-                                            c,
-                                            c"align".as_ptr().cast_mut(),
-                                            c"right".as_ptr().cast_mut(),
-                                        )
-                                            as i32)
-                                            != 0
-                                        {
-                                            2
-                                        } else {
-                                            (if (is(
-                                                c,
-                                                c"align".as_ptr().cast_mut(),
-                                                c"center".as_ptr().cast_mut(),
-                                            )
-                                                as i32)
-                                                != 0
-                                            {
-                                                1
-                                            } else {
-                                                0
-                                            })
-                                        };
-                                        grid_label(
-                                            dc,
-                                            cell,
-                                            if i < 0 {
-                                                text(c, c"label".as_ptr().cast_mut())
-                                            } else {
-                                                str(at(a, j))
-                                            },
-                                            align,
-                                            px / 3,
-                                            i < 0,
-                                        );
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                start = end;
-            }
-            k += 1;
+        let title = tagRECT {
+            left: grid_pos(left),
+            top: r.top,
+            right: grid_pos(left + g.w * scale),
+            bottom: grid_pos(f64::from(r.top) + g.title * sy),
+        };
+        if k == 0 && g.title > 0.0 && px >= 3 {
+            SelectObject(dc, fonts.0[2]);
+            grid_label(dc, title, &grid_title(t, start), 1, 0, true);
         }
+        let block = GridBlock {
+            g: &g,
+            t,
+            fonts: &fonts,
+            start,
+            count: end - start,
+            totals: g.totals && k + 1 == g.blocks,
+            left,
+            top: r.top,
+            scale,
+            sy,
+            px,
+        };
+        block.draw(dc);
+        start = end;
     }
     RestoreDC(dc, save);
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut c_void; 4]>() / size_of::<*mut c_void>()) as i32)) {
-            DeleteObject(fonts[i as usize]);
-            i += 1;
+}
+
+/// One column of rows on screen or paper.
+struct GridBlock<'a> {
+    g: &'a Grid,
+    t: PlanRef<'a>,
+    fonts: &'a GridFonts,
+    start: i32,
+    count: i32,
+    totals: bool,
+    left: f64,
+    top: i32,
+    scale: f64,
+    sy: f64,
+    px: i32,
+}
+
+impl GridBlock<'_> {
+    /// # Safety
+    /// `dc` is a live drawing context.
+    unsafe fn draw(&self, dc: *mut c_void) {
+        let g = self.g;
+        let lines = self.count.max(1) + i32::from(self.totals);
+        for i in if g.header > 0.0 { -1 } else { 0 }..lines {
+            let last = self.totals && i + 1 == lines;
+            let y = f64::from(self.top) + (g.title + g.header + g.row * f64::from(i)) * self.sy;
+            let mut row = tagRECT {
+                left: grid_pos(self.left),
+                top: grid_pos(y),
+                right: grid_pos(self.left + g.w * self.scale),
+                bottom: grid_pos(y + g.row * self.sy),
+            };
+            if RectVisible(dc, &raw mut row) == 0 {
+                continue;
+            }
+            SetDCBrushColor(dc, row_color(i, last));
+            Rectangle(dc, row.left, row.top, row.right, row.bottom + 1);
+            let font = if i < 0 { 3 } else { usize::from(last) };
+            SelectObject(dc, self.fonts.0[font]);
+            if self.count == 0 && i == 0 && !last {
+                grid_label(dc, row, c"No items", 1, 0, false);
+                continue;
+            }
+            let cells = if last {
+                self.t.field(c"totals")
+            } else {
+                self.t.field(c"rows").at(self.start + i)
+            };
+            self.draw_cells(dc, row, (i >= 0).then_some(cells));
+        }
+    }
+
+    /// Draw the cells of one row, or the headings.
+    ///
+    /// # Safety
+    /// `dc` is a live drawing context.
+    unsafe fn draw_cells(&self, dc: *mut c_void, row: tagRECT, cells: Option<PlanRef<'_>>) {
+        let cols = self.t.field(c"columns").children();
+        for (j, (c, x)) in cols.zip(self.g.x.windows(2)).enumerate() {
+            let cell = tagRECT {
+                left: grid_pos(self.left + self.scale * x[0]),
+                top: row.top,
+                right: grid_pos(self.left + self.scale * x[1]),
+                bottom: row.bottom,
+            };
+            if j != 0 {
+                MoveToEx(dc, cell.left, row.top, null_mut());
+                LineTo(dc, cell.left, row.bottom);
+            }
+            if self.px < 3 {
+                continue;
+            }
+            let align = match c.text(c"align").to_bytes() {
+                b"right" => 2,
+                b"center" => 1,
+                _ => 0,
+            };
+            let text = cells.map_or(c.text(c"label"), |cells| cells.at(j as i32).as_text());
+            grid_label(dc, cell, text, align, self.px / 3, cells.is_none());
         }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut Json, ink: u32) {
-    let mut g: Grid = grid(t, o, false);
-    let origin: V = pt(o, c"at".as_ptr().cast_mut());
-    let cols: *mut Json = get(t, c"columns".as_ptr().cast_mut());
-    let rows: *mut Json = get(t, c"rows".as_ptr().cast_mut());
-    if g.title > 0.0f64 {
-        let mut title: [i8; 2048] = [0; 2048];
-        snprintf(
-            &raw mut title as *mut i8,
-            size_of::<[i8; 2048]>(),
-            c"%s%s%s".as_ptr().cast_mut(),
-            text(t, c"title".as_ptr().cast_mut()),
-            if g.first != 0 {
-                c" (continued)".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-            if (flag(t, c"limited".as_ptr().cast_mut()) as i32) != 0 {
-                c" (incomplete)".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-        dxf_caption(
-            w,
-            add(origin, v(g.w * 0.5f64, g.title * 0.5f64)),
-            &raw mut title as *mut i8,
-            g.size * 0.935f64,
-            0.0f64,
-            ink,
-            6u32,
-            1,
-        );
+    let g = grid(t, o, false);
+    let t = PlanRef::from_raw(t);
+    let origin = PlanRef::from_raw(o).point(c"at");
+    let caption = |p: V, s: &CStr, size: f64, align: u32| {
+        dxf_caption(w, p, s.as_ptr().cast_mut(), size, 0.0, ink, align, 1);
+    };
+    if g.title > 0.0 {
+        let middle = add(origin, v(g.w * 0.5, g.title * 0.5));
+        caption(middle, &grid_title(t, g.first), g.size * 0.935, 6);
     }
-    let n: i32 = g.end - g.first;
-    let lines: i32 = (if n != 0 { n } else { 1 }) + (g.totals as i32);
-    {
-        let mut i: i32 = if g.header > 0.0f64 { (-1i32) } else { 0 };
-        'cycle1: while (i < lines && (dxf_ready(w) as i32) != 0) {
-            {
-                let y: f64 = origin.y + g.title + g.header + g.row * (i as f64);
-                let last: bool = (g.totals as i32) != 0 && i + 1 == lines;
-                let mut r: [V; 4] = [
-                    v(origin.x, y),
-                    v(origin.x + g.w, y),
-                    v(origin.x + g.w, y + g.row),
-                    v(origin.x, y + g.row),
-                ];
-                dxf_path(
-                    w,
-                    &raw mut r as *mut V,
-                    4,
-                    true,
-                    ink,
-                    (if i < 0 {
-                        ((((232u8 as i32) | (((230u8 as u16) as i32) << 8)) as u32)
-                            | ((224u8 as u32) << 16))
-                    } else {
-                        (if !last && (i % 2) != 0 {
-                            ((((247u8 as i32) | (((246u8 as u16) as i32) << 8)) as u32)
-                                | ((242u8 as u32) << 16))
-                        } else {
-                            ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                                | ((255u8 as u32) << 16))
-                        })
-                    }),
-                    1.0f64,
-                    0,
-                );
-                if n == 0 && i == 0 && !last {
-                    dxf_caption(
-                        w,
-                        v(origin.x + g.w * 0.5f64, y + g.row * 0.5f64),
-                        c"No items".as_ptr().cast_mut(),
-                        g.size * 0.72f64,
-                        0.0f64,
-                        ink,
-                        6u32,
-                        1,
-                    );
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: *mut Json = if (last as i32) != 0 {
-                    get(t, c"totals".as_ptr().cast_mut())
-                } else {
-                    at(rows, g.first + i)
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < count(cols) {
-                        {
-                            let c: *mut Json = at(cols, j);
-                            let left: f64 = origin.x + g.x[j as usize];
-                            let right: f64 = origin.x + g.x[(j + 1) as usize];
-                            if j != 0 {
-                                let mut q: [V; 2] = [v(left, y), v(left, y + g.row)];
-                                dxf_path(
-                                    w,
-                                    &raw mut q as *mut V,
-                                    2,
-                                    false,
-                                    ink,
-                                    4294967295u32,
-                                    1.0f64,
-                                    0,
-                                );
-                            }
-                            let align: u32 = (if (is(
-                                c,
-                                c"align".as_ptr().cast_mut(),
-                                c"right".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                            {
-                                2
-                            } else {
-                                (if (is(
-                                    c,
-                                    c"align".as_ptr().cast_mut(),
-                                    c"center".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                {
-                                    6
-                                } else {
-                                    0
-                                })
-                            }) as u32;
-                            let x: f64 = if align == 2u32 {
-                                (right - g.size / 3.0f64)
-                            } else {
-                                (if align == 6u32 {
-                                    ((left + right) * 0.5f64)
-                                } else {
-                                    (left + g.size / 3.0f64)
-                                })
-                            };
-                            dxf_caption(
-                                w,
-                                v(x, y + g.row * 0.5f64),
-                                if i < 0 {
-                                    text(c, c"label".as_ptr().cast_mut())
-                                } else {
-                                    str(at(a, j))
-                                },
-                                g.size * (if i < 0 { 0.66f64 } else { 0.72f64 }),
-                                0.0f64,
-                                ink,
-                                align,
-                                1,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    let n = g.end - g.first;
+    let lines = n.max(1) + i32::from(g.totals);
+    for i in if g.header > 0.0 { -1 } else { 0 }..lines {
+        if !dxf_ready(w) {
+            break;
         }
-    }
-}
-
-unsafe fn load_filter(draft: *mut Json, name: *mut i8, items: *mut Json) {
-    let mut buf: [i8; 1024] = [0; 1024];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(items) {
-            {
-                let used: usize = strlen(&raw mut buf as *mut i8);
-                if (used + strlen(str(at(items, i))) + (3u64 as usize) >= size_of::<[i8; 1024]>()) {
-                    break 'cycle1;
-                }
-                snprintf(
-                    (&raw mut buf as *mut i8).offset(used as isize),
-                    size_of::<[i8; 1024]>() - used,
-                    c"%s%s".as_ptr().cast_mut(),
-                    if used != 0 {
-                        c", ".as_ptr().cast_mut()
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                    str(at(items, i)),
-                );
-            }
-            i += 1;
+        let y = origin.y + g.title + g.header + g.row * f64::from(i);
+        let last = g.totals && i + 1 == lines;
+        let mut r = [
+            v(origin.x, y),
+            v(origin.x + g.w, y),
+            v(origin.x + g.w, y + g.row),
+            v(origin.x, y + g.row),
+        ];
+        dxf_path(w, r.as_mut_ptr(), 4, true, ink, row_color(i, last), 1.0, 0);
+        let middle = y + g.row * 0.5;
+        if n == 0 && i == 0 && !last {
+            let p = v(origin.x + g.w * 0.5, middle);
+            caption(p, c"No items", g.size * 0.72, 6);
+            continue;
         }
-    }
-    setstr(draft, name, &raw mut buf as *mut i8);
-}
-
-unsafe fn store_filter(spec: *mut Json, name: *mut i8, mut s: *mut i8) {
-    let a: *mut Json = node(ARRAY);
-    while (*s) != 0 {
-        while isspace((*s as u8) as i32) != 0 {
-            s = s.add(1);
-        }
-        let mut end: *mut i8 = s.offset(strcspn(s, c",".as_ptr().cast_mut()) as isize);
-        let next: *mut i8 = if (*end as i32) != 0 {
-            end.offset(1isize)
+        let cells = if last {
+            t.field(c"totals")
         } else {
-            end
+            t.field(c"rows").at(g.first + i)
         };
-        while end > s && isspace((*end.offset(-1i32 as isize) as u8) as i32) != 0 {
-            end = end.sub(1);
-        }
-        let n: usize = end.offset_from(s) as usize;
-        if n != 0 && n < 1024usize {
-            let mut buf: [i8; 1024] = [0; 1024];
-            memcpy(
-                (&raw mut buf as *mut i8) as *mut c_void,
-                s as *mut c_void,
-                n,
-            );
-            buf[n as usize] = 0 as i8;
-            if !contains(a, &raw mut buf as *mut i8) {
-                push(a, string_value(&raw mut buf as *mut i8));
+        let cols = t.field(c"columns").children();
+        for (j, (c, x)) in cols.zip(g.x.windows(2)).enumerate() {
+            let (left, right) = (origin.x + x[0], origin.x + x[1]);
+            if j != 0 {
+                let mut q = [v(left, y), v(left, y + g.row)];
+                dxf_path(w, q.as_mut_ptr(), 2, false, ink, u32::MAX, 1.0, 0);
             }
+            let (align, x) = match c.text(c"align").to_bytes() {
+                b"right" => (2, right - g.size / 3.0),
+                b"center" => (6, (left + right) * 0.5),
+                _ => (0, left + g.size / 3.0),
+            };
+            let (text, size) = if i < 0 {
+                (c.text(c"label"), 0.66)
+            } else {
+                (cells.at(j as i32).as_text(), 0.72)
+            };
+            caption(v(x, middle), text, g.size * size, align);
         }
-        s = next;
-    }
-    if count(a) == 0 {
-        drop(a);
-        unset(spec, name);
-    } else {
-        put(spec, name, a);
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ColumnField {
-    pub title: [u16; 256],
-    pub order: [i8; 24],
-    pub label: [i8; 24],
-    pub total: [i8; 24],
-    pub position: i32,
+/// Filter names as one editable line, while whole names fit.
+fn filter_text(items: PlanRef<'_>) -> CString {
+    let mut out = Vec::new();
+    for item in items.children() {
+        let name = item.as_text().to_bytes();
+        if out.len() + name.len() + 3 >= 1024 {
+            break;
+        }
+        if !out.is_empty() {
+            out.extend_from_slice(b", ");
+        }
+        out.extend_from_slice(name);
+    }
+    CString::new(out).unwrap_or_default()
 }
+
+/// Read distinct names from an edited line. A blank line removes the filter.
+fn store_filter(spec: &mut PlanEdit<'_>, name: &CStr, line: &CStr) {
+    let mut list = ScheduleTree::new(ARRAY);
+    for part in line.to_bytes().split(|&b| b == b',') {
+        let part = trimmed(part);
+        if part.is_empty() || part.len() >= 1024 {
+            continue;
+        }
+        let part = CString::new(part).unwrap_or_default();
+        if !holds_text(list.item().view(), &part) {
+            push_text(&mut list.edit(), &part);
+        }
+    }
+    if list.item().count() == 0 {
+        spec.unset(name);
+    } else {
+        put_tree(spec, name, list);
+    }
+}
+
+/// Dialog text for one column. Settings point into this until it closes.
+struct ColumnField {
+    title: [u16; 256],
+    order: CString,
+    label: CString,
+    total: CString,
+}
+
+impl ColumnField {
+    fn new(i: usize, label: &CStr) -> Self {
+        let name = |kind: &str| CString::new(format!("{kind}{i}")).unwrap_or_default();
+        let mut title = [0; 256];
+        // SAFETY: the buffer size is given, and the label is terminated.
+        unsafe { wide(title.as_mut_ptr(), 256, label.as_ptr().cast_mut()) };
+        Self {
+            title,
+            order: name("order"),
+            label: name("label"),
+            total: name("total"),
+        }
+    }
+
+    /// The title's pointer. The dialog only reads it.
+    fn heading(&self) -> *mut u16 {
+        self.title.as_ptr().cast_mut()
+    }
+}
+
+/// Copy the current state of every column to flat fields for the dialog.
+fn load_columns(
+    draft: &mut PlanEdit<'_>,
+    all: PlanRef<'_>,
+    shown: PlanRef<'_>,
+) -> Vec<ColumnField> {
+    let mut fields = Vec::new();
+    for (i, col) in all.children().enumerate() {
+        let field = ColumnField::new(i, col.text(c"label"));
+        let name = col.text(c"key");
+        let position = shown
+            .children()
+            .position(|c| c.is(c"key", name))
+            .map_or(0, |j| j + 1);
+        let view = draft.view();
+        let spec = view.field(c"spec");
+        let mut label = spec.field(c"labels").text(name);
+        if label.is_empty() {
+            label = col.text(c"label");
+        }
+        let label = label.to_owned();
+        let totals = spec.field(c"totals");
+        let total = if totals.is_null() {
+            col.flag(c"total")
+        } else {
+            holds_text(totals, name)
+        };
+        draft.set_number(&field.order, position as f64);
+        draft.set_text(&field.label, &label);
+        draft.set_flag(&field.total, total);
+        fields.push(field);
+    }
+    fields
+}
+
+/// Build the edited specification. Returns false when every column is hidden.
+/// `filters` holds the floor and room lines as they were first shown.
+fn store_columns(
+    draft: &mut ScheduleTree,
+    all: PlanRef<'_>,
+    fields: &[ColumnField],
+    filters: [(&CStr, &CStr); 2],
+) -> bool {
+    let mut columns = ScheduleTree::new(ARRAY);
+    let mut labels = ScheduleTree::new(OBJECT);
+    let mut totals = ScheduleTree::new(ARRAY);
+    let edited = draft.item();
+    for position in 1..=fields.len() {
+        for (c, field) in all.children().zip(fields) {
+            if edited.num(&field.order) == position as f64 {
+                push_text(&mut columns.edit(), c.text(c"key"));
+            }
+        }
+    }
+    for (c, field) in all.children().zip(fields) {
+        let name = c.text(c"key");
+        let label = edited.text(&field.label);
+        if !label.is_empty() && !c.is(c"label", label) {
+            set_heading(&mut labels.edit(), name, label, None);
+        }
+        if edited.flag(&field.total) {
+            push_text(&mut totals.edit(), name);
+        }
+    }
+    let visible = columns.item().count() != 0;
+    let custom = edited.flag(c"custom");
+    let title = edited.field(c"spec").field(c"title");
+    let title = (!title.is_null()).then(|| title.as_text().to_owned());
+    let filters = filters.map(|(name, before)| {
+        let line = edited.text(name);
+        (name, (line != before).then(|| line.to_owned()))
+    });
+
+    let mut edit = draft.edit();
+    let mut spec = edit.field(c"spec");
+    if let Some(title) = title {
+        set_heading(&mut spec, c"title", &title, Some(c""));
+    }
+    put_tree(&mut spec, c"columns", columns);
+    put_tree(&mut spec, c"labels", labels);
+    put_tree(&mut spec, c"totals", totals);
+    for (name, line) in filters {
+        if let Some(line) = line {
+            store_filter(&mut spec, name, &line);
+        }
+    }
+    if custom {
+        spec.default_number(c"start", 1.0);
+    } else {
+        for key in [c"start", c"prefix", c"leadingZero"] {
+            spec.unset(key);
+        }
+    }
+    visible
+}
+
+fn sort_choices(all: PlanRef<'_>) -> ScheduleTree {
+    let mut tree = ScheduleTree::new(ARRAY);
+    let mut choices = tree.edit();
+    let mut add = |id: &CStr, label: &CStr| {
+        let mut row = choices.append_object();
+        row.set_text(c"id", id);
+        row.set_text(c"label", label);
+    };
+    add(c"", c"Schedule order");
+    for c in all.children() {
+        add(c.text(c"key"), c.text(c"label"));
+    }
+    tree
+}
+
+fn setting(page: *mut u16, path: &CStr, label: *mut u16, type_: i32) -> Setting {
+    Setting {
+        page,
+        path: path.as_ptr().cast_mut(),
+        label,
+        type_,
+        ..Default::default()
+    }
+}
+
+fn limits(initial: f64, min: f64, max: f64, setting: Setting) -> Setting {
+    Setting {
+        initial,
+        min,
+        max,
+        ..setting
+    }
+}
+
+/// Settings for a schedule placed on a sheet or in the plan.
+fn placement_settings(on_sheet: bool) -> Vec<Setting> {
+    let page = wide_ptr!("Placement");
+    let field = |path, label, type_, initial, min, max| {
+        limits(initial, min, max, setting(page, path, label, type_))
+    };
+    let most = f64::from(MAX_SCHEDULE_ROWS);
+    let title = wide_ptr!("Show title");
+    let mut f = vec![field(c"display.showTitle", title, CHECK_BOX, 1.0, 0.0, 0.0)];
+    if on_sheet {
+        let height = wide_ptr!("Character height");
+        let width = wide_ptr!("Table width");
+        let wrap = wide_ptr!("Wrap at height (0 off)");
+        let from = wide_ptr!("Skip first rows");
+        let to = wide_ptr!("Last row (0 to end)");
+        f.extend([
+            field(c"display.fontSize", height, PAPER_HEIGHT, 9.0, 4.0, 144.0),
+            field(c"display.w", width, PAPER_LENGTH, 8.0, 0.1, 240.0),
+            field(c"display.wrap", wrap, PAPER_LENGTH, 0.0, 0.0, 240.0),
+            field(c"display.rowFrom", from, INTEGER, 0.0, 0.0, most),
+            field(c"display.rowTo", to, INTEGER, 0.0, 0.0, most),
+        ]);
+    } else {
+        let height = wide_ptr!("Text height");
+        let width = wide_ptr!("Width (0 for automatic)");
+        f.extend([
+            field(c"display.size", height, POSITIVE, 6.0, 0.125, 480.0),
+            field(c"display.width", width, DISTANCE, 0.0, 0.0, 1000000.0),
+        ]);
+    }
+    f
+}
+
+fn numbering_settings() -> [Setting; 4] {
+    let page = wide_ptr!("Numbering");
+    let first = wide_ptr!("First number");
+    [
+        setting(page, c"custom", wide_ptr!("Use custom numbers"), CHECK_BOX),
+        setting(page, c"spec.prefix", wide_ptr!("Prefix"), LABEL),
+        limits(
+            1.0,
+            0.0,
+            1000000.0,
+            setting(page, c"spec.start", first, INTEGER),
+        ),
+        setting(
+            page,
+            c"spec.leadingZero",
+            wide_ptr!("Leading zero"),
+            CHECK_BOX,
+        ),
+    ]
+}
+
+/// The General page. The result points into the title and sort choices.
+fn general_settings(
+    all: PlanItem<'_>,
+    title: &CStr,
+    sort: PlanItem<'_>,
+    placed: bool,
+) -> Vec<Setting> {
+    let page = wide_ptr!("General");
+    let check = |path, label| setting(page, path, label, CHECK_BOX);
+    let line = |path, label| setting(page, path, label, LABEL);
+    let headings = check(c"spec.headings", wide_ptr!("Column headings"));
+    let minimum = setting(page, c"spec.minRows", wide_ptr!("Minimum rows"), INTEGER);
+    let mut f = vec![
+        Setting {
+            options: title.as_ptr().cast_mut(),
+            ..line(c"spec.title", wide_ptr!("Title"))
+        },
+        check(c"sum", wide_ptr!("Sum similar rows")),
+        limits(1.0, 0.0, 0.0, headings),
+        limits(0.0, 0.0, 200.0, minimum),
+        Setting {
+            items: sort.raw(),
+            ..setting(page, c"spec.sortBy", wide_ptr!("Sort by"), CHOICE)
+        },
+        check(c"spec.sortDesc", wide_ptr!("Descending")),
+    ];
+    if filter_key(all, FLOOR_KEYS).is_some() {
+        let label = wide_ptr!("Floor names, comma separated");
+        f.push(line(c"floors", label));
+    }
+    if filter_key(all, ROOM_KEYS).is_some() {
+        let label = wide_ptr!("Rooms or locations, comma separated");
+        f.push(line(c"rooms", label));
+    }
+    let reset = if placed {
+        wide_ptr!("Use schedule defaults")
+    } else {
+        wide_ptr!("Reset to original defaults")
+    };
+    f.push(check(c"reset", reset));
+    f
+}
+
+/// Three pages with one setting per column, borrowed from `fields`.
+fn column_settings(fields: &[ColumnField]) -> Vec<Setting> {
+    let order = wide_ptr!("Order (0 hides a column)");
+    let heading = wide_ptr!("Column headings");
+    let total = wide_ptr!("Calculate totals");
+    let most = fields.len() as f64;
+    let orders = fields.iter().map(|f| {
+        let field = setting(order, &f.order, f.heading(), INTEGER);
+        limits(0.0, 0.0, most, field)
+    });
+    let labels = fields
+        .iter()
+        .map(|f| setting(heading, &f.label, f.heading(), LABEL));
+    let totals = fields
+        .iter()
+        .map(|f| setting(total, &f.total, f.heading(), CHECK_BOX));
+    orders.chain(labels).chain(totals).collect()
+}
+
+/// Placement fields edited beside the specification of a placed schedule.
+const DISPLAY_KEYS: [&CStr; 8] = [
+    c"w",
+    c"wrap",
+    c"fontSize",
+    c"showTitle",
+    c"width",
+    c"size",
+    c"rowFrom",
+    c"rowTo",
+];
+
 #[no_mangle]
 pub unsafe extern "C" fn schedule_options(
     h: *mut c_void,
@@ -2051,784 +1732,189 @@ pub unsafe extern "C" fn schedule_options(
     key: *mut i8,
     sum: *mut bool,
 ) -> bool {
-    let p: *mut Json = plan();
-    let def: *mut Json = schedule_definition(key);
+    let p = plan();
+    let def = PlanItem::from_raw(schedule_definition(key));
     if def.is_null() {
         return false;
     }
-    let mut base: *mut Json = get(item, c"spec".as_ptr().cast_mut());
+    let rows = ScheduleTree::from_raw(schedule_data(p, key, null_mut()));
+    let source = PlanItem::from_raw(p).view();
+    let placed = PlanItem::from_raw(item);
+    let key = CStr::from_ptr(key);
+    let mut base = placed.item(c"spec");
     if base.is_null() {
-        base = get(get(p, c"scheduleSpecs".as_ptr().cast_mut()), key);
+        base = PlanItem::from_raw(p).item(c"scheduleSpecs").item(key);
     }
-    let draft: *mut Json = node(OBJECT);
-    let mut spec: *mut Json = put(
-        draft,
-        c"spec".as_ptr().cast_mut(),
-        if !base.is_null() && (*base).kind == OBJECT {
-            copy(base)
-        } else {
-            node(OBJECT)
-        },
-    );
-    let rows: *mut Json = schedule_data(p, key, null_mut::<bool>());
-    let all: *mut Json = available_columns(p, def, rows, true);
-    let shown: *mut Json = chosen_columns(p, def, rows, all, spec, false);
-    let sort: *mut Json = node(ARRAY);
-    let none: *mut Json = push(sort, node(OBJECT));
-    setstr(none, c"id".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
-    setstr(
-        none,
-        c"label".as_ptr().cast_mut(),
-        c"Schedule order".as_ptr().cast_mut(),
-    );
-    let filters: *mut Json = node(OBJECT);
-    load_filter(
-        draft,
-        c"floors".as_ptr().cast_mut(),
-        get(base, c"floors".as_ptr().cast_mut()),
-    );
-    load_filter(
-        draft,
-        c"rooms".as_ptr().cast_mut(),
-        get(base, c"rooms".as_ptr().cast_mut()),
-    );
-    setstr(
-        filters,
-        c"floors".as_ptr().cast_mut(),
-        text(draft, c"floors".as_ptr().cast_mut()),
-    );
-    setstr(
-        filters,
-        c"rooms".as_ptr().cast_mut(),
-        text(draft, c"rooms".as_ptr().cast_mut()),
-    );
-    setbool(draft, c"sum".as_ptr().cast_mut(), *sum);
-    let on_sheet: bool = is(
-        item,
-        c"kind".as_ptr().cast_mut(),
-        c"schedule".as_ptr().cast_mut(),
-    );
-    let mut marks: bool = false;
-    let general: *mut u16 = wide_ptr!("General");
-    let mut f: [Setting; 248] = [Setting::default(); 248];
-    let mut n: i32 = 0;
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: general,
-        path: c"spec.title".as_ptr().cast_mut(),
-        label: wide_ptr!("Title"),
-        type_: LABEL,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: text(def, c"title".as_ptr().cast_mut()),
-        ..Default::default()
+    let spec = if base.kind() == OBJECT {
+        base.duplicate()
+    } else {
+        ScheduleTree::new(OBJECT)
     };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: general,
-        path: c"sum".as_ptr().cast_mut(),
-        label: wide_ptr!("Sum similar rows"),
-        type_: CHECK_BOX,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: general,
-        path: c"spec.headings".as_ptr().cast_mut(),
-        label: wide_ptr!("Column headings"),
-        type_: CHECK_BOX,
-        initial: 1.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: general,
-        path: c"spec.minRows".as_ptr().cast_mut(),
-        label: wide_ptr!("Minimum rows"),
-        type_: INTEGER,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 200.0f64,
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: general,
-        path: c"spec.sortBy".as_ptr().cast_mut(),
-        label: wide_ptr!("Sort by"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: null_mut::<i8>(),
-        items: sort,
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: general,
-        path: c"spec.sortDesc".as_ptr().cast_mut(),
-        label: wide_ptr!("Descending"),
-        type_: CHECK_BOX,
-        ..Default::default()
-    };
-    if !column_for(all, c"floor".as_ptr().cast_mut()).is_null()
-        || !column_for(all, c"level".as_ptr().cast_mut()).is_null()
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: general,
-            path: c"floors".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor names, comma separated"),
-            type_: LABEL,
-            ..Default::default()
-        };
-    }
-    if !column_for(all, c"room".as_ptr().cast_mut()).is_null()
-        || !column_for(all, c"location".as_ptr().cast_mut()).is_null()
-    {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: general,
-            path: c"rooms".as_ptr().cast_mut(),
-            label: wide_ptr!("Rooms or locations, comma separated"),
-            type_: LABEL,
-            ..Default::default()
-        };
-    }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: general,
-        path: c"reset".as_ptr().cast_mut(),
-        label: if !item.is_null() {
-            wide_ptr!("Use schedule defaults")
-        } else {
-            wide_ptr!("Reset to original defaults")
-        },
-        type_: CHECK_BOX,
-        ..Default::default()
-    };
-    {
-        let mut i: i32 = 0;
-        while i < count(all) {
-            {
-                let c: *mut Json = at(all, i);
-                let opt: *mut Json = push(sort, node(OBJECT));
-                setstr(
-                    opt,
-                    c"id".as_ptr().cast_mut(),
-                    text(c, c"key".as_ptr().cast_mut()),
-                );
-                setstr(
-                    opt,
-                    c"label".as_ptr().cast_mut(),
-                    text(c, c"label".as_ptr().cast_mut()),
-                );
-                if mark_key(text(c, c"key".as_ptr().cast_mut())) {
-                    marks = true;
-                }
-            }
-            i += 1;
-        }
-    }
+    let all = available_columns(source, def, rows.item().view(), true);
+    let shown = chosen_columns(
+        source,
+        def,
+        rows.item().view(),
+        all.item(),
+        spec.item().view(),
+        false,
+    );
+    let sort = sort_choices(all.item().view());
+    let floors = filter_text(base.field(c"floors"));
+    let rooms = filter_text(base.field(c"rooms"));
+    let custom = !spec.item().field(c"prefix").is_null() || !spec.item().field(c"start").is_null();
+    let marks = all.item().children().any(|c| mark_key(c.text(c"key")));
+    let on_sheet = placed.is(c"kind", c"schedule");
+
+    let mut draft = ScheduleTree::new(OBJECT);
+    let mut edit = draft.edit();
+    put_tree(&mut edit, c"spec", spec);
+    edit.set_text(c"floors", &floors);
+    edit.set_text(c"rooms", &rooms);
+    edit.set_flag(c"sum", *sum);
+    let title = def.text(c"title");
+    let mut settings = general_settings(all.item(), title, sort.item(), !item.is_null());
     if marks {
-        setbool(
-            draft,
-            c"custom".as_ptr().cast_mut(),
-            !get(spec, c"prefix".as_ptr().cast_mut()).is_null()
-                || !get(spec, c"start".as_ptr().cast_mut()).is_null(),
-        );
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Numbering"),
-            path: c"custom".as_ptr().cast_mut(),
-            label: wide_ptr!("Use custom numbers"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Numbering"),
-            path: c"spec.prefix".as_ptr().cast_mut(),
-            label: wide_ptr!("Prefix"),
-            type_: LABEL,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Numbering"),
-            path: c"spec.start".as_ptr().cast_mut(),
-            label: wide_ptr!("First number"),
-            type_: INTEGER,
-            initial: 1.0f64,
-            min: 0.0f64,
-            max: 1000000.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Numbering"),
-            path: c"spec.leadingZero".as_ptr().cast_mut(),
-            label: wide_ptr!("Leading zero"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
+        edit.set_flag(c"custom", custom);
+        settings.extend(numbering_settings());
     }
     if !item.is_null() {
-        let display: *mut Json = put(draft, c"display".as_ptr().cast_mut(), node(OBJECT));
-        let mut props: [*mut i8; 8] = [
-            c"w".as_ptr().cast_mut(),
-            c"wrap".as_ptr().cast_mut(),
-            c"fontSize".as_ptr().cast_mut(),
-            c"showTitle".as_ptr().cast_mut(),
-            c"width".as_ptr().cast_mut(),
-            c"size".as_ptr().cast_mut(),
-            c"rowFrom".as_ptr().cast_mut(),
-            c"rowTo".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                if !get(item, props[i as usize]).is_null() {
-                    put(
-                        display,
-                        props[i as usize],
-                        copy(get(item, props[i as usize])),
-                    );
-                }
-                i += 1;
+        let mut display = ScheduleTree::new(OBJECT);
+        for name in DISPLAY_KEYS {
+            let field = placed.item(name);
+            if !field.is_null() {
+                put_tree(&mut display.edit(), name, field.duplicate());
             }
         }
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Placement"),
-            path: c"display.showTitle".as_ptr().cast_mut(),
-            label: wide_ptr!("Show title"),
-            type_: CHECK_BOX,
-            initial: 1.0f64,
-            ..Default::default()
-        };
-        if on_sheet {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Placement"),
-                path: c"display.fontSize".as_ptr().cast_mut(),
-                label: wide_ptr!("Character height"),
-                type_: PAPER_HEIGHT,
-                initial: 9.0f64,
-                min: 4.0f64,
-                max: 144.0f64,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Placement"),
-                path: c"display.w".as_ptr().cast_mut(),
-                label: wide_ptr!("Table width"),
-                type_: PAPER_LENGTH,
-                initial: 8.0f64,
-                min: 0.1f64,
-                max: 240.0f64,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Placement"),
-                path: c"display.wrap".as_ptr().cast_mut(),
-                label: wide_ptr!("Wrap at height (0 off)"),
-                type_: PAPER_LENGTH,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 240.0f64,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Placement"),
-                path: c"display.rowFrom".as_ptr().cast_mut(),
-                label: wide_ptr!("Skip first rows"),
-                type_: INTEGER,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: MAX_SCHEDULE_ROWS as f64,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Placement"),
-                path: c"display.rowTo".as_ptr().cast_mut(),
-                label: wide_ptr!("Last row (0 to end)"),
-                type_: INTEGER,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: MAX_SCHEDULE_ROWS as f64,
-                ..Default::default()
-            };
-        } else {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Placement"),
-                path: c"display.size".as_ptr().cast_mut(),
-                label: wide_ptr!("Text height"),
-                type_: POSITIVE,
-                initial: 6.0f64,
-                min: 0.125f64,
-                max: 480.0f64,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Placement"),
-                path: c"display.width".as_ptr().cast_mut(),
-                label: wide_ptr!("Width (0 for automatic)"),
-                type_: DISTANCE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 1000000.0f64,
-                ..Default::default()
-            };
-        }
+        put_tree(&mut edit, c"display", display);
+        settings.extend(placement_settings(on_sheet));
     }
-    let fields: *mut ColumnField = (resize(
-        null_mut::<c_void>(),
-        (size_of::<ColumnField>() * (MAX_COLUMNS as usize)),
-    ) as *mut ColumnField);
-    {
-        let mut i: i32 = 0;
-        while i < count(all) {
-            {
-                let a: *mut ColumnField = fields.offset(i as isize);
-                let col: *mut Json = at(all, i);
-                let name: *mut i8 = text(col, c"key".as_ptr().cast_mut());
-                (*a).position = 0;
-                {
-                    let mut j: i32 = 0;
-                    while j < count(shown) {
-                        if is(at(shown, j), c"key".as_ptr().cast_mut(), name) {
-                            (*a).position = j + 1;
-                        }
-                        j += 1;
-                    }
-                }
-                wide(
-                    &raw mut (*a).title as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(col, c"label".as_ptr().cast_mut()),
-                );
-                snprintf(
-                    &raw mut (*a).order as *mut i8,
-                    size_of::<[i8; 24]>(),
-                    c"order%d".as_ptr().cast_mut(),
-                    i,
-                );
-                snprintf(
-                    &raw mut (*a).label as *mut i8,
-                    size_of::<[i8; 24]>(),
-                    c"label%d".as_ptr().cast_mut(),
-                    i,
-                );
-                snprintf(
-                    &raw mut (*a).total as *mut i8,
-                    size_of::<[i8; 24]>(),
-                    c"total%d".as_ptr().cast_mut(),
-                    i,
-                );
-                setnum(draft, &raw mut (*a).order as *mut i8, (*a).position as f64);
-                setstr(
-                    draft,
-                    &raw mut (*a).label as *mut i8,
-                    if (*text(get(spec, c"labels".as_ptr().cast_mut()), name) as i32) != 0 {
-                        text(get(spec, c"labels".as_ptr().cast_mut()), name)
-                    } else {
-                        text(col, c"label".as_ptr().cast_mut())
-                    },
-                );
-                setbool(
-                    draft,
-                    &raw mut (*a).total as *mut i8,
-                    (if !get(spec, c"totals".as_ptr().cast_mut()).is_null() {
-                        (contains(get(spec, c"totals".as_ptr().cast_mut()), name) as i32)
-                    } else {
-                        (flag(col, c"total".as_ptr().cast_mut()) as i32)
-                    }) != 0,
-                );
-                f[{
-                    let old = n;
-                    n += 1;
-                    old
-                } as usize] = Setting {
-                    page: wide_ptr!("Order (0 hides a column)"),
-                    path: &raw mut (*a).order as *mut i8,
-                    label: &raw mut (*a).title as *mut u16,
-                    type_: INTEGER,
-                    initial: 0.0f64,
-                    min: 0.0f64,
-                    max: count(all) as f64,
-                    ..Default::default()
-                };
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(all) {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Column headings"),
-                path: &raw mut (*fields.offset(i as isize)).label as *mut i8,
-                label: &raw mut (*fields.offset(i as isize)).title as *mut u16,
-                type_: LABEL,
-                ..Default::default()
-            };
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(all) {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Calculate totals"),
-                path: &raw mut (*fields.offset(i as isize)).total as *mut i8,
-                label: &raw mut (*fields.offset(i as isize)).title as *mut u16,
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
-            i += 1;
-        }
-    }
-    let mut ui: Inspector = Inspector {
+    let fields = load_columns(&mut edit, all.item().view(), shown.item().view());
+    settings.extend(column_settings(&fields));
+
+    let before = draft.item().stamp(0);
+    // The dialog edits the draft through this pointer. No view of it is live,
+    // and `fields`, `sort` and the catalog outlive every setting.
+    let mut ui = Inspector {
         title: wide_ptr!("Schedule Specification"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
+        target: draft.item().raw(),
+        fields: settings.as_mut_ptr(),
+        count: settings.len() as i32,
         owner: h,
         ..Default::default()
     };
-    let before: u64 = json_stamp(0u64, draft);
-    let mut ok: bool =
-        (inspect_settings(&raw mut ui) as i32) != 0 && before != json_stamp(0u64, draft);
-    spec = get(draft, c"spec".as_ptr().cast_mut());
-    if (ok as i32) != 0 && !flag(draft, c"reset".as_ptr().cast_mut()) {
-        if !get(spec, c"title".as_ptr().cast_mut()).is_null() {
-            set_heading(
-                spec,
-                c"title".as_ptr().cast_mut(),
-                text(spec, c"title".as_ptr().cast_mut()),
-                c"".as_ptr().cast_mut(),
-            );
-        }
-        let cols: *mut Json = put(spec, c"columns".as_ptr().cast_mut(), node(ARRAY));
-        let labels: *mut Json = put(spec, c"labels".as_ptr().cast_mut(), node(OBJECT));
-        let totals: *mut Json = put(spec, c"totals".as_ptr().cast_mut(), node(ARRAY));
-        {
-            let mut pos: i32 = 1;
-            while pos <= count(all) {
-                {
-                    let mut i: i32 = 0;
-                    while i < count(all) {
-                        {
-                            if num(
-                                draft,
-                                &raw mut (*fields.offset(i as isize)).order as *mut i8,
-                            ) == (pos as f64)
-                            {
-                                push(
-                                    cols,
-                                    string_value(text(at(all, i), c"key".as_ptr().cast_mut())),
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                pos += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < count(all) {
-                {
-                    let c: *mut Json = at(all, i);
-                    let name: *mut i8 = text(c, c"key".as_ptr().cast_mut());
-                    let label: *mut i8 = text(
-                        draft,
-                        &raw mut (*fields.offset(i as isize)).label as *mut i8,
-                    );
-                    if (*label as i32) != 0 && !is(c, c"label".as_ptr().cast_mut(), label) {
-                        set_heading(labels, name, label, null_mut::<i8>());
-                    }
-                    if flag(
-                        draft,
-                        &raw mut (*fields.offset(i as isize)).total as *mut i8,
-                    ) {
-                        push(totals, string_value(name));
-                    }
-                }
-                i += 1;
-            }
-        }
-        if count(cols) == 0 {
+    if !inspect_settings(&raw mut ui) || before == draft.item().stamp(0) {
+        return false;
+    }
+    let reset = draft.item().flag(c"reset");
+    if !reset {
+        let filters = [(c"floors", &*floors), (c"rooms", &*rooms)];
+        if !store_columns(&mut draft, all.item().view(), &fields, filters) {
             if !spec_result(false) {
                 native_prompt(
                     h,
                     wide_ptr!("Keep at least one column visible."),
                     wide_ptr!("Schedule Specification"),
-                    48u32,
+                    48,
                 );
             }
-            ok = false;
-        }
-        if !is(
-            filters,
-            c"floors".as_ptr().cast_mut(),
-            text(draft, c"floors".as_ptr().cast_mut()),
-        ) {
-            store_filter(
-                spec,
-                c"floors".as_ptr().cast_mut(),
-                text(draft, c"floors".as_ptr().cast_mut()),
-            );
-        }
-        if !is(
-            filters,
-            c"rooms".as_ptr().cast_mut(),
-            text(draft, c"rooms".as_ptr().cast_mut()),
-        ) {
-            store_filter(
-                spec,
-                c"rooms".as_ptr().cast_mut(),
-                text(draft, c"rooms".as_ptr().cast_mut()),
-            );
-        }
-        if !flag(draft, c"custom".as_ptr().cast_mut()) {
-            unset(spec, c"start".as_ptr().cast_mut());
-            unset(spec, c"prefix".as_ptr().cast_mut());
-            unset(spec, c"leadingZero".as_ptr().cast_mut());
-        } else if get(spec, c"start".as_ptr().cast_mut()).is_null() {
-            setnum(spec, c"start".as_ptr().cast_mut(), 1.0f64);
+            return false;
         }
     }
-    if ok {
-        (*sum) = flag(draft, c"sum".as_ptr().cast_mut());
-        let dest: *mut Json = if !item.is_null() {
-            item
-        } else {
-            ensure(p, c"scheduleSpecs".as_ptr().cast_mut(), OBJECT)
-        };
-        let field: *mut i8 = if !item.is_null() {
-            c"spec".as_ptr().cast_mut()
-        } else {
-            key
-        };
-        if flag(draft, c"reset".as_ptr().cast_mut()) {
-            unset(dest, field);
-        } else {
-            put(dest, field, copy(spec));
-        }
-        if !item.is_null() {
-            merge_fields(item, get(draft, c"display".as_ptr().cast_mut()));
-            if num(item, c"rowTo".as_ptr().cast_mut()) <= 0.0f64 {
-                unset(item, c"rowTo".as_ptr().cast_mut());
-            }
-            if !on_sheet && num(item, c"width".as_ptr().cast_mut()) <= 0.0f64 {
-                unset(item, c"width".as_ptr().cast_mut());
-            }
-            setbool(item, c"sumSimilar".as_ptr().cast_mut(), *sum);
-            if on_sheet {
-                let t: *mut Json = schedule_content(p, item);
-                setstr(
-                    item,
-                    c"title".as_ptr().cast_mut(),
-                    text(t, c"title".as_ptr().cast_mut()),
-                );
-                setnum(
-                    item,
-                    c"h".as_ptr().cast_mut(),
-                    schedule_dimensions(t, item, true).y,
-                );
-            }
-        } else {
-            changed(true);
-        }
+    *sum = draft.item().flag(c"sum");
+    let (dest, field) = if item.is_null() {
+        let specs = c"scheduleSpecs".as_ptr().cast_mut();
+        (ensure(p, specs, OBJECT), key)
+    } else {
+        (item, c"spec")
+    };
+    let mut dest = PlanEdit::from_raw(dest);
+    if reset {
+        dest.unset(field);
+    } else {
+        put_tree(&mut dest, field, draft.item().item(c"spec").duplicate());
     }
-    free(fields as *mut c_void);
-    drop(shown);
-    drop(all);
-    drop(rows);
-    drop(sort);
-    drop(filters);
-    drop(draft);
-    return ok;
+    if item.is_null() {
+        changed(true);
+        return true;
+    }
+    merge_fields(item, draft.item().item(c"display").raw());
+    if dest.view().num(c"rowTo") <= 0.0 {
+        dest.unset(c"rowTo");
+    }
+    if !on_sheet && dest.view().num(c"width") <= 0.0 {
+        dest.unset(c"width");
+    }
+    dest.set_flag(c"sumSimilar", *sum);
+    if on_sheet {
+        let t = schedule_content(p, item);
+        let height = schedule_dimensions(t, item, true).y;
+        let mut dest = PlanEdit::from_raw(item);
+        dest.set_text(c"title", PlanRef::from_raw(t).text(c"title"));
+        dest.set_number(c"h", height);
+    }
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn schedule_specification(o: *mut Json) -> bool {
-    if get(o, c"scheduleId".as_ptr().cast_mut()).is_null()
-        || get(o, c"at".as_ptr().cast_mut()).is_null()
-    {
+    let item = PlanRef::from_raw(o);
+    if item.field(c"scheduleId").is_null() || item.field(c"at").is_null() {
         return false;
     }
-    let mut sum: bool = flag(o, c"sumSimilar".as_ptr().cast_mut());
-    if schedule_options(
-        app.main,
-        o,
-        text(o, c"scheduleId".as_ptr().cast_mut()),
-        &raw mut sum,
-    ) {
+    let mut sum = item.flag(c"sumSimilar");
+    let key = item.text(c"scheduleId").as_ptr().cast_mut();
+    if schedule_options(app.main, o, key, &raw mut sum) {
         changed(true);
     }
-    return true;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn choose_schedule(h: *mut c_void, sum: *mut bool) -> *mut i8 {
-    let s: *mut Json = get(app.lib.data, c"schedules".as_ptr().cast_mut());
-    let rows: *mut Json = node(ARRAY);
-    let draft: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = 0;
-        while i < count(s) {
-            setstr(
-                list_row(
-                    rows,
-                    text(at(s, i), c"title".as_ptr().cast_mut()),
-                    null_mut::<i8>(),
-                ),
-                c"id".as_ptr().cast_mut(),
-                id(at(s, i)),
-            );
-            i += 1;
-        }
+    let schedules = PlanItem::from_raw(app.lib.data).item(c"schedules");
+    let mut choices = ScheduleTree::new(ARRAY);
+    let mut edit = choices.edit();
+    for s in schedules.children() {
+        let mut row = edit.append_object();
+        row.set_text(c"label", s.text(c"title"));
+        row.set_text(c"id", s.id());
     }
-    setstr(draft, c"schedule".as_ptr().cast_mut(), id(at(s, 0)));
-    setbool(draft, c"sum".as_ptr().cast_mut(), *sum);
-    let mut fields: [Setting; 3] = [
+    let mut draft = ScheduleTree::new(OBJECT);
+    let mut edit = draft.edit();
+    edit.set_text(c"schedule", schedules.child(0).id());
+    edit.set_flag(c"sum", *sum);
+    let page = wide_ptr!("Schedule");
+    let note = c"Long schedules wrap into columns and continue on the next page.";
+    let mut fields = [
         Setting {
-            page: wide_ptr!("Schedule"),
-            path: c"schedule".as_ptr().cast_mut(),
-            label: wide_ptr!("Schedule"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: rows,
+            items: choices.item().raw(),
+            ..setting(page, c"schedule", wide_ptr!("Schedule"), CHOICE)
         },
+        setting(page, c"sum", wide_ptr!("Sum similar rows"), CHECK_BOX),
         Setting {
-            page: wide_ptr!("Schedule"),
-            path: c"sum".as_ptr().cast_mut(),
-            label: wide_ptr!("Sum similar rows"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Schedule"),
-            path: c"note".as_ptr().cast_mut(),
-            label: wide_ptr!("Page flow"),
-            type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"Long schedules wrap into columns and continue on the next page."
-                .as_ptr()
-                .cast_mut(),
-            ..Default::default()
+            options: note.as_ptr().cast_mut(),
+            ..setting(page, c"note", wide_ptr!("Page flow"), READ_FIELD)
         },
     ];
-    let mut ui: Inspector = Inspector {
+    let mut ui = Inspector {
         title: wide_ptr!("Add Schedule"),
-        target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
+        target: draft.item().raw(),
+        fields: fields.as_mut_ptr(),
+        count: fields.len() as i32,
         owner: h,
         ..Default::default()
     };
-    let def: *mut Json = (if (inspect_settings(&raw mut ui) as i32) != 0 {
-        find_id(s, text(draft, c"schedule".as_ptr().cast_mut()))
-    } else {
-        null_mut::<Json>()
-    });
-    if !def.is_null() {
-        (*sum) = flag(draft, c"sum".as_ptr().cast_mut());
+    if !inspect_settings(&raw mut ui) {
+        return null_mut();
     }
-    drop(draft);
-    drop(rows);
-    return if !def.is_null() {
-        id(def)
-    } else {
-        null_mut::<i8>()
+    let chosen = draft.item().text(c"schedule");
+    let Some(def) = schedules.children().find(|s| s.is(c"id", chosen)) else {
+        return null_mut();
     };
+    *sum = draft.item().flag(c"sum");
+    // The ID belongs to the catalog, which outlives this dialog.
+    def.id().as_ptr().cast_mut()
 }
 
 #[repr(C)]
@@ -2840,7 +1926,22 @@ struct ScheduleDialog {
     pub sources: *mut Json,
     pub locate: *mut Json,
 }
-static mut summed: [bool; 64] = [false; 64];
+// Each dialog remembers the last choice for each schedule. Do not hold a
+// pointer into these settings while a modal dialog can call back into the UI.
+const SCHEDULE_LIMIT: usize = 64;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrder};
+static SUMMED: [AtomicBool; SCHEDULE_LIMIT] = [const { AtomicBool::new(false) }; SCHEDULE_LIMIT];
+fn sum_choice(index: i32) -> bool {
+    SUMMED
+        .get(index as usize)
+        .is_some_and(|slot| slot.load(AtomicOrder::Relaxed))
+}
+fn remember_sum(index: i32, value: bool) {
+    if let Some(slot) = SUMMED.get(index as usize) {
+        slot.store(value, AtomicOrder::Relaxed);
+    }
+}
+
 unsafe fn dialog_key(e: *mut ScheduleDialog) -> *mut i8 {
     return id(at(
         get(app.lib.data, c"schedules".as_ptr().cast_mut()),
@@ -2870,12 +1971,12 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
             plan(),
             dialog_key(e),
             null_mut::<Json>(),
-            summed[(*e).index as usize],
+            sum_choice((*e).index),
         );
         CheckDlgButton(
             h,
             11,
-            (if (summed[(*e).index as usize] as i32) != 0 {
+            (if (sum_choice((*e).index) as i32) != 0 {
                 1
             } else {
                 0
@@ -3253,7 +2354,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        static mut controls: [DialogAnchor; 11] = [
+        static CONTROLS: [DialogAnchor; 11] = [
             DialogAnchor {
                 id: 12,
                 flags: MOVE_X,
@@ -3302,8 +2403,8 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
         init_dialog_layout(
             h,
             &raw mut (*e).layout,
-            &raw mut controls as *mut DialogAnchor,
-            ((size_of::<[DialogAnchor; 11]>() / size_of::<DialogAnchor>()) as i32),
+            CONTROLS.as_ptr().cast_mut(),
+            CONTROLS.len() as i32,
         );
         let combo: *mut c_void = GetDlgItem(h, 10);
         let list: *mut c_void = GetDlgItem(h, 16);
@@ -3355,7 +2456,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
             let mut i: i32 = 0;
             'cycle2: while i < count(defs) {
                 {
-                    if (i >= ((size_of::<[bool; 64]>() / size_of::<bool>()) as i32)) {
+                    if (i >= SCHEDULE_LIMIT as i32) {
                         break 'cycle2;
                     }
                     let mut name: [u16; 512] = [0; 512];
@@ -3476,24 +2577,22 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 }
                 let index: i32 =
                     (SendMessageW(GetDlgItem(h, 10), 327u32, 0u64, 0i64) as u32) as i32;
-                if (index < 0 || index >= ((size_of::<[bool; 64]>() / size_of::<bool>()) as i32)) {
+                if (index < 0 || index >= SCHEDULE_LIMIT as i32) {
                     return 0i64;
                 }
                 (*e).index = index;
                 break 'cases3;
             }
             11 => {
-                summed[(*e).index as usize] = IsDlgButtonChecked(h, 11) == 1u32;
+                remember_sum((*e).index, IsDlgButtonChecked(h, 11) == 1);
             }
             12 => {
-                if !schedule_options(
-                    h,
-                    null_mut::<Json>(),
-                    key,
-                    (&raw mut summed as *mut bool).offset((*e).index as isize),
-                ) {
-                    return 1i64;
+                let index = (*e).index;
+                let mut sum = sum_choice(index);
+                if !schedule_options(h, null_mut(), key, &raw mut sum) {
+                    return 1;
                 }
+                remember_sum(index, sum);
             }
             13 => {
                 export_schedule(h, (*e).table);
@@ -3512,7 +2611,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 return 1i64;
             }
             19 => {
-                if send_schedule(h, key, summed[(*e).index as usize]) {
+                if send_schedule(h, key, sum_choice((*e).index)) {
                     EndDialog(h, 19i64);
                 }
                 return 1i64;
@@ -3622,7 +2721,7 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
     {
         let mut i: i32 = 0;
         while i < count(defs) {
-            if (i < ((size_of::<[bool; 64]>() / size_of::<bool>()) as i32)
+            if (i < SCHEDULE_LIMIT as i32
                 && (is(at(defs, i), c"id".as_ptr().cast_mut(), key) as i32) != 0)
             {
                 e.index = i;
@@ -3645,7 +2744,7 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
             plan(),
             level_id(),
             dialog_key(&raw mut e),
-            summed[e.index as usize],
+            sum_choice(e.index),
         );
         if o.is_null() {
             notice(wide_ptr!("Cannot place another schedule in this plan."));
@@ -3661,4 +2760,260 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
         sheet_editor();
     }
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(table: &ScheduleTree) -> Vec<Vec<String>> {
+        table_lines(table.item().view())
+            .map(|line| {
+                line.children()
+                    .map(|c| c.as_text().to_str().unwrap().to_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn doors() -> (ScheduleTree, ScheduleTree) {
+        let def = test_tree(
+            r#"{"title":"Doors","columns":[{"key":"mark","label":"Mark"},
+                {"key":"size","label":"Size"},{"key":"floor","label":"Floor"},
+                {"key":"room","label":"Room"},{"key":"area","label":"Area","total":true}],
+                "extraColumns":[{"key":"finish","label":"Finish"}]}"#,
+        );
+        let rows = test_tree(
+            r#"[{"mark":"D10","size":"3068","floor":"1","room":"Kitchen / Dining","area":10},
+                {"mark":"D2","size":"2868","floor":"2","room":"Den","area":20.126},
+                {"mark":"D1","size":"3068","floor":"1","room":"Kitchen / Dining","area":30}]"#,
+        );
+        (def, rows)
+    }
+
+    fn table(spec: &str, sum: bool) -> ScheduleTree {
+        let (def, rows) = doors();
+        let spec = test_tree(spec);
+        let spec = spec.item().view();
+        build_table(PlanItem::none(), def.item(), rows.item(), spec, sum)
+    }
+
+    #[test]
+    fn chosen_columns_sort_naturally_in_both_directions() {
+        let spec =
+            r#"{"columns":["mark","unknown","mark"],"sortBy":"mark","labels":{"mark":" No. "}"#;
+        let up = table(&format!("{spec}}}"), false);
+        assert_eq!(cells(&up), [["D1"], ["D2"], ["D10"]]);
+        let columns = up.item().item(c"columns");
+        assert_eq!(columns.count(), 1);
+        assert_eq!(columns.at(0).text(c"label"), c"No.");
+        assert_eq!(up.item().text(c"title"), c"Doors");
+        let down = table(&format!(r#"{spec},"sortDesc":true}}"#), false);
+        assert_eq!(cells(&down), [["D10"], ["D2"], ["D1"]]);
+    }
+
+    #[test]
+    fn equal_rows_keep_their_order_when_reversed() {
+        let rows = test_tree(
+            r#"[{"id":"a","n":1},{"id":"b","n":2},{"id":"c","n":1},{"id":"d"},{"id":"e","n":2}]"#,
+        );
+        let sorted = |descending| {
+            let mut list: Vec<_> = rows.item().items().collect();
+            sort_table(&mut list, c"n", descending);
+            let ids = list.iter().map(|r| r.id().to_str().unwrap());
+            ids.collect::<String>()
+        };
+        assert_eq!(sorted(false), "acbed");
+        assert_eq!(sorted(true), "dbeac");
+    }
+
+    #[test]
+    fn similar_rows_join_their_marks_and_add_their_totals() {
+        let grouped = table(r#"{"columns":["mark","size","area"]}"#, true);
+        assert_eq!(
+            cells(&grouped),
+            [
+                ["D10, D1", "2", "3068", "40"],
+                ["D2", "1", "2868", "20.13"],
+                ["TOTAL", "3", "", "60.13"],
+            ]
+        );
+        let columns = grouped.item().item(c"columns");
+        let keys: Vec<_> = columns.children().map(|c| c.text(c"key")).collect();
+        assert_eq!(keys, [c"mark", c"qty", c"size", c"area"]);
+    }
+
+    #[test]
+    fn custom_marks_and_blank_rows_follow_the_specification() {
+        let t = table(
+            r#"{"columns":["mark"],"prefix":"X","start":9,"leadingZero":true,
+                "minRows":4,"headings":false,"title":"  Mine "}"#,
+            false,
+        );
+        assert_eq!(cells(&t), [["X09"], ["X10"], ["X11"], [""]]);
+        assert_eq!(t.item().text(c"title"), c"Mine");
+        assert!(!t.item().option(c"headings", true));
+        assert!(t.item().field(c"totals").is_null());
+        assert!(t.item().field(c"limited").is_null());
+    }
+
+    #[test]
+    fn filters_match_whole_names_at_any_part() {
+        let names = test_tree(r#"["dining"," Den ","Bath / Hall"]"#);
+        let wanted = names.item().view();
+        for (room, found) in [
+            (c"Kitchen / Dining", true),
+            (c"DEN", true),
+            (c"Dining Room", false),
+            (c"Bath", false),
+            (c"Foyer, Bath , Hall", true),
+            (c"", false),
+            (c" , / ", false),
+        ] {
+            assert_eq!(match_names(room, wanted), found, "{room:?}");
+        }
+        assert!(match_names(c"anything", PlanItem::none().view()));
+        let t = table(
+            r#"{"columns":["mark"],"rooms":["kitchen"],"floors":["1"]}"#,
+            false,
+        );
+        assert_eq!(cells(&t), [["D10"], ["D1"]]);
+        let t = table(r#"{"columns":["mark"],"floors":[]}"#, false);
+        assert!(cells(&t).is_empty());
+    }
+
+    #[test]
+    fn empty_names_sort_last_and_bad_text_falls_back_to_bytes() {
+        assert_eq!(compare_text(b"", b"", true), Ordering::Equal);
+        assert_eq!(compare_text(b"", b"a", true), Ordering::Greater);
+        assert_eq!(compare_text(b"a", b"", true), Ordering::Less);
+        assert_eq!(compare_text(b"D2", b"d10", true), Ordering::Less);
+        assert_eq!(compare_text(b"den", b"DEN", false), Ordering::Equal);
+        assert_eq!(compare_text(b"\xff", b"a", true), Ordering::Greater);
+        let long = [b'a'; 600];
+        assert_eq!(compare_text(&long, &long, false), Ordering::Equal);
+        assert_eq!(compare_text(&long, &long[1..], false), Ordering::Greater);
+    }
+
+    #[test]
+    fn numbers_follow_their_column_format() {
+        let show = |n, format| number_text(n, format, PlanItem::none()).text().to_owned();
+        assert_eq!(show(2.6, c"count").as_c_str(), c"3");
+        assert_eq!(show(2.678, c"").as_c_str(), c"2.68");
+        assert_eq!(show(-0.5, c"").as_c_str(), c"-0.5");
+        assert_eq!(show(f64::INFINITY, c"length").as_c_str(), c"");
+        assert_eq!(show(f64::NAN, c"count").as_c_str(), c"");
+    }
+
+    #[test]
+    fn device_columns_appear_before_the_total_for_used_floors() {
+        let p = test_tree(r#"{"levels":[{"id":"a","name":"Main"},{"id":"b","name":"Attic"}]}"#);
+        let def = test_tree(
+            r#"{"id":"electrical-schedule","columns":[{"key":"symbol"},{"key":"total"}]}"#,
+        );
+        let rows = test_tree(r#"[{"level:a":2}]"#);
+        let cols = available_columns(p.item().view(), def.item(), rows.item().view(), true);
+        let keys: Vec<_> = cols
+            .item()
+            .children()
+            .map(|c| c.text(c"key").to_owned())
+            .collect();
+        assert_eq!(keys, [c"symbol", c"level:a", c"total"].map(CStr::to_owned));
+    }
+
+    #[test]
+    fn report_cells_stay_on_one_line_and_never_become_formulas() {
+        assert_eq!(report_cell(b"a\tb\r\nc", false), b"a b  c\t\0");
+        assert_eq!(report_cell(b"=1", false), b"'=1\t\0");
+        assert_eq!(report_cell(b" \t@user", true), b"'  @user\r\n\0");
+        assert_eq!(report_cell(b"", true), b"\r\n\0");
+        assert_eq!(report_cell(b"a=b", false), b"a=b\t\0");
+    }
+
+    #[test]
+    fn oversized_reports_fail_and_release_their_text() {
+        let mut out = ReportText::default();
+        // SAFETY: this report starts empty and is released at the end.
+        unsafe {
+            append_report_cell(&mut out, b"one", false);
+            append_report_cell(&mut out, b"two", true);
+            assert_eq!(CStr::from_ptr(out.data), c"one\ttwo\r\n");
+            assert_eq!(out.size, 9);
+            let large = vec![b'x'; REPORT_BYTES - 12];
+            append_report_cell(&mut out, &large, true);
+        }
+        assert!(out.failed && out.data.is_null() && out.size == 0);
+    }
+
+    #[test]
+    fn wrapped_grids_keep_a_row_with_the_total() {
+        let t = test_tree(r#"{"headings":false,"rows":[[],[],[],[],[],[]],"totals":[]}"#);
+        let o = |source: &str| test_tree(source);
+        let plain = o(r#"{"fontSize":72,"showTitle":false}"#);
+        let g = layout_grid(&[2.0, 3.0], t.item().view(), plain.item().view(), true);
+        assert_eq!((g.first, g.end, g.blocks, g.totals), (0, 6, 1, true));
+        assert_eq!(g.x, [0.0, 2.0, 5.0]);
+        assert_eq!(g.extent().x, 5.0);
+        assert!((g.h - 7.0 * 1.85).abs() < 1e-9);
+        // Three rows per block fill two blocks, so the total needs a third.
+        let wrapped = o(r#"{"fontSize":72,"showTitle":false,"wrap":5.6}"#);
+        let g = layout_grid(&[2.0, 3.0], t.item().view(), wrapped.item().view(), true);
+        assert_eq!((g.per, g.blocks), (3, 3));
+        assert_eq!(g.extent().x, 15.5);
+        assert_eq!(g.split(v(10.5, 5.6)), Some((2, 5)));
+        assert_eq!(g.split(v(5.5, 5.6)), Some((1, 3)));
+        assert_eq!(g.split(v(5.5, 1.9)), None);
+        let part = o(r#"{"fontSize":72,"rowFrom":2,"rowTo":4}"#);
+        let g = layout_grid(&[1.0], t.item().view(), part.item().view(), true);
+        assert_eq!((g.first, g.end, g.totals), (2, 4, false));
+    }
+
+    #[test]
+    fn filter_lines_round_trip_without_duplicates() {
+        let mut spec = test_tree(r#"{"rooms":["Old"]}"#);
+        store_filter(&mut spec.edit(), c"rooms", c" Den, Hall,, Den ,Bath / Spa ");
+        let rooms = spec.item().field(c"rooms");
+        assert_eq!(rooms.count(), 3);
+        assert_eq!(filter_text(rooms).as_c_str(), c"Den, Hall, Bath / Spa");
+        store_filter(&mut spec.edit(), c"rooms", c" , ");
+        assert!(spec.item().field(c"rooms").is_null());
+    }
+
+    #[test]
+    fn edited_columns_return_to_the_specification() {
+        let all = test_tree(
+            r#"[{"key":"mark","label":"Mark"},{"key":"size","label":"Size"},
+                {"key":"area","label":"Area","total":true}]"#,
+        );
+        let shown = test_tree(r#"[{"key":"size"},{"key":"mark"}]"#);
+        let mut draft = test_tree(
+            r#"{"spec":{"prefix":"A","start":3,"labels":{"size":"W x H"}},"floors":"1","rooms":"Den"}"#,
+        );
+        let view = all.item().view();
+        let fields = load_columns(&mut draft.edit(), view, shown.item().view());
+        let order: Vec<_> = fields.iter().map(|f| draft.item().num(&f.order)).collect();
+        assert_eq!(order, [2.0, 1.0, 0.0]);
+        assert_eq!(draft.item().text(c"label1"), c"W x H");
+        assert!(draft.item().flag(c"total2"));
+        draft.edit().set_number(c"order2", 3.0);
+        let filters = [(c"floors", c"1"), (c"rooms", c"Old")];
+        assert!(store_columns(&mut draft, view, &fields, filters));
+        let spec = draft.item().field(c"spec");
+        let keys: Vec<_> = spec
+            .field(c"columns")
+            .children()
+            .map(|k| k.as_text())
+            .collect();
+        assert_eq!(keys, [c"size", c"mark", c"area"]);
+        assert_eq!(spec.field(c"labels").count(), 1);
+        assert_eq!(spec.field(c"labels").text(c"size"), c"W x H");
+        assert!(holds_text(spec.field(c"totals"), c"area"));
+        assert!(spec.field(c"floors").is_null());
+        assert!(holds_text(spec.field(c"rooms"), c"Den"));
+        assert!(spec.field(c"prefix").is_null() && spec.field(c"start").is_null());
+        for field in &fields {
+            draft.edit().set_number(&field.order, 0.0);
+        }
+        assert!(!store_columns(&mut draft, view, &fields, filters));
+    }
 }

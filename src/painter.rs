@@ -1,4 +1,5 @@
 use crate::*;
+use std::cmp::Ordering;
 unsafe fn painter() -> *mut Json {
     let mut state: *mut Json = ensure(app.prefs, c"materials".as_ptr().cast_mut(), OBJECT);
     if state.is_null() && !app.prefs.is_null() {
@@ -72,16 +73,84 @@ pub unsafe extern "C" fn material_set_scope(scope: *mut i8) {
     refresh_painter();
 }
 
-unsafe fn wall_side(slot: *mut i8) -> bool {
-    return strcmp(slot, c"left".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"right".as_ptr().cast_mut()) == 0
-        || strncmp(slot, c"left@".as_ptr().cast_mut(), 5usize) == 0
-        || strncmp(slot, c"right@".as_ptr().cast_mut(), 6usize) == 0;
+/// The text of a slot buffer. A buffer without a terminator ends at its size.
+fn slot_text(slot: &[i8; 128]) -> impl Iterator<Item = u8> + '_ {
+    slot.iter().map(|&c| c as u8).take_while(|&c| c != 0)
 }
 
-unsafe fn room_slot(slot: *mut i8) -> bool {
-    return strcmp(slot, c"floor".as_ptr().cast_mut()) == 0
-        || strcmp(slot, c"ceiling".as_ptr().cast_mut()) == 0;
+/// The side of a wall face slot, such as `left` or `right@2`.
+fn wall_face(slot: &[i8; 128]) -> Option<&'static [u8]> {
+    let sides: [&'static [u8]; 2] = [b"left", b"right"];
+    sides.into_iter().find(|side| {
+        let mut text = slot_text(slot);
+        side.iter().all(|&c| text.next() == Some(c)) && matches!(text.next(), None | Some(b'@'))
+    })
+}
+
+fn wall_side(slot: &[i8; 128]) -> bool {
+    wall_face(slot).is_some()
+}
+
+fn room_slot(slot: &[i8; 128]) -> bool {
+    slot_text(slot).eq(*b"floor") || slot_text(slot).eq(*b"ceiling")
+}
+
+/// Bytewise slot order. Every face on one side of a wall sorts as that side.
+fn slot_order(x: &[i8; 128], y: &[i8; 128]) -> Ordering {
+    match (wall_face(x), wall_face(y)) {
+        (Some(a), Some(b)) => a.cmp(b),
+        (Some(a), None) => a.iter().copied().cmp(slot_text(y)),
+        (None, Some(b)) => slot_text(x).cmp(b.iter().copied()),
+        (None, None) => slot_text(x).cmp(slot_text(y)),
+    }
+}
+
+/// The identity of a painted surface: level, owner, slot, and the room for
+/// room surfaces and wall faces. Addresses only group hits within one plan.
+fn paint_order(x: &PaintHit, y: &PaintHit) -> Ordering {
+    (x.level as usize)
+        .cmp(&(y.level as usize))
+        .then_with(|| (x.owner as usize).cmp(&(y.owner as usize)))
+        .then_with(|| slot_order(&x.slot, &y.slot))
+        .then_with(|| {
+            if x.owner.is_null() || wall_side(&x.slot) {
+                x.room.cmp(&y.room)
+            } else {
+                Ordering::Equal
+            }
+        })
+}
+
+/// Sort the hits and move one of each surface to the front, preferring a hit
+/// with a known source finish. Returns the number of distinct surfaces.
+fn distinct_hits(items: &mut [PaintHit]) -> usize {
+    if items.len() < 2 {
+        return items.len();
+    }
+    crt_sort(items, paint_order);
+    let mut n = 1;
+    for i in 1..items.len() {
+        let item = items[i];
+        if paint_order(&items[n - 1], &item).is_ne() {
+            items[n] = item;
+            n += 1;
+        } else if items[n - 1].source.is_null() && !item.source.is_null() {
+            items[n - 1].source = item.source;
+        }
+    }
+    n
+}
+
+/// The hits of a set. An empty or unallocated set has none.
+///
+/// # Safety
+/// `set.items` must hold `set.n` initialized hits which stay unchanged
+/// during the borrow.
+unsafe fn paint_hits(set: &PaintSet) -> &[PaintHit] {
+    match usize::try_from(set.n) {
+        Ok(n) if n != 0 && !set.items.is_null() => std::slice::from_raw_parts(set.items, n),
+        _ => &[],
+    }
 }
 
 unsafe fn set_slot(hit: *mut PaintHit, key: *mut i8) {
@@ -411,7 +480,7 @@ unsafe fn write_target(p: *mut Json, f: *mut Faces, mut hit: PaintHit, value: *m
             value,
         );
     }
-    if wall_side(&raw mut hit.slot as *mut i8) {
+    if wall_side(&hit.slot) {
         let left: bool = (*(&raw mut hit.slot as *mut i8) as i32) == 108;
         if !face_slot(f, hit.owner, left, hit.room, &raw mut hit.slot as *mut i8) {
             if (erase0 as i32) != 0
@@ -511,51 +580,6 @@ unsafe fn same_run(w: *mut Json, t: *mut Json) -> bool {
         )) < 0.5f64);
 }
 
-unsafe extern "C" fn compare_paint(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut PaintHit = a as *mut PaintHit;
-    let y: *mut PaintHit = b as *mut PaintHit;
-    if (*x).level != (*y).level {
-        return (if (((*x).level as usize) < ((*y).level as usize)) {
-            (-1i32)
-        } else {
-            1
-        });
-    }
-    if (*x).owner != (*y).owner {
-        return (if (((*x).owner as usize) < ((*y).owner as usize)) {
-            (-1i32)
-        } else {
-            1
-        });
-    }
-    let sx: *mut i8 = if (wall_side(&raw mut (*x).slot as *mut i8) as i32) != 0 {
-        (if (*(&raw mut (*x).slot as *mut i8) as i32) == 108 {
-            c"left".as_ptr().cast_mut()
-        } else {
-            c"right".as_ptr().cast_mut()
-        })
-    } else {
-        (&raw mut (*x).slot as *mut i8)
-    };
-    let sy: *mut i8 = if (wall_side(&raw mut (*y).slot as *mut i8) as i32) != 0 {
-        (if (*(&raw mut (*y).slot as *mut i8) as i32) == 108 {
-            c"left".as_ptr().cast_mut()
-        } else {
-            c"right".as_ptr().cast_mut()
-        })
-    } else {
-        (&raw mut (*y).slot as *mut i8)
-    };
-    let c: i32 = strcmp(sx, sy);
-    if c != 0 {
-        return c;
-    }
-    if (*x).owner.is_null() || (wall_side(&raw mut (*x).slot as *mut i8) as i32) != 0 {
-        return ((((*x).room > (*y).room) as i32) - (((*x).room < (*y).room) as i32));
-    }
-    return 0;
-}
-
 unsafe fn add_paint(p: *mut Json, set: *mut PaintSet, mut hit: PaintHit) {
     if (hit.level.is_null()
         || (*(&raw mut hit.slot as *mut i8)) == 0
@@ -591,36 +615,14 @@ unsafe fn add_paint(p: *mut Json, set: *mut PaintSet, mut hit: PaintHit) {
 }
 
 unsafe fn distinct_paint(set: *mut PaintSet) {
-    if (*set).n < 2 {
+    let set = &mut *set;
+    if set.n < 2 || set.items.is_null() {
         return;
     }
-    qsort(
-        (*set).items as *mut c_void,
-        (*set).n as usize,
-        size_of::<PaintHit>(),
-        compare_paint as *mut c_void,
-    );
-    let mut n: i32 = 1;
-    {
-        let mut i: i32 = 1;
-        while i < (*set).n {
-            {
-                let last: *mut PaintHit = (*set).items.offset(n as isize).offset(-1isize);
-                let item: *mut PaintHit = (*set).items.offset(i as isize);
-                if compare_paint(last as *mut c_void, item as *mut c_void) != 0 {
-                    (*(*set).items.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = *item;
-                } else if (*last).source.is_null() && !(*item).source.is_null() {
-                    (*last).source = (*item).source;
-                }
-            }
-            i += 1;
-        }
-    }
-    (*set).n = n;
+    // SAFETY: the set owns `n` initialized hits, and nothing else refers to
+    // them while its owner asks for them to be reduced.
+    let items = std::slice::from_raw_parts_mut(set.items, set.n as usize);
+    set.n = distinct_hits(items) as i32;
 }
 
 unsafe fn continued(
@@ -632,45 +634,32 @@ unsafe fn continued(
 ) {
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let w: *mut Json = hit.owner;
-    let list: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        (((count(walls) as usize) + 1usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    let mut n: i32 = 1;
-    (*list.offset(0isize)) = w;
-    let state: *mut u8 = (resize(null_mut::<c_void>(), count(walls) as usize) as *mut u8);
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            (*state.offset(i as isize)) = same_run(w, at(walls, i)) as u8;
-            i += 1;
-        }
+    let total = count(walls);
+    let mut list: Vec<*mut Json> = Vec::with_capacity(total.max(0) as usize + 1);
+    list.push(w);
+    // Walls of the same run which have not joined the list yet.
+    let mut state: Vec<bool> = Vec::with_capacity(total.max(0) as usize);
+    for i in 0..total {
+        state.push(same_run(w, at(walls, i)));
     }
     {
-        let mut k: i32 = 0;
-        while k < n {
+        let mut k: usize = 0;
+        while k < list.len() {
             {
                 let mut i: i32 = 0;
-                'cycle3: while i < count(walls) {
+                'cycle3: while i < total {
                     {
                         let t: *mut Json = at(walls, i);
-                        if (*state.offset(i as isize)) == 0
-                            || !connected(
-                                PlanRef::from_raw(t),
-                                PlanRef::from_raw(*list.offset(k as isize)),
-                            )
+                        if !state[i as usize]
+                            || !connected(PlanRef::from_raw(t), PlanRef::from_raw(list[k]))
                         {
                             {
                                 i += 1;
                                 continue 'cycle3;
                             }
                         }
-                        (*state.offset(i as isize)) = 0u8;
-                        (*list.offset({
-                            let old = n;
-                            n += 1;
-                            old
-                        } as isize)) = t;
+                        state[i as usize] = false;
+                        list.push(t);
                         let left: bool = ((dot(vec(w), vec(t)) >= 0.0f64) as i32)
                             == (((*(&raw mut hit.slot as *mut i8) as i32) == 108) as i32);
                         let mut other: PaintHit = PaintHit {
@@ -714,8 +703,6 @@ unsafe fn continued(
             k += 1;
         }
     }
-    free(list as *mut c_void);
-    free(state as *mut c_void);
 }
 
 unsafe fn belongs_to(f: *mut Faces, ref_: *mut FinishRef, room: i32) -> bool {
@@ -772,7 +759,7 @@ unsafe fn collect_paint(
     let floor0: bool = strcmp(scope, c"floor".as_ptr().cast_mut()) == 0;
     let room0: bool = strcmp(scope, c"room".as_ptr().cast_mut()) == 0;
     let object: bool = strcmp(scope, c"object".as_ptr().cast_mut()) == 0;
-    let face: bool = wall_side(&raw mut hit.slot as *mut i8);
+    let face: bool = wall_side(&hit.slot);
     if !hit.level.is_null() && (*(&raw mut hit.slot as *mut i8) as i32) != 0 {
         add_paint(p, &raw mut out, hit);
         if hit.owner.is_null()
@@ -862,7 +849,7 @@ unsafe fn collect_paint(
                                 ..zeroed()
                             };
                             set_slot(&raw mut candidate, &raw mut (*ref_).slot as *mut i8);
-                            let side: bool = wall_side(&raw mut (*ref_).slot as *mut i8);
+                            let side: bool = wall_side(&(*ref_).slot);
                             let same: bool = strcmp(
                                 before,
                                 if !candidate.source.is_null() {
@@ -886,9 +873,7 @@ unsafe fn collect_paint(
                                             continue 'cycle2;
                                         }
                                     }
-                                } else if !match_
-                                    && (room_slot(&raw mut hit.slot as *mut i8) as i32) != 0
-                                {
+                                } else if !match_ && room_slot(&hit.slot) {
                                     if !(strcmp(
                                         &raw mut hit.slot as *mut i8,
                                         &raw mut candidate.slot as *mut i8,
@@ -1188,24 +1173,18 @@ pub unsafe extern "C" fn merge_finishes(p: *mut Json, sources: *mut Json, keep: 
         limited: book.limited,
         ..Default::default()
     };
-    let move_: *mut bool = (resize(
-        null_mut::<c_void>(),
-        (((book.n as usize) + 1usize) * size_of::<bool>()),
-    ) as *mut bool);
-    {
-        let mut i: i32 = 0;
-        while i < book.n {
-            (*move_.offset(i as isize)) = (get(sources, id((*book.maps.offset(i as isize)).def))
-                != (null_mut::<c_void>() as *mut Json));
-            i += 1;
-        }
+    // Whether each finish in the book is one of the merged sources.
+    let mut moved: Vec<bool> = Vec::with_capacity(book.n.max(0) as usize);
+    for i in 0..book.n {
+        moved.push(!get(sources, id((*book.maps.offset(i as isize)).def)).is_null());
     }
     {
         let mut i: i32 = 0;
         'cycle2: while i < book.count {
             {
                 let r: *mut FinishRef = book.refs.offset(i as isize);
-                if (!(*r).used || (*r).map < 0 || !(*move_.offset((*r).map as isize))) {
+                if (!(*r).used || (*r).map < 0 || !moved.get((*r).map as usize).is_some_and(|&m| m))
+                {
                     {
                         i += 1;
                         continue 'cycle2;
@@ -1225,7 +1204,6 @@ pub unsafe extern "C" fn merge_finishes(p: *mut Json, sources: *mut Json, keep: 
             i += 1;
         }
     }
-    free(move_ as *mut c_void);
     free_material_book(&raw mut book);
     let paints: *mut Json = get(p, c"materials".as_ptr().cast_mut());
     if (*text(paints, c"ground".as_ptr().cast_mut())) == 0
@@ -1263,15 +1241,10 @@ pub unsafe extern "C" fn merge_finishes(p: *mut Json, sources: *mut Json, keep: 
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_contains(set: *mut PaintSet, hit: *mut PaintHit) -> bool {
-    return ((*set).n != 0
-        && !bsearch(
-            hit as *mut c_void,
-            (*set).items as *mut c_void,
-            (*set).n as usize,
-            size_of::<PaintHit>(),
-            compare_paint as *mut c_void,
-        )
-        .is_null());
+    // SAFETY: the caller passes a live, sorted set and a live hit. Both are
+    // only read, so the hit may be one of the set's own.
+    let (set, hit) = (&*set, &*hit);
+    crt_search(paint_hits(set), |item| paint_order(hit, item)).is_some()
 }
 
 #[no_mangle]
@@ -1376,12 +1349,11 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
             i += 1;
         }
     }
-    let taken: *mut bool = (calloc(limit as usize, size_of::<bool>()) as *mut bool);
+    // Copy numbers already used by a finish with the same base name.
+    let mut taken: Vec<bool> = vec![false; limit as usize];
     {
         let mut i: i32 = 0;
-        while (!taken.is_null()
-            && i < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32))
-        {
+        while (i < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
             {
                 let mut j: i32 = 0;
                 'cycle3: while (j < count(sources[i as usize])) {
@@ -1415,7 +1387,7 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
                             10,
                         );
                         if (*end) == 0 && k >= 2 && k < limit {
-                            (*taken.offset(k as isize)) = true;
+                            taken[k as usize] = true;
                         }
                     }
                     j += 1;
@@ -1424,11 +1396,7 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
             i += 1;
         }
     }
-    let mut next: i32 = 2;
-    while (!taken.is_null() && next < limit && (*taken.offset(next as isize) as i32) != 0) {
-        next += 1;
-    }
-    free(taken as *mut c_void);
+    let next: i32 = (2..limit).find(|&k| !taken[k as usize]).unwrap_or(limit);
     swprintf(
         (&raw mut base as *mut u16).offset(n as isize),
         ((((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) - n) as usize),
@@ -1878,12 +1846,9 @@ pub unsafe extern "C" fn paint_motion(pos: V, pixel: V) {
         || (paint_hover.pick0 as i32) != (pick0 as i32)
         || (paint_hover.match_ as i32) != (match_ as i32)
         || !(strcmp(scope, &raw mut paint_hover.scope as *mut i8) == 0)
-        || compare_paint(
-            &raw mut hit as *mut c_void,
-            &raw mut paint_hover.hit as *mut c_void,
-        ) != 0
+        || paint_order(&hit, &paint_hover.hit).is_ne()
         || (strcmp(scope, c"object".as_ptr().cast_mut()) == 0
-            && (wall_side(&raw mut hit.slot as *mut i8) as i32) != 0
+            && wall_side(&hit.slot)
             && side_room(
                 &raw mut app.faces,
                 hit.owner,
@@ -2074,4 +2039,162 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
         return true;
     }
     return false;
+}
+
+#[cfg(test)]
+mod paint_tests {
+    use super::*;
+
+    fn node(n: usize) -> *mut Json {
+        // Only compared, never read.
+        (n * 64) as *mut Json
+    }
+
+    fn slot(text: &str) -> [i8; 128] {
+        let mut out = [0; 128];
+        for (to, from) in out.iter_mut().zip(text.bytes()) {
+            *to = from as i8;
+        }
+        out
+    }
+
+    fn hit(level: usize, owner: usize, name: &str, room: i32) -> PaintHit {
+        PaintHit {
+            owner: node(owner),
+            level: node(level),
+            room,
+            slot: slot(name),
+            // SAFETY: a hit is plain data, and zero is valid for each field.
+            ..unsafe { zeroed() }
+        }
+    }
+
+    #[test]
+    fn wall_faces_are_named_by_their_side() {
+        let left: &[u8] = b"left";
+        let right: &[u8] = b"right";
+        assert_eq!(wall_face(&slot("left")), Some(left));
+        assert_eq!(wall_face(&slot("left@room-1")), Some(left));
+        assert_eq!(wall_face(&slot("right")), Some(right));
+        assert_eq!(wall_face(&slot("right@outside")), Some(right));
+        for other in ["", "lef", "lefty", "left-", "rights", "floor", "trim@left"] {
+            assert_eq!(wall_face(&slot(other)), None, "{other}");
+            assert!(!wall_side(&slot(other)), "{other}");
+        }
+        assert!(room_slot(&slot("floor")));
+        assert!(room_slot(&slot("ceiling")));
+        assert!(!room_slot(&slot("floors")));
+        assert!(!room_slot(&slot("ceil")));
+        assert!(!room_slot(&slot("")));
+        // A full buffer has no terminator.
+        assert_eq!(slot_text(&[97; 128]).count(), 128);
+    }
+
+    #[test]
+    fn slots_sort_bytewise_with_faces_as_sides() {
+        use Ordering::*;
+        let order = |a: &str, b: &str| slot_order(&slot(a), &slot(b));
+        assert_eq!(order("left@a", "left@b"), Equal);
+        assert_eq!(order("left@a", "left"), Equal);
+        assert_eq!(order("left@a", "right@a"), Less);
+        assert_eq!(order("right", "left@z"), Greater);
+        assert_eq!(order("ceiling", "floor"), Less);
+        assert_eq!(order("floor", "floor"), Equal);
+        assert_eq!(order("floor", "floors"), Less);
+        assert_eq!(order("left", "lefty"), Less);
+        assert_eq!(order("lefty", "left@a"), Greater);
+        assert_eq!(order("trim", "right@a"), Greater);
+        assert_eq!(order("", "left"), Less);
+        // Bytes above 127 sort after plain text, as `strcmp` does.
+        assert_eq!(order("\u{e9}", "z"), Greater);
+    }
+
+    #[test]
+    fn surfaces_are_identified_by_level_owner_slot_and_room() {
+        use Ordering::*;
+        assert_eq!(paint_order(&hit(1, 9, "top", 0), &hit(2, 1, "a", 0)), Less);
+        assert_eq!(paint_order(&hit(2, 1, "top", 0), &hit(2, 3, "a", 0)), Less);
+        assert_eq!(paint_order(&hit(2, 3, "b", 0), &hit(2, 3, "a", 5)), Greater);
+        // Only room surfaces and wall faces depend on the room.
+        assert_eq!(
+            paint_order(&hit(2, 3, "top", 1), &hit(2, 3, "top", 2)),
+            Equal
+        );
+        assert_eq!(
+            paint_order(&hit(2, 0, "floor", 1), &hit(2, 0, "floor", 2)),
+            Less
+        );
+        assert_eq!(
+            paint_order(&hit(2, 3, "left@a", 4), &hit(2, 3, "left@b", 1)),
+            Greater
+        );
+        assert_eq!(
+            paint_order(&hit(2, 3, "left@a", 4), &hit(2, 3, "left", 4)),
+            Equal
+        );
+    }
+
+    #[test]
+    fn duplicate_hits_collapse_and_keep_a_source() {
+        let mut items = vec![
+            hit(1, 2, "left@a", 3),
+            hit(1, 1, "top", 0),
+            hit(1, 2, "left", 3),
+            hit(1, 0, "floor", 3),
+            hit(1, 2, "right", 3),
+            hit(1, 1, "top", 8),
+            hit(1, 2, "left@a", 5),
+        ];
+        items[5].source = node(77);
+        let n = distinct_hits(&mut items);
+        let found: Vec<(usize, Vec<u8>, i32)> = items[..n]
+            .iter()
+            .map(|h| (h.owner as usize / 64, slot_text(&h.slot).collect(), h.room))
+            .collect();
+        assert_eq!(found.len(), 5);
+        assert_eq!(found[0], (0, b"floor".to_vec(), 3));
+        assert_eq!(found[1].0, 1);
+        assert_eq!(items[1].source, node(77));
+        assert_eq!((found[2].0, found[2].2), (2, 3));
+        assert_eq!((found[3].0, found[3].2), (2, 5));
+        assert_eq!(found[4], (2, b"right".to_vec(), 3));
+        let hits = &items[..n];
+        assert!(hits
+            .windows(2)
+            .all(|pair| paint_order(&pair[0], &pair[1]).is_lt()));
+        let listed = |h: PaintHit| crt_search(hits, |item| paint_order(&h, item)).is_some();
+        assert!(listed(hit(1, 2, "left@other", 5)));
+        assert!(listed(hit(1, 1, "top", 99)));
+        assert!(!listed(hit(1, 2, "left", 4)));
+        assert!(!listed(hit(2, 2, "left", 3)));
+        assert!(!listed(hit(1, 0, "ceiling", 3)));
+
+        assert_eq!(distinct_hits(&mut []), 0);
+        assert_eq!(distinct_hits(&mut [hit(1, 1, "top", 0)]), 1);
+    }
+
+    #[test]
+    fn an_empty_set_contains_nothing() {
+        let mut items = [hit(1, 1, "top", 0), hit(1, 2, "top", 0)];
+        let mut set = PaintSet {
+            items: items.as_mut_ptr(),
+            n: 2,
+            capacity: 2,
+            limited: false,
+        };
+        let mut probe = hit(1, 2, "top", 4);
+        let mut empty = PaintSet::default();
+        // SAFETY: the set describes the local array, and the probe is live.
+        unsafe {
+            assert!(paint_contains(&mut set, &mut probe));
+            let first = set.items;
+            assert!(paint_contains(&mut set, first));
+            probe.owner = node(3);
+            assert!(!paint_contains(&mut set, &mut probe));
+            assert!(!paint_contains(&mut empty, &mut probe));
+            distinct_paint(&mut empty);
+            distinct_paint(&mut set);
+        }
+        assert_eq!(set.n, 2);
+    }
 }

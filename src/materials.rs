@@ -1,26 +1,33 @@
 use crate::*;
-unsafe fn allowed(options: *mut i8, key: *mut i8) -> bool {
-    if (*key) == 0 {
+use std::cmp::Ordering;
+use std::ffi::CStr;
+/// Whether `key` names an entry of a `key=Label|key|...` option list.
+fn option_listed(options: &[u8], key: &[u8]) -> bool {
+    if key.is_empty() {
         return false;
     }
-    let n: usize = strlen(key);
-    {
-        let mut x: *mut i8 = options;
-        while !x.is_null() && (*x as i32) != 0 {
-            if strncmp(x, key, n) == 0
-                && ((*x.offset(n as isize) as i32) == 61
-                    || (*x.offset(n as isize) as i32) == 124
-                    || (*x.offset(n as isize)) == 0)
-            {
-                return true;
-            }
-            x = strchr(x, 124);
-            if !x.is_null() {
-                x = x.add(1);
-            }
+    let mut rest = options;
+    while !rest.is_empty() {
+        let ends = |tail: &[u8]| matches!(tail.first(), None | Some(b'=' | b'|'));
+        if rest.strip_prefix(key).is_some_and(ends) {
+            return true;
+        }
+        match rest.iter().position(|&c| c == b'|') {
+            Some(bar) => rest = &rest[bar + 1..],
+            None => break,
         }
     }
-    return false;
+    false
+}
+
+unsafe fn allowed(options: *mut i8, key: *mut i8) -> bool {
+    // SAFETY: callers pass terminated text. A field without options is null.
+    let options = if options.is_null() {
+        &[][..]
+    } else {
+        CStr::from_ptr(options).to_bytes()
+    };
+    option_listed(options, CStr::from_ptr(key).to_bytes())
 }
 
 unsafe fn read_pair(o: *mut Json, key: *mut i8, fallback: V) -> V {
@@ -381,6 +388,13 @@ pub unsafe extern "C" fn free_material_book(book: *mut MaterialBook) {
     (*book) = MaterialBook::default();
 }
 
+/// The map already prepared for a finish. A lamp shade also has to glow as
+/// brightly, since each fixture may be dimmed separately.
+fn prepared_map(maps: &[MaterialMap], def: *mut Json, glow: Option<f64>) -> Option<usize> {
+    maps.iter()
+        .position(|map| map.def == def && glow.map_or(true, |glow| (map.glow - glow).abs() < 1e-06))
+}
+
 unsafe fn map_index(
     book: *mut MaterialBook,
     p: *mut Json,
@@ -403,16 +417,13 @@ unsafe fn map_index(
     {
         glow = 0.9f64 * brightness;
     }
-    {
-        let mut i: i32 = 0;
-        while i < (*book).n {
-            if ((*(*book).maps.offset(i as isize)).def == def
-                && (!shade || fabs((*(*book).maps.offset(i as isize)).glow - glow) < 1e-06f64))
-            {
-                return i;
-            }
-            i += 1;
-        }
+    // SAFETY: the book owns `n` prepared maps.
+    let maps: &[MaterialMap] = match usize::try_from((*book).n) {
+        Ok(n) if n != 0 => std::slice::from_raw_parts((*book).maps, n),
+        _ => &[],
+    };
+    if let Some(i) = prepared_map(maps, def, shade.then_some(glow)) {
+        return i as i32;
     }
     if (*book).n >= 2048 {
         (*book).limited = true;
@@ -444,6 +455,48 @@ fn adjacent(e: Stretch, left: bool) -> i32 {
     return if (left as i32) != 0 { e.left } else { e.right };
 }
 
+/// The room boundary stretches of a floor. A missing floor has none.
+///
+/// # Safety
+/// `faces` must be null or live, with `edges` initialized stretches which
+/// stay unchanged during the borrow.
+unsafe fn wall_edges<'a>(faces: *mut Faces) -> &'a [Stretch] {
+    if faces.is_null() || (*faces).edge.is_null() {
+        return &[];
+    }
+    match usize::try_from((*faces).edges) {
+        Ok(n) => std::slice::from_raw_parts((*faces).edge, n),
+        Err(_) => &[],
+    }
+}
+
+/// The room beside the stretch of `wall` nearest to `position`, or -1.
+/// The first of equally near stretches wins.
+fn nearest_room(edges: &[Stretch], wall: *mut Json, left: bool, position: V) -> i32 {
+    let mut d: f64 = f64::INFINITY;
+    let mut room: i32 = -1;
+    for e in edges.iter().filter(|e| e.wall == wall) {
+        let t: f64 = dist(closest(position, e.a, e.b), position);
+        if t < d {
+            d = t;
+            room = adjacent(*e, left);
+        }
+    }
+    room
+}
+
+/// Whether one side of a wall faces more than one room.
+fn several_rooms(edges: &[Stretch], wall: *mut Json, left: bool) -> bool {
+    let mut rooms = edges
+        .iter()
+        .filter(|e| e.wall == wall)
+        .map(|e| adjacent(*e, left));
+    match rooms.next() {
+        Some(first) => rooms.any(|room| room != first),
+        None => false,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn side_room(
     faces: *mut Faces,
@@ -451,48 +504,12 @@ pub unsafe extern "C" fn side_room(
     left: bool,
     position: V,
 ) -> i32 {
-    let mut d: f64 = f64::INFINITY;
-    let mut room: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while !faces.is_null() && i < (*faces).edges {
-            {
-                let e: Stretch = *(*faces).edge.offset(i as isize);
-                if e.wall != wall {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = dist(closest(position, e.a, e.b), position);
-                if t < d {
-                    d = t;
-                    room = adjacent(e, left);
-                }
-            }
-            i += 1;
-        }
-    }
-    return room;
+    nearest_room(wall_edges(faces), wall, left, position)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn shared_side(faces: *mut Faces, wall: *mut Json, left: bool) -> bool {
-    let mut first: i32 = -2i32;
-    {
-        let mut i: i32 = 0;
-        while !faces.is_null() && i < (*faces).edges {
-            if (*(*faces).edge.offset(i as isize)).wall == wall {
-                let r: i32 = adjacent(*(*faces).edge.offset(i as isize), left);
-                if first != (-2i32) && first != r {
-                    return true;
-                }
-                first = r;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    several_rooms(wall_edges(faces), wall, left)
 }
 
 #[no_mangle]
@@ -1300,17 +1317,12 @@ pub unsafe extern "C" fn blend_material(
     return result;
 }
 
-unsafe fn texture_bytes(p: *mut Json) -> usize {
-    let items: *mut Json = get(p, c"textures".as_ptr().cast_mut());
-    let mut size: usize = 0usize;
-    {
-        let mut i: i32 = 0;
-        while i < count(items) {
-            size += strlen(text(at(items, i), c"dataUrl".as_ptr().cast_mut()));
-            i += 1;
-        }
-    }
-    return size;
+/// The stored size of every embedded image, which the plan limits to 16 MiB.
+fn texture_bytes(p: PlanRef<'_>) -> usize {
+    p.field(c"textures")
+        .children()
+        .map(|image| image.text(c"dataUrl").to_bytes().len())
+        .sum()
 }
 
 unsafe fn copy_texture(p: *mut Json, picture: *mut Json) -> bool {
@@ -1328,7 +1340,8 @@ unsafe fn copy_texture(p: *mut Json, picture: *mut Json) -> bool {
     }
     if items.is_null()
         || count(items) >= 256
-        || texture_bytes(p) + strlen(text(picture, c"dataUrl".as_ptr().cast_mut()))
+        || texture_bytes(PlanRef::from_raw(p))
+            + strlen(text(picture, c"dataUrl".as_ptr().cast_mut()))
             > (((16u32 * 1024u32 * 1024u32) as u64) as usize)
     {
         return false;
@@ -1386,31 +1399,13 @@ unsafe fn reuse_texture(data: *mut Json, material: *mut Json, photo: *mut Json) 
     return photo;
 }
 
-unsafe fn drawing_uses(p: *mut Json, key: *mut i8) -> bool {
-    let defs: *mut Json = get(p, c"cadBlockDefs".as_ptr().cast_mut());
-    {
-        let mut i: i32 = -1i32;
-        while i < count(defs) {
-            {
-                let shapes: *mut Json = if i < 0 {
-                    get(p, c"cadShapes".as_ptr().cast_mut())
-                } else {
-                    get(at(defs, i), c"shapes".as_ptr().cast_mut())
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < count(shapes) {
-                        if is(at(shapes, j), c"imageId".as_ptr().cast_mut(), key) {
-                            return true;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
+/// Whether a traced image is placed on the plan or inside a CAD block.
+fn drawing_uses(p: PlanRef<'_>, key: &CStr) -> bool {
+    let placed = |shapes: PlanRef<'_>| shapes.children().any(|s| s.is(c"imageId", key));
+    placed(p.field(c"cadShapes"))
+        || p.field(c"cadBlockDefs")
+            .children()
+            .any(|block| placed(block.field(c"shapes")))
 }
 
 // The same photo can appear both as a tracing overlay and on one or more finishes.
@@ -1524,7 +1519,7 @@ pub unsafe extern "C" fn discard_textures(p: *mut Json, erase0: bool) -> i32 {
                         j += 1;
                     }
                 }
-                if !used && !drawing_uses(p, key) {
+                if !used && !drawing_uses(PlanRef::from_raw(p), CStr::from_ptr(key)) {
                     count0 += 1;
                     if erase0 {
                         remove_at(textures, i);
@@ -2841,17 +2836,47 @@ pub unsafe extern "C" fn define_material(draft: *mut Json) -> bool {
     );
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct MaterialUse {
-    pub key: *mut i8,
-    pub definition: *mut Json,
+/// The text of a fixed buffer. One without a terminator ends at its size.
+fn fixed_text(text: &[i8]) -> Vec<u8> {
+    text.iter()
+        .map(|&c| c as u8)
+        .take_while(|&c| c != 0)
+        .collect()
 }
-unsafe extern "C" fn compare_use(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut MaterialUse = a as *mut MaterialUse;
-    let y: *mut MaterialUse = b as *mut MaterialUse;
-    let c: i32 = strcmp((*x).key, (*y).key);
-    return c;
+
+/// One painted surface: the owner and slot it is filed under, and its finish.
+struct MaterialUse {
+    key: Vec<u8>,
+    definition: *mut Json,
+}
+
+/// The key a surface has in the plan's paint table: `owner` or `owner:slot`.
+fn usage_key(owner: &[u8], slot: &[u8]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(owner.len() + slot.len() + 1);
+    key.extend_from_slice(owner);
+    if !slot.is_empty() {
+        key.push(b':');
+        key.extend_from_slice(slot);
+    }
+    key
+}
+
+/// A room has no id of its own. Its level and index name it within one index
+/// of the plan, written the way the CRT prints `#room:%p:%d`.
+fn room_key(level: usize, room: i32) -> Vec<u8> {
+    format!("#room:{level:016X}:{room}").into_bytes()
+}
+
+/// Sort the surfaces by key and return the position of the first of each key.
+fn distinct_uses(uses: &mut [MaterialUse]) -> Vec<usize> {
+    crt_sort(uses, |a, b| a.key.cmp(&b.key));
+    (0..uses.len())
+        .filter(|&i| i == 0 || uses[i - 1].key != uses[i].key)
+        .collect()
+}
+
+fn surface_listed(uses: &[MaterialUse], key: &[u8]) -> bool {
+    crt_search(uses, |item| key.cmp(item.key.as_slice())).is_some()
 }
 
 unsafe fn material_entry(rows: *mut Json, m: *mut Json) -> *mut Json {
@@ -2867,56 +2892,21 @@ unsafe fn material_entry(rows: *mut Json, m: *mut Json) -> *mut Json {
     return r;
 }
 
-unsafe extern "C" fn row_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    return strcmp(id(*(a as *mut *mut Json)), id(*(b as *mut *mut Json)));
-}
-
-unsafe extern "C" fn lookup_row(key: *mut c_void, b: *mut c_void) -> i32 {
-    return strcmp(key as *mut i8, id(*(b as *mut *mut Json)));
-}
-
 // Preserve saved finishes used by defaults and embedded component specifications,
 // including objects that currently have no visible geometry.
 
-unsafe fn direct_uses(item: *mut Json, rows: *mut Json) {
-    if (*str(item)) != 0 {
-        let r: *mut *mut Json = (bsearch(
-            str(item) as *mut c_void,
-            (*rows).child as *mut c_void,
-            (*rows).n as usize,
-            size_of::<*mut Json>(),
-            lookup_row as *mut c_void,
-        ) as *mut *mut Json);
-        if !r.is_null() && !flag(*r, c"linked".as_ptr().cast_mut()) {
-            setbool(*r, c"linked".as_ptr().cast_mut(), true);
+/// Mark each finish which any text below `item` names. `ids` is sorted.
+fn direct_uses(item: PlanRef<'_>, ids: &[&CStr], linked: &mut [bool]) {
+    let name = item.as_text();
+    if !name.is_empty() {
+        if let Some(row) = crt_search(ids, |&id| name.cmp(id)) {
+            linked[row] = true;
         }
     } else {
-        {
-            let mut i: i32 = 0;
-            while i < count(item) {
-                direct_uses(at(item, i), rows);
-                i += 1;
-            }
+        for part in item.children() {
+            direct_uses(part, ids, linked);
         }
     }
-}
-
-unsafe fn usage_key(u: *mut MaterialUse, owner: *mut i8, slot: *mut i8, m: *mut Json) {
-    let bytes: usize = strlen(owner) + strlen(slot) + 2usize;
-    (*u).key = (resize(null_mut::<c_void>(), bytes) as *mut i8);
-    snprintf(
-        (*u).key,
-        bytes,
-        c"%s%s%s".as_ptr().cast_mut(),
-        owner,
-        if (*slot as i32) != 0 {
-            c":".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        slot,
-    );
-    (*u).definition = m;
 }
 
 #[no_mangle]
@@ -2925,57 +2915,29 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
     let rows: *mut Json = node(ARRAY);
     let paint: *mut Json = get(p, c"materials".as_ptr().cast_mut());
     let list: *mut Json = get(p, c"customMaterials".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    let items: *mut MaterialUse = (resize(
-        null_mut::<c_void>(),
-        (((book.count as usize) + 1usize) * size_of::<MaterialUse>()),
-    ) as *mut MaterialUse);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < book.count {
-            {
-                let r: *mut FinishRef = book.refs.offset(i as isize);
-                if (!(*r).used
-                    || (*r).map < 0
-                    || strcmp(&raw mut (*r).slot as *mut i8, c"ground".as_ptr().cast_mut()) == 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut room: [i8; 96] = [0; 96];
-                let mut owner: *mut i8 = id((*r).owner);
-                if (*owner) == 0 {
-                    snprintf(
-                        &raw mut room as *mut i8,
-                        size_of::<[i8; 96]>(),
-                        c"#room:%p:%d".as_ptr().cast_mut(),
-                        (*r).level as *mut c_void,
-                        (*r).room,
-                    );
-                    owner = &raw mut room as *mut i8;
-                }
-                if strlen(owner) > 768usize {
-                    book.limited = true;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                usage_key(
-                    items.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize),
-                    owner,
-                    &raw mut (*r).slot as *mut i8,
-                    (*book.maps.offset((*r).map as isize)).def,
-                );
-            }
-            i += 1;
+    let mut items: Vec<MaterialUse> = Vec::with_capacity(book.count.max(0) as usize + 1);
+    for i in 0..book.count {
+        // SAFETY: the index owns `count` surfaces and `n` maps, and a used
+        // surface refers to one of its maps.
+        let r: &FinishRef = &*book.refs.offset(i as isize);
+        let slot: Vec<u8> = fixed_text(&r.slot);
+        let slot = slot.as_slice();
+        if !r.used || r.map < 0 || slot == b"ground" {
+            continue;
         }
+        let owner = CStr::from_ptr(id(r.owner)).to_bytes();
+        let key = if owner.is_empty() {
+            usage_key(&room_key(r.level as usize, r.room), slot)
+        } else if owner.len() > 768 {
+            book.limited = true;
+            continue;
+        } else {
+            usage_key(owner, slot)
+        };
+        items.push(MaterialUse {
+            key,
+            definition: (*book.maps.offset(r.map as isize)).def,
+        });
     }
     let ground: *mut i8 = if (*text(paint, c"ground".as_ptr().cast_mut()) as i32) != 0 {
         text(paint, c"ground".as_ptr().cast_mut())
@@ -2984,47 +2946,18 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
     };
     let gm: *mut Json = material_def(app.lib, p, ground);
     if !gm.is_null() {
-        usage_key(
-            items.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize),
-            c"ground".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-            gm,
-        );
+        items.push(MaterialUse {
+            key: usage_key(b"ground", b""),
+            definition: gm,
+        });
     }
-    qsort(
-        items as *mut c_void,
-        n as usize,
-        size_of::<MaterialUse>(),
-        compare_use as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                if i != 0
-                    && strcmp(
-                        (*items.offset((i - 1) as isize)).key,
-                        (*items.offset(i as isize)).key,
-                    ) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let entry: *mut Json = material_entry(rows, (*items.offset(i as isize)).definition);
-                setnum(
-                    entry,
-                    c"uses".as_ptr().cast_mut(),
-                    num(entry, c"uses".as_ptr().cast_mut()) + 1.0f64,
-                );
-            }
-            i += 1;
-        }
+    for i in distinct_uses(&mut items) {
+        let entry: *mut Json = material_entry(rows, items[i].definition);
+        setnum(
+            entry,
+            c"uses".as_ptr().cast_mut(),
+            num(entry, c"uses".as_ptr().cast_mut()) + 1.0f64,
+        );
     }
     {
         let mut i: i32 = 0;
@@ -3040,18 +2973,7 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
                 }
                 let entry: *mut Json = material_entry(rows, m);
                 setbool(entry, c"assigned".as_ptr().cast_mut(), true);
-                let mut key: MaterialUse = MaterialUse {
-                    key: (*item).key,
-                    ..Default::default()
-                };
-                let hit: *mut MaterialUse = (bsearch(
-                    &raw mut key as *mut c_void,
-                    items as *mut c_void,
-                    n as usize,
-                    size_of::<MaterialUse>(),
-                    compare_use as *mut c_void,
-                ) as *mut MaterialUse);
-                if hit.is_null() {
+                if !surface_listed(&items, CStr::from_ptr((*item).key).to_bytes()) {
                     setnum(
                         entry,
                         c"uses".as_ptr().cast_mut(),
@@ -3062,14 +2984,6 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
             i += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            free((*items.offset(i as isize)).key as *mut c_void);
-            i += 1;
-        }
-    }
-    free(items as *mut c_void);
     {
         let mut i: i32 = 0;
         while i < count(list) {
@@ -3086,25 +3000,29 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
     }
     free_material_book(&raw mut book);
     if count(rows) != 0 {
-        qsort(
-            (*rows).child as *mut c_void,
-            count(rows) as usize,
-            size_of::<*mut Json>(),
-            row_order as *mut c_void,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < count(p) {
+        // SAFETY: `rows` is a new array which nothing else refers to yet.
+        PlanEdit::from_raw(rows).sort_rows(|a, b| a.id().cmp(b.id()));
+        let linked = {
+            // SAFETY: the plan and the rows stay unchanged while the search
+            // borrows them. The marks are applied once it has finished.
+            let plan = PlanRef::from_raw(p);
+            let ids: Vec<&CStr> = PlanRef::from_raw(rows).children().map(|r| r.id()).collect();
+            let mut linked = vec![false; ids.len()];
+            let (list, paint) = (plan.field(c"customMaterials"), plan.field(c"materials"));
+            for part in plan.children() {
+                if !part.same_node(list)
+                    && !part.same_node(paint)
+                    && part.key() != Some(c"textures")
                 {
-                    let part: *mut Json = at(p, i);
-                    if part != list
-                        && part != paint
-                        && !(strcmp((*part).key, c"textures".as_ptr().cast_mut()) == 0)
-                    {
-                        direct_uses(part, rows);
-                    }
+                    direct_uses(part, &ids, &mut linked);
                 }
-                i += 1;
+            }
+            linked
+        };
+        for (i, _) in linked.iter().enumerate().filter(|(_, &linked)| linked) {
+            let row: *mut Json = at(rows, i as i32);
+            if !flag(row, c"linked".as_ptr().cast_mut()) {
+                setbool(row, c"linked".as_ptr().cast_mut(), true);
             }
         }
     }
@@ -4582,4 +4500,167 @@ pub unsafe extern "C" fn show_materials(user: bool) {
     drop(e.data);
     drop(e.catalog);
     drop(e.rows);
+}
+
+#[cfg(test)]
+mod material_tests {
+    use super::*;
+
+    fn wall(n: usize) -> *mut Json {
+        // Only compared, never read.
+        (n * 64) as *mut Json
+    }
+
+    fn stretch(a: (f64, f64), b: (f64, f64), w: usize, left: i32, right: i32) -> Stretch {
+        Stretch {
+            a: v(a.0, a.1),
+            b: v(b.0, b.1),
+            wall: wall(w),
+            left,
+            right,
+        }
+    }
+
+    #[test]
+    fn search_follows_the_crt_probe_order_among_equal_keys() {
+        let find = |items: &[i32], key: i32| crt_search(items, |item| key.cmp(item));
+        assert_eq!(find(&[], 1), None);
+        assert_eq!(find(&[1], 1), Some(0));
+        assert_eq!(find(&[1, 1], 1), Some(0));
+        assert_eq!(find(&[0, 1, 1], 1), Some(1));
+        assert_eq!(find(&[1, 1, 1, 1], 1), Some(1));
+        assert_eq!(find(&[1, 1, 1, 1, 1], 1), Some(2));
+        assert_eq!(find(&[0, 0, 0, 0, 0, 1, 1], 1), Some(5));
+        for n in 0..40 {
+            let items: Vec<i32> = (0..n).map(|i| i * 2).collect();
+            for (i, &key) in items.iter().enumerate() {
+                assert_eq!(find(&items, key), Some(i));
+                assert_eq!(find(&items, key + 1), None);
+            }
+            assert_eq!(find(&items, -1), None);
+        }
+    }
+
+    #[test]
+    fn options_match_whole_keys_only() {
+        let kinds = b"none=No pattern|grid=Grid|grid-offset=Offset grid|sand=Sand";
+        assert!(option_listed(kinds, b"none"));
+        assert!(option_listed(kinds, b"grid"));
+        assert!(option_listed(kinds, b"grid-offset"));
+        assert!(option_listed(kinds, b"sand"));
+        assert!(!option_listed(kinds, b"grid-"));
+        assert!(!option_listed(kinds, b"Grid"));
+        assert!(!option_listed(kinds, b"offset"));
+        assert!(!option_listed(kinds, b""));
+        assert!(!option_listed(b"", b"none"));
+        let bare = b"material|finish|ceiling|floor";
+        assert!(option_listed(bare, b"material"));
+        assert!(option_listed(bare, b"floor"));
+        assert!(!option_listed(bare, b"finis"));
+        assert!(!option_listed(bare, b"floors"));
+        // The original compared text across a separator.
+        assert!(option_listed(bare, b"finish|ceiling"));
+    }
+
+    #[test]
+    fn usage_keys_match_the_paint_table() {
+        assert_eq!(usage_key(b"wall-1", b"left@room-2"), b"wall-1:left@room-2");
+        assert_eq!(usage_key(b"ground", b""), b"ground");
+        assert_eq!(room_key(0x12ab, 3), b"#room:00000000000012AB:3");
+        assert_eq!(room_key(usize::MAX, -1), b"#room:FFFFFFFFFFFFFFFF:-1");
+        assert_eq!(fixed_text(&[102, 108, 0, 120]), b"fl");
+        assert_eq!(fixed_text(&[102, 108]), b"fl");
+    }
+
+    #[test]
+    fn each_surface_counts_once() {
+        let mut uses: Vec<MaterialUse> = ["w2:left", "w1", "w2:left", "ground", "w1:right", "w1"]
+            .iter()
+            .enumerate()
+            .map(|(i, key)| MaterialUse {
+                key: key.as_bytes().to_vec(),
+                definition: wall(i + 1),
+            })
+            .collect();
+        let first = distinct_uses(&mut uses);
+        let keys: Vec<&[u8]> = first.iter().map(|&i| uses[i].key.as_slice()).collect();
+        let expected: [&[u8]; 4] = [b"ground", b"w1", b"w1:right", b"w2:left"];
+        assert_eq!(keys, expected);
+        assert_eq!(uses.len(), 6);
+        assert!(uses.windows(2).all(|pair| pair[0].key <= pair[1].key));
+        for key in expected {
+            assert!(surface_listed(&uses, key));
+        }
+        assert!(!surface_listed(&uses, b"w1:left"));
+        assert!(!surface_listed(&uses, b"w"));
+        assert!(!surface_listed(&[], b"w1"));
+        assert!(distinct_uses(&mut []).is_empty());
+    }
+
+    #[test]
+    fn wall_faces_find_their_rooms() {
+        let edges = [
+            stretch((0., 0.), (10., 0.), 1, 4, -1),
+            stretch((10., 0.), (20., 0.), 1, 7, -1),
+            stretch((0., 5.), (10., 5.), 2, 4, 4),
+        ];
+        assert_eq!(nearest_room(&edges, wall(1), true, v(2., 1.)), 4);
+        assert_eq!(nearest_room(&edges, wall(1), true, v(18., 1.)), 7);
+        assert_eq!(nearest_room(&edges, wall(1), false, v(18., 1.)), -1);
+        // The first of two equally near stretches wins.
+        assert_eq!(nearest_room(&edges, wall(1), true, v(10., 3.)), 4);
+        assert_eq!(nearest_room(&edges, wall(3), true, v(2., 1.)), -1);
+        assert_eq!(nearest_room(&[], wall(1), true, v(2., 1.)), -1);
+        assert!(several_rooms(&edges, wall(1), true));
+        assert!(!several_rooms(&edges, wall(1), false));
+        assert!(!several_rooms(&edges, wall(2), true));
+        assert!(!several_rooms(&edges, wall(3), true));
+        // SAFETY: a missing floor is never read.
+        assert!(unsafe { wall_edges(null_mut()) }.is_empty());
+    }
+
+    #[test]
+    fn lamp_shades_keep_a_map_for_each_brightness() {
+        let map = |def: usize, glow: f64| MaterialMap {
+            def: wall(def),
+            glow,
+            ..Default::default()
+        };
+        let maps = [map(1, 0.0), map(2, 0.9), map(2, 0.45)];
+        assert_eq!(prepared_map(&maps, wall(1), None), Some(0));
+        assert_eq!(prepared_map(&maps, wall(2), None), Some(1));
+        assert_eq!(prepared_map(&maps, wall(2), Some(0.45)), Some(2));
+        assert_eq!(prepared_map(&maps, wall(2), Some(0.2)), None);
+        assert_eq!(prepared_map(&maps, wall(3), None), None);
+        assert_eq!(prepared_map(&[], wall(1), None), None);
+    }
+
+    #[test]
+    fn plan_searches_read_the_whole_tree() {
+        let src = br#"{
+            "textures":[{"id":"t1","dataUrl":"12345"},{"id":"t2"},{"id":"t3","dataUrl":"123"}],
+            "cadShapes":[{"imageId":"t1"}],
+            "cadBlockDefs":[{"shapes":[{"id":"s"},{"imageId":"t3"}]}],
+            "customMaterials":[{"id":"oak"}],
+            "defaults":{"door":{"finish":"oak","parts":["pine",{"trim":"walnut"}]}},
+            "walls":[{"id":"w","material":"brick"}]
+        }"#;
+        // SAFETY: all views borrow this private tree until the explicit drop.
+        unsafe {
+            let p = parse(src.as_ptr().cast_mut().cast(), src.len());
+            let plan = PlanRef::from_raw(p);
+            assert_eq!(texture_bytes(plan), 8);
+            assert_eq!(texture_bytes(plan.field(c"walls")), 0);
+            assert!(drawing_uses(plan, c"t1"));
+            assert!(!drawing_uses(plan, c"t2"));
+            assert!(drawing_uses(plan, c"t3"));
+            let ids = [c"brick", c"oak", c"pine", c"teak", c"walnut"];
+            let mut linked = [false; 5];
+            direct_uses(plan.field(c"defaults"), &ids, &mut linked);
+            assert_eq!(linked, [false, true, true, false, true]);
+            direct_uses(plan.field(c"walls"), &ids, &mut linked);
+            assert_eq!(linked, [true, true, true, false, true]);
+            drop(p);
+        }
+    }
 }

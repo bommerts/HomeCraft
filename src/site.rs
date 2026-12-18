@@ -2727,77 +2727,50 @@ struct GateSpan {
     pub lo: f64,
     pub hi: f64,
 }
-unsafe extern "C" fn gate_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = (*(a as *mut GateSpan)).lo;
-    let y: f64 = (*(b as *mut GateSpan)).lo;
-    return (((x > y) as i32) - ((x < y) as i32));
+fn longest_gate_run(pts: PlanRef<'_>, closed: bool, gates: PlanRef<'_>) -> GateSpan {
+    let mut best = GateSpan::default();
+    if gates.count() >= FENCE_GATE_LIMIT {
+        return best;
+    }
+    let mut used: Vec<_> = gates
+        .children()
+        .map(|g| {
+            let s = g.num(c"s");
+            let half = 0.5 * g.num(c"width");
+            GateSpan {
+                lo: s - half,
+                hi: s + half,
+            }
+        })
+        .collect();
+    crt_sort(&mut used, |a, b| compare_measure(a.lo, b.lo));
+    let n = pts.count();
+    let mut index = 0;
+    let mut start = 0.;
+    for i in 1..n + i32::from(closed && n >= 3) {
+        let end = start + dist(pts.at(i - 1).xy(), pts.at(i % n).xy());
+        while index < used.len() && used[index].hi <= start {
+            index += 1;
+        }
+        let mut lo = start;
+        for gate in used[index..].iter().take_while(|g| g.lo < end) {
+            if gate.lo - lo > best.hi - best.lo {
+                best = GateSpan { lo, hi: gate.lo };
+            }
+            lo = lo.max(gate.hi);
+        }
+        if end - lo > best.hi - best.lo {
+            best = GateSpan { lo, hi: end };
+        }
+        start = end;
+    }
+    best
 }
 
 // Search the open parts of each straight run. A gate cannot occupy a corner.
 
 unsafe fn free_run(pts: *mut Json, closed: bool, gates: *mut Json) -> GateSpan {
-    let mut used: [GateSpan; 250] = [GateSpan::default(); 250];
-    let mut best: GateSpan = GateSpan::default();
-    if count(gates) >= FENCE_GATE_LIMIT {
-        return best;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(gates) {
-            {
-                let g: *mut Json = at(gates, i);
-                let s: f64 = num(g, c"s".as_ptr().cast_mut());
-                let half: f64 = 0.5f64 * num(g, c"width".as_ptr().cast_mut());
-                used[i as usize] = GateSpan {
-                    lo: s - half,
-                    hi: s + half,
-                };
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        (&raw mut used as *mut GateSpan) as *mut c_void,
-        count(gates) as usize,
-        size_of::<GateSpan>(),
-        gate_order as *mut c_void,
-    );
-    let n: i32 = count(pts);
-    let mut k: i32 = 0;
-    let mut start: f64 = 0.0f64;
-    {
-        let mut i: i32 = 1;
-        while (i < n + (((closed as i32) != 0 && n >= 3) as i32)) {
-            {
-                let end: f64 = start + dist(xy(at(pts, i - 1)), xy(at(pts, i % n)));
-                while (k < count(gates) && used[k as usize].hi <= start) {
-                    k += 1;
-                }
-                let mut lo: f64 = start;
-                {
-                    let mut j: i32 = k;
-                    while (j < count(gates) && used[j as usize].lo < end) {
-                        {
-                            if used[j as usize].lo - lo > best.hi - best.lo {
-                                best = GateSpan {
-                                    lo: lo,
-                                    hi: used[j as usize].lo,
-                                };
-                            }
-                            lo = fmax(lo, used[j as usize].hi);
-                        }
-                        j += 1;
-                    }
-                }
-                if end - lo > best.hi - best.lo {
-                    best = GateSpan { lo: lo, hi: end };
-                }
-                start = end;
-            }
-            i += 1;
-        }
-    }
-    return best;
+    longest_gate_run(PlanRef::from_raw(pts), closed, PlanRef::from_raw(gates))
 }
 
 unsafe fn next_gate(span: GateSpan) -> *mut Json {

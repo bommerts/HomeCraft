@@ -1,24 +1,90 @@
 use crate::*;
-unsafe extern "C" fn stop_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = (*(a as *mut FencePost)).s;
-    let y: f64 = (*(b as *mut FencePost)).s;
-    return (((x > y) as i32) - ((x < y) as i32));
-}
 
 fn gate_here(gates: PlanRef<'_>, s: f64, tol: f64) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < gates.count() {
-            {
-                let gate: PlanRef<'_> = gates.at(i);
-                if fabs(gate.num(c"s") - s) < gate.num(c"width") * 0.5f64 - tol {
-                    return true;
-                }
+    gates
+        .children()
+        .any(|gate| (gate.num(c"s") - s).abs() < gate.num(c"width") * 0.5 - tol)
+}
+
+fn fence_posts(
+    pts: PlanRef<'_>,
+    closed: bool,
+    gates: PlanRef<'_>,
+    len: f64,
+    spacing: f64,
+) -> Option<Vec<FencePost>> {
+    let count = pts.count() as usize;
+    let budget = (len / spacing).ceil() + count as f64 + gates.count() as f64 * 2. + 3.;
+    if !budget.is_finite() || budget > 8192. {
+        return None;
+    }
+    let point = |i: usize| pts.at(i as i32).xy();
+    let mut stops = Vec::with_capacity(budget as usize);
+    let mut s = 0.;
+    for i in 1..count + usize::from(closed) {
+        let d = dist(point(i - 1), point(i % count));
+        let pieces = (d / spacing - 1e-6).ceil().max(1.0) as usize;
+        if pieces > 8192 - stops.len() {
+            return None;
+        }
+        for j in 0..pieces {
+            stops.push(FencePost {
+                s: s + d * j as f64 / pieces as f64,
+                end: j == 0,
+                ..Default::default()
+            });
+        }
+        s += d;
+    }
+    stops.push(FencePost {
+        s: len,
+        end: true,
+        ..Default::default()
+    });
+    for gate in gates.children() {
+        let half = gate.num(c"width") * 0.5;
+        for q in [gate.num(c"s") - half, gate.num(c"s") + half] {
+            if (0.0..=len).contains(&q) {
+                stops.push(FencePost {
+                    s: q,
+                    end: true,
+                    ..Default::default()
+                });
             }
-            i += 1;
         }
     }
-    return false;
+    crt_sort(&mut stops, |a, b| compare_measure(a.s, b.s));
+    stops.retain(|a| !gate_here(gates, a.s, 0.5));
+    stops.dedup_by(|next, prev| {
+        if next.s - prev.s < 0.5 {
+            prev.end |= next.end;
+            true
+        } else {
+            false
+        }
+    });
+    let mut used = 0;
+    for i in 0..stops.len() {
+        let mut a = stops[i];
+        if !a.end
+            && ((i > 0 && stops[i - 1].end && a.s - stops[i - 1].s < 12.)
+                || (i + 1 < stops.len() && stops[i + 1].end && stops[i + 1].s - a.s < 12.))
+        {
+            continue;
+        }
+        if closed && i + 1 == stops.len() && a.s >= len - 0.5 && stops[0].s < 0.5 {
+            continue;
+        }
+        (a.p, a.dir) = crate::terrain::path_at(count, closed, a.s, point);
+        stops[used] = a;
+        used += 1;
+    }
+    stops.truncate(used);
+    for i in 0..stops.len() {
+        let next = stops.get(i + 1).map_or(len, |p| p.s);
+        stops[i].gate = gate_here(gates, (stops[i].s + next) * 0.5, 0.);
+    }
+    Some(stops)
 }
 
 #[no_mangle]
@@ -29,192 +95,31 @@ pub unsafe extern "C" fn free_fence(f: *mut FenceLayout) {
 
 #[no_mangle]
 pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let gates: *mut Json = get(o, c"gates".as_ptr().cast_mut());
-    let closed: bool = (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0 && count(pts) > 2;
-    let len: f64 = site_path_length(pts, closed);
-    let spacing: f64 = fmax(
-        12.0f64,
-        number(o, c"postSpacing".as_ptr().cast_mut(), 96.0f64),
-    );
-    let mut f: FenceLayout = FenceLayout {
-        length: len,
-        closed: closed,
+    let o = PlanRef::from_raw(o);
+    let pts = o.field(c"pts");
+    let closed = o.flag(c"closed") && pts.count() > 2;
+    let length =
+        crate::terrain::path_length(pts.count() as usize, closed, |i| pts.at(i as i32).xy());
+    let mut layout = FenceLayout {
+        length,
+        closed,
         ..Default::default()
     };
-    if len < 1.0f64 || count(pts) < 2 {
-        return f;
+    if length < 1. || pts.count() < 2 {
+        return layout;
     }
-    let budget: f64 =
-        ceil(len / spacing) + (count(pts) as f64) + (count(gates) as f64) * 2.0f64 + 3.0f64;
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, budget as f64) <= 0) || budget > 8192.0f64) {
-        f.limited = true;
-        return f;
-    }
-    let stops: *mut FencePost = (resize(
-        null_mut::<c_void>(),
-        ((budget as usize) * size_of::<FencePost>()),
-    ) as *mut FencePost);
-    let mut n: i32 = 0;
-    let mut s: f64 = 0.0f64;
-    {
-        let mut i: i32 = 1;
-        while (i < count(pts) + (if (closed as i32) != 0 { 1 } else { 0 })) {
-            {
-                let d: f64 = dist(xy(at(pts, i - 1)), xy(at(pts, i % count(pts))));
-                let pieces: i32 = fmax(1.0f64, ceil(d / spacing - 1e-06f64)) as i32;
-                {
-                    let mut j: i32 = 0;
-                    while j < pieces {
-                        (*stops.offset({
-                            let old = n;
-                            n += 1;
-                            old
-                        } as isize)) = FencePost {
-                            s: s + (d * (j as f64)) / (pieces as f64),
-                            end: j == 0,
-                            ..Default::default()
-                        };
-                        j += 1;
-                    }
-                }
-                s += d;
-            }
-            i += 1;
-        }
-    }
-    (*stops.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = FencePost {
-        s: len,
-        end: true,
-        ..Default::default()
+    let spacing = o.number(c"postSpacing", 96.).max(12.);
+    let Some(posts) = fence_posts(pts, closed, o.field(c"gates"), length, spacing) else {
+        layout.limited = true;
+        return layout;
     };
-    {
-        let mut i: i32 = 0;
-        while i < count(gates) {
-            {
-                let gate: *mut Json = at(gates, i);
-                {
-                    let mut k: i32 = -1i32;
-                    while k <= 1 {
-                        {
-                            let q: f64 = num(gate, c"s".as_ptr().cast_mut())
-                                + (k as f64) * num(gate, c"width".as_ptr().cast_mut()) * 0.5f64;
-                            if q >= 0.0f64 && q <= len {
-                                (*stops.offset({
-                                    let old = n;
-                                    n += 1;
-                                    old
-                                } as isize)) = FencePost {
-                                    s: q,
-                                    end: true,
-                                    ..Default::default()
-                                };
-                            }
-                        }
-                        k += 2;
-                    }
-                }
-            }
-            i += 1;
-        }
+    if !posts.is_empty() {
+        // SAFETY: free_fence releases this exact-sized native copy.
+        layout.post = resize(null_mut(), posts.len() * size_of::<FencePost>()).cast();
+        std::ptr::copy_nonoverlapping(posts.as_ptr(), layout.post, posts.len());
+        layout.n = posts.len() as i32;
     }
-    qsort(
-        stops as *mut c_void,
-        n as usize,
-        size_of::<FencePost>(),
-        stop_order as *mut c_void,
-    );
-    let mut m: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < n {
-            {
-                let a: FencePost = *stops.offset(i as isize);
-                if gate_here(PlanRef::from_raw(gates), a.s, 0.5f64) {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                if (m != 0 && a.s - (*stops.offset((m - 1) as isize)).s < 0.5f64) {
-                    {
-                        let place = &raw mut (*stops.offset((m - 1) as isize)).end;
-                        *place = ((*place as i32) | (a.end as i32)) != 0;
-                        *place
-                    };
-                } else {
-                    (*stops.offset({
-                        let old = m;
-                        m += 1;
-                        old
-                    } as isize)) = a;
-                }
-            }
-            i += 1;
-        }
-    }
-    f.post = stops;
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < m {
-            {
-                let mut a: FencePost = *stops.offset(i as isize);
-                if (!a.end
-                    && ((i > 0
-                        && ((*stops.offset((i - 1) as isize)).end as i32) != 0
-                        && a.s - (*stops.offset((i - 1) as isize)).s < 12.0f64)
-                        || (i + 1 < m
-                            && ((*stops.offset((i + 1) as isize)).end as i32) != 0
-                            && (*stops.offset((i + 1) as isize)).s - a.s < 12.0f64)))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                if ((closed as i32) != 0
-                    && i == m - 1
-                    && a.s >= len - 0.5f64
-                    && (*stops.offset(0isize)).s < 0.5f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                a.p = site_path_at(pts, closed, a.s, &raw mut a.dir);
-                (*stops.offset({
-                    let old = f.n;
-                    f.n += 1;
-                    old
-                } as isize)) = a;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < f.n {
-            {
-                let next: f64 = (if i + 1 < f.n {
-                    (*stops.offset((i + 1) as isize)).s
-                } else {
-                    len
-                });
-                (*stops.offset(i as isize)).gate = gate_here(
-                    PlanRef::from_raw(gates),
-                    ((*stops.offset(i as isize)).s + next) * 0.5f64,
-                    0.0f64,
-                );
-            }
-            i += 1;
-        }
-    }
-    return f;
+    layout
 }
 
 fn xyz0(p: V, z: f64) -> V3 {
@@ -1271,6 +1176,30 @@ pub unsafe extern "C" fn landscape_model(s: *mut Scene) {
                 }
             }
             j += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+    #[test]
+    fn gate_displaces_regular_posts_and_preserves_length() {
+        let data = br#"{"pts":[{"x":0,"y":0},{"x":192,"y":0}],"gates":[{"s":96,"width":36}]}"#;
+        // SAFETY: this private tree and layout remain live through the checks.
+        unsafe {
+            let plan = parse(data.as_ptr().cast_mut().cast(), data.len());
+            let mut layout = fence_layout(plan);
+            assert_eq!(layout.length, 192.);
+            assert_eq!(layout.n, 4);
+            let posts = std::slice::from_raw_parts(layout.post, 4);
+            assert_eq!(
+                posts.iter().map(|p| p.s).collect::<Vec<_>>(),
+                [0., 78., 114., 192.]
+            );
+            assert!(posts[1].gate && !posts[2].gate);
+            free_fence(&mut layout);
+            crate::drop(plan);
         }
     }
 }
