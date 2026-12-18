@@ -30,9 +30,15 @@ pub unsafe extern "C" fn save_bounded_json(path: *mut u16, data: *mut Json, limi
 
 #[no_mangle]
 pub unsafe extern "C" fn catalog_save() -> bool {
+    unsafe { save_catalog_tree(app().catalog.get()) }
+}
+
+/// # Safety
+/// On the editor thread, lend the complete catalog until saving finishes.
+pub(crate) unsafe fn save_catalog_tree(catalog: *mut Json) -> bool {
     return save_bounded_json(
         app().catalog_path.as_ptr().cast::<u16>(),
-        app().catalog.get(),
+        catalog,
         (16u32 * 1024u32 * 1024u32) as usize,
     );
 }

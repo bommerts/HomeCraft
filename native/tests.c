@@ -16755,6 +16755,16 @@ static int finish_group(HWND h) {
     CHECK(GetDlgItem(h, 30) && ListView_GetItemCount(list) >= 5);
     SetDlgItemTextW(h, 10, L"batch finish");
     CHECK(ListView_GetItemCount(list) == 2);
+    /* A column sort must move the selected row, not reassign the selection. */
+    NMLISTVIEW sort = {.hdr = {list, 12, LVN_COLUMNCLICK}, .iSubItem = 0};
+    wchar_t first[80];
+    ListView_GetItemText(list, 0, 0, first, COUNT(first));
+    CHECK(!wcscmp(first, L"Batch Finish A"));
+    SendMessageW(h, WM_NOTIFY, 12, (LPARAM)&sort);
+    ListView_GetItemText(list, 0, 0, first, COUNT(first));
+    CHECK(!wcscmp(first, L"Batch Finish B") && ListView_GetNextItem(list, -1, LVNI_SELECTED) == 1);
+    SendMessageW(h, WM_NOTIFY, 12, (LPARAM)&sort);
+    CHECK(ListView_GetNextItem(list, -1, LVNI_SELECTED) == 0);
     ListView_SetItemState(list, -1, LVIS_SELECTED, LVIS_SELECTED);
     CHECK(IsWindowEnabled(GetDlgItem(h, 19)) && !IsWindowEnabled(GetDlgItem(h, 17)));
     SendMessageW(h, WM_COMMAND, 19, 0);

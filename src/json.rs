@@ -619,6 +619,26 @@ impl<'a> PlanEdit<'a> {
         }
     }
 
+    /// Keep the existing prefix of an array and append only new rows
+    /// from a private draft. An empty source leaves a missing array missing.
+    pub(crate) fn extend_missing(&mut self, name: &CStr, source: PlanRef<'_>) {
+        let first = self.view().field(name).count();
+        if first >= source.count() {
+            return;
+        }
+        self.default_array(name);
+        let dest = self.field(name);
+        for row in source.children().skip(first as usize) {
+            if let Some(item) = row.duplicate() {
+                // SAFETY: the editable list owns each new independent node.
+                // push also releases the value if the list is unavailable.
+                unsafe {
+                    push(dest.root, item.into_raw());
+                }
+            }
+        }
+    }
+
     pub(crate) fn append_object(&mut self) -> PlanEdit<'_> {
         // SAFETY: push takes ownership. The returned child borrows the list.
         unsafe { PlanEdit::from_raw(push(self.root, node(OBJECT))) }

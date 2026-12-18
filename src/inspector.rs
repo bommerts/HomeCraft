@@ -3110,6 +3110,14 @@ impl MaterialPane {
         Some(Self(s))
     }
 
+    pub(crate) fn display(&self, material: PlanRef<'_>, image: PlanRef<'_>) {
+        Self::show(&self.0, material, image);
+    }
+
+    pub(crate) fn dispatch(&self, h: *mut c_void, wp: u64) -> bool {
+        Self::command(&self.0, h, wp)
+    }
+
     fn show(s: &InspectorState, material: PlanRef<'_>, image: PlanRef<'_>) {
         if s.closed.get() {
             return;

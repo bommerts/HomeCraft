@@ -1,6 +1,6 @@
 use crate::*;
 use std::cmp::Ordering;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 /// Whether `key` names an entry of a `key=Label|key|...` option list.
 fn option_listed(options: &[u8], key: &[u8]) -> bool {
     if key.is_empty() {
@@ -2396,13 +2396,12 @@ pub(crate) fn texture_settings(work: PlanRef<'_>) -> Vec<Setting> {
     fields
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct FinishEdit {
+#[derive(Default)]
+struct FinishEdit<'a> {
     pub work: *mut Json,
     pub textures: *mut Json,
     pub data: *mut Json,
-    pub catalog: *mut *mut Json,
+    pub catalog: Option<&'a mut Option<json::Owned>>,
     pub saved: bool,
 }
 unsafe fn pending_picture(work: *mut Json) -> *mut Json {
@@ -2497,7 +2496,7 @@ unsafe fn texture_name(image0: *mut Json) {
     );
 }
 
-unsafe fn browse_finish(ctx: *mut FinishEdit) -> bool {
+unsafe fn browse_finish(ctx: &mut FinishEdit<'_>) -> bool {
     let path: *mut u16 = select_path(false, wide_ptr!("png"), picture_filter());
     if path.is_null() {
         return false;
@@ -2641,7 +2640,9 @@ unsafe fn clean_finish_draft(work: *mut Json) {
 }
 
 unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let e: *mut FinishEdit = context as *mut FinishEdit;
+    // SAFETY: the synchronous inspector prevents recursive edit
+    // callbacks, and this context is private to edit_finish.
+    let e = unsafe { &mut *context.cast::<FinishEdit<'_>>() };
     if flag(changes, c"_browse".as_ptr().cast_mut()) {
         if browse_finish(e) {
             SetDlgItemTextW(
@@ -2652,37 +2653,36 @@ unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, context: 
         }
     } else if flag(changes, c"_library".as_ptr().cast_mut()) {
         let photo: *mut Json = pending_picture((*e).work);
-        let draft: *mut Json = copy((*e).work);
-        clean_finish_draft(draft);
-        let mut next: *mut Json = copy(if !(*e).catalog.is_null() && !(*(*e).catalog).is_null() {
-            (*(*e).catalog)
-        } else {
-            app().catalog.get()
-        });
-        let before: i32 = count(get(next, c"customMaterials".as_ptr().cast_mut()));
-        let folder: *mut i8 = if (*text(draft, c"category".as_ptr().cast_mut()) as i32) != 0 {
-            text(draft, c"category".as_ptr().cast_mut())
-        } else {
-            c"My materials".as_ptr().cast_mut()
+        let Some(mut draft) = PlanRef::from_raw(e.work).duplicate() else {
+            return;
         };
-        let mut ok: bool = take_finish(next, (*e).data, draft, folder, photo);
-        drop(draft);
-        let added: bool = count(get(next, c"customMaterials".as_ptr().cast_mut())) != before;
-        if (ok as i32) != 0 && (added as i32) != 0 {
-            if !(*e).catalog.is_null() {
-                drop(*(*e).catalog);
-                (*(*e).catalog) = next;
+        clean_finish_draft(draft.as_mut_ptr());
+        let Some(mut next) = catalog_copy(e.catalog.as_deref().and_then(Option::as_ref)) else {
+            return;
+        };
+        let before = next.view().field(c"customMaterials").count();
+        let category = draft.view().text(c"category");
+        let folder = if category.is_empty() {
+            c"My materials"
+        } else {
+            category
+        };
+        let mut ok = take_finish(
+            next.as_mut_ptr(),
+            e.data,
+            draft.as_ptr().cast_mut(),
+            folder.as_ptr().cast_mut(),
+            photo,
+        );
+        let added = next.view().field(c"customMaterials").count() != before;
+        if ok && added {
+            if let Some(staged) = e.catalog.as_deref_mut() {
+                *staged = Some(next);
             } else {
                 ok = commit_catalog(next);
-                if ok {
-                    (*e).saved = true;
-                }
-            }
-            if ok {
-                next = null_mut::<Json>();
+                e.saved |= ok;
             }
         }
-        drop(next);
         SetDlgItemTextW(
             h,
             13,
@@ -2692,7 +2692,7 @@ unsafe extern "C" fn finish_action(h: *mut c_void, changes: *mut Json, context: 
                 (if !added {
                     wide_ptr!("This material is already in your User Catalog.")
                 } else {
-                    (if !(*e).catalog.is_null() {
+                    (if e.catalog.is_some() {
                         wide_ptr!("Click OK in Plan Materials to keep this catalog entry.")
                     } else {
                         wide_ptr!("Added to the User Catalog.")
@@ -2709,10 +2709,16 @@ unsafe fn edit_finish(
     data: *mut Json,
     user: bool,
     importing: bool,
-    catalog: *mut *mut Json,
+    catalog: Option<&mut Option<json::Owned>>,
 ) -> bool {
-    let textures: *mut Json = texture_options(draft);
-    let work: *mut Json = copy(draft);
+    let Some(mut options) = json::Owned::take_root(texture_options(draft)) else {
+        return false;
+    };
+    let Some(mut working) = PlanRef::from_raw(draft).duplicate() else {
+        return false;
+    };
+    let textures = options.as_mut_ptr();
+    let work = working.as_mut_ptr();
     let edit: *mut Json = put(work, c"_edit".as_ptr().cast_mut(), node(OBJECT));
     setbool(
         edit,
@@ -2747,9 +2753,7 @@ unsafe fn edit_finish(
         catalog: catalog,
         ..Default::default()
     };
-    if (importing as i32) != 0 && !browse_finish(&raw mut context) {
-        drop(work);
-        drop(textures);
+    if importing && !browse_finish(&mut context) {
         return false;
     }
     let mut f: [Setting; 39] = [Setting { page: wide_ptr!("General"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"category".as_ptr().cast_mut(), label: wide_ptr!("Category"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"color".as_ptr().cast_mut(), label: wide_ptr!("Main color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"accent".as_ptr().cast_mut(), label: wide_ptr!("Accent or joint color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"_edit.blend".as_ptr().cast_mut(), label: wide_ptr!("Blend with texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"tint".as_ptr().cast_mut(), label: wide_ptr!("Texture tint"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#ffffff".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"materialClass".as_ptr().cast_mut(), label: wide_ptr!("Material class"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"general=General Material|matte=Matte|plastic=Plastic|polished=Polished|mirror=Mirror|metal=Shiny Metal|translucent=Translucent|transparent=Transparent|water=Water".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"doubleSided".as_ptr().cast_mut(), label: wide_ptr!("Show both sides"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"texture".as_ptr().cast_mut(), label: wide_ptr!("Texture"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: textures }, Setting { page: wide_ptr!("Texture"), path: c"_edit.width".as_ptr().cast_mut(), label: wide_ptr!("Repeat width"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.height".as_ptr().cast_mut(), label: wide_ptr!("Repeat height"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.retain".as_ptr().cast_mut(), label: wide_ptr!("Retain aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"patternSync".as_ptr().cast_mut(), label: wide_ptr!("Sync pattern and texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"angle".as_ptr().cast_mut(), label: wide_ptr!("Angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"bump".as_ptr().cast_mut(), label: wide_ptr!("Relief"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 10.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"roughness".as_ptr().cast_mut(), label: wide_ptr!("Roughness"), type_: REAL_VALUE, initial: 0.8f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"metalness".as_ptr().cast_mut(), label: wide_ptr!("Metallic"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"opacity".as_ptr().cast_mut(), label: wide_ptr!("Opacity"), type_: REAL_VALUE, initial: 1.0f64, min: 0.02f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"transmission".as_ptr().cast_mut(), label: wide_ptr!("Light transmission"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"emissive".as_ptr().cast_mut(), label: wide_ptr!("Emitted light color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"glow".as_ptr().cast_mut(), label: wide_ptr!("Glow"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.automatic".as_ptr().cast_mut(), label: wide_ptr!("Follow texture layout"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.type".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=No pattern|lines=Parallel lines|crosshatch=Crosshatch|grid=Grid|grid-offset=Offset grid|grid-step=Step grid|brick=Brick|tile=Tile|shingles=Shingles|siding=Siding|herringbone=Herringbone|stone=Stone|concrete=Concrete|sand=Sand".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 12.0f64, min: 0.05f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 12.0f64, min: 0.05f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.retainPattern".as_ptr().cast_mut(), label: wide_ptr!("Retain aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.rowOffset".as_ptr().cast_mut(), label: wide_ptr!("Row offset (fraction)"), type_: REAL_VALUE, initial: 0.5f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.angle".as_ptr().cast_mut(), label: wide_ptr!("Angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.patternX".as_ptr().cast_mut(), label: wide_ptr!("Horizontal offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.patternY".as_ptr().cast_mut(), label: wide_ptr!("Vertical offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.lineColor".as_ptr().cast_mut(), label: wide_ptr!("Line color"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#000000".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: REAL_VALUE, initial: 1.0f64, min: 0.25f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.shading".as_ptr().cast_mut(), label: wide_ptr!("Shading (%)"), type_: REAL_VALUE, initial: 50.0f64, min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"patternSync".as_ptr().cast_mut(), label: wide_ptr!("Sync pattern and texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_browse".as_ptr().cast_mut(), label: wide_ptr!("Texture image"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Browse...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_edit.useImage".as_ptr().cast_mut(), label: wide_ptr!("Restore image color"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_library".as_ptr().cast_mut(), label: wide_ptr!("User Catalog"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Add to Library".as_ptr().cast_mut(), ..Default::default() }];
@@ -2787,25 +2791,18 @@ unsafe fn edit_finish(
     }
     if ok {
         clean_finish_draft(work);
-        let prev: Json = *draft;
-        (*draft) = *work;
-        (*work) = prev;
+        // SAFETY: two live, independently owned roots. The local owner
+        // releases the previous contents when this function returns.
+        unsafe {
+            std::ptr::swap(draft, work);
+        }
     }
-    drop(work);
-    drop(textures);
     return ok;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn define_material(draft: *mut Json) -> bool {
-    return edit_finish(
-        null_mut::<c_void>(),
-        draft,
-        plan(),
-        false,
-        false,
-        null_mut::<*mut Json>(),
-    );
+    return edit_finish(null_mut::<c_void>(), draft, plan(), false, false, None);
 }
 
 /// The text of a fixed buffer. One without a terminator ends at its size.
@@ -3246,14 +3243,7 @@ unsafe fn import_definition() {
         c"category".as_ptr().cast_mut(),
         c"Imported".as_ptr().cast_mut(),
     );
-    if edit_finish(
-        null_mut::<c_void>(),
-        m,
-        plan(),
-        false,
-        true,
-        null_mut::<*mut Json>(),
-    ) {
+    if edit_finish(null_mut::<c_void>(), m, plan(), false, true, None) {
         let result: *mut Json = save_material(plan(), m);
         if !result.is_null() {
             paint_activate(result);
@@ -3334,148 +3324,226 @@ pub unsafe extern "C" fn material_command(cmd: i32) -> bool {
     return true;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct FinishManager {
-    pub data: *mut Json,
-    pub catalog: *mut Json,
-    pub rows: *mut Json,
-    pub paint: *mut Json,
-    pub layout: DialogLayout,
-    pub pane: *mut MaterialPane,
-    pub user: bool,
-    pub updating: bool,
-    pub dirty: bool,
-    pub descending: bool,
-    pub sort: i32,
-}
-unsafe fn managed_finish(e: *mut FinishManager, name: *mut i8) -> *mut Json {
-    return if ((*e).user as i32) != 0 {
-        find_id(get((*e).data, c"customMaterials".as_ptr().cast_mut()), name)
-    } else {
-        material_def(scene_library(), (*e).data, name)
-    };
+    data: json::Owned,
+    catalog: Option<json::Owned>,
+    rows: Vec<FinishRow>,
+    paint: Option<CString>,
+    layout: DialogLayout,
+    pane: Option<MaterialPane>,
+    user: bool,
+    dirty: bool,
+    descending: bool,
+    sort: i32,
 }
 
-unsafe fn finish_origin(e: *mut FinishManager, row: *mut Json) -> *mut i8 {
-    return if ((*e).user as i32) != 0 {
-        c"User Catalog".as_ptr().cast_mut()
-    } else {
-        (if (flag(row, c"custom".as_ptr().cast_mut()) as i32) != 0 {
-            (if !get(
-                get(scene_library().data, c"materials".as_ptr().cast_mut()),
-                id(row),
-            )
-            .is_null()
-            {
-                c"Edited library".as_ptr().cast_mut()
-            } else {
-                c"Plan".as_ptr().cast_mut()
-            })
-        } else {
-            c"Library".as_ptr().cast_mut()
+impl FinishManager {
+    fn new(data: PlanRef<'_>, user: bool) -> Option<Self> {
+        Some(Self {
+            data: data.duplicate()?,
+            catalog: None,
+            rows: Vec::new(),
+            paint: None,
+            layout: DialogLayout::default(),
+            pane: None,
+            user,
+            dirty: false,
+            descending: false,
+            sort: 0,
         })
-    };
+    }
 }
 
-unsafe fn row_item(list: *mut c_void, index: i32) -> *mut Json {
-    let mut item: tagLVITEMW = tagLVITEMW {
-        mask: 4u32,
-        iItem: index,
-        ..Default::default()
-    };
-    if (index < 0
-        || (SendMessageW(list, (4096 + 75) as u32, 0u64, &raw mut item as i64) as i32) == 0)
-    {
-        return null_mut::<Json>();
+/// Each row survives rebuilding the list and has no borrow into the
+/// working plan, catalog or active Windows control.
+struct FinishRow {
+    id: CString,
+    title: CString,
+    category: CString,
+    origin: &'static CStr,
+    uses: i32,
+    custom: bool,
+    limited: bool,
+    linked: bool,
+    active: bool,
+}
+
+impl FinishRow {
+    fn read(row: PlanRef<'_>, materials: PlanRef<'_>, user: bool) -> Self {
+        let custom = row.flag(c"custom");
+        let origin = if user {
+            c"User Catalog"
+        } else if !custom {
+            c"Library"
+        } else if materials.field(row.id()).is_null() {
+            c"Plan"
+        } else {
+            c"Edited library"
+        };
+        Self {
+            id: row.id().to_owned(),
+            title: row.text(c"label").to_owned(),
+            category: row.text(c"hint").to_owned(),
+            origin,
+            uses: row.num(c"uses") as i32,
+            custom,
+            limited: row.flag(c"limited"),
+            linked: row.flag(c"linked"),
+            active: in_use(row),
+        }
     }
-    return item.lParam as *mut Json;
+
+    fn removable(&self, user: bool) -> bool {
+        user || (self.custom && !self.active)
+    }
+
+    fn compare(&self, other: &Self, column: i32) -> Ordering {
+        match column {
+            1 => self.uses.cmp(&other.uses),
+            2 => name_order(self.origin, other.origin),
+            3 => name_order(&self.category, &other.category),
+            _ => Ordering::Equal,
+        }
+        .then_with(|| name_order(&self.title, &other.title))
+        .then_with(|| self.id.cmp(&other.id))
+    }
 }
 
 fn in_use(row: PlanRef<'_>) -> bool {
-    return row.num(c"uses") > 0.0f64
-        || (row.flag(c"assigned") as i32) != 0
-        || (row.flag(c"linked") as i32) != 0
-        || (row.flag(c"limited") as i32) != 0;
+    row.num(c"uses") > 0. || row.flag(c"assigned") || row.flag(c"linked") || row.flag(c"limited")
 }
 
-unsafe fn removable(e: *mut FinishManager, row: *mut Json) -> bool {
-    return !row.is_null()
-        && (((*e).user as i32) != 0
-            || ((flag(row, c"custom".as_ptr().cast_mut()) as i32) != 0
-                && !in_use(PlanRef::from_raw(row))));
-}
-
-unsafe fn material_search(name: *mut u16, words: *mut u16) -> bool {
-    let mut w: *mut u16 = words;
-    'cycle1: while (*w) != 0 {
-        {
-            let place = &raw mut w;
-            *place = (*place).offset(wcsspn(w, wide_ptr!(" \t")) as isize);
-            *place
-        };
-        let n: i32 = wcscspn(w, wide_ptr!(" \t")) as i32;
-        if n == 0 {
-            break 'cycle1;
+unsafe fn finish_rows(data: &mut json::Owned, user: bool) -> Vec<FinishRow> {
+    let source = if user {
+        let list = node(ARRAY);
+        let items = get(data.as_mut_ptr(), c"customMaterials".as_ptr().cast_mut());
+        for i in 0..count(items) {
+            material_entry(list, at(items, i));
         }
-        if (FindNLSStringEx(
-            null_mut::<u16>(),
-            (4194304 | 1) as u32,
-            name,
-            -1i32,
-            w,
-            n,
-            null_mut::<i32>(),
-            null_mut::<_nlsversioninfo>(),
-            null_mut::<c_void>(),
-            0i64,
-        ) < 0)
-        {
-            return false;
-        }
-        {
-            let place = &raw mut w;
-            *place = (*place).offset(n as isize);
-            *place
-        };
-    }
-    return true;
-}
-
-unsafe extern "C" fn sort_finishes(a: i64, b: i64, state: i64) -> i32 {
-    let e: *mut FinishManager = state as *mut FinishManager;
-    let x: *mut Json = a as *mut Json;
-    let y: *mut Json = b as *mut Json;
-    let mut c: i32 = if (*e).sort == 1 {
-        ((num(x, c"uses".as_ptr().cast_mut()) - num(y, c"uses".as_ptr().cast_mut())) as i32)
+        list
     } else {
-        (if (*e).sort == 2 {
-            _stricmp(finish_origin(e, x), finish_origin(e, y))
+        used_materials(data.as_mut_ptr())
+    };
+    // SAFETY: both producers return a fresh list owned by this read.
+    let Some(source) = (unsafe { json::Owned::take_root(source) }) else {
+        return Vec::new();
+    };
+    let library = PlanRef::from_raw(scene_library().data).field(c"materials");
+    source
+        .view()
+        .children()
+        .map(|r| FinishRow::read(r, library, user))
+        .collect()
+}
+
+unsafe fn managed_finish(data: &mut json::Owned, user: bool, name: &CStr) -> *mut Json {
+    if user {
+        find_id(
+            get(data.as_mut_ptr(), c"customMaterials".as_ptr().cast_mut()),
+            name.as_ptr().cast_mut(),
+        )
+    } else {
+        material_def(scene_library(), data.as_mut_ptr(), name.as_ptr().cast_mut())
+    }
+}
+
+// Windows preserves selection and focus when it sorts list items. Supply
+// only a numeric rank and a checked index, never a row or manager pointer.
+// Both parts fit in 31 bits because the native row count is an i32.
+fn finish_tags(rows: &[FinishRow], column: i32, descending: bool) -> Vec<i64> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by(|&i, &j| {
+        let result = rows[i].compare(&rows[j], column);
+        if descending {
+            result.reverse()
         } else {
-            (if (*e).sort == 3 {
-                _stricmp(
-                    text(x, c"hint".as_ptr().cast_mut()),
-                    text(y, c"hint".as_ptr().cast_mut()),
-                )
-            } else {
-                0
-            })
+            result
+        }
+    });
+    let mut tags = vec![0; rows.len()];
+    for (rank, index) in order.into_iter().enumerate() {
+        tags[index] = ((rank as i64) << 32) | (index as i64 + 1);
+    }
+    tags
+}
+
+fn finish_index(tag: i64, len: usize) -> Option<usize> {
+    let tag = u64::try_from(tag).ok()?;
+    let index = (tag as u32 as usize).checked_sub(1)?;
+    (index < len && (tag >> 32) < len as u64).then_some(index)
+}
+
+extern "system" fn sort_finishes(a: i64, b: i64, _context: i64) -> i32 {
+    a.cmp(&b) as i32
+}
+
+unsafe fn list_row_number(list: *mut c_void, index: i32, len: usize) -> Option<usize> {
+    let mut item = tagLVITEMW {
+        mask: 4,
+        iItem: index,
+        ..Default::default()
+    };
+    if index < 0 || unsafe { SendMessageW(list, 4096 + 75, 0, &raw mut item as i64) } == 0 {
+        return None;
+    }
+    finish_index(item.lParam, len)
+}
+
+unsafe fn row_item(rows: &[FinishRow], list: *mut c_void, index: i32) -> Option<&FinishRow> {
+    rows.get(unsafe { list_row_number(list, index, rows.len()) }?)
+}
+
+unsafe fn sort_finish_list(list: *mut c_void, tags: Option<&[i64]>) {
+    if let Some(tags) = tags {
+        let shown = SendMessageW(list, 4096 + 4, 0, 0) as i32;
+        for i in 0..shown {
+            let Some(index) = list_row_number(list, i, tags.len()) else {
+                continue;
+            };
+            let mut item = tagLVITEMW {
+                mask: 4,
+                iItem: i,
+                lParam: tags[index],
+                ..Default::default()
+            };
+            SendMessageW(list, 4096 + 76, 0, &raw mut item as i64);
+        }
+    }
+    // SAFETY: LVM_SORTITEMS is synchronous. The comparator is a static
+    // CALLBACK over integer values and needs no mutable context.
+    unsafe {
+        SendMessageW(list, 4096 + 48, 0, sort_finishes as *const () as i64);
+    }
+}
+
+fn material_search(name: &[u16], words: &[u16]) -> bool {
+    let content = |s: &[u16]| s.iter().position(|&ch| ch == 0).unwrap_or(s.len());
+    let name = &name[..content(name)];
+    let words = &words[..content(words)];
+    words
+        .split(|ch| matches!(ch, 32 | 9))
+        .filter(|w| !w.is_empty())
+        .all(|word| {
+            let (Ok(n), Ok(m)) = (i32::try_from(name.len()), i32::try_from(word.len())) else {
+                return false;
+            };
+            // SAFETY: both read-only UTF-16 slices have explicit checked
+            // lengths. FindNLSStringEx retains neither of them.
+            unsafe {
+                FindNLSStringEx(
+                    null_mut(),
+                    4194304 | 1,
+                    name.as_ptr().cast_mut(),
+                    n,
+                    word.as_ptr().cast_mut(),
+                    m,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                ) >= 0
+            }
         })
-    };
-    if c == 0 {
-        c = _stricmp(
-            text(x, c"label".as_ptr().cast_mut()),
-            text(y, c"label".as_ptr().cast_mut()),
-        );
-    }
-    if c == 0 {
-        c = strcmp(id(x), id(y));
-    }
-    return if ((*e).descending as i32) != 0 {
-        (-c)
-    } else {
-        c
-    };
 }
 
 unsafe fn finish_picture(p: *mut Json, m: *mut Json) -> *mut Json {
@@ -3487,554 +3555,376 @@ unsafe fn finish_picture(p: *mut Json, m: *mut Json) -> *mut Json {
     };
 }
 
-unsafe fn manager_buttons(h: *mut c_void, e: *mut FinishManager) {
-    let list: *mut c_void = GetDlgItem(h, 12);
-    let first: i32 = (SendMessageW(
-        list,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    let row: *mut Json = row_item(list, first);
-    let m: *mut Json = managed_finish(e, id(row));
-    let n: i32 = (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) as i32;
-    let one: bool = n == 1 && !m.is_null();
-    let mut erase0: bool = n > 0;
-    let mut merge: bool = n > 1;
-    {
-        let mut i: i32 = first;
-        while i >= 0 {
-            {
-                let item: *mut Json = row_item(list, i);
-                if !removable(e, item) {
-                    erase0 = false;
-                }
-                if flag(item, c"limited".as_ptr().cast_mut()) {
-                    merge = false;
-                }
-            }
-            i = (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                i as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
+unsafe fn selected_finishes(list: *mut c_void, rows: &[FinishRow]) -> Vec<usize> {
+    let mut selected = Vec::new();
+    let mut previous = -1i32;
+    for _ in 0..rows.len() {
+        let next = SendMessageW(list, 4096 + 12, previous as u64, 2) as i32;
+        if next <= previous {
+            break;
         }
+        if let Some(index) = list_row_number(list, next, rows.len()) {
+            selected.push(index);
+        }
+        previous = next;
     }
-    EnableWindow(GetDlgItem(h, 14), one as i32);
-    EnableWindow(GetDlgItem(h, 16), one as i32);
-    EnableWindow(GetDlgItem(h, 17), erase0 as i32);
-    EnableWindow(
-        GetDlgItem(h, 19),
-        ((merge as i32) != 0 && !(*e).user) as i32,
-    );
-    EnableWindow(
-        GetDlgItem(h, 20),
-        ((one as i32) != 0 && !(*e).user && !flag(row, c"limited".as_ptr().cast_mut())) as i32,
-    );
-    EnableWindow(GetDlgItem(h, 21), (n > 0 && !(*e).user) as i32);
-    EnableWindow(GetDlgItem(h, 22), one as i32);
-    EnableWindow(
-        GetDlgItem(h, 23),
-        ((one as i32) != 0
-            && !(*e).user
-            && (flag(row, c"custom".as_ptr().cast_mut()) as i32) != 0
-            && !get(
-                get(scene_library().data, c"materials".as_ptr().cast_mut()),
-                id(row),
-            )
-            .is_null()) as i32,
-    );
-    show_sample((*e).pane, m, finish_picture((*e).data, m));
-    let mut details: [u16; 512] = [0; 512];
-    let mut name: [u16; 256] = [0; 256];
-    let mut category: [u16; 160] = [0; 160];
+    selected
+}
+
+unsafe fn manager_buttons(h: *mut c_void, e: &mut FinishManager) {
+    let list = GetDlgItem(h, 12);
+    let selected = selected_finishes(list, &e.rows);
+    let row = selected.first().and_then(|&i| e.rows.get(i));
+    let m = managed_finish(&mut e.data, e.user, row.map_or(c"", |r| r.id.as_c_str()));
+    let n = selected.len();
+    let one = n == 1 && !m.is_null();
+    let erase = n > 0 && selected.iter().all(|&i| e.rows[i].removable(e.user));
+    let merge = n > 1 && selected.iter().all(|&i| !e.rows[i].limited);
+    let restore = one && !e.user && row.is_some_and(|r| r.origin == c"Edited library");
+    let replace = one && !e.user && row.is_some_and(|r| !r.limited);
+    for (id, enabled) in [
+        (14, one),
+        (16, one),
+        (17, erase),
+        (19, merge && !e.user),
+        (20, replace),
+        (21, n > 0 && !e.user),
+        (22, one),
+        (23, restore),
+    ] {
+        EnableWindow(GetDlgItem(h, id), enabled as i32);
+    }
+    if let Some(pane) = &e.pane {
+        let image = finish_picture(e.data.as_mut_ptr(), m);
+        pane.display(PlanRef::from_raw(m), PlanRef::from_raw(image));
+    }
+    let mut details = [0u16; 512];
+    let mut name = [0u16; 256];
+    let mut category = [0u16; 160];
     write_wide(&mut name, PlanRef::from_raw(m).text(c"name"));
     write_wide(&mut category, PlanRef::from_raw(m).text(c"category"));
     if n > 1 {
         swprintf(
-            &raw mut details as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
+            details.as_mut_ptr(),
+            details.len(),
             wide_ptr!("%d selected. Merge keeps %.125ls."),
-            n,
-            &raw mut name as *mut u16,
+            n as i32,
+            name.as_ptr(),
         );
     } else if !m.is_null() {
+        let status = if row.is_some_and(|r| r.linked) {
+            wide_ptr!("Used in settings")
+        } else if row.is_some_and(|r| r.limited) {
+            wide_ptr!("Usage incomplete")
+        } else {
+            wide_ptr!("")
+        };
         swprintf(
-            &raw mut details as *mut u16,
-            (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
+            details.as_mut_ptr(),
+            details.len(),
             wide_ptr!("%.120ls\r\n%.96ls  %ls"),
-            &raw mut name as *mut u16,
-            &raw mut category as *mut u16,
-            if (flag(row, c"linked".as_ptr().cast_mut()) as i32) != 0 {
-                wide_ptr!("Used in settings")
-            } else {
-                (if (flag(row, c"limited".as_ptr().cast_mut()) as i32) != 0 {
-                    wide_ptr!("Usage incomplete")
-                } else {
-                    wide_ptr!("")
-                })
-            },
+            name.as_ptr(),
+            category.as_ptr(),
+            status,
         );
     }
-    SetDlgItemTextW(h, 13, &raw mut details as *mut u16);
+    SetDlgItemTextW(h, 13, details.as_mut_ptr());
 }
 
-unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, rebuild: bool) {
-    let list: *mut c_void = GetDlgItem(h, 12);
-    (*e).updating = true;
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
+unsafe fn list_finishes(h: *mut c_void, e: &mut FinishManager, select: &CStr, rebuild: bool) {
+    let list = GetDlgItem(h, 12);
+    SendMessageW(list, 4096 + 9, 0, 0);
     if rebuild {
-        drop((*e).rows);
-        (*e).rows = if ((*e).user as i32) != 0 {
-            node(ARRAY)
-        } else {
-            used_materials((*e).data)
+        e.rows = finish_rows(&mut e.data, e.user);
+    }
+    let tags = finish_tags(&e.rows, e.sort, e.descending);
+    let mut words = [0u16; 256];
+    GetDlgItemTextW(h, 10, words.as_mut_ptr(), words.len() as i32);
+    let mut purge = discard_textures(e.data.as_mut_ptr(), false) > 0;
+    let mut active = 0;
+    for (row, tag) in e.rows.iter().zip(tags) {
+        if row.active {
+            active += 1;
+        }
+        purge |= row.removable(e.user);
+        let mut title = [0u16; 384];
+        let mut hint = [0u16; 256];
+        let mut source = [0u16; 64];
+        let mut uses = [0u16; 48];
+        write_wide_label(&mut title, &row.title);
+        write_wide_label(&mut hint, &row.category);
+        write_wide(&mut source, row.origin);
+        let mut line = [0u16; 704];
+        swprintf(
+            line.as_mut_ptr(),
+            line.len(),
+            wide_ptr!("%ls %ls %ls"),
+            title.as_ptr(),
+            hint.as_ptr(),
+            source.as_ptr(),
+        );
+        if !material_search(&line, &words) {
+            continue;
+        }
+        let mut item = tagLVITEMW {
+            mask: 1 | 4,
+            iItem: SendMessageW(list, 4096 + 4, 0, 0) as i32,
+            pszText: title.as_mut_ptr(),
+            lParam: tag,
+            ..Default::default()
         };
-        if (*e).user {
-            let items: *mut Json = get((*e).data, c"customMaterials".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(items) {
-                    material_entry((*e).rows, at(items, i));
-                    i += 1;
-                }
+        let j = SendMessageW(list, 4096 + 77, 0, &raw mut item as i64) as i32;
+        if j < 0 {
+            continue;
+        }
+        swprintf(uses.as_mut_ptr(), uses.len(), wide_ptr!("%d"), row.uses);
+        for (i, text) in [
+            (1, uses.as_mut_ptr()),
+            (2, source.as_mut_ptr()),
+            (3, hint.as_mut_ptr()),
+        ] {
+            if e.user && i == 1 {
+                continue;
             }
+            let mut cell = tagLVITEMW {
+                iSubItem: i,
+                pszText: text,
+                ..Default::default()
+            };
+            SendMessageW(list, 4096 + 116, j as u64, &raw mut cell as i64);
+        }
+        if row.id.as_c_str() == select {
+            let mut state = tagLVITEMW {
+                stateMask: 3,
+                state: 3,
+                ..Default::default()
+            };
+            SendMessageW(list, 4096 + 43, j as u64, &raw mut state as i64);
         }
     }
-    let mut active: i32 = 0;
-    let mut words: [u16; 256] = [0; 256];
-    let mut title: [u16; 384] = [0; 384];
-    let mut hint: [u16; 256] = [0; 256];
-    let mut source: [u16; 64] = [0; 64];
-    let mut line: [u16; 700] = [0; 700];
-    let mut uses: [u16; 48] = [0; 48];
-    GetDlgItemTextW(
-        h,
-        10,
-        &raw mut words as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    let mut purge: bool = discard_textures((*e).data, false) > 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count((*e).rows) {
-            {
-                let row: *mut Json = at((*e).rows, i);
-                if in_use(PlanRef::from_raw(row)) {
-                    active += 1;
-                }
-                if removable(e, row) {
-                    purge = true;
-                }
-                write_wide_label(&mut title, PlanRef::from_raw(row).text(c"label"));
-                write_wide_label(&mut hint, PlanRef::from_raw(row).text(c"hint"));
-                wide_source(&mut source, finish_origin(e, row));
-                swprintf(
-                    &raw mut line as *mut u16,
-                    (((size_of::<[u16; 700]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%ls %ls %ls"),
-                    &raw mut title as *mut u16,
-                    &raw mut hint as *mut u16,
-                    &raw mut source as *mut u16,
-                );
-                if !material_search(&raw mut line as *mut u16, &raw mut words as *mut u16) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut item: tagLVITEMW = tagLVITEMW {
-                    mask: (1 | 4) as u32,
-                    iItem: SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32,
-                    pszText: &raw mut title as *mut u16,
-                    lParam: row as i64,
-                    ..Default::default()
-                };
-                let j: i32 =
-                    SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
-                if j < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                swprintf(
-                    &raw mut uses as *mut u16,
-                    (((size_of::<[u16; 48]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("%d"),
-                    num(row, c"uses".as_ptr().cast_mut()) as i32,
-                );
-                if !(*e).user {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 1;
-                    _macro_lvi.pszText = &raw mut uses as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        j as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 2;
-                    _macro_lvi.pszText = &raw mut source as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        j as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.iSubItem = 3;
-                    _macro_lvi.pszText = &raw mut hint as *mut u16;
-                    SendMessageW(
-                        list,
-                        (4096 + 116) as u32,
-                        j as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-                if !select.is_null() && (is(row, c"id".as_ptr().cast_mut(), select) as i32) != 0 {
-                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                    _macro_lvi.stateMask = (2 | 1) as u32;
-                    _macro_lvi.state = (2 | 1) as u32;
-                    SendMessageW(
-                        list,
-                        (4096 + 43) as u32,
-                        j as u64,
-                        &raw mut _macro_lvi as i64,
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    (SendMessageW(
-        list,
-        (4096 + 48) as u32,
-        (e as i64) as u64,
-        (sort_finishes as *mut c_void) as i64,
-    ) as i32);
-    let mut j: i32 = (SendMessageW(
-        list,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    if (j < 0 && (SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32) > 0) {
+    sort_finish_list(list, None);
+    let mut j = SendMessageW(list, 4096 + 12, u64::MAX, 2) as i32;
+    if j < 0 && SendMessageW(list, 4096 + 4, 0, 0) > 0 {
         j = 0;
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                j as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
+        let mut state = tagLVITEMW {
+            stateMask: 3,
+            state: 3,
+            ..Default::default()
+        };
+        SendMessageW(list, 4096 + 43, 0, &raw mut state as i64);
     }
     if j >= 0 {
-        (SendMessageW(
-            list,
-            (4096 + 19) as u32,
-            j as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
+        SendMessageW(list, 4096 + 19, j as u64, 0);
     }
-    if (*e).user {
-        swprintf(
-            &raw mut line as *mut u16,
-            (((size_of::<[u16; 700]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d materials"),
-            count((*e).rows),
-        );
-    } else {
-        swprintf(
-            &raw mut line as *mut u16,
-            (((size_of::<[u16; 700]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d materials, %d in use"),
-            count((*e).rows),
-            active,
-        );
+    let mut status = format!("{} materials", e.rows.len());
+    if !e.user {
+        status.push_str(&format!(", {active} in use"));
     }
-    SetDlgItemTextW(h, 11, &raw mut line as *mut u16);
-    EnableWindow(
-        GetDlgItem(h, 18),
-        ((purge as i32) != 0 && !(*e).user) as i32,
-    );
-    (*e).updating = false;
+    let mut line: Vec<u16> = status.encode_utf16().chain([0]).collect();
+    SetDlgItemTextW(h, 11, line.as_mut_ptr());
+    EnableWindow(GetDlgItem(h, 18), (purge && !e.user) as i32);
     manager_buttons(h, e);
 }
 
 unsafe fn manager_delete(
-    e: *mut FinishManager,
-    names: *mut Json,
+    e: &mut FinishManager,
+    names: PlanRef<'_>,
     purge: bool,
     restore: bool,
 ) -> bool {
-    let list: *mut Json = get((*e).data, c"customMaterials".as_ptr().cast_mut());
-    let mut changed_any: bool = false;
+    let library = PlanRef::from_raw(scene_library().data).field(c"materials");
+    let mut changed = false;
     {
-        let mut i: i32 = count(list) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let m: *mut Json = at(list, i);
-                let row: *mut Json = find_id((*e).rows, id(m));
-                if !purge && get(names, id(m)).is_null() {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (if (restore as i32) != 0 {
-                    (get(
-                        get(scene_library().data, c"materials".as_ptr().cast_mut()),
-                        id(m),
-                    )
-                    .is_null() as i32)
-                } else {
-                    (!removable(e, row) as i32)
-                }) != 0
-                {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                remove_at(list, i);
-                changed_any = true;
+        let mut data = e.data.edit();
+        let mut list = data.field(c"customMaterials");
+        for i in (0..list.view().count()).rev() {
+            let id = list.view().at(i).id();
+            if !purge && names.field(id).is_null() {
+                continue;
             }
-            i -= 1;
+            let allowed = if restore {
+                !library.field(id).is_null()
+            } else {
+                e.rows
+                    .iter()
+                    .find(|r| r.id.as_c_str() == id)
+                    .is_some_and(|r| r.removable(e.user))
+            };
+            if allowed {
+                list.remove(i);
+                changed = true;
+            }
         }
     }
-    if (purge as i32) != 0 || ((*e).user as i32) != 0 {
-        {
-            let place = &raw mut changed_any;
-            *place = ((*place as i32) | ((discard_textures((*e).data, true) > 0) as i32)) != 0;
-            *place
+    if purge || e.user {
+        changed |= discard_textures(e.data.as_mut_ptr(), true) > 0;
+    }
+    changed
+}
+
+unsafe fn catalog_copy(existing: Option<&json::Owned>) -> Option<json::Owned> {
+    // SAFETY: take a detached copy on the editor thread before changing
+    // the user's staged entries or invoking any catalog storage operations.
+    existing
+        .map_or_else(
+            || unsafe { PlanRef::from_raw(app().catalog.get()) },
+            json::Owned::view,
+        )
+        .duplicate()
+}
+
+unsafe fn manager_library(e: &mut FinishManager, names: PlanRef<'_>) -> bool {
+    let Some(mut next) = catalog_copy(e.catalog.as_ref()) else {
+        return false;
+    };
+    for row in names.children() {
+        let Some(name) = row.key() else { continue };
+        let m = managed_finish(&mut e.data, e.user, name);
+        let category = PlanRef::from_raw(m).text(c"category");
+        let folder = if category.is_empty() {
+            c"My materials"
+        } else {
+            category
         };
-    }
-    return changed_any;
-}
-
-unsafe fn manager_library(e: *mut FinishManager, names: *mut Json) -> bool {
-    let next: *mut Json = copy(if !(*e).catalog.is_null() {
-        (*e).catalog
-    } else {
-        app().catalog.get()
-    });
-    let mut ok: bool = true;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(names) {
-            {
-                let m: *mut Json = managed_finish(e, (*at(names, i)).key);
-                if !take_finish(
-                    next,
-                    (*e).data,
-                    m,
-                    if (*text(m, c"category".as_ptr().cast_mut()) as i32) != 0 {
-                        text(m, c"category".as_ptr().cast_mut())
-                    } else {
-                        c"My materials".as_ptr().cast_mut()
-                    },
-                    null_mut::<Json>(),
-                ) {
-                    ok = false;
-                    break 'cycle1;
-                }
-            }
-            i += 1;
+        if !take_finish(
+            next.as_mut_ptr(),
+            e.data.as_mut_ptr(),
+            m,
+            folder.as_ptr().cast_mut(),
+            null_mut(),
+        ) {
+            return false;
         }
     }
-    if ok {
-        drop((*e).catalog);
-        (*e).catalog = next;
-    } else {
-        drop(next);
-    }
-    return ok;
+    e.catalog = Some(next);
+    true
 }
 
-unsafe fn manager_edit(h: *mut c_void, e: *mut FinishManager, m: *mut Json, cmd: i32) -> *mut Json {
-    let draft: *mut Json = material_draft(m, cmd == 14);
-    if ((*e).user as i32) != 0 && cmd != 14 {
-        fresh_id(draft, c"user".as_ptr().cast_mut());
+unsafe fn manager_edit(
+    h: *mut c_void,
+    e: &mut FinishManager,
+    m: *mut Json,
+    cmd: i32,
+) -> Option<CString> {
+    // SAFETY: material_draft creates a separate editable material.
+    let mut draft = json::Owned::take_root(material_draft(m, cmd == 14))?;
+    if e.user && cmd != 14 {
+        fresh_id(draft.as_mut_ptr(), c"user".as_ptr().cast_mut());
     }
+    let data = e.data.as_mut_ptr();
     if !edit_finish(
         h,
-        draft,
-        (*e).data,
-        (*e).user,
+        draft.as_mut_ptr(),
+        data,
+        e.user,
         false,
-        (if ((*e).user as i32) != 0 {
-            null_mut::<*mut Json>()
-        } else {
-            (&raw mut (*e).catalog)
-        }),
+        if e.user { None } else { Some(&mut e.catalog) },
     ) {
-        drop(draft);
-        return null_mut::<Json>();
+        return None;
     }
-    let mut ok: bool = true;
-    if strncmp(
-        text(draft, c"texture".as_ptr().cast_mut()),
-        c"asset:".as_ptr().cast_mut(),
-        6usize,
-    ) == 0
-        && finish_picture((*e).data, draft).is_null()
+    let mut ok = true;
+    if draft
+        .view()
+        .text(c"texture")
+        .to_bytes()
+        .starts_with(b"asset:")
+        && finish_picture(data, draft.as_mut_ptr()).is_null()
     {
-        let photo: *mut Json = finish_picture(
-            if ((*e).user as i32) != 0 {
-                plan()
-            } else {
-                app().catalog.get()
-            },
-            draft,
-        );
-        ok = !photo.is_null() && (copy_texture((*e).data, photo) as i32) != 0;
+        let source = if e.user { plan() } else { app().catalog.get() };
+        let photo = finish_picture(source, draft.as_mut_ptr());
+        ok = !photo.is_null() && copy_texture(data, photo);
     }
-    let saved: *mut Json = (if (ok as i32) != 0 {
-        save_material((*e).data, draft)
+    let saved = if ok {
+        save_material(data, draft.as_mut_ptr())
     } else {
-        null_mut::<Json>()
-    });
+        null_mut()
+    };
     if saved.is_null() {
-        let error: *mut u16 =
-            wide_ptr!("Could not save the material. Check the image and material limits.");
+        let error = wide_ptr!("Could not save the material. Check the image and material limits.");
         if h == app().main.get() {
             notice(error);
         } else {
             SetDlgItemTextW(h, 24, error);
         }
+        return None;
     }
-    drop(draft);
-    return saved;
+    Some(PlanRef::from_raw(saved).id().to_owned())
 }
 
-unsafe fn manager_action(h: *mut c_void, e: *mut FinishManager, cmd: i32) {
-    let list: *mut c_void = GetDlgItem(h, 12);
+unsafe fn manager_action(h: *mut c_void, e: &mut FinishManager, cmd: i32) {
     if IsWindowEnabled(GetDlgItem(h, cmd)) == 0 {
         return;
     }
-    let first: i32 = (SendMessageW(
-        list,
-        (4096 + 12) as u32,
-        -1i32 as u64,
-        (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-            as i32) as u32) as i64),
-    ) as i32);
-    let row: *mut Json = row_item(list, first);
-    let m: *mut Json = managed_finish(e, id(row));
-    let names: *mut Json = node(OBJECT);
-    let mut selection: *mut Json = string_value(id(row));
-    {
-        let mut j: i32 = first;
-        while j >= 0 {
-            setbool(names, id(row_item(list, j)), true);
-            j = (SendMessageW(
-                list,
-                (4096 + 12) as u32,
-                j as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-        }
+    let list = GetDlgItem(h, 12);
+    let selected = selected_finishes(list, &e.rows);
+    let mut selection = selected
+        .first()
+        .map(|&i| e.rows[i].id.clone())
+        .unwrap_or_default();
+    let m = managed_finish(&mut e.data, e.user, &selection);
+    let mut names = json::Owned::empty_object();
+    for i in selected {
+        names.edit().set_flag(&e.rows[i].id, true);
     }
-    let mut dirty: bool = false;
-    if cmd == 14 || cmd == 15 || cmd == 16 {
-        let saved: *mut Json =
-            manager_edit(h, e, if cmd == 15 { null_mut::<Json>() } else { m }, cmd);
-        if !saved.is_null() {
-            drop(selection);
-            selection = string_value(id(saved));
-            dirty = true;
+    let mut dirty = false;
+    match cmd {
+        14..=16 => {
+            if let Some(saved) = manager_edit(h, e, if cmd == 15 { null_mut() } else { m }, cmd) {
+                selection = saved;
+                dirty = true;
+            }
         }
-    } else if cmd == 17 || cmd == 18 || cmd == 23 {
-        dirty = manager_delete(e, names, cmd == 18, cmd == 23);
-    } else if cmd == 19 && !m.is_null() {
-        unset(names, id(m));
-        let n: i32 = merge_finishes((*e).data, names, m);
-        if n < 0 {
-            SetDlgItemTextW(
-                h,
-                24,
-                wide_ptr!("The plan exceeds the material or surface limit. Merge canceled."),
-            );
-        } else {
-            let rows: *mut Json = (*e).rows;
-            (*e).rows = used_materials((*e).data);
-            dirty = (manager_delete(e, names, false, false) as i32) != 0 || n > 0;
-            drop((*e).rows);
-            (*e).rows = rows;
+        17 | 18 | 23 => dirty = manager_delete(e, names.view(), cmd == 18, cmd == 23),
+        19 if !m.is_null() => {
+            names.edit().unset(PlanRef::from_raw(m).id());
+            let n = merge_finishes(e.data.as_mut_ptr(), names.as_mut_ptr(), m);
+            if n < 0 {
+                SetDlgItemTextW(
+                    h,
+                    24,
+                    wide_ptr!("The plan exceeds the material or surface limit. Merge canceled."),
+                );
+            } else {
+                let current = finish_rows(&mut e.data, false);
+                let prior = std::mem::replace(&mut e.rows, current);
+                dirty = manager_delete(e, names.view(), false, false) || n > 0;
+                e.rows = prior;
+            }
         }
-    } else if cmd == 20 && !m.is_null() {
-        let n: i32 = choose_replacement(h, (*e).data, m);
-        dirty = n > 0;
-        if n < 0 {
-            SetDlgItemTextW(
-                h,
-                24,
-                wide_ptr!(
-                    "The plan exceeds the material, image or surface limit. Replacement canceled."
-                ),
-            );
+        20 if !m.is_null() => {
+            let n = choose_replacement(h, e.data.as_mut_ptr(), m);
+            dirty = n > 0;
+            if n < 0 {
+                SetDlgItemTextW(h,24,wide_ptr!("The plan exceeds the material, image or surface limit. Replacement canceled."));
+            }
         }
-    } else if cmd == 21 {
-        SetDlgItemTextW(
-            h,
-            24,
-            if (manager_library(e, names) as i32) != 0 {
+        21 => {
+            let status = if manager_library(e, names.view()) {
                 wide_ptr!("Click OK to save the selected materials to the User Catalog.")
             } else {
                 wide_ptr!(
                     "Could not add the selection. Check the User Catalog and its 16 MiB limit."
                 )
-            },
-        );
+            };
+            SetDlgItemTextW(h, 24, status);
+        }
+        _ => {}
     }
     if dirty {
-        (*e).dirty = true;
-        (*e).updating = true;
+        e.dirty = true;
         SetDlgItemTextW(h, 10, wide_ptr!(""));
-        (*e).updating = false;
-        list_finishes(h, e, str(selection), true);
+        list_finishes(h, e, &selection, true);
         SetDlgItemTextW(
             h,
             24,
             wide_ptr!("Click OK to keep your changes or Cancel to discard them."),
         );
     }
-    drop(names);
-    drop(selection);
 }
 
-unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut e: *mut FinishManager = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut FinishManager);
-    if msg == 272u32 {
-        e = lp as *mut FinishManager;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*e).updating = true;
-        if (*e).user {
+unsafe fn manager_proc(h: *mut c_void, e: &mut FinishManager, msg: u32, wp: u64, lp: i64) -> i64 {
+    if msg == 272 {
+        if e.user {
             SetWindowTextW(h, wide_ptr!("User Catalog Materials"));
             let mut hide: [i32; 5] = [18, 19, 20, 21, 23];
             {
@@ -4057,7 +3947,7 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         } else {
             SetDlgItemTextW(h, 24, wide_ptr!("Select several materials with Ctrl or Shift. Merge keeps the first one listed. Purge removes unused definitions and images."));
         }
-        (*e).pane = attach_sample(h, 402, 8, 196, 177);
+        e.pane = MaterialPane::attach(h, 402, 8, 196, 177);
         static anchors: [DialogAnchor; 23] = [
             DialogAnchor {
                 id: 10,
@@ -4152,7 +4042,7 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        (*e).layout = dialog_layout(h, &anchors);
+        e.layout = dialog_layout(h, &anchors);
         SendDlgItemMessageW(h, 10, 197u32, 255u64, 0i64);
         let list: *mut c_void = GetDlgItem(h, 12);
         (SendMessageW(
@@ -4198,10 +4088,10 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                         right: COLS[j as usize].width,
                         bottom: 0,
                     };
-                    if ((*e).user as i32) != 0 && j == 1 {
+                    if (e.user as i32) != 0 && j == 1 {
                         r.right = 0;
                     }
-                    if ((*e).user as i32) != 0 && j == 0 {
+                    if (e.user as i32) != 0 && j == 0 {
                         r.right += 38;
                     }
                     MapDialogRect(h, &raw mut r);
@@ -4217,20 +4107,15 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 j += 1;
             }
         }
-        list_finishes(h, e, id(paint_current()), true);
+        let selected = PlanRef::from_raw(paint_current()).id().to_owned();
+        list_finishes(h, e, &selected, true);
         return 1i64;
     }
-    if e.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*e).layout, msg, wp, lp) {
-        return 1i64;
-    }
-    if (*e).updating {
-        return 0i64;
+    if resize_dialog(h, e.layout, msg, wp, lp) {
+        return 1;
     }
     let list: *mut c_void = GetDlgItem(h, 12);
-    if msg == 78u32 && (*(lp as *mut tagNMHDR)).idFrom == 12u64 {
+    if msg == 78 && lp != 0 && (*(lp as *const tagNMHDR)).idFrom == 12 {
         let header: *mut tagNMHDR = lp as *mut tagNMHDR;
         if (*header).code == (-101i32 as u32) {
             manager_buttons(h, e);
@@ -4238,14 +4123,10 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             manager_action(h, e, 14);
         } else if (*header).code == (-108i32 as u32) {
             let col: i32 = (*(lp as *mut tagNMLISTVIEW)).iSubItem;
-            (*e).descending = (*e).sort == col && !(*e).descending;
-            (*e).sort = col;
-            (SendMessageW(
-                list,
-                (4096 + 48) as u32,
-                (e as i64) as u64,
-                (sort_finishes as *mut c_void) as i64,
-            ) as i32);
+            e.descending = e.sort == col && !e.descending;
+            e.sort = col;
+            let tags = finish_tags(&e.rows, e.sort, e.descending);
+            sort_finish_list(list, Some(&tags));
             manager_buttons(h, e);
         } else if (*header).code == (-155i32 as u32) {
             let key: i32 = (*(lp as *mut tagLVKEYDOWN)).wVKey as i32;
@@ -4253,7 +4134,6 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 manager_action(h, e, 17);
             }
             if key == 65 && (keydown(17) as i32) != 0 {
-                (*e).updating = true;
                 {
                     let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = 2u32;
@@ -4265,7 +4145,6 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                         &raw mut _macro_lvi as i64,
                     );
                 }
-                (*e).updating = false;
                 manager_buttons(h, e);
             }
         }
@@ -4274,7 +4153,7 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
     if msg != 273u32 {
         return 0i64;
     }
-    if sample_command(h, (*e).pane, wp) {
+    if e.pane.as_ref().is_some_and(|p| p.dispatch(h, wp)) {
         return 1i64;
     }
     let cmd: i32 = ((wp & 65535u64) as u16) as i32;
@@ -4286,7 +4165,10 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
                 as i32) as u32) as i64),
         ) as i32);
-        list_finishes(h, e, id(row_item(list, i)), false);
+        let selected = row_item(&e.rows, list, i)
+            .map(|r| r.id.clone())
+            .unwrap_or_default();
+        list_finishes(h, e, &selected, false);
     } else if cmd == 2 {
         EndDialog(h, 0i64);
     } else if cmd == 1 || cmd == 22 {
@@ -4302,7 +4184,10 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             if (i < 0 || (SendMessageW(list, (4096 + 50) as u32, 0u64, 0i64) as u32) != 1u32) {
                 return 1i64;
             }
-            (*e).paint = string_value(id(row_item(list, i)));
+            let Some(row) = row_item(&e.rows, list, i) else {
+                return 1;
+            };
+            e.paint = Some(row.id.clone());
         }
         EndDialog(h, 1i64);
     } else if (cmd >= 14 && cmd <= 23 && ((((wp >> 16) & 65535u64) as u16) as i32) == 0) {
@@ -4313,27 +4198,31 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
     return 1i64;
 }
 
-unsafe fn commit_catalog(next: *mut Json) -> bool {
-    let before: *mut Json = app().catalog.get();
-    app().catalog.set(next);
-    if !catalog_save() {
-        app().catalog.set(before);
+unsafe fn commit_catalog(mut next: json::Owned) -> bool {
+    // Do not publish the replacement until storage has accepted it.
+    // On failure the previous catalog is still current and next drops.
+    if !save_catalog_tree(next.as_mut_ptr()) {
         return false;
     }
-    drop(before);
-    return true;
+    let old = app().catalog.replace(next.into_raw());
+    drop(old);
+    true
 }
 
+/// # Safety
+/// Called on the editor thread with a live, terminated material key.
 #[no_mangle]
 pub unsafe extern "C" fn catalog_item_action(id0: *mut i8, remove: bool) {
-    let saved: *mut Json = find_id(
-        get(app().catalog.get(), c"customMaterials".as_ptr().cast_mut()),
-        id0,
-    );
-    if saved.is_null() {
+    if !on_editor_thread() || id0.is_null() {
         return;
     }
-    if (remove as i32) != 0
+    let _guard = EditorGuard::enter();
+    let key = CStr::from_ptr(id0).to_owned();
+    let catalog = PlanRef::from_raw(app().catalog.get());
+    if catalog.field(c"customMaterials").find_id(&key).is_null() {
+        return;
+    }
+    if remove
         && native_prompt(
             app().main.get(),
             wide_ptr!(
@@ -4345,124 +4234,174 @@ pub unsafe extern "C" fn catalog_item_action(id0: *mut i8, remove: bool) {
     {
         return;
     }
-    let mut e: FinishManager = FinishManager {
-        data: copy(app().catalog.get()),
-        user: true,
-        ..Default::default()
+    let Some(mut e) = FinishManager::new(PlanRef::from_raw(app().catalog.get()), true) else {
+        return;
     };
-    let items: *mut Json = get(e.data, c"customMaterials".as_ptr().cast_mut());
-    let mut ok: bool = false;
-    if remove {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(items) {
-                if is(at(items, i), c"id".as_ptr().cast_mut(), id0) {
-                    remove_at(items, i);
-                    ok = true;
-                    break 'cycle1;
-                }
-                i += 1;
-            }
-        }
-    } else {
-        ok = (manager_edit(app().main.get(), &raw mut e, find_id(items, id0), 14)
-            != (null_mut::<c_void>() as *mut Json));
+    let items = get(e.data.as_mut_ptr(), c"customMaterials".as_ptr().cast_mut());
+    let found = find_id(items, key.as_ptr().cast_mut());
+    if found.is_null() {
+        return;
     }
-    if ok {
-        discard_textures(e.data, true);
-        if commit_catalog(e.data) {
-            refresh();
+    if remove {
+        let mut data = e.data.edit();
+        let mut materials = data.field(c"customMaterials");
+        let Some(index) = materials.view().child_index(found) else {
             return;
-        }
+        };
+        materials.remove(index);
+    } else if manager_edit(app().main.get(), &mut e, found, 14).is_none() {
+        return;
+    }
+    discard_textures(e.data.as_mut_ptr(), true);
+    if commit_catalog(e.data) {
+        refresh();
+    } else {
         notice(wide_ptr!(
             "Could not save the User Catalog. Check the catalog location and its 16 MiB limit."
         ));
     }
-    drop(e.data);
+}
+
+fn apply_materials(mut plan: PlanEdit<'_>, draft: PlanRef<'_>) {
+    for key in [c"customMaterials", c"textures", c"materials"] {
+        plan.copy_field(draft, key);
+    }
+    plan.extend_missing(c"roomTags", draft.field(c"roomTags"));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn show_materials(user: bool) {
-    let mut e: FinishManager = FinishManager {
-        data: copy(if (user as i32) != 0 {
-            app().catalog.get()
-        } else {
-            plan()
-        }),
-        user: user,
-        ..Default::default()
-    };
-    let mut ok: bool = native_dialog(
-        app().instance.get(),
-        (215u16 as u64) as *mut u16,
-        app().main.get(),
-        manager_proc,
-        &raw mut e as i64,
-    ) == 1i64;
-    dispose_sample(e.pane);
-    if (ok as i32) != 0 && (user as i32) != 0 && (e.dirty as i32) != 0 {
-        discard_textures(e.data, true);
-        e.catalog = e.data;
-        e.data = null_mut::<Json>();
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    if !on_editor_thread() {
+        return;
     }
-    if (ok as i32) != 0 && !e.catalog.is_null() {
-        ok = commit_catalog(e.catalog);
-        if ok {
-            e.catalog = null_mut::<Json>();
-            refresh();
-        } else {
+    let _guard = EditorGuard::enter();
+    let original = if user { app().catalog.get() } else { plan() };
+    let Some(editor) = FinishManager::new(PlanRef::from_raw(original), user) else {
+        return;
+    };
+    let state = Rc::new(RefCell::new(editor));
+    let session = state.clone();
+    // SAFETY: this modal callback belongs to the same editor. The state
+    // is kept alive even if Windows destroys the child while dispatching.
+    // Notifications emitted by our own list operations cannot borrow it
+    // a second time. Preview painting uses its own independent snapshot.
+    let ok = unsafe {
+        run_dialog(app().main.get(), 215, move |window, msg, wp, lp| {
+            if !window.is_live() {
+                return 0;
+            }
+            let Ok(mut e) = session.try_borrow_mut() else {
+                return 0;
+            };
+            manager_proc(window.handle, &mut e, msg, wp, lp)
+        })
+    } == 1;
+    if !ok || original != if user { app().catalog.get() } else { plan() } {
+        return;
+    }
+    let Ok(state) = Rc::try_unwrap(state) else {
+        return;
+    };
+    let mut e = state.into_inner();
+    e.pane = None;
+    if user && e.dirty {
+        discard_textures(e.data.as_mut_ptr(), true);
+        e.catalog = Some(std::mem::replace(&mut e.data, json::Owned::empty_object()));
+    }
+    if let Some(next) = e.catalog {
+        if !commit_catalog(next) {
             notice(wide_ptr!(
                 "Could not save the User Catalog. Check the catalog location and its 16 MiB limit."
             ));
+            return;
         }
+        refresh();
     }
-    if (ok as i32) != 0 && !user && (e.dirty as i32) != 0 {
-        let p: *mut Json = plan();
-        let mut parts: [*mut i8; 3] = [
-            c"customMaterials".as_ptr().cast_mut(),
-            c"textures".as_ptr().cast_mut(),
-            c"materials".as_ptr().cast_mut(),
-        ];
-        {
-            let mut k: i32 = 0;
-            while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                {
-                    let value: *mut Json = get(e.data, parts[k as usize]);
-                    if !value.is_null() {
-                        put(p, parts[k as usize], copy(value));
-                    }
-                }
-                k += 1;
-            }
-        }
-        let tags: *mut Json = get(e.data, c"roomTags".as_ptr().cast_mut());
-        {
-            let mut i: i32 = count(get(p, c"roomTags".as_ptr().cast_mut()));
-            while i < count(tags) {
-                push(
-                    ensure(p, c"roomTags".as_ptr().cast_mut(), ARRAY),
-                    copy(at(tags, i)),
-                );
-                i += 1;
-            }
-        }
+    if !user && e.dirty {
+        apply_materials(PlanEdit::from_raw(plan()), e.data.view());
         changed(true);
     }
-    if (ok as i32) != 0 && !e.paint.is_null() {
-        let m: *mut Json = catalog_material(plan(), str(e.paint));
+    if let Some(id) = e.paint {
+        let m = catalog_material(plan(), id.as_ptr().cast_mut());
         if !m.is_null() {
             paint_activate(m);
         }
     }
-    drop(e.paint);
-    drop(e.data);
-    drop(e.catalog);
-    drop(e.rows);
 }
 
 #[cfg(test)]
 mod material_tests {
     use super::*;
+
+    #[test]
+    fn numeric_list_tags_preserve_identity_when_columns_change() {
+        let rows=json::Owned::from_bytes(br#"[{"id":"b","label":"Ash","hint":"Cool","uses":3},{"id":"a","label":"ash","hint":"Warm","custom":true,"uses":1},{"id":"c","label":"Oak","hint":"Gray","uses":2}]"#).unwrap();
+        let library = json::Owned::from_bytes(br#"{"a":{}}"#).unwrap();
+        let entries: Vec<_> = rows
+            .view()
+            .children()
+            .map(|r| FinishRow::read(r, library.view(), false))
+            .collect();
+        std::mem::drop((library, rows));
+        for (column, indices) in [
+            (0, [1, 0, 2]),
+            (1, [1, 2, 0]),
+            (2, [1, 0, 2]),
+            (3, [0, 2, 1]),
+        ] {
+            for descending in [false, true] {
+                let mut tags = finish_tags(&entries, column, descending);
+                tags.sort_by(|&a, &b| sort_finishes(a, b, 0).cmp(&0));
+                let got: Vec<_> = tags
+                    .into_iter()
+                    .map(|tag| finish_index(tag, entries.len()).unwrap())
+                    .collect();
+                let mut expected = indices;
+                if descending {
+                    expected.reverse()
+                }
+                assert_eq!(got, expected);
+            }
+        }
+        for tag in [-1, 0, 4, 1 << 32, (3 << 32) + 1, i64::MAX] {
+            assert_eq!(finish_index(tag, 3), None);
+        }
+        assert_eq!(finish_index(1, 0), None);
+    }
+
+    #[test]
+    fn material_search_uses_only_supplied_units() {
+        let line: Vec<_> = "Natural Oak, Warm".encode_utf16().collect();
+        let query: Vec<_> = " WARM\t oak ".encode_utf16().collect();
+        assert!(material_search(&line, &query));
+        assert!(material_search(&line, &[]));
+        assert!(!material_search(&line, wide_str!("oak blue")));
+        assert!(!material_search(&line[..7], &query));
+    }
+
+    #[test]
+    fn plan_material_updates_keep_existing_room_tags_and_unrelated_fields() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"roomTags":[{"id":"first"}],"textures":[1],"other":true}"#,
+        )
+        .unwrap();
+        let draft = json::Owned::from_bytes(
+            br#"{"roomTags":[{"id":"replace"},{"id":"added"}],"textures":[2],"other":false}"#,
+        )
+        .unwrap();
+        apply_materials(plan.edit(), draft.view());
+        apply_materials(plan.edit(), draft.view());
+        std::mem::drop(draft);
+        let tags = plan.view().field(c"roomTags");
+        assert_eq!(tags.count(), 2);
+        assert_eq!(tags.at(0).id(), c"first");
+        assert_eq!(tags.at(1).id(), c"added");
+        assert_eq!(plan.view().field(c"textures").at(0).scalar_number(), 2.);
+        assert!(plan.view().flag(c"other"));
+        assert!(plan.view().field(c"materials").is_null());
+    }
 
     fn wall(n: usize) -> *mut Json {
         // Only compared, never read.
