@@ -1,29 +1,131 @@
 use crate::*;
+use std::{
+    cell::Cell,
+    ffi::{CStr, CString},
+    rc::Rc,
+};
 const SHAPES: &std::ffi::CStr = c"circle=Circle|box=Box|bubble=Bubble|hexagon=Hexagon";
 const ARROWS: &std::ffi::CStr = c"arrow=Filled arrow|open=Open arrow|tick=Tick|dot=Dot|none=None";
 const ALIGNMENTS: &std::ffi::CStr = c"left=Left|center=Center|right=Right";
 const MARKER_STYLES: &std::ffi::CStr = c"point=Point|boring=Boring|level=Level|target=Target";
 const NORTH_STYLES: &std::ffi::CStr = c"classic=Classic|compass=Compass rose|simple=Simple";
-const STYLE_KEYS: [*mut i8; 3] = [
-    c"bold".as_ptr().cast_mut(),
-    c"italic".as_ptr().cast_mut(),
-    c"underline".as_ptr().cast_mut(),
-];
-const ALIGN_KEYS: [*mut i8; 3] = [
-    c"left".as_ptr().cast_mut(),
-    c"center".as_ptr().cast_mut(),
-    c"right".as_ptr().cast_mut(),
-];
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct InlineEditor {
-    pub o: *mut Json,
-    pub styles: *mut Json,
-    pub overlay: bool,
-    pub font: *mut c_void,
-    pub field: *mut i8,
-    pub dirty_style: bool,
+const STYLE_KEYS: [&CStr; 3] = [c"bold", c"italic", c"underline"];
+const ALIGN_KEYS: [&CStr; 3] = [c"left", c"center", c"right"];
+
+struct InlineStyle {
+    name: CString,
+    id: CString,
+    size: f64,
+    flags: [bool; 3],
 }
+
+impl InlineStyle {
+    fn read(style: PlanRef<'_>) -> Self {
+        Self {
+            name: style.text(c"name").to_owned(),
+            id: style.id().to_owned(),
+            size: style.number(c"size", 6.0),
+            flags: STYLE_KEYS.map(|key| style.flag(key)),
+        }
+    }
+}
+
+struct NoteChange {
+    text: CString,
+    style: i32,
+    align: i32,
+    flags: [bool; 3],
+}
+
+struct NoteFont(*mut c_void);
+
+impl Drop for NoteFont {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this editor owns the font until it is replaced or the
+            // control has been destroyed. No other object deletes this font.
+            unsafe {
+                DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+/// No borrow of the caller's drawing crosses the modal loop. Commit the
+/// accepted fields only after the window and its child controls have closed.
+struct InlineEditor {
+    note: json::Owned,
+    styles: Vec<InlineStyle>,
+    initial_style: Option<i32>,
+    have_styles: bool,
+    overlay: bool,
+    field: &'static CStr,
+    font: Cell<Option<NoteFont>>,
+    dirty_style: Cell<bool>,
+    handling: Cell<bool>,
+    change: Cell<Option<NoteChange>>,
+}
+
+impl InlineEditor {
+    fn new(
+        note: PlanRef<'_>,
+        styles: PlanRef<'_>,
+        initial_style: Option<i32>,
+        overlay: bool,
+    ) -> Option<Self> {
+        let field: &'static CStr = match note.text(c"kind").to_bytes() {
+            b"note-schedule" => c"title",
+            b"cloud" => c"tag",
+            _ => c"text",
+        };
+        Some(Self {
+            note: note.duplicate()?,
+            styles: styles.children().map(InlineStyle::read).collect(),
+            initial_style,
+            have_styles: !styles.is_null(),
+            overlay,
+            field,
+            font: Cell::new(None),
+            dirty_style: Cell::new(false),
+            handling: Cell::new(false),
+            change: Cell::new(None),
+        })
+    }
+
+    fn style(&self, index: i32) -> Option<&InlineStyle> {
+        self.styles.get(usize::try_from(index).ok()?)
+    }
+
+    fn commit(&self, mut note: PlanEdit<'_>) -> bool {
+        let Some(change) = self.change.take() else {
+            return false;
+        };
+        note.set_text(self.field, &change.text);
+        if !note.view().is(c"kind", c"text") {
+            return true;
+        }
+        let style = self.style(change.style);
+        if let Some(style) = style.filter(|_| self.dirty_style.get()) {
+            note.set_text(c"style", &style.id);
+            note.set_number(c"size", style.size);
+            note.unset(c"color");
+            note.unset(c"fill");
+        }
+        if let Some(alignment) = ALIGN_KEYS.get(change.align as usize) {
+            note.set_text(c"align", alignment);
+        }
+        let inherited = style.map_or([false; 3], |s| s.flags);
+        for (i, key) in STYLE_KEYS.into_iter().enumerate() {
+            if inherited[i] == change.flags[i] {
+                note.unset(key);
+            } else {
+                note.set_flag(key, change.flags[i]);
+            }
+        }
+        true
+    }
+}
+
 unsafe extern "C" fn note_keys(
     h: *mut c_void,
     msg: u32,
@@ -58,9 +160,8 @@ unsafe extern "C" fn note_keys(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-unsafe fn editor_font(h: *mut c_void, ed: *mut InlineEditor) {
-    let old: *mut c_void = (*ed).font;
-    (*ed).font = CreateFontW(
+unsafe fn editor_font(h: *mut c_void, ed: &InlineEditor) {
+    let font = CreateFontW(
         -MulDiv(11, GetDpiForWindow(h) as i32, 72),
         0,
         0,
@@ -80,10 +181,12 @@ unsafe fn editor_font(h: *mut c_void, ed: *mut InlineEditor) {
         0u32,
         wide_ptr!("Segoe UI"),
     );
-    SendDlgItemMessageW(h, 16, 48u32, (*ed).font as u64, 1i64);
-    if !old.is_null() {
-        DeleteObject(old);
+    if font.is_null() {
+        return;
     }
+    let old = ed.font.replace(Some(NoteFont(font)));
+    SendDlgItemMessageW(h, 16, 48, font as u64, 1);
+    std::mem::drop(old);
 }
 
 #[repr(C)]
@@ -138,12 +241,16 @@ const GLOBAL_MACROS: [AnnotationsRecord45; 11] = [
         description: c"Squared symbol".as_ptr().cast_mut(),
     },
 ];
-unsafe fn insert_macro(h: *mut c_void, o: *mut Json, custom: *mut Json, skip: *mut i8) {
-    let rows: *mut Json = node(ARRAY);
-    let on_sheet: bool = (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32)
-        != 0
-        && !get(o, c"fontSize".as_ptr().cast_mut()).is_null()
-        && get(o, c"levelId".as_ptr().cast_mut()).is_null();
+unsafe fn insert_macro(
+    h: *mut c_void,
+    note: Option<PlanRef<'_>>,
+    custom: *mut Json,
+    skip: *mut i8,
+) {
+    let rows = node(ARRAY);
+    let on_sheet = note.is_some_and(|o| {
+        o.is(c"kind", c"text") && !o.field(c"fontSize").is_null() && o.field(c"levelId").is_null()
+    });
     if on_sheet {
         let mut vars: [*mut i8; 15] = [
             c"page".as_ptr().cast_mut(),
@@ -228,8 +335,8 @@ unsafe fn insert_macro(h: *mut c_void, o: *mut Json, custom: *mut Json, skip: *m
                 );
                 let value: *mut i8 = expand_with_macros(
                     plan(),
-                    if !o.is_null() {
-                        text(o, c"levelId".as_ptr().cast_mut())
+                    if let Some(o) = note {
+                        o.text(c"levelId").as_ptr().cast_mut()
                     } else {
                         level_id()
                     },
@@ -258,8 +365,8 @@ unsafe fn insert_macro(h: *mut c_void, o: *mut Json, custom: *mut Json, skip: *m
     SetFocus(GetDlgItem(h, 16));
 }
 
-unsafe fn overlay_position(h: *mut c_void, o: *mut Json) {
-    let p: V = screen(pt(o, c"at".as_ptr().cast_mut()));
+unsafe fn overlay_position(h: *mut c_void, at: V) {
+    let p = screen(at);
     let mut origin: tagPOINT = tagPOINT {
         x: clamp(p.x, -1000000.0f64, 1000000.0f64) as i32,
         y: clamp(p.y, -1000000.0f64, 1000000.0f64) as i32,
@@ -288,393 +395,265 @@ unsafe fn overlay_position(h: *mut c_void, o: *mut Json) {
     }
 }
 
-unsafe fn write_multiline(input: *mut c_void, src: *mut i8, limit: i32) -> bool {
-    let n: i32 = MultiByteToWideChar(65001u32, 8u32, src, -1i32, null_mut::<u16>(), 0);
-    if n == 0 || n > limit + 1 {
-        return false;
-    }
-    let w: *mut u16 = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<u16>())) as *mut u16);
-    let crlf: *mut u16 = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * 2usize * size_of::<u16>()),
-    ) as *mut u16);
-    wide(w, n, src);
-    let mut j: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while (*w.offset(i as isize)) != 0 {
-            {
-                if (*w.offset(i as isize) as i32) == (10u16 as i32)
-                    && (i == 0 || (*w.offset((i - 1) as isize) as i32) != (13u16 as i32))
-                {
-                    (*crlf.offset({
-                        let old = j;
-                        j += 1;
-                        old
-                    } as isize)) = 13u16;
-                }
-                (*crlf.offset({
-                    let old = j;
-                    j += 1;
-                    old
-                } as isize)) = *w.offset(i as isize);
-            }
-            i += 1;
+fn multiline_text(text: &CStr, limit: usize) -> Option<Vec<u16>> {
+    let mut units = Vec::new();
+    let mut prev = 0;
+    for (i, unit) in text.to_str().ok()?.encode_utf16().enumerate() {
+        if i >= limit {
+            return None;
         }
+        if unit == 10 && prev != 13 {
+            units.push(13);
+        }
+        units.push(unit);
+        prev = unit;
     }
-    (*crlf.offset(j as isize)) = 0u16;
-    let ok: bool = SetWindowTextW(input, crlf) != 0;
-    free(w as *mut c_void);
-    free(crlf as *mut c_void);
-    return ok;
+    units.push(0);
+    Some(units)
 }
 
-unsafe fn read_text(h: *mut c_void, ed: *mut InlineEditor) -> bool {
-    let n: i32 = GetWindowTextLengthW(GetDlgItem(h, 16));
-    let w: *mut u16 = (resize(
-        null_mut::<c_void>(),
-        (((n as usize) + 1usize) * size_of::<u16>()),
-    ) as *mut u16);
-    GetDlgItemTextW(h, 16, w, n + 1);
-    let mut j: i32 = 0;
-    let mut any: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < n && (*w.offset(i as isize) as i32) != 0) {
-            {
-                if (*w.offset(i as isize) as i32) == (13u16 as i32)
-                    && (*w.offset((i + 1) as isize) as i32) == (10u16 as i32)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                (*w.offset({
-                    let old = j;
-                    j += 1;
-                    old
-                } as isize)) = *w.offset(i as isize);
-                if iswctype(*w.offset(i as isize), 8u16) == 0 {
-                    any = true;
-                }
-            }
-            i += 1;
-        }
-    }
-    (*w.offset(j as isize)) = 0u16;
-    let section: bool = is(
-        (*ed).o,
-        c"kind".as_ptr().cast_mut(),
-        c"section-text".as_ptr().cast_mut(),
-    );
-    if !any
-        && ((is(
-            (*ed).o,
-            c"kind".as_ptr().cast_mut(),
-            c"text".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                (*ed).o,
-                c"kind".as_ptr().cast_mut(),
-                c"note".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (section as i32) != 0)
-    {
-        free(w as *mut c_void);
-        SetDlgItemTextW(h, 17, wide_ptr!("Enter some text or choose Cancel."));
+unsafe fn write_multiline(input: *mut c_void, src: *const i8, limit: i32) -> bool {
+    if src.is_null() {
         return false;
     }
-    let need: i32 = WideCharToMultiByte(
-        65001u32,
-        128u32,
-        w,
-        -1i32,
-        null_mut::<i8>(),
-        0,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    );
-    if (section as i32) != 0 && need > 4097 {
-        free(w as *mut c_void);
-        SetDlgItemTextW(
-            h,
-            17,
-            wide_ptr!("Section text is limited to 4,096 UTF-8 bytes."),
-        );
+    // SAFETY: the native caller supplies terminated text. Copy it before
+    // SetWindowTextW, which can enter the window procedure synchronously.
+    let Some(mut text) = multiline_text(unsafe { CStr::from_ptr(src) }, limit.max(0) as usize)
+    else {
         return false;
-    }
-    if need == 0 || j > NOTE_MAX_TEXT {
-        free(w as *mut c_void);
-        SetDlgItemTextW(
-            h,
-            17,
-            wide_ptr!("Text is too long or contains an invalid character."),
-        );
-        return false;
-    }
-    let buf: *mut i8 = (resize(null_mut::<c_void>(), need as usize) as *mut i8);
-    WideCharToMultiByte(
-        65001u32,
-        128u32,
-        w,
-        -1i32,
-        buf,
-        need,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    );
-    free(w as *mut c_void);
-    setstr((*ed).o, (*ed).field, buf);
-    free(buf as *mut c_void);
-    if is(
-        (*ed).o,
-        c"kind".as_ptr().cast_mut(),
-        c"text".as_ptr().cast_mut(),
-    ) {
-        let index: i32 = SendDlgItemMessageW(h, 10, 327u32, 0u64, 0i64) as i32;
-        let style: *mut Json = at((*ed).styles, index);
-        if !style.is_null() && ((*ed).dirty_style as i32) != 0 {
-            setstr((*ed).o, c"style".as_ptr().cast_mut(), id(style));
-            setnum(
-                (*ed).o,
-                c"size".as_ptr().cast_mut(),
-                number(style, c"size".as_ptr().cast_mut(), 6.0f64),
-            );
-            unset((*ed).o, c"color".as_ptr().cast_mut());
-            unset((*ed).o, c"fill".as_ptr().cast_mut());
-        }
-        let align: i32 = SendDlgItemMessageW(h, 14, 327u32, 0u64, 0i64) as i32;
-        if align >= 0 && align < 3 {
-            setstr(
-                (*ed).o,
-                c"align".as_ptr().cast_mut(),
-                ALIGN_KEYS[align as usize],
-            );
-        }
-        {
-            let mut k: i32 = 0;
-            while k < 3 {
-                {
-                    let state: bool = IsDlgButtonChecked(h, 11 + k) != 0u32;
-                    if (state as i32) == (flag(style, STYLE_KEYS[k as usize]) as i32) {
-                        unset((*ed).o, STYLE_KEYS[k as usize]);
-                    } else {
-                        setbool((*ed).o, STYLE_KEYS[k as usize], state);
-                    }
-                }
-                k += 1;
-            }
-        }
-    }
-    return true;
+    };
+    SetWindowTextW(input, text.as_mut_ptr()) != 0
 }
 
-unsafe extern "C" fn inline_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut ed: *mut InlineEditor = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut InlineEditor);
-    if msg == 272u32 {
-        ed = lp as *mut InlineEditor;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
+#[derive(Debug, PartialEq)]
+enum NoteError {
+    Empty,
+    SectionLimit,
+    Invalid,
+}
+
+fn note_value(text: &[u16], kind: &CStr) -> Result<CString, NoteError> {
+    if text.len() > 2 * NOTE_MAX_TEXT as usize {
+        return Err(NoteError::Invalid);
+    }
+    let mut plain = Vec::with_capacity(text.len());
+    let mut any = false;
+    for (i, &unit) in text.iter().enumerate() {
+        if unit == 13 && text.get(i + 1) == Some(&10) {
+            continue;
+        }
+        any |= iswctype(unit, 8) == 0;
+        plain.push(unit);
+    }
+    if !any && matches!(kind.to_bytes(), b"text" | b"note" | b"section-text") {
+        return Err(NoteError::Empty);
+    }
+    let value = String::from_utf16(&plain).map_err(|_| NoteError::Invalid)?;
+    if kind == c"section-text" && value.len() > 4096 {
+        return Err(NoteError::SectionLimit);
+    }
+    if plain.len() > NOTE_MAX_TEXT as usize {
+        return Err(NoteError::Invalid);
+    }
+    CString::new(value).map_err(|_| NoteError::Invalid)
+}
+
+unsafe fn read_note_value(h: *mut c_void, kind: &CStr) -> Option<CString> {
+    let n = GetWindowTextLengthW(GetDlgItem(h, 16));
+    let result = if (0..=2 * NOTE_MAX_TEXT).contains(&n) {
+        let mut buf = vec![0u16; n as usize + 1];
+        let used = GetDlgItemTextW(h, 16, buf.as_mut_ptr(), n + 1) as usize;
+        if used == n as usize {
+            note_value(&buf[..used], kind)
+        } else {
+            Err(NoteError::Invalid)
+        }
+    } else {
+        Err(NoteError::Invalid)
+    };
+    let error = match result {
+        Ok(value) => return Some(value),
+        Err(NoteError::Empty) => wide_ptr!("Enter some text or choose Cancel."),
+        Err(NoteError::SectionLimit) => wide_ptr!("Section text is limited to 4,096 UTF-8 bytes."),
+        Err(NoteError::Invalid) => wide_ptr!("Text is too long or contains an invalid character."),
+    };
+    SetDlgItemTextW(h, 17, error);
+    None
+}
+
+unsafe fn initialize_note(window: DialogWindow<'_>, ed: &InlineEditor) -> i64 {
+    let h = window.handle;
+    let note = ed.note.view();
+    let kind = note.text(c"kind");
+    let text = kind == c"text";
+    if !text {
+        SetWindowTextW(h, wide_ptr!("Edit Annotation"));
+    }
+    if kind == c"section-text" {
+        SetWindowTextW(h, wide_ptr!("Text in Section"));
+        EnableWindow(GetDlgItem(h, 15), 0);
+    }
+    for i in 10..=14 {
+        EnableWindow(
+            GetDlgItem(h, i),
+            i32::from(text && (i != 10 || ed.have_styles)),
         );
-        let o: *mut Json = (*ed).o;
-        let mut st: *mut Json = note_style(plan(), o);
-        let text0: bool = is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut());
-        if (*ed).styles.is_null() {
-            st = null_mut::<Json>();
+    }
+    for (i, style) in ed.styles.iter().enumerate() {
+        if !window.is_live() {
+            return 0;
         }
-        if !text0 {
-            SetWindowTextW(h, wide_ptr!("Edit Annotation"));
+        let mut label = [0u16; 256];
+        write_wide(&mut label, &style.name);
+        SendDlgItemMessageW(h, 10, 323, 0, label.as_ptr() as i64);
+        if ed.initial_style == Some(i as i32) {
+            SendDlgItemMessageW(h, 10, 334, i as u64, 0);
         }
-        if is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"section-text".as_ptr().cast_mut(),
-        ) {
-            SetWindowTextW(h, wide_ptr!("Text in Section"));
-            EnableWindow(GetDlgItem(h, 15), 0);
+    }
+    let inherited = ed
+        .initial_style
+        .and_then(|i| ed.style(i))
+        .map_or([false; 3], |s| s.flags);
+    for (i, label) in [wide_ptr!("Left"), wide_ptr!("Center"), wide_ptr!("Right")]
+        .into_iter()
+        .enumerate()
+    {
+        if !window.is_live() {
+            return 0;
         }
-        {
-            let mut i: i32 = 10;
-            while i <= 14 {
-                EnableWindow(
-                    GetDlgItem(h, i),
-                    ((text0 as i32) != 0 && (i != 10 || !(*ed).styles.is_null())) as i32,
-                );
-                i += 1;
-            }
+        SendDlgItemMessageW(h, 14, 323, 0, label as i64);
+        if i == 0 || note.is(c"align", ALIGN_KEYS[i]) {
+            SendDlgItemMessageW(h, 14, 334, i as u64, 0);
         }
-        {
-            let mut i: i32 = 0;
-            while i < count((*ed).styles) {
-                {
-                    let style: *mut Json = at((*ed).styles, i);
-                    let mut title: [u16; 256] = [0; 256];
-                    write_wide(&mut title, PlanRef::from_raw(style).text(c"name"));
-                    SendDlgItemMessageW(h, 10, 323u32, 0u64, (&raw mut title as *mut u16) as i64);
-                    if style == st {
-                        SendDlgItemMessageW(h, 10, 334u32, i as u64, 0i64);
-                    }
-                }
-                i += 1;
-            }
-        }
-        let mut labels: [*mut u16; 3] =
-            [wide_ptr!("Left"), wide_ptr!("Center"), wide_ptr!("Right")];
-        {
-            let mut i: i32 = 0;
-            while i < 3 {
-                {
-                    SendDlgItemMessageW(h, 14, 323u32, 0u64, labels[i as usize] as i64);
-                    if i == 0
-                        || (is(o, c"align".as_ptr().cast_mut(), ALIGN_KEYS[i as usize]) as i32) != 0
-                    {
-                        SendDlgItemMessageW(h, 14, 334u32, i as u64, 0i64);
-                    }
-                    CheckDlgButton(
-                        h,
-                        11 + i,
-                        (if (option(o, STYLE_KEYS[i as usize], flag(st, STYLE_KEYS[i as usize]))
-                            as i32)
-                            != 0
-                        {
-                            1
-                        } else {
-                            0
-                        }) as u32,
-                    );
-                }
-                i += 1;
-            }
-        }
-        let input: *mut c_void = GetDlgItem(h, 16);
-        if !write_multiline(input, text(o, (*ed).field), NOTE_MAX_TEXT) {
-            EndDialog(h, -2i32 as i64);
-            return 1i64;
-        }
-        SendMessageW(input, 197u32, (NOTE_MAX_TEXT * 2) as u64, 0i64);
-        SetWindowSubclass(input, note_keys, 1u64, 0u64);
-        editor_font(h, ed);
-        if ((*ed).overlay as i32) != 0 && !app().canvas.get().is_null() {
-            overlay_position(h, o);
-        }
+        let checked = note.option(STYLE_KEYS[i], inherited[i]);
+        CheckDlgButton(h, 11 + i as i32, u32::from(checked));
+    }
+    let input = GetDlgItem(h, 16);
+    let value = note.text(ed.field);
+    if !write_multiline(input, value.as_ptr(), NOTE_MAX_TEXT) {
+        EndDialog(h, -2);
+        return 1;
+    }
+    if !window.is_live() {
+        return 0;
+    }
+    SendMessageW(input, 197, (NOTE_MAX_TEXT * 2) as u64, 0);
+    SetWindowSubclass(input, note_keys, 1, 0);
+    editor_font(h, ed);
+    if ed.overlay && !app().canvas.get().is_null() && window.is_live() {
+        overlay_position(h, note.point(c"at"));
+    }
+    if window.is_live() {
         SetFocus(input);
-        SendMessageW(input, 177u32, 0u64, -1i32 as i64);
-        return 0i64;
+        SendMessageW(input, 177, 0, -1);
     }
-    if ed.is_null() {
-        return 0i64;
-    }
-    if msg == 273u32 {
-        let cmd: i32 = ((wp & 65535u64) as u16) as i32;
-        if cmd == 2 {
-            EndDialog(h, 0i64);
-            return 1i64;
-        }
-        if cmd == 1 {
-            if read_text(h, ed) {
-                EndDialog(h, 1i64);
-            }
-            return 1i64;
-        }
-        if cmd == 15 {
-            insert_macro(
-                h,
-                (*ed).o,
-                get(settings(plan()), c"textMacros".as_ptr().cast_mut()),
-                null_mut::<i8>(),
-            );
-            return 1i64;
-        }
-        if cmd == 10 && ((((wp >> 16) & 65535u64) as u16) as i32) == 1 {
-            let style: *mut Json = at(
-                (*ed).styles,
-                SendDlgItemMessageW(h, 10, 327u32, 0u64, 0i64) as i32,
-            );
-            {
-                let mut i: i32 = 0;
-                while i < 3 {
-                    CheckDlgButton(
-                        h,
-                        11 + i,
-                        (if (flag(style, STYLE_KEYS[i as usize]) as i32) != 0 {
-                            1
-                        } else {
-                            0
-                        }) as u32,
-                    );
-                    i += 1;
-                }
-            }
-            (*ed).dirty_style = true;
-            editor_font(h, ed);
-            return 1i64;
-        }
-        if cmd >= 11 && cmd <= 13 {
-            editor_font(h, ed);
-            SetFocus(GetDlgItem(h, 16));
-            return 1i64;
-        }
-    }
-    return 0i64;
+    0
 }
 
+unsafe fn inline_command(window: DialogWindow<'_>, ed: &InlineEditor, wp: u64) -> i64 {
+    let h = window.handle;
+    match wp & 0xffff {
+        2 => {
+            EndDialog(h, 0);
+        }
+        1 => {
+            let Some(text) = read_note_value(h, ed.note.view().text(c"kind")) else {
+                return 1;
+            };
+            let style = SendDlgItemMessageW(h, 10, 327, 0, 0) as i32;
+            let align = SendDlgItemMessageW(h, 14, 327, 0, 0) as i32;
+            let flags = [11, 12, 13].map(|id| IsDlgButtonChecked(h, id) != 0);
+            if window.is_live() {
+                ed.change.set(Some(NoteChange {
+                    text,
+                    style,
+                    align,
+                    flags,
+                }));
+                EndDialog(h, 1);
+            }
+        }
+        15 => insert_macro(
+            h,
+            Some(ed.note.view()),
+            get(settings(plan()), c"textMacros".as_ptr().cast_mut()),
+            null_mut(),
+        ),
+        10 if (wp >> 16) & 0xffff == 1 => {
+            let index = SendDlgItemMessageW(h, 10, 327, 0, 0) as i32;
+            let flags = ed.style(index).map_or([false; 3], |s| s.flags);
+            for (i, checked) in flags.into_iter().enumerate() {
+                CheckDlgButton(h, 11 + i as i32, u32::from(checked));
+            }
+            ed.dirty_style.set(true);
+            if window.is_live() {
+                editor_font(h, ed);
+            }
+        }
+        11..=13 => {
+            editor_font(h, ed);
+            if window.is_live() {
+                SetFocus(GetDlgItem(h, 16));
+            }
+        }
+        _ => return 0,
+    }
+    1
+}
+
+/// # Safety
+/// The owner must be a valid window or null. The host must keep the note
+/// live and exclusively available for commit until the modal call returns.
 #[no_mangle]
 pub unsafe extern "C" fn edit_note_text(owner: *mut c_void, o: *mut Json, in_place: bool) -> bool {
-    let mut ed: InlineEditor = InlineEditor {
-        o: o,
-        styles: if !get(o, c"fontSize".as_ptr().cast_mut()).is_null()
-            && get(o, c"levelId".as_ptr().cast_mut()).is_null()
-        {
-            null_mut::<Json>()
-        } else {
-            note_styles(plan())
-        },
-        overlay: in_place,
-        field: if (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"note-schedule".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"title".as_ptr().cast_mut()
-        } else {
-            (if (is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut()) as i32) != 0 {
-                c"tag".as_ptr().cast_mut()
-            } else {
-                c"text".as_ptr().cast_mut()
-            })
-        },
-        ..Default::default()
-    };
-    let result: i64 = native_dialog(
-        app().instance.get(),
-        (208u16 as u64) as *mut u16,
-        if !owner.is_null() {
-            owner
-        } else {
-            app().main.get()
-        },
-        inline_dialog,
-        &raw mut ed as i64,
-    );
-    if !ed.font.is_null() {
-        DeleteObject(ed.font);
+    if !on_editor_thread() || o.is_null() {
+        return false;
     }
-    if result == (-2i32 as i64) {
+    let note = PlanRef::from_raw(o);
+    let styles = if !note.field(c"fontSize").is_null() && note.field(c"levelId").is_null() {
+        null_mut()
+    } else {
+        note_styles(plan())
+    };
+    let styles = PlanRef::from_raw(styles);
+    let initial = if styles.is_null() {
+        None
+    } else {
+        styles.child_index(note_style(plan(), o))
+    };
+    let Some(editor) = InlineEditor::new(note, styles, initial, in_place) else {
+        return false;
+    };
+    let editor = Rc::new(editor);
+    let ed = editor.clone();
+    let owner = if owner.is_null() {
+        app().main.get()
+    } else {
+        owner
+    };
+    let _busy = EditorGuard::enter();
+    // SAFETY: the registration supplies the live note dialog to the callback.
+    // Reentrant notifications cannot start a second commit or replace a font
+    // still being installed by an outer message.
+    let result = run_dialog(owner, 208, move |window, msg, wp, _| {
+        if !matches!(msg, 272 | 273) || !window.is_live() || ed.handling.replace(true) {
+            return 0;
+        }
+        let result = if msg == 272 {
+            initialize_note(window, &ed)
+        } else {
+            inline_command(window, &ed, wp)
+        };
+        ed.handling.set(false);
+        result
+    });
+    if result == -2 {
         notice(wide_ptr!(
             "This text exceeds the editor limit of 32,767 characters."
         ));
     }
-    return result == 1i64;
+    // SAFETY: the host has retained this note and the modal event loop has ended.
+    result == 1 && editor.commit(unsafe { PlanEdit::from_raw(o) })
 }
 
 #[no_mangle]
@@ -1720,7 +1699,7 @@ unsafe extern "C" fn macro_edit(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
             15 => {
                 insert_macro(
                     h,
-                    null_mut::<Json>(),
+                    None,
                     list,
                     if (*e).index >= 0 {
                         text(at(list, (*e).index), c"name".as_ptr().cast_mut())
@@ -1773,14 +1752,10 @@ unsafe extern "C" fn macro_edit(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
                     SendDlgItemMessageW(h, 10, 177u32, 0u64, -1i32 as i64);
                     return 1i64;
                 }
-                let mut editor: InlineEditor = InlineEditor {
-                    o: (*e).draft,
-                    field: c"value".as_ptr().cast_mut(),
-                    ..Default::default()
+                let Some(value) = read_note_value(h, c"") else {
+                    return 1;
                 };
-                if !read_text(h, &raw mut editor) {
-                    return 1i64;
-                }
+                PlanEdit::from_raw((*e).draft).set_text(c"value", &value);
                 setstr(
                     (*e).draft,
                     c"name".as_ptr().cast_mut(),
@@ -3832,4 +3807,70 @@ pub unsafe extern "C" fn note_command(cmd: i32) -> bool {
         return false;
     }
     return true;
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    #[test]
+    fn note_text_round_trips_and_rejects_broken_surrogates() {
+        let mut text = multiline_text(c"a\nb\r\nc\r\u{1f3e0}", 9).unwrap();
+        assert_eq!(text.pop(), Some(0));
+        assert_eq!(String::from_utf16(&text).unwrap(), "a\r\nb\r\nc\r\u{1f3e0}");
+        assert_eq!(
+            note_value(&text, c"text").unwrap().as_c_str(),
+            c"a\nb\nc\r\u{1f3e0}"
+        );
+        assert_eq!(note_value(&[0xd800], c"note"), Err(NoteError::Invalid));
+        assert_eq!(note_value(&[9, 32, 13, 10], c"note"), Err(NoteError::Empty));
+        assert!(note_value(&[], c"cloud").is_ok());
+        assert!(multiline_text(c"\u{1f3e0}", 1).is_none());
+    }
+
+    #[test]
+    fn section_limit_counts_bytes_and_editor_limit_counts_utf16() {
+        assert!(note_value(&vec![0xe9; 2048], c"section-text").is_ok());
+        assert_eq!(
+            note_value(&vec![0xe9; 2049], c"section-text"),
+            Err(NoteError::SectionLimit)
+        );
+        let max = NOTE_MAX_TEXT as usize;
+        assert!(note_value(&vec![0xe9; max], c"text").is_ok());
+        assert_eq!(
+            note_value(&vec![0xe9; max + 1], c"text"),
+            Err(NoteError::Invalid)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_note_leaves_the_original_alone_and_ok_commits_once() {
+        let mut original = json::Owned::from_bytes(
+            br#"{"kind":"text","text":"first","color":"black","bold":true,"other":7}"#,
+        )
+        .unwrap();
+        let styles =
+            json::Owned::from_bytes(br#"[{"name":"Title","id":"heading","size":10,"bold":true}]"#)
+                .unwrap();
+        let ed = InlineEditor::new(original.view(), styles.view(), Some(0), true).unwrap();
+        std::mem::drop(styles);
+        assert!(!ed.commit(original.edit()));
+        assert_eq!(original.view().text(c"text"), c"first");
+        ed.dirty_style.set(true);
+        ed.change.set(Some(NoteChange {
+            text: c"new".to_owned(),
+            style: 0,
+            align: 2,
+            flags: [true, true, false],
+        }));
+        assert!(ed.commit(original.edit()));
+        assert!(!ed.commit(original.edit()));
+        assert_eq!(ed.note.view().text(c"text"), c"first");
+        let note = original.view();
+        assert_eq!(note.text(c"text"), c"new");
+        assert!(note.is(c"style", c"heading") && note.is(c"align", c"right"));
+        assert!(note.field(c"color").is_null() && note.field(c"bold").is_null());
+        assert!(note.flag(c"italic"));
+        assert_eq!((note.num(c"other"), note.num(c"size")), (7.0, 10.0));
+    }
 }

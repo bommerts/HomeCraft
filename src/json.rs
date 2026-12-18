@@ -699,6 +699,13 @@ impl Owned {
         PlanRef(Some(self.node()))
     }
 
+    pub(crate) fn edit(&mut self) -> PlanEdit<'_> {
+        PlanEdit {
+            root: self.0.as_ptr(),
+            lifetime: PhantomData,
+        }
+    }
+
     fn with_value(kind: i32, number: f64, value: Option<&[u8]>) -> Self {
         // SAFETY: `resize` returns enough aligned space for one node, or aborts.
         // The node is complete before anything else can see it.

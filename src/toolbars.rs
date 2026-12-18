@@ -15,8 +15,7 @@ unsafe fn search_name(a: *mut Json) -> *mut i8 {
 }
 
 fn search_space(c: u16) -> bool {
-    // SAFETY: the runtime classifies a single UTF-16 code unit by value.
-    (unsafe { iswctype(c, 8) != 0 })
+    iswctype(c, 8) != 0
         || matches!(
             c,
             160 | 5760 | 8192..=8202 | 8232 | 8233 | 8239 | 8287 | 12288 | 65279

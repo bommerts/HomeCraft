@@ -921,10 +921,29 @@ mod dialogs {
         Closed,
     }
 
+    /// An HWND may be reused while a nested dialog is closing. This borrow
+    /// identifies one registration and cannot outlive the current callback.
+    #[derive(Copy, Clone)]
+    pub(crate) struct DialogWindow<'a> {
+        pub(crate) handle: *mut c_void,
+        binding: &'a Cell<Binding>,
+    }
+
+    impl DialogWindow<'_> {
+        pub(crate) fn is_live(self) -> bool {
+            self.binding.get() == Binding::Open(self.handle)
+        }
+    }
+
+    enum Handler {
+        Native(DialogProc),
+        Owned(Box<dyn Fn(DialogWindow<'_>, u32, u64, i64) -> i64>),
+    }
+
     struct Dialog {
         ticket: i64,
         binding: Cell<Binding>,
-        proc: DialogProc,
+        proc: Handler,
         arg: i64,
         resource: i32,
     }
@@ -934,10 +953,35 @@ mod dialogs {
         static LAST: Cell<i64> = const { Cell::new(0) };
     }
 
+    impl Dialog {
+        /// # Safety
+        /// The system supplied this window and the arguments for this message.
+        unsafe fn dispatch(&self, h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
+            match &self.proc {
+                // SAFETY: the native callback and argument remain registered until
+                // the modal call returns, including during nested messages.
+                Handler::Native(proc) => unsafe { proc(h, msg, wp, lp) },
+                Handler::Owned(handler) => handler(
+                    DialogWindow {
+                        handle: h,
+                        binding: &self.binding,
+                    },
+                    msg,
+                    wp,
+                    lp,
+                ),
+            }
+        }
+    }
+
     struct Registration(Rc<Dialog>);
 
     impl Registration {
         fn push(proc: DialogProc, arg: i64, resource: i32) -> Option<Self> {
+            Self::register(Handler::Native(proc), arg, resource)
+        }
+
+        fn register(proc: Handler, arg: i64, resource: i32) -> Option<Self> {
             let ticket = LAST.get().checked_add(1)?;
             LAST.set(ticket);
             let dialog = Rc::new(Dialog {
@@ -997,7 +1041,7 @@ mod dialogs {
         // since Windows can immediately reuse the same numeric handle.
         unsafe {
             if msg == 272 {
-                let handled = (d.proc)(h, msg, wp, d.arg);
+                let handled = d.dispatch(h, msg, wp, d.arg);
                 if live() && IsWindow(h) != 0 {
                     theme_apply(h);
                     if live() && d.resource != 204 {
@@ -1019,7 +1063,7 @@ mod dialogs {
                 dialog_position(h, true, resizable);
             }
             if msg == 130 || live() {
-                (d.proc)(h, msg, wp, lp)
+                d.dispatch(h, msg, wp, lp)
             } else {
                 0
             }
@@ -1054,6 +1098,64 @@ mod dialogs {
                 registration.0.ticket,
             )
         }
+    }
+
+    /// # Safety
+    /// The owner must be a live window or null. Use a dialog resource from
+    /// this module and handle only messages supported by that resource.
+    pub(crate) unsafe fn run_dialog(
+        owner: *mut c_void,
+        resource: u16,
+        handler: impl Fn(DialogWindow<'_>, u32, u64, i64) -> i64 + 'static,
+    ) -> i64 {
+        if !on_editor_thread() {
+            return -1;
+        }
+        let Some(registration) =
+            Registration::register(Handler::Owned(Box::new(handler)), 0, i32::from(resource))
+        else {
+            return -1;
+        };
+        // SAFETY: only a ticket crosses into Windows. The callback owns its
+        // captures and any in-flight dispatch pins the registration.
+        unsafe {
+            native_modal(
+                app().instance.get(),
+                resource as usize as *mut u16,
+                owner,
+                route_dialog,
+                registration.0.ticket,
+            )
+        }
+    }
+
+    #[test]
+    fn owned_dialog_survives_close_during_a_callback() {
+        let window = std::ptr::dangling_mut::<u8>().cast();
+        let held = Rc::new(Cell::new(false));
+        let marker = held.clone();
+        let owner = Registration::register(
+            Handler::Owned(Box::new(move |bound, _, _, _| {
+                assert!(bound.is_live());
+                let closed = lookup(bound.handle, 130, 0).unwrap();
+                assert!(!bound.is_live());
+                assert!(closed.binding.get() == Binding::Closed);
+                marker.set(true);
+                1
+            })),
+            0,
+            208,
+        )
+        .unwrap();
+        let callback = lookup(window, 272, owner.0.ticket).unwrap();
+        // SAFETY: the test handler only compares handles. No native calls.
+        assert_eq!(unsafe { callback.dispatch(window, 273, 1, 0) }, 1);
+        assert!(held.get());
+        assert!(lookup(window, 273, 0).is_none());
+        std::mem::drop(owner);
+        assert_eq!(Rc::strong_count(&held), 2);
+        std::mem::drop(callback);
+        assert_eq!(Rc::strong_count(&held), 1);
     }
 
     #[test]
@@ -1091,6 +1193,7 @@ mod dialogs {
     }
 }
 pub use dialogs::native_dialog;
+pub(crate) use dialogs::{run_dialog, DialogWindow};
 
 // List views use a writable pointer type for both read and write messages.
 // Insert and set messages only read the string until SendMessageW returns.

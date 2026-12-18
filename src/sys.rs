@@ -3213,7 +3213,7 @@ unsafe extern "C" {
     pub fn isalpha(a0: i32) -> i32;
     pub fn isdigit(a0: i32) -> i32;
     pub fn isspace(a0: i32) -> i32;
-    pub fn iswctype(a0: u16, a1: u16) -> i32;
+    pub safe fn iswctype(a0: u16, a1: u16) -> i32;
     pub fn isxdigit(a0: i32) -> i32;
     pub fn ldexp(a0: f64, a1: i32) -> f64;
     pub fn llround(a0: f64) -> i64;
