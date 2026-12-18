@@ -4749,7 +4749,7 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         count: n,
         defaults: initial,
         context: o as *mut c_void,
-        on_edit: cabinet_face_action as *mut c_void,
+        on_edit: Some(cabinet_face_action),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
@@ -5400,7 +5400,7 @@ unsafe fn front_row(d: *mut FaceEditor) -> bool {
         count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
         owner: (*d).host,
         context: r as *mut c_void,
-        on_edit: front_row_controls as *mut c_void,
+        on_edit: Some(front_row_controls),
         ..Default::default()
     };
     let old: f64 = num(r, c"h".as_ptr().cast_mut());
@@ -6000,7 +6000,7 @@ unsafe fn edit_faces(owner: *mut c_void, draft: *mut Json) -> bool {
         app.instance,
         (224u16 as u64) as *mut u16,
         owner,
-        face_proc as *mut c_void,
+        face_proc,
         &raw mut d as i64,
     ) == 1i64;
     free(d.faces as *mut c_void);

@@ -2445,7 +2445,7 @@ pub unsafe extern "C" fn layer_command(cmd: i32) -> bool {
                     app.instance,
                     (212u16 as u64) as *mut u16,
                     app.main,
-                    delete_dialog as *mut c_void,
+                    delete_dialog,
                     &raw mut d as i64,
                 ) == 1i64
                 {

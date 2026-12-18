@@ -1435,14 +1435,9 @@ unsafe fn image_stream(
 
 unsafe fn embed_image(d: *mut Pdf, pixels: *mut u8, w: i32, h: i32, alpha: bool) -> i32 {
     let bytes: usize = (w as usize) * (h as usize);
-    let mut hash: u64 = 14695981039346656037u64;
-    {
-        let mut i: usize = 0usize;
-        while i < 4usize * bytes {
-            hash = (hash ^ (*pixels.offset(i as isize) as u64)) * 1099511628211u64;
-            i += 1;
-        }
-    }
+    // SAFETY: bitmap_record allocated and initialized all four channels.
+    let rgba = unsafe { std::slice::from_raw_parts(pixels, 4 * bytes) };
+    let hash = crate::fnv64(14695981039346656037, rgba.iter().copied());
     {
         let mut i: i32 = 0;
         while i < (*d).nimages {
@@ -1505,10 +1500,7 @@ unsafe fn embed_image(d: *mut Pdf, pixels: *mut u8, w: i32, h: i32, alpha: bool)
     let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
     let mut memory: *mut c_void = null_mut::<c_void>();
     let mut ok: bool = (!s.is_null()
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream, *mut tagSTATSTG, u32) -> i32>(
-            (*(*s).lpVtbl).Stat,
-        )(s, &raw mut stat, STATFLAG_NONAME as u32)
-            >= 0
+        && ((*(*s).lpVtbl).Stat)(s, &raw mut stat, STATFLAG_NONAME as u32) >= 0
         && GetHGlobalFromStream(s, &raw mut memory) >= 0);
     let data: *mut u8 = ((if (ok as i32) != 0 {
         GlobalLock(memory)
@@ -1522,9 +1514,7 @@ unsafe fn embed_image(d: *mut Pdf, pixels: *mut u8, w: i32, h: i32, alpha: bool)
         ok = false;
     }
     if !s.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream) -> u32>((*(*s).lpVtbl).Release)(
-            s,
-        );
+        ((*(*s).lpVtbl).Release)(s);
     }
     if !ok {
         return -1i32;
@@ -2113,7 +2103,7 @@ unsafe fn write_page(p: *mut PdfPage, emf: *mut c_void, index: i32, b: PaperFram
         emf,
         null_mut::<tagRECT>(),
         (*d).style,
-        write_record as *mut c_void,
+        Some(write_record),
         p as *mut c_void,
     ) || ((*p).failed as i32) != 0
         || (*p).next != (*p).nraster)
@@ -2346,9 +2336,7 @@ pub unsafe extern "C" fn write_styled_pdf(
         ok = finish_pdf(d, layout);
     }
     if !(*d).factory.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICImagingFactory) -> u32>(
-            (*(*(*d).factory).lpVtbl).Release,
-        )((*d).factory);
+        ((*(*(*d).factory).lpVtbl).Release)((*d).factory);
     }
     if init >= 0 {
         CoUninitialize();

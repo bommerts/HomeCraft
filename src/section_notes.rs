@@ -580,7 +580,7 @@ unsafe fn note_properties(o: *mut Json) {
     };
     editor.ui.context = &raw mut editor as *mut c_void;
     if !label {
-        editor.ui.on_edit = section_measure as *mut c_void;
+        editor.ui.on_edit = Some(section_measure);
     }
     if inspect_settings(&raw mut editor.ui) {
         if (label as i32) != 0

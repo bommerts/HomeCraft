@@ -1379,7 +1379,7 @@ unsafe fn typed_cad(cmd: i32) {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
         context: &raw mut arc as *mut c_void,
-        on_edit: typed_arc_changed as *mut c_void,
+        on_edit: Some(typed_arc_changed),
         ..Default::default()
     };
     arc.ui = &raw mut ui;
@@ -3038,13 +3038,7 @@ pub unsafe extern "C" fn cad_command(cmd: i32) -> bool {
     } else if cmd == CAD_DEFAULTS {
         plan_defaults(wide_ptr!("CAD"));
     } else if cmd == CAD_POLY || cmd == CAD_SPLINE {
-        start_sketch(
-            LINE_TOOL,
-            cmd,
-            false,
-            finish_poly as *mut c_void,
-            null_mut::<Json>(),
-        );
+        start_sketch(LINE_TOOL, cmd, false, Some(finish_poly), null_mut::<Json>());
     } else if (base_shape(cmd) as i32) != 0 || cmd == CAD_POINT {
         let base: i32 = if (chain_tool(cmd) as i32) != 0 || cmd == CAD_POINT {
             LINE_TOOL

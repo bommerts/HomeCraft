@@ -407,7 +407,7 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
         let mut i: i32 = 0;
         while i < count(stairs) {
             (*boxes.offset(i as isize)) =
-                stair_layout(p, at(stairs, i), null_mut::<c_void>(), null_mut::<c_void>()).box_;
+                stair_layout(p, at(stairs, i), None, null_mut::<c_void>()).box_;
             i += 1;
         }
     }

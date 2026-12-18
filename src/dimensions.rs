@@ -348,7 +348,7 @@ unsafe fn format_unit(p: *mut Json, f: *mut Json) -> *mut i8 {
         ) as i32)
             != 0
     {
-        unit_names[units(p) as usize]
+        unit_name(units(p)).as_ptr().cast_mut()
     } else {
         text(f, c"units".as_ptr().cast_mut())
     };

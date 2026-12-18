@@ -492,24 +492,14 @@ struct Model {
     pub images: i32,
     pub store: *mut c_void,
 }
-unsafe fn hash_bytes(mut h: u64, ptr: *mut c_void, mut size: usize) -> u64 {
-    let mut p: *mut u8 = ptr as *mut u8;
-    while {
-        let old = size;
-        size -= 1;
-        old
-    } != 0
-    {
-        h = (h
-            ^ (*{
-                let place = &raw mut p;
-                let old = *place;
-                *place = (*place).add(1);
-                old
-            } as u64))
-            * 1099511628211u64;
+unsafe fn hash_bytes(h: u64, ptr: *mut c_void, size: usize) -> u64 {
+    if size == 0 {
+        return h;
     }
-    return h;
+    // SAFETY: the packed vertex and index arrays have no padding, and
+    // the caller specifies the initialized prefix in bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) };
+    crate::fnv64(h, bytes.iter().copied())
 }
 
 unsafe fn read_geometry(m: *mut Model, index: i32) -> bool {
@@ -806,7 +796,8 @@ unsafe fn stage_texture(m: *mut Model, mat: *mut Finish) -> bool {
 
 unsafe fn finish_index(m: *mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
     let w: *mut Work = (*m).work;
-    let mut h: i32 = ((((rgb * 2654435761u32) ^ (((map + 1) as u32) * 65537u32))
+    let mut h: i32 = ((((rgb.wrapping_mul(2654435761))
+        ^ ((map.wrapping_add(1) as u32).wrapping_mul(65537)))
         ^ (if (glass as i32) != 0 { 2161u32 } else { 0u32 }))
         & ((MAX_FINISHES * 2 - 1) as u32)) as i32;
     while (*w).paint[h as usize] != 0 {
@@ -1206,7 +1197,7 @@ unsafe fn build_model(m: *mut Model) {
             null_mut::<MaterialBook>()
         }),
         skip_terrain: !(*m).terrain,
-        part: part_group as *mut c_void,
+        part: Some(part_group),
         ..Default::default()
     };
     scene_build(&raw mut scene);
@@ -3297,7 +3288,7 @@ pub unsafe extern "C" fn export_model(command: i32) -> bool {
         ..Default::default()
     };
     ui.context = &raw mut state as *mut c_void;
-    ui.on_edit = model_edit as *mut c_void;
+    ui.on_edit = Some(model_edit);
     let mut ok: bool = true;
     if (inspect_settings(&raw mut ui) as i32) != 0 && (state.valid as i32) != 0 {
         free(saved as *mut c_void);

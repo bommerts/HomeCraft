@@ -161,7 +161,7 @@ struct View {
     pub editor: *mut c_void,
     pub head: *mut c_void,
     pub data: *mut c_void,
-    pub dispose: *mut c_void,
+    pub dispose: Option<unsafe extern "C" fn(*mut c_void)>,
     pub minimum: tagSIZE,
     pub minimum_dpi: i32,
     pub wheel: [i32; 2],
@@ -451,8 +451,8 @@ unsafe fn release_view(slot: i32) {
     if !(*v0).child.is_null() {
         DestroyWindow((*v0).child);
     }
-    if !(*v0).dispose.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>((*v0).dispose)((*v0).data);
+    if let Some(dispose) = (*v0).dispose {
+        dispose((*v0).data);
     }
     if slot > 0 {
         let mut key: [i8; 20] = [0; 20];
@@ -2457,7 +2457,7 @@ pub unsafe extern "C" fn workspace_open(
     resource: i32,
     dlg: *mut c_void,
     data: *mut c_void,
-    dispose: *mut c_void,
+    dispose: Option<unsafe extern "C" fn(*mut c_void)>,
 ) -> bool {
     let mut slot: i32 = 1;
     while (slot < VIEW_LIMIT - VIEW_FIRST && book.entries[slot as usize].kind != 0) {

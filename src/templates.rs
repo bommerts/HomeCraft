@@ -1,169 +1,108 @@
 use crate::*;
-static mut template_filter: [u16; 55] = [
-    79u16, 112, 101, 110, 32, 65, 114, 99, 104, 105, 116, 101, 99, 116, 32, 40, 42, 46, 104, 111,
-    117, 115, 101, 41, 0, 42, 46, 104, 111, 117, 115, 101, 0, 74, 83, 79, 78, 32, 40, 42, 46, 106,
-    115, 111, 110, 41, 0, 42, 46, 106, 115, 111, 110, 0, 0,
-];
-unsafe fn metric_unit(u: *mut i8) -> bool {
-    return strcmp(u, c"mm".as_ptr().cast_mut()) == 0
-        || strcmp(u, c"cm".as_ptr().cast_mut()) == 0
-        || strcmp(u, c"m".as_ptr().cast_mut()) == 0;
+use std::ffi::CStr;
+
+static TEMPLATE_FILTER: [u16; 55] =
+    utf16("Open Architect (*.house)\0*.house\0JSON (*.json)\0*.json\0");
+
+fn metric_unit(u: &CStr) -> bool {
+    matches!(u.to_bytes(), b"mm" | b"cm" | b"m")
+}
+
+fn wants_metric(prefs: PlanRef<'_>) -> bool {
+    prefs.is(c"newPlanUnits", c"metric")
+        || (!prefs.is(c"newPlanUnits", c"imperial") && metric_unit(prefs.text(c"units")))
 }
 
 unsafe fn metric_defaults() -> bool {
-    return (is(
-        app.prefs,
-        c"newPlanUnits".as_ptr().cast_mut(),
-        c"metric".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (!is(
-            app.prefs,
-            c"newPlanUnits".as_ptr().cast_mut(),
-            c"imperial".as_ptr().cast_mut(),
-        ) && (metric_unit(text(app.prefs, c"units".as_ptr().cast_mut())) as i32) != 0);
+    wants_metric(PlanRef::from_raw(app.prefs))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn normalize_plan_units(p: *mut Json) {
-    let s: *mut Json = settings(p);
-    let mut display: *mut Json = get(s, c"unitDisplay".as_ptr().cast_mut());
-    let mut shown: *mut i8 = text(display, c"units".as_ptr().cast_mut());
-    let metric: bool = (is(
-        p,
-        c"units".as_ptr().cast_mut(),
-        c"metric".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (!is(
-            p,
-            c"units".as_ptr().cast_mut(),
-            c"imperial".as_ptr().cast_mut(),
-        ) && (if (*shown as i32) != 0 {
-            (metric_unit(shown) as i32)
-        } else {
-            (metric_defaults() as i32)
-        }) != 0);
-    setstr(
-        p,
-        c"units".as_ptr().cast_mut(),
-        if (metric as i32) != 0 {
-            c"metric".as_ptr().cast_mut()
-        } else {
-            c"imperial".as_ptr().cast_mut()
-        },
-    );
-    let legacy: bool = display.is_null()
-        && !app.prefs.is_null()
-        && (metric_unit(text(app.prefs, c"units".as_ptr().cast_mut())) as i32) == (metric as i32);
-    if display.is_null() || (*display).kind != OBJECT {
-        display = put(s, c"unitDisplay".as_ptr().cast_mut(), node(OBJECT));
+fn normalize_display(plan: &mut PlanEdit<'_>, prefs: PlanRef<'_>) {
+    let display = plan.view().settings().field(c"unitDisplay");
+    let shown = display.text(c"units");
+    let metric = match plan.view().text(c"units").to_bytes() {
+        b"metric" => true,
+        b"imperial" => false,
+        _ if !shown.is_empty() => metric_unit(shown),
+        _ => wants_metric(prefs),
+    };
+    let legacy =
+        display.is_null() && !prefs.is_null() && metric_unit(prefs.text(c"units")) == metric;
+    plan.set_text(c"units", if metric { c"metric" } else { c"imperial" });
+    let mut settings = plan.field(c"settings");
+    if settings.view().field(c"unitDisplay").kind() != OBJECT {
+        settings.replace_object(c"unitDisplay");
     }
+    let mut display = settings.field(c"unitDisplay");
     if legacy {
-        setstr(
-            display,
-            c"units".as_ptr().cast_mut(),
-            text(app.prefs, c"units".as_ptr().cast_mut()),
-        );
-        setnum(
-            display,
-            c"fraction".as_ptr().cast_mut(),
-            number(app.prefs, c"fraction".as_ptr().cast_mut(), 8.0f64),
-        );
+        display.set_text(c"units", prefs.text(c"units"));
+        display.set_number(c"fraction", prefs.number(c"fraction", 8.0));
     }
-    shown = text(display, c"units".as_ptr().cast_mut());
-    if !metric_unit(shown)
-        && !(strcmp(shown, c"ft-in".as_ptr().cast_mut()) == 0)
-        && !(strcmp(shown, c"in".as_ptr().cast_mut()) == 0)
-    {
-        setstr(
-            display,
-            c"units".as_ptr().cast_mut(),
-            if (metric as i32) != 0 {
-                c"mm".as_ptr().cast_mut()
-            } else {
-                c"ft-in".as_ptr().cast_mut()
-            },
-        );
+    let shown = display.view().text(c"units");
+    if !metric_unit(shown) && shown != c"ft-in" && shown != c"in" {
+        display.set_text(c"units", if metric { c"mm" } else { c"ft-in" });
     }
-    let f: f64 = num(display, c"fraction".as_ptr().cast_mut());
-    if f != 2.0f64 && f != 4.0f64 && f != 8.0f64 && f != 16.0f64 && f != 32.0f64 {
-        setnum(display, c"fraction".as_ptr().cast_mut(), 8.0f64);
+    if !matches!(
+        display.view().num(c"fraction"),
+        2.0 | 4.0 | 8.0 | 16.0 | 32.0
+    ) {
+        display.set_number(c"fraction", 8.0);
     }
-    if !get(display, c"decimals".as_ptr().cast_mut()).is_null()
-        && (*get(display, c"decimals".as_ptr().cast_mut())).kind == NUMBER
-    {
-        setnum(
-            display,
-            c"decimals".as_ptr().cast_mut(),
-            clamp(
-                round(num(display, c"decimals".as_ptr().cast_mut())),
-                0.0f64,
-                4.0f64,
-            ),
+    if display.view().field(c"decimals").kind() == NUMBER {
+        display.set_number(
+            c"decimals",
+            display.view().num(c"decimals").round().clamp(0.0, 4.0),
         );
     } else {
-        put(display, c"decimals".as_ptr().cast_mut(), node(NIL));
+        display.set_null(c"decimals");
+    }
+}
+
+/// # Safety
+/// The editor thread must exclusively own the plan, separate from preferences.
+#[no_mangle]
+pub unsafe extern "C" fn normalize_plan_units(p: *mut Json) {
+    normalize_display(&mut PlanEdit::from_raw(p), PlanRef::from_raw(app.prefs));
+}
+
+fn default_grid(metric: bool) -> f64 {
+    if metric {
+        10.0 / 25.4
+    } else {
+        1.0
+    }
+}
+
+fn update_display(prefs: &mut PlanEdit<'_>, u: i32, fraction: i32) {
+    let previous = metric_unit(prefs.view().text(c"units"));
+    if previous != (u >= MM)
+        && !prefs.view().field(c"grid").is_null()
+        && (prefs.view().num(c"grid") - default_grid(previous)).abs() < 1e-6
+    {
+        prefs.set_number(c"grid", default_grid(u >= MM));
+    }
+    if !prefs.view().is(c"units", unit_name(u)) {
+        prefs.set_text(c"units", unit_name(u));
+    }
+    if prefs.view().num(c"fraction") != f64::from(fraction) {
+        prefs.set_number(c"fraction", f64::from(fraction));
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sync_plan_display() {
-    if app.prefs.is_null() || plan().is_null() {
-        return;
-    }
-    let u: i32 = units(plan());
-    let previous: bool = metric_unit(text(app.prefs, c"units".as_ptr().cast_mut()));
-    if ((previous as i32) != ((u >= MM) as i32)
-        && !get(app.prefs, c"grid".as_ptr().cast_mut()).is_null()
-        && fabs(
-            num(app.prefs, c"grid".as_ptr().cast_mut())
-                - (if (previous as i32) != 0 {
-                    (10.0f64 / 25.4f64)
-                } else {
-                    1.0f64
-                }),
-        ) < 1e-06f64)
-    {
-        setnum(
-            app.prefs,
-            c"grid".as_ptr().cast_mut(),
-            if u >= MM { (10.0f64 / 25.4f64) } else { 1.0f64 },
-        );
-    }
-    if !is(
-        app.prefs,
-        c"units".as_ptr().cast_mut(),
-        unit_names[u as usize],
-    ) {
-        setstr(
-            app.prefs,
-            c"units".as_ptr().cast_mut(),
-            unit_names[u as usize],
-        );
-    }
-    if num(app.prefs, c"fraction".as_ptr().cast_mut()) != (plan_fraction(plan()) as f64) {
-        setnum(
-            app.prefs,
-            c"fraction".as_ptr().cast_mut(),
-            plan_fraction(plan()) as f64,
-        );
+    let p = plan();
+    if !app.prefs.is_null() && !p.is_null() {
+        let u = units(p);
+        let fraction = plan_fraction(p);
+        update_display(&mut PlanEdit::from_raw(app.prefs), u, fraction);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn metric_plan(p: *mut Json) -> bool {
-    return (is(
-        p,
-        c"units".as_ptr().cast_mut(),
-        c"metric".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (!is(
-            p,
-            c"units".as_ptr().cast_mut(),
-            c"imperial".as_ptr().cast_mut(),
-        ) && units(p) >= MM);
+    let view = PlanRef::from_raw(p);
+    view.is(c"units", c"metric") || (!view.is(c"units", c"imperial") && units(p) >= MM)
 }
 
 unsafe fn system_of(p: *mut Json) -> *mut i8 {
@@ -1764,7 +1703,7 @@ unsafe fn read_template(owner: *mut c_void, mode: i32) -> *mut Json {
     let path: *mut u16 = select_path(
         false,
         wide_ptr!("house"),
-        &raw mut template_filter as *mut u16,
+        TEMPLATE_FILTER.as_ptr().cast_mut(),
     );
     if path.is_null() {
         return null_mut::<Json>();
@@ -1960,7 +1899,7 @@ unsafe fn export_template(t: *mut Json, defaults: bool) {
         path,
         true,
         wide_ptr!("house"),
-        &raw mut template_filter as *mut u16,
+        TEMPLATE_FILTER.as_ptr().cast_mut(),
     ) {
         if !plan_target(path) || _wcsicmp(path, &raw mut app.path as *mut u16) == 0 {
             notice(wide_ptr!("Choose a separate .house file for the template."));
@@ -3328,7 +3267,7 @@ unsafe fn templates() {
         app.instance,
         (219u16 as u64) as *mut u16,
         app.main,
-        template_proc as *mut c_void,
+        template_proc,
         &raw mut d as i64,
     );
     preview_template(&raw mut d.preview, null_mut::<Json>());

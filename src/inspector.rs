@@ -52,7 +52,7 @@ struct Chooser {
     pub selected: i32,
     pub title: *mut u16,
     pub button: *mut u16,
-    pub filter: *mut c_void,
+    pub filter: Option<FilterRows>,
     pub layout: DialogLayout,
 }
 unsafe fn describe(h: *mut c_void, c: *mut Chooser) {
@@ -89,14 +89,11 @@ unsafe fn filter_list(h: *mut c_void, c: *mut Chooser) {
     SendDlgItemMessageW(h, 11, 11u32, 0u64, 0i64);
     SendDlgItemMessageW(h, 11, 388u32, 0u64, 0i64);
     let mut selected0: i32 = 0;
-    if !(*c).filter.is_null() {
+    if let Some(filter) = (*c).filter {
         while count((*c).rows) != 0 {
             remove_at((*c).rows, count((*c).rows) - 1);
         }
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut Json, *mut u16)>((*c).filter)(
-            (*c).rows,
-            &raw mut query as *mut u16,
-        );
+        filter((*c).rows, &raw mut query as *mut u16);
     }
     {
         let mut i: i32 = 0;
@@ -110,7 +107,7 @@ unsafe fn filter_list(h: *mut c_void, c: *mut Chooser) {
                     ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
                     text(row, c"label".as_ptr().cast_mut()),
                 );
-                if (*c).filter.is_null()
+                if (*c).filter.is_none()
                     && !contains_text(&raw mut title as *mut u16, &raw mut query as *mut u16)
                 {
                     wide(
@@ -241,7 +238,7 @@ pub unsafe extern "C" fn choose_item(
     initial: i32,
     button: *mut u16,
 ) -> i32 {
-    return choose_filtered(owner, title, rows, initial, button, null_mut::<c_void>());
+    return choose_filtered(owner, title, rows, initial, button, None);
 }
 
 #[no_mangle]
@@ -251,7 +248,7 @@ pub unsafe extern "C" fn choose_filtered(
     rows: *mut Json,
     initial: i32,
     button: *mut u16,
-    filter: *mut c_void,
+    filter: Option<FilterRows>,
 ) -> i32 {
     if visiting_specs() {
         return -1i32;
@@ -268,7 +265,7 @@ pub unsafe extern "C" fn choose_filtered(
         app.instance,
         (206u16 as u64) as *mut u16,
         if !owner.is_null() { owner } else { app.main },
-        chooser_proc as *mut c_void,
+        chooser_proc,
         &raw mut c as i64,
     );
     return if r > 0i64 { ((r as i32) - 1) } else { (-1i32) };
@@ -472,7 +469,7 @@ unsafe fn number_style(h: *mut c_void) {
         setstr(
             draft,
             c"units".as_ptr().cast_mut(),
-            unit_names[dialog_units as usize],
+            unit_name(dialog_units).as_ptr().cast_mut(),
         );
     }
     if dialog_fraction != 0 {
@@ -507,14 +504,18 @@ unsafe fn number_style(h: *mut c_void) {
         owner: h,
         ..Default::default()
     };
-    ui.on_edit = number_style_changed as *mut c_void;
+    ui.on_edit = Some(number_style_changed);
     ui.context = draft as *mut c_void;
     if inspect_settings(&raw mut ui) {
         dialog_units = -1i32;
         {
             let mut k: i32 = FEET;
             while k <= METERS {
-                if is(draft, c"units".as_ptr().cast_mut(), unit_names[k as usize]) {
+                if is(
+                    draft,
+                    c"units".as_ptr().cast_mut(),
+                    unit_name(k).as_ptr().cast_mut(),
+                ) {
                     dialog_units = k;
                 }
                 k += 1;
@@ -1713,11 +1714,9 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
         }
     }
     SetDlgItemTextW(h, 13, wide_ptr!(""));
-    if !(*(*state).options).on_edit.is_null() && !(*state).updating {
+    if let Some(edit) = (*(*state).options).on_edit.filter(|_| !(*state).updating) {
         (*state).updating = true;
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Json, *mut c_void)>(
-            (*(*state).options).on_edit,
-        )(h, (*state).changes, (*(*state).options).context);
+        edit(h, (*state).changes, (*(*state).options).context);
         (*state).updating = false;
         if !(*(*state).options).validation_error.is_null() {
             SetDlgItemTextW(h, 13, (*(*state).options).validation_error);
@@ -1797,11 +1796,9 @@ unsafe fn show_page(h: *mut c_void, s: *mut InspectorState, start: i32) {
     if !(*s).pane.is_null() {
         page_preview(h, s);
     }
-    if !(*(*s).options).on_edit.is_null() && start >= 0 {
+    if let Some(edit) = (*(*s).options).on_edit.filter(|_| start >= 0) {
         (*s).updating = true;
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Json, *mut c_void)>(
-            (*(*s).options).on_edit,
-        )(h, (*s).changes, (*(*s).options).context);
+        edit(h, (*s).changes, (*(*s).options).context);
         (*s).updating = false;
     }
 }
@@ -2066,7 +2063,7 @@ unsafe fn update_preview(h: *mut c_void, s: *mut InspectorState) {
     if (*s).pane.is_null() {
         return;
     }
-    if !(*(*s).options).diagram.is_null() {
+    if !(*(*s).options).diagram.is_none() {
         InvalidateRect((*s).pane, null_mut::<tagRECT>(), 0);
         return;
     }
@@ -2103,7 +2100,7 @@ unsafe extern "C" fn pane_proc(
     if msg == 20u32 {
         return 1i64;
     }
-    if msg == 15u32 || (msg == 792u32 && wp != 0 && !(*(*s).options).diagram.is_null()) {
+    if msg == 15u32 || (msg == 792u32 && wp != 0 && !(*(*s).options).diagram.is_none()) {
         let mut ps: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
         let dc: *mut c_void = if msg == 792u32 {
             (wp as *mut c_void)
@@ -2116,14 +2113,11 @@ unsafe extern "C" fn pane_proc(
         let bmp: *mut c_void = CreateCompatibleBitmap(dc, r.right, r.bottom);
         let old: *mut c_void = SelectObject(back, bmp);
         let mut drawn: bool = false;
-        if !(*(*s).options).diagram.is_null() {
+        if let Some(diagram) = (*(*s).options).diagram {
             let draft: *mut Json = inspector_draft((*(*s).options).target, (*s).changes);
             let font: *mut c_void =
                 SelectObject(back, SendMessageW(h, 49u32, 0u64, 0i64) as *mut c_void);
-            transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut c_void, tagRECT, *mut Json, *mut c_void),
-            >((*(*s).options).diagram)(back, r, draft, (*(*s).options).context);
+            diagram(back, r, draft, (*(*s).options).context);
             SelectObject(back, font);
             drop(draft);
             drawn = true;
@@ -2171,7 +2165,7 @@ unsafe extern "C" fn pane_proc(
         }
         return 0i64;
     }
-    if !(*(*s).options).diagram.is_null() {
+    if !(*(*s).options).diagram.is_none() {
         return DefSubclassProc(h, msg, wp, lp);
     }
     if msg == 7u32 || msg == 8u32 {
@@ -2299,7 +2293,7 @@ unsafe fn preview_controls(
     width: i32,
     height: i32,
 ) {
-    if !(*(*s).options).diagram.is_null() {
+    if !(*(*s).options).diagram.is_none() {
         (*s).pane = preview_control(
             h,
             PREVIEW_PANE,
@@ -2542,13 +2536,13 @@ unsafe fn place_preview(h: *mut c_void, s: *mut InspectorState, dx: i32, dy: i32
     let mut pane: tagRECT = dialog_rect(
         h,
         x,
-        if !(*(*s).options).diagram.is_null() {
+        if !(*(*s).options).diagram.is_none() {
             y
         } else {
             (y + 20)
         },
         width,
-        if !(*(*s).options).diagram.is_null() {
+        if !(*(*s).options).diagram.is_none() {
             (height + 36)
         } else {
             height
@@ -2559,7 +2553,7 @@ unsafe fn place_preview(h: *mut c_void, s: *mut InspectorState, dx: i32, dy: i32
     pane.top += top;
     pane.bottom += dy;
     position_control(h, PREVIEW_PANE, pane);
-    if (*(*s).options).diagram.is_null() {
+    if (*(*s).options).diagram.is_none() {
         let mut combo: tagRECT = dialog_rect(h, x, y, width - 41, 100);
         OffsetRect(&raw mut combo, push, top);
         combo.right += grow;
@@ -2992,7 +2986,7 @@ unsafe fn settings_help(h: *mut c_void, s: *mut InspectorState) {
         wide_ptr!("Help for %.280ls"),
         (*ui).title,
     );
-    swprintf(  &raw mut message  as *mut u16 , (((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls%lsSearch by field or panel name. Use Ctrl+Tab or Ctrl+F6 to change panels. Hold Shift to go back. Drag the dividers to adjust the column widths.%ls%ls%ls\n\nChoose OK to keep your edits or Cancel to discard them."),  if ! topic .is_null() { topic } else { wide_ptr!("") } ,  if ! topic .is_null() { wide_ptr!("\n\n") } else { wide_ptr!("") } ,  if  (GetWindowLongPtrW(GetDlgItem(h, 14),  -16i32 ) &  268435456i64 ) != 0  { wide_ptr!("\n\nNumber style changes the display of distances and angles for this session. A length can include a calculation, such as 36 in + 6 in. Use spaces around a division sign.") } else { wide_ptr!("") } ,  if ! (*ui).mixed .is_null() { wide_ptr!("\n\nNo Change leaves each selected item as it was. Type N in a value field to restore No Change. A filled checkbox indicates that the selections differ.") } else { wide_ptr!("") } ,  if  ! (*s).pane .is_null() &&  (*ui).diagram .is_null()  { wide_ptr!("\n\nDrag in the 3D preview to orbit. Use the mouse wheel to zoom and Fit to reset the view.") } else { wide_ptr!("") } );
+    swprintf(  &raw mut message  as *mut u16 , (((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls%lsSearch by field or panel name. Use Ctrl+Tab or Ctrl+F6 to change panels. Hold Shift to go back. Drag the dividers to adjust the column widths.%ls%ls%ls\n\nChoose OK to keep your edits or Cancel to discard them."),  if ! topic .is_null() { topic } else { wide_ptr!("") } ,  if ! topic .is_null() { wide_ptr!("\n\n") } else { wide_ptr!("") } ,  if  (GetWindowLongPtrW(GetDlgItem(h, 14),  -16i32 ) &  268435456i64 ) != 0  { wide_ptr!("\n\nNumber style changes the display of distances and angles for this session. A length can include a calculation, such as 36 in + 6 in. Use spaces around a division sign.") } else { wide_ptr!("") } ,  if ! (*ui).mixed .is_null() { wide_ptr!("\n\nNo Change leaves each selected item as it was. Type N in a value field to restore No Change. A filled checkbox indicates that the selections differ.") } else { wide_ptr!("") } ,  if  ! (*s).pane .is_null() &&  (*ui).diagram.is_none()  { wide_ptr!("\n\nDrag in the 3D preview to orbit. Use the mouse wheel to zoom and Fit to reset the view.") } else { wide_ptr!("") } );
     native_prompt(
         h,
         &raw mut message as *mut u16,
@@ -3046,7 +3040,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         filter_pages(h, s);
         if !(*s).schema.is_null()
             || ((*(*s).options).material as i32) != 0
-            || !(*(*s).options).diagram.is_null()
+            || !(*(*s).options).diagram.is_none()
         {
             setup_preview(h, s);
         }
@@ -3063,7 +3057,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     if msg == 275u32
         && wp == (PREVIEW_TIMER as u64)
         && !s.is_null()
-        && (!(*s).pane.is_null() || !(*(*s).options).on_edit.is_null())
+        && (!(*s).pane.is_null() || !(*(*s).options).on_edit.is_none())
     {
         KillTimer(h, PREVIEW_TIMER as u64);
         (*s).quiet = true;
@@ -3200,7 +3194,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         }
         return 1i64;
     }
-    if ((((*(*s).options).material as i32) != 0 || !(*(*s).options).on_edit.is_null())
+    if ((((*(*s).options).material as i32) != 0 || !(*(*s).options).on_edit.is_none())
         && ctrl >= FIELD_ID
         && ctrl < FIELD_ID + (*s).n
         && (event == 0 || event == 1 || (((*(*s).options).material as i32) != 0 && event == 512)))
@@ -3212,7 +3206,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         (*s).quiet = false;
         return 1i64;
     }
-    if ((!(*s).pane.is_null() || !(*(*s).options).on_edit.is_null())
+    if ((!(*s).pane.is_null() || !(*(*s).options).on_edit.is_none())
         && ctrl >= FIELD_ID
         && ctrl < FIELD_ID + (*s).n
         && (event == 768
@@ -3325,7 +3319,7 @@ pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
     let preview: bool = app.spec_edit;
     app.spec_edit = false;
     if !(*options).material
-        && (*options).diagram.is_null()
+        && (*options).diagram.is_none()
         && (preview as i32) != 0
         && selection_count() != 0
     {
@@ -3343,7 +3337,7 @@ pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
         } else {
             app.main
         },
-        settings_proc as *mut c_void,
+        settings_proc,
         &raw mut s as i64,
     ) == 1i64;
     if ok {

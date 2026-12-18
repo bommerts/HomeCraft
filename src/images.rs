@@ -327,7 +327,7 @@ unsafe fn save_layout(path: *mut u16, o: *mut Json, size: ImageLayout, three: bo
         size.width,
         size.height,
         o,
-        picture_rows as *mut c_void,
+        Some(picture_rows),
         &raw mut im as *mut c_void,
         null_mut::<i32>(),
     );
@@ -557,7 +557,7 @@ pub unsafe extern "C" fn export_plan_image() -> bool {
         ..Default::default()
     };
     ui.context = o as *mut c_void;
-    ui.on_edit = image_edit as *mut c_void;
+    ui.on_edit = Some(image_edit);
     let mut ok: bool = true;
     if inspect_settings(&raw mut ui) {
         snprintf(

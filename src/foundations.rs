@@ -2211,7 +2211,7 @@ pub unsafe extern "C" fn foundation_vents(
     p: *mut Json,
     w: *mut Json,
     faces: *mut Faces,
-    build: *mut c_void,
+    build: Option<VentBuilder>,
     ctx: *mut c_void,
 ) -> i32 {
     let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
@@ -2298,11 +2298,8 @@ pub unsafe extern "C" fn foundation_vents(
                                 along(w, pos),
                                 mul(normal, num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64),
                             );
-                            if !build.is_null() {
-                                transmute::<
-                                    *mut c_void,
-                                    unsafe extern "C" fn(*mut c_void, V, V, V, f64, f64),
-                                >(build)(
+                            if let Some(build) = build {
+                                build(
                                     ctx,
                                     c,
                                     axis,
@@ -3140,13 +3137,7 @@ pub unsafe extern "C" fn foundation_command(cmd: i32) -> bool {
                 delete_foundation(false);
             }
             SLAB_DRAW | SLAB_EDGE | SLAB_CUT => {
-                start_sketch(
-                    RECT_TOOL,
-                    cmd,
-                    true,
-                    place_slab as *mut c_void,
-                    null_mut::<Json>(),
-                );
+                start_sketch(RECT_TOOL, cmd, true, Some(place_slab), null_mut::<Json>());
             }
             ROUND_PIER | SQUARE_PAD => {
                 start_variant(RECT_TOOL, cmd, null_mut::<Json>());

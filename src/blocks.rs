@@ -872,7 +872,7 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
         fields: &raw mut f as *mut Setting,
         count: n,
         context: &raw mut edit as *mut c_void,
-        on_edit: resize_block as *mut c_void,
+        on_edit: Some(resize_block),
         ..Default::default()
     };
     edit.ui = &raw mut ui;

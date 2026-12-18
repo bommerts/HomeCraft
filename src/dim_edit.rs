@@ -881,7 +881,7 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
         count: n,
         defaults: s,
         context: d as *mut c_void,
-        on_edit: dimension_changed as *mut c_void,
+        on_edit: Some(dimension_changed),
         ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
@@ -1191,7 +1191,7 @@ unsafe fn extension_dialog(d: *mut Json, i: i32, s: *mut Json) -> bool {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32),
         context: &raw mut state as *mut c_void,
-        on_edit: extension_changed as *mut c_void,
+        on_edit: Some(extension_changed),
         ..Default::default()
     };
     state.ui = &raw mut ui;
@@ -1359,7 +1359,7 @@ unsafe fn segment_dialog(d: *mut Json, i: i32, l: *mut DimLayout) -> bool {
         target: params,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32),
-        on_edit: segment_changed as *mut c_void,
+        on_edit: Some(segment_changed),
         ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
@@ -1481,7 +1481,14 @@ pub unsafe extern "C" fn dim_edit_command(cmd: i32) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn dim_handles(d: *mut Json, visit: *mut c_void, data: *mut c_void) {
+pub unsafe extern "C" fn dim_handles(
+    d: *mut Json,
+    visit: Option<unsafe extern "C" fn(*mut c_void, i32, V)>,
+    data: *mut c_void,
+) {
+    let Some(visit) = visit else {
+        return;
+    };
     if d.is_null() || get(d, c"a".as_ptr().cast_mut()).is_null() || dim_count(d) > DIM_MAX_POINTS {
         return;
     }
@@ -1498,16 +1505,8 @@ pub unsafe extern "C" fn dim_handles(d: *mut Json, visit: *mut c_void, data: *mu
                             continue 'cycle1;
                         }
                     }
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32, V)>(visit)(
-                        data,
-                        DIM_GAP_GRIP + f.index,
-                        f.start,
-                    );
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32, V)>(visit)(
-                        data,
-                        DIM_OVER_GRIP + f.index,
-                        f.end,
-                    );
+                    visit(data, DIM_GAP_GRIP + f.index, f.start);
+                    visit(data, DIM_OVER_GRIP + f.index, f.end);
                 }
                 i += 1;
             }
@@ -1516,11 +1515,7 @@ pub unsafe extern "C" fn dim_handles(d: *mut Json, visit: *mut c_void, data: *mu
         {
             let mut j: i32 = 0;
             while j < dim_count(d) {
-                transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32, V)>(visit)(
-                    data,
-                    DIM_GRIP + j,
-                    dim_point(d, j),
-                );
+                visit(data, DIM_GRIP + j, dim_point(d, j));
                 j += 1;
             }
         }
@@ -1536,12 +1531,8 @@ pub unsafe extern "C" fn dim_handles(d: *mut Json, visit: *mut c_void, data: *mu
                                 continue 'cycle3;
                             }
                         }
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32, V)>(visit)(
-                            data,
-                            DIM_LABEL_GRIP + (*t).seg,
-                            (*t).center,
-                        );
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32, V)>(visit)(
+                        visit(data, DIM_LABEL_GRIP + (*t).seg, (*t).center);
+                        visit(
                             data,
                             DIM_ROTATE_GRIP + (*t).seg,
                             add(
@@ -1556,17 +1547,9 @@ pub unsafe extern "C" fn dim_handles(d: *mut Json, visit: *mut c_void, data: *mu
             let lo: V = (*l.feet.offset(0isize)).foot;
             let hi: V = (*l.feet.offset((l.n - 1) as isize)).foot;
             let up: V = v(sin(l.angle), -cos(l.angle));
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32, V)>(visit)(
-                data,
-                DIM_EXTEND_LOW,
-                sub(lo, mul(l.u, l.size * 1.6f64)),
-            );
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32, V)>(visit)(
-                data,
-                DIM_EXTEND_HIGH,
-                add(hi, mul(l.u, l.size * 1.6f64)),
-            );
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i32, V)>(visit)(
+            visit(data, DIM_EXTEND_LOW, sub(lo, mul(l.u, l.size * 1.6f64)));
+            visit(data, DIM_EXTEND_HIGH, add(hi, mul(l.u, l.size * 1.6f64)));
+            visit(
                 data,
                 DIM_ADD_GRIP,
                 sub(
@@ -1607,11 +1590,7 @@ pub unsafe extern "C" fn dim_grip(d: *mut Json, q: V) -> i32 {
         best: ((handle_radius() + 4) as f64) / fmax(0.02f64, tool_zoom()),
         hit: 0,
     };
-    dim_handles(
-        d,
-        closest_dim_grip as *mut c_void,
-        &raw mut query as *mut c_void,
-    );
+    dim_handles(d, Some(closest_dim_grip), &raw mut query as *mut c_void);
     return query.hit;
 }
 

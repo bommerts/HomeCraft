@@ -1230,7 +1230,11 @@ pub unsafe extern "C" fn camera_cuts(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn slice_model(s: *mut Scene, camera: *mut Json, draw: *mut c_void) {
+pub unsafe extern "C" fn slice_model(
+    s: *mut Scene,
+    camera: *mut Json,
+    draw: unsafe extern "C" fn(*mut Scene),
+) {
     let mut view: Scene = *s;
     view.hide_facing = (flag(camera, c"hideFacing".as_ptr().cast_mut()) as i32) != 0
         && (view.camera_known as i32) != 0;
@@ -1345,7 +1349,7 @@ pub unsafe extern "C" fn slice_model(s: *mut Scene, camera: *mut Json, draw: *mu
             view.glass = Triangle::new(cut_glass);
         }
     }
-    transmute::<*mut c_void, unsafe extern "C" fn(*mut Scene)>(draw)(&raw mut view);
+    draw(&raw mut view);
     (*s).turning_plants = view.turning_plants;
     if sec.n == 0 {
         return;
@@ -1365,5 +1369,5 @@ pub unsafe extern "C" fn slice_model(s: *mut Scene, camera: *mut Json, draw: *mu
 
 #[no_mangle]
 pub unsafe extern "C" fn build_view(s: *mut Scene, camera: *mut Json) {
-    slice_model(s, camera, scene_build as *mut c_void);
+    slice_model(s, camera, scene_build);
 }

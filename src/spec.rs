@@ -1051,26 +1051,25 @@ unsafe fn apply_edits(fields: *mut Json, changes: *mut Json) -> bool {
         );
     }
     let old: *mut Json = plan();
-    let n: i32 = selection_count();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let before: *mut Json = selected_at(i);
-                let mut index: i32 = 0;
-                let group: *mut i8 = entity_position(old, before, &raw mut index);
-                let item: *mut Json = if before == app.preview_member {
-                    retained
-                } else {
-                    lookup(trial, group, index, before)
-                };
-                if i == 0 {
-                    select_one(item);
-                } else if !item.is_null() {
-                    toggle_selection(item);
-                }
+    // Selecting the first replacement clears the rest of the old selection.
+    // Resolve every item against the trial plan before changing any selection.
+    let mut replacements = Vec::with_capacity(selection_count() as usize);
+    for i in 0..selection_count() {
+        let before = selected_at(i);
+        let mut index = 0;
+        let group = entity_position(old, before, &raw mut index);
+        replacements.push(if before == app.preview_member {
+            retained
+        } else {
+            lookup(trial, group, index, before)
+        });
+    }
+    if let Some((&first, others)) = replacements.split_first() {
+        select_one(first);
+        for &item in others {
+            if !item.is_null() {
+                toggle_selection(item);
             }
-            i += 1;
         }
     }
     app.doc.plan = trial;

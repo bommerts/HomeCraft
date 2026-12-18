@@ -100,9 +100,10 @@ pub struct IMFActivateVtbl {
     pub GetCount: *mut c_void,
     pub GetItemByIndex: *mut c_void,
     pub CopyAllItems: *mut c_void,
-    pub ActivateObject: *mut c_void,
-    pub ShutdownObject: *mut c_void,
-    pub DetachObject: *mut c_void,
+    pub ActivateObject:
+        unsafe extern "system" fn(*mut IMFActivate, *mut _GUID, *mut *mut c_void) -> i32,
+    pub ShutdownObject: unsafe extern "system" fn(*mut IMFActivate) -> i32,
+    pub DetachObject: unsafe extern "system" fn(*mut IMFActivate) -> i32,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -119,22 +120,22 @@ pub struct IMFByteStream {
 pub struct IMFByteStreamVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IMFByteStream) -> u32,
     pub GetCapabilities: *mut c_void,
-    pub GetLength: *mut c_void,
+    pub GetLength: unsafe extern "system" fn(*mut IMFByteStream, *mut u64) -> i32,
     pub SetLength: *mut c_void,
     pub GetCurrentPosition: *mut c_void,
-    pub SetCurrentPosition: *mut c_void,
+    pub SetCurrentPosition: unsafe extern "system" fn(*mut IMFByteStream, u64) -> i32,
     pub IsEndOfStream: *mut c_void,
     pub Read: *mut c_void,
     pub BeginRead: *mut c_void,
     pub EndRead: *mut c_void,
-    pub Write: *mut c_void,
+    pub Write: unsafe extern "system" fn(*mut IMFByteStream, *mut u8, u32, *mut u32) -> i32,
     pub BeginWrite: *mut c_void,
     pub EndWrite: *mut c_void,
     pub Seek: *mut c_void,
-    pub Flush: *mut c_void,
-    pub Close: *mut c_void,
+    pub Flush: unsafe extern "system" fn(*mut IMFByteStream) -> i32,
+    pub Close: unsafe extern "system" fn(*mut IMFByteStream) -> i32,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -164,11 +165,12 @@ pub struct IMFMediaBuffer {
 pub struct IMFMediaBufferVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
-    pub Lock: *mut c_void,
-    pub Unlock: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IMFMediaBuffer) -> u32,
+    pub Lock:
+        unsafe extern "system" fn(*mut IMFMediaBuffer, *mut *mut u8, *mut u32, *mut u32) -> i32,
+    pub Unlock: unsafe extern "system" fn(*mut IMFMediaBuffer) -> i32,
     pub GetCurrentLength: *mut c_void,
-    pub SetCurrentLength: *mut c_void,
+    pub SetCurrentLength: unsafe extern "system" fn(*mut IMFMediaBuffer, u32) -> i32,
     pub GetMaxLength: *mut c_void,
 }
 #[repr(C)]
@@ -181,7 +183,7 @@ pub struct IMFMediaType {
 pub struct IMFMediaTypeVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IMFMediaType) -> u32,
     pub GetItem: *mut c_void,
     pub GetItemType: *mut c_void,
     pub CompareItem: *mut c_void,
@@ -200,10 +202,10 @@ pub struct IMFMediaTypeVtbl {
     pub SetItem: *mut c_void,
     pub DeleteItem: *mut c_void,
     pub DeleteAllItems: *mut c_void,
-    pub SetUINT32: *mut c_void,
-    pub SetUINT64: *mut c_void,
+    pub SetUINT32: unsafe extern "system" fn(*mut IMFMediaType, *mut _GUID, u32) -> i32,
+    pub SetUINT64: unsafe extern "system" fn(*mut IMFMediaType, *mut _GUID, u64) -> i32,
     pub SetDouble: *mut c_void,
-    pub SetGUID: *mut c_void,
+    pub SetGUID: unsafe extern "system" fn(*mut IMFMediaType, *mut _GUID, *mut _GUID) -> i32,
     pub SetString: *mut c_void,
     pub SetBlob: *mut c_void,
     pub SetUnknown: *mut c_void,
@@ -228,7 +230,7 @@ pub struct IMFSample {
 pub struct IMFSampleVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IMFSample) -> u32,
     pub GetItem: *mut c_void,
     pub GetItemType: *mut c_void,
     pub CompareItem: *mut c_void,
@@ -262,13 +264,14 @@ pub struct IMFSampleVtbl {
     pub GetSampleFlags: *mut c_void,
     pub SetSampleFlags: *mut c_void,
     pub GetSampleTime: *mut c_void,
-    pub SetSampleTime: *mut c_void,
+    pub SetSampleTime: unsafe extern "system" fn(*mut IMFSample, i64) -> i32,
     pub GetSampleDuration: *mut c_void,
-    pub SetSampleDuration: *mut c_void,
+    pub SetSampleDuration: unsafe extern "system" fn(*mut IMFSample, i64) -> i32,
     pub GetBufferCount: *mut c_void,
     pub GetBufferByIndex: *mut c_void,
-    pub ConvertToContiguousBuffer: *mut c_void,
-    pub AddBuffer: *mut c_void,
+    pub ConvertToContiguousBuffer:
+        unsafe extern "system" fn(*mut IMFSample, *mut *mut IMFMediaBuffer) -> i32,
+    pub AddBuffer: unsafe extern "system" fn(*mut IMFSample, *mut IMFMediaBuffer) -> i32,
     pub RemoveBufferByIndex: *mut c_void,
     pub RemoveAllBuffers: *mut c_void,
     pub GetTotalLength: *mut c_void,
@@ -284,16 +287,22 @@ pub struct IMFSinkWriter {
 pub struct IMFSinkWriterVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
-    pub AddStream: *mut c_void,
-    pub SetInputMediaType: *mut c_void,
-    pub BeginWriting: *mut c_void,
-    pub WriteSample: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IMFSinkWriter) -> u32,
+    pub AddStream:
+        unsafe extern "system" fn(*mut IMFSinkWriter, *mut IMFMediaType, *mut u32) -> i32,
+    pub SetInputMediaType: unsafe extern "system" fn(
+        *mut IMFSinkWriter,
+        u32,
+        *mut IMFMediaType,
+        *mut IMFAttributes,
+    ) -> i32,
+    pub BeginWriting: unsafe extern "system" fn(*mut IMFSinkWriter) -> i32,
+    pub WriteSample: unsafe extern "system" fn(*mut IMFSinkWriter, u32, *mut IMFSample) -> i32,
     pub SendStreamTick: *mut c_void,
     pub PlaceMarker: *mut c_void,
     pub NotifyEndOfSegment: *mut c_void,
     pub Flush: *mut c_void,
-    pub Finalize: *mut c_void,
+    pub Finalize: unsafe extern "system" fn(*mut IMFSinkWriter) -> i32,
     pub GetServiceForStream: *mut c_void,
     pub GetStatistics: *mut c_void,
 }
@@ -312,7 +321,8 @@ pub struct IMFTransformVtbl {
     pub GetStreamCount: *mut c_void,
     pub GetStreamIDs: *mut c_void,
     pub GetInputStreamInfo: *mut c_void,
-    pub GetOutputStreamInfo: *mut c_void,
+    pub GetOutputStreamInfo:
+        unsafe extern "system" fn(*mut IMFTransform, u32, *mut _MFT_OUTPUT_STREAM_INFO) -> i32,
     pub GetAttributes: *mut c_void,
     pub GetInputStreamAttributes: *mut c_void,
     pub GetOutputStreamAttributes: *mut c_void,
@@ -320,17 +330,25 @@ pub struct IMFTransformVtbl {
     pub AddInputStreams: *mut c_void,
     pub GetInputAvailableType: *mut c_void,
     pub GetOutputAvailableType: *mut c_void,
-    pub SetInputType: *mut c_void,
-    pub SetOutputType: *mut c_void,
+    pub SetInputType:
+        unsafe extern "system" fn(*mut IMFTransform, u32, *mut IMFMediaType, u32) -> i32,
+    pub SetOutputType:
+        unsafe extern "system" fn(*mut IMFTransform, u32, *mut IMFMediaType, u32) -> i32,
     pub GetInputCurrentType: *mut c_void,
     pub GetOutputCurrentType: *mut c_void,
     pub GetInputStatus: *mut c_void,
     pub GetOutputStatus: *mut c_void,
     pub SetOutputBounds: *mut c_void,
     pub ProcessEvent: *mut c_void,
-    pub ProcessMessage: *mut c_void,
-    pub ProcessInput: *mut c_void,
-    pub ProcessOutput: *mut c_void,
+    pub ProcessMessage: unsafe extern "system" fn(*mut IMFTransform, i32, u64) -> i32,
+    pub ProcessInput: unsafe extern "system" fn(*mut IMFTransform, u32, *mut IMFSample, u32) -> i32,
+    pub ProcessOutput: unsafe extern "system" fn(
+        *mut IMFTransform,
+        u32,
+        u32,
+        *mut _MFT_OUTPUT_DATA_BUFFER,
+        *mut u32,
+    ) -> i32,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -347,9 +365,14 @@ pub struct IPropertyBag2 {
 pub struct IPropertyBag2Vtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IPropertyBag2) -> u32,
     pub Read: *mut c_void,
-    pub Write: *mut c_void,
+    pub Write: unsafe extern "system" fn(
+        *mut IPropertyBag2,
+        u32,
+        *mut tagPROPBAG2,
+        *mut tagVARIANT,
+    ) -> i32,
     pub CountProperties: *mut c_void,
     pub GetPropertyInfo: *mut c_void,
     pub LoadObject: *mut c_void,
@@ -364,17 +387,18 @@ pub struct IStream {
 pub struct IStreamVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IStream) -> u32,
     pub Read: *mut c_void,
-    pub Write: *mut c_void,
-    pub Seek: *mut c_void,
+    pub Write: unsafe extern "system" fn(*mut IStream, *mut c_void, u32, *mut u32) -> i32,
+    pub Seek:
+        unsafe extern "system" fn(*mut IStream, _LARGE_INTEGER, u32, *mut _ULARGE_INTEGER) -> i32,
     pub SetSize: *mut c_void,
     pub CopyTo: *mut c_void,
-    pub Commit: *mut c_void,
+    pub Commit: unsafe extern "system" fn(*mut IStream, u32) -> i32,
     pub Revert: *mut c_void,
     pub LockRegion: *mut c_void,
     pub UnlockRegion: *mut c_void,
-    pub Stat: *mut c_void,
+    pub Stat: unsafe extern "system" fn(*mut IStream, *mut tagSTATSTG, u32) -> i32,
     pub Clone: *mut c_void,
 }
 #[repr(C)]
@@ -385,9 +409,10 @@ pub struct IUnknown {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct IUnknownVtbl {
-    pub QueryInterface: *mut c_void,
+    pub QueryInterface:
+        unsafe extern "system" fn(*mut IUnknown, *mut _GUID, *mut *mut c_void) -> i32,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IUnknown) -> u32,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -404,7 +429,7 @@ pub struct IWICBitmapDecoder {
 pub struct IWICBitmapDecoderVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICBitmapDecoder) -> u32,
     pub QueryCapability: *mut c_void,
     pub Initialize: *mut c_void,
     pub GetContainerFormat: *mut c_void,
@@ -415,7 +440,11 @@ pub struct IWICBitmapDecoderVtbl {
     pub GetColorContexts: *mut c_void,
     pub GetThumbnail: *mut c_void,
     pub GetFrameCount: *mut c_void,
-    pub GetFrame: *mut c_void,
+    pub GetFrame: unsafe extern "system" fn(
+        *mut IWICBitmapDecoder,
+        u32,
+        *mut *mut IWICBitmapFrameDecode,
+    ) -> i32,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -427,16 +456,20 @@ pub struct IWICBitmapEncoder {
 pub struct IWICBitmapEncoderVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
-    pub Initialize: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICBitmapEncoder) -> u32,
+    pub Initialize: unsafe extern "system" fn(*mut IWICBitmapEncoder, *mut IStream, i32) -> i32,
     pub GetContainerFormat: *mut c_void,
     pub GetEncoderInfo: *mut c_void,
     pub SetColorContexts: *mut c_void,
     pub SetPalette: *mut c_void,
     pub SetThumbnail: *mut c_void,
     pub SetPreview: *mut c_void,
-    pub CreateNewFrame: *mut c_void,
-    pub Commit: *mut c_void,
+    pub CreateNewFrame: unsafe extern "system" fn(
+        *mut IWICBitmapEncoder,
+        *mut *mut IWICBitmapFrameEncode,
+        *mut *mut IPropertyBag2,
+    ) -> i32,
+    pub Commit: unsafe extern "system" fn(*mut IWICBitmapEncoder) -> i32,
     pub GetMetadataQueryWriter: *mut c_void,
 }
 #[repr(C)]
@@ -449,8 +482,8 @@ pub struct IWICBitmapFrameDecode {
 pub struct IWICBitmapFrameDecodeVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
-    pub GetSize: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICBitmapFrameDecode) -> u32,
+    pub GetSize: unsafe extern "system" fn(*mut IWICBitmapFrameDecode, *mut u32, *mut u32) -> i32,
     pub GetPixelFormat: *mut c_void,
     pub GetResolution: *mut c_void,
     pub CopyPalette: *mut c_void,
@@ -469,17 +502,19 @@ pub struct IWICBitmapFrameEncode {
 pub struct IWICBitmapFrameEncodeVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
-    pub Initialize: *mut c_void,
-    pub SetSize: *mut c_void,
-    pub SetResolution: *mut c_void,
-    pub SetPixelFormat: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICBitmapFrameEncode) -> u32,
+    pub Initialize:
+        unsafe extern "system" fn(*mut IWICBitmapFrameEncode, *mut IPropertyBag2) -> i32,
+    pub SetSize: unsafe extern "system" fn(*mut IWICBitmapFrameEncode, u32, u32) -> i32,
+    pub SetResolution: unsafe extern "system" fn(*mut IWICBitmapFrameEncode, f64, f64) -> i32,
+    pub SetPixelFormat: unsafe extern "system" fn(*mut IWICBitmapFrameEncode, *mut _GUID) -> i32,
     pub SetColorContexts: *mut c_void,
     pub SetPalette: *mut c_void,
     pub SetThumbnail: *mut c_void,
-    pub WritePixels: *mut c_void,
+    pub WritePixels:
+        unsafe extern "system" fn(*mut IWICBitmapFrameEncode, u32, u32, u32, *mut u8) -> i32,
     pub WriteSource: *mut c_void,
-    pub Commit: *mut c_void,
+    pub Commit: unsafe extern "system" fn(*mut IWICBitmapFrameEncode) -> i32,
     pub GetMetadataQueryWriter: *mut c_void,
 }
 #[repr(C)]
@@ -492,13 +527,19 @@ pub struct IWICBitmapScaler {
 pub struct IWICBitmapScalerVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICBitmapScaler) -> u32,
     pub GetSize: *mut c_void,
     pub GetPixelFormat: *mut c_void,
     pub GetResolution: *mut c_void,
     pub CopyPalette: *mut c_void,
     pub CopyPixels: *mut c_void,
-    pub Initialize: *mut c_void,
+    pub Initialize: unsafe extern "system" fn(
+        *mut IWICBitmapScaler,
+        *mut IWICBitmapSource,
+        u32,
+        u32,
+        i32,
+    ) -> i32,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -510,12 +551,13 @@ pub struct IWICBitmapSource {
 pub struct IWICBitmapVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICBitmap) -> u32,
     pub GetSize: *mut c_void,
     pub GetPixelFormat: *mut c_void,
     pub GetResolution: *mut c_void,
     pub CopyPalette: *mut c_void,
-    pub CopyPixels: *mut c_void,
+    pub CopyPixels:
+        unsafe extern "system" fn(*mut IWICBitmap, *mut WICRect, u32, u32, *mut u8) -> i32,
     pub Lock: *mut c_void,
     pub SetPalette: *mut c_void,
     pub SetResolution: *mut c_void,
@@ -530,13 +572,22 @@ pub struct IWICFormatConverter {
 pub struct IWICFormatConverterVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICFormatConverter) -> u32,
     pub GetSize: *mut c_void,
     pub GetPixelFormat: *mut c_void,
     pub GetResolution: *mut c_void,
     pub CopyPalette: *mut c_void,
-    pub CopyPixels: *mut c_void,
-    pub Initialize: *mut c_void,
+    pub CopyPixels:
+        unsafe extern "system" fn(*mut IWICFormatConverter, *mut WICRect, u32, u32, *mut u8) -> i32,
+    pub Initialize: unsafe extern "system" fn(
+        *mut IWICFormatConverter,
+        *mut IWICBitmapSource,
+        *mut _GUID,
+        i32,
+        *mut IWICPalette,
+        f64,
+        i32,
+    ) -> i32,
     pub CanConvert: *mut c_void,
 }
 #[repr(C)]
@@ -549,22 +600,50 @@ pub struct IWICImagingFactory {
 pub struct IWICImagingFactoryVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
-    pub CreateDecoderFromFilename: *mut c_void,
-    pub CreateDecoderFromStream: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICImagingFactory) -> u32,
+    pub CreateDecoderFromFilename: unsafe extern "system" fn(
+        *mut IWICImagingFactory,
+        *mut u16,
+        *mut _GUID,
+        u32,
+        i32,
+        *mut *mut IWICBitmapDecoder,
+    ) -> i32,
+    pub CreateDecoderFromStream: unsafe extern "system" fn(
+        *mut IWICImagingFactory,
+        *mut IStream,
+        *mut _GUID,
+        i32,
+        *mut *mut IWICBitmapDecoder,
+    ) -> i32,
     pub CreateDecoderFromFileHandle: *mut c_void,
     pub CreateComponentInfo: *mut c_void,
     pub CreateDecoder: *mut c_void,
-    pub CreateEncoder: *mut c_void,
+    pub CreateEncoder: unsafe extern "system" fn(
+        *mut IWICImagingFactory,
+        *mut _GUID,
+        *mut _GUID,
+        *mut *mut IWICBitmapEncoder,
+    ) -> i32,
     pub CreatePalette: *mut c_void,
-    pub CreateFormatConverter: *mut c_void,
-    pub CreateBitmapScaler: *mut c_void,
+    pub CreateFormatConverter:
+        unsafe extern "system" fn(*mut IWICImagingFactory, *mut *mut IWICFormatConverter) -> i32,
+    pub CreateBitmapScaler:
+        unsafe extern "system" fn(*mut IWICImagingFactory, *mut *mut IWICBitmapScaler) -> i32,
     pub CreateBitmapClipper: *mut c_void,
     pub CreateBitmapFlipRotator: *mut c_void,
-    pub CreateStream: *mut c_void,
+    pub CreateStream:
+        unsafe extern "system" fn(*mut IWICImagingFactory, *mut *mut IWICStream) -> i32,
     pub CreateColorContext: *mut c_void,
     pub CreateColorTransformer: *mut c_void,
-    pub CreateBitmap: *mut c_void,
+    pub CreateBitmap: unsafe extern "system" fn(
+        *mut IWICImagingFactory,
+        u32,
+        u32,
+        *mut _GUID,
+        i32,
+        *mut *mut IWICBitmap,
+    ) -> i32,
     pub CreateBitmapFromSource: *mut c_void,
     pub CreateBitmapFromSourceRect: *mut c_void,
     pub CreateBitmapFromMemory: *mut c_void,
@@ -591,7 +670,7 @@ pub struct IWICStream {
 pub struct IWICStreamVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IWICStream) -> u32,
     pub Read: *mut c_void,
     pub Write: *mut c_void,
     pub Seek: *mut c_void,
@@ -605,7 +684,7 @@ pub struct IWICStreamVtbl {
     pub Clone: *mut c_void,
     pub InitializeFromIStream: *mut c_void,
     pub InitializeFromFilename: *mut c_void,
-    pub InitializeFromMemory: *mut c_void,
+    pub InitializeFromMemory: unsafe extern "system" fn(*mut IWICStream, *mut u8, u32) -> i32,
     pub InitializeFromIStreamRegion: *mut c_void,
 }
 #[repr(C)]
@@ -618,21 +697,21 @@ pub struct IXmlReader {
 pub struct IXmlReaderVtbl {
     pub QueryInterface: *mut c_void,
     pub AddRef: *mut c_void,
-    pub Release: *mut c_void,
-    pub SetInput: *mut c_void,
+    pub Release: unsafe extern "system" fn(*mut IXmlReader) -> u32,
+    pub SetInput: unsafe extern "system" fn(*mut IXmlReader, *mut IUnknown) -> i32,
     pub GetProperty: *mut c_void,
-    pub SetProperty: *mut c_void,
-    pub Read: *mut c_void,
+    pub SetProperty: unsafe extern "system" fn(*mut IXmlReader, u32, i64) -> i32,
+    pub Read: unsafe extern "system" fn(*mut IXmlReader, *mut i32) -> i32,
     pub GetNodeType: *mut c_void,
-    pub MoveToFirstAttribute: *mut c_void,
-    pub MoveToNextAttribute: *mut c_void,
+    pub MoveToFirstAttribute: unsafe extern "system" fn(*mut IXmlReader) -> i32,
+    pub MoveToNextAttribute: unsafe extern "system" fn(*mut IXmlReader) -> i32,
     pub MoveToAttributeByName: *mut c_void,
-    pub MoveToElement: *mut c_void,
+    pub MoveToElement: unsafe extern "system" fn(*mut IXmlReader) -> i32,
     pub GetQualifiedName: *mut c_void,
     pub GetNamespaceUri: *mut c_void,
-    pub GetLocalName: *mut c_void,
+    pub GetLocalName: unsafe extern "system" fn(*mut IXmlReader, *mut *mut u16, *mut u32) -> i32,
     pub GetPrefix: *mut c_void,
-    pub GetValue: *mut c_void,
+    pub GetValue: unsafe extern "system" fn(*mut IXmlReader, *mut *mut u16, *mut u32) -> i32,
     pub ReadValueChunk: *mut c_void,
     pub GetBaseUri: *mut c_void,
     pub IsDefault: *mut c_void,

@@ -667,7 +667,7 @@ pub unsafe extern "C" fn edit_note_text(owner: *mut c_void, o: *mut Json, in_pla
         app.instance,
         (208u16 as u64) as *mut u16,
         if !owner.is_null() { owner } else { app.main },
-        inline_dialog as *mut c_void,
+        inline_dialog,
         &raw mut ed as i64,
     );
     if !ed.font.is_null() {
@@ -2035,7 +2035,7 @@ unsafe fn edit_macro(h: *mut c_void, m: *mut MacroManager, cmd: i32) {
         app.instance,
         (232u16 as u64) as *mut u16,
         h,
-        macro_edit as *mut c_void,
+        macro_edit,
         &raw mut e as i64,
     );
     drop(e.draft);
@@ -2128,7 +2128,7 @@ unsafe fn manage_macros() {
         app.instance,
         (231u16 as u64) as *mut u16,
         app.main,
-        macro_dialog as *mut c_void,
+        macro_dialog,
         &raw mut m as i64,
     ) == 1i64
         && (m.dirty as i32) != 0
@@ -2674,7 +2674,7 @@ unsafe fn note_manager(cmd: i32) {
         fields: &raw mut f as *mut Setting,
         count: n,
         context: &raw mut state as *mut c_void,
-        on_edit: style_changed as *mut c_void,
+        on_edit: Some(style_changed),
         ..Default::default()
     };
     state.ui = &raw mut ui;
@@ -3102,7 +3102,7 @@ unsafe fn find_dialog() {
         app.instance,
         (233u16 as u64) as *mut u16,
         app.main,
-        search_dialog as *mut c_void,
+        search_dialog,
         &raw mut s as i64,
     ) == 1i64
         && s.command != 0
@@ -3383,7 +3383,9 @@ unsafe extern "C" fn finish_note_sketch(pts: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn note_sketch() -> bool {
-    return app.sketch_done == (finish_note_sketch as *mut c_void);
+    return app
+        .sketch_done
+        .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_note_sketch as SketchDone));
 }
 
 unsafe fn note_grid(raw: V, keys: u64) -> V {
@@ -3821,20 +3823,14 @@ pub unsafe extern "C" fn note_command(cmd: i32) -> bool {
         } else {
             let opts: *mut Json = node(OBJECT);
             setstr(opts, c"id".as_ptr().cast_mut(), id(app.sel));
-            start_sketch(
-                LINE_TOOL,
-                cmd,
-                false,
-                finish_note_sketch as *mut c_void,
-                opts,
-            );
+            start_sketch(LINE_TOOL, cmd, false, Some(finish_note_sketch), opts);
         }
     } else if cmd == NOTE_CLOUD || cmd == NOTE_LEADER || cmd == ARROW {
         start_sketch(
             if cmd == NOTE_CLOUD { RECT_TOOL } else { ARROW },
             cmd,
             cmd == NOTE_CLOUD,
-            finish_note_sketch as *mut c_void,
+            Some(finish_note_sketch),
             node(OBJECT),
         );
     } else if cmd == TEXT_TOOL || cmd == NOTE_MARK || cmd == NOTE_POINT || cmd == NOTE_LIST {

@@ -996,9 +996,9 @@ pub unsafe extern "C" fn search_action(edit: bool) -> i32 {
         0,
         wide_ptr!("Run"),
         (if (edit as i32) != 0 {
-            null_mut::<c_void>()
+            None
         } else {
-            (tool_rows as *mut c_void)
+            Some(tool_rows)
         }),
     );
     let cmd: i32 = num(at(rows, n), c"cmd".as_ptr().cast_mut()) as i32;
@@ -2783,7 +2783,7 @@ pub unsafe extern "C" fn shortcut_editor() {
         app.instance,
         (221u16 as u64) as *mut u16,
         app.main,
-        key_proc as *mut c_void,
+        key_proc,
         &raw mut d as i64,
     );
     drop(d.rows);
@@ -2798,7 +2798,7 @@ struct ToolChoice {
     pub style: i32,
     pub stair: i32,
     pub closed: bool,
-    pub finish: *mut c_void,
+    pub finish: Option<SketchDone>,
     pub defaults: *mut Json,
     pub angle: f64,
 }
@@ -3129,7 +3129,7 @@ pub unsafe extern "C" fn reset_variant() {
     app.arc_track = null_mut::<Json>();
     drop(app.sketch);
     app.sketch = null_mut::<Json>();
-    app.sketch_done = null_mut::<c_void>();
+    app.sketch_done = None;
     drop(app.tool_options);
     app.tool_options = null_mut::<Json>();
     app.variant = 0;

@@ -748,14 +748,7 @@ pub unsafe extern "C" fn dialog_details(title: *mut u16, create: bool) -> *mut J
     if root.is_null() || (*root).kind != OBJECT {
         return null_mut::<Json>();
     }
-    let mut hash: u64 = 14695981039346656037u64;
-    {
-        let mut i: i32 = 0;
-        while (*title.offset(i as isize)) != 0 {
-            hash = (hash ^ (*title.offset(i as isize) as u64)) * 1099511628211u64;
-            i += 1;
-        }
-    }
+    let hash = crate::fnv64(14695981039346656037, wide_units(title).iter().copied());
     let mut key: [i8; 32] = [0; 32];
     snprintf(
         &raw mut key as *mut i8,
@@ -914,7 +907,7 @@ unsafe fn dialog_position(h: *mut c_void, store: bool, chooser: bool) {
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct NativeDialog {
-    pub proc: *mut c_void,
+    pub proc: DialogProc,
     pub arg: i64,
     pub resource: i32,
 }
@@ -927,10 +920,7 @@ unsafe extern "C" fn route_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             EndDialog(h, -1i32 as i64);
             return 1i64;
         }
-        let handled: i64 = transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut c_void, u32, u64, i64) -> i64,
-        >((*d).proc)(h, msg, wp, (*d).arg);
+        let handled: i64 = ((*d).proc)(h, msg, wp, (*d).arg);
         if IsWindow(h) != 0 {
             theme_apply(h);
             if (*d).resource != 204 {
@@ -963,9 +953,7 @@ unsafe extern "C" fn route_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
     if msg == 130u32 {
         RemovePropW(h, property_name);
     }
-    return transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, u32, u64, i64) -> i64>(
-        (*d).proc,
-    )(h, msg, wp, lp);
+    return ((*d).proc)(h, msg, wp, lp);
 }
 
 #[no_mangle]
@@ -973,7 +961,7 @@ pub unsafe extern "C" fn native_dialog(
     instance: *mut c_void,
     resource: *mut u16,
     owner: *mut c_void,
-    proc: *mut c_void,
+    proc: DialogProc,
     arg: i64,
 ) -> i64 {
     let mut d: NativeDialog = NativeDialog {

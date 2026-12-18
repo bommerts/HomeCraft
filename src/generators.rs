@@ -1,18 +1,67 @@
 use crate::*;
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Tile {
-    pub map: *mut MaterialMap,
-    pub params: *mut Json,
-    pub kind: *mut i8,
-    pub size: i32,
-    pub step: f64,
-    pub seed: u32,
+use std::cmp::Ordering;
+use std::ffi::CStr;
+
+/// One generator run. Every pattern reads its settings through a read-only
+/// view and writes only to the two owned output buffers, so the drawing code
+/// needs no raw pointers.
+struct Tile<'a> {
+    params: PlanRef<'a>,
+    kind: &'a CStr,
+    size: i32,
+    step: f64,
+    seed: u32,
+    tint: u32,
+    /// `size * size` texels, row major.
+    pixels: &'a mut [u32],
+    relief: &'a mut [u8],
 }
-unsafe fn texel(t: *mut Tile, index: i32) -> V {
+
+impl Tile<'_> {
+    fn palette(&self, key: &CStr, fallback: &CStr) -> Palette {
+        palette_for(self.params, key, fallback)
+    }
+}
+
+// Read-only lookups for drawing code. These shadow the raw tree helpers from
+// the crate, so every pattern below goes through `PlanRef`.
+
+fn get<'a>(p: PlanRef<'a>, key: &CStr) -> PlanRef<'a> {
+    p.field(key)
+}
+
+fn text<'a>(p: PlanRef<'a>, key: &CStr) -> &'a CStr {
+    p.text(key)
+}
+
+fn number(p: PlanRef<'_>, key: &CStr, fallback: f64) -> f64 {
+    p.number(key, fallback)
+}
+
+fn option(p: PlanRef<'_>, key: &CStr, fallback: bool) -> bool {
+    p.option(key, fallback)
+}
+
+fn flag(p: PlanRef<'_>, key: &CStr) -> bool {
+    p.flag(key)
+}
+
+fn num(p: PlanRef<'_>, key: &CStr) -> f64 {
+    p.num(key)
+}
+
+fn is(p: PlanRef<'_>, key: &CStr, value: &CStr) -> bool {
+    p.text(key) == value
+}
+
+fn color(hex: &CStr, fallback: u32) -> u32 {
+    crate::scene::parse_color(hex.to_bytes(), true).unwrap_or(fallback)
+}
+
+fn texel(t: &Tile, index: i32) -> V {
     return v(
-        (((index % (*t).size) as f64) + 0.5f64) * (*t).step,
-        (((index / (*t).size) as f64) + 0.5f64) * (*t).step,
+        (((index % t.size) as f64) + 0.5f64) * t.step,
+        (((index / t.size) as f64) + 0.5f64) * t.step,
     );
 }
 
@@ -33,7 +82,7 @@ fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     return t * t * (3.0f64 - 2.0f64 * t);
 }
 
-unsafe fn units0(p: *mut Json, key: *mut i8, fallback: i32) -> i32 {
+fn units0(p: PlanRef<'_>, key: &CStr, fallback: i32) -> i32 {
     return clamp(
         floor(number(p, key, fallback as f64) + 0.5f64),
         1.0f64,
@@ -49,7 +98,7 @@ fn tile_seed(p: PlanRef<'_>, fallback: i32) -> u32 {
     ) as u32;
 }
 
-unsafe fn param(p: *mut Json, key: *mut i8, fallback: f64) -> f64 {
+fn param(p: PlanRef<'_>, key: &CStr, fallback: f64) -> f64 {
     return clamp(number(p, key, fallback), -4096i32 as f64, 4096.0f64);
 }
 
@@ -61,13 +110,13 @@ fn tone(c: u32) -> V3 {
     };
 }
 
-unsafe fn shade(p: *mut Json, key: *mut i8, fallback: u32) -> V3 {
+fn shade(p: PlanRef<'_>, key: &CStr, fallback: u32) -> V3 {
     return tone(color(text(p, key), fallback));
 }
 
-unsafe fn accent(p: *mut Json, base: V3, f: f64) -> V3 {
-    return if (*text(p, c"color2".as_ptr().cast_mut()) as i32) != 0 {
-        shade(p, c"color2".as_ptr().cast_mut(), 0u32)
+fn accent(p: PlanRef<'_>, base: V3, f: f64) -> V3 {
+    return if !text(p, c"color2").is_empty() {
+        shade(p, c"color2", 0u32)
     } else {
         times(base, f)
     };
@@ -81,10 +130,10 @@ fn channel(a: f64) -> u32 {
     return nearbyint(sat(a) * 255.0f64) as u32;
 }
 
-unsafe fn ink(t: *mut Tile, i: i32, c: V3, f: f64, h: f64) {
+fn ink(t: &mut Tile, i: i32, c: V3, f: f64, h: f64) {
     let rgb: u32 = ((channel(c.x * f) << 16) | (channel(c.y * f) << 8)) | channel(c.z * f);
-    (*(*(*t).map).pixels.offset(i as isize)) = 4278190080u32 | rgb_times(rgb, (*(*t).map).tint);
-    (*(*(*t).map).relief.offset(i as isize)) = channel(h) as u8;
+    t.pixels[i as usize] = 4278190080u32 | rgb_times(rgb, t.tint);
+    t.relief[i as usize] = channel(h) as u8;
 }
 
 fn rng_state(seed: u32) -> u32 {
@@ -171,18 +220,18 @@ fn wood(x: f64, y: f64, seed: u32, rings: i32, figure: f64, cathedral: f64) -> f
         + (fbm(x, y, 1, 3, 2, seed + 29u32) - 0.5f64) * 0.3f64);
 }
 
-unsafe extern "C" fn grain_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 12159577u32);
+fn grain_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 12159577u32);
     let dark: V3 = accent(p, c, 0.6f64);
-    let seed: u32 = (*t).seed;
-    let rings: i32 = units0(p, c"rings".as_ptr().cast_mut(), 34);
-    let vertical: bool = option(p, c"vertical".as_ptr().cast_mut(), true);
-    let figure: f64 = param(p, c"figure".as_ptr().cast_mut(), 1.2f64);
-    let arch: f64 = param(p, c"cathedral".as_ptr().cast_mut(), 0.0f64);
+    let seed: u32 = t.seed;
+    let rings: i32 = units0(p, c"rings", 34);
+    let vertical: bool = option(p, c"vertical", true);
+    let figure: f64 = param(p, c"figure", 1.2f64);
+    let arch: f64 = param(p, c"cathedral", 0.0f64);
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let r: f64 = wood(
@@ -214,16 +263,10 @@ struct Board {
     pub x: f64,
     pub y: f64,
 }
-unsafe extern "C" fn compare_double(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-unsafe extern "C" fn planks_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let base: f64 = param(p, c"base".as_ptr().cast_mut(), 0.0f64);
-    let fallback: V3 = if !get(p, c"base".as_ptr().cast_mut()).is_null() {
+fn planks_tile(t: &mut Tile) {
+    let p = t.params;
+    let base: f64 = param(p, c"base", 0.0f64);
+    let fallback: V3 = if !get(p, c"base").is_null() {
         V3 {
             x: (base + 55.0f64) / 255.0f64,
             y: (base + 15.0f64) / 255.0f64,
@@ -236,31 +279,23 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
             z: 0.37f64,
         }
     };
-    let c: V3 = if !get(p, c"color".as_ptr().cast_mut()).is_null() {
-        shade(p, c"color".as_ptr().cast_mut(), 12619872u32)
+    let c: V3 = if !get(p, c"color").is_null() {
+        shade(p, c"color", 12619872u32)
     } else {
         fallback
     };
     let dark: V3 = accent(p, c, 0.62f64);
-    let joint: V3 = shade(p, c"joint".as_ptr().cast_mut(), 3877405u32);
-    let seed: u32 = (*t).seed;
+    let joint: V3 = shade(p, c"joint", 3877405u32);
+    let seed: u32 = t.seed;
     let mut rng: u32 = rng_state(seed);
-    let rows: i32 = units0(
-        p,
-        c"rows".as_ptr().cast_mut(),
-        units0(p, c"planks".as_ptr().cast_mut(), 16),
-    );
-    let rings: i32 = units0(p, c"rings".as_ptr().cast_mut(), rows * 4);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.12f64);
-    let boards: f64 = clamp(
-        param(p, c"boards".as_ptr().cast_mut(), 1.6f64),
-        0.0f64,
-        512.0f64,
-    );
-    let jw: f64 = param(p, c"jointWidth".as_ptr().cast_mut(), 1.6f64);
-    let bevel: f64 = param(p, c"bevel".as_ptr().cast_mut(), 1.5f64);
-    let figure: f64 = param(p, c"figure".as_ptr().cast_mut(), 1.4f64);
-    let arch: f64 = param(p, c"cathedral".as_ptr().cast_mut(), 0.3f64);
+    let rows: i32 = units0(p, c"rows", units0(p, c"planks", 16));
+    let rings: i32 = units0(p, c"rings", rows * 4);
+    let variation: f64 = param(p, c"variation", 0.12f64);
+    let boards: f64 = clamp(param(p, c"boards", 1.6f64), 0.0f64, 512.0f64);
+    let jw: f64 = param(p, c"jointWidth", 1.6f64);
+    let bevel: f64 = param(p, c"bevel", 1.5f64);
+    let figure: f64 = param(p, c"figure", 1.4f64);
+    let arch: f64 = param(p, c"cathedral", 0.3f64);
     let ph: f64 = 512.0f64 / (rows as f64);
     let mut joints: [f64; 1024] = [0.0; 1024];
     let mut data: [Board; 1024] = [Board::default(); 1024];
@@ -268,7 +303,7 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
     let mut n: i32 = 0;
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let row: i32 = fmin((rows - 1) as f64, floor(q.y / ph)) as i32;
@@ -279,12 +314,10 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
                     } else {
                         (fmax(
                             1.0f64,
-                            floor(
-                                boards * (0.6f64 + mulberry_next(&raw mut rng) * 0.8f64) + 0.5f64,
-                            ),
+                            floor(boards * (0.6f64 + mulberry_next(&mut rng) * 0.8f64) + 0.5f64),
                         ) as i32)
                     });
-                    let start: f64 = mulberry_next(&raw mut rng) * 512.0f64;
+                    let start: f64 = mulberry_next(&mut rng) * 512.0f64;
                     {
                         let mut i: i32 = 0;
                         while i < n {
@@ -292,28 +325,26 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
                                 start
                                     + (512.0f64 / (n as f64))
                                         * ((i as f64)
-                                            + (mulberry_next(&raw mut rng) - 0.5f64) * 0.5f64),
+                                            + (mulberry_next(&mut rng) - 0.5f64) * 0.5f64),
                                 512.0f64,
                             );
                             i += 1;
                         }
                     }
-                    qsort(
-                        (&raw mut joints as *mut f64) as *mut c_void,
-                        n as usize,
-                        size_of::<f64>(),
-                        compare_double as *mut c_void,
-                    );
+                    // The comparator matches the original `qsort` callback,
+                    // which ranks unordered values as equal.
+                    joints[..n as usize]
+                        .sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
                     {
                         let mut i: i32 = 0;
                         while i < n || i == 0 {
                             {
                                 data[i as usize].tone = 1.0f64
-                                    + (mulberry_next(&raw mut rng) * 2.0f64 - 1.0f64) * variation;
+                                    + (mulberry_next(&mut rng) * 2.0f64 - 1.0f64) * variation;
                                 data[i as usize].warm =
-                                    (mulberry_next(&raw mut rng) - 0.5f64) * variation * 0.4f64;
-                                data[i as usize].x = mulberry_next(&raw mut rng) * 512.0f64;
-                                data[i as usize].y = mulberry_next(&raw mut rng) * 512.0f64;
+                                    (mulberry_next(&mut rng) - 0.5f64) * variation * 0.4f64;
+                                data[i as usize].x = mulberry_next(&mut rng) * 512.0f64;
+                                data[i as usize].y = mulberry_next(&mut rng) * 512.0f64;
                             }
                             i += 1;
                         }
@@ -390,22 +421,22 @@ fn plank_at(q: V, rows: i32, ratio: i32, cols: i32, chevron: bool) -> Plank {
     return b;
 }
 
-unsafe extern "C" fn pattern_wood(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 12159577u32);
+fn pattern_wood(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 12159577u32);
     let dark: V3 = accent(p, c, 0.62f64);
-    let joint: V3 = shade(p, c"joint".as_ptr().cast_mut(), 3877405u32);
-    let seed: u32 = (*t).seed;
-    let rows: i32 = units0(p, c"rows".as_ptr().cast_mut(), 8);
-    let ratio: i32 = units0(p, c"ratio".as_ptr().cast_mut(), 4);
-    let cols: i32 = units0(p, c"cols".as_ptr().cast_mut(), 2);
-    let rings: i32 = units0(p, c"rings".as_ptr().cast_mut(), 60);
-    let chevron: bool = flag(p, c"chevron".as_ptr().cast_mut());
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.12f64);
-    let jw: f64 = param(p, c"jointWidth".as_ptr().cast_mut(), 1.6f64);
+    let joint: V3 = shade(p, c"joint", 3877405u32);
+    let seed: u32 = t.seed;
+    let rows: i32 = units0(p, c"rows", 8);
+    let ratio: i32 = units0(p, c"ratio", 4);
+    let cols: i32 = units0(p, c"cols", 2);
+    let rings: i32 = units0(p, c"rings", 60);
+    let chevron: bool = flag(p, c"chevron");
+    let variation: f64 = param(p, c"variation", 0.12f64);
+    let jw: f64 = param(p, c"jointWidth", 1.6f64);
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let b: Plank = plank_at(texel(t, pixel), rows, ratio, cols, chevron);
                 if b.edge < jw / 2.0f64 {
@@ -472,7 +503,7 @@ fn unit_edge(u: UnitHit) -> f64 {
     return fmin(fmin(u.left, u.right), fmin(u.top, u.bottom));
 }
 
-unsafe fn mortar(t: *mut Tile, pixel: i32, q: V, joint: V3, seed: u32) {
+fn mortar(t: &mut Tile, pixel: i32, q: V, joint: V3, seed: u32) {
     ink(
         t,
         pixel,
@@ -484,15 +515,11 @@ unsafe fn mortar(t: *mut Tile, pixel: i32, q: V, joint: V3, seed: u32) {
     );
 }
 
-unsafe extern "C" fn brick_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let painted: bool = flag(p, c"painted".as_ptr().cast_mut());
-    let cmu: bool = is(
-        p,
-        c"surface".as_ptr().cast_mut(),
-        c"cmu".as_ptr().cast_mut(),
-    );
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 10111543u32);
+fn brick_tile(t: &mut Tile) {
+    let p = t.params;
+    let painted: bool = flag(p, c"painted");
+    let cmu: bool = is(p, c"surface", c"cmu");
+    let c: V3 = shade(p, c"color", 10111543u32);
     let other: V3 = if (painted as i32) != 0 {
         c
     } else {
@@ -501,32 +528,31 @@ unsafe extern "C" fn brick_tile(t: *mut Tile) {
     let joint: V3 = if (painted as i32) != 0 {
         times(c, 0.93f64)
     } else {
-        shade(p, c"joint".as_ptr().cast_mut(), 12432806u32)
+        shade(p, c"joint", 12432806u32)
     };
-    let seed: u32 = (*t).seed;
-    let rows: i32 = units0(p, c"courses".as_ptr().cast_mut(), 12);
-    let cols: i32 = units0(p, c"cols".as_ptr().cast_mut(), 4);
+    let seed: u32 = t.seed;
+    let rows: i32 = units0(p, c"courses", 12);
+    let cols: i32 = units0(p, c"cols", 4);
     let n: i32 = if (cmu as i32) != 0 { 96 } else { 48 };
-    let offset: f64 =
-        if (is(p, c"bond".as_ptr().cast_mut(), c"stack".as_ptr().cast_mut()) as i32) != 0 {
-            0.0f64
-        } else {
-            0.5f64
-        };
-    let jw: f64 = param(p, c"jointWidth".as_ptr().cast_mut(), 5.0f64);
+    let offset: f64 = if (is(p, c"bond", c"stack") as i32) != 0 {
+        0.0f64
+    } else {
+        0.5f64
+    };
+    let jw: f64 = param(p, c"jointWidth", 5.0f64);
     let variation: f64 = if (painted as i32) != 0 {
         0.015f64
     } else {
-        param(p, c"variation".as_ptr().cast_mut(), 0.12f64)
+        param(p, c"variation", 0.12f64)
     };
     let flash: f64 = if (painted as i32) != 0 {
         0.0f64
     } else {
-        param(p, c"flash".as_ptr().cast_mut(), 0.25f64)
+        param(p, c"flash", 0.25f64)
     };
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let u: UnitHit = grid_hit(q, cols, rows, offset);
@@ -590,59 +616,81 @@ impl Default for Palette {
     }
 }
 
-unsafe fn palette_for(p: *mut Json, key: *mut i8, fallback: *mut i8) -> Palette {
-    let mut pal: Palette = Palette::default();
-    let a: *mut Json = get(p, key);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(a) {
-            {
-                if (pal.n >= ((size_of::<[V3; 64]>() / size_of::<V3>()) as i32)) {
-                    break 'cycle1;
-                }
-                pal.colors[{
-                    let old = pal.n;
-                    pal.n += 1;
-                    old
-                } as usize] = tone(color(str(at(a, i)), 8421504u32));
-            }
-            i += 1;
-        }
+/// Reads a palette from an array of color names, or else from a string of hex
+/// colors (the parameter itself, or `fallback`).
+fn palette_for(tree: PlanRef<'_>, key: &CStr, fallback: &CStr) -> Palette {
+    let mut pal = Palette::default();
+    let value = tree.field(key);
+    for (dest, item) in pal.colors.iter_mut().zip(value.children()) {
+        *dest = tone(color(item.as_text(), 8421504));
+        pal.n += 1;
     }
-    let mut src: *mut i8 = if (*str(a) as i32) != 0 {
-        str(a)
-    } else {
-        fallback
-    };
+    let own = value.as_text();
     if pal.n == 0 {
-        'cycle2: while (!src.is_null()
-            && (*src as i32) != 0
-            && pal.n < ((size_of::<[V3; 64]>() / size_of::<V3>()) as i32))
-        {
-            {
-                let place = &raw mut src;
-                *place = (*place).offset(strspn(src, c" ,#\t".as_ptr().cast_mut()) as isize);
-                *place
-            };
-            let mut end: *mut i8 = null_mut::<i8>();
-            let c: u32 = strtoul(src, &raw mut end, 16);
-            if end == src {
-                break 'cycle2;
-            }
-            pal.colors[{
-                let old = pal.n;
-                pal.n += 1;
-                old
-            } as usize] = tone(c);
-            src = end;
-        }
+        hex_palette(&mut pal, if own.is_empty() { fallback } else { own });
     }
-    return pal;
+    pal
 }
 
-unsafe fn pick_color(p: *mut Palette, index: f64) -> V3 {
-    return if (*p).n != 0 {
-        (*p).colors[((floor(fract(index) * ((*p).n as f64)) as i32) % (*p).n) as usize]
+/// Appends colors written as hex numbers separated by spaces, commas, tabs or
+/// `#`, until the text ends, a token does not parse, or the palette is full.
+fn hex_palette(pal: &mut Palette, src: &CStr) {
+    let bytes = src.to_bytes_with_nul();
+    let mut at: usize = 0;
+    while bytes[at] != 0 && (pal.n as usize) < pal.colors.len() {
+        at += bytes[at..]
+            .iter()
+            .take_while(|b| b" ,#\t".contains(b))
+            .count();
+        let rest = CStr::from_bytes_with_nul(&bytes[at..]).expect("suffix of a C string");
+        let (c, used) = hex_prefix(rest);
+        if used == 0 {
+            break;
+        }
+        pal.colors[pal.n as usize] = tone(c);
+        pal.n += 1;
+        at += used;
+    }
+}
+
+/// Parses a leading hex number exactly as the C runtime's `strtoul` does,
+/// returning the value and the number of bytes used (0 if none parsed).
+fn hex_prefix(s: &CStr) -> (u32, usize) {
+    let bytes = s.to_bytes();
+    let mut i = bytes
+        .iter()
+        .take_while(|&&b| matches!(b, b' ' | 9..=13))
+        .count();
+    let negative = bytes.get(i) == Some(&b'-');
+    if matches!(bytes.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    if matches!(bytes.get(i..), Some([b'0', b'x' | b'X', ..])) {
+        i += 2;
+    }
+    let start = i;
+    let mut value = Some(0u32);
+    for &byte in &bytes[start..] {
+        let Some(digit) = char::from(byte).to_digit(16) else {
+            break;
+        };
+        value = value.and_then(|n| n.checked_mul(16)).map(|n| n + digit);
+        i += 1;
+    }
+    if i == start {
+        return (0, 0);
+    }
+    let value = match value {
+        None => u32::MAX,
+        Some(n) if negative => n.wrapping_neg(),
+        Some(n) => n,
+    };
+    (value, i)
+}
+
+fn pick_color(p: &Palette, index: f64) -> V3 {
+    return if p.n != 0 {
+        p.colors[((floor(fract(index) * (p.n as f64)) as i32) % p.n) as usize]
     } else {
         V3 {
             x: 0.5f64,
@@ -671,10 +719,9 @@ fn veins(x: f64, y: f64, seed: u32, count0: i32, warp: f64, sharp: f64, secondar
     return r;
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
-struct TileFinish {
-    pub kind: *mut i8,
+struct TileFinish<'a> {
+    pub kind: &'a CStr,
     pub seed: u32,
     pub count: i32,
     pub rings: i32,
@@ -683,46 +730,39 @@ struct TileFinish {
     pub vein: V3,
     pub slate: Palette,
 }
-unsafe fn tile_finish(p: *mut Json, seed: u32, fallback: *mut i8) -> TileFinish {
-    let kind: *mut i8 = if (*text(p, c"surface".as_ptr().cast_mut()) as i32) != 0 {
-        text(p, c"surface".as_ptr().cast_mut())
+fn tile_finish<'a>(t: &Tile<'a>, seed: u32, fallback: &'a CStr) -> TileFinish<'a> {
+    let p = t.params;
+    let kind: &CStr = if !text(p, c"surface").is_empty() {
+        text(p, c"surface")
     } else {
         fallback
     };
     return TileFinish {
         kind: kind,
         seed: seed,
-        count: units0(p, c"veins".as_ptr().cast_mut(), 2),
-        rings: units0(p, c"rings".as_ptr().cast_mut(), 40),
-        warp: param(p, c"warp".as_ptr().cast_mut(), 2.2f64),
-        sharp: fmax(0.01f64, param(p, c"sharp".as_ptr().cast_mut(), 7.0f64)),
+        count: units0(p, c"veins", 2),
+        rings: units0(p, c"rings", 40),
+        warp: param(p, c"warp", 2.2f64),
+        sharp: fmax(0.01f64, param(p, c"sharp", 7.0f64)),
         vein: shade(
             p,
-            c"vein".as_ptr().cast_mut(),
-            (if strcmp(kind, c"wood".as_ptr().cast_mut()) == 0 {
-                7032630
-            } else {
-                9211018
-            }) as u32,
+            c"vein",
+            (if kind == c"wood" { 7032630 } else { 9211018 }) as u32,
         ),
-        slate: palette_for(
-            p,
-            c"palette".as_ptr().cast_mut(),
-            c"5f6467 4f5558 6b6559 585d5a".as_ptr().cast_mut(),
-        ),
+        slate: t.palette(c"palette", c"5f6467 4f5558 6b6559 585d5a"),
     };
 }
 
-unsafe fn tile_surface(f: *mut TileFinish, x: f64, y: f64, base: V3, r: f64, h: *mut f64) -> V3 {
-    let seed: u32 = (*f).seed;
-    let k: *mut i8 = (*f).kind;
+fn tile_surface(f: &TileFinish, x: f64, y: f64, base: V3, r: f64, h: &mut f64) -> V3 {
+    let seed: u32 = f.seed;
+    let k: &CStr = f.kind;
     (*h) = 0.0f64;
-    if strcmp(k, c"stone".as_ptr().cast_mut()) == 0 {
+    if k == c"stone" {
         let a: f64 = contrast(fbm(x, y, 5, 5, 4, seed));
         (*h) = (a - 0.5f64) * 0.2f64;
         return times(base, 0.9f64 + a * 0.18f64);
     }
-    if strcmp(k, c"travertine".as_ptr().cast_mut()) == 0 {
+    if k == c"travertine" {
         let mut a: f64 = 0.88f64
             + (contrast(fbm(x, y, 4, 4, 3, seed)) - 0.5f64) * 0.12f64
             + (fbm(x, y, 2, 18, 3, seed + 3u32) - 0.5f64) * 0.3f64;
@@ -732,19 +772,19 @@ unsafe fn tile_surface(f: *mut TileFinish, x: f64, y: f64, base: V3, r: f64, h: 
         }
         return times(base, a);
     }
-    if strcmp(k, c"marble".as_ptr().cast_mut()) == 0 {
+    if k == c"marble" {
         let v0: f64 = veins(x, y, seed, (*f).count, (*f).warp, (*f).sharp, 0.5f64);
         return times(
             mix(base, (*f).vein, v0 * 0.75f64),
             1.0f64 + (fbm(x, y, 3, 3, 3, seed + 9u32) - 0.5f64) * 0.06f64,
         );
     }
-    if strcmp(k, c"slate".as_ptr().cast_mut()) == 0 {
+    if k == c"slate" {
         let a: f64 = fbm(x, y, 3, 14, 4, seed);
         (*h) = (a - 0.5f64) * 0.5f64;
-        return times(pick_color(&raw mut (*f).slate, r), 0.82f64 + a * 0.38f64);
+        return times(pick_color(&(*f).slate, r), 0.82f64 + a * 0.38f64);
     }
-    if strcmp(k, c"terracotta".as_ptr().cast_mut()) == 0 {
+    if k == c"terracotta" {
         let a: f64 = contrast(fbm(x, y, 4, 4, 3, seed));
         (*h) = (a - 0.5f64) * 0.2f64;
         return times(
@@ -752,7 +792,7 @@ unsafe fn tile_surface(f: *mut TileFinish, x: f64, y: f64, base: V3, r: f64, h: 
             0.86f64 + a * 0.22f64 + (white(x, y, seed) - 0.5f64) * 0.05f64,
         );
     }
-    if strcmp(k, c"concrete".as_ptr().cast_mut()) == 0 {
+    if k == c"concrete" {
         let a: f64 = fbm(x, y, 4, 4, 4, seed);
         (*h) = (a - 0.5f64) * 0.2f64;
         return times(
@@ -760,12 +800,12 @@ unsafe fn tile_surface(f: *mut TileFinish, x: f64, y: f64, base: V3, r: f64, h: 
             0.92f64 + (a - 0.5f64) * 0.16f64 + (white(x, y, seed) - 0.5f64) * 0.06f64,
         );
     }
-    if strcmp(k, c"wood".as_ptr().cast_mut()) == 0 {
+    if k == c"wood" {
         let a: f64 = wood(x, y, seed, (*f).rings, 1.2f64, 0.0f64);
         (*h) = (a - 0.5f64) * 0.15f64;
         return mix((*f).vein, base, a);
     }
-    if strcmp(k, c"zellige".as_ptr().cast_mut()) == 0 {
+    if k == c"zellige" {
         let a: f64 = contrast(fbm(x + r * 512.0f64, y + r * 131.0f64, 3, 3, 3, seed));
         (*h) = (a - 0.5f64) * 0.4f64;
         return times(base, 0.82f64 + a * 0.3f64);
@@ -776,22 +816,18 @@ unsafe fn tile_surface(f: *mut TileFinish, x: f64, y: f64, base: V3, r: f64, h: 
     );
 }
 
-unsafe extern "C" fn tiled(t: *mut Tile) {
-    let subway: bool = strcmp((*t).kind, c"subway".as_ptr().cast_mut()) == 0;
-    let checks: bool = strcmp((*t).kind, c"checker".as_ptr().cast_mut()) == 0;
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 15921386u32);
-    let other: V3 = shade(p, c"color2".as_ptr().cast_mut(), 2894892u32);
-    let joint: V3 = shade(p, c"joint".as_ptr().cast_mut(), 13223097u32);
-    let seed: u32 = (*t).seed;
-    let cols: i32 = units0(
-        p,
-        c"cols".as_ptr().cast_mut(),
-        if (checks as i32) != 0 { 2 } else { 4 },
-    );
+fn tiled(t: &mut Tile) {
+    let subway: bool = t.kind == c"subway";
+    let checks: bool = t.kind == c"checker";
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 15921386u32);
+    let other: V3 = shade(p, c"color2", 2894892u32);
+    let joint: V3 = shade(p, c"joint", 13223097u32);
+    let seed: u32 = t.seed;
+    let cols: i32 = units0(p, c"cols", if (checks as i32) != 0 { 2 } else { 4 });
     let rows: i32 = units0(
         p,
-        c"rows".as_ptr().cast_mut(),
+        c"rows",
         if (checks as i32) != 0 {
             2
         } else {
@@ -800,43 +836,42 @@ unsafe extern "C" fn tiled(t: *mut Tile) {
     );
     let offset: f64 = param(
         p,
-        c"offset".as_ptr().cast_mut(),
+        c"offset",
         if (subway as i32) != 0 { 0.5f64 } else { 0.0f64 },
     );
-    let split: f64 = param(p, c"mix".as_ptr().cast_mut(), 0.0f64);
+    let split: f64 = param(p, c"mix", 0.0f64);
     let jw: f64 = param(
         p,
-        c"jointWidth".as_ptr().cast_mut(),
+        c"jointWidth",
         (if (checks as i32) != 0 {
             2
         } else {
             (if (subway as i32) != 0 { 3 } else { 4 })
         }) as f64,
     );
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.04f64);
+    let variation: f64 = param(p, c"variation", 0.04f64);
     let bevel: f64 = fmax(
         0.01f64,
         param(
             p,
-            c"bevel".as_ptr().cast_mut(),
+            c"bevel",
             (if (subway as i32) != 0 { 4 } else { 2 }) as f64,
         ),
     );
-    let mut finish: TileFinish = tile_finish(
-        p,
+    let finish: TileFinish = tile_finish(
+        t,
         seed,
         if (subway as i32) != 0 {
-            c"glazed".as_ptr().cast_mut()
+            c"glazed"
         } else {
-            c"plain".as_ptr().cast_mut()
+            c"plain"
         },
     );
-    let checker: bool = option(p, c"checker".as_ptr().cast_mut(), checks);
-    let glazed: bool = strcmp(finish.kind, c"glazed".as_ptr().cast_mut()) == 0
-        || (flag(p, c"glaze".as_ptr().cast_mut()) as i32) != 0;
+    let checker: bool = option(p, c"checker", checks);
+    let glazed: bool = finish.kind == c"glazed" || (flag(p, c"glaze") as i32) != 0;
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let u: UnitHit = grid_hit(q, cols, rows, offset);
@@ -857,12 +892,12 @@ unsafe extern "C" fn tiled(t: *mut Tile) {
                     ((split > 0.0f64 && hash3(u.id, 6, seed) < split) as i32)
                 }) != 0);
                 let rgb: V3 = tile_surface(
-                    &raw mut finish,
+                    &finish,
                     q.x + hash3(u.id, 7, seed) * 512.0f64,
                     q.y + hash3(u.id, 8, seed) * 512.0f64,
                     if (alternate as i32) != 0 { other } else { c },
                     r,
-                    &raw mut h,
+                    &mut h,
                 );
                 let mut f: f64 = 1.0f64 + (r * 2.0f64 - 1.0f64) * variation;
                 if glazed {
@@ -882,46 +917,42 @@ unsafe extern "C" fn tiled(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn round_tile(t: *mut Tile) {
-    let penny: bool = strcmp((*t).kind, c"penny-tile".as_ptr().cast_mut()) == 0;
-    let p: *mut Json = (*t).params;
-    let seed: u32 = (*t).seed;
-    let mut finish: TileFinish = tile_finish(p, seed, c"plain".as_ptr().cast_mut());
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 15987438u32);
-    let other: V3 = shade(p, c"color2".as_ptr().cast_mut(), 3815994u32);
+fn round_tile(t: &mut Tile) {
+    let penny: bool = t.kind == c"penny-tile";
+    let p = t.params;
+    let seed: u32 = t.seed;
+    let finish: TileFinish = tile_finish(t, seed, c"plain");
+    let c: V3 = shade(p, c"color", 15987438u32);
+    let other: V3 = shade(p, c"color2", 3815994u32);
     let joint: V3 = shade(
         p,
-        c"joint".as_ptr().cast_mut(),
+        c"joint",
         (if (penny as i32) != 0 {
             12565168
         } else {
             13486528
         }) as u32,
     );
-    let pairs: i32 = units0(
-        p,
-        c"pairs".as_ptr().cast_mut(),
-        if (penny as i32) != 0 { 8 } else { 4 },
-    );
+    let pairs: i32 = units0(p, c"pairs", if (penny as i32) != 0 { 8 } else { 4 });
     let rows: i32 = round(sqrt(3.0f64) * (pairs as f64)) as i32;
     let radius: f64 = 512.0f64 / ((3 * pairs) as f64);
     let rowH: f64 = sqrt(3.0f64) * radius;
     let apothem: f64 = rowH / 2.0f64;
-    let size: f64 = fmax(0.01f64, param(p, c"size".as_ptr().cast_mut(), 0.84f64));
-    let split: f64 = param(p, c"mix".as_ptr().cast_mut(), 0.0f64);
+    let size: f64 = fmax(0.01f64, param(p, c"size", 0.84f64));
+    let split: f64 = param(p, c"mix", 0.0f64);
     let variation: f64 = param(
         p,
-        c"variation".as_ptr().cast_mut(),
+        c"variation",
         if (penny as i32) != 0 {
             0.04f64
         } else {
             0.03f64
         },
     );
-    let jw: f64 = param(p, c"jointWidth".as_ptr().cast_mut(), 3.0f64);
+    let jw: f64 = param(p, c"jointWidth", 3.0f64);
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let mut hit: V = V::default();
@@ -1002,12 +1033,12 @@ unsafe extern "C" fn round_tile(t: *mut Tile) {
                     let mut h: f64 = 0.0;
                     let a: f64 = sat((edge - jw / 2.0f64) / 3.0f64);
                     let rgb: V3 = tile_surface(
-                        &raw mut finish,
+                        &finish,
                         q.x + hash3(key, 7, seed) * 512.0f64,
                         q.y + hash3(key, 8, seed) * 512.0f64,
                         base,
                         hash3(key, 9, seed),
-                        &raw mut h,
+                        &mut h,
                     );
                     ink(
                         t,
@@ -1107,114 +1138,102 @@ struct Course {
     pub values: [f64; 128],
     pub n: i32,
 }
-unsafe fn courses(seed: u32, n: i32, height_var: f64, aspect: f64, width_var: f64) -> *mut Course {
-    let mut rng: u32 = rng_state(seed);
-    let rows: *mut Course =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<Course>())) as *mut Course);
-    let mut total: f64 = 0.0f64;
-    let mut y: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*rows.offset(i as isize)).bottom = 1.0f64
-                    + (mulberry_next(&raw mut rng) * 2.0f64 - 1.0f64)
-                        * clamp(height_var, 0.0f64, 0.99f64);
-                total += (*rows.offset(i as isize)).bottom;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let r: *mut Course = rows.offset(i as isize);
-                (*r).top = y;
-                (*r).bottom = if i + 1 == n {
-                    512.0f64
-                } else {
-                    (y + ((*r).bottom / total) * 512.0f64)
-                };
-                (*r).n = clamp(
-                    round(512.0f64 / fmax(4.0f64, ((*r).bottom - y) * aspect)),
-                    1.0f64,
-                    128.0f64,
-                ) as i32;
-                let mut sum: f64 = 0.0f64;
-                let mut x: f64 = 0.0f64;
-                {
-                    let mut k: i32 = 0;
-                    while k < (*r).n {
-                        {
-                            (*r).cuts[k as usize] = 1.0f64
-                                + (mulberry_next(&raw mut rng) * 2.0f64 - 1.0f64)
-                                    * clamp(width_var, 0.0f64, 0.99f64);
-                            sum += (*r).cuts[k as usize];
-                        }
-                        k += 1;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    while k < (*r).n {
-                        {
-                            let w: f64 = (*r).cuts[k as usize];
-                            (*r).cuts[k as usize] = x;
-                            (*r).values[k as usize] = mulberry_next(&raw mut rng);
-                            x += (w / sum) * 512.0f64;
-                        }
-                        k += 1;
-                    }
-                }
-                (*r).offset = mulberry_next(&raw mut rng) * 512.0f64;
-                y = (*r).bottom;
-            }
-            i += 1;
-        }
-    }
-    return rows;
+impl Course {
+    const EMPTY: Course = Course {
+        top: 0.0,
+        bottom: 0.0,
+        offset: 0.0,
+        cuts: [0.0; 128],
+        values: [0.0; 128],
+        n: 0,
+    };
 }
 
-unsafe fn course_hit(rows: *mut Course, n: i32, q: V, r: *mut f64) -> UnitHit {
+/// Splits the tile into `n` courses of random height, each cut into random
+/// widths. Draws the same random sequence as the original C layout.
+fn courses(seed: u32, n: i32, height_var: f64, aspect: f64, width_var: f64) -> Vec<Course> {
+    let mut rng: u32 = rng_state(seed);
+    let mut rows: Vec<Course> = vec![Course::EMPTY; n.max(0) as usize];
+    let mut total: f64 = 0.0f64;
+    let mut y: f64 = 0.0f64;
+    for r in rows.iter_mut() {
+        r.bottom = 1.0f64
+            + (mulberry_next(&mut rng) * 2.0f64 - 1.0f64) * clamp(height_var, 0.0f64, 0.99f64);
+        total += r.bottom;
+    }
+    let last = rows.len().wrapping_sub(1);
+    for (i, r) in rows.iter_mut().enumerate() {
+        r.top = y;
+        r.bottom = if i == last {
+            512.0f64
+        } else {
+            y + (r.bottom / total) * 512.0f64
+        };
+        r.n = clamp(
+            round(512.0f64 / fmax(4.0f64, (r.bottom - y) * aspect)),
+            1.0f64,
+            128.0f64,
+        ) as i32;
+        let used = r.n as usize;
+        let mut sum: f64 = 0.0f64;
+        let mut x: f64 = 0.0f64;
+        for cut in &mut r.cuts[..used] {
+            *cut = 1.0f64
+                + (mulberry_next(&mut rng) * 2.0f64 - 1.0f64) * clamp(width_var, 0.0f64, 0.99f64);
+            sum += *cut;
+        }
+        for (cut, value) in r.cuts[..used].iter_mut().zip(&mut r.values[..used]) {
+            let w: f64 = *cut;
+            *cut = x;
+            *value = mulberry_next(&mut rng);
+            x += (w / sum) * 512.0f64;
+        }
+        r.offset = mulberry_next(&mut rng) * 512.0f64;
+        y = r.bottom;
+    }
+    rows
+}
+
+/// Finds the unit under `q`, storing its random value in `r`.
+fn course_hit(rows: &[Course], n: i32, q: V, r: &mut f64) -> UnitHit {
     let mut a: i32 = 0;
     let mut b: i32 = n - 1;
     while a < b {
         let k: i32 = (a + b) / 2;
-        if q.y >= (*rows.offset(k as isize)).bottom {
+        if q.y >= rows[k as usize].bottom {
             a = k + 1;
         } else {
             b = k;
         }
     }
-    let row: *mut Course = rows.offset(a as isize);
-    let x: f64 = mod_(q.x - (*row).offset, 512.0f64);
+    let row: &Course = &rows[a as usize];
+    let x: f64 = mod_(q.x - row.offset, 512.0f64);
     let mut i: i32 = 0;
-    while (i + 1 < (*row).n && x >= (*row).cuts[(i + 1) as usize]) {
+    while i + 1 < row.n && x >= row.cuts[(i + 1) as usize] {
         i += 1;
     }
-    (*r) = (*row).values[i as usize];
-    return UnitHit {
+    *r = row.values[i as usize];
+    UnitHit {
         id: a * 64 + i,
         course: a,
-        left: x - (*row).cuts[i as usize],
-        right: ((if i + 1 < (*row).n {
-            (*row).cuts[(i + 1) as usize]
+        left: x - row.cuts[i as usize],
+        right: (if i + 1 < row.n {
+            row.cuts[(i + 1) as usize]
         } else {
             512.0f64
-        }) - x),
-        top: q.y - (*row).top,
-        bottom: (*row).bottom - q.y,
-    };
+        }) - x,
+        top: q.y - row.top,
+        bottom: row.bottom - q.y,
+    }
 }
 
-unsafe extern "C" fn cut_stone(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let ledge: bool = strcmp((*t).kind, c"ledgestone".as_ptr().cast_mut()) == 0;
-    let seed: u32 = (*t).seed;
+fn cut_stone(t: &mut Tile) {
+    let p = t.params;
+    let ledge: bool = t.kind == c"ledgestone";
+    let seed: u32 = t.seed;
     let c: V3 = shade(
         p,
-        c"color".as_ptr().cast_mut(),
+        c"color",
         (if (ledge as i32) != 0 {
             10326916
         } else {
@@ -1224,63 +1243,56 @@ unsafe extern "C" fn cut_stone(t: *mut Tile) {
     let other: V3 = accent(p, c, 0.82f64);
     let joint: V3 = shade(
         p,
-        c"joint".as_ptr().cast_mut(),
+        c"joint",
         (if (ledge as i32) != 0 {
             2762274
         } else {
             13617339
         }) as u32,
     );
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
+    let pal: Palette = t.palette(
+        c"palette",
         if (ledge as i32) != 0 {
             c"a69c8c 8c8273 b2a793 7a7268 9b8a74 c0b7a6"
-                .as_ptr()
-                .cast_mut()
         } else {
-            c"".as_ptr().cast_mut()
+            c""
         },
     );
-    let n: i32 = units0(
-        p,
-        c"courses".as_ptr().cast_mut(),
-        if (ledge as i32) != 0 { 20 } else { 6 },
-    );
-    let rows: *mut Course = courses(
+    let n: i32 = units0(p, c"courses", if (ledge as i32) != 0 { 20 } else { 6 });
+    let rows: Vec<Course> = courses(
         seed,
         n,
         if (ledge as i32) != 0 {
             0.45f64
         } else {
-            param(p, c"heightVar".as_ptr().cast_mut(), 0.35f64)
+            param(p, c"heightVar", 0.35f64)
         },
         param(
             p,
-            c"aspect".as_ptr().cast_mut(),
+            c"aspect",
             if (ledge as i32) != 0 { 7.0f64 } else { 2.2f64 },
         ),
         if (ledge as i32) != 0 {
             0.6f64
         } else {
-            param(p, c"widthVar".as_ptr().cast_mut(), 0.45f64)
+            param(p, c"widthVar", 0.45f64)
         },
     );
     let jw: f64 = param(
         p,
-        c"jointWidth".as_ptr().cast_mut(),
+        c"jointWidth",
         (if (ledge as i32) != 0 { 3 } else { 6 }) as f64,
     );
-    let rough: f64 = param(p, c"rough".as_ptr().cast_mut(), 1.0f64);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.1f64);
-    let pillow: f64 = param(p, c"pillow".as_ptr().cast_mut(), 0.5f64);
+    let rough: f64 = param(p, c"rough", 1.0f64);
+    let variation: f64 = param(p, c"variation", 0.1f64);
+    let pillow: f64 = param(p, c"pillow", 0.5f64);
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let mut r: f64 = 0.0;
-                let u: UnitHit = course_hit(rows, n, q, &raw mut r);
+                let u: UnitHit = course_hit(&rows, n, q, &mut r);
                 let wobble: f64 = if (ledge as i32) != 0 {
                     lattice(q.x, q.y, 64, 64, seed)
                 } else {
@@ -1312,7 +1324,7 @@ unsafe extern "C" fn cut_stone(t: *mut Tile) {
                 }
                 let depth: f64 = hash3(u.id, 3, seed);
                 if ledge {
-                    let base: V3 = mix(c, pick_color(&raw mut pal, r), 0.85f64);
+                    let base: V3 = mix(c, pick_color(&pal, r), 0.85f64);
                     let rv: f64 = fbm(q.x, q.y, 8, 30, 3, seed + 5u32);
                     let mut f: f64 = (0.72f64 + 0.36f64 * depth) * (0.85f64 + 0.3f64 * rv);
                     if u.top < jw / 2.0f64 + 2.0f64 {
@@ -1323,7 +1335,7 @@ unsafe extern "C" fn cut_stone(t: *mut Tile) {
                     ink(t, pixel, base, f, 0.25f64 + 0.6f64 * depth + rv * 0.15f64);
                 } else {
                     let base: V3 = if pal.n != 0 {
-                        pick_color(&raw mut pal, r)
+                        pick_color(&pal, r)
                     } else {
                         mix(c, other, r)
                     };
@@ -1344,31 +1356,26 @@ unsafe extern "C" fn cut_stone(t: *mut Tile) {
             pixel += 1;
         }
     }
-    free(rows as *mut c_void);
 }
 
-unsafe extern "C" fn field_stone(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 10853000u32);
-    let joint: V3 = shade(p, c"joint".as_ptr().cast_mut(), 13024944u32);
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
-        c"a59a88 8f8577 b7ab96 7d776d a89276".as_ptr().cast_mut(),
-    );
-    let seed: u32 = (*t).seed;
-    let n: i32 = units0(p, c"cells".as_ptr().cast_mut(), 6);
+fn field_stone(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 10853000u32);
+    let joint: V3 = shade(p, c"joint", 13024944u32);
+    let pal: Palette = t.palette(c"palette", c"a59a88 8f8577 b7ab96 7d776d a89276");
+    let seed: u32 = t.seed;
+    let n: i32 = units0(p, c"cells", 6);
     let m: i32 = clamp(
-        round((n as f64) * param(p, c"stretch".as_ptr().cast_mut(), 1.25f64)),
+        round((n as f64) * param(p, c"stretch", 1.25f64)),
         1.0f64,
         4096.0f64,
     ) as i32;
-    let jw: f64 = param(p, c"jointWidth".as_ptr().cast_mut(), 9.0f64);
-    let pillow: f64 = param(p, c"pillow".as_ptr().cast_mut(), 0.8f64);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.12f64);
+    let jw: f64 = param(p, c"jointWidth", 9.0f64);
+    let pillow: f64 = param(p, c"pillow", 0.8f64);
+    let variation: f64 = param(p, c"variation", 0.12f64);
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let cell: Feature = feature(q, n, m, seed, 0.8f64, 1.0f64);
@@ -1376,13 +1383,13 @@ unsafe extern "C" fn field_stone(t: *mut Tile) {
                     cell.edge + (fbm(q.x, q.y, 32, 32, 2, seed + 3u32) - 0.5f64) * 6.0f64;
                 if edge < jw / 2.0f64 {
                     mortar(t, pixel, q, joint, seed);
-                    (*(*(*t).map).relief.offset(pixel as isize)) = channel(0.02f64) as u8;
+                    t.relief[pixel as usize] = channel(0.02f64) as u8;
                     {
                         pixel += 1;
                         continue 'cycle1;
                     }
                 }
-                let base: V3 = mix(c, pick_color(&raw mut pal, cell.r), 0.8f64);
+                let base: V3 = mix(c, pick_color(&pal, cell.r), 0.8f64);
                 let a: f64 = sat((edge - jw / 2.0f64) / 22.0f64);
                 let rv: f64 = contrast(fbm(
                     q.x + cell.r * 512.0f64,
@@ -1408,51 +1415,46 @@ unsafe extern "C" fn field_stone(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn shingles_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let seed: u32 = (*t).seed;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 4539978u32);
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
-        c"5b5d61 34353a 6a655c".as_ptr().cast_mut(),
-    );
-    let n: i32 = units0(p, c"rows".as_ptr().cast_mut(), 8);
-    let tabs: i32 = units0(p, c"tabs".as_ptr().cast_mut(), 3);
+fn shingles_tile(t: &mut Tile) {
+    let p = t.params;
+    let seed: u32 = t.seed;
+    let c: V3 = shade(p, c"color", 4539978u32);
+    let pal: Palette = t.palette(c"palette", c"5b5d61 34353a 6a655c");
+    let n: i32 = units0(p, c"rows", 8);
+    let tabs: i32 = units0(p, c"tabs", 3);
     let rh: f64 = 512.0f64 / (n as f64);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.1f64);
-    let shadow: f64 = param(p, c"shadow".as_ptr().cast_mut(), 0.55f64);
-    let rows: *mut Course =
-        (if (is(p, c"style".as_ptr().cast_mut(), c"3tab".as_ptr().cast_mut()) as i32) != 0 {
-            null_mut::<Course>()
-        } else {
-            courses(
-                seed,
-                n,
-                0.0f64,
-                (512.0f64 / (tabs as f64) / rh) * 0.55f64,
-                0.55f64,
-            )
-        });
+    let variation: f64 = param(p, c"variation", 0.1f64);
+    let shadow: f64 = param(p, c"shadow", 0.55f64);
+    let rows: Vec<Course> = (if (is(p, c"style", c"3tab") as i32) != 0 {
+        Vec::new()
+    } else {
+        courses(
+            seed,
+            n,
+            0.0f64,
+            (512.0f64 / (tabs as f64) / rh) * 0.55f64,
+            0.55f64,
+        )
+    });
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let mut r: f64 = 0.0;
-                let u: UnitHit = if !rows.is_null() {
-                    course_hit(rows, n, q, &raw mut r)
+                let u: UnitHit = if !rows.is_empty() {
+                    course_hit(&rows, n, q, &mut r)
                 } else {
                     grid_hit(q, tabs, n, 0.5f64)
                 };
                 let gap: bool =
-                    fmin(u.left, u.right) < (if !rows.is_null() { 1.2f64 } else { 1.6f64 });
-                let lip: f64 = if !rows.is_null() && hash3(u.id, 4, seed) < 0.55f64 {
+                    fmin(u.left, u.right) < (if !rows.is_empty() { 1.2f64 } else { 1.6f64 });
+                let lip: f64 = if !rows.is_empty() && hash3(u.id, 4, seed) < 0.55f64 {
                     (0.12f64 + hash3(u.id, 5, seed) * 0.3f64)
                 } else {
                     0.0f64
                 };
-                let tint: V3 = pick_color(&raw mut pal, hash3(u.id, 2, seed));
+                let tint: V3 = pick_color(&pal, hash3(u.id, 2, seed));
                 let base: V3 = mix(c, tint, 0.3f64 + hash3(u.id, 3, seed) * 0.25f64);
                 let grain: f64 = white(q.x, q.y, seed);
                 let a: f64 = u.top / rh;
@@ -1488,24 +1490,19 @@ unsafe extern "C" fn shingles_tile(t: *mut Tile) {
             pixel += 1;
         }
     }
-    free(rows as *mut c_void);
 }
 
-unsafe extern "C" fn seam_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 3092788u32);
-    let panels: i32 = units0(p, c"panels".as_ptr().cast_mut(), 3);
-    let ribs: i32 = clamp(
-        round(num(p, c"ribs".as_ptr().cast_mut())),
-        0.0f64,
-        1024.0f64,
-    ) as i32;
-    let seam: f64 = param(p, c"seam".as_ptr().cast_mut(), 6.0f64);
+fn seam_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 3092788u32);
+    let panels: i32 = units0(p, c"panels", 3);
+    let ribs: i32 = clamp(round(num(p, c"ribs")), 0.0f64, 1024.0f64) as i32;
+    let seam: f64 = param(p, c"seam", 6.0f64);
     let pw: f64 = 512.0f64 / (panels as f64);
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = mod_(q.x, pw);
@@ -1537,17 +1534,17 @@ unsafe extern "C" fn seam_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn barrel_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 11820860u32);
+fn barrel_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 11820860u32);
     let other: V3 = accent(p, c, 1.15f64);
-    let cols: i32 = units0(p, c"cols".as_ptr().cast_mut(), 6);
-    let rows: i32 = units0(p, c"rows".as_ptr().cast_mut(), 5);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.1f64);
-    let seed: u32 = (*t).seed;
+    let cols: i32 = units0(p, c"cols", 6);
+    let rows: i32 = units0(p, c"rows", 5);
+    let variation: f64 = param(p, c"variation", 0.1f64);
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let u: UnitHit = grid_hit(q, cols, rows, 0.0f64);
@@ -1584,22 +1581,18 @@ unsafe extern "C" fn barrel_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn slate_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 5593438u32);
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
-        c"4c5156 5d6166 585560 4f5652 62656a".as_ptr().cast_mut(),
-    );
-    let rows: i32 = units0(p, c"rows".as_ptr().cast_mut(), 8);
-    let cols: i32 = units0(p, c"cols".as_ptr().cast_mut(), 4);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.12f64);
+fn slate_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 5593438u32);
+    let pal: Palette = t.palette(c"palette", c"4c5156 5d6166 585560 4f5652 62656a");
+    let rows: i32 = units0(p, c"rows", 8);
+    let cols: i32 = units0(p, c"cols", 4);
+    let variation: f64 = param(p, c"variation", 0.12f64);
     let rh: f64 = 512.0f64 / (rows as f64);
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let u: UnitHit = grid_hit(
@@ -1611,7 +1604,7 @@ unsafe extern "C" fn slate_tile(t: *mut Tile) {
                     rows,
                     0.5f64,
                 );
-                let base: V3 = mix(c, pick_color(&raw mut pal, hash3(u.id, 2, seed)), 0.7f64);
+                let base: V3 = mix(c, pick_color(&pal, hash3(u.id, 2, seed)), 0.7f64);
                 let cleft: f64 = fbm(
                     q.x + hash3(u.id, 9, seed) * 512.0f64,
                     q.y,
@@ -1646,30 +1639,24 @@ unsafe extern "C" fn slate_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn shake_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 11041102u32);
+fn shake_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 11041102u32);
     let other: V3 = accent(p, c, 0.7f64);
-    let n: i32 = units0(p, c"rows".as_ptr().cast_mut(), 8);
-    let weathered: f64 = param(p, c"weathered".as_ptr().cast_mut(), 0.0f64);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.18f64);
-    let gap: f64 = param(p, c"gap".as_ptr().cast_mut(), 2.5f64);
+    let n: i32 = units0(p, c"rows", 8);
+    let weathered: f64 = param(p, c"weathered", 0.0f64);
+    let variation: f64 = param(p, c"variation", 0.18f64);
+    let gap: f64 = param(p, c"gap", 2.5f64);
     let rh: f64 = 512.0f64 / (n as f64);
-    let seed: u32 = (*t).seed;
-    let rows: *mut Course = courses(
-        seed,
-        n,
-        0.0f64,
-        param(p, c"aspect".as_ptr().cast_mut(), 0.85f64),
-        0.6f64,
-    );
+    let seed: u32 = t.seed;
+    let rows: Vec<Course> = courses(seed, n, 0.0f64, param(p, c"aspect", 0.85f64), 0.6f64);
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let mut r: f64 = 0.0;
-                let u: UnitHit = course_hit(rows, n, q, &raw mut r);
+                let u: UnitHit = course_hit(&rows, n, q, &mut r);
                 if fmin(u.left, u.right) < gap / 2.0f64 {
                     ink(t, pixel, other, 0.35f64, 0.05f64);
                     {
@@ -1708,29 +1695,20 @@ unsafe extern "C" fn shake_tile(t: *mut Tile) {
             pixel += 1;
         }
     }
-    free(rows as *mut c_void);
 }
 
-unsafe extern "C" fn lap_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 15328991u32);
-    let seed: u32 = (*t).seed;
-    let dutch: bool = is(
-        p,
-        c"profile".as_ptr().cast_mut(),
-        c"dutch".as_ptr().cast_mut(),
-    );
-    let vinyl: bool = is(
-        p,
-        c"profile".as_ptr().cast_mut(),
-        c"vinyl".as_ptr().cast_mut(),
-    );
-    let bh: f64 = 512.0f64 / (units0(p, c"boards".as_ptr().cast_mut(), 8) as f64);
-    let grain: f64 = param(p, c"grain".as_ptr().cast_mut(), 0.5f64);
-    let shadow: f64 = param(p, c"shadow".as_ptr().cast_mut(), 0.5f64);
+fn lap_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 15328991u32);
+    let seed: u32 = t.seed;
+    let dutch: bool = is(p, c"profile", c"dutch");
+    let vinyl: bool = is(p, c"profile", c"vinyl");
+    let bh: f64 = 512.0f64 / (units0(p, c"boards", 8) as f64);
+    let grain: f64 = param(p, c"grain", 0.5f64);
+    let shadow: f64 = param(p, c"shadow", 0.5f64);
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let y: f64 = mod_(q.y, bh) / bh;
@@ -1765,16 +1743,16 @@ unsafe extern "C" fn lap_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn batten_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 15789800u32);
-    let seed: u32 = (*t).seed;
-    let pw: f64 = 512.0f64 / (units0(p, c"battens".as_ptr().cast_mut(), 3) as f64);
-    let width: f64 = pw * param(p, c"width".as_ptr().cast_mut(), 0.18f64);
-    let grain: f64 = param(p, c"grain".as_ptr().cast_mut(), 0.3f64);
+fn batten_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 15789800u32);
+    let seed: u32 = t.seed;
+    let pw: f64 = 512.0f64 / (units0(p, c"battens", 3) as f64);
+    let width: f64 = pw * param(p, c"width", 0.18f64);
+    let grain: f64 = param(p, c"grain", 0.3f64);
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = mod_(q.x, pw);
@@ -1799,15 +1777,15 @@ unsafe extern "C" fn batten_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn stucco_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 15130577u32);
-    let seed: u32 = (*t).seed;
-    let cells: i32 = units0(p, c"cells".as_ptr().cast_mut(), 22) * 2;
-    let rough: f64 = param(p, c"roughness".as_ptr().cast_mut(), 0.6f64);
+fn stucco_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 15130577u32);
+    let seed: u32 = t.seed;
+    let cells: i32 = units0(p, c"cells", 22) * 2;
+    let rough: f64 = param(p, c"roughness", 0.6f64);
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let n: f64 = contrast(fbm_gain(q.x, q.y, cells, cells, 3, seed, 0.55f64));
@@ -1828,22 +1806,18 @@ unsafe extern "C" fn stucco_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn logs_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 11896400u32);
+fn logs_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 11896400u32);
     let dark: V3 = accent(p, c, 0.62f64);
-    let joint: V3 = shade(p, c"joint".as_ptr().cast_mut(), 14209216u32);
-    let seed: u32 = (*t).seed;
-    let rows: i32 = units0(p, c"rows".as_ptr().cast_mut(), 6);
+    let joint: V3 = shade(p, c"joint", 14209216u32);
+    let seed: u32 = t.seed;
+    let rows: i32 = units0(p, c"rows", 6);
     let rh: f64 = 512.0f64 / (rows as f64);
-    let chink: f64 = clamp(
-        param(p, c"chink".as_ptr().cast_mut(), 0.1f64),
-        0.0f64,
-        0.99999f64,
-    );
+    let chink: f64 = clamp(param(p, c"chink", 0.1f64), 0.0f64, 0.99999f64);
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let row: i32 = floor(q.y / rh) as i32;
@@ -1871,27 +1845,27 @@ unsafe extern "C" fn logs_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn concrete_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let swept: bool = strcmp((*t).kind, c"broom".as_ptr().cast_mut()) == 0;
-    let joints: bool = flag(p, c"joints".as_ptr().cast_mut());
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 12104875u32);
-    let joint: V3 = shade(p, c"joint".as_ptr().cast_mut(), 7170660u32);
-    let seed: u32 = (*t).seed;
+fn concrete_tile(t: &mut Tile) {
+    let p = t.params;
+    let swept: bool = t.kind == c"broom";
+    let joints: bool = flag(p, c"joints");
+    let c: V3 = shade(p, c"color", 12104875u32);
+    let joint: V3 = shade(p, c"joint", 7170660u32);
+    let seed: u32 = t.seed;
     let stain: f64 = param(
         p,
-        c"stain".as_ptr().cast_mut(),
+        c"stain",
         if (swept as i32) != 0 { 0.07f64 } else { 0.1f64 },
     );
-    let pits: f64 = param(p, c"pits".as_ptr().cast_mut(), 0.5f64);
+    let pits: f64 = param(p, c"pits", 0.5f64);
     let broom: f64 = param(
         p,
-        c"broom".as_ptr().cast_mut(),
+        c"broom",
         (if (swept as i32) != 0 { 1 } else { 0 }) as f64,
     );
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 if ((joints as i32) != 0
@@ -1927,15 +1901,15 @@ unsafe extern "C" fn concrete_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn asphalt_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 4013374u32);
-    let aggregate: V3 = shade(p, c"aggregate".as_ptr().cast_mut(), 9407622u32);
-    let density: f64 = param(p, c"density".as_ptr().cast_mut(), 0.3f64);
-    let seed: u32 = (*t).seed;
+fn asphalt_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 4013374u32);
+    let aggregate: V3 = shade(p, c"aggregate", 9407622u32);
+    let density: f64 = param(p, c"density", 0.3f64);
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let cell: Feature = feature(q, 110, 110, seed, 0.8f64, 1.0f64);
@@ -1968,54 +1942,33 @@ unsafe extern "C" fn asphalt_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn pavers_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 10180675u32);
-    let joint: V3 = shade(p, c"joint".as_ptr().cast_mut(), 13352350u32);
-    let seed: u32 = (*t).seed;
-    let mut pal: Palette = palette_for(p, c"palette".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
-    let mut finish: TileFinish = tile_finish(p, seed, c"terracotta".as_ptr().cast_mut());
-    let herring: bool = get(p, c"pattern".as_ptr().cast_mut()).is_null()
-        || (is(
-            p,
-            c"pattern".as_ptr().cast_mut(),
-            c"herringbone".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let basket: bool = is(
-        p,
-        c"pattern".as_ptr().cast_mut(),
-        c"basket".as_ptr().cast_mut(),
-    );
-    let rows: i32 = units0(p, c"rows".as_ptr().cast_mut(), 8);
-    let cols: i32 = units0(p, c"cols".as_ptr().cast_mut(), 4);
-    let data: *mut Course = (if (is(
-        p,
-        c"pattern".as_ptr().cast_mut(),
-        c"random".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
+fn pavers_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 10180675u32);
+    let joint: V3 = shade(p, c"joint", 13352350u32);
+    let seed: u32 = t.seed;
+    let pal: Palette = t.palette(c"palette", c"");
+    let finish: TileFinish = tile_finish(t, seed, c"terracotta");
+    let herring: bool =
+        get(p, c"pattern").is_null() || (is(p, c"pattern", c"herringbone") as i32) != 0;
+    let basket: bool = is(p, c"pattern", c"basket");
+    let rows: i32 = units0(p, c"rows", 8);
+    let cols: i32 = units0(p, c"cols", 4);
+    let data: Vec<Course> = (if (is(p, c"pattern", c"random") as i32) != 0 {
         courses(seed, rows, 0.5f64, 1.3f64, 0.55f64)
     } else {
-        null_mut::<Course>()
+        Vec::new()
     });
-    let jw: f64 = param(p, c"jointWidth".as_ptr().cast_mut(), 3.5f64);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.12f64);
-    let offset: f64 = if (is(
-        p,
-        c"pattern".as_ptr().cast_mut(),
-        c"stack".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
+    let jw: f64 = param(p, c"jointWidth", 3.5f64);
+    let variation: f64 = param(p, c"variation", 0.12f64);
+    let offset: f64 = if (is(p, c"pattern", c"stack") as i32) != 0 {
         0.0f64
     } else {
         0.5f64
     };
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let mut key: i32 = 0;
@@ -2050,8 +2003,8 @@ unsafe extern "C" fn pavers_tile(t: *mut Tile) {
                     );
                 } else {
                     let mut r: f64 = 0.0;
-                    let u: UnitHit = if !data.is_null() {
-                        course_hit(data, rows, q, &raw mut r)
+                    let u: UnitHit = if !data.is_empty() {
+                        course_hit(&data, rows, q, &mut r)
                     } else {
                         grid_hit(q, cols, rows, offset)
                     };
@@ -2066,19 +2019,19 @@ unsafe extern "C" fn pavers_tile(t: *mut Tile) {
                     }
                 }
                 let base: V3 = if pal.n != 0 {
-                    pick_color(&raw mut pal, hash3(key, 2, seed))
+                    pick_color(&pal, hash3(key, 2, seed))
                 } else {
                     c
                 };
                 let a: f64 = sat((edge - jw / 2.0f64) / 4.0f64);
                 let mut h: f64 = 0.0;
                 let rgb: V3 = tile_surface(
-                    &raw mut finish,
+                    &finish,
                     q.x + hash3(key, 7, seed) * 512.0f64,
                     q.y + hash3(key, 8, seed) * 512.0f64,
                     base,
                     hash3(key, 9, seed),
-                    &raw mut h,
+                    &mut h,
                 );
                 let f: f64 = (1.0f64 + (hash3(key, 1, seed) * 2.0f64 - 1.0f64) * variation)
                     * (0.8f64 + 0.2f64 * a);
@@ -2087,29 +2040,22 @@ unsafe extern "C" fn pavers_tile(t: *mut Tile) {
             pixel += 1;
         }
     }
-    free(data as *mut c_void);
 }
 
-unsafe extern "C" fn gravel_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 10327948u32);
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
-        c"a8a196 8a8379 c2bbb0 77716a b09d84 d3cdc2"
-            .as_ptr()
-            .cast_mut(),
-    );
-    let n: i32 = units0(p, c"cells".as_ptr().cast_mut(), 60);
+fn gravel_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 10327948u32);
+    let pal: Palette = t.palette(c"palette", c"a8a196 8a8379 c2bbb0 77716a b09d84 d3cdc2");
+    let n: i32 = units0(p, c"cells", 60);
     let rr: f64 = (512.0f64 / (n as f64)) * 0.42f64;
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let cell: Feature = feature(q, n, n, seed, 0.85f64, 1.0f64);
-                let base: V3 = mix(c, pick_color(&raw mut pal, cell.r), 0.75f64);
+                let base: V3 = mix(c, pick_color(&pal, cell.r), 0.75f64);
                 if cell.edge < 1.1f64 {
                     ink(t, pixel, base, 0.28f64, 0.0f64);
                     {
@@ -2133,20 +2079,16 @@ unsafe extern "C" fn gravel_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn mulch_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 5913382u32);
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
-        c"6b4429 4d3220 7d5434 3f291b 8a6142".as_ptr().cast_mut(),
-    );
-    let n: i32 = units0(p, c"cells".as_ptr().cast_mut(), 36);
+fn mulch_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 5913382u32);
+    let pal: Palette = t.palette(c"palette", c"6b4429 4d3220 7d5434 3f291b 8a6142");
+    let n: i32 = units0(p, c"cells", 36);
     let third: i32 = if 1 > (n + 1) / 3 { 1 } else { ((n + 1) / 3) };
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let vertical: bool = fbm(q.x, q.y, 4, 4, 2, seed + 5u32) > 0.5f64;
@@ -2158,7 +2100,7 @@ unsafe extern "C" fn mulch_tile(t: *mut Tile) {
                 let a: Feature = feature(uv, third, n, seed + (vertical as u32), 0.85f64, 1.0f64);
                 let base: V3 = mix(
                     c,
-                    pick_color(&raw mut pal, hash3(a.id * 2 + (vertical as i32), 2, seed)),
+                    pick_color(&pal, hash3(a.id * 2 + (vertical as i32), 2, seed)),
                     0.8f64,
                 );
                 if a.edge < 1.4f64 {
@@ -2184,14 +2126,14 @@ unsafe extern "C" fn mulch_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn grass_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 6261306u32);
+fn grass_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 6261306u32);
     let dry: V3 = accent(p, c, 1.25f64);
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = q.x;
@@ -2217,22 +2159,22 @@ unsafe extern "C" fn grass_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn soil_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 8019010u32);
+fn soil_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 8019010u32);
     let other: V3 = accent(p, c, 0.82f64);
     let stone: V3 = V3 {
         x: 0.72f64,
         y: 0.68f64,
         z: 0.62f64,
     };
-    let seed: u32 = (*t).seed;
-    let pebbles: f64 = param(p, c"pebbles".as_ptr().cast_mut(), 0.25f64);
-    let grain: f64 = param(p, c"grain".as_ptr().cast_mut(), 0.14f64);
-    let ripples: f64 = param(p, c"ripples".as_ptr().cast_mut(), 0.0f64);
+    let seed: u32 = t.seed;
+    let pebbles: f64 = param(p, c"pebbles", 0.25f64);
+    let grain: f64 = param(p, c"grain", 0.14f64);
+    let ripples: f64 = param(p, c"ripples", 0.0f64);
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = q.x;
@@ -2272,14 +2214,14 @@ unsafe extern "C" fn soil_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn water_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 5083054u32);
+fn water_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 5083054u32);
     let deep: V3 = accent(p, c, 0.6f64);
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = q.x;
@@ -2305,22 +2247,18 @@ unsafe extern "C" fn water_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn granite_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 2763307u32);
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
-        c"8a8780 121212 5a5650 c9c4bb".as_ptr().cast_mut(),
-    );
-    let n: i32 = units0(p, c"cells".as_ptr().cast_mut(), 110);
+fn granite_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 2763307u32);
+    let pal: Palette = t.palette(c"palette", c"8a8780 121212 5a5650 c9c4bb");
+    let n: i32 = units0(p, c"cells", 110);
     let nb: i32 = if 4 > (n + 2) / 4 { 4 } else { ((n + 2) / 4) };
-    let seed: u32 = (*t).seed;
-    let flecks: f64 = param(p, c"flecks".as_ptr().cast_mut(), 0.45f64);
-    let big: f64 = param(p, c"big".as_ptr().cast_mut(), 0.0f64);
+    let seed: u32 = t.seed;
+    let flecks: f64 = param(p, c"flecks", 0.45f64);
+    let big: f64 = param(p, c"big", 0.0f64);
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let w: f64 = white(q.x, q.y, seed) - 0.5f64;
@@ -2330,7 +2268,7 @@ unsafe extern "C" fn granite_tile(t: *mut Tile) {
                         ink(
                             t,
                             pixel,
-                            pick_color(&raw mut pal, hash3(b.id, 2, seed)),
+                            pick_color(&pal, hash3(b.id, 2, seed)),
                             0.9f64 + hash3(b.id, 3, seed) * 0.2f64 + w * 0.06f64,
                             0.5f64,
                         );
@@ -2342,7 +2280,7 @@ unsafe extern "C" fn granite_tile(t: *mut Tile) {
                 }
                 let a: Feature = feature(q, n, n, seed, 0.9f64, 1.0f64);
                 let base: V3 = if a.r < flecks {
-                    pick_color(&raw mut pal, hash3(a.id, 2, seed))
+                    pick_color(&pal, hash3(a.id, 2, seed))
                 } else {
                     c
                 };
@@ -2359,22 +2297,21 @@ unsafe extern "C" fn granite_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn marble_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 15724008u32);
-    let other: V3 = shade(p, c"color2".as_ptr().cast_mut(), 9342345u32);
-    let gold: V3 = shade(p, c"color3".as_ptr().cast_mut(), 11836010u32);
-    let seed: u32 = (*t).seed;
-    let n: i32 = units0(p, c"veins".as_ptr().cast_mut(), 2);
-    let cloud: f64 = param(p, c"cloud".as_ptr().cast_mut(), 0.06f64);
-    let warp: f64 = param(p, c"warp".as_ptr().cast_mut(), 2.2f64);
-    let sharp: f64 = fmax(0.0f64, param(p, c"sharp".as_ptr().cast_mut(), 8.0f64));
-    let secondary: f64 = param(p, c"secondary".as_ptr().cast_mut(), 0.45f64);
-    let has_gold: bool =
-        (get(p, c"color3".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
+fn marble_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 15724008u32);
+    let other: V3 = shade(p, c"color2", 9342345u32);
+    let gold: V3 = shade(p, c"color3", 11836010u32);
+    let seed: u32 = t.seed;
+    let n: i32 = units0(p, c"veins", 2);
+    let cloud: f64 = param(p, c"cloud", 0.06f64);
+    let warp: f64 = param(p, c"warp", 2.2f64);
+    let sharp: f64 = fmax(0.0f64, param(p, c"sharp", 8.0f64));
+    let secondary: f64 = param(p, c"secondary", 0.45f64);
+    let has_gold: bool = (!get(p, c"color3").is_null());
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = q.x;
@@ -2399,50 +2336,43 @@ unsafe extern "C" fn marble_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn solid_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let terrazzo: bool = strcmp((*t).kind, c"terrazzo".as_ptr().cast_mut()) == 0;
+fn solid_tile(t: &mut Tile) {
+    let p = t.params;
+    let terrazzo: bool = t.kind == c"terrazzo";
     let c: V3 = shade(
         p,
-        c"color".as_ptr().cast_mut(),
+        c"color",
         (if (terrazzo as i32) != 0 {
             15262940
         } else {
             15526371
         }) as u32,
     );
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
+    let pal: Palette = t.palette(
+        c"palette",
         if (terrazzo as i32) != 0 {
             c"2f2f2f 8c8a85 c7b9a1 a5523f f6f4ef 6e7d73"
-                .as_ptr()
-                .cast_mut()
         } else {
-            c"bdb8ae 8d8982 f8f7f4".as_ptr().cast_mut()
+            c"bdb8ae 8d8982 f8f7f4"
         },
     );
     let density: f64 = param(
         p,
-        c"density".as_ptr().cast_mut(),
+        c"density",
         if (terrazzo as i32) != 0 {
             0.5f64
         } else {
             0.25f64
         },
     );
-    let big: f64 = param(p, c"big".as_ptr().cast_mut(), 0.18f64);
-    let cloud: f64 = param(p, c"cloud".as_ptr().cast_mut(), 0.04f64);
-    let n: i32 = units0(
-        p,
-        c"cells".as_ptr().cast_mut(),
-        if (terrazzo as i32) != 0 { 44 } else { 150 },
-    );
+    let big: f64 = param(p, c"big", 0.18f64);
+    let cloud: f64 = param(p, c"cloud", 0.04f64);
+    let n: i32 = units0(p, c"cells", if (terrazzo as i32) != 0 { 44 } else { 150 });
     let nb: i32 = if 4 > (n + 1) / 3 { 4 } else { ((n + 1) / 3) };
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 if (terrazzo as i32) != 0 && big > 0.0f64 {
@@ -2451,7 +2381,7 @@ unsafe extern "C" fn solid_tile(t: *mut Tile) {
                         ink(
                             t,
                             pixel,
-                            pick_color(&raw mut pal, hash3(b.id, 2, seed)),
+                            pick_color(&pal, hash3(b.id, 2, seed)),
                             0.92f64 + hash3(b.id, 3, seed) * 0.16f64,
                             0.5f64,
                         );
@@ -2472,7 +2402,7 @@ unsafe extern "C" fn solid_tile(t: *mut Tile) {
                     ink(
                         t,
                         pixel,
-                        pick_color(&raw mut pal, hash3(a.id, 2, seed)),
+                        pick_color(&pal, hash3(a.id, 2, seed)),
                         if (terrazzo as i32) != 0 {
                             (0.9f64 + hash3(a.id, 3, seed) * 0.2f64)
                         } else {
@@ -2509,20 +2439,16 @@ unsafe extern "C" fn solid_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn carpet_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 12563360u32);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.06f64);
-    let pile: f64 = param(p, c"pile".as_ptr().cast_mut(), 0.14f64);
-    let berber: bool = is(
-        p,
-        c"pattern".as_ptr().cast_mut(),
-        c"berber".as_ptr().cast_mut(),
-    );
-    let seed: u32 = (*t).seed;
+fn carpet_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 12563360u32);
+    let variation: f64 = param(p, c"variation", 0.06f64);
+    let pile: f64 = param(p, c"pile", 0.14f64);
+    let berber: bool = is(p, c"pattern", c"berber");
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = q.x;
@@ -2547,28 +2473,20 @@ unsafe extern "C" fn carpet_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn woven_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 12170410u32);
+fn woven_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 12170410u32);
     let other: V3 = accent(p, c, 1.0f64);
-    let threads: i32 = units0(p, c"threads".as_ptr().cast_mut(), 96);
+    let threads: i32 = units0(p, c"threads", 96);
     let tp: f64 = 512.0f64 / (threads as f64);
-    let slub: f64 = param(p, c"slub".as_ptr().cast_mut(), 0.25f64);
-    let variation: f64 = param(p, c"variation".as_ptr().cast_mut(), 0.05f64);
-    let twill: bool = is(
-        p,
-        c"weave".as_ptr().cast_mut(),
-        c"twill".as_ptr().cast_mut(),
-    );
-    let basket: bool = is(
-        p,
-        c"weave".as_ptr().cast_mut(),
-        c"basket".as_ptr().cast_mut(),
-    );
-    let seed: u32 = (*t).seed;
+    let slub: f64 = param(p, c"slub", 0.25f64);
+    let variation: f64 = param(p, c"variation", 0.05f64);
+    let twill: bool = is(p, c"weave", c"twill");
+    let basket: bool = is(p, c"weave", c"basket");
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = q.x;
@@ -2620,14 +2538,14 @@ unsafe extern "C" fn woven_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn velvet_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 3104074u32);
-    let seed: u32 = (*t).seed;
-    let sheen: f64 = param(p, c"sheen".as_ptr().cast_mut(), 0.18f64);
+fn velvet_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 3104074u32);
+    let seed: u32 = t.seed;
+    let sheen: f64 = param(p, c"sheen", 0.18f64);
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let m: f64 = fbm(q.x, q.y, 3, 3, 4, seed);
@@ -2646,16 +2564,16 @@ unsafe extern "C" fn velvet_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn leather_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 7029032u32);
-    let n: i32 = units0(p, c"cells".as_ptr().cast_mut(), 64);
-    let crease: f64 = param(p, c"crease".as_ptr().cast_mut(), 0.5f64);
+fn leather_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 7029032u32);
+    let n: i32 = units0(p, c"cells", 64);
+    let crease: f64 = param(p, c"crease", 0.5f64);
     let rr: f64 = (512.0f64 / (n as f64)) * 0.45f64;
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let a: Feature = feature(q, n, n, seed, 0.9f64, 1.0f64);
@@ -2674,20 +2592,20 @@ unsafe extern "C" fn leather_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn paper_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 15525592u32);
-    let other: V3 = shade(p, c"color2".as_ptr().cast_mut(), 14076851u32);
-    let width: f64 = 512.0f64 / (units0(p, c"stripes".as_ptr().cast_mut(), 6) as f64);
-    let ratio: f64 = if (flag(p, c"pinstripe".as_ptr().cast_mut()) as i32) != 0 {
+fn paper_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 15525592u32);
+    let other: V3 = shade(p, c"color2", 14076851u32);
+    let width: f64 = 512.0f64 / (units0(p, c"stripes", 6) as f64);
+    let ratio: f64 = if (flag(p, c"pinstripe") as i32) != 0 {
         0.09f64
     } else {
-        param(p, c"ratio".as_ptr().cast_mut(), 0.5f64)
+        param(p, c"ratio", 0.5f64)
     };
-    let seed: u32 = (*t).seed;
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 ink(
@@ -2707,14 +2625,14 @@ unsafe extern "C" fn paper_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn grasscloth_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 13154712u32);
-    let width: f64 = 512.0f64 / (units0(p, c"seams".as_ptr().cast_mut(), 1) as f64);
-    let seed: u32 = (*t).seed;
+fn grasscloth_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 13154712u32);
+    let width: f64 = 512.0f64 / (units0(p, c"seams", 1) as f64);
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let fib: f64 = fbm(q.x, q.y, 2, 170, 3, seed);
@@ -2738,14 +2656,14 @@ unsafe extern "C" fn grasscloth_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn brushed_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 12105392u32);
-    let streak: f64 = param(p, c"streak".as_ptr().cast_mut(), 0.1f64);
-    let seed: u32 = (*t).seed;
+fn brushed_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 12105392u32);
+    let streak: f64 = param(p, c"streak", 0.1f64);
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let s: f64 = fbm(q.x, q.y, 2, 300, 2, seed);
@@ -2764,15 +2682,15 @@ unsafe extern "C" fn brushed_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn spangle_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 11120048u32);
-    let n: i32 = units0(p, c"cells".as_ptr().cast_mut(), 9);
-    let amount: f64 = param(p, c"contrast".as_ptr().cast_mut(), 0.05f64);
-    let seed: u32 = (*t).seed;
+fn spangle_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 11120048u32);
+    let n: i32 = units0(p, c"cells", 9);
+    let amount: f64 = param(p, c"contrast", 0.05f64);
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let a: Feature = feature(q, n, n, seed, 0.85f64, 1.0f64);
@@ -2795,25 +2713,20 @@ unsafe extern "C" fn spangle_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn foliage_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 5208629u32);
-    let mut pal: Palette = palette_for(
-        p,
-        c"palette".as_ptr().cast_mut(),
-        c"4f7a35 3e6a2c 6a8f45 2f5524 7d9c4f".as_ptr().cast_mut(),
-    );
-    let mut flowers: Palette =
-        palette_for(p, c"flowers".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
-    let n: i32 = units0(p, c"cells".as_ptr().cast_mut(), 34);
+fn foliage_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 5208629u32);
+    let pal: Palette = t.palette(c"palette", c"4f7a35 3e6a2c 6a8f45 2f5524 7d9c4f");
+    let flowers: Palette = t.palette(c"flowers", c"");
+    let n: i32 = units0(p, c"cells", 34);
     let nf: i32 = round((n as f64) * 1.4f64) as i32;
     let rr: f64 = (512.0f64 / (n as f64)) * 0.48f64;
     let fr: f64 = (512.0f64 / (nf as f64)) * 0.28f64;
-    let density: f64 = param(p, c"density".as_ptr().cast_mut(), 0.35f64);
-    let seed: u32 = (*t).seed;
+    let density: f64 = param(p, c"density", 0.35f64);
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        'cycle1: while pixel < (*t).size * (*t).size {
+        'cycle1: while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 if flowers.n != 0 {
@@ -2823,7 +2736,7 @@ unsafe extern "C" fn foliage_tile(t: *mut Tile) {
                         ink(
                             t,
                             pixel,
-                            pick_color(&raw mut flowers, hash3(b.id, 2, seed)),
+                            pick_color(&flowers, hash3(b.id, 2, seed)),
                             0.75f64 + 0.35f64 * m,
                             0.8f64 + 0.2f64 * m,
                         );
@@ -2851,7 +2764,7 @@ unsafe extern "C" fn foliage_tile(t: *mut Tile) {
                 ink(
                     t,
                     pixel,
-                    mix(c, pick_color(&raw mut pal, a.r), 0.8f64),
+                    mix(c, pick_color(&pal, a.r), 0.8f64),
                     lit * vein,
                     sqrt(m),
                 );
@@ -2861,19 +2774,15 @@ unsafe extern "C" fn foliage_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn bark_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 7230528u32);
+fn bark_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 7230528u32);
     let other: V3 = accent(p, c, 0.5f64);
-    let birch: bool = is(
-        p,
-        c"style".as_ptr().cast_mut(),
-        c"birch".as_ptr().cast_mut(),
-    );
-    let seed: u32 = (*t).seed;
+    let birch: bool = is(p, c"style", c"birch");
+    let seed: u32 = t.seed;
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = q.x;
@@ -2906,22 +2815,18 @@ unsafe extern "C" fn bark_tile(t: *mut Tile) {
     }
 }
 
-unsafe extern "C" fn fiber_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 15775920u32);
-    let paper_local: bool = is(
-        p,
-        c"style".as_ptr().cast_mut(),
-        c"paper".as_ptr().cast_mut(),
-    );
-    let wrap: bool = is(p, c"style".as_ptr().cast_mut(), c"wrap".as_ptr().cast_mut());
-    let seed: u32 = (*t).seed;
+fn fiber_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 15775920u32);
+    let paper_local: bool = is(p, c"style", c"paper");
+    let wrap: bool = is(p, c"style", c"wrap");
+    let seed: u32 = t.seed;
     let w: i32 = if (wrap as i32) != 0 { 70 } else { 24 };
     let h: i32 = if (wrap as i32) != 0 { 10 } else { 6 };
     let oct: i32 = if (wrap as i32) != 0 { 2 } else { 3 };
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
                 let q: V = texel(t, pixel);
                 let x: f64 = q.x;
@@ -2961,55 +2866,52 @@ fn path_color(c: V3, f: f64) -> u32 {
         | (round(sat(c.z * f) * 255.0f64) as u32));
 }
 
-unsafe fn path_fill(t: *mut Tile, points: *mut V, count0: i32, col: u32) {
+fn path_fill(t: &mut Tile, points: &mut [V], col: u32) {
+    let count0: i32 = points.len() as i32;
     if count0 < 3 || count0 > 128 {
         return;
     }
     let mut coverage: [f64; 2048] = [0.0; 2048];
     let mut cuts: [f64; 128] = [0.0; 128];
-    let mut miny: f64 = (*t).size as f64;
+    let mut miny: f64 = t.size as f64;
     let mut maxy: f64 = 0.0f64;
-    let mut minx: f64 = (*t).size as f64;
+    let mut minx: f64 = t.size as f64;
     let mut maxx: f64 = 0.0f64;
     {
         let mut i: i32 = 0;
         while i < count0 {
             {
-                (*points.offset(i as isize)) = mul(*points.offset(i as isize), 1.0f64 / (*t).step);
-                minx = fmin(minx, (*points.offset(i as isize)).x);
-                maxx = fmax(maxx, (*points.offset(i as isize)).x);
-                miny = fmin(miny, (*points.offset(i as isize)).y);
-                maxy = fmax(maxy, (*points.offset(i as isize)).y);
+                points[i as usize] = mul(points[i as usize], 1.0f64 / t.step);
+                minx = fmin(minx, points[i as usize].x);
+                maxx = fmax(maxx, points[i as usize].x);
+                miny = fmin(miny, points[i as usize].y);
+                maxy = fmax(maxy, points[i as usize].y);
             }
             i += 1;
         }
     }
     let left: i32 = fmax(0.0f64, floor(minx)) as i32;
-    let right: i32 = fmin((*t).size as f64, ceil(maxx)) as i32;
+    let right: i32 = fmin(t.size as f64, ceil(maxx)) as i32;
     if left >= right {
         return;
     }
     {
         let mut j: i32 = fmax(0.0f64, floor(miny)) as i32;
-        while ((j as f64) < maxy && j < (*t).size) {
+        while ((j as f64) < maxy && j < t.size) {
             {
-                memset(
-                    (&raw mut coverage as *mut f64).offset(left as isize) as *mut c_void,
-                    0,
-                    (((right - left) as usize) * size_of::<f64>()),
-                );
+                coverage[left as usize..right as usize].fill(0.0);
                 {
                     let mut k: i32 = 0;
                     while k < 4 {
                         {
                             let mut nc: i32 = 0;
                             let y: f64 = (j as f64) + ((k as f64) + 0.5f64) * 0.25f64;
-                            let mut a: V = *points.offset((count0 - 1) as isize);
+                            let mut a: V = points[(count0 - 1) as usize];
                             {
                                 let mut i: i32 = 0;
                                 while i < count0 {
                                     {
-                                        let b: V = *points.offset(i as isize);
+                                        let b: V = points[i as usize];
                                         if ((a.y > y) as i32) != ((b.y > y) as i32) {
                                             let x: f64 =
                                                 a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y);
@@ -3052,20 +2954,17 @@ unsafe fn path_fill(t: *mut Tile, points: *mut V, count0: i32, col: u32) {
                         k += 1;
                     }
                 }
-                let row: *mut u32 = (*(*t).map).pixels.offset((j * (*t).size) as isize);
+                let row: &mut [u32] =
+                    &mut t.pixels[(j * t.size) as usize..((j + 1) * t.size) as usize];
                 {
                     let mut x: i32 = left;
                     while x < right {
                         if coverage[x as usize] > 0.0f64 {
-                            (*row.offset(x as isize)) = if coverage[x as usize] >= 1.0f64 {
+                            row[x as usize] = if coverage[x as usize] >= 1.0f64 {
                                 col
                             } else {
                                 path_color(
-                                    mix(
-                                        tone(*row.offset(x as isize)),
-                                        tone(col),
-                                        coverage[x as usize],
-                                    ),
+                                    mix(tone(row[x as usize]), tone(col), coverage[x as usize]),
                                     1.0f64,
                                 )
                             };
@@ -3079,34 +2978,33 @@ unsafe fn path_fill(t: *mut Tile, points: *mut V, count0: i32, col: u32) {
     }
 }
 
-unsafe fn path_relief(t: *mut Tile) {
+fn path_relief(t: &mut Tile) {
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
+        while pixel < t.size * t.size {
             {
-                let c: u32 = *(*(*t).map).pixels.offset(pixel as isize);
-                (*(*(*t).map).relief.offset(pixel as isize)) = nearbyint(
+                let c: u32 = t.pixels[pixel as usize];
+                t.relief[pixel as usize] = nearbyint(
                     0.299f64 * (((c >> 16) & 255u32) as f64)
                         + 0.587f64 * (((c >> 8) & 255u32) as f64)
                         + 0.114f64 * ((c & 255u32) as f64),
                 ) as u8;
-                (*(*(*t).map).pixels.offset(pixel as isize)) =
-                    4278190080u32 | rgb_times(c, (*(*t).map).tint);
+                t.pixels[pixel as usize] = 4278190080u32 | rgb_times(c, t.tint);
             }
             pixel += 1;
         }
     }
 }
 
-unsafe extern "C" fn osb_tile(t: *mut Tile) {
-    let p: *mut Json = (*t).params;
-    let c: V3 = shade(p, c"color".as_ptr().cast_mut(), 13149294u32);
-    let mut seed: u32 = rng_state((*t).seed);
+fn osb_tile(t: &mut Tile) {
+    let p = t.params;
+    let c: V3 = shade(p, c"color", 13149294u32);
+    let mut seed: u32 = rng_state(t.seed);
     let bg: u32 = path_color(c, 0.92f64);
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
-            (*(*(*t).map).pixels.offset(pixel as isize)) = bg;
+        while pixel < t.size * t.size {
+            t.pixels[pixel as usize] = bg;
             pixel += 1;
         }
     }
@@ -3114,15 +3012,15 @@ unsafe extern "C" fn osb_tile(t: *mut Tile) {
         let mut i: i32 = 0;
         while i < 900 {
             {
-                let x: f64 = mulberry_next(&raw mut seed) * 512.0f64;
-                let y: f64 = mulberry_next(&raw mut seed) * 512.0f64;
-                let len: f64 = 40.0f64 + mulberry_next(&raw mut seed) * 90.0f64;
-                let width: f64 = 8.0f64 + mulberry_next(&raw mut seed) * 14.0f64;
-                let mut angle: f64 = (mulberry_next(&raw mut seed) - 0.5f64) * 1.4f64;
-                if mulberry_next(&raw mut seed) >= 0.5f64 {
+                let x: f64 = mulberry_next(&mut seed) * 512.0f64;
+                let y: f64 = mulberry_next(&mut seed) * 512.0f64;
+                let len: f64 = 40.0f64 + mulberry_next(&mut seed) * 90.0f64;
+                let width: f64 = 8.0f64 + mulberry_next(&mut seed) * 14.0f64;
+                let mut angle: f64 = (mulberry_next(&mut seed) - 0.5f64) * 1.4f64;
+                if mulberry_next(&mut seed) >= 0.5f64 {
                     angle += 3.141592653589793f64 / 8.0f64;
                 }
-                let col: u32 = path_color(c, 0.72f64 + mulberry_next(&raw mut seed) * 0.45f64);
+                let col: u32 = path_color(c, 0.72f64 + mulberry_next(&mut seed) * 0.45f64);
                 let axis: V = v(cos(angle), sin(angle));
                 let long0: V = mul(axis, len * 0.5f64);
                 let side: V = mul(perp(axis), width * 0.5f64);
@@ -3148,7 +3046,7 @@ unsafe extern "C" fn osb_tile(t: *mut Tile) {
                                     let b: V = add(center, long0);
                                     let mut corners: [V; 4] =
                                         [sub(a, side), sub(b, side), add(b, side), add(a, side)];
-                                    path_fill(t, &raw mut corners as *mut V, 4, col);
+                                    path_fill(t, &mut corners, col);
                                 }
                                 dy += 512;
                             }
@@ -3163,7 +3061,7 @@ unsafe extern "C" fn osb_tile(t: *mut Tile) {
     path_relief(t);
 }
 
-unsafe fn oval_path(t: *mut Tile, center: V, w: f64, h: f64, angle: f64, col: u32) {
+fn oval_path(t: &mut Tile, center: V, w: f64, h: f64, angle: f64, col: u32) {
     let mut outline: [V; 64] = [V::default(); 64];
     {
         let mut i: i32 = 0;
@@ -3177,22 +3075,18 @@ unsafe fn oval_path(t: *mut Tile, center: V, w: f64, h: f64, angle: f64, col: u3
             i += 1;
         }
     }
-    path_fill(
-        t,
-        &raw mut outline as *mut V,
-        ((size_of::<[V; 64]>() / size_of::<V>()) as i32),
-        col,
-    );
+    path_fill(t, &mut outline, col);
 }
 
-unsafe fn damask_path(t: *mut Tile, center: V, sign: i32, source: *mut V, n: i32, col: u32) {
+fn damask_path(t: &mut Tile, center: V, sign: i32, source: &[V], col: u32) {
+    let n: i32 = source.len() as i32;
     let mut outline: [V; 97] = [V::default(); 97];
     let mut len: i32 = 0;
     outline[{
         let old = len;
         len += 1;
         old
-    } as usize] = *source.offset(0isize);
+    } as usize] = source[0];
     {
         let mut i: i32 = 0;
         while i + 3 < n {
@@ -3204,12 +3098,12 @@ unsafe fn damask_path(t: *mut Tile, center: V, sign: i32, source: *mut V, n: i32
                             let f: f64 = (k as f64) / 24.0f64;
                             let r: f64 = 1.0f64 - f;
                             let a: V = add(
-                                mul(*source.offset(i as isize), r * r * r),
-                                mul(*source.offset((i + 1) as isize), 3.0f64 * r * r * f),
+                                mul(source[i as usize], r * r * r),
+                                mul(source[(i + 1) as usize], 3.0f64 * r * r * f),
                             );
                             let b: V = add(
-                                mul(*source.offset((i + 2) as isize), 3.0f64 * r * f * f),
-                                mul(*source.offset((i + 3) as isize), f * f * f),
+                                mul(source[(i + 2) as usize], 3.0f64 * r * f * f),
+                                mul(source[(i + 3) as usize], f * f * f),
                             );
                             outline[{
                                 let old = len;
@@ -3234,11 +3128,11 @@ unsafe fn damask_path(t: *mut Tile, center: V, sign: i32, source: *mut V, n: i32
             i += 1;
         }
     }
-    path_fill(t, &raw mut outline as *mut V, len, col);
+    path_fill(t, &mut outline[..len as usize], col);
 }
 
-unsafe extern "C" fn damask_tile(t: *mut Tile) {
-    static mut center_leaf: [V; 7] = [
+fn damask_tile(t: &mut Tile) {
+    const CENTER_LEAF: [V; 7] = [
         V {
             x: 0.0f64,
             y: -120i32 as f64,
@@ -3268,7 +3162,7 @@ unsafe extern "C" fn damask_tile(t: *mut Tile) {
             y: 120.0f64,
         },
     ];
-    static mut scroll: [V; 13] = [
+    const SCROLL: [V; 13] = [
         V {
             x: 40.0f64,
             y: -20i32 as f64,
@@ -3322,7 +3216,7 @@ unsafe extern "C" fn damask_tile(t: *mut Tile) {
             y: 4.0f64,
         },
     ];
-    static mut bottom: [V; 7] = [
+    const BOTTOM: [V; 7] = [
         V {
             x: 20.0f64,
             y: 96.0f64,
@@ -3352,15 +3246,12 @@ unsafe extern "C" fn damask_tile(t: *mut Tile) {
             y: 84.0f64,
         },
     ];
-    let bg: u32 = color(text((*t).params, c"color".as_ptr().cast_mut()), 15262160u32);
-    let fg: u32 = color(
-        text((*t).params, c"color2".as_ptr().cast_mut()),
-        13944744u32,
-    );
+    let bg: u32 = color(text(t.params, c"color"), 15262160u32);
+    let fg: u32 = color(text(t.params, c"color2"), 13944744u32);
     {
         let mut pixel: i32 = 0;
-        while pixel < (*t).size * (*t).size {
-            (*(*(*t).map).pixels.offset(pixel as isize)) = bg;
+        while pixel < t.size * t.size {
+            t.pixels[pixel as usize] = bg;
             pixel += 1;
         }
     }
@@ -3389,30 +3280,9 @@ unsafe extern "C" fn damask_tile(t: *mut Tile) {
                                     let mut sign: i32 = 1;
                                     while sign >= (-1i32) {
                                         {
-                                            damask_path(
-                                                t,
-                                                center,
-                                                sign,
-                                                &raw mut center_leaf as *mut V,
-                                                ((size_of::<[V; 7]>() / size_of::<V>()) as i32),
-                                                fg,
-                                            );
-                                            damask_path(
-                                                t,
-                                                center,
-                                                sign,
-                                                &raw mut scroll as *mut V,
-                                                ((size_of::<[V; 13]>() / size_of::<V>()) as i32),
-                                                fg,
-                                            );
-                                            damask_path(
-                                                t,
-                                                center,
-                                                sign,
-                                                &raw mut bottom as *mut V,
-                                                ((size_of::<[V; 7]>() / size_of::<V>()) as i32),
-                                                fg,
-                                            );
+                                            damask_path(t, center, sign, &CENTER_LEAF, fg);
+                                            damask_path(t, center, sign, &SCROLL, fg);
+                                            damask_path(t, center, sign, &BOTTOM, fg);
                                             oval_path(
                                                 t,
                                                 add(center, v((sign * 64) as f64, -96i32 as f64)),
@@ -3462,265 +3332,260 @@ unsafe extern "C" fn damask_tile(t: *mut Tile) {
     path_relief(t);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct GeneratorsRecord1416 {
-    pub id: *mut i8,
-    pub draw: *mut c_void,
-    pub seed: i32,
+/// A named pattern and the seed it uses when the parameters give none.
+struct Generator {
+    id: &'static CStr,
+    draw: fn(&mut Tile),
+    seed: i32,
 }
-const GENERATORS: [GeneratorsRecord1416; 47] = [
-    GeneratorsRecord1416 {
-        id: c"wood-grain".as_ptr().cast_mut(),
-        draw: grain_tile as *mut c_void,
+const GENERATORS: [Generator; 47] = [
+    Generator {
+        id: c"wood-grain",
+        draw: grain_tile,
         seed: 3,
     },
-    GeneratorsRecord1416 {
-        id: c"wood-planks".as_ptr().cast_mut(),
-        draw: planks_tile as *mut c_void,
+    Generator {
+        id: c"wood-planks",
+        draw: planks_tile,
         seed: 7,
     },
-    GeneratorsRecord1416 {
-        id: c"herringbone".as_ptr().cast_mut(),
-        draw: pattern_wood as *mut c_void,
+    Generator {
+        id: c"herringbone",
+        draw: pattern_wood,
         seed: 5,
     },
-    GeneratorsRecord1416 {
-        id: c"osb".as_ptr().cast_mut(),
-        draw: osb_tile as *mut c_void,
+    Generator {
+        id: c"osb",
+        draw: osb_tile,
         seed: 191,
     },
-    GeneratorsRecord1416 {
-        id: c"damask".as_ptr().cast_mut(),
-        draw: damask_tile as *mut c_void,
+    Generator {
+        id: c"damask",
+        draw: damask_tile,
         seed: 0,
     },
-    GeneratorsRecord1416 {
-        id: c"brushed".as_ptr().cast_mut(),
-        draw: brushed_tile as *mut c_void,
+    Generator {
+        id: c"brushed",
+        draw: brushed_tile,
         seed: 167,
     },
-    GeneratorsRecord1416 {
-        id: c"spangle".as_ptr().cast_mut(),
-        draw: spangle_tile as *mut c_void,
+    Generator {
+        id: c"spangle",
+        draw: spangle_tile,
         seed: 173,
     },
-    GeneratorsRecord1416 {
-        id: c"foliage".as_ptr().cast_mut(),
-        draw: foliage_tile as *mut c_void,
+    Generator {
+        id: c"foliage",
+        draw: foliage_tile,
         seed: 179,
     },
-    GeneratorsRecord1416 {
-        id: c"bark".as_ptr().cast_mut(),
-        draw: bark_tile as *mut c_void,
+    Generator {
+        id: c"bark",
+        draw: bark_tile,
         seed: 181,
     },
-    GeneratorsRecord1416 {
-        id: c"fiber".as_ptr().cast_mut(),
-        draw: fiber_tile as *mut c_void,
+    Generator {
+        id: c"fiber",
+        draw: fiber_tile,
         seed: 193,
     },
-    GeneratorsRecord1416 {
-        id: c"terrazzo".as_ptr().cast_mut(),
-        draw: solid_tile as *mut c_void,
+    Generator {
+        id: c"terrazzo",
+        draw: solid_tile,
         seed: 127,
     },
-    GeneratorsRecord1416 {
-        id: c"speckle".as_ptr().cast_mut(),
-        draw: solid_tile as *mut c_void,
+    Generator {
+        id: c"speckle",
+        draw: solid_tile,
         seed: 131,
     },
-    GeneratorsRecord1416 {
-        id: c"carpet".as_ptr().cast_mut(),
-        draw: carpet_tile as *mut c_void,
+    Generator {
+        id: c"carpet",
+        draw: carpet_tile,
         seed: 137,
     },
-    GeneratorsRecord1416 {
-        id: c"fabric".as_ptr().cast_mut(),
-        draw: woven_tile as *mut c_void,
+    Generator {
+        id: c"fabric",
+        draw: woven_tile,
         seed: 139,
     },
-    GeneratorsRecord1416 {
-        id: c"velvet".as_ptr().cast_mut(),
-        draw: velvet_tile as *mut c_void,
+    Generator {
+        id: c"velvet",
+        draw: velvet_tile,
         seed: 149,
     },
-    GeneratorsRecord1416 {
-        id: c"leather".as_ptr().cast_mut(),
-        draw: leather_tile as *mut c_void,
+    Generator {
+        id: c"leather",
+        draw: leather_tile,
         seed: 151,
     },
-    GeneratorsRecord1416 {
-        id: c"wallpaper-stripes".as_ptr().cast_mut(),
-        draw: paper_tile as *mut c_void,
+    Generator {
+        id: c"wallpaper-stripes",
+        draw: paper_tile,
         seed: 157,
     },
-    GeneratorsRecord1416 {
-        id: c"grasscloth".as_ptr().cast_mut(),
-        draw: grasscloth_tile as *mut c_void,
+    Generator {
+        id: c"grasscloth",
+        draw: grasscloth_tile,
         seed: 163,
     },
-    GeneratorsRecord1416 {
-        id: c"mulch".as_ptr().cast_mut(),
-        draw: mulch_tile as *mut c_void,
+    Generator {
+        id: c"mulch",
+        draw: mulch_tile,
         seed: 97,
     },
-    GeneratorsRecord1416 {
-        id: c"grass".as_ptr().cast_mut(),
-        draw: grass_tile as *mut c_void,
+    Generator {
+        id: c"grass",
+        draw: grass_tile,
         seed: 101,
     },
-    GeneratorsRecord1416 {
-        id: c"soil".as_ptr().cast_mut(),
-        draw: soil_tile as *mut c_void,
+    Generator {
+        id: c"soil",
+        draw: soil_tile,
         seed: 103,
     },
-    GeneratorsRecord1416 {
-        id: c"water".as_ptr().cast_mut(),
-        draw: water_tile as *mut c_void,
+    Generator {
+        id: c"water",
+        draw: water_tile,
         seed: 107,
     },
-    GeneratorsRecord1416 {
-        id: c"granite".as_ptr().cast_mut(),
-        draw: granite_tile as *mut c_void,
+    Generator {
+        id: c"granite",
+        draw: granite_tile,
         seed: 109,
     },
-    GeneratorsRecord1416 {
-        id: c"marble".as_ptr().cast_mut(),
-        draw: marble_tile as *mut c_void,
+    Generator {
+        id: c"marble",
+        draw: marble_tile,
         seed: 113,
     },
-    GeneratorsRecord1416 {
-        id: c"concrete".as_ptr().cast_mut(),
-        draw: concrete_tile as *mut c_void,
+    Generator {
+        id: c"concrete",
+        draw: concrete_tile,
         seed: 73,
     },
-    GeneratorsRecord1416 {
-        id: c"broom".as_ptr().cast_mut(),
-        draw: concrete_tile as *mut c_void,
+    Generator {
+        id: c"broom",
+        draw: concrete_tile,
         seed: 73,
     },
-    GeneratorsRecord1416 {
-        id: c"asphalt".as_ptr().cast_mut(),
-        draw: asphalt_tile as *mut c_void,
+    Generator {
+        id: c"asphalt",
+        draw: asphalt_tile,
         seed: 79,
     },
-    GeneratorsRecord1416 {
-        id: c"pavers".as_ptr().cast_mut(),
-        draw: pavers_tile as *mut c_void,
+    Generator {
+        id: c"pavers",
+        draw: pavers_tile,
         seed: 83,
     },
-    GeneratorsRecord1416 {
-        id: c"gravel".as_ptr().cast_mut(),
-        draw: gravel_tile as *mut c_void,
+    Generator {
+        id: c"gravel",
+        draw: gravel_tile,
         seed: 89,
     },
-    GeneratorsRecord1416 {
-        id: c"lap-siding".as_ptr().cast_mut(),
-        draw: lap_tile as *mut c_void,
+    Generator {
+        id: c"lap-siding",
+        draw: lap_tile,
         seed: 59,
     },
-    GeneratorsRecord1416 {
-        id: c"board-batten".as_ptr().cast_mut(),
-        draw: batten_tile as *mut c_void,
+    Generator {
+        id: c"board-batten",
+        draw: batten_tile,
         seed: 61,
     },
-    GeneratorsRecord1416 {
-        id: c"stucco".as_ptr().cast_mut(),
-        draw: stucco_tile as *mut c_void,
+    Generator {
+        id: c"stucco",
+        draw: stucco_tile,
         seed: 67,
     },
-    GeneratorsRecord1416 {
-        id: c"log".as_ptr().cast_mut(),
-        draw: logs_tile as *mut c_void,
+    Generator {
+        id: c"log",
+        draw: logs_tile,
         seed: 71,
     },
-    GeneratorsRecord1416 {
-        id: c"shingles".as_ptr().cast_mut(),
-        draw: shingles_tile as *mut c_void,
+    Generator {
+        id: c"shingles",
+        draw: shingles_tile,
         seed: 37,
     },
-    GeneratorsRecord1416 {
-        id: c"standing-seam".as_ptr().cast_mut(),
-        draw: seam_tile as *mut c_void,
+    Generator {
+        id: c"standing-seam",
+        draw: seam_tile,
         seed: 41,
     },
-    GeneratorsRecord1416 {
-        id: c"barrel-tile".as_ptr().cast_mut(),
-        draw: barrel_tile as *mut c_void,
+    Generator {
+        id: c"barrel-tile",
+        draw: barrel_tile,
         seed: 43,
     },
-    GeneratorsRecord1416 {
-        id: c"slate".as_ptr().cast_mut(),
-        draw: slate_tile as *mut c_void,
+    Generator {
+        id: c"slate",
+        draw: slate_tile,
         seed: 47,
     },
-    GeneratorsRecord1416 {
-        id: c"cedar-shake".as_ptr().cast_mut(),
-        draw: shake_tile as *mut c_void,
+    Generator {
+        id: c"cedar-shake",
+        draw: shake_tile,
         seed: 53,
     },
-    GeneratorsRecord1416 {
-        id: c"ashlar".as_ptr().cast_mut(),
-        draw: cut_stone as *mut c_void,
+    Generator {
+        id: c"ashlar",
+        draw: cut_stone,
         seed: 23,
     },
-    GeneratorsRecord1416 {
-        id: c"ledgestone".as_ptr().cast_mut(),
-        draw: cut_stone as *mut c_void,
+    Generator {
+        id: c"ledgestone",
+        draw: cut_stone,
         seed: 31,
     },
-    GeneratorsRecord1416 {
-        id: c"fieldstone".as_ptr().cast_mut(),
-        draw: field_stone as *mut c_void,
+    Generator {
+        id: c"fieldstone",
+        draw: field_stone,
         seed: 29,
     },
-    GeneratorsRecord1416 {
-        id: c"tile-grid".as_ptr().cast_mut(),
-        draw: tiled as *mut c_void,
+    Generator {
+        id: c"tile-grid",
+        draw: tiled,
         seed: 11,
     },
-    GeneratorsRecord1416 {
-        id: c"checker".as_ptr().cast_mut(),
-        draw: tiled as *mut c_void,
+    Generator {
+        id: c"checker",
+        draw: tiled,
         seed: 11,
     },
-    GeneratorsRecord1416 {
-        id: c"subway".as_ptr().cast_mut(),
-        draw: tiled as *mut c_void,
+    Generator {
+        id: c"subway",
+        draw: tiled,
         seed: 11,
     },
-    GeneratorsRecord1416 {
-        id: c"hex-tile".as_ptr().cast_mut(),
-        draw: round_tile as *mut c_void,
+    Generator {
+        id: c"hex-tile",
+        draw: round_tile,
         seed: 13,
     },
-    GeneratorsRecord1416 {
-        id: c"penny-tile".as_ptr().cast_mut(),
-        draw: round_tile as *mut c_void,
+    Generator {
+        id: c"penny-tile",
+        draw: round_tile,
         seed: 17,
     },
-    GeneratorsRecord1416 {
-        id: c"brick".as_ptr().cast_mut(),
-        draw: brick_tile as *mut c_void,
+    Generator {
+        id: c"brick",
+        draw: brick_tile,
         seed: 19,
     },
 ];
 #[no_mangle]
 pub unsafe extern "C" fn generator_seed(key: *mut i8) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while (i
-            < ((size_of::<[GeneratorsRecord1416; 47]>() / size_of::<GeneratorsRecord1416>())
-                as i32))
-        {
-            if strcmp(key, GENERATORS[i as usize].id) == 0 {
-                return GENERATORS[i as usize].seed;
-            }
-            i += 1;
-        }
+    if key.is_null() {
+        return 0;
     }
-    return 0;
+    // SAFETY: the ABI passes a terminated name that outlives the call.
+    let key = CStr::from_ptr(key);
+    GENERATORS
+        .iter()
+        .find(|g| g.id == key)
+        .map_or(0, |g| g.seed)
 }
 
 #[no_mangle]
@@ -3733,80 +3598,216 @@ pub unsafe extern "C" fn generate_texture(map: *mut MaterialMap, pixels: i32) ->
     {
         return false;
     }
-    let key: *mut i8 = text((*map).def, c"texture".as_ptr().cast_mut());
+    // SAFETY: the caller passes a live map which nothing else touches during
+    // the call.
+    let map: &mut MaterialMap = &mut *map;
+    // `text` returns a terminated string owned by the definition, or "".
+    let key: *mut i8 = crate::text(map.def, c"texture".as_ptr().cast_mut());
+    let name: &CStr = CStr::from_ptr(key);
+    let Some(generator) = GENERATORS.iter().find(|g| g.id == name) else {
+        return false;
+    };
+    let info: *mut Json = crate::get(
+        crate::get(app.lib.data, c"generators".as_ptr().cast_mut()),
+        key,
+    );
+    let params: *mut Json = crate::get(map.def, c"textureParams".as_ptr().cast_mut());
+    let mut p: *mut Json = copy(if !params.is_null() {
+        params
+    } else {
+        crate::get(info, c"defaults".as_ptr().cast_mut())
+    });
+    if p.is_null() {
+        p = node(OBJECT);
+    }
+    let catalog: bool = crate::get(
+        crate::get(app.lib.data, c"materials".as_ptr().cast_mut()),
+        id(map.def),
+    ) == map.def;
+    if (!catalog || params.is_null()) && *crate::text(map.def, c"color".as_ptr().cast_mut()) != 0 {
+        setstr(
+            p,
+            c"color".as_ptr().cast_mut(),
+            crate::text(map.def, c"color".as_ptr().cast_mut()),
+        );
+    }
+    if *crate::text(info, c"accent".as_ptr().cast_mut()) != 0
+        && *crate::text(map.def, c"accent".as_ptr().cast_mut()) != 0
     {
-        let mut i: i32 = 0;
-        'cycle1: while (i
-            < ((size_of::<[GeneratorsRecord1416; 47]>() / size_of::<GeneratorsRecord1416>())
-                as i32))
+        setstr(
+            p,
+            crate::text(info, c"accent".as_ptr().cast_mut()),
+            crate::text(map.def, c"accent".as_ptr().cast_mut()),
+        );
+    }
+    let area: usize = (pixels as usize) * (pixels as usize);
+    map.width = pixels;
+    map.height = pixels;
+    map.pixels = resize(null_mut::<c_void>(), area * size_of::<u32>()) as *mut u32;
+    map.relief = resize(null_mut::<c_void>(), area) as *mut u8;
+    // Clear the new buffers so they can be lent out as initialized slices.
+    std::ptr::write_bytes(map.pixels, 0, area);
+    std::ptr::write_bytes(map.relief, 0, area);
+    {
+        // SAFETY: `p` is our own copy, unchanged until it is dropped below.
+        // The buffers were just allocated with `area` items each, do not
+        // overlap, and are only reached through these slices until the
+        // tile is gone.
+        let mut t: Tile = Tile {
+            params: PlanRef::from_raw(p),
+            kind: name,
+            size: pixels,
+            step: 512.0f64 / (pixels as f64),
+            seed: tile_seed(PlanRef::from_raw(p), generator.seed),
+            tint: map.tint,
+            pixels: std::slice::from_raw_parts_mut(map.pixels, area),
+            relief: std::slice::from_raw_parts_mut(map.relief, area),
+        };
+        (generator.draw)(&mut t);
+    }
+    drop(p);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgb(c: V3) -> [f64; 3] {
+        [c.x, c.y, c.z]
+    }
+
+    fn draw(generator: &Generator, size: i32) -> (Vec<u32>, Vec<u8>) {
+        let area = (size * size) as usize;
+        let mut pixels = vec![0u32; area];
+        let mut relief = vec![0u8; area];
         {
-            {
-                if !(strcmp(key, GENERATORS[i as usize].id) == 0) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let info: *mut Json =
-                    get(get(app.lib.data, c"generators".as_ptr().cast_mut()), key);
-                let params: *mut Json = get((*map).def, c"textureParams".as_ptr().cast_mut());
-                let mut p: *mut Json = copy(if !params.is_null() {
-                    params
-                } else {
-                    get(info, c"defaults".as_ptr().cast_mut())
-                });
-                if p.is_null() {
-                    p = node(OBJECT);
-                }
-                let catalog: bool = get(
-                    get(app.lib.data, c"materials".as_ptr().cast_mut()),
-                    id((*map).def),
-                ) == (*map).def;
-                if (!catalog || params.is_null())
-                    && (*text((*map).def, c"color".as_ptr().cast_mut()) as i32) != 0
-                {
-                    setstr(
-                        p,
-                        c"color".as_ptr().cast_mut(),
-                        text((*map).def, c"color".as_ptr().cast_mut()),
-                    );
-                }
-                if (*text(info, c"accent".as_ptr().cast_mut()) as i32) != 0
-                    && (*text((*map).def, c"accent".as_ptr().cast_mut()) as i32) != 0
-                {
-                    setstr(
-                        p,
-                        text(info, c"accent".as_ptr().cast_mut()),
-                        text((*map).def, c"accent".as_ptr().cast_mut()),
-                    );
-                }
-                let mut t: Tile = Tile {
-                    map: map,
-                    params: p,
-                    kind: key,
-                    size: pixels,
-                    step: 512.0f64 / (pixels as f64),
-                    seed: tile_seed(PlanRef::from_raw(p), GENERATORS[i as usize].seed),
-                };
-                (*map).width = {
-                    let value = pixels;
-                    (*map).height = value;
-                    value
-                };
-                (*map).pixels = (resize(
-                    null_mut::<c_void>(),
-                    ((pixels as usize) * (pixels as usize) * size_of::<u32>()),
-                ) as *mut u32);
-                (*map).relief = (resize(null_mut::<c_void>(), (pixels as usize) * (pixels as usize))
-                    as *mut u8);
-                transmute::<*mut c_void, unsafe extern "C" fn(*mut Tile)>(
-                    GENERATORS[i as usize].draw,
-                )(&raw mut t);
-                drop(p);
-                return true;
-            }
-            i += 1;
+            // SAFETY: a null tree is the empty view.
+            let params = unsafe { PlanRef::from_raw(null_mut()) };
+            let mut t = Tile {
+                params,
+                kind: generator.id,
+                size,
+                step: 512.0 / (size as f64),
+                seed: tile_seed(params, generator.seed),
+                tint: 0xffffff,
+                pixels: &mut pixels,
+                relief: &mut relief,
+            };
+            (generator.draw)(&mut t);
+        }
+        (pixels, relief)
+    }
+
+    #[test]
+    fn every_pattern_fills_owned_buffers_repeatably() {
+        for generator in &GENERATORS {
+            let first = draw(generator, 8);
+            assert_eq!(first, draw(generator, 8), "{:?}", generator.id);
+            assert!(
+                first.0.iter().all(|&c| c >> 24 == 255),
+                "{:?} left a texel unpainted",
+                generator.id
+            );
         }
     }
-    return false;
+
+    #[test]
+    fn generator_names_are_unique_and_seeded() {
+        for (i, a) in GENERATORS.iter().enumerate() {
+            assert!(GENERATORS[i + 1..].iter().all(|b| b.id != a.id));
+            // SAFETY: the name is a terminated static string.
+            assert_eq!(unsafe { generator_seed(a.id.as_ptr().cast_mut()) }, a.seed);
+        }
+        assert_eq!(
+            unsafe { generator_seed(c"no-such-pattern".as_ptr().cast_mut()) },
+            0
+        );
+        assert_eq!(unsafe { generator_seed(null_mut()) }, 0);
+    }
+
+    #[test]
+    fn hex_palettes_parse_like_strtoul() {
+        let mut pal = Palette::default();
+        hex_palette(&mut pal, c" #5f6467, 4f5558\t#ffffff zz 123456");
+        assert_eq!(pal.n, 3);
+        assert_eq!(rgb(pal.colors[0]), rgb(tone(0x5f6467)));
+        assert_eq!(rgb(pal.colors[1]), rgb(tone(0x4f5558)));
+        assert_eq!(rgb(pal.colors[2]), rgb(tone(0xffffff)));
+
+        let mut empty = Palette::default();
+        hex_palette(&mut empty, c"");
+        assert_eq!(empty.n, 0);
+
+        assert_eq!(hex_prefix(c"a0 rest"), (0xa0, 2));
+        assert_eq!(hex_prefix(c"xyz").1, 0);
+        for text in [
+            c"0x",
+            c"  +0Xfeed#",
+            c"-1",
+            c"-FFFFFFFF",
+            c"123456789a!",
+            c"-100000000",
+            c"  -?",
+        ] {
+            let start = text.as_ptr().cast_mut();
+            let mut end = start;
+            // SAFETY: the reference parser only reads the terminated input.
+            let n = unsafe { strtoul(start, &mut end, 16) };
+            assert_eq!(
+                hex_prefix(text),
+                (n, end as usize - start as usize),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn palettes_stop_when_full() {
+        let text: String = (0..80).map(|i| format!("{i:06x} ")).collect();
+        let text = std::ffi::CString::new(text).unwrap();
+        let mut pal = Palette::default();
+        hex_palette(&mut pal, &text);
+        assert_eq!(pal.n as usize, pal.colors.len());
+        assert_eq!(rgb(pal.colors[63]), rgb(tone(63)));
+        // SAFETY: a null tree reads as empty, so the fallback is parsed.
+        let from_fallback = palette_for(
+            unsafe { PlanRef::from_raw(null_mut()) },
+            c"palette",
+            c"010203",
+        );
+        assert_eq!(from_fallback.n, 1);
+        assert_eq!(rgb(pick_color(&from_fallback, 0.7)), rgb(tone(0x010203)));
+        assert_eq!(rgb(pick_color(&Palette::default(), 0.3)), [0.5; 3]);
+    }
+
+    #[test]
+    fn courses_cover_the_tile_and_hits_land_inside() {
+        let rows = courses(7, 9, 0.5, 1.3, 0.55);
+        let again = courses(7, 9, 0.5, 1.3, 0.55);
+        assert!(rows.iter().zip(&again).all(|(a, b)| a.bottom == b.bottom
+            && a.offset == b.offset
+            && a.cuts == b.cuts
+            && a.values == b.values));
+        assert_eq!(rows.len(), 9);
+        assert_eq!(rows[0].top, 0.0);
+        assert_eq!(rows[8].bottom, 512.0);
+        for pair in rows.windows(2) {
+            assert_eq!(pair[0].bottom, pair[1].top);
+        }
+        for row in &rows {
+            assert!((1..=128).contains(&row.n));
+            assert_eq!(row.cuts[0], 0.0);
+            assert!(row.cuts[..row.n as usize].windows(2).all(|c| c[0] < c[1]));
+        }
+        let mut r = -1.0;
+        for &(x, y) in &[(0.0, 0.0), (100.5, 250.25), (511.9, 511.9)] {
+            let hit = course_hit(&rows, 9, v(x, y), &mut r);
+            let row = &rows[hit.course as usize];
+            assert!(row.top <= y && y < row.bottom);
+            assert!(hit.left >= 0.0 && hit.right > 0.0);
+            assert!((0.0..1.0).contains(&r));
+        }
+        assert!(courses(3, 0, 0.5, 1.0, 0.5).is_empty());
+    }
 }

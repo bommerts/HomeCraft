@@ -3962,7 +3962,7 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
         count: n,
         defaults: defaults,
         context: &raw mut state as *mut c_void,
-        on_edit: platform_changed as *mut c_void,
+        on_edit: Some(platform_changed),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
@@ -4334,7 +4334,7 @@ pub unsafe extern "C" fn deck_command(cmd: i32) -> bool {
             if cmd == PATIO { PATIO } else { DECK },
             cmd,
             true,
-            finish_deck as *mut c_void,
+            Some(finish_deck),
             null_mut::<Json>(),
         );
         return true;

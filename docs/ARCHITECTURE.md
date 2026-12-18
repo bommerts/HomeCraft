@@ -28,13 +28,27 @@ Each editable JSON node owns its children and strings. Use `PlanRef`
 from `src/json.rs` for read-only calculations. Its unsafe constructor
 requires the original tree to remain alive and unchanged for the whole
 borrow. End the borrow before editing or calling back into the editor.
+For writes, use `PlanEdit` with exclusive access to the tree. A child
+edit borrows its parent, preventing removal or replacement of the child
+while it is in use. Merging takes a snapshot first because the source
+can itself be a field of the destination.
 Copy library data into a plan before changing it. The library uses one
 read-only allocation shared by all its nodes.
 `src/files.rs` reads plans and stages file writes in temporary files
 before replacing the destination.
 
 Geometry and terrain calculations work on slices and owned buffers.
-Keep each scene's typed triangle callback paired with its original context.
+DXF records use offsets into owned text. The drawing and its layer data
+must remain live and unchanged while the importer builds the new objects.
+Plant meshes are shared while drawing. The cache keeps up to 256 meshes
+and 24 MiB of mesh data. Eviction leaves active draws intact.
+
+Keep each typed callback paired with its original context. Use `Option`
+for callbacks that may be absent. The Windows media and imaging methods
+are typed in `src/sys.rs`. OpenXR and OpenGL extension addresses are
+converted to function pointers when the driver is loaded in `src/vr.rs`.
+The driver must stay loaded for the lifetime of those functions.
+
 Release terrain through `terrain_free`, which also frees cached contours
 and grading profiles. The field dimensions must stay unchanged.
 

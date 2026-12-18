@@ -2992,7 +2992,7 @@ unsafe fn edit_region(o: *mut Json) {
         ..Default::default()
     };
     edit.ui.context = &raw mut edit as *mut c_void;
-    edit.ui.on_edit = region_changes as *mut c_void;
+    edit.ui.on_edit = Some(region_changes);
     if inspect_settings(&raw mut edit.ui) {
         let next: *mut Json = if (visiting_specs() as i32) != 0 {
             values
@@ -3615,7 +3615,7 @@ pub unsafe extern "C" fn wall_specification(w: *mut Json) -> bool {
                     a,
                     add(a, delta),
                     true,
-                    null_mut::<c_void>(),
+                    None,
                     null_mut::<c_void>(),
                 );
             }
@@ -4671,7 +4671,7 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
         count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
         owner: (*d).host,
         context: &raw mut edit as *mut c_void,
-        on_edit: layer_controls as *mut c_void,
+        on_edit: Some(layer_controls),
         ..Default::default()
     };
     'cycle1: while inspect_settings(&raw mut ui) {
@@ -5586,7 +5586,7 @@ unsafe fn edit_wall_types() {
         app.instance,
         (223u16 as u64) as *mut u16,
         app.main,
-        types_proc as *mut c_void,
+        types_proc,
         &raw mut d as i64,
     ) == 1i64
         && (json_stamp(0u64, types) != json_stamp(0u64, d.types)

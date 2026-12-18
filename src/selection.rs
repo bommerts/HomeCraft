@@ -135,7 +135,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         && !get(o, c"width".as_ptr().cast_mut()).is_null()
         && !find_id(get(plan(), c"stairs".as_ptr().cast_mut()), id(o)).is_null()
     {
-        return stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>()).box_;
+        return stair_layout(plan(), o, None, null_mut::<c_void>()).box_;
     }
     if !get(o, c"center".as_ptr().cast_mut()).is_null()
         && !get(o, c"planeId".as_ptr().cast_mut()).is_null()
@@ -956,7 +956,7 @@ pub unsafe extern "C" fn transform_selection(
             i += 1;
         }
     }
-    if ((with_walls as i32) != 0 && !shift_walls(t, null_mut::<c_void>(), null_mut::<c_void>())) {
+    if ((with_walls as i32) != 0 && !shift_walls(t, None, null_mut::<c_void>())) {
         return false;
     }
     if with_walls {
@@ -1402,80 +1402,53 @@ unsafe fn center_on_wall(w: *mut Json, p: V) {
     let mut hi: f64 = 0.0;
     wall_stretch(plan(), w, along0 + 1e-06f64, &raw mut lo, &raw mut hi);
     let target: f64 = (lo + hi) / 2.0f64;
-    let n: i32 = selection_count();
-    let mut others: i32 = 0;
-    if n == 0 {
+    // Opening placement and the group transform temporarily use different
+    // selections. Save the original order before changing the active group.
+    let saved: Vec<_> = (0..selection_count()).map(|i| selected_at(i)).collect();
+    let Some((&first, rest)) = saved.split_first() else {
         return;
-    }
-    let saved: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*saved.offset(i as isize)) = selected_at(i);
-            i += 1;
+    };
+    let mut others = 0;
+    let mut ok = true;
+    let mut edited = false;
+    for &o in &saved {
+        if item_locked(o) {
+            continue;
         }
-    }
-    let mut ok: bool = true;
-    let mut edited: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                let o: *mut Json = *saved.offset(i as isize);
-                if item_locked(o) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
+        let item = PlanRef::from_raw(o);
+        let opening = [c"wallId", c"offset", c"width"]
+            .into_iter()
+            .all(|key| !item.field(key).is_null());
+        if opening {
+            let offset = item.num(c"offset");
+            if host(plan(), o) == w && (lo..=hi).contains(&offset) {
+                ok = place_opening(plan(), w, o, target);
+                if !ok {
+                    break;
                 }
-                if !get(o, c"wallId".as_ptr().cast_mut()).is_null()
-                    && !get(o, c"offset".as_ptr().cast_mut()).is_null()
-                    && !get(o, c"width".as_ptr().cast_mut()).is_null()
-                {
-                    if host(plan(), o) == w
-                        && num(o, c"offset".as_ptr().cast_mut()) >= lo
-                        && num(o, c"offset".as_ptr().cast_mut()) <= hi
-                    {
-                        ok = place_opening(plan(), w, o, target);
-                        if !ok {
-                            break 'cycle2;
-                        }
-                        edited = true;
-                    }
-                } else {
-                    if others != 0 {
-                        app.others[(others - 1) as usize] = o;
-                    } else {
-                        app.sel = o;
-                    }
-                    others += 1;
-                }
+                edited = true;
             }
-            i += 1;
+        } else {
+            if others == 0 {
+                app.sel = o;
+            } else {
+                app.others[others - 1] = o;
+            }
+            others += 1;
         }
     }
-    if (ok as i32) != 0 && others != 0 {
-        app.others_count = others - 1;
-        let b: Bounds = selection_bounds();
+    if ok && others > 0 {
+        app.others_count = (others - 1) as i32;
+        let b = selection_bounds();
         if b.valid {
-            let shift: f64 = target - dot(sub(middle(b), pt(w, c"a".as_ptr().cast_mut())), axis);
-            ok = transform_selection(mul(axis, shift), 0.0f64, middle(b), false);
+            let shift = target - dot(sub(middle(b), pt(w, c"a".as_ptr().cast_mut())), axis);
+            ok = transform_selection(mul(axis, shift), 0.0, middle(b), false);
             edited = true;
         }
     }
-    app.sel = *saved.offset(0isize);
-    app.others_count = n - 1;
-    if n > 1 {
-        memcpy(
-            (&raw mut app.others as *mut *mut Json) as *mut c_void,
-            saved.offset(1isize) as *mut c_void,
-            (((n - 1) as usize) * size_of::<*mut Json>()),
-        );
-    }
-    free(saved as *mut c_void);
+    app.sel = first;
+    app.others_count = rest.len() as i32;
+    app.others[..rest.len()].copy_from_slice(rest);
     edit_mode(0);
     if (edited as i32) != 0 || !ok {
         changed(ok);
@@ -1832,7 +1805,7 @@ unsafe fn transform_dialog() {
         ..Default::default()
     };
     ui.context = &raw mut allowed as *mut c_void;
-    ui.on_edit = transform_changes as *mut c_void;
+    ui.on_edit = Some(transform_changes);
     if inspect_settings(&raw mut ui) {
         let n: i32 = if (allowed.copy as i32) != 0 {
             (num(data, c"copies".as_ptr().cast_mut()) as i32)
@@ -2609,11 +2582,8 @@ unsafe fn edit_visible(a: *mut EditAction, subjects: *mut Subject, n: i32) -> bo
                 return true;
             }
             MAKE_WELL => {
-                (*a).enabled = needs_stairwell(
-                    p,
-                    first,
-                    stair_layout(p, first, null_mut::<c_void>(), null_mut::<c_void>()),
-                );
+                (*a).enabled =
+                    needs_stairwell(p, first, stair_layout(p, first, None, null_mut::<c_void>()));
                 return true;
             }
             ADD_STAIR_BREAK | REMOVE_STAIR_BREAK => {
@@ -3302,7 +3272,7 @@ unsafe fn rotate_grip(w: *mut Json, mid: V) -> V {
 }
 
 unsafe fn stair_grips(g: *mut PlanGrips, o: *mut Json) {
-    let mut h: StairLayout = stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>());
+    let mut h: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
     let angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
     let width: f64 = num(o, c"width".as_ptr().cast_mut());
     let mut sign: f64 =
@@ -3414,7 +3384,7 @@ unsafe fn stair_grips(g: *mut PlanGrips, o: *mut Json) {
 }
 
 unsafe fn drag_stair(o: *mut Json, grip: i32, dest: V, ctrl: bool, shift: bool) -> bool {
-    let mut h: StairLayout = stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>());
+    let mut h: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
     let angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
     let w: f64 = num(o, c"width".as_ptr().cast_mut());
     let origin: V = xy(o);

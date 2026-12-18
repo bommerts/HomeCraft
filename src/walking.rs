@@ -983,7 +983,7 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
         while i < count(stairs) {
             {
                 let o: *mut Json = at(stairs, i);
-                stair_layout(p, o, stair_patch as *mut c_void, w as *mut c_void);
+                stair_layout(p, o, Some(stair_patch), w as *mut c_void);
                 stair_rails(p, o, &raw mut runs);
                 rails(w, &raw mut runs);
             }

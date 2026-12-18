@@ -1054,27 +1054,26 @@ struct FrameSelection {
     pub items: *mut FrameTarget,
     pub n: i32,
 }
-unsafe extern "C" fn compare_targets(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: usize = (*(a as *mut FrameTarget)).parent as usize;
-    let y: usize = (*(b as *mut FrameTarget)).parent as usize;
-    return (((x > y) as i32) - ((x < y) as i32));
+/// Orders targets by parent address, as the selection lookup expects.
+fn target_key(t: &FrameTarget) -> usize {
+    t.parent as usize
 }
 
 unsafe fn find_target(selection: *mut FrameSelection, parent: *mut Json) -> *mut FrameTarget {
     if selection.is_null() || parent.is_null() {
         return null_mut::<FrameTarget>();
     }
-    let mut key: FrameTarget = FrameTarget {
-        parent: parent,
-        ..Default::default()
-    };
-    return (bsearch(
-        &raw mut key as *mut c_void,
-        (*selection).items as *mut c_void,
-        (*selection).n as usize,
-        size_of::<FrameTarget>(),
-        compare_targets as *mut c_void,
-    ) as *mut FrameTarget);
+    let n = usize::try_from((*selection).n).unwrap_or(0);
+    if n == 0 || (*selection).items.is_null() {
+        return null_mut::<FrameTarget>();
+    }
+    // SAFETY: a selection owns `n` targets, sorted by `target_key` before
+    // any lookup, and nothing else touches them during this call.
+    let items = unsafe { core::slice::from_raw_parts_mut((*selection).items, n) };
+    match items.binary_search_by_key(&(parent as usize), target_key) {
+        Ok(i) => &raw mut items[i],
+        Err(_) => null_mut::<FrameTarget>(),
+    }
 }
 
 unsafe fn replace_member(
@@ -1423,13 +1422,12 @@ pub unsafe extern "C" fn timber_corners(m: *mut Timber, q: *mut V3) {
     }
 }
 
-unsafe extern "C" fn compare_vec(lhs: *mut c_void, rhs: *mut c_void) -> i32 {
-    let a: V = *(lhs as *mut V);
-    let b: V = *(rhs as *mut V);
-    if a.x != b.x {
-        return if a.x > b.x { 1 } else { (-1i32) };
-    }
-    return (((a.y > b.y) as i32) - ((a.y < b.y) as i32));
+/// Orders points by x, then y. Adding 0.0 folds -0.0 into 0.0 so ties match
+/// the old C comparator, while `total_cmp` keeps the order total.
+fn compare_vec(a: &V, b: &V) -> core::cmp::Ordering {
+    (a.x + 0.0)
+        .total_cmp(&(b.x + 0.0))
+        .then((a.y + 0.0).total_cmp(&(b.y + 0.0)))
 }
 
 #[no_mangle]
@@ -1445,12 +1443,7 @@ pub unsafe extern "C" fn timber_outline(m: *mut Timber, q: *mut V) -> i32 {
             i += 1;
         }
     }
-    qsort(
-        (&raw mut pts as *mut V) as *mut c_void,
-        8usize,
-        size_of::<V>(),
-        compare_vec as *mut c_void,
-    );
+    pts.sort_unstable_by(compare_vec);
     let mut n: i32 = 0;
     {
         let mut k: i32 = 0;
@@ -1595,11 +1588,8 @@ pub unsafe extern "C" fn framing_model(s: *mut Scene) {
                         continue 'cycle1;
                     }
                 }
-                if !(*s).part.is_null() {
-                    transmute::<
-                        *mut c_void,
-                        unsafe extern "C" fn(*mut c_void, *mut Json, *mut Json, *mut i8),
-                    >((*s).part)(
+                if let Some(part) = (*s).part {
+                    part(
                         (*s).user,
                         m.level,
                         null_mut::<Json>(),
@@ -2586,7 +2576,7 @@ unsafe fn framing_defaults() {
             ..Default::default()
         },
     ];
-    let mut ui: Inspector = Inspector { title: wide_ptr!("Build Framing"), target: draft, fields:   &raw mut fields  as *mut Setting , count: ((size_of::<[Setting; 46]>() / size_of::<Setting>()) as i32), context:   &raw mut d  as *mut c_void , on_edit:  edit_framing as *mut c_void , help: wide_ptr!("Choose which parts to rebuild automatically as you work. Use a one-time build to replace framing on demand. Retain Framing protects edited assemblies.\n\nJoists normally span the shorter distance between supports. Draw a Joist Direction line to set their direction."), ..Default::default() };
+    let mut ui: Inspector = Inspector { title: wide_ptr!("Build Framing"), target: draft, fields:   &raw mut fields  as *mut Setting , count: ((size_of::<[Setting; 46]>() / size_of::<Setting>()) as i32), context:   &raw mut d  as *mut c_void , on_edit:  Some(edit_framing), help: wide_ptr!("Choose which parts to rebuild automatically as you work. Use a one-time build to replace framing on demand. Retain Framing protects edited assemblies.\n\nJoists normally span the shorter distance between supports. Draw a Joist Direction line to set their direction."), ..Default::default() };
     if inspect_settings(&raw mut ui) {
         let once: *mut Json = copy(get(draft, c"_once".as_ptr().cast_mut()));
         unset(draft, c"_once".as_ptr().cast_mut());
@@ -3431,7 +3421,7 @@ unsafe fn header_table(h: *mut c_void, initial: *mut Json) -> *mut Json {
         app.instance,
         (228u16 as u64) as *mut u16,
         h,
-        header_dialog as *mut c_void,
+        header_dialog,
         &raw mut d as i64,
     ) == 1i64
     {
@@ -3538,12 +3528,9 @@ unsafe fn selected_frame(cmd: i32) {
         });
         return;
     }
-    qsort(
-        selection.items as *mut c_void,
-        selection.n as usize,
-        size_of::<FrameTarget>(),
-        compare_targets as *mut c_void,
-    );
+    // SAFETY: the selection owns `n` targets, all written above.
+    unsafe { core::slice::from_raw_parts_mut(selection.items, selection.n as usize) }
+        .sort_unstable_by_key(target_key);
     let mut unique: i32 = 0;
     {
         let mut i: i32 = 0;
@@ -4612,9 +4599,9 @@ unsafe fn line_specification(o: *mut Json) -> bool {
         target: draft,
         fields: &raw mut fields as *mut Setting,
         count: n,
-        diagram: framing_example as *mut c_void,
+        diagram: Some(framing_example),
         context: &raw mut e as *mut c_void,
-        on_edit: framing_line_edits as *mut c_void,
+        on_edit: Some(framing_line_edits),
         ..Default::default()
     };
     e.ui = &raw mut ui;
@@ -5283,7 +5270,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
         target: draft,
         fields: &raw mut fields as *mut Setting,
         count: n,
-        on_edit: member_edited as *mut c_void,
+        on_edit: Some(member_edited),
         ..Default::default()
     };
     let mut edit: MemberEdit = MemberEdit {
@@ -5340,4 +5327,48 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
     drop(roles);
     drop(draft);
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_vec_sorts_by_x_then_y() {
+        let mut pts = [v(1.0, 2.0), v(0.0, 5.0), v(1.0, -1.0), v(-0.0, 1.0)];
+        pts.sort_unstable_by(compare_vec);
+        let got: Vec<(f64, f64)> = pts.iter().map(|p| (p.x, p.y)).collect();
+        assert_eq!(got, vec![(-0.0, 1.0), (0.0, 5.0), (1.0, -1.0), (1.0, 2.0)]);
+    }
+
+    #[test]
+    fn find_target_searches_sorted_parents() {
+        let mut nodes = [Json::default(), Json::default(), Json::default()];
+        let base = nodes.as_mut_ptr();
+        let mut items: Vec<FrameTarget> = (0..3)
+            .rev()
+            .map(|i| FrameTarget {
+                // SAFETY: indexes stay inside `nodes`.
+                parent: unsafe { base.add(i) },
+                mask: i as u32,
+                ..Default::default()
+            })
+            .collect();
+        items.sort_unstable_by_key(target_key);
+        let mut selection = FrameSelection {
+            items: items.as_mut_ptr(),
+            n: 3,
+        };
+        // SAFETY: `selection` borrows `items`, which outlives these calls.
+        unsafe {
+            let hit = find_target(&raw mut selection, base.add(1));
+            assert!(!hit.is_null());
+            assert_eq!((*hit).mask, 1);
+            assert!(find_target(&raw mut selection, null_mut()).is_null());
+            let mut other = Json::default();
+            assert!(find_target(&raw mut selection, &raw mut other).is_null());
+            selection.n = 0;
+            assert!(find_target(&raw mut selection, base).is_null());
+        }
+    }
 }

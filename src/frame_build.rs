@@ -24,34 +24,31 @@ fn position2(u: V, n: V, s: f64, t: f64) -> V {
     return add(mul(u, s), mul(n, t));
 }
 
-unsafe extern "C" fn compare_frame_d(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
+/// Order used by every framing sort. Adding 0.0 folds -0.0 into 0.0, so all
+/// ordered values compare as the old C comparator did; `total_cmp` also gives
+/// NaN a fixed place, so the sort never sees an inconsistent order.
+fn by_offset(x: f64, y: f64) -> core::cmp::Ordering {
+    (x + 0.0).total_cmp(&(y + 0.0))
 }
 
-unsafe fn sort_offsets(v0: *mut f64, n: i32) -> i32 {
-    qsort(
-        v0 as *mut c_void,
-        n as usize,
-        size_of::<f64>(),
-        compare_frame_d as *mut c_void,
-    );
-    let mut k: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if k == 0 || (*v0.offset(i as isize)) - (*v0.offset((k - 1) as isize)) > 0.01f64 {
-                (*v0.offset({
-                    let old = k;
-                    k += 1;
-                    old
-                } as isize)) = *v0.offset(i as isize);
-            }
-            i += 1;
+/// Sorts offsets, then packs the values that are more than 0.01 apart at the
+/// front. Returns how many were kept; the tail is left in an unspecified order.
+fn sort_offsets(v: &mut [f64]) -> usize {
+    v.sort_unstable_by(|a, b| by_offset(*a, *b));
+    let mut k = 0;
+    for i in 0..v.len() {
+        if k == 0 || v[i] - v[k - 1] > 0.01 {
+            v[k] = v[i];
+            k += 1;
         }
     }
-    return k;
+    k
+}
+
+/// Sorts `v` and drops near duplicates, keeping the first of each cluster.
+fn sort_offsets_vec(v: &mut Vec<f64>) {
+    let k = sort_offsets(v);
+    v.truncate(k);
 }
 
 unsafe fn board(
@@ -295,37 +292,31 @@ struct Joint {
     pub stem: f64,
     pub type_: i32,
 }
-unsafe fn joint_at(all: *mut Strip, count0: i32, mine: i32, x: f64, sign: i32) -> Joint {
-    let own: Strip = *all.offset(mine as isize);
+/// Classifies the wall end at `x` on `all[mine]`. Unsafe only because a strip
+/// points at its wall and stock, which must stay live for the call.
+unsafe fn joint_at(all: &[Strip], mine: usize, x: f64, sign: i32) -> Joint {
+    let own: Strip = all[mine];
     let p: V = add(own.a, mul(own.u, x));
     let mut stem: f64 = 0.0f64;
     let mut longest: f64 = x;
     let mut nearest: f64 = x;
     let mut continuation: bool = x > 0.01f64 && x < own.length - 0.01f64;
     let mut through: bool = true;
-    let mut arms: [V; 32] = [V::default(); 32];
-    let mut count_arms: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        'cycle1: while j < count0 {
+    // At most 32 arms are remembered, as before.
+    let mut arms: Vec<V> = Vec::with_capacity(32);
+    for (j, &other) in all.iter().enumerate() {
+        {
             {
                 if j == mine {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
+                    continue;
                 }
-                let other: Strip = *all.offset(j as isize);
                 let delta: V = sub(p, other.a);
                 let along0: f64 = dot(delta, other.u);
                 if fabs(dot(delta, other.n)) > 0.05f64
                     || along0 < (-0.05f64)
                     || along0 > other.length + 0.05f64
                 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
+                    continue;
                 }
                 if fabs(dot(own.u, other.u)) > 0.998f64 {
                     let dir: V = (if along0 < other.length / 2.0f64 {
@@ -336,10 +327,7 @@ unsafe fn joint_at(all: *mut Strip, count0: i32, mine: i32, x: f64, sign: i32) -
                     if (dot(own.u, dir) * (sign as f64) < (-0.998f64)) {
                         continuation = true;
                     }
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
+                    continue;
                 }
                 stem = fmax(stem, (*other.size).depth * 0.5f64);
                 let outward: V = (if along0 < other.length * 0.5f64 {
@@ -347,21 +335,11 @@ unsafe fn joint_at(all: *mut Strip, count0: i32, mine: i32, x: f64, sign: i32) -
                 } else {
                     mul(other.u, -1i32 as f64)
                 });
-                {
-                    let mut k: i32 = 0;
-                    while (k < count_arms && (through as i32) != 0) {
-                        if (dot(outward, arms[k as usize]) < (-0.998f64)) {
-                            through = false;
-                        }
-                        k += 1;
-                    }
+                if through && arms.iter().any(|&arm| dot(outward, arm) < -0.998f64) {
+                    through = false;
                 }
-                if (count_arms < ((size_of::<[V; 32]>() / size_of::<V>()) as i32)) {
-                    arms[{
-                        let old = count_arms;
-                        count_arms += 1;
-                        old
-                    } as usize] = outward;
+                if arms.len() < 32 {
+                    arms.push(outward);
                 }
                 let dx: f64 = fabs(other.u.x) - fabs(own.u.x);
                 if (along0 > 0.05f64 && along0 < other.length - 0.05f64)
@@ -372,10 +350,7 @@ unsafe fn joint_at(all: *mut Strip, count0: i32, mine: i32, x: f64, sign: i32) -
                 }
                 let den: f64 = dot(other.n, own.u);
                 if fabs(den) < 1e-08f64 {
-                    {
-                        j += 1;
-                        continue 'cycle1;
-                    }
+                    continue;
                 }
                 let center: f64 = dot(
                     sub(
@@ -406,7 +381,6 @@ unsafe fn joint_at(all: *mut Strip, count0: i32, mine: i32, x: f64, sign: i32) -
                     };
                 }
             }
-            j += 1;
         }
     }
     if continuation {
@@ -443,12 +417,6 @@ struct Rough {
     pub kings: i32,
     pub jacks: i32,
     pub door: bool,
-}
-unsafe extern "C" fn rough_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    return compare_frame_d(
-        &raw mut (*(a as *mut Rough)).a as *mut c_void,
-        &raw mut (*(b as *mut Rough)).a as *mut c_void,
-    );
 }
 
 unsafe fn rough_frame(source: *mut Json, base: f64) -> Rough {
@@ -490,67 +458,85 @@ unsafe fn rough_frame(source: *mut Json, base: f64) -> Rough {
     };
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct PanelFrame {
-    pub f: *mut HouseFrame,
-    pub strip: Strip,
-    pub start: f64,
-    pub end: f64,
-    pub bottom: f64,
-    pub top_depth: f64,
-    pub taken: *mut f64,
-    pub count: i32,
-    pub cap: i32,
-    pub rough: *mut Rough,
-    pub openings: i32,
+/// Working state for one wall panel. The stud list is owned here; the rough
+/// openings are borrowed from the caller. Only `f` and the strip's plan
+/// pointers cross the unsafe boundary.
+struct PanelFrame<'r> {
+    f: *mut HouseFrame,
+    strip: Strip,
+    start: f64,
+    end: f64,
+    bottom: f64,
+    top_depth: f64,
+    /// Stud offsets already used. Never grows past `cap`; reaching it marks
+    /// the frame as limited, as the fixed C buffer did.
+    taken: Vec<f64>,
+    cap: usize,
+    rough: &'r [Rough],
+}
+
+impl PanelFrame<'_> {
+    /// Reserves a stud position. Fails when a stud already sits within 1.49
+    /// or when the stud limit is reached.
+    fn occupy(&mut self, x: f64) -> Result<(), Occupied> {
+        if self.taken.iter().any(|&t| fabs(t - x) < 1.49f64) {
+            return Err(Occupied::Near);
+        }
+        if self.taken.len() >= self.cap {
+            return Err(Occupied::Full);
+        }
+        self.taken.push(x);
+        Ok(())
+    }
+
+    fn opening_covers(&self, x: f64, padding: f64) -> bool {
+        self.rough
+            .iter()
+            .any(|r| x > r.lo - padding && x < r.hi + padding)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Occupied {
+    Near,
+    Full,
 }
 unsafe fn strip_top(st: Strip, x: f64) -> f64 {
     let q: f64 = clamp(x, 0.0f64, st.length);
     return st.base + top_at(st.w, st.top, q, q);
 }
 
-unsafe fn plate_low(pf: *mut PanelFrame, x: f64) -> f64 {
-    let st: Strip = (*pf).strip;
+unsafe fn plate_low(pf: &PanelFrame, x: f64) -> f64 {
+    let st: Strip = pf.strip;
     let slope: f64 = strip_top(st, x + 0.5f64) - strip_top(st, x - 0.5f64);
-    return strip_top(st, x) - (*pf).top_depth * hypot(1.0f64, slope);
+    return strip_top(st, x) - pf.top_depth * hypot(1.0f64, slope);
 }
 
-unsafe fn stud_top(pf: *mut PanelFrame, x: f64) -> f64 {
+unsafe fn stud_top(pf: &PanelFrame, x: f64) -> f64 {
     return fmin(plate_low(pf, x - 0.75f64), plate_low(pf, x + 0.75f64));
 }
 
 unsafe fn vertical_stud(
-    pf: *mut PanelFrame,
+    pf: &mut PanelFrame,
     role: *mut i8,
     x: f64,
     z0: f64,
     z1: f64,
     occupy: bool,
 ) {
-    let st: Strip = (*pf).strip;
-    if z1 - z0 < 1.0f64 || x < (*pf).start + 0.74f64 || x > (*pf).end - 0.74f64 {
+    let st: Strip = pf.strip;
+    if z1 - z0 < 1.0f64 || x < pf.start + 0.74f64 || x > pf.end - 0.74f64 {
         return;
     }
     if occupy {
-        {
-            let mut j: i32 = 0;
-            while j < (*pf).count {
-                if (fabs((*(*pf).taken.offset(j as isize)) - x) < 1.49f64) {
-                    return;
-                }
-                j += 1;
+        match pf.occupy(x) {
+            Ok(()) => {}
+            Err(Occupied::Near) => return,
+            Err(Occupied::Full) => {
+                (*pf.f).limited = true;
+                return;
             }
         }
-        if (*pf).count >= (*pf).cap {
-            (*(*pf).f).limited = true;
-            return;
-        }
-        (*(*pf).taken.offset({
-            let old = (*pf).count;
-            (*pf).count += 1;
-            old
-        } as isize)) = x;
     }
     let pos: V = strip_at(st, x, 0.0f64);
     let mut m: Timber = board(st.level, st.w, FRAME_WALL, role, st.size, pos, pos, z0, z1);
@@ -558,21 +544,14 @@ unsafe fn vertical_stud(
     m.width = 1.5f64;
     m.plumb = false;
     m.precut = num(st.w, c"height".as_ptr().cast_mut());
-    frame_add((*pf).f, m);
+    frame_add(pf.f, m);
 }
 
-unsafe fn horizontal_plate(
-    pf: *mut PanelFrame,
-    role: *mut i8,
-    a: f64,
-    b: f64,
-    top: f64,
-    depth: f64,
-) {
+unsafe fn horizontal_plate(pf: &PanelFrame, role: *mut i8, a: f64, b: f64, top: f64, depth: f64) {
     if b - a < 0.5f64 || depth < 0.25f64 {
         return;
     }
-    let st: Strip = (*pf).strip;
+    let st: Strip = pf.strip;
     let x: V = strip_at(st, a, 0.0f64);
     let y: V = strip_at(st, b, 0.0f64);
     let mut m: Timber = board(
@@ -588,25 +567,10 @@ unsafe fn horizontal_plate(
     );
     m.width = (*st.size).depth;
     m.depth = depth;
-    frame_add((*pf).f, m);
+    frame_add(pf.f, m);
 }
 
-unsafe fn opening_covers(pf: *mut PanelFrame, x: f64, padding: f64) -> bool {
-    {
-        let mut j: i32 = 0;
-        while j < (*pf).openings {
-            if (x > (*(*pf).rough.offset(j as isize)).lo - padding
-                && x < (*(*pf).rough.offset(j as isize)).hi + padding)
-            {
-                return true;
-            }
-            j += 1;
-        }
-    }
-    return false;
-}
-
-unsafe fn end_pack(pf: *mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
+unsafe fn end_pack(pf: &mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
     if joint.type_ == INLINE_END {
         return;
     }
@@ -636,6 +600,7 @@ unsafe fn end_pack(pf: *mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
         while i < n {
             {
                 let x: f64 = joint.x + (sign as f64) * (start + (i as f64) * 1.5f64);
+                let (bottom, top) = (pf.bottom, stud_top(pf, x));
                 vertical_stud(
                     pf,
                     if joint.type_ == BUTT_END {
@@ -644,8 +609,8 @@ unsafe fn end_pack(pf: *mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
                         c"corner-stud".as_ptr().cast_mut()
                     },
                     x,
-                    (*pf).bottom,
-                    stud_top(pf, x),
+                    bottom,
+                    top,
                     true,
                 );
             }
@@ -654,8 +619,9 @@ unsafe fn end_pack(pf: *mut PanelFrame, joint: Joint, sign: i32, s: *mut Json) {
     }
 }
 
-unsafe fn opening_frame(pf: *mut PanelFrame, r: Rough, p: *mut Json) {
-    let st: Strip = (*pf).strip;
+unsafe fn opening_frame(pf: &mut PanelFrame, r: Rough, p: *mut Json) {
+    let st: Strip = pf.strip;
+    let bottom: f64 = pf.bottom;
     let limit: f64 = fmin(stud_top(pf, r.lo), stud_top(pf, r.hi));
     let head: f64 = fmin(limit, r.head);
     let stock: *mut Lumber = if (*text(r.o, c"headerSize".as_ptr().cast_mut()) as i32) != 0 {
@@ -712,13 +678,13 @@ unsafe fn opening_frame(pf: *mut PanelFrame, r: Rough, p: *mut Json) {
                             (*stock).size,
                         );
                     }
-                    frame_add((*pf).f, m);
+                    frame_add(pf.f, m);
                 }
                 j += 1;
             }
         }
     }
-    let sill: bool = !r.door && r.sill - (*pf).bottom > 1.5f64;
+    let sill: bool = !r.door && r.sill - bottom > 1.5f64;
     if sill {
         horizontal_plate(
             pf,
@@ -729,14 +695,14 @@ unsafe fn opening_frame(pf: *mut PanelFrame, r: Rough, p: *mut Json) {
             1.5f64,
         );
     }
-    let x0: f64 = (*pf).start
-        + fmax(1.0f64, ceil(((r.lo - (*pf).start) + 0.74f64) / st.spacing)) * st.spacing;
+    let x0: f64 =
+        pf.start + fmax(1.0f64, ceil(((r.lo - pf.start) + 0.74f64) / st.spacing)) * st.spacing;
     {
         let mut x: f64 = x0;
-        'cycle2: while x <= r.hi - 0.74f64 && x < (*pf).end - 0.75f64 && !(*(*pf).f).limited {
+        'cycle2: while x <= r.hi - 0.74f64 && x < pf.end - 0.75f64 && !(*pf.f).limited {
             {
                 if x + st.spacing <= x {
-                    (*(*pf).f).limited = true;
+                    (*pf.f).limited = true;
                     break 'cycle2;
                 }
                 let top: f64 = stud_top(pf, x);
@@ -753,13 +719,13 @@ unsafe fn opening_frame(pf: *mut PanelFrame, r: Rough, p: *mut Json) {
                 if ((sill as i32) != 0
                     && x > r.a + 2.24f64
                     && x < r.b - 2.24f64
-                    && r.sill - (*pf).bottom >= 3.0f64)
+                    && r.sill - bottom >= 3.0f64)
                 {
                     vertical_stud(
                         pf,
                         c"cripple".as_ptr().cast_mut(),
                         x,
-                        (*pf).bottom,
+                        bottom,
                         r.sill - 1.5f64,
                         false,
                     );
@@ -768,12 +734,12 @@ unsafe fn opening_frame(pf: *mut PanelFrame, r: Rough, p: *mut Json) {
             x += st.spacing;
         }
     }
-    if (sill as i32) != 0 && r.sill - (*pf).bottom >= 3.0f64 {
+    if (sill as i32) != 0 && r.sill - bottom >= 3.0f64 {
         vertical_stud(
             pf,
             c"cripple".as_ptr().cast_mut(),
             r.a + 0.75f64,
-            (*pf).bottom,
+            bottom,
             r.sill - 1.5f64,
             false,
         );
@@ -782,7 +748,7 @@ unsafe fn opening_frame(pf: *mut PanelFrame, r: Rough, p: *mut Json) {
                 pf,
                 c"cripple".as_ptr().cast_mut(),
                 r.b - 0.75f64,
-                (*pf).bottom,
+                bottom,
                 r.sill - 1.5f64,
                 false,
             );
@@ -790,72 +756,64 @@ unsafe fn opening_frame(pf: *mut PanelFrame, r: Rough, p: *mut Json) {
     }
 }
 
-unsafe fn top_plates(pf: *mut PanelFrame, count0: i32) {
-    let st: Strip = (*pf).strip;
-    let cap: i32 = 4 + st.top.n * 2;
-    let breaks: *mut f64 =
-        (resize(null_mut::<c_void>(), ((cap as usize) * size_of::<f64>())) as *mut f64);
-    let mut n: i32 = 0;
-    (*breaks.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = (*pf).start;
-    (*breaks.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = (*pf).end;
-    if (*pf).start < (-0.5f64) && (*pf).end > 0.5f64 {
-        (*breaks.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = 0.0f64;
+/// Top plate break points for a panel: its ends, the wall ends it spans, and
+/// every profile change inside it, sorted with near duplicates removed.
+fn plate_breaks(start: f64, end: f64, length: f64, rises: &[Rise]) -> Vec<f64> {
+    let mut breaks: Vec<f64> = Vec::with_capacity(4 + rises.len() * 2);
+    breaks.push(start);
+    breaks.push(end);
+    if start < (-0.5f64) && end > 0.5f64 {
+        breaks.push(0.0f64);
     }
-    if (*pf).start < st.length - 0.5f64 && (*pf).end > st.length + 0.5f64 {
-        (*breaks.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = st.length;
+    if start < length - 0.5f64 && end > length + 0.5f64 {
+        breaks.push(length);
     }
-    {
-        let mut j: i32 = 0;
-        while j < st.top.n {
-            {
-                let a: Rise = *st.top.items.offset(j as isize);
-                if a.a > (*pf).start + 0.5f64 && a.a < (*pf).end - 0.5f64 {
-                    (*breaks.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = a.a;
-                }
-                if a.b > (*pf).start + 0.5f64 && a.b < (*pf).end - 0.5f64 {
-                    (*breaks.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = a.b;
-                }
-            }
-            j += 1;
+    for a in rises {
+        if a.a > start + 0.5f64 && a.a < end - 0.5f64 {
+            breaks.push(a.a);
+        }
+        if a.b > start + 0.5f64 && a.b < end - 0.5f64 {
+            breaks.push(a.b);
         }
     }
-    n = sort_offsets(breaks, n);
+    sort_offsets_vec(&mut breaks);
+    breaks
+}
+
+/// Borrows a profile list built by the scene code.
+///
+/// # Safety
+/// `items` must be null or point to `n` live rises that stay unchanged while
+/// the slice is used.
+unsafe fn profile_rises<'a>(top: Profiles) -> &'a [Rise] {
+    match usize::try_from(top.n) {
+        Ok(n) if n > 0 && !top.items.is_null() => {
+            // SAFETY: guaranteed by the caller, see above.
+            unsafe { core::slice::from_raw_parts(top.items, n) }
+        }
+        _ => &[],
+    }
+}
+
+unsafe fn top_plates(pf: &PanelFrame, count0: i32) {
+    let st: Strip = pf.strip;
+    // SAFETY: the strip's profile comes from `build_wall_profiles`, which
+    // stays alive until `frame_walls` has finished every panel.
+    let rises = unsafe { profile_rises(st.top) };
+    let breaks = plate_breaks(pf.start, pf.end, st.length, rises);
+    let n = breaks.len();
     {
-        let mut j: i32 = 1;
+        let mut j: usize = 1;
         while j < n {
             {
-                let x: f64 = *breaks.offset((j - 1) as isize);
-                let mut y: f64 = *breaks.offset(j as isize);
+                let x: f64 = breaks[j - 1];
+                let mut y: f64 = breaks[j];
                 let za: f64 =
                     st.base + top_at(st.w, st.top, clamp(x, 0.0f64, st.length), (x + y) * 0.5f64);
                 let mut zb: f64 =
                     st.base + top_at(st.w, st.top, clamp(y, 0.0f64, st.length), (x + y) * 0.5f64);
                 'cycle3: while j + 1 < n {
-                    let next: f64 = *breaks.offset((j + 1) as isize);
+                    let next: f64 = breaks[j + 1];
                     let mid: f64 = (y + next) * 0.5f64;
                     let join: f64 =
                         st.base + top_at(st.w, st.top, clamp(y, 0.0f64, st.length), mid);
@@ -889,7 +847,7 @@ unsafe fn top_plates(pf: *mut PanelFrame, count0: i32) {
                             );
                             m.width = (*st.size).depth;
                             m.depth = 1.5f64;
-                            frame_add((*pf).f, m);
+                            frame_add(pf.f, m);
                         }
                         k += 1;
                     }
@@ -898,7 +856,6 @@ unsafe fn top_plates(pf: *mut PanelFrame, count0: i32) {
             j += 1;
         }
     }
-    free(breaks as *mut c_void);
 }
 
 unsafe fn frame_strip(
@@ -907,9 +864,9 @@ unsafe fn frame_strip(
     p: *mut Json,
     start: Joint,
     end: Joint,
-    rough: *mut Rough,
-    openings: i32,
+    rough: &[Rough],
 ) {
+    let openings: i32 = rough.len() as i32;
     if (end.x - start.x < 3.0f64 || ((*f).limited as i32) != 0) {
         return;
     }
@@ -924,11 +881,12 @@ unsafe fn frame_strip(
         1.0f64,
         2.0f64,
     ) as i32;
-    let cap: i32 = clamp(
+    // Same 32..=16384 stud limit as the old fixed buffer.
+    let cap: usize = clamp(
         ceil((end.x - start.x) / st.spacing) + 32.0f64 + (openings as f64) * 16.0f64,
         32.0f64,
         16384.0f64,
-    ) as i32;
+    ) as usize;
     let mut pf: PanelFrame = PanelFrame {
         f: f,
         strip: st,
@@ -936,74 +894,40 @@ unsafe fn frame_strip(
         end: end.x,
         bottom: st.base + (nb as f64) * 1.5f64,
         top_depth: (nt as f64) * 1.5f64,
-        taken: (resize(null_mut::<c_void>(), ((cap as usize) * size_of::<f64>())) as *mut f64),
+        taken: Vec::with_capacity(cap),
         cap: cap,
         rough: rough,
-        openings: openings,
-        ..Default::default()
     };
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                let mut i: i32 = 0;
-                while i < openings {
-                    {
-                        let r: Rough = *rough.offset(i as isize);
-                        let head: f64 = fmin(
-                            r.head,
-                            fmin(stud_top(&raw mut pf, r.lo), stud_top(&raw mut pf, r.hi)),
-                        );
-                        {
-                            let mut j: i32 = 0;
-                            while j < (if pass != 0 { r.kings } else { r.jacks }) {
-                                {
-                                    let mut k: i32 = 0;
-                                    while k < 2 {
-                                        {
-                                            let x: f64 = (if k != 0 { r.b } else { r.a })
-                                                + ((if k != 0 { 1 } else { (-1i32) }) as f64)
-                                                    * (0.75f64
-                                                        + 1.5f64
-                                                            * ((j
-                                                                + (if pass != 0 {
-                                                                    r.jacks
-                                                                } else {
-                                                                    0
-                                                                }))
-                                                                as f64));
-                                            vertical_stud(
-                                                &raw mut pf,
-                                                if pass != 0 {
-                                                    c"king".as_ptr().cast_mut()
-                                                } else {
-                                                    c"jack".as_ptr().cast_mut()
-                                                },
-                                                x,
-                                                pf.bottom,
-                                                if pass != 0 {
-                                                    stud_top(&raw mut pf, x)
-                                                } else {
-                                                    head
-                                                },
-                                                true,
-                                            );
-                                        }
-                                        k += 1;
-                                    }
-                                }
-                                j += 1;
-                            }
-                        }
-                    }
-                    i += 1;
+    for pass in 0..2 {
+        for &r in rough {
+            let head: f64 = fmin(r.head, fmin(stud_top(&pf, r.lo), stud_top(&pf, r.hi)));
+            let studs = if pass != 0 { r.kings } else { r.jacks };
+            for j in 0..studs {
+                for k in 0..2 {
+                    let x: f64 = (if k != 0 { r.b } else { r.a })
+                        + ((if k != 0 { 1 } else { (-1i32) }) as f64)
+                            * (0.75f64
+                                + 1.5f64 * ((j + (if pass != 0 { r.jacks } else { 0 })) as f64));
+                    let top = if pass != 0 { stud_top(&pf, x) } else { head };
+                    let bottom = pf.bottom;
+                    vertical_stud(
+                        &mut pf,
+                        if pass != 0 {
+                            c"king".as_ptr().cast_mut()
+                        } else {
+                            c"jack".as_ptr().cast_mut()
+                        },
+                        x,
+                        bottom,
+                        top,
+                        true,
+                    );
                 }
             }
-            pass += 1;
         }
     }
-    end_pack(&raw mut pf, start, 1, s);
-    end_pack(&raw mut pf, end, -1i32, s);
+    end_pack(&mut pf, start, 1, s);
+    end_pack(&mut pf, end, -1i32, s);
     let mut steps: i32 = 0;
     {
         let mut x: f64 = start.x + st.spacing;
@@ -1018,26 +942,16 @@ unsafe fn frame_strip(
                     (*f).limited = true;
                     break 'cycle5;
                 }
-                if !opening_covers(&raw mut pf, x, 2.25f64) {
-                    vertical_stud(
-                        &raw mut pf,
-                        c"stud".as_ptr().cast_mut(),
-                        x,
-                        pf.bottom,
-                        stud_top(&raw mut pf, x),
-                        true,
-                    );
+                if !pf.opening_covers(x, 2.25f64) {
+                    let (bottom, top) = (pf.bottom, stud_top(&pf, x));
+                    vertical_stud(&mut pf, c"stud".as_ptr().cast_mut(), x, bottom, top, true);
                 }
             }
             x += st.spacing;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < openings {
-            opening_frame(&raw mut pf, *rough.offset(i as isize), p);
-            i += 1;
-        }
+    for &r in rough {
+        opening_frame(&mut pf, r, p);
     }
     if flag(
         s,
@@ -1047,69 +961,44 @@ unsafe fn frame_strip(
             c"wallBlockingInt".as_ptr().cast_mut()
         },
     ) {
-        let n: i32 = sort_offsets(pf.taken, pf.count);
-        {
-            let mut i: i32 = 1;
-            while i < n {
-                {
-                    let a: f64 = (*pf.taken.offset((i - 1) as isize)) + 0.75f64;
-                    let b: f64 = (*pf.taken.offset(i as isize)) - 0.75f64;
-                    if b - a >= 1.0f64 && !opening_covers(&raw mut pf, (a + b) * 0.5f64, 1.5f64) {
-                        horizontal_plate(
-                            &raw mut pf,
-                            c"blocking".as_ptr().cast_mut(),
-                            a,
-                            b,
-                            st.base
-                                + wall_top(st.w, clamp(start.x, 0.0f64, st.length)) * 0.5f64
-                                + (if (i % 2) != 0 { 0.0f64 } else { 1.5f64 }),
-                            1.5f64,
-                        );
-                    }
-                }
-                i += 1;
+        let n = sort_offsets(&mut pf.taken);
+        for i in 1..n {
+            let a: f64 = pf.taken[i - 1] + 0.75f64;
+            let b: f64 = pf.taken[i] - 0.75f64;
+            if b - a >= 1.0f64 && !pf.opening_covers((a + b) * 0.5f64, 1.5f64) {
+                horizontal_plate(
+                    &pf,
+                    c"blocking".as_ptr().cast_mut(),
+                    a,
+                    b,
+                    st.base
+                        + wall_top(st.w, clamp(start.x, 0.0f64, st.length)) * 0.5f64
+                        + (if (i % 2) != 0 { 0.0f64 } else { 1.5f64 }),
+                    1.5f64,
+                );
             }
         }
     }
     let mut cursor: f64 = start.x;
-    {
-        let mut i: i32 = 0;
-        'cycle8: while i <= openings {
-            {
-                if (i < openings && !(*rough.offset(i as isize)).door) {
-                    {
-                        i += 1;
-                        continue 'cycle8;
-                    }
-                }
-                let right: f64 = (if i < openings {
-                    fmin((*rough.offset(i as isize)).a, end.x)
-                } else {
-                    end.x
-                });
-                {
-                    let mut j: i32 = 1;
-                    while j <= nb {
-                        horizontal_plate(
-                            &raw mut pf,
-                            c"bottom-plate".as_ptr().cast_mut(),
-                            cursor,
-                            right,
-                            st.base + 1.5f64 * (j as f64),
-                            1.5f64,
-                        );
-                        j += 1;
-                    }
-                }
-                if i < openings {
-                    cursor = fmax(cursor, (*rough.offset(i as isize)).b);
-                }
-            }
-            i += 1;
+    // Bottom plates run between doors; the last run ends at the panel end.
+    let doors = rough.iter().filter(|r| r.door).map(Some).chain([None]);
+    for door in doors {
+        let right: f64 = door.map_or(end.x, |r| fmin(r.a, end.x));
+        for j in 1..=nb {
+            horizontal_plate(
+                &pf,
+                c"bottom-plate".as_ptr().cast_mut(),
+                cursor,
+                right,
+                st.base + 1.5f64 * (j as f64),
+                1.5f64,
+            );
+        }
+        if let Some(r) = door {
+            cursor = fmax(cursor, r.b);
         }
     }
-    top_plates(&raw mut pf, nt);
-    free(pf.taken as *mut c_void);
+    top_plates(&pf, nt);
 }
 
 unsafe fn frame_walls(
@@ -1121,11 +1010,7 @@ unsafe fn frame_walls(
 ) {
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let all: *mut Strip = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Strip>() * (count(walls) as usize)),
-    ) as *mut Strip);
-    let mut n: i32 = 0;
+    let mut all: Vec<Strip> = Vec::with_capacity(count(walls).max(0) as usize);
     let profiles: Profiles = build_wall_profiles(app.lib, p, index, faces);
     {
         let mut i: i32 = 0;
@@ -1153,39 +1038,23 @@ unsafe fn frame_walls(
                 }
                 let mut st: Strip = wall_strip(p, l, w, outer);
                 st.top = wall_profile(profiles, w);
-                (*all.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = st;
+                all.push(st);
             }
             i += 1;
         }
     }
-    let breaks: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        ((2usize * (count(walls) as usize) + 2usize) * size_of::<f64>()),
-    ) as *mut f64);
-    let rough: *mut Rough = (resize(
-        null_mut::<c_void>(),
-        (((count(ops) + 1) as usize) * size_of::<Rough>()),
-    ) as *mut Rough);
+    // Reused for every wall and segment; each holds at most one entry per
+    // wall end or opening, as the old fixed buffers did.
+    let mut breaks: Vec<f64> = Vec::with_capacity(2 * count(walls).max(0) as usize + 2);
+    let mut rough: Vec<Rough> = Vec::with_capacity(count(ops).max(0) as usize + 1);
     {
-        let mut i: i32 = 0;
-        while i < n && !(*f).limited {
+        let mut i: usize = 0;
+        while i < all.len() && !(*f).limited {
             {
-                let st: Strip = *all.offset(i as isize);
-                let mut m: i32 = 0;
-                (*breaks.offset({
-                    let old = m;
-                    m += 1;
-                    old
-                } as isize)) = 0.0f64;
-                (*breaks.offset({
-                    let old = m;
-                    m += 1;
-                    old
-                } as isize)) = st.length;
+                let st: Strip = all[i];
+                breaks.clear();
+                breaks.push(0.0f64);
+                breaks.push(st.length);
                 {
                     let mut j: i32 = 0;
                     'cycle4: while j < count(walls) {
@@ -1220,12 +1089,7 @@ unsafe fn frame_walls(
                                             && x < st.length - 0.01f64
                                             && fabs(dot(delta, st.n)) < 0.05f64
                                         {
-                                            (*breaks.offset({
-                                                let old = m;
-                                                m += 1;
-                                                old
-                                            }
-                                                as isize)) = x;
+                                            breaks.push(x);
                                         }
                                     }
                                     k += 1;
@@ -1235,93 +1099,65 @@ unsafe fn frame_walls(
                         j += 1;
                     }
                 }
-                m = sort_offsets(breaks, m);
-                {
-                    let mut j: i32 = 1;
-                    while j < m {
+                sort_offsets_vec(&mut breaks);
+                for j in 1..breaks.len() {
+                    {
+                        let (lo, hi) = (breaks[j - 1], breaks[j]);
+                        let start: Joint = joint_at(&all, i, lo, 1);
+                        let end: Joint = joint_at(&all, i, hi, -1i32);
+                        rough.clear();
                         {
-                            let start: Joint =
-                                joint_at(all, n, i, *breaks.offset((j - 1) as isize), 1);
-                            let end: Joint = joint_at(all, n, i, *breaks.offset(j as isize), -1i32);
-                            let mut openings: i32 = 0;
-                            {
-                                let mut k: i32 = 0;
-                                while k < count(ops) {
+                            let mut k: i32 = 0;
+                            while k < count(ops) {
+                                {
+                                    let o: *mut Json = at(ops, k);
+                                    if ((is(o, c"wallId".as_ptr().cast_mut(), id(st.w)) as i32)
+                                        != 0
+                                        && num(o, c"offset".as_ptr().cast_mut()) >= lo
+                                        && num(o, c"offset".as_ptr().cast_mut()) < hi)
                                     {
-                                        let o: *mut Json = at(ops, k);
-                                        if ((is(o, c"wallId".as_ptr().cast_mut(), id(st.w)) as i32)
-                                            != 0
-                                            && num(o, c"offset".as_ptr().cast_mut())
-                                                >= (*breaks.offset((j - 1) as isize))
-                                            && num(o, c"offset".as_ptr().cast_mut())
-                                                < (*breaks.offset(j as isize)))
-                                        {
-                                            (*rough.offset({
-                                                let old = openings;
-                                                openings += 1;
-                                                old
-                                            }
-                                                as isize)) = rough_frame(o, st.base);
-                                        }
+                                        rough.push(rough_frame(o, st.base));
                                     }
-                                    k += 1;
                                 }
+                                k += 1;
                             }
-                            qsort(
-                                rough as *mut c_void,
-                                openings as usize,
-                                size_of::<Rough>(),
-                                rough_order as *mut c_void,
-                            );
-                            let mut segment: Strip = st;
-                            let pos: V = add(
-                                st.a,
-                                mul(
-                                    st.u,
-                                    0.5f64
-                                        * ((*breaks.offset((j - 1) as isize))
-                                            + (*breaks.offset(j as isize))),
-                                ),
-                            );
-                            {
-                                let mut k: i32 = 0;
-                                'cycle8: while k < (*faces).edges {
-                                    {
-                                        let e: Stretch = *(*faces).edge.offset(k as isize);
-                                        if e.wall != st.w
-                                            || dist(pos, closest(pos, e.a, e.b)) > 0.01f64
-                                        {
-                                            {
-                                                k += 1;
-                                                continue 'cycle8;
-                                            }
-                                        }
-                                        let exterior: bool =
-                                            (((e.left < 0) as i32) != ((e.right < 0) as i32));
-                                        if (exterior as i32) != (st.exterior as i32)
-                                            && (e.left >= 0 || e.right >= 0)
-                                        {
-                                            segment = wall_strip(p, l, st.w, exterior);
-                                            segment.top = st.top;
-                                        }
-                                        break 'cycle8;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            frame_strip(f, segment, p, start, end, rough, openings);
                         }
-                        j += 1;
+                        rough.sort_by(|a, b| by_offset(a.a, b.a));
+                        let mut segment: Strip = st;
+                        let pos: V = add(st.a, mul(st.u, 0.5f64 * (lo + hi)));
+                        {
+                            let mut k: i32 = 0;
+                            'cycle8: while k < (*faces).edges {
+                                {
+                                    let e: Stretch = *(*faces).edge.offset(k as isize);
+                                    if e.wall != st.w || dist(pos, closest(pos, e.a, e.b)) > 0.01f64
+                                    {
+                                        {
+                                            k += 1;
+                                            continue 'cycle8;
+                                        }
+                                    }
+                                    let exterior: bool =
+                                        (((e.left < 0) as i32) != ((e.right < 0) as i32));
+                                    if (exterior as i32) != (st.exterior as i32)
+                                        && (e.left >= 0 || e.right >= 0)
+                                    {
+                                        segment = wall_strip(p, l, st.w, exterior);
+                                        segment.top = st.top;
+                                    }
+                                    break 'cycle8;
+                                }
+                                k += 1;
+                            }
+                        }
+                        frame_strip(f, segment, p, start, end, &rough);
                     }
                 }
             }
             i += 1;
         }
     }
-    free(breaks as *mut c_void);
-    free(rough as *mut c_void);
     free(profiles.items as *mut c_void);
-    free(all as *mut c_void);
 }
 
 #[repr(C)]
@@ -1823,19 +1659,6 @@ struct BayWork {
     pub runs: *mut JoistRun,
     pub cuts: *mut f64,
 }
-unsafe extern "C" fn by_hit(a: *mut c_void, b: *mut c_void) -> i32 {
-    return compare_frame_d(
-        &raw mut (*(a as *mut EdgeHit)).t as *mut c_void,
-        &raw mut (*(b as *mut EdgeHit)).t as *mut c_void,
-    );
-}
-
-unsafe extern "C" fn by_run(a: *mut c_void, b: *mut c_void) -> i32 {
-    return compare_frame_d(
-        &raw mut (*(a as *mut JoistRun)).lo as *mut c_void,
-        &raw mut (*(b as *mut JoistRun)).lo as *mut c_void,
-    );
-}
 
 unsafe fn make_panel(n: i32) -> FloorPanel {
     let mut out: FloorPanel = FloorPanel {
@@ -2028,12 +1851,10 @@ unsafe fn divide_panel(
     if hits < 2 {
         return false;
     }
-    qsort(
-        t as *mut c_void,
-        hits as usize,
-        size_of::<f64>(),
-        compare_frame_d as *mut c_void,
-    );
+    // SAFETY: `t` is this function's buffer and its first `hits` values were
+    // written above.
+    unsafe { core::slice::from_raw_parts_mut(t, hits as usize) }
+        .sort_unstable_by(|a, b| by_offset(*a, *b));
     {
         let mut i: i32 = 1;
         'cycle2: while i < hits {
@@ -2375,12 +2196,10 @@ unsafe fn bay_runs(bay: *mut JoistBay, work: *mut BayWork, origin: V, u: V) -> i
                     }
                 }
                 if k > 1 {
-                    qsort(
-                        hits as *mut c_void,
-                        k as usize,
-                        size_of::<EdgeHit>(),
-                        by_hit as *mut c_void,
-                    );
+                    // SAFETY: `hits` is the work buffer and its first `k`
+                    // entries were written above.
+                    unsafe { core::slice::from_raw_parts_mut(hits, k as usize) }
+                        .sort_unstable_by(|a, b| by_offset(a.t, b.t));
                 }
                 {
                     let mut j: i32 = 1;
@@ -2407,12 +2226,10 @@ unsafe fn bay_runs(bay: *mut JoistBay, work: *mut BayWork, origin: V, u: V) -> i
         }
     }
     if n > 1 {
-        qsort(
-            runs as *mut c_void,
-            n as usize,
-            size_of::<JoistRun>(),
-            by_run as *mut c_void,
-        );
+        // SAFETY: `runs` is the work buffer and its first `n` entries were
+        // written above.
+        unsafe { core::slice::from_raw_parts_mut(runs, n as usize) }
+            .sort_unstable_by(|a, b| by_offset(a.lo, b.lo));
     }
     let mut m: i32 = 0;
     {
@@ -2637,7 +2454,9 @@ unsafe fn cut_supports(
             i += 1;
         }
     }
-    n = sort_offsets(cuts, n);
+    // SAFETY: the caller's `cuts` holds `cap` values and the first `n` were
+    // written above.
+    n = sort_offsets(unsafe { core::slice::from_raw_parts_mut(cuts, n as usize) }) as i32;
     let mut m: i32 = 1;
     {
         let mut i: i32 = 1;
@@ -3336,7 +3155,9 @@ unsafe fn trim_holes(
             k += 1;
         }
     }
-    n = sort_offsets(trimmer, n);
+    // SAFETY: `trimmer` is this function's buffer and its first `n` values
+    // were written above.
+    n = sort_offsets(unsafe { core::slice::from_raw_parts_mut(trimmer, n as usize) }) as i32;
     {
         let mut i: i32 = 0;
         while i < n {
@@ -5721,12 +5542,6 @@ struct BlockPoint {
     pub group: i32,
     pub size: *mut i8,
 }
-unsafe extern "C" fn compare_block(a: *mut c_void, b: *mut c_void) -> i32 {
-    return compare_frame_d(
-        &raw mut (*(a as *mut BlockPoint)).t as *mut c_void,
-        &raw mut (*(b as *mut BlockPoint)).t as *mut c_void,
-    );
-}
 
 unsafe fn drawn_blocks(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mut Json) {
     let a: V = pt(line, c"a".as_ptr().cast_mut());
@@ -5801,12 +5616,9 @@ unsafe fn drawn_blocks(f: *mut HouseFrame, p: *mut Json, l: *mut Json, line: *mu
             i += 1;
         }
     }
-    qsort(
-        xs as *mut c_void,
-        n as usize,
-        size_of::<BlockPoint>(),
-        compare_block as *mut c_void,
-    );
+    // SAFETY: `xs` holds `f.n + 1` points and the first `n` were written above.
+    unsafe { core::slice::from_raw_parts_mut(xs, n as usize) }
+        .sort_unstable_by(|a, b| by_offset(a.t, b.t));
     let mut index: i32 = 0;
     {
         let mut i: i32 = 1;
@@ -5925,5 +5737,109 @@ pub unsafe extern "C" fn manual_frame(f: *mut HouseFrame, p: *mut Json, l: *mut 
             }
             stage += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_offsets_sorts_and_merges_near_values() {
+        let mut v = [5.0, 1.0, 1.005, 3.0, 1.02, 5.0];
+        let n = sort_offsets(&mut v);
+        assert_eq!(&v[..n], &[1.0, 1.02, 3.0, 5.0]);
+        let mut empty: [f64; 0] = [];
+        assert_eq!(sort_offsets(&mut empty), 0);
+    }
+
+    #[test]
+    fn sort_offsets_vec_truncates() {
+        let mut v = vec![2.0, 0.0, 2.001, -0.0];
+        sort_offsets_vec(&mut v);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1], 2.0);
+    }
+
+    #[test]
+    fn by_offset_treats_signed_zero_as_equal_and_nan_as_total() {
+        use core::cmp::Ordering::*;
+        assert_eq!(by_offset(-0.0, 0.0), Equal);
+        assert_eq!(by_offset(1.0, 2.0), Less);
+        let mut v = [f64::NAN, 1.0, -1.0];
+        v.sort_by(|a, b| by_offset(*a, *b));
+        assert_eq!(&v[..2], &[-1.0, 1.0]);
+    }
+
+    #[test]
+    fn plate_breaks_adds_wall_ends_and_profile_changes() {
+        let rise = |a, b| Rise {
+            a,
+            b,
+            ..Default::default()
+        };
+        let rises = [rise(4.0, 6.0), rise(6.2, 30.0), rise(-3.0, 9.8)];
+        let breaks = plate_breaks(-2.0, 10.0, 8.0, &rises);
+        assert_eq!(breaks, vec![-2.0, 0.0, 4.0, 6.0, 6.2, 8.0, 10.0]);
+        assert_eq!(plate_breaks(1.0, 2.0, 8.0, &[]), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn profile_rises_handles_empty_lists() {
+        // SAFETY: a null list is always accepted.
+        assert!(unsafe { profile_rises(Profiles::default()) }.is_empty());
+        let mut items = [Rise::default(); 2];
+        let top = Profiles {
+            items: items.as_mut_ptr(),
+            n: 2,
+            capacity: 2,
+        };
+        // SAFETY: `items` outlives the slice and holds `n` rises.
+        assert_eq!(unsafe { profile_rises(top) }.len(), 2);
+    }
+
+    fn panel(rough: &[Rough], cap: usize) -> PanelFrame<'_> {
+        PanelFrame {
+            f: null_mut(),
+            strip: Strip::default(),
+            start: 0.0,
+            end: 100.0,
+            bottom: 0.0,
+            top_depth: 0.0,
+            taken: Vec::with_capacity(cap),
+            cap,
+            rough,
+        }
+    }
+
+    #[test]
+    fn occupy_rejects_near_studs_and_respects_the_cap() {
+        let mut pf = panel(&[], 2);
+        assert_eq!(pf.occupy(10.0), Ok(()));
+        assert_eq!(pf.occupy(11.0), Err(Occupied::Near));
+        assert_eq!(pf.occupy(11.5), Ok(()));
+        assert_eq!(pf.occupy(40.0), Err(Occupied::Full));
+        assert_eq!(pf.taken, vec![10.0, 11.5]);
+    }
+
+    #[test]
+    fn opening_covers_uses_padding() {
+        let r = Rough {
+            o: null_mut(),
+            a: 10.0,
+            b: 20.0,
+            lo: 10.0,
+            hi: 20.0,
+            sill: 0.0,
+            head: 0.0,
+            kings: 1,
+            jacks: 1,
+            door: false,
+        };
+        let rough = [r];
+        let pf = panel(&rough, 4);
+        assert!(pf.opening_covers(9.0, 1.5));
+        assert!(!pf.opening_covers(8.0, 1.5));
+        assert!(pf.opening_covers(15.0, 0.0));
     }
 }

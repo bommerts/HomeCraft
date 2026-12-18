@@ -2796,7 +2796,7 @@ unsafe fn edit_finish(
         material: true,
         image: finish_picture(data, draft),
         context: &raw mut context as *mut c_void,
-        on_edit: finish_action as *mut c_void,
+        on_edit: Some(finish_action),
         ..Default::default()
     };
     let mut ok: bool = inspect_settings(&raw mut ui);
@@ -4520,7 +4520,7 @@ pub unsafe extern "C" fn show_materials(user: bool) {
         app.instance,
         (215u16 as u64) as *mut u16,
         app.main,
-        manager_proc as *mut c_void,
+        manager_proc,
         &raw mut e as i64,
     ) == 1i64;
     dispose_sample(e.pane);

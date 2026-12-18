@@ -241,9 +241,9 @@ unsafe fn passages(p: *mut Json, o: *mut Json) -> Doors {
         p,
         o,
         (if (spiral as i32) != 0 {
-            (spiral_exits as *mut c_void)
+            Some(spiral_exits)
         } else {
-            null_mut::<c_void>()
+            None
         }),
         &raw mut d as *mut c_void,
     );
@@ -1210,12 +1210,7 @@ pub unsafe extern "C" fn stair_rails(p: *mut Json, o: *mut Json, out: *mut RailL
         out: out,
         ..Default::default()
     };
-    stair_layout(
-        p,
-        o,
-        stair_sides as *mut c_void,
-        &raw mut sides as *mut c_void,
-    );
+    stair_layout(p, o, Some(stair_sides), &raw mut sides as *mut c_void);
 }
 
 unsafe fn floor_there(p: *mut Json, f: *mut Faces, test: V) -> bool {
@@ -2101,7 +2096,7 @@ pub unsafe extern "C" fn create_stairwell(p: *mut Json, o: *mut Json) -> bool {
     {
         return false;
     }
-    let l: StairLayout = stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>());
+    let l: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
     if l.upper.is_null() {
         return false;
     }
@@ -2277,7 +2272,7 @@ unsafe fn align_corner(o: *mut Json, q: V) -> bool {
     let rotation: f64 = flight_angle(ahead.toward);
     setxy(o, v(0.0f64, 0.0f64));
     setnum(o, c"rotation".as_ptr().cast_mut(), 0.0f64);
-    let box_: Bounds = stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>()).box_;
+    let box_: Bounds = stair_layout(plan(), o, None, null_mut::<c_void>()).box_;
     setnum(o, c"rotation".as_ptr().cast_mut(), rotation);
     set_stair_position(
         o,
@@ -2386,9 +2381,9 @@ unsafe fn follow_landing(o: *mut Json, q: V) -> bool {
     setnum(
         o,
         c"rise".as_ptr().cast_mut(),
-        stair_layout(plan(), landing, null_mut::<c_void>(), null_mut::<c_void>()).rise,
+        stair_layout(plan(), landing, None, null_mut::<c_void>()).rise,
     );
-    let l: StairLayout = stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>());
+    let l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
     unset(o, c"rise".as_ptr().cast_mut());
     set_stair_position(o, sub(top, mul(inward, (l.treads as f64) * l.tread)));
     return true;
@@ -2519,7 +2514,7 @@ unsafe fn align_stair_walls(o: *mut Json) {
     }
     let angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
     let mut snap0: StairSnap = StairSnap {
-        layout: stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>()),
+        layout: stair_layout(plan(), o, None, null_mut::<c_void>()),
         axis: [
             rotate(v(1.0f64, 0.0f64), angle),
             rotate(v(0.0f64, -1i32 as f64), angle),
@@ -2539,12 +2534,7 @@ unsafe fn align_stair_walls(o: *mut Json) {
         ..Default::default()
     };
     snap0.center = mul(add(snap0.layout.box_.lo, snap0.layout.box_.hi), 0.5f64);
-    stair_layout(
-        plan(),
-        o,
-        align_piece as *mut c_void,
-        &raw mut snap0 as *mut c_void,
-    );
+    stair_layout(plan(), o, Some(align_piece), &raw mut snap0 as *mut c_void);
     let mut q: V = xy(o);
     {
         let mut j: i32 = 0;
@@ -2759,7 +2749,7 @@ pub unsafe extern "C" fn stair_draft(a: V, b: V, freehand: bool, down: bool) -> 
         }
     }
     if descending {
-        let l: StairLayout = stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>());
+        let l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
         set_stair_position(
             o,
             sub(
@@ -2856,7 +2846,7 @@ unsafe fn describe_stair(o: *mut Json, l: StairLayout, summary: *mut i8) {
 pub unsafe extern "C" fn stair_summary(o: *mut Json, summary: *mut i8) {
     describe_stair(
         o,
-        stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>()),
+        stair_layout(plan(), o, None, null_mut::<c_void>()),
         summary,
     );
 }
@@ -2970,8 +2960,7 @@ unsafe extern "C" fn stair_diagram(
     if ((tool == 0 && app.variant != STAIR_KIND) || tool == 6) && (app.stair_down as i32) != 0 {
         setbool(draft, c"down".as_ptr().cast_mut(), true);
     }
-    let layout: StairLayout =
-        stair_layout(sample, draft, null_mut::<c_void>(), null_mut::<c_void>());
+    let layout: StairLayout = stair_layout(sample, draft, None, null_mut::<c_void>());
     theme_fill(dc, &raw mut r, ui_palette.field);
     let state: i32 = SaveDC(dc);
     SetBkMode(dc, 1);
@@ -3198,7 +3187,7 @@ unsafe fn stair_options_for(
         fields: &raw mut f as *mut Setting,
         count: n,
         owner: owner,
-        diagram: stair_diagram as *mut c_void,
+        diagram: Some(stair_diagram),
         context: &raw mut tool as *mut c_void,
         ..Default::default()
     };
@@ -3388,7 +3377,7 @@ unsafe fn stair_defaults() {
         fields: &raw mut stair_fields as *mut Setting,
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
         context: &raw mut context as *mut c_void,
-        on_edit: edit_stair_defaults as *mut c_void,
+        on_edit: Some(edit_stair_defaults),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
@@ -3517,7 +3506,7 @@ pub unsafe extern "C" fn stair_command(cmd: i32) -> bool {
         return true;
     }
     if cmd == MAKE_WELL {
-        let layout: StairLayout = stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>());
+        let layout: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
         if layout.upper.is_null() || (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0 {
             notice(wide_ptr!("Choose stairs that rise toward an upper floor."));
             return true;
@@ -3715,7 +3704,7 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
     if find_id(get(plan(), c"stairs".as_ptr().cast_mut()), id(o)) != o {
         return false;
     }
-    let mut l: StairLayout = stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>());
+    let mut l: StairLayout = stair_layout(plan(), o, None, null_mut::<c_void>());
     let ramp: bool = is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut());
     let platform: bool = is(
         o,
@@ -4966,8 +4955,7 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             reverse_stair(plan(), t);
         }
         if (lock_top as i32) != 0 && !moved {
-            let mut after: StairLayout =
-                stair_layout(plan(), t, null_mut::<c_void>(), null_mut::<c_void>());
+            let mut after: StairLayout = stair_layout(plan(), t, None, null_mut::<c_void>());
             let delta: V = mul(
                 sub(add(l.top[0], l.top[1]), add(after.top[0], after.top[1])),
                 0.5f64,

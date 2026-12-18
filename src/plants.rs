@@ -1535,7 +1535,7 @@ unsafe fn choose_plant(cmd: i32) {
         app.instance,
         (216u16 as u64) as *mut u16,
         app.main,
-        plant_chooser as *mut c_void,
+        plant_chooser,
         &raw mut d as i64,
     );
     preview_dispose(&raw mut d.preview);
@@ -1926,7 +1926,7 @@ unsafe fn grow_dialog() {
         app.instance,
         (217u16 as u64) as *mut u16,
         app.main,
-        grow_proc as *mut c_void,
+        grow_proc,
         &raw mut g as i64,
     ) != 1i64
     {
@@ -2206,7 +2206,7 @@ unsafe fn plant_info(owner: *mut c_void, o: *mut Json, sp: *mut Json, editable: 
         ui.title = wide_ptr!("Plant Information");
         ui.fields = (&raw mut fields as *mut Setting).offset(start as isize);
         ui.count = n - start;
-        ui.diagram = plant_card as *mut c_void;
+        ui.diagram = Some(plant_card);
         ui.context = o as *mut c_void;
     }
     if (inspect_settings(&raw mut ui) as i32) != 0 && (editable as i32) != 0 {

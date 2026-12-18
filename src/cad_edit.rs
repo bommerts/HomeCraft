@@ -2043,7 +2043,7 @@ unsafe fn make_offset() {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
         context: &raw mut state as *mut c_void,
-        on_edit: offset_changed as *mut c_void,
+        on_edit: Some(offset_changed),
         ..Default::default()
     };
     state.ui = &raw mut ui;

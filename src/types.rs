@@ -955,7 +955,7 @@ pub struct App {
     pub cad_points: *mut Json,
     pub arc_track: *mut Json,
     pub sketch_closed: bool,
-    pub sketch_done: *mut c_void,
+    pub sketch_done: Option<SketchDone>,
     pub bending: bool,
     pub bend_a: V,
     pub bend_b: V,
@@ -1070,22 +1070,48 @@ pub unsafe extern "C" fn select_one(o: *mut Json) {
     app.others_count = 0;
 }
 
+fn selection_size(primary: *mut Json, count: i32, capacity: usize) -> usize {
+    if primary.is_null() {
+        0
+    } else {
+        1 + usize::try_from(count).unwrap_or(0).min(capacity)
+    }
+}
+
+fn selection_item(primary: *mut Json, others: &[*mut Json], count: i32, index: i32) -> *mut Json {
+    let Ok(i) = usize::try_from(index) else {
+        return null_mut();
+    };
+    if i >= selection_size(primary, count, others.len()) {
+        null_mut()
+    } else if i == 0 {
+        primary
+    } else {
+        others[i - 1]
+    }
+}
+
 #[inline]
 pub unsafe extern "C" fn selection_count() -> i32 {
-    return if !app.sel.is_null() {
-        (app.others_count + 1)
-    } else {
-        0
-    };
+    selection_size(app.sel, app.others_count, app.others.len()) as i32
 }
 
 #[inline]
 pub unsafe extern "C" fn selected_at(i: i32) -> *mut Json {
-    return if i != 0 {
-        app.others[(i - 1) as usize]
-    } else {
-        app.sel
-    };
+    selection_item(app.sel, &app.others, app.others_count, i)
+}
+
+#[cfg(test)]
+#[test]
+fn selection_never_returns_a_stale_slot() {
+    let primary = std::ptr::dangling_mut::<Json>();
+    let others = [primary, primary];
+    assert_eq!(selection_size(primary, i32::MAX, others.len()), 3);
+    assert_eq!(selection_item(primary, &others, 1, 1), primary);
+    for i in [i32::MIN, -1, 2, i32::MAX] {
+        assert!(selection_item(primary, &others, 1, i).is_null());
+    }
+    assert!(selection_item(null_mut(), &others, 2, 1).is_null());
 }
 
 pub const GRIP_MOVE: i32 = 3;
@@ -1130,7 +1156,13 @@ pub struct Transform {
     pub angle: f64,
     pub reflect: bool,
 }
-pub type WallPreview = *mut c_void;
+pub type SketchDone = unsafe extern "C" fn(*mut Json);
+pub type InspectChange = unsafe extern "C" fn(*mut c_void, *mut Json, *mut c_void);
+pub type InspectDiagram = unsafe extern "C" fn(*mut c_void, tagRECT, *mut Json, *mut c_void);
+pub type DialogProc = unsafe extern "C" fn(*mut c_void, u32, u64, i64) -> i64;
+pub type RecordWriter =
+    unsafe extern "C" fn(*mut c_void, *mut tagHANDLETABLE, *mut tagENHMETARECORD, i32, i64) -> i32;
+pub type WallPreview = unsafe extern "C" fn(*mut c_void, *mut Json, V, V, bool);
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct EditAction {
@@ -1203,9 +1235,9 @@ pub struct Inspector {
     pub mixed: *mut Json,
     pub material: bool,
     pub image: *mut Json,
-    pub diagram: *mut c_void,
+    pub diagram: Option<InspectDiagram>,
     pub context: *mut c_void,
-    pub on_edit: *mut c_void,
+    pub on_edit: Option<InspectChange>,
     pub validation_error: *mut u16,
     pub preview_fields: *mut Json,
     pub help: *mut u16,
@@ -1258,8 +1290,11 @@ pub struct PrintArea {
     pub offset_x: i32,
     pub offset_y: i32,
 }
-pub type PreparePrint = *mut c_void;
-pub type PrintPage = *mut c_void;
+/// Space required by plan_argument and file_buffer, including the terminator.
+pub const DRAWING_PATH_UNITS: usize = 32_768;
+
+pub type PreparePrint = unsafe extern "C" fn(*mut PrintArea, *mut c_void) -> i32;
+pub type PrintPage = unsafe extern "C" fn(*mut c_void, i32, *mut c_void) -> bool;
 pub const GROW_X: i32 = 1;
 pub const GROW_Y: i32 = 2;
 pub const MOVE_X: i32 = 4;
@@ -1318,7 +1353,7 @@ pub struct SpecPreview {
     pub room: RoomSection,
 }
 pub const MAX_TEXTURE_FIELDS: i32 = 24;
-pub type FilterRows = *mut c_void;
+pub type FilterRows = unsafe extern "C" fn(*mut Json, *mut u16);
 pub const TOOL_MATCH_LIMIT: i32 = 14;
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -1910,7 +1945,7 @@ pub struct FeatureMesh {
     pub hash: u32,
     pub limited: bool,
 }
-pub type EdgeFn = *mut c_void;
+pub type EdgeFn = unsafe extern "C" fn(*mut c_void, V3, V3);
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct EdgeSketch {
@@ -1918,7 +1953,7 @@ pub struct EdgeSketch {
     pub amplitude: f64,
     pub frequency: f64,
     pub seed: u32,
-    pub draw: *mut c_void,
+    pub draw: Option<EdgeFn>,
     pub context: *mut c_void,
 }
 #[repr(C)]
@@ -2003,31 +2038,58 @@ pub unsafe extern "C" fn here(o: *mut Json) -> bool {
     return is(o, c"levelId".as_ptr().cast_mut(), level_id());
 }
 
+#[derive(Clone, Copy)]
+struct ViewTransform {
+    center: V,
+    zoom: f64,
+    origin: V,
+}
+
+impl ViewTransform {
+    // Copy these values on the interface thread before doing coordinate math.
+    unsafe fn current() -> Self {
+        Self {
+            center: app.center,
+            zoom: app.zoom,
+            origin: v(f64::from(app.width) * 0.5, f64::from(app.height) * 0.5),
+        }
+    }
+
+    fn screen(self, point: V) -> V {
+        add(mul(sub(point, self.center), self.zoom), self.origin)
+    }
+
+    fn world(self, point: V) -> V {
+        add(mul(sub(point, self.origin), 1.0 / self.zoom), self.center)
+    }
+}
+
 #[inline]
 pub unsafe extern "C" fn screen(q: V) -> V {
-    return add(
-        mul(sub(q, app.center), app.zoom),
-        v((app.width as f64) * 0.5f64, (app.height as f64) * 0.5f64),
-    );
+    ViewTransform::current().screen(q)
 }
 
 #[inline]
 pub unsafe extern "C" fn world(q: V) -> V {
-    return add(
-        mul(
-            sub(
-                q,
-                v((app.width as f64) * 0.5f64, (app.height as f64) * 0.5f64),
-            ),
-            1.0f64 / app.zoom,
-        ),
-        app.center,
-    );
+    ViewTransform::current().world(q)
+}
+
+#[test]
+fn off_center_view_round_trips_at_fractional_zoom() {
+    let view = ViewTransform {
+        center: v(73.0, -92.25),
+        zoom: 0.625,
+        origin: v(640.5, 399.5),
+    };
+    let p = v(-10.0, 9.75);
+    assert_eq!(dist(view.screen(view.center), view.origin), 0.0);
+    assert!(dist(view.world(view.screen(p)), p) < 1e-10);
 }
 
 #[inline]
-pub unsafe extern "C" fn keydown(key: i32) -> bool {
-    return ((GetKeyState(key) as i32) & 32768) != 0;
+pub extern "C" fn keydown(key: i32) -> bool {
+    // GetKeyState accepts a virtual key code, with no pointer arguments.
+    unsafe { GetKeyState(key) < 0 }
 }
 
 #[inline]
@@ -2092,7 +2154,7 @@ pub struct ChiefReport {
     pub build: [u16; 64],
     pub error: *mut u16,
 }
-pub type PixelRows = *mut c_void;
+pub type PixelRows = unsafe extern "C" fn(*mut c_void, i32, i32) -> *mut u8;
 #[inline]
 pub extern "C" fn image_strip(w: i32, h: i32) -> i32 {
     if w <= 0 || h <= 0 {
@@ -2233,10 +2295,7 @@ impl PlanRef<'_> {
 
 #[inline]
 pub unsafe fn xy(j: *mut Json) -> V {
-    v(
-        num(j, c"x".as_ptr().cast_mut()),
-        num(j, c"y".as_ptr().cast_mut()),
-    )
+    PlanRef::from_raw(j).xy()
 }
 #[inline]
 pub unsafe fn pt(j: *mut Json, key: *mut i8) -> V {
@@ -2291,16 +2350,12 @@ pub fn rotate(a: V, r: f64) -> V {
 
 #[inline]
 pub unsafe extern "C" fn vec(w: *mut Json) -> V {
-    let w = PlanRef::from_raw(w);
-
-    return sub(w.point(c"b"), w.point(c"a"));
+    PlanRef::from_raw(w).direction()
 }
 
 #[inline]
 pub unsafe extern "C" fn along(w: *mut Json, s: f64) -> V {
-    let w = PlanRef::from_raw(w);
-
-    return add(w.point(c"a"), mul(unit(w.direction()), s));
+    PlanRef::from_raw(w).along(s)
 }
 
 #[inline]
@@ -2370,8 +2425,8 @@ pub const WALL_LOWER: i32 = 1;
 pub const WALL_CAP: i32 = 2;
 pub const WALL_FOOTING: i32 = 3;
 pub type WallSection = i32;
-pub type LayerMeasure = *mut c_void;
-pub type StripVisitor = *mut c_void;
+pub type LayerMeasure = unsafe extern "C" fn(*mut c_void, *mut Json, i32, f64);
+pub type StripVisitor = unsafe extern "C" fn(*mut c_void, *mut V, *mut Json, bool);
 pub const FEET: i32 = 0;
 pub const INCHES: i32 = 1;
 pub const MM: i32 = 2;
@@ -2463,7 +2518,7 @@ pub struct RoofFace {
     pub edge: i32,
     pub stage: i32,
 }
-pub type RoofSweep = *mut c_void;
+pub type RoofSweep = unsafe extern "C" fn(*mut c_void, RoofFace, *mut V, i32) -> bool;
 pub const EDGE_EAVE: i32 = 0;
 pub const EDGE_RAKE: i32 = 1;
 pub const EDGE_TOP: i32 = 2;
@@ -2780,29 +2835,33 @@ pub struct Scene {
     pub molding: i32,
     pub xray: bool,
     pub cut_only: Triangle,
-    pub part: *mut c_void,
+    pub part: Option<unsafe extern "C" fn(*mut c_void, *mut Json, *mut Json, *mut i8)>,
     pub top_level: *mut Json,
     pub neighbor_walls: *mut Json,
 }
 #[inline]
 pub unsafe extern "C" fn scene_part(s: *mut Scene, owner: *mut Json, layer: *mut i8) {
-    if !(*s).part.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Json, *mut Json, *mut i8)>(
-            (*s).part,
-        )((*s).user, (*s).level, owner, layer);
+    if let Some(part) = (*s).part {
+        part((*s).user, (*s).level, owner, layer);
     }
 }
 
+// Mulberry32 uses arithmetic modulo 2^32 in every build profile.
 #[inline]
-pub unsafe extern "C" fn mulberry_next(state: *mut u32) -> f64 {
-    let mut x: u32 = {
-        let place = state;
-        *place = (*place) + 1831565813u32;
-        *place
-    };
-    x = (x ^ (x >> 15)) * (x | 1u32);
-    x ^= x + (x ^ (x >> 7)) * (x | 61u32);
-    return ((x ^ (x >> 14)) as f64) / 4294967296.0f64;
+pub fn mulberry_next(state: &mut u32) -> f64 {
+    *state = state.wrapping_add(0x6d2b79f5);
+    let mut x = *state;
+    x = (x ^ (x >> 15)).wrapping_mul(x | 1);
+    x ^= x.wrapping_add((x ^ (x >> 7)).wrapping_mul(x | 61));
+    f64::from(x ^ (x >> 14)) / 4294967296.0
+}
+
+#[test]
+fn seeded_patterns_wrap_consistently() {
+    let mut seed = 0u32;
+    for expected in [1144304738u32, 1416247, 958946056, 627933444] {
+        assert_eq!(mulberry_next(&mut seed) * 4294967296.0, f64::from(expected));
+    }
 }
 
 pub const FRAME_WALL: i32 = 1;
@@ -2876,7 +2935,7 @@ pub struct HouseFrame {
     pub areas: [HouseFramePart0; 256],
     pub limited: bool,
 }
-pub type FrameEdge = *mut c_void;
+pub type FrameEdge = unsafe extern "C" fn(*mut c_void, V, V);
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct Rise {
@@ -2904,7 +2963,7 @@ pub struct RoomMeasure {
     pub crown: f64,
     pub peak: f64,
 }
-pub type VentBuilder = *mut c_void;
+pub type VentBuilder = unsafe extern "C" fn(*mut c_void, V, V, V, f64, f64);
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct WallFinishSpan {
@@ -2935,7 +2994,7 @@ pub struct Tread {
     pub last_step: bool,
     pub last: bool,
 }
-pub type TreadVisitor = *mut c_void;
+pub type TreadVisitor = unsafe extern "C" fn(*mut c_void, *mut Tread);
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct StairLayout {
@@ -2993,9 +3052,9 @@ pub struct TerrainField {
     pub bands: *mut c_void,
     pub band_samples: i32,
 }
-pub type GroundTriangle = *mut c_void;
-pub type Contour = *mut c_void;
-pub type ContourPath = *mut c_void;
+pub type GroundTriangle = unsafe extern "C" fn(*mut c_void, V, V, V);
+pub type Contour = unsafe extern "C" fn(*mut c_void, V, V, f64, bool);
+pub type ContourPath = unsafe extern "C" fn(*mut c_void, *mut V, i32, f64, bool);
 pub const IMPORT_PATH: i32 = 0;
 pub const IMPORT_CIRCLE: i32 = 1;
 pub const IMPORT_ARC: i32 = 2;
@@ -3025,7 +3084,7 @@ pub struct ImportElement {
     pub spacing: f64,
     pub height: f64,
 }
-pub type ImportVisitor = *mut c_void;
+pub type ImportVisitor = unsafe extern "C" fn(*mut c_void, *mut ImportElement) -> bool;
 pub const IMPORT_DRAW_LIMIT: i32 = 40000;
 pub const IMPORT_SNAP_LIMIT: i32 = 20000;
 pub const IMPORT_LAYER_LIMIT: i32 = 4096;
@@ -3753,8 +3812,8 @@ extern "C" {
     pub fn native_print(
         a0: *mut c_void,
         a1: *mut u16,
-        a2: *mut c_void,
-        a3: *mut c_void,
+        a2: PreparePrint,
+        a3: PrintPage,
         a4: *mut c_void,
     ) -> bool;
     pub fn native_file(a0: *mut u16, a1: bool, a2: *mut u16, a3: *mut u16) -> bool;

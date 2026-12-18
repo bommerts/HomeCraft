@@ -1273,7 +1273,7 @@ pub unsafe extern "C" fn light_device_defaults(owner: *mut c_void, device: *mut 
         count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
         owner: owner,
         context: &raw mut edit as *mut c_void,
-        on_edit: source_changed as *mut c_void,
+        on_edit: Some(source_changed),
         ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
@@ -1501,7 +1501,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
         count: ((size_of::<[Setting; 17]>() / size_of::<Setting>()) as i32),
         owner: owner,
         context: &raw mut edit as *mut c_void,
-        on_edit: source_changed as *mut c_void,
+        on_edit: Some(source_changed),
         ..Default::default()
     };
     if !inspect_settings(&raw mut ui) {
@@ -1949,7 +1949,7 @@ unsafe fn edit_sources(h: *mut c_void, o: *mut Json) -> *mut Json {
         app.instance,
         (229u16 as u64) as *mut u16,
         h,
-        source_dialog as *mut c_void,
+        source_dialog,
         &raw mut d as i64,
     ) == 1i64
         && (d.modified as i32) != 0;
@@ -2232,7 +2232,7 @@ pub unsafe extern "C" fn append_light_fields(
     );
     (*ui).count += ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32);
     (*ui).context = panel as *mut c_void;
-    (*ui).on_edit = light_panel_change as *mut c_void;
+    (*ui).on_edit = Some(light_panel_change);
 }
 
 unsafe fn inspect_light(owner: *mut c_void, o: *mut Json) -> bool {
@@ -2413,7 +2413,7 @@ unsafe fn set_from_selection() {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
-        on_edit: selection_set_fields as *mut c_void,
+        on_edit: Some(selection_set_fields),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
@@ -2572,7 +2572,7 @@ unsafe fn brightness_dialog(h: *mut c_void, value: *mut f64, on: *mut bool, fixt
         app.instance,
         (237u16 as u64) as *mut u16,
         if !h.is_null() { h } else { app.main },
-        brightness_proc as *mut c_void,
+        brightness_proc,
         &raw mut b as i64,
     ) != 1i64
     {
@@ -4136,7 +4136,7 @@ unsafe fn adjust() {
         app.instance,
         (214u16 as u64) as *mut u16,
         app.main,
-        adjust_dialog as *mut c_void,
+        adjust_dialog,
         &raw mut e as i64,
     );
     finish_lights(&raw mut e, result == 1i64);

@@ -1,5 +1,5 @@
 use crate::*;
-fn parse_color(hex: &[u8], short: bool) -> Option<u32> {
+pub(crate) fn parse_color(hex: &[u8], short: bool) -> Option<u32> {
     let digits = hex.strip_prefix(b"#")?;
     let abbreviated = match digits.len() {
         6 => false,
@@ -105,6 +105,10 @@ pub(crate) fn footprint_points(p: V, angle: f64, w: f64, d: f64) -> [V; 4] {
     ]
 }
 
+/// Writes the four corners of a rotated rectangle.
+///
+/// # Safety
+/// `corners` must point to four writable, suitably aligned points.
 #[no_mangle]
 pub unsafe extern "C" fn footprint(p: V, angle: f64, w: f64, d: f64, corners: *mut V) {
     // SAFETY: the caller provides four writable corners.
@@ -224,49 +228,148 @@ fn xyz(p: V, h: f64) -> V3 {
     };
 }
 
+/// Emits one triangle through the scene's triangle sink.
+///
+/// # Safety
+/// `s` must point to a live scene whose `user` context belongs to its
+/// `triangle` sink. The sink and context are copied out first, so no Rust
+/// reference to the scene is alive while the callback runs, even if the
+/// callback reaches the scene through `user`.
 unsafe fn tri(s: *mut Scene, a: V3, b: V3, c: V3, rgb: u32) {
-    (*s).triangle.emit((*s).user, a, b, c, rgb);
+    // SAFETY: the caller guarantees `s` is live; both fields are `Copy`.
+    let (sink, user) = unsafe { ((*s).triangle, (*s).user) };
+    // SAFETY: `user` is the context registered with this sink.
+    unsafe { sink.emit(user, a, b, c, rgb) };
 }
 
+/// The two triangles that make up quad `a b c d`, in emit order.
+fn quad_triangles(a: V3, b: V3, c: V3, d: V3) -> [[V3; 3]; 2] {
+    [[a, b, c], [c, d, a]]
+}
+
+/// # Safety
+/// Same contract as [`tri`].
 unsafe fn quad(s: *mut Scene, a: V3, b: V3, c: V3, d: V3, rgb: u32) {
-    tri(s, a, b, c, rgb);
-    tri(s, c, d, a, rgb);
+    for [x, y, z] in quad_triangles(a, b, c, d) {
+        // SAFETY: forwarded from the caller.
+        unsafe { tri(s, x, y, z, rgb) };
+    }
 }
 
-unsafe fn block(s: *mut Scene, p: *mut V, low: f64, high: f64, rgb: u32, side: u32) {
+/// One face of a four-sided prism. `side` marks the face that takes the
+/// side color (the edge from corner 2 to corner 3).
+#[derive(Clone, Copy)]
+struct PrismFace {
+    corners: [V3; 4],
+    side: bool,
+}
+
+/// Faces of a prism over `corners`, from `low` up to a per-corner top
+/// height, in emit order: the four walls, then the top, then the bottom.
+fn prism_faces(corners: [V; 4], low: f64, high: [f64; 4]) -> [PrismFace; 6] {
+    let bottom = corners.map(|p| xyz(p, low));
+    let top: [V3; 4] = std::array::from_fn(|i| xyz(corners[i], high[i]));
+    let wall = |i: usize| {
+        let j = (i + 1) % 4;
+        PrismFace {
+            corners: [bottom[i], bottom[j], top[j], top[i]],
+            side: i == 2,
+        }
+    };
+    [
+        wall(0),
+        wall(1),
+        wall(2),
+        wall(3),
+        PrismFace {
+            corners: top,
+            side: false,
+        },
+        PrismFace {
+            corners: [bottom[3], bottom[2], bottom[1], bottom[0]],
+            side: false,
+        },
+    ]
+}
+
+/// Emits a closed prism and counts it as one solid for section cuts.
+///
+/// # Safety
+/// Same contract as [`tri`].
+unsafe fn prism(s: *mut Scene, corners: [V; 4], low: f64, high: [f64; 4], rgb: u32, side: u32) {
+    // SAFETY: the caller guarantees `s` is live. No reference outlives this
+    // statement, so later callbacks may touch the scene.
+    unsafe {
+        if (*s).section_solid {
+            (*s).cut_index += 1;
+        }
+    }
+    for face in prism_faces(corners, low, high) {
+        let [a, b, c, d] = face.corners;
+        // SAFETY: forwarded from the caller.
+        unsafe { quad(s, a, b, c, d, if face.side { side } else { rgb }) };
+    }
+}
+
+/// Emits a box with four corners from `low` to `high`. The corners are
+/// taken by value so callbacks can never observe a borrowed buffer.
+///
+/// # Safety
+/// Same contract as [`tri`].
+unsafe fn block(s: *mut Scene, corners: [V; 4], low: f64, high: f64, rgb: u32, side: u32) {
     if high <= low {
         return;
     }
-    // SAFETY: every block has four corners. Take a copy before invoking any callbacks.
-    let corners = unsafe { p.cast::<[V; 4]>().read() };
-    if (*s).section_solid {
-        (*s).cut_index += 1;
-    }
-    let bottom = corners.map(|p| xyz(p, low));
-    let top = corners.map(|p| xyz(p, high));
-    for i in 0..4 {
-        let j = (i + 1) % 4;
-        quad(
-            s,
-            bottom[i],
-            bottom[j],
-            top[j],
-            top[i],
-            if i == 2 { side } else { rgb },
-        );
-    }
-    quad(s, top[0], top[1], top[2], top[3], rgb);
-    quad(s, bottom[3], bottom[2], bottom[1], bottom[0], rgb);
+    // SAFETY: forwarded from the caller.
+    unsafe { prism(s, corners, low, [high; 4], rgb, side) };
 }
 
-unsafe fn beam(s: *mut Scene, a: V, b: V, w: f64, lo: f64, hi: f64, rgb: u32) {
-    let mut q = footprint_points(
+/// Footprint of a beam of width `w` from `a` to `b`.
+fn beam_points(a: V, b: V, w: f64) -> [V; 4] {
+    footprint_points(
         mul(add(a, b), 0.5),
         atan2(b.y - a.y, b.x - a.x),
         dist(a, b),
         w,
-    );
-    block(s, q.as_mut_ptr(), lo, hi, rgb, rgb);
+    )
+}
+
+/// # Safety
+/// Same contract as [`tri`].
+unsafe fn beam(s: *mut Scene, a: V, b: V, w: f64, lo: f64, hi: f64, rgb: u32) {
+    // SAFETY: forwarded from the caller.
+    unsafe { block(s, beam_points(a, b, w), lo, hi, rgb, rgb) };
+}
+
+/// Views `n` caller-owned points as a slice. Counts below one give an
+/// empty slice and never touch `q`.
+///
+/// # Safety
+/// When `n > 0`, `q` must point to `n` initialized, aligned points that
+/// nothing writes for the lifetime `'a`.
+unsafe fn points<'a>(q: *const V, n: i32) -> &'a [V] {
+    match usize::try_from(n) {
+        Ok(len) if len > 0 => {
+            // SAFETY: the caller guarantees `len` readable points at `q`.
+            unsafe { std::slice::from_raw_parts(q, len) }
+        }
+        _ => &[],
+    }
+}
+
+/// The first `n` points of a fixed buffer, clamped to the buffer, so a bad
+/// count from a clipping helper can never read past the end.
+fn ring_prefix(q: &[V], n: i32) -> &[V] {
+    &q[..usize::try_from(n).unwrap_or(0).min(q.len())]
+}
+
+/// Reads the four corners behind an ABI pointer into an owned copy.
+///
+/// # Safety
+/// `q` must point to four initialized, aligned points.
+unsafe fn corners4(q: *const V) -> [V; 4] {
+    // SAFETY: guaranteed by the caller.
+    unsafe { q.cast::<[V; 4]>().read() }
 }
 
 #[no_mangle]
@@ -307,134 +410,95 @@ unsafe fn under_material(s: *mut Scene, roof: *mut Json, fallback: u32) -> u32 {
 
 /* Ear clipping also handles L-shaped room floors and manual roof outlines. */
 
-unsafe fn slab(s: *mut Scene, q: *mut V, n: i32, top: f64, depth: f64, roof: *mut Json, rgb: u32) {
-    if n < 3 || n > 8192 {
+/// Ear-clips a simple polygon and returns vertex index triples in emit
+/// order. Clockwise rings are walked in reverse. Near-flat ears are
+/// dropped without a triangle, and clipping stops when no ear is left.
+fn ear_triangles(q: &[V]) -> Vec<[usize; 3]> {
+    let n = q.len();
+    let mut area: f64 = 0.0;
+    for i in 0..n {
+        area += cross(q[i], q[(i + 1) % n]);
+    }
+    let mut idx: Vec<usize> = if area >= 0.0 {
+        (0..n).collect()
+    } else {
+        (0..n).rev().collect()
+    };
+    let mut out = Vec::with_capacity(n.saturating_sub(2));
+    while idx.len() >= 3 {
+        let m = idx.len();
+        let mut clipped = None;
+        for i in 0..m {
+            let (x, y, z) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (u, v0, w) = (q[x], q[y], q[z]);
+            let turn = cross(sub(v0, u), sub(w, u));
+            if turn < -1e-07 {
+                continue;
+            }
+            if turn > 1e-07 {
+                let blocked = idx.iter().any(|&t| {
+                    let p = q[t];
+                    t != x
+                        && t != y
+                        && t != z
+                        && cross(sub(v0, u), sub(p, u)) > 0.0
+                        && cross(sub(w, v0), sub(p, v0)) > 0.0
+                        && cross(sub(u, w), sub(p, w)) > 0.0
+                });
+                if blocked {
+                    continue;
+                }
+                out.push([x, y, z]);
+            }
+            clipped = Some(i);
+            break;
+        }
+        match clipped {
+            Some(i) => {
+                idx.remove(i);
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// Emits a slab with side walls, a top and an underside.
+///
+/// # Safety
+/// Same contract as [`tri`]; `roof` must be null or a live roof plane.
+unsafe fn slab(s: *mut Scene, q: &[V], top: f64, depth: f64, roof: *mut Json, rgb: u32) {
+    let n = q.len();
+    if !(3..=8192).contains(&n) {
         return;
     }
     if (*s).section_solid {
         (*s).cut_index += 1;
     }
     let under: u32 = under_material(s, roof, rgb);
-    let a: *mut V3 = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V3>())) as *mut V3);
-    let idx: *mut i32 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>())) as *mut i32);
-    let mut area: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*a.offset(i as isize)) = xyz(
-                    *q.offset(i as isize),
-                    if !roof.is_null() {
-                        roof_z(roof, *q.offset(i as isize))
-                    } else {
-                        top
-                    },
-                );
-                area += cross(*q.offset(i as isize), *q.offset(((i + 1) % n) as isize));
-            }
-            i += 1;
-        }
+    let mut a: Vec<V3> = Vec::with_capacity(n);
+    for &p in q {
+        a.push(xyz(
+            p,
+            if !roof.is_null() {
+                roof_z(roof, p)
+            } else {
+                top
+            },
+        ));
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*idx.offset(i as isize)) = if area >= 0.0f64 { i } else { (n - 1 - i) };
-                let j: i32 = (i + 1) % n;
-                let mut b: V3 = *a.offset(i as isize);
-                let mut c: V3 = *a.offset(j as isize);
-                b.y -= depth;
-                c.y -= depth;
-                quad(s, *a.offset(i as isize), b, c, *a.offset(j as isize), rgb);
-            }
-            i += 1;
-        }
+    let lowered = |p: V3| V3 {
+        y: p.y - depth,
+        ..p
+    };
+    for i in 0..n {
+        let j = (i + 1) % n;
+        quad(s, a[i], lowered(a[i]), lowered(a[j]), a[j], rgb);
     }
-    let mut m: i32 = n;
-    'cycle3: while m >= 3 {
-        let mut i: i32 = 0;
-        let old_count: i32 = m;
-        {
-            i = 0;
-            'cycle4: while i < m {
-                {
-                    let x: i32 = *idx.offset((((i + m) - 1) % m) as isize);
-                    let y: i32 = *idx.offset(i as isize);
-                    let z: i32 = *idx.offset(((i + 1) % m) as isize);
-                    let u: V = *q.offset(x as isize);
-                    let v0: V = *q.offset(y as isize);
-                    let w: V = *q.offset(z as isize);
-                    let turn: f64 = cross(sub(v0, u), sub(w, u));
-                    if turn < (-1e-07f64) {
-                        {
-                            i += 1;
-                            continue 'cycle4;
-                        }
-                    }
-                    let mut blocked: bool = false;
-                    if turn > 1e-07f64 {
-                        {
-                            let mut j: i32 = 0;
-                            'cycle5: while j < m {
-                                {
-                                    let t: i32 = *idx.offset(j as isize);
-                                    if t == x || t == y || t == z {
-                                        {
-                                            j += 1;
-                                            continue 'cycle5;
-                                        }
-                                    }
-                                    let p: V = *q.offset(t as isize);
-                                    if cross(sub(v0, u), sub(p, u)) > 0.0f64
-                                        && cross(sub(w, v0), sub(p, v0)) > 0.0f64
-                                        && cross(sub(u, w), sub(p, w)) > 0.0f64
-                                    {
-                                        blocked = true;
-                                        break 'cycle5;
-                                    }
-                                }
-                                j += 1;
-                            }
-                        }
-                        if blocked {
-                            {
-                                i += 1;
-                                continue 'cycle4;
-                            }
-                        }
-                        tri(
-                            s,
-                            *a.offset(x as isize),
-                            *a.offset(y as isize),
-                            *a.offset(z as isize),
-                            rgb,
-                        );
-                        let mut b: V3 = *a.offset(x as isize);
-                        let mut c: V3 = *a.offset(y as isize);
-                        let mut d: V3 = *a.offset(z as isize);
-                        b.y -= depth;
-                        c.y -= depth;
-                        d.y -= depth;
-                        tri(s, d, c, b, under);
-                    }
-                    m -= 1;
-                    memmove(
-                        idx.offset(i as isize) as *mut c_void,
-                        idx.offset(i as isize).offset(1isize) as *mut c_void,
-                        (((m - i) as usize) * size_of::<i32>()),
-                    );
-                    break 'cycle4;
-                }
-                i += 1;
-            }
-        }
-        if old_count == m {
-            break 'cycle3;
-        }
+    for [x, y, z] in ear_triangles(q) {
+        tri(s, a[x], a[y], a[z], rgb);
+        tri(s, lowered(a[z]), lowered(a[y]), lowered(a[x]), under);
     }
-    free(a as *mut c_void);
-    free(idx as *mut c_void);
 }
 
 /* Each model is a local signed 16-bit XYZ vertex array, followed by
@@ -521,17 +585,15 @@ pub unsafe extern "C" fn catalog_mesh(s: *mut Scene, o: *mut Json, w: *mut Json,
         || (6u32 as usize) * (n as usize) + (8u32 as usize) * (nt as usize) > bytes - offset)
     {
         if w.is_null() && def.is_null() {
-            let mut q: [V; 4] = [V::default(); 4];
-            footprint(
+            let q = footprint_points(
                 xy(o),
                 num(o, c"rotation".as_ptr().cast_mut()),
                 num(o, c"width".as_ptr().cast_mut()),
                 num(o, c"depth".as_ptr().cast_mut()),
-                &raw mut q as *mut V,
             );
             block(
                 s,
-                &raw mut q as *mut V,
+                q,
                 base,
                 base + num(o, c"height".as_ptr().cast_mut()),
                 12168337u32,
@@ -690,15 +752,20 @@ fn catalog_face(face: &[i16], vertices: &[V3], reverse: bool) -> Option<([V3; 3]
     ))
 }
 
-unsafe extern "C" fn by_offset(a: *mut c_void, b: *mut c_void) -> i32 {
-    let diff: f64 = num(*(a as *mut *mut Json), c"offset".as_ptr().cast_mut())
-        - num(*(b as *mut *mut Json), c"offset".as_ptr().cast_mut());
-    return (((diff > 0.0f64) as i32) - ((diff < 0.0f64) as i32));
+/// Sorts `(key, item)` pairs by key. `total_cmp` keeps the order total even
+/// for NaN keys, so the sort can never panic; equal keys keep input order.
+fn sort_by_key_f64<T: Copy>(items: &mut [(f64, T)]) {
+    items.sort_by(|a, b| a.0.total_cmp(&b.0));
 }
 
+/// Emits a wall piece whose top slopes from `high0` at corners 0 and 3 to
+/// `high1` at corners 1 and 2.
+///
+/// # Safety
+/// Same contract as [`tri`].
 unsafe fn wall_wedge(
     s: *mut Scene,
-    q: *mut V,
+    q: [V; 4],
     low: f64,
     mut high0: f64,
     mut high1: f64,
@@ -711,43 +778,7 @@ unsafe fn wall_wedge(
         block(s, q, low, high0, left, right);
         return;
     }
-    let mut high: [f64; 4] = [high0, high1, high1, high0];
-    if (*s).section_solid {
-        (*s).cut_index += 1;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let j: i32 = (i + 1) % 4;
-                quad(
-                    s,
-                    xyz(*q.offset(i as isize), low),
-                    xyz(*q.offset(j as isize), low),
-                    xyz(*q.offset(j as isize), high[j as usize]),
-                    xyz(*q.offset(i as isize), high[i as usize]),
-                    if i == 2 { right } else { left },
-                );
-            }
-            i += 1;
-        }
-    }
-    quad(
-        s,
-        xyz(*q.offset(0isize), high0),
-        xyz(*q.offset(1isize), high1),
-        xyz(*q.offset(2isize), high1),
-        xyz(*q.offset(3isize), high0),
-        left,
-    );
-    quad(
-        s,
-        xyz(*q.offset(3isize), low),
-        xyz(*q.offset(2isize), low),
-        xyz(*q.offset(1isize), low),
-        xyz(*q.offset(0isize), low),
-        left,
-    );
+    prism(s, q, low, [high0, high1, high1, high0], left, right);
 }
 
 #[repr(C)]
@@ -823,7 +854,7 @@ unsafe fn wall_piece(
             );
             wall_wedge(
                 s,
-                &raw mut p as *mut V,
+                p,
                 bottom,
                 fmin(h0, top),
                 fmin(h1, top),
@@ -841,14 +872,7 @@ unsafe fn wall_piece(
                     &raw mut p as *mut V,
                 );
                 let cap0: u32 = finish(s, w, c"cap".as_ptr().cast_mut(), 13551023u32);
-                block(
-                    s,
-                    &raw mut p as *mut V,
-                    top,
-                    fmin(top + 1.5f64, fmin(h0, h1)),
-                    cap0,
-                    cap0,
-                );
+                block(s, p, top, fmin(top + 1.5f64, fmin(h0, h1)), cap0, cap0);
             }
             upper = top;
         }
@@ -863,7 +887,9 @@ unsafe fn wall_piece(
         {
             (*s).triangle = (*s).glass;
         }
-        wall_wedge(s, q, upper, h0, h1, left, right);
+        // SAFETY: every wall piece passes four corners; copy them before
+        // any callback runs.
+        wall_wedge(s, unsafe { corners4(q) }, upper, h0, h1, left, right);
         (*s).triangle = saved;
     }
     let regions: *mut Json = get((*s).plan, c"wallRegions".as_ptr().cast_mut());
@@ -1286,80 +1312,88 @@ fn rise_at(r: Rise, x: f64) -> f64 {
     return r.start + ((r.end - r.start) * (x - r.a)) / (r.b - r.a);
 }
 
-unsafe extern "C" fn wall_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let r: *mut Rise = a as *mut Rise;
-    let s: *mut Rise = b as *mut Rise;
-    if (*r).wall != (*s).wall {
-        return (if (((*r).wall as usize) < ((*s).wall as usize)) {
-            (-1i32)
-        } else {
-            1
-        });
-    }
-    return by_distance(
-        &raw mut (*r).a as *mut c_void,
-        &raw mut (*s).a as *mut c_void,
-    );
+/// Orders rises by wall address, then by start distance, so every wall's
+/// rises form one sorted run that [`wall_profile`] can binary search.
+/// `total_cmp` keeps the order total even for NaN distances.
+fn rise_order(r: &Rise, s: &Rise) -> std::cmp::Ordering {
+    (r.wall as usize)
+        .cmp(&(s.wall as usize))
+        .then(r.a.total_cmp(&s.a))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn wall_profile(all: Profiles, w: *mut Json) -> Profiles {
-    let mut lo: i32 = 0;
-    let mut hi: i32 = all.n;
-    while lo < hi {
-        let i: i32 = (lo + hi) / 2;
-        if (((*all.items.offset(i as isize)).wall as usize) < (w as usize)) {
-            lo = i + 1;
-        } else {
-            hi = i;
+/// Views a profile list as a slice.
+///
+/// # Safety
+/// When `p.n > 0`, `p.items` must point to `p.n` initialized rises that
+/// nothing writes for the lifetime `'a`.
+unsafe fn rise_slice<'a>(p: Profiles) -> &'a [Rise] {
+    match usize::try_from(p.n) {
+        Ok(len) if len > 0 => {
+            // SAFETY: guaranteed by the caller.
+            unsafe { std::slice::from_raw_parts(p.items, len) }
+        }
+        _ => &[],
+    }
+}
+
+/// Sorts a profile list in place with [`rise_order`].
+///
+/// # Safety
+/// When `p.n > 0`, `p.items` must point to `p.n` initialized rises owned by
+/// the caller and not otherwise borrowed during the call.
+unsafe fn sort_rises(p: Profiles) {
+    if let Ok(len) = usize::try_from(p.n) {
+        if len > 1 {
+            // SAFETY: guaranteed by the caller.
+            unsafe { std::slice::from_raw_parts_mut(p.items, len) }.sort_by(rise_order);
         }
     }
-    let mut j: i32 = lo;
-    while (j < all.n && (*all.items.offset(j as isize)).wall == w) {
-        j += 1;
-    }
-    return Profiles {
-        items: (if j > lo {
-            all.items.offset(lo as isize)
-        } else {
-            null_mut::<Rise>()
-        }),
-        n: j - lo,
-        capacity: 0,
-    };
 }
 
+/// The run of rises that belong to wall `w`, as a borrowed view.
+///
+/// # Safety
+/// `all` must be sorted with [`rise_order`] and meet the [`rise_slice`]
+/// contract. The result borrows `all.items` and must not outlive it.
+#[no_mangle]
+pub unsafe extern "C" fn wall_profile(all: Profiles, w: *mut Json) -> Profiles {
+    // SAFETY: guaranteed by the caller.
+    let rises = unsafe { rise_slice(all) };
+    let lo = rises.partition_point(|r| (r.wall as usize) < (w as usize));
+    let len = rises[lo..].iter().take_while(|r| r.wall == w).count();
+    Profiles {
+        items: if len > 0 {
+            // SAFETY: `lo + len <= all.n`, so the offset stays in bounds.
+            unsafe { all.items.add(lo) }
+        } else {
+            null_mut::<Rise>()
+        },
+        n: len as i32,
+        capacity: 0,
+    }
+}
+
+/// # Safety
+/// `w` must be a live wall and `profile` must meet the [`rise_slice`]
+/// contract.
 #[no_mangle]
 pub unsafe extern "C" fn top_at(w: *mut Json, profile: Profiles, x: f64, region: f64) -> f64 {
     let mut result: f64 = wall_top(w, x);
     let mut roof: f64 = f64::INFINITY;
     let mut cut: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < profile.n {
-            {
-                let r: Rise = *profile.items.offset(i as isize);
-                if r.a > region {
-                    break 'cycle1;
-                }
-                if r.b < region {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if r.rule != 0 {
-                    roof = fmin(roof, rise_at(r, x));
-                    {
-                        let place = &raw mut cut;
-                        *place = ((*place as i32) | ((r.rule == 2) as i32)) != 0;
-                        *place
-                    };
-                } else {
-                    result = fmax(result, rise_at(r, x));
-                }
-            }
-            i += 1;
+    // SAFETY: guaranteed by the caller.
+    for &r in unsafe { rise_slice(profile) } {
+        if r.a > region {
+            break;
+        }
+        if r.b < region {
+            continue;
+        }
+        if r.rule != 0 {
+            roof = fmin(roof, rise_at(r, x));
+            cut |= r.rule == 2;
+        } else {
+            result = fmax(result, rise_at(r, x));
         }
     }
     return (if !(fpclassify(2, 1, -1i32, -2i32, 0, roof as f64) <= 0) {
@@ -1417,13 +1451,9 @@ unsafe fn profiled_wall(
         } else {
             0
         });
-    let cuts: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (size_of::<f64>() * (capacity as usize)),
-    ) as *mut f64);
-    let mut n: i32 = 2;
-    (*cuts.offset(0isize)) = a;
-    (*cuts.offset(1isize)) = b;
+    let mut cuts: Vec<f64> = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
+    cuts.push(a);
+    cuts.push(b);
     if sections {
         let dir: V = unit(vec(w));
         let start: V = pt(w, c"a".as_ptr().cast_mut());
@@ -1441,141 +1471,86 @@ unsafe fn profiled_wall(
                     let t: f64 = dot(sub(e.a, start), dir);
                     let u: f64 = dot(sub(e.b, start), dir);
                     if t > a && t < b {
-                        (*cuts.offset({
-                            let old = n;
-                            n += 1;
-                            old
-                        } as isize)) = t;
+                        cuts.push(t);
                     }
                     if u > a && u < b {
-                        (*cuts.offset({
-                            let old = n;
-                            n += 1;
-                            old
-                        } as isize)) = u;
+                        cuts.push(u);
                     }
                 }
                 k += 1;
             }
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < profile.n {
-            {
-                let r: Rise = *profile.items.offset(i as isize);
-                if r.a >= b {
-                    break 'cycle2;
-                }
-                if r.b <= a {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if r.a > a {
-                    (*cuts.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = r.a;
-                }
-                if r.b < b {
-                    (*cuts.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = r.b;
-                }
-                {
-                    let mut j: i32 = i;
-                    'cycle3: while j >= 0 && n < capacity - 2 * (profile.n - i) {
-                        {
-                            let t: Rise = if j == i {
-                                Rise {
-                                    wall: w,
-                                    a: a,
-                                    b: b,
-                                    start: wall_top(w, a),
-                                    end: wall_top(w, b),
-                                    ..Default::default()
-                                }
-                            } else {
-                                (*profile.items.offset(j as isize))
-                            };
-                            let x: f64 = fmax(a, fmax(r.a, t.a));
-                            let y: f64 = fmin(b, fmin(r.b, t.b));
-                            if y <= x {
-                                {
-                                    j -= 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let dx: f64 = rise_at(r, x) - rise_at(t, x);
-                            let dy: f64 = rise_at(r, y) - rise_at(t, y);
-                            if dx * dy < 0.0f64 {
-                                (*cuts.offset({
-                                    let old = n;
-                                    n += 1;
-                                    old
-                                } as isize)) = x + (dx * (y - x)) / (dx - dy);
-                            }
-                        }
-                        j -= 1;
-                    }
-                }
+    // SAFETY: wall profiles are sorted runs owned by the scene build and
+    // are not changed while this wall is cut.
+    let rises = unsafe { rise_slice(profile) };
+    let total = rises.len() as i32;
+    for (i, &r) in rises.iter().enumerate() {
+        if r.a >= b {
+            break;
+        }
+        if r.b <= a {
+            continue;
+        }
+        if r.a > a {
+            cuts.push(r.a);
+        }
+        if r.b < b {
+            cuts.push(r.b);
+        }
+        let room = capacity - 2 * (total - i as i32);
+        for j in (0..=i).rev() {
+            if cuts.len() as i32 >= room {
+                break;
             }
-            i += 1;
+            let t: Rise = if j == i {
+                Rise {
+                    wall: w,
+                    a: a,
+                    b: b,
+                    start: wall_top(w, a),
+                    end: wall_top(w, b),
+                    ..Default::default()
+                }
+            } else {
+                rises[j]
+            };
+            let x: f64 = fmax(a, fmax(r.a, t.a));
+            let y: f64 = fmin(b, fmin(r.b, t.b));
+            if y <= x {
+                continue;
+            }
+            let dx: f64 = rise_at(r, x) - rise_at(t, x);
+            let dy: f64 = rise_at(r, y) - rise_at(t, y);
+            if dx * dy < 0.0f64 {
+                cuts.push(x + (dx * (y - x)) / (dx - dy));
+            }
         }
     }
-    qsort(
-        cuts as *mut c_void,
-        n as usize,
-        size_of::<f64>(),
-        by_distance as *mut c_void,
-    );
+    cuts.sort_by(f64::total_cmp);
     let side: V = mul(
         perp(unit(vec(w))),
         num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
     );
+    // SAFETY: callers pass the four corners of this wall span.
+    let ends = unsafe { corners4(q) };
     {
-        let mut i: i32 = 1;
-        'cycle4: while i < n {
+        for span in cuts.windows(2) {
             {
-                let x: f64 = *cuts.offset((i - 1) as isize);
-                let y: f64 = *cuts.offset(i as isize);
+                let (x, y) = (span[0], span[1]);
                 let mid: f64 = (x + y) * 0.5f64;
                 if y - x < 1e-06f64 {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
+                    continue;
                 }
                 let h0: f64 = top_at(w, profile, x, mid);
                 let h1: f64 = top_at(w, profile, y, mid);
                 let start: V = along(w, x);
                 let end: V = along(w, y);
                 let mut part: [V; 4] = [
-                    if x == a {
-                        (*q.offset(0isize))
-                    } else {
-                        add(start, side)
-                    },
-                    if y == b {
-                        (*q.offset(1isize))
-                    } else {
-                        add(end, side)
-                    },
-                    if y == b {
-                        (*q.offset(2isize))
-                    } else {
-                        sub(end, side)
-                    },
-                    if x == a {
-                        (*q.offset(3isize))
-                    } else {
-                        sub(start, side)
-                    },
+                    if x == a { ends[0] } else { add(start, side) },
+                    if y == b { ends[1] } else { add(end, side) },
+                    if y == b { ends[2] } else { sub(end, side) },
+                    if x == a { ends[3] } else { sub(start, side) },
                 ];
                 let mut pair: [u32; 2] = [left, right];
                 if (sections as i32) != 0 && query.is_null() {
@@ -1626,10 +1601,8 @@ unsafe fn profiled_wall(
                     h1,
                 );
             }
-            i += 1;
         }
     }
-    free(cuts as *mut c_void);
 }
 
 unsafe extern "C" fn vent_model(ctx: *mut c_void, c: V, u: V, normal: V, top: f64, height: f64) {
@@ -1714,59 +1687,25 @@ unsafe fn foundation_sills(s: *mut Scene, w: *mut Json, ends: *mut V, top: f64, 
                 made += 1;
                 let mut a: [V; 12] = [V::default(); 12];
                 let mut b: [V; 12] = [V::default(); 12];
-                memcpy(
-                    (&raw mut a as *mut V) as *mut c_void,
-                    ends as *mut c_void,
-                    4usize * size_of::<V>(),
-                );
-                let mut n: i32 = 4;
+                // SAFETY: callers pass the four wall end corners.
+                a[..4].copy_from_slice(&unsafe { corners4(ends) });
+                let mut n: usize = 4;
                 if dist(e.a, pt(w, c"a".as_ptr().cast_mut())) > 0.51f64 {
-                    n = clip_polygon(
-                        &raw mut a as *mut V,
-                        n,
-                        u,
-                        dot(e.a, u),
-                        &raw mut b as *mut V,
-                        ((size_of::<[V; 12]>() / size_of::<V>()) as i32),
-                    );
-                    memcpy(
-                        (&raw mut a as *mut V) as *mut c_void,
-                        (&raw mut b as *mut V) as *mut c_void,
-                        ((n as usize) * size_of::<V>()),
-                    );
+                    n = clip_into(&a[..n], u, dot(e.a, u), &mut b);
+                    a[..n].copy_from_slice(&b[..n]);
                 }
                 if dot(sub(e.b, pt(w, c"a".as_ptr().cast_mut())), u) < len - 0.51f64 {
-                    n = clip_polygon(
-                        &raw mut a as *mut V,
-                        n,
-                        mul(u, -1i32 as f64),
-                        -dot(e.b, u),
-                        &raw mut b as *mut V,
-                        ((size_of::<[V; 12]>() / size_of::<V>()) as i32),
-                    );
-                    memcpy(
-                        (&raw mut a as *mut V) as *mut c_void,
-                        (&raw mut b as *mut V) as *mut c_void,
-                        ((n as usize) * size_of::<V>()),
-                    );
+                    n = clip_into(&a[..n], mul(u, -1i32 as f64), -dot(e.b, u), &mut b);
+                    a[..n].copy_from_slice(&b[..n]);
                 }
                 let mid: f64 = dot(pt(w, c"a".as_ptr().cast_mut()), normal)
                     + ((outside_span(e) as f64) * (th - width)) / 2.0f64;
-                n = clip_polygon(
-                    &raw mut a as *mut V,
-                    n,
-                    normal,
-                    mid - width / 2.0f64,
-                    &raw mut b as *mut V,
-                    ((size_of::<[V; 12]>() / size_of::<V>()) as i32),
-                );
-                n = clip_polygon(
-                    &raw mut b as *mut V,
-                    n,
+                n = clip_into(&a[..n], normal, mid - width / 2.0f64, &mut b);
+                n = clip_into(
+                    &b[..n],
                     mul(normal, -1i32 as f64),
                     (-mid) - width / 2.0f64,
-                    &raw mut a as *mut V,
-                    ((size_of::<[V; 12]>() / size_of::<V>()) as i32),
+                    &mut a,
                 );
                 if n < 3 {
                     {
@@ -1785,8 +1724,7 @@ unsafe fn foundation_sills(s: *mut Scene, w: *mut Json, ends: *mut V, top: f64, 
                             };
                             slab(
                                 s,
-                                &raw mut a as *mut V,
-                                n,
+                                &a[..n],
                                 ((top - depth) + (((k + 1) as f64) * depth) / (count0 as f64))
                                     - gap,
                                 depth / (count0 as f64) - gap,
@@ -1842,7 +1780,7 @@ unsafe fn wall_model(
         outline((*s).neighbor_walls, w, &raw mut corners as *mut V);
         block(
             s,
-            &raw mut corners as *mut V,
+            corners,
             base - fmax(1.0f64, height),
             base - 0.0625f64,
             finish(s, w, c"left".as_ptr().cast_mut(), 11184294u32),
@@ -1852,41 +1790,21 @@ unsafe fn wall_model(
     }
     let ops: *mut Json = get((*s).plan, c"openings".as_ptr().cast_mut());
     let insets: *mut Json = masonry_cuts(s, w);
-    let items: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        (((count(ops) as usize) + (count(insets) as usize)) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(ops) {
-            if is(at(ops, i), c"wallId".as_ptr().cast_mut(), id(w)) {
-                (*items.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = at(ops, i);
-            }
-            i += 1;
+    let mut keyed: Vec<(f64, *mut Json)> =
+        Vec::with_capacity(usize::try_from(count(ops) + count(insets)).unwrap_or(0));
+    for i in 0..count(ops) {
+        let o = at(ops, i);
+        if is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
+            keyed.push((num(o, c"offset".as_ptr().cast_mut()), o));
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(insets) {
-            (*items.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = at(insets, i);
-            i += 1;
-        }
+    for i in 0..count(insets) {
+        let o = at(insets, i);
+        keyed.push((num(o, c"offset".as_ptr().cast_mut()), o));
     }
-    qsort(
-        items as *mut c_void,
-        n as usize,
-        size_of::<*mut Json>(),
-        by_offset as *mut c_void,
-    );
+    sort_by_key_f64(&mut keyed);
+    let items: Vec<*mut Json> = keyed.into_iter().map(|(_, o)| o).collect();
+    let n = items.len() as i32;
     let mut ends: [V; 4] = [V::default(); 4];
     outline((*s).neighbor_walls, w, &raw mut ends as *mut V);
     let mut left: u32 = 0u32;
@@ -1920,7 +1838,7 @@ unsafe fn wall_model(
                 let concrete: u32 = finish(s, w, c"footing".as_ptr().cast_mut(), 11184294u32);
                 block(
                     s,
-                    &raw mut corners as *mut V,
+                    corners,
                     base - number(
                         w,
                         c"footingDepth".as_ptr().cast_mut(),
@@ -1937,13 +1855,7 @@ unsafe fn wall_model(
                 foundation_sills(s, w, &raw mut ends as *mut V, base + height, sill0);
             }
             if !(*s).framing {
-                foundation_vents(
-                    (*s).plan,
-                    w,
-                    (*s).faces,
-                    vent_model as *mut c_void,
-                    s as *mut c_void,
-                );
+                foundation_vents((*s).plan, w, (*s).faces, Some(vent_model), s as *mut c_void);
             }
         } else if !(*s).framing
             && (visible((*s).plan, c"floors".as_ptr().cast_mut(), true) as i32) != 0
@@ -1959,7 +1871,7 @@ unsafe fn wall_model(
             if !on_slab {
                 block(
                     s,
-                    &raw mut ends as *mut V,
+                    ends,
                     base - floor_thickness,
                     base,
                     11839897u32,
@@ -1974,11 +1886,7 @@ unsafe fn wall_model(
         let mut i: i32 = 0;
         while i <= n {
             {
-                let o: *mut Json = (if i < n {
-                    (*items.offset(i as isize))
-                } else {
-                    null_mut::<Json>()
-                });
+                let o: *mut Json = items.get(i as usize).copied().unwrap_or(null_mut());
                 let a: f64 = if i < n {
                     clamp(
                         num(o, c"offset".as_ptr().cast_mut())
@@ -2117,7 +2025,6 @@ unsafe fn wall_model(
         }
     }
     drop(insets);
-    free(items as *mut c_void);
 }
 
 /* Run the same face clipping as the 3D wall. Only the visible front of
@@ -2170,12 +2077,6 @@ pub unsafe extern "C" fn wall_region_area(
     return query.area;
 }
 
-unsafe extern "C" fn by_distance(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn roof_openings(plane: *mut Json) -> *mut Json {
     let holes: *mut Json = get(plane, c"holes".as_ptr().cast_mut());
@@ -2201,9 +2102,10 @@ struct Crossing {
     pub x1: f64,
     pub ring: i32,
 }
-unsafe extern "C" fn by_x(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut Crossing)).mid - (*(b as *mut Crossing)).mid;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+/// Orders crossings left to right along a sweep row. `total_cmp` keeps the
+/// order total even for NaN positions, so sorting can never panic.
+fn crossing_order(a: &Crossing, b: &Crossing) -> std::cmp::Ordering {
+    a.mid.total_cmp(&b.mid)
 }
 
 fn x_at(e: CutEdge, y: f64) -> f64 {
@@ -2290,29 +2192,28 @@ struct Envelope {
     pub measure: *mut RoomMeasure,
     pub planes: [HeightPlane; 96],
 }
+/// # Safety
+/// Same contract as [`tri`]; `env` must be a live envelope whose `room`,
+/// `faces`, `measure` and `rises` are null or live.
 unsafe fn ceiling_facet(
     s: *mut Scene,
     env: *mut Envelope,
-    points: *mut V,
-    n: i32,
+    pts: &[V],
     plane: HeightPlane,
     thickness: f64,
     rgb: u32,
 ) {
+    let n = pts.len() as i32;
     if n < 3 {
         return;
     }
     if !(*env).measure.is_null() {
-        (*(*env).measure).board += fabs(ring_area(points, n)) * hypot(1.0f64, length(plane.slope));
-        {
-            let mut k: i32 = 0;
-            while k < n {
-                (*(*env).measure).peak = fmax(
-                    (*(*env).measure).peak,
-                    (plane.offset + dot(*points.offset(k as isize), plane.slope)) - (*env).level,
-                );
-                k += 1;
-            }
+        (*(*env).measure).board += fabs(outline_area(pts)) * hypot(1.0f64, length(plane.slope));
+        for &p in pts {
+            (*(*env).measure).peak = fmax(
+                (*(*env).measure).peak,
+                (plane.offset + dot(p, plane.slope)) - (*env).level,
+            );
         }
     }
     if !(*env).rises.is_null() {
@@ -2320,8 +2221,8 @@ unsafe fn ceiling_facet(
             let mut i: i32 = 0;
             'cycle2: while i < n {
                 {
-                    let x: V = *points.offset(i as isize);
-                    let y: V = *points.offset(((i + 1) % n) as isize);
+                    let x: V = pts[i as usize];
+                    let y: V = pts[((i + 1) % n) as usize];
                     if dist(x, y) < 1e-06f64 {
                         {
                             i += 1;
@@ -2430,49 +2331,32 @@ unsafe fn ceiling_facet(
     if !(*env).emit {
         return;
     }
-    let mut a: [V3; 200] = [V3::default(); 200];
-    let mut b: [V3; 200] = [V3::default(); 200];
-    {
-        let mut k: i32 = 0;
-        while k < n {
-            {
-                let z: f64 = plane.offset + dot(*points.offset(k as isize), plane.slope);
-                a[k as usize] = xyz(*points.offset(k as isize), z);
-                b[k as usize] = xyz(*points.offset(k as isize), z + thickness);
-                if k >= 2 {
-                    tri(s, a[0], a[(k - 1) as usize], a[k as usize], rgb);
-                    tri(s, b[0], b[k as usize], b[(k - 1) as usize], rgb);
-                }
-            }
-            k += 1;
+    let mut a: Vec<V3> = Vec::with_capacity(pts.len());
+    let mut b: Vec<V3> = Vec::with_capacity(pts.len());
+    for (k, &p) in pts.iter().enumerate() {
+        let z: f64 = plane.offset + dot(p, plane.slope);
+        a.push(xyz(p, z));
+        b.push(xyz(p, z + thickness));
+        if k >= 2 {
+            tri(s, a[0], a[k - 1], a[k], rgb);
+            tri(s, b[0], b[k], b[k - 1], rgb);
         }
     }
-    {
-        let mut k: i32 = 0;
-        while k < n {
-            {
-                let j: i32 = (k + 1) % n;
-                quad(
-                    s,
-                    a[k as usize],
-                    b[k as usize],
-                    b[j as usize],
-                    a[j as usize],
-                    rgb,
-                );
-            }
-            k += 1;
-        }
+    for k in 0..pts.len() {
+        let j = (k + 1) % pts.len();
+        quad(s, a[k], b[k], b[j], a[j], rgb);
     }
 }
 
 // Each strip has a constant set of overlying roofs and floors. Clip their
 // planes against one another so ridges and changes of height stay sharp.
 
+/// # Safety
+/// Same contract as [`ceiling_facet`].
 unsafe fn envelope_strip(
     s: *mut Scene,
     field0: *mut Envelope,
-    state: *mut bool,
+    state: &[bool],
     left: Crossing,
     right: Crossing,
     y0: f64,
@@ -2486,144 +2370,239 @@ unsafe fn envelope_strip(
         V { x: right.x1, y: y1 },
         V { x: left.x1, y: y1 },
     ];
-    {
-        let mut k: i32 = 0;
-        while k < 4 {
-            corners[k as usize].y -= shear(v(corners[k as usize].x, 0.0f64));
-            k += 1;
-        }
+    for c in &mut corners {
+        c.y -= shear(v(c.x, 0.0f64));
     }
-    let mut active: [HeightPlane; 96] = [HeightPlane::default(); 96];
     let base: HeightPlane = HeightPlane {
         slope: V::default(),
         offset: (*field0).low,
         zone: 0,
     };
-    let mut count0: i32 = 0;
-    {
-        let mut k: i32 = 0;
-        while k < (*field0).n {
-            {
-                let plane: HeightPlane = (*field0).planes[k as usize];
-                if plane.zone == 0 || (*state.offset(plane.zone as isize) as i32) != 0 {
-                    active[{
-                        let old = count0;
-                        count0 += 1;
-                        old
-                    } as usize] = plane;
-                }
-            }
-            k += 1;
-        }
-    }
-    if count0 == 0 {
-        ceiling_facet(s, field0, &raw mut corners as *mut V, 4, base, depth, rgb);
+    let planes = &(*field0).planes;
+    let used = usize::try_from((*field0).n).unwrap_or(0).min(planes.len());
+    let active: Vec<HeightPlane> = planes[..used]
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.zone == 0 || usize::try_from(p.zone).ok().and_then(|z| state.get(z)) == Some(&true)
+        })
+        .collect();
+    if active.is_empty() {
+        ceiling_facet(s, field0, &corners, base, depth, rgb);
         return;
     }
-    {
-        let mut k: i32 = 0;
-        'cycle3: while k < count0 {
-            {
-                let best: HeightPlane = active[k as usize];
-                let mut a: [V; 200] = [V::default(); 200];
-                let mut b: [V; 200] = [V::default(); 200];
-                let mut n: i32 = 4;
-                memcpy(
-                    (&raw mut a as *mut V) as *mut c_void,
-                    (&raw mut corners as *mut V) as *mut c_void,
-                    size_of::<[V; 4]>(),
-                );
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < count0 && n >= 3 {
-                        {
-                            if k == j {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let normal: V = sub(active[j as usize].slope, best.slope);
-                            let delta: f64 = best.offset - active[j as usize].offset;
-                            if length(normal) < 1e-09f64 {
-                                if delta > 1e-07f64 || (fabs(delta) <= 1e-07f64 && j < k) {
-                                    n = 0;
-                                }
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            n = clip_polygon(
-                                &raw mut a as *mut V,
-                                n,
-                                normal,
-                                delta,
-                                &raw mut b as *mut V,
-                                ((size_of::<[V; 200]>() / size_of::<V>()) as i32),
-                            );
-                            memcpy(
-                                (&raw mut a as *mut V) as *mut c_void,
-                                (&raw mut b as *mut V) as *mut c_void,
-                                ((n as usize) * size_of::<V>()),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                if n < 3 {
-                    {
-                        k += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if length(best.slope) < 1e-09f64 {
-                    ceiling_facet(
-                        s,
-                        field0,
-                        &raw mut a as *mut V,
-                        n,
-                        if best.offset < base.offset {
-                            base
-                        } else {
-                            best
-                        },
-                        depth,
-                        rgb,
-                    );
-                    {
-                        k += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut m: i32 = clip_polygon(
-                    &raw mut a as *mut V,
-                    n,
-                    best.slope,
-                    base.offset - best.offset,
-                    &raw mut b as *mut V,
-                    ((size_of::<[V; 200]>() / size_of::<V>()) as i32),
-                );
-                ceiling_facet(s, field0, &raw mut b as *mut V, m, best, depth, rgb);
-                m = clip_polygon(
-                    &raw mut a as *mut V,
-                    n,
-                    mul(best.slope, -1i32 as f64),
-                    best.offset - base.offset,
-                    &raw mut b as *mut V,
-                    ((size_of::<[V; 200]>() / size_of::<V>()) as i32),
-                );
-                ceiling_facet(s, field0, &raw mut b as *mut V, m, base, depth, rgb);
+    for (k, &best) in active.iter().enumerate() {
+        let mut a: [V; 200] = [V::default(); 200];
+        let mut b: [V; 200] = [V::default(); 200];
+        let mut n: usize = 4;
+        a[..4].copy_from_slice(&corners);
+        for (j, other) in active.iter().enumerate() {
+            if n < 3 {
+                break;
             }
-            k += 1;
+            if k == j {
+                continue;
+            }
+            let normal: V = sub(other.slope, best.slope);
+            let delta: f64 = best.offset - other.offset;
+            if length(normal) < 1e-09f64 {
+                if delta > 1e-07f64 || (fabs(delta) <= 1e-07f64 && j < k) {
+                    n = 0;
+                }
+                continue;
+            }
+            n = clip_into(&a[..n], normal, delta, &mut b);
+            a[..n].copy_from_slice(&b[..n]);
         }
+        if n < 3 {
+            continue;
+        }
+        if length(best.slope) < 1e-09f64 {
+            ceiling_facet(
+                s,
+                field0,
+                &a[..n],
+                if best.offset < base.offset {
+                    base
+                } else {
+                    best
+                },
+                depth,
+                rgb,
+            );
+            continue;
+        }
+        let m = clip_into(&a[..n], best.slope, base.offset - best.offset, &mut b);
+        ceiling_facet(s, field0, &b[..m], best, depth, rgb);
+        let m = clip_into(
+            &a[..n],
+            mul(best.slope, -1i32 as f64),
+            best.offset - base.offset,
+            &mut b,
+        );
+        ceiling_facet(s, field0, &b[..m], base, depth, rgb);
     }
 }
 
+/// One horizontal strip found by [`sweep_rings`].
+enum Strip<'a> {
+    /// A strip under an envelope. `state` flags the rings that cover it.
+    Envelope {
+        state: &'a [bool],
+        left: Crossing,
+        right: Crossing,
+        y0: f64,
+        y1: f64,
+    },
+    /// A filled strip of the sheet between two crossings.
+    Fill {
+        left: Crossing,
+        right: Crossing,
+        y0: f64,
+        y1: f64,
+    },
+}
+
+/// Most sweep rows one sheet may produce before cutting gives up.
+const BAND_LIMIT: usize = 8192;
+
+/// Sweeps sheared rings row by row and reports each strip in order.
+///
+/// Ring 0 is the outline; holes carry their hole index plus one, and
+/// `state_len` must exceed every ring number. With `envelope_holes` the
+/// sweep reports envelope strips, and only holes up to that number block.
+/// Returns the filled area, or -1 when there is nothing to cut (no hole
+/// overlaps and no envelope) or the row limit is reached.
+fn sweep_rings(
+    rings: &[(i32, &[V])],
+    outline_len: usize,
+    envelope_holes: Option<i32>,
+    state_len: usize,
+    strip: &mut dyn FnMut(Strip<'_>),
+) -> f64 {
+    let mut edges: Vec<CutEdge> = Vec::new();
+    let mut ys: Vec<f64> = Vec::new();
+    for &(ring, pts) in rings {
+        let Some(&last) = pts.last() else {
+            continue;
+        };
+        let mut a = last;
+        a.y = shear(a);
+        for &p in pts {
+            let mut b = p;
+            b.y = shear(b);
+            ys.push(b.y);
+            if fabs(a.y - b.y) > 1e-10f64 {
+                edges.push(CutEdge { a, b, ring });
+            }
+            a = b;
+        }
+    }
+    if ys.len() == outline_len && envelope_holes.is_none() {
+        return -1.0;
+    }
+    for (i, &a) in edges.iter().enumerate() {
+        for &b in &edges[..i] {
+            if a.ring == b.ring {
+                continue;
+            }
+            let u: V = sub(a.b, a.a);
+            let d: V = sub(b.b, b.a);
+            let delta: V = sub(b.a, a.a);
+            let det: f64 = cross(u, d);
+            if fabs(det) < 1e-10f64 {
+                continue;
+            }
+            let x: f64 = cross(delta, d) / det;
+            let y: f64 = cross(delta, u) / det;
+            if x > 0.0f64 && x < 1.0f64 && y > 0.0f64 && y < 1.0f64 {
+                if ys.len() >= BAND_LIMIT {
+                    return -1.0;
+                }
+                ys.push(a.a.y + x * u.y);
+            }
+        }
+    }
+    ys.sort_by(f64::total_cmp);
+    let mut area: f64 = 0.0;
+    let mut hits: Vec<Crossing> = Vec::with_capacity(edges.len());
+    let mut state: Vec<bool> = vec![false; state_len];
+    for row in ys.windows(2) {
+        let (y0, y1) = (row[0], row[1]);
+        let mid: f64 = (y0 + y1) / 2.0f64;
+        if y1 - y0 < 1e-08f64 {
+            continue;
+        }
+        hits.clear();
+        hits.extend(
+            edges
+                .iter()
+                .filter(|e| (e.a.y > mid) != (e.b.y > mid))
+                .map(|&e| Crossing {
+                    mid: x_at(e, mid),
+                    x0: x_at(e, y0),
+                    x1: x_at(e, y1),
+                    ring: e.ring,
+                }),
+        );
+        hits.sort_by(crossing_order);
+        state.fill(false);
+        let mut blocked: i32 = 0;
+        let mut left = Crossing::default();
+        let mut i = 0;
+        while i < hits.len() {
+            let h = hits[i];
+            let before = state[0] && blocked == 0;
+            if envelope_holes.is_some() && before && h.mid - left.mid > 1e-08f64 {
+                strip(Strip::Envelope {
+                    state: &state,
+                    left,
+                    right: h,
+                    y0,
+                    y1,
+                });
+            }
+            loop {
+                let ring = hits[i].ring;
+                i += 1;
+                let covered = &mut state[ring as usize];
+                *covered = !*covered;
+                if ring != 0 && envelope_holes.map_or(true, |holes| ring <= holes) {
+                    blocked += if *covered { 1 } else { -1 };
+                }
+                if !(i < hits.len() && fabs(hits[i].mid - h.mid) < 1e-08f64) {
+                    break;
+                }
+            }
+            let after = state[0] && blocked == 0;
+            if (!before || envelope_holes.is_some()) && after {
+                left = h;
+            }
+            if before && !after && envelope_holes.is_none() {
+                area += (h.mid - left.mid) * (y1 - y0);
+                strip(Strip::Fill {
+                    left,
+                    right: h,
+                    y0,
+                    y1,
+                });
+            }
+        }
+    }
+    area
+}
+
+/// Cuts holes out of a sheet, or fills it under an envelope, and emits the
+/// strips. Returns the cut area, or -1 when the caller should fall back to
+/// a plain slab.
+///
+/// # Safety
+/// `s` must be null or meet the [`tri`] contract; `roof` and `holes` must
+/// be null or live; `field0` must be null or meet the [`ceiling_facet`]
+/// contract.
 unsafe fn sweep_sheet(
     s: *mut Scene,
-    q: *mut V,
-    n: i32,
+    q: &[V],
     top: f64,
     depth: f64,
     roof: *mut Json,
@@ -2633,319 +2612,110 @@ unsafe fn sweep_sheet(
 ) -> f64 {
     let under: u32 = under_material(s, roof, rgb);
     const CUT_LIMIT: i32 = 2048;
-    const BAND_LIMIT: i32 = 8192;
-    if (field0.is_null() && count(holes) == 0) || n < 3 || n > CUT_LIMIT || count(holes) > CUT_LIMIT
+    let n = q.len();
+    let hole_count = count(holes);
+    if (field0.is_null() && hole_count == 0)
+        || n < 3
+        || n > CUT_LIMIT as usize
+        || hole_count > CUT_LIMIT
     {
         return -1i32 as f64;
     }
     let mut box_: Bounds = Bounds::default();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            include(&raw mut box_, *q.offset(i as isize));
-            i += 1;
+    for &p in q {
+        include(&raw mut box_, p);
+    }
+    let mut capacity: i32 = n as i32;
+    for i in 0..hole_count {
+        capacity += count(at(holes, i));
+        if capacity > CUT_LIMIT {
+            return -1i32 as f64;
         }
     }
-    let mut capacity: i32 = n;
-    {
-        let mut i: i32 = 0;
-        while i < count(holes) {
-            {
-                capacity += count(at(holes, i));
-                if capacity > CUT_LIMIT {
-                    return -1i32 as f64;
-                }
-            }
-            i += 1;
+    let mut hole_rings: Vec<(i32, Vec<V>)> = Vec::new();
+    for i in 1..=hole_count {
+        let ring: *mut Json = at(holes, i - 1);
+        let len = count(ring);
+        if len < 3 {
+            continue;
         }
-    }
-    let edges: *mut CutEdge = (resize(
-        null_mut::<c_void>(),
-        ((capacity as usize) * size_of::<CutEdge>()),
-    ) as *mut CutEdge);
-    let hits: *mut Crossing = (resize(
-        null_mut::<c_void>(),
-        ((capacity as usize) * size_of::<Crossing>()),
-    ) as *mut Crossing);
-    let ys: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        ((BAND_LIMIT as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    let state: *mut bool = (resize(
-        null_mut::<c_void>(),
-        ((1usize + (count(holes) as usize)) * size_of::<bool>()),
-    ) as *mut bool);
-    let mut m: i32 = 0;
-    let mut rows: i32 = 0;
-    let mut area: f64 = -1i32 as f64;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i <= count(holes) {
-            {
-                let ring: *mut Json = if i != 0 {
-                    at(holes, i - 1)
-                } else {
-                    null_mut::<Json>()
-                };
-                let len: i32 = if i != 0 { count(ring) } else { n };
-                if len < 3 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if i != 0 {
-                    let mut b: Bounds = Bounds::default();
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(ring) {
-                            include(&raw mut b, xy(at(ring, j)));
-                            j += 1;
-                        }
-                    }
-                    if !b.valid
-                        || b.hi.x <= box_.lo.x
-                        || b.hi.y <= box_.lo.y
-                        || b.lo.x >= box_.hi.x
-                        || b.lo.y >= box_.hi.y
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                }
-                let mut a: V = if i != 0 {
-                    xy(at(ring, len - 1))
-                } else {
-                    (*q.offset((n - 1) as isize))
-                };
-                a.y = shear(a);
-                {
-                    let mut k: i32 = 0;
-                    while k < len {
-                        {
-                            let mut b: V = if i != 0 {
-                                xy(at(ring, k))
-                            } else {
-                                (*q.offset(k as isize))
-                            };
-                            b.y = shear(b);
-                            (*ys.offset({
-                                let old = rows;
-                                rows += 1;
-                                old
-                            } as isize)) = b.y;
-                            if fabs(a.y - b.y) > 1e-10f64 {
-                                (*edges.offset({
-                                    let old = m;
-                                    m += 1;
-                                    old
-                                } as isize)) = CutEdge {
-                                    a: a,
-                                    b: b,
-                                    ring: i,
-                                };
-                            }
-                            a = b;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
+        let mut pts: Vec<V> = Vec::with_capacity(len as usize);
+        let mut b: Bounds = Bounds::default();
+        for j in 0..len {
+            let p = xy(at(ring, j));
+            include(&raw mut b, p);
+            pts.push(p);
         }
-    }
-    'to_done: {
-        if rows == n && field0.is_null() {
-            break 'to_done;
-        }
+        if !b.valid
+            || b.hi.x <= box_.lo.x
+            || b.hi.y <= box_.lo.y
+            || b.lo.x >= box_.hi.x
+            || b.lo.y >= box_.hi.y
         {
-            let mut i: i32 = 0;
-            while i < m {
-                {
-                    let mut j: i32 = 0;
-                    'cycle7: while j < i {
-                        {
-                            let a: CutEdge = *edges.offset(i as isize);
-                            let b: CutEdge = *edges.offset(j as isize);
-                            if a.ring == b.ring {
-                                {
-                                    j += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            let u: V = sub(a.b, a.a);
-                            let d: V = sub(b.b, b.a);
-                            let delta: V = sub(b.a, a.a);
-                            let det: f64 = cross(u, d);
-                            if fabs(det) < 1e-10f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            let x: f64 = cross(delta, d) / det;
-                            let y: f64 = cross(delta, u) / det;
-                            if x > 0.0f64 && x < 1.0f64 && y > 0.0f64 && y < 1.0f64 {
-                                if rows == BAND_LIMIT {
-                                    break 'to_done;
-                                }
-                                (*ys.offset({
-                                    let old = rows;
-                                    rows += 1;
-                                    old
-                                } as isize)) = a.a.y + x * u.y;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                i += 1;
-            }
+            continue;
         }
-        area = 0.0f64;
-        qsort(
-            ys as *mut c_void,
-            rows as usize,
-            size_of::<f64>(),
-            by_distance as *mut c_void,
-        );
-        {
-            let mut row: i32 = 1;
-            'cycle8: while row < rows {
-                {
-                    let y0: f64 = *ys.offset((row - 1) as isize);
-                    let y1: f64 = *ys.offset(row as isize);
-                    let mid: f64 = (y0 + y1) / 2.0f64;
-                    if y1 - y0 < 1e-08f64 {
-                        {
-                            row += 1;
-                            continue 'cycle8;
-                        }
-                    }
-                    let mut k: i32 = 0;
-                    {
-                        let mut i: i32 = 0;
-                        'cycle9: while i < m {
-                            {
-                                let e: CutEdge = *edges.offset(i as isize);
-                                if ((e.a.y > mid) as i32) == ((e.b.y > mid) as i32) {
-                                    {
-                                        i += 1;
-                                        continue 'cycle9;
-                                    }
-                                }
-                                (*hits.offset({
-                                    let old = k;
-                                    k += 1;
-                                    old
-                                } as isize)) = Crossing {
-                                    mid: x_at(e, mid),
-                                    x0: x_at(e, y0),
-                                    x1: x_at(e, y1),
-                                    ring: e.ring,
-                                };
-                            }
-                            i += 1;
-                        }
-                    }
-                    qsort(
-                        hits as *mut c_void,
-                        k as usize,
-                        size_of::<Crossing>(),
-                        by_x as *mut c_void,
-                    );
-                    memset(
-                        state as *mut c_void,
-                        0,
-                        ((1usize + (count(holes) as usize)) * size_of::<bool>()),
-                    );
-                    let mut blocked: i32 = 0;
-                    let mut left: Crossing = Crossing::default();
-                    {
-                        let mut i: i32 = 0;
-                        while i < k {
-                            let h: Crossing = *hits.offset(i as isize);
-                            let before: bool = (*state.offset(0isize) as i32) != 0 && blocked == 0;
-                            if !field0.is_null()
-                                && (before as i32) != 0
-                                && h.mid - left.mid > 1e-08f64
-                            {
-                                envelope_strip(s, field0, state, left, h, y0, y1, depth, rgb);
-                            }
-                            loop {
-                                {
-                                    let ring: i32 = (*hits.offset({
-                                        let old = i;
-                                        i += 1;
-                                        old
-                                    }
-                                        as isize))
-                                    .ring;
-                                    (*state.offset(ring as isize)) =
-                                        !(*state.offset(ring as isize));
-                                    if ring != 0 && (field0.is_null() || ring <= (*field0).holes) {
-                                        blocked += if (*state.offset(ring as isize) as i32) != 0 {
-                                            1
-                                        } else {
-                                            (-1i32)
-                                        };
-                                    }
-                                }
-                                if !(i < k
-                                    && fabs((*hits.offset(i as isize)).mid - h.mid) < 1e-08f64)
-                                {
-                                    break;
-                                }
-                            }
-                            let after: bool = (*state.offset(0isize) as i32) != 0 && blocked == 0;
-                            if (!before || !field0.is_null()) && (after as i32) != 0 {
-                                left = h;
-                            }
-                            if (before as i32) != 0 && !after && field0.is_null() {
-                                area += (h.mid - left.mid) * (y1 - y0);
-                                if !s.is_null() {
-                                    emit_strip(s, top, depth, roof, rgb, under, left, h, y0, y1);
-                                }
-                            }
-                        }
-                    }
-                }
-                row += 1;
-            }
-        }
+        hole_rings.push((i, pts));
     }
-    free(state as *mut c_void);
-    free(edges as *mut c_void);
-    free(hits as *mut c_void);
-    free(ys as *mut c_void);
-    return area;
+    let mut rings: Vec<(i32, &[V])> = Vec::with_capacity(1 + hole_rings.len());
+    rings.push((0, q));
+    rings.extend(hole_rings.iter().map(|(i, p)| (*i, p.as_slice())));
+    let envelope_holes = if field0.is_null() {
+        None
+    } else {
+        Some((*field0).holes)
+    };
+    let state_len = 1 + hole_count as usize;
+    sweep_rings(
+        &rings,
+        n,
+        envelope_holes,
+        state_len,
+        &mut |strip| match strip {
+            Strip::Envelope {
+                state,
+                left,
+                right,
+                y0,
+                y1,
+            } => {
+                // SAFETY: envelope strips only occur when `field0` is set, and
+                // the caller guarantees the scene and envelope are live.
+                unsafe { envelope_strip(s, field0, state, left, right, y0, y1, depth, rgb) }
+            }
+            Strip::Fill {
+                left,
+                right,
+                y0,
+                y1,
+            } => {
+                if !s.is_null() {
+                    // SAFETY: `s` is non-null here and live by the contract.
+                    unsafe { emit_strip(s, top, depth, roof, rgb, under, left, right, y0, y1) }
+                }
+            }
+        },
+    )
 }
 
+/// # Safety
+/// Same contract as [`sweep_sheet`] without an envelope.
 unsafe fn cut_sheet(
     s: *mut Scene,
-    q: *mut V,
-    n: i32,
+    q: &[V],
     top: f64,
     depth: f64,
     roof: *mut Json,
     rgb: u32,
     holes: *mut Json,
 ) -> f64 {
-    return sweep_sheet(
-        s,
-        q,
-        n,
-        top,
-        depth,
-        roof,
-        rgb,
-        holes,
-        null_mut::<Envelope>(),
-    );
+    sweep_sheet(s, q, top, depth, roof, rgb, holes, null_mut::<Envelope>())
 }
 
+/// Emits a sheet with holes cut out, or a plain slab when nothing cuts it.
+///
+/// # Safety
+/// Same contract as [`slab`], plus `q` must point to `n` points (see
+/// [`points`]) and `holes` must be null or live.
 unsafe fn surface(
     s: *mut Scene,
     q: *mut V,
@@ -2956,33 +2726,42 @@ unsafe fn surface(
     rgb: u32,
     holes: *mut Json,
 ) {
+    // SAFETY: callers pass `n` points they own for the whole call.
+    let pts = unsafe { points(q, n) };
     let previous: bool = (*s).section_solid;
     (*s).cut_index += 1;
     (*s).section_solid = depth > 0.001f64;
-    if cut_sheet(s, q, n, top, depth, roof, rgb, holes) < 0.0f64 {
-        slab(s, q, n, top, depth, roof, rgb);
+    if cut_sheet(s, pts, top, depth, roof, rgb, holes) < 0.0f64 {
+        slab(s, pts, top, depth, roof, rgb);
     }
     (*s).section_solid = previous;
 }
 
+/// Reads the points of a JSON ring into an owned buffer.
+///
+/// # Safety
+/// `ring` must be null or a live JSON array of points.
+unsafe fn ring_vec(ring: *mut Json) -> Vec<V> {
+    let n = count(ring);
+    let mut q = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+    for i in 0..n {
+        q.push(xy(at(ring, i)));
+    }
+    q
+}
+
+/// # Safety
+/// `ring` and `cuts` must be null or live JSON arrays.
 #[no_mangle]
 pub unsafe extern "C" fn sheet_area(ring: *mut Json, cuts: *mut Json) -> f64 {
     let n: i32 = count(ring);
     if n < 3 || n > 8192 {
         return 0.0f64;
     }
-    let q: *mut V = (resize(null_mut::<c_void>(), (size_of::<V>() * (n as usize))) as *mut V);
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            (*q.offset(i as isize)) = xy(at(ring, i));
-            i += 1;
-        }
-    }
+    let q = ring_vec(ring);
     let mut value: f64 = cut_sheet(
         null_mut::<Scene>(),
-        q,
-        n,
+        &q,
         0.0f64,
         0.0f64,
         null_mut::<Json>(),
@@ -2990,50 +2769,34 @@ pub unsafe extern "C" fn sheet_area(ring: *mut Json, cuts: *mut Json) -> f64 {
         cuts,
     );
     if value < 0.0f64 {
-        value = fabs(ring_area(q, n));
+        value = fabs(outline_area(&q));
     }
-    free(q as *mut c_void);
-    return value;
+    value
 }
 
+/// # Safety
+/// `r` must be null or a live roof plane.
 #[no_mangle]
 pub unsafe extern "C" fn roof_footprint_area(r: *mut Json) -> f64 {
-    let outline: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-    let n: i32 = count(outline);
-    let q: *mut V = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
-    let mut area: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(outline) {
-            (*q.offset(i as isize)) = xy(at(outline, i));
-            i += 1;
-        }
-    }
+    let q = ring_vec(get(r, c"outline".as_ptr().cast_mut()));
     let cut: f64 = cut_sheet(
         null_mut::<Scene>(),
-        q,
-        n,
+        &q,
         0.0f64,
         0.0f64,
         null_mut::<Json>(),
         0u32,
         roof_openings(r),
     );
-    if cut < 0.0f64 {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                area += cross(*q.offset(i as isize), *q.offset(((i + 1) % n) as isize));
-                i += 1;
-            }
-        }
+    if cut >= 0.0f64 {
+        return cut;
     }
-    free(q as *mut c_void);
-    return if cut >= 0.0f64 {
-        cut
-    } else {
-        (fabs(area) * 0.5f64)
-    };
+    let n = q.len();
+    let mut area: f64 = 0.0f64;
+    for i in 0..n {
+        area += cross(q[i], q[(i + 1) % n]);
+    }
+    fabs(area) * 0.5f64
 }
 
 #[repr(C)]
@@ -3570,21 +3333,13 @@ unsafe fn rail_model(s: *mut Scene, r: RailRun) {
                         continue 'cycle1;
                     }
                 }
-                let mut q: [V; 4] = [V::default(); 4];
-                footprint(add(r.a, mul(d, t)), angle, post, post, &raw mut q as *mut V);
+                let q = footprint_points(add(r.a, mul(d, t)), angle, post, post);
                 let foot: f64 = fmax(
                     bottom - (if j == 0 { r.step } else { 0.0f64 }),
                     lower_rail(r, t),
                 );
                 if foot < bottom + h {
-                    block(
-                        s,
-                        &raw mut q as *mut V,
-                        foot,
-                        bottom + h + 3.0f64,
-                        posts,
-                        posts,
-                    );
+                    block(s, q, foot, bottom + h + 3.0f64, posts, posts);
                 }
             }
             j += 1;
@@ -3657,24 +3412,10 @@ unsafe fn rail_model(s: *mut Scene, r: RailRun) {
                 if r.step > 0.001f64 {
                     base = r.za + r.step * floor((t * dz) / r.step);
                 }
-                let mut q: [V; 4] = [V::default(); 4];
-                footprint(
-                    add(r.a, mul(d, t)),
-                    angle,
-                    picket,
-                    picket,
-                    &raw mut q as *mut V,
-                );
+                let q = footprint_points(add(r.a, mul(d, t)), angle, picket, picket);
                 base = fmax(base, lower_rail(r, t));
                 if base < (z + h) - depth {
-                    block(
-                        s,
-                        &raw mut q as *mut V,
-                        base,
-                        (z + h) - depth,
-                        baluster,
-                        baluster,
-                    );
+                    block(s, q, base, (z + h) - depth, baluster, baluster);
                 }
             }
             i += 1;
@@ -3720,8 +3461,8 @@ unsafe fn step_nose(
         return;
     }
     let offset: V = mul(travel0, -nose);
-    let mut q: [V; 4] = [a, b, add(b, offset), add(a, offset)];
-    block(s, &raw mut q as *mut V, z - thick, z, wood, wood);
+    let q: [V; 4] = [a, b, add(b, offset), add(a, offset)];
+    block(s, q, z - thick, z, wood, wood);
 }
 
 unsafe extern "C" fn stair_piece(ctx: *mut c_void, t: *mut Tread) {
@@ -3754,8 +3495,8 @@ unsafe extern "C" fn stair_piece(ctx: *mut c_void, t: *mut Tread) {
     } else {
         slab(
             s,
-            (*t).points,
-            (*t).count,
+            // SAFETY: a tread holds `count` live outline points.
+            unsafe { points((*t).points, (*t).count) },
             z,
             if ((*t).landing as i32) != 0 {
                 6.0f64
@@ -3830,8 +3571,7 @@ unsafe extern "C" fn stair_piece(ctx: *mut c_void, t: *mut Tread) {
                 {
                     slab(
                         s,
-                        &raw mut inset as *mut V,
-                        (*t).count,
+                        ring_prefix(&inset, (*t).count),
                         z + 0.25f64,
                         0.25f64,
                         null_mut::<Json>(),
@@ -3870,32 +3610,16 @@ unsafe extern "C" fn stair_piece(ctx: *mut c_void, t: *mut Tread) {
             c"type".as_ptr().cast_mut(),
             c"landing".as_ptr().cast_mut(),
         ) {
-            {
-                let mut i: i32 = 0;
-                while i < (*t).count {
-                    {
-                        let mut q: [V; 4] = [V::default(); 4];
-                        footprint(
-                            add(
-                                *(*t).points.offset(i as isize),
-                                mul(unit(sub(xy(o), *(*t).points.offset(i as isize))), 3.0f64),
-                            ),
-                            num(o, c"rotation".as_ptr().cast_mut()),
-                            3.5f64,
-                            3.5f64,
-                            &raw mut q as *mut V,
-                        );
-                        block(
-                            s,
-                            &raw mut q as *mut V,
-                            (*m).base,
-                            z - 6.0f64,
-                            (*m).trim,
-                            (*m).trim,
-                        );
-                    }
-                    i += 1;
-                }
+            // SAFETY: a tread holds `count` live outline points, and nothing
+            // edits the tread while its posts are drawn.
+            for &p in unsafe { points((*t).points, (*t).count) } {
+                let q = footprint_points(
+                    add(p, mul(unit(sub(xy(o), p)), 3.0f64)),
+                    num(o, c"rotation".as_ptr().cast_mut()),
+                    3.5f64,
+                    3.5f64,
+                );
+                block(s, q, (*m).base, z - 6.0f64, (*m).trim, (*m).trim);
             }
         }
         if closed {
@@ -4173,8 +3897,8 @@ unsafe fn deck_model(s: *mut Scene, mut d: Deck) {
         if !d.patio {
             slab(
                 s,
-                d.outline,
-                d.n,
+                // SAFETY: the deck outline holds `n` live points.
+                unsafe { points(d.outline, d.n) },
                 d.top - 0.5f64,
                 d.thickness - 0.5f64,
                 null_mut::<Json>(),
@@ -4183,8 +3907,8 @@ unsafe fn deck_model(s: *mut Scene, mut d: Deck) {
         }
         slab(
             s,
-            d.outline,
-            d.n,
+            // SAFETY: the deck outline holds `n` live points.
+            unsafe { points(d.outline, d.n) },
             d.top,
             if (d.patio as i32) != 0 {
                 d.thickness
@@ -4327,15 +4051,7 @@ unsafe fn deck_model(s: *mut Scene, mut d: Deck) {
                                     j += 1;
                                 }
                             }
-                            slab(
-                                s,
-                                &raw mut ring as *mut V,
-                                ((size_of::<[V; 20]>() / size_of::<V>()) as i32),
-                                top,
-                                depth,
-                                null_mut::<Json>(),
-                                concrete,
-                            );
+                            slab(s, &ring, top, depth, null_mut::<Json>(), concrete);
                             {
                                 i += 1;
                                 continue 'cycle1;
@@ -4388,7 +4104,7 @@ unsafe fn deck_model(s: *mut Scene, mut d: Deck) {
                         rgb,
                     );
                 } else {
-                    block(s, q, top - depth, top, rgb, rgb);
+                    block(s, corners4(q), top - depth, top, rgb, rgb);
                 }
             }
             i += 1;
@@ -4480,17 +4196,8 @@ unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
                             }
                             if k == 0 {
                                 let pts: *mut Json = get(o, c"outline".as_ptr().cast_mut());
-                                let n: i32 = count(pts);
-                                let q: *mut V =
-                                    (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>()))
-                                        as *mut V);
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < count(pts) {
-                                        (*q.offset(j as isize)) = xy(at(pts, j));
-                                        j += 1;
-                                    }
-                                }
+                                let mut q = ring_vec(pts);
+                                let n = q.len() as i32;
                                 let rgb: u32 = finish(
                                     s,
                                     o,
@@ -4505,7 +4212,7 @@ unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
                                 let cuts: *mut Json = stack_roof_cuts(s, o, roof_openings(o));
                                 surface(
                                     s,
-                                    q,
+                                    q.as_mut_ptr(),
                                     n,
                                     base + num(o, c"height".as_ptr().cast_mut()),
                                     number(o, c"thickness".as_ptr().cast_mut(), 4.0f64),
@@ -4514,7 +4221,6 @@ unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
                                     cuts,
                                 );
                                 drop(cuts);
-                                free(q as *mut c_void);
                             } else if k == 2 {
                                 let top: f64 = base + beam_top((*s).lib, p, l, f, o);
                                 let wrap: bool = (is(
@@ -4629,7 +4335,7 @@ unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
                                 let stairs: StairLayout = stair_layout(
                                     p,
                                     o,
-                                    stair_piece as *mut c_void,
+                                    Some(stair_piece),
                                     &raw mut model0 as *mut c_void,
                                 );
                                 let mut rails: RailList = RailList::default();
@@ -4664,8 +4370,7 @@ unsafe fn extras(s: *mut Scene, l: *mut Json, f: *mut Faces) {
                                     }
                                     slab(
                                         s,
-                                        &raw mut q as *mut V,
-                                        24,
+                                        &q[..24],
                                         stairs.base + stairs.rise,
                                         stairs.rise,
                                         null_mut::<Json>(),
@@ -5087,9 +4792,11 @@ unsafe fn coffer_beams(
     rgb: u32,
     holes: *mut Json,
 ) -> f64 {
-    let cap: i32 = (*room).n * 2 + 8;
-    let a: *mut V = (resize(null_mut::<c_void>(), ((cap as usize) * size_of::<V>())) as *mut V);
-    let b: *mut V = (resize(null_mut::<c_void>(), ((cap as usize) * size_of::<V>())) as *mut V);
+    let cap = usize::try_from((*room).n * 2 + 8).unwrap_or(8);
+    let mut a: Vec<V> = vec![V::default(); cap];
+    let mut b: Vec<V> = vec![V::default(); cap];
+    // SAFETY: `inset` holds one point per room corner for the whole call.
+    let outline = unsafe { points(inset, (*room).n) };
     let mut axis: V = ceiling_axis(room, c);
     let mut grid: f64 = 0.0f64;
     let spacing: f64 = clamp(
@@ -5115,22 +4822,19 @@ unsafe fn coffer_beams(
                     while j < divisions {
                         {
                             let x: f64 = lo + ((hi - lo) * (j as f64)) / (divisions as f64);
-                            let mut n: i32 =
-                                clip_polygon(inset, (*room).n, axis, x - width / 2.0f64, a, cap);
-                            n = clip_polygon(
-                                a,
-                                n,
+                            let mut n = clip_into(outline, axis, x - width / 2.0f64, &mut a);
+                            n = clip_into(
+                                &a[..n],
                                 mul(axis, -1i32 as f64),
                                 (-x) - width / 2.0f64,
-                                b,
-                                cap,
+                                &mut b,
                             );
                             if n >= 3 {
                                 if !s.is_null() {
                                     surface(
                                         s,
-                                        b,
-                                        n,
+                                        b.as_mut_ptr(),
+                                        n as i32,
                                         z,
                                         depth,
                                         null_mut::<Json>(),
@@ -5142,8 +4846,7 @@ unsafe fn coffer_beams(
                                         0.0f64,
                                         cut_sheet(
                                             null_mut::<Scene>(),
-                                            b,
-                                            n,
+                                            &b[..n],
                                             0.0f64,
                                             0.0f64,
                                             null_mut::<Json>(),
@@ -5153,7 +4856,7 @@ unsafe fn coffer_beams(
                                     ) / width;
                                 }
                                 if k == 0 && n < 256 {
-                                    push(cuts, ring_points(b, n));
+                                    push(cuts, ring_points(b.as_mut_ptr(), n as i32));
                                 }
                             }
                         }
@@ -5166,8 +4869,6 @@ unsafe fn coffer_beams(
         }
     }
     drop(cuts);
-    free(a as *mut c_void);
-    free(b as *mut c_void);
     return grid;
 }
 
@@ -5220,18 +4921,17 @@ unsafe fn detailed_ceiling(
         });
     let lower: f64 = top - rise;
     let n: i32 = (*room).n;
-    let band: *mut V = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
-    let center: *mut V = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
+    let mut band: Vec<V> = vec![V::default(); usize::try_from(n).unwrap_or(0)];
+    let mut center: Vec<V> = band.clone();
     if !measure.is_null() {
-        if (*measure).ceiling > 0.0f64 && (offset_ring((*room).p, n, width, band) as i32) != 0 {
+        if (*measure).ceiling > 0.0f64
+            && (offset_ring((*room).p, n, width, band.as_mut_ptr()) as i32) != 0
+        {
             let mut perimeter: f64 = 0.0f64;
             {
                 let mut k: i32 = 0;
                 while k < n {
-                    perimeter += dist(
-                        *band.offset(k as isize),
-                        *band.offset(((k + 1) % n) as isize),
-                    );
+                    perimeter += dist(band[k as usize], band[((k + 1) % n) as usize]);
                     k += 1;
                 }
             }
@@ -5242,9 +4942,9 @@ unsafe fn detailed_ceiling(
                     c"sloped".as_ptr().cast_mut(),
                 ) as i32)
                     != 0
-                    && (offset_ring((*room).p, n, width + rise, center) as i32) != 0
+                    && (offset_ring((*room).p, n, width + rise, center.as_mut_ptr()) as i32) != 0
                 {
-                    let band_area: f64 = fabs(ring_area(band, n)) - fabs(ring_area(center, n));
+                    let band_area: f64 = fabs(outline_area(&band)) - fabs(outline_area(&center));
                     (*measure).board += fmax(0.0f64, band_area) * (sqrt(2.0f64) - 1.0f64);
                 } else {
                     (*measure).board += perimeter * rise;
@@ -5257,7 +4957,7 @@ unsafe fn detailed_ceiling(
                     null_mut::<Scene>(),
                     room,
                     c,
-                    band,
+                    band.as_mut_ptr(),
                     top,
                     width,
                     rise,
@@ -5268,7 +4968,7 @@ unsafe fn detailed_ceiling(
                 (*measure).beams = grid + perimeter;
             }
         }
-    } else if !offset_ring((*room).p, n, width, band) {
+    } else if !offset_ring((*room).p, n, width, band.as_mut_ptr()) {
         surface(
             s,
             (*room).p,
@@ -5286,20 +4986,16 @@ unsafe fn detailed_ceiling(
                 c"traySides".as_ptr().cast_mut(),
                 c"sloped".as_ptr().cast_mut(),
             )
-            || !offset_ring((*room).p, n, width + rise, center)
+            || !offset_ring((*room).p, n, width + rise, center.as_mut_ptr())
         {
-            memcpy(
-                center as *mut c_void,
-                band as *mut c_void,
-                ((n as usize) * size_of::<V>()),
-            );
+            center.copy_from_slice(&band);
         }
         let cut: *mut Json = if !holes.is_null() {
             copy(holes)
         } else {
             node(ARRAY)
         };
-        push(cut, ring_points(band, n));
+        push(cut, ring_points(band.as_mut_ptr(), n));
         surface(
             s,
             (*room).p,
@@ -5323,17 +5019,17 @@ unsafe fn detailed_ceiling(
                         let j: i32 = (i + 1) % n;
                         quad(
                             s,
-                            xyz(*band.offset(i as isize), lower),
-                            xyz(*band.offset(j as isize), lower),
-                            xyz(*center.offset(j as isize), top),
-                            xyz(*center.offset(i as isize), top),
+                            xyz(band[i as usize], lower),
+                            xyz(band[j as usize], lower),
+                            xyz(center[j as usize], top),
+                            xyz(center[i as usize], top),
                             rgb,
                         );
                         if flag(c, c"trayCrown".as_ptr().cast_mut()) {
                             beam(
                                 s,
-                                *center.offset(i as isize),
-                                *center.offset(j as isize),
+                                center[i as usize],
+                                center[j as usize],
                                 2.0f64,
                                 top - 3.0f64,
                                 top,
@@ -5347,7 +5043,7 @@ unsafe fn detailed_ceiling(
         }
         surface(
             s,
-            center,
+            center.as_mut_ptr(),
             n,
             top + thick,
             thick,
@@ -5356,11 +5052,9 @@ unsafe fn detailed_ceiling(
             holes,
         );
         if !tray {
-            coffer_beams(s, room, c, band, top, width, rise, rgb, holes);
+            coffer_beams(s, room, c, band.as_mut_ptr(), top, width, rise, rgb, holes);
         }
     }
-    free(band as *mut c_void);
-    free(center as *mut c_void);
 }
 
 unsafe fn ceiling_model(
@@ -5397,8 +5091,8 @@ unsafe fn ceiling_model(
     if !measure.is_null() {
         let area: f64 = cut_sheet(
             null_mut::<Scene>(),
-            (*room).p,
-            (*room).n,
+            // SAFETY: a room holds `n` live outline points.
+            unsafe { points((*room).p, (*room).n) },
             0.0f64,
             0.0f64,
             null_mut::<Json>(),
@@ -5588,16 +5282,8 @@ unsafe fn ceiling_model(
                             continue 'cycle2;
                         }
                     }
-                    let q: *mut V =
-                        (resize(null_mut::<c_void>(), (size_of::<V>() * (n as usize))) as *mut V);
-                    {
-                        let mut j: i32 = 0;
-                        while j < n {
-                            (*q.offset(j as isize)) = xy(at(ring, j));
-                            j += 1;
-                        }
-                    }
-                    if overlaps_room(room, q, n) {
+                    let mut q = ring_vec(ring);
+                    if overlaps_room(room, q.as_mut_ptr(), q.len() as i32) {
                         add_zone(
                             &raw mut e,
                             zones,
@@ -5609,7 +5295,6 @@ unsafe fn ceiling_model(
                             ),
                         );
                     }
-                    free(q as *mut c_void);
                     if e.n >= MAX_PLANES - 2 {
                         break 'cycle2;
                     }
@@ -5713,8 +5398,8 @@ unsafe fn ceiling_model(
     }
     if sweep_sheet(
         s,
-        (*room).p,
-        (*room).n,
+        // SAFETY: a room holds `n` live outline points.
+        unsafe { points((*room).p, (*room).n) },
         z,
         thickness,
         null_mut::<Json>(),
@@ -5855,8 +5540,8 @@ pub unsafe extern "C" fn measure_rooms(
                 }
                 let a: f64 = cut_sheet(
                     null_mut::<Scene>(),
-                    (*r).p,
-                    (*r).n,
+                    // SAFETY: a room holds `n` live outline points.
+                    unsafe { points((*r).p, (*r).n) },
                     0.0f64,
                     0.0f64,
                     null_mut::<Json>(),
@@ -5950,12 +5635,8 @@ pub unsafe extern "C" fn build_wall_profiles(
     free_faces(&raw mut upper);
     roof_profiles(p, index, f, &raw mut values);
     if values.n != 0 {
-        qsort(
-            values.items as *mut c_void,
-            values.n as usize,
-            size_of::<Rise>(),
-            wall_order as *mut c_void,
-        );
+        // SAFETY: `values` was just built here and is owned by this call.
+        unsafe { sort_rises(values) };
     }
     return values;
 }
@@ -5973,20 +5654,10 @@ unsafe fn slab_model(s: *mut Scene, o: *mut Json, base: f64, added_cuts: *mut Js
         12000.0f64,
     );
     let z: f64 = base + num(o, c"top".as_ptr().cast_mut());
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        (size_of::<V>() * (n as usize) * (4u64 as usize)),
-    ) as *mut V);
-    let outer: *mut V = q.offset(n as isize);
-    let inner: *mut V = outer.offset(n as isize);
-    let taper: *mut V = inner.offset(n as isize);
-    {
-        let mut i: i32 = 0;
-        while i < count(pts) {
-            (*q.offset(i as isize)) = xy(at(pts, i));
-            i += 1;
-        }
-    }
+    let mut q = ring_vec(pts);
+    let mut outer: Vec<V> = vec![V::default(); q.len()];
+    let mut inner: Vec<V> = vec![V::default(); q.len()];
+    let mut taper: Vec<V> = vec![V::default(); q.len()];
     let rgb: u32 = finish(
         s,
         if !added_cuts.is_null() {
@@ -6005,59 +5676,72 @@ unsafe fn slab_model(s: *mut Scene, o: *mut Json, base: f64, added_cuts: *mut Js
             i += 1;
         }
     }
-    surface(s, q, n, z, thick, null_mut::<Json>(), rgb, holes);
+    surface(
+        s,
+        q.as_mut_ptr(),
+        n,
+        z,
+        thick,
+        null_mut::<Json>(),
+        rgb,
+        holes,
+    );
     drop(holes);
     let d: f64 = num(f, c"depth".as_ptr().cast_mut()) - thick;
     if d > 0.0f64
         && num(f, c"width".as_ptr().cast_mut()) > 0.0f64
         && (visible((*s).plan, c"footings".as_ptr().cast_mut(), true) as i32) != 0
     {
-        if !offset_ring(q, n, -num(f, c"offset".as_ptr().cast_mut()), outer) {
-            memcpy(
-                outer as *mut c_void,
-                q as *mut c_void,
-                ((n as usize) * size_of::<V>()),
-            );
+        if !offset_ring(
+            q.as_mut_ptr(),
+            n,
+            -num(f, c"offset".as_ptr().cast_mut()),
+            outer.as_mut_ptr(),
+        ) {
+            outer.copy_from_slice(&q);
         }
         let cut: bool = offset_ring(
-            q,
+            q.as_mut_ptr(),
             n,
             num(f, c"width".as_ptr().cast_mut()) - num(f, c"offset".as_ptr().cast_mut()),
-            inner,
+            inner.as_mut_ptr(),
         );
         let voids: *mut Json = node(ARRAY);
         if cut {
-            push(voids, ring_points(inner, n));
+            push(voids, ring_points(inner.as_mut_ptr(), n));
         }
-        surface(s, outer, n, z - thick, d, null_mut::<Json>(), rgb, voids);
+        surface(
+            s,
+            outer.as_mut_ptr(),
+            n,
+            z - thick,
+            d,
+            null_mut::<Json>(),
+            rgb,
+            voids,
+        );
         drop(voids);
         let cw: f64 = num(f, c"chamferWidth".as_ptr().cast_mut());
         let ch: f64 = clamp(num(f, c"chamferHeight".as_ptr().cast_mut()), 0.0f64, d);
         if (cut as i32) != 0
             && cw > 0.01f64
             && ch > 0.01f64
-            && (offset_ring(inner, n, cw, taper) as i32) != 0
+            && (offset_ring(inner.as_mut_ptr(), n, cw, taper.as_mut_ptr()) as i32) != 0
         {
-            {
-                let mut i: i32 = 0;
-                while i < n {
-                    {
-                        let j: i32 = (i + 1) % n;
-                        quad(
-                            s,
-                            xyz(*inner.offset(i as isize), z - thick - ch),
-                            xyz(*inner.offset(j as isize), z - thick - ch),
-                            xyz(*taper.offset(j as isize), z - thick),
-                            xyz(*taper.offset(i as isize), z - thick),
-                            rgb,
-                        );
-                    }
-                    i += 1;
-                }
+            let len = inner.len();
+            for i in 0..len {
+                let j = (i + 1) % len;
+                quad(
+                    s,
+                    xyz(inner[i], z - thick - ch),
+                    xyz(inner[j], z - thick - ch),
+                    xyz(taper[j], z - thick),
+                    xyz(taper[i], z - thick),
+                    rgb,
+                );
             }
         }
     }
-    free(q as *mut c_void);
 }
 
 /* The floor elevation denotes the walking surface. A raised finish builds up
@@ -6409,18 +6093,12 @@ unsafe fn foundation_objects(s: *mut Scene, l: *mut Json, rooms: *mut Faces) {
                     let o: *mut Json = at(pads, i);
                     let mut q: [V; 32] = [V::default(); 32];
                     setnum(o, c"width".as_ptr().cast_mut(), d);
-                    footprint(
-                        xy(o),
-                        0.0f64,
-                        pier_pad(f),
-                        pier_pad(f),
-                        &raw mut q as *mut V,
-                    );
+                    let pad_corners = footprint_points(xy(o), 0.0f64, pier_pad(f), pier_pad(f));
                     if visible(p, c"footings".as_ptr().cast_mut(), true) {
                         let pad: u32 = finish(s, f, c"footing".as_ptr().cast_mut(), 12039339u32);
                         block(
                             s,
-                            &raw mut q as *mut V,
+                            pad_corners,
                             base - number(f, c"footingDepth".as_ptr().cast_mut(), 8.0f64),
                             base,
                             pad,
@@ -6440,9 +6118,15 @@ unsafe fn foundation_objects(s: *mut Scene, l: *mut Json, rooms: *mut Faces) {
                             null_mut::<Json>(),
                         );
                     }
-                    footprint(xy(o), 0.0f64, 5.5f64, 5.5f64, &raw mut q as *mut V);
                     let post: u32 = finish(s, f, c"post".as_ptr().cast_mut(), 12031593u32);
-                    block(s, &raw mut q as *mut V, concrete, z - 9.25f64, post, post);
+                    block(
+                        s,
+                        footprint_points(xy(o), 0.0f64, 5.5f64, 5.5f64),
+                        concrete,
+                        z - 9.25f64,
+                        post,
+                        post,
+                    );
                 }
                 i += 1;
             }
@@ -7490,79 +7174,43 @@ unsafe fn roof_trim(s: *mut Scene, level: *mut Json) {
     free(lines as *mut c_void);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Hidden {
-    pub items: *mut *mut Json,
-    pub n: i32,
-}
-unsafe extern "C" fn pointer_order(first: *mut c_void, second: *mut c_void) -> i32 {
-    let a: usize = *(first as *mut *mut Json) as usize;
-    let b: usize = *(second as *mut *mut Json) as usize;
-    return (((a > b) as i32) - ((a < b) as i32));
+/// Walls that face the camera, as a sorted set of unique pointers.
+#[derive(Default)]
+struct Hidden(Vec<*mut Json>);
+
+impl Hidden {
+    fn new(mut walls: Vec<*mut Json>) -> Self {
+        walls.sort_unstable();
+        walls.dedup();
+        Self(walls)
+    }
+
+    fn contains(&self, wall: *mut Json) -> bool {
+        self.0.binary_search(&wall).is_ok()
+    }
 }
 
+/// # Safety
+/// `s` must be a live scene with live faces.
 unsafe fn hidden_walls(s: *mut Scene) -> Hidden {
-    let mut h: Hidden = Hidden::default();
     if !(*s).hide_facing || (*(*s).faces).edges == 0 {
-        return h;
+        return Hidden::default();
     }
-    h.items = (resize(
-        null_mut::<c_void>(),
-        (((*(*s).faces).edges as usize) * size_of::<*mut Json>()),
-    ) as *mut *mut Json);
-    {
-        let mut j: i32 = 0;
-        while j < (*(*s).faces).edges {
-            {
-                let e: Stretch = *(*(*s).faces).edge.offset(j as isize);
-                if facing_span(e, (*s).camera) {
-                    (*h.items.offset({
-                        let old = h.n;
-                        h.n += 1;
-                        old
-                    } as isize)) = e.wall;
-                }
-            }
-            j += 1;
+    let faces = (*s).faces;
+    let mut walls = Vec::new();
+    for j in 0..(*faces).edges {
+        let e: Stretch = *(*faces).edge.offset(j as isize);
+        if facing_span(e, (*s).camera) {
+            walls.push(e.wall);
         }
     }
-    qsort(
-        h.items as *mut c_void,
-        h.n as usize,
-        size_of::<*mut Json>(),
-        pointer_order as *mut c_void,
-    );
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < h.n {
-            if used == 0 || (*h.items.offset((used - 1) as isize)) != (*h.items.offset(i as isize))
-            {
-                (*h.items.offset({
-                    let old = used;
-                    used += 1;
-                    old
-                } as isize)) = *h.items.offset(i as isize);
-            }
-            i += 1;
-        }
-    }
-    h.n = used;
-    return h;
+    Hidden::new(walls)
 }
 
-unsafe fn object_hidden(hidden: Hidden, o: *mut Json) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < hidden.n {
-            if behind_wall(o, *hidden.items.offset(i as isize)) {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+/// # Safety
+/// `o` and every hidden wall must be live.
+unsafe fn object_hidden(hidden: &Hidden, o: *mut Json) -> bool {
+    hidden.0.iter().any(|&w| behind_wall(o, w))
 }
 
 #[no_mangle]
@@ -7590,7 +7238,7 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
         && (visible(p, c"terrain".as_ptr().cast_mut(), true) as i32) != 0
     {
         scene_part(s, null_mut::<Json>(), c"terrain".as_ptr().cast_mut());
-        terrain_mesh(p, s, null_mut::<c_void>(), null_mut::<c_void>());
+        terrain_mesh(p, s, None, null_mut::<c_void>());
         terrain_skirt(s);
     }
     if (show_site as i32) != 0
@@ -7819,12 +7467,9 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                 drop(through);
                 drop(above);
                 if rises.n != 0 {
-                    qsort(
-                        rises.items as *mut c_void,
-                        rises.n as usize,
-                        size_of::<Rise>(),
-                        wall_order as *mut c_void,
-                    );
+                    // SAFETY: `rises` was just built for this level and is
+                    // owned by the scene build.
+                    unsafe { sort_rises(rises) };
                 }
                 let hidden: Hidden = hidden_walls(s);
                 {
@@ -7875,15 +7520,7 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                                     true,
                                 ) as i32)
                                     != 0
-                                && (hidden.n == 0
-                                    || bsearch(
-                                        &raw mut w as *mut c_void,
-                                        hidden.items as *mut c_void,
-                                        hidden.n as usize,
-                                        size_of::<*mut Json>(),
-                                        pointer_order as *mut c_void,
-                                    )
-                                    .is_null()))
+                                && !hidden.contains(w))
                             {
                                 (*s).section_solid = true;
                                 scene_part(
@@ -7959,7 +7596,7 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                                         true,
                                     ) as i32)
                                         != 0
-                                    && !object_hidden(hidden, o)
+                                    && !object_hidden(&hidden, o)
                                 {
                                     scene_part(
                                         s,
@@ -7982,7 +7619,6 @@ pub unsafe extern "C" fn scene_build(s: *mut Scene) {
                         }
                     }
                 }
-                free(hidden.items as *mut c_void);
                 if !(*s).framing {
                     scene_part(s, null_mut::<Json>(), c"cabinets".as_ptr().cast_mut());
                     kitchen_model(s, l);
@@ -8028,16 +7664,17 @@ pub unsafe extern "C" fn solid_loop(
     if n < 3 || n > 8192 || hi <= lo {
         return;
     }
-    let q: *mut V = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
-    {
-        let mut i: i32 = 0;
-        while i < count(pts) {
-            (*q.offset(i as isize)) = xy(at(pts, i));
-            i += 1;
-        }
-    }
-    surface(s, q, n, hi, hi - lo, null_mut::<Json>(), rgb, holes);
-    free(q as *mut c_void);
+    let mut q = ring_vec(pts);
+    surface(
+        s,
+        q.as_mut_ptr(),
+        n,
+        hi,
+        hi - lo,
+        null_mut::<Json>(),
+        rgb,
+        holes,
+    );
 }
 
 #[no_mangle]
@@ -8055,6 +7692,8 @@ pub unsafe extern "C" fn bar_model(
     }
 }
 
+/// # Safety
+/// Same contract as [`tri`]; `corners` must point to four points.
 #[no_mangle]
 pub unsafe extern "C" fn model_block(
     s: *mut Scene,
@@ -8063,7 +7702,9 @@ pub unsafe extern "C" fn model_block(
     top: f64,
     rgb: u32,
 ) {
-    block(s, corners, bottom, top, rgb, rgb);
+    // SAFETY: guaranteed by the caller; the corners are copied before any
+    // callback runs.
+    block(s, unsafe { corners4(corners) }, bottom, top, rgb, rgb);
 }
 
 #[no_mangle]

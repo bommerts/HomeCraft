@@ -1533,7 +1533,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
             c"%s".as_ptr().cast_mut(),
             style,
         );
-        ui.on_edit = new_fence_changed as *mut c_void;
+        ui.on_edit = Some(new_fence_changed);
         ui.context = &raw mut d as *mut c_void;
     }
     if inspect_settings(&raw mut ui) {
@@ -1871,7 +1871,9 @@ unsafe extern "C" fn finish_site(pts: *mut Json) {
 #[no_mangle]
 pub unsafe extern "C" fn site_sketch() -> bool {
     return app.view == PLAN_VIEW
-        && app.sketch_done == (finish_site as *mut c_void)
+        && app
+            .sketch_done
+            .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_site as SketchDone))
         && app.edit_mode == 0;
 }
 
@@ -2245,13 +2247,7 @@ pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
         if cmd == DRIVE || cmd == SIDEWALK {
             base = cmd;
         }
-        start_sketch(
-            base,
-            cmd,
-            !open,
-            finish_site as *mut c_void,
-            null_mut::<Json>(),
-        );
+        start_sketch(base, cmd, !open, Some(finish_site), null_mut::<Json>());
     }
     return true;
 }
@@ -2341,7 +2337,7 @@ unsafe fn describe_terrain(draft: *mut Json, t: *mut Json, f: *mut TerrainField)
         terrain_triangles(
             f,
             (*f).rings,
-            ground_measure as *mut c_void,
+            Some(ground_measure),
             &raw mut m as *mut c_void,
         );
         snprintf(
@@ -3531,7 +3527,7 @@ unsafe fn edit_fence(o: *mut Json) {
         fields: &raw mut f as *mut Setting,
         count: n,
         context: &raw mut e as *mut c_void,
-        on_edit: fence_edited as *mut c_void,
+        on_edit: Some(fence_edited),
         ..Default::default()
     };
     'cycle1: loop {
@@ -4039,7 +4035,7 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
         count: n,
         defaults: initial,
         context: &raw mut edit as *mut c_void,
-        on_edit: site_feature_changed as *mut c_void,
+        on_edit: Some(site_feature_changed),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {

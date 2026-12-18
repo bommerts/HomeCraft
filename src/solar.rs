@@ -1237,7 +1237,7 @@ unsafe fn location_dialog() {
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 15]>() / size_of::<Setting>()) as i32),
         context: &raw mut form as *mut c_void,
-        on_edit: clock_preview as *mut c_void,
+        on_edit: Some(clock_preview),
         ..Default::default()
     };
     let before: *mut Json = app.render_preview;
@@ -2937,7 +2937,7 @@ unsafe fn render_study(
             app.instance,
             (204u16 as u64) as *mut u16,
             app.main,
-            sheet_progress as *mut c_void,
+            sheet_progress,
             &raw mut s as i64,
         ) == 1i64;
     } else {
@@ -3104,7 +3104,7 @@ unsafe fn save_study_images(current: *mut Json) {
         target: sun,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
-        on_edit: study_output_fields as *mut c_void,
+        on_edit: Some(study_output_fields),
         ..Default::default()
     };
     let path: *mut u16 = file_buffer();

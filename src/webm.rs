@@ -17,7 +17,6 @@ use crate::{
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
 };
 use std::ffi::c_void;
-use std::mem::transmute;
 use std::ptr::{null_mut, NonNull};
 use std::slice;
 
@@ -368,15 +367,12 @@ impl<O: Output> Muxer<O> {
     }
 }
 
-/// Call a COM method. Its slot is untyped, so the signature is given here.
-///
-/// The object must be live and the argument types must match the Windows SDK.
+/// The caller must keep the COM object and all arguments alive for the call.
+/// Each method has its Windows ABI signature in sys.rs.
 macro_rules! com {
-    ($p:expr, $method:ident($($arg:expr => $type:ty),*) -> $result:ty) => {{
+    ($p:expr, $method:ident($($arg:expr),* $(,)?)) => {{
         let p = $p;
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut _ $(, $type)*) -> $result>(
-            (*(*p).lpVtbl).$method,
-        )(p $(, $arg)*)
+        ((*(*p).lpVtbl).$method)(p $(, $arg)*)
     }};
 }
 
@@ -400,7 +396,7 @@ impl<T> Drop for Com<T> {
         // SAFETY: every COM interface starts with the IUnknown methods, and
         // `from_raw` passed the reference to this object.
         unsafe {
-            com!(self.ptr().cast::<IUnknown>(), Release() -> u32);
+            com!(self.ptr().cast::<IUnknown>(), Release());
         }
     }
 }
@@ -417,29 +413,23 @@ impl Output for NativeStream {
         // SAFETY: the movie keeps its stream until after `webm_end`. Write only
         // reads the source, although its C type is not const.
         unsafe {
-            com!(self.0, Write(
-                bytes.as_ptr().cast_mut() => *mut u8,
-                n => u32,
-                &raw mut done => *mut u32
-            ) -> i32)
-                >= 0
-                && done == n
+            com!(self.0, Write(bytes.as_ptr().cast_mut(), n, &raw mut done)) >= 0 && done == n
         }
     }
 
     fn seek(&mut self, position: u32) -> bool {
         // SAFETY: as for `write`.
-        unsafe { com!(self.0, SetCurrentPosition(position.into() => u64) -> i32) >= 0 }
+        unsafe { com!(self.0, SetCurrentPosition(position.into())) >= 0 }
     }
 
     fn flush(&mut self) -> bool {
         // SAFETY: as for `write`.
-        unsafe { com!(self.0, Flush() -> i32) >= 0 }
+        unsafe { com!(self.0, Flush()) >= 0 }
     }
 }
 
 unsafe fn send(tr: &Com<IMFTransform>, message: i32) -> bool {
-    com!(tr.ptr(), ProcessMessage(message => i32, 0 => u64) -> i32) >= 0
+    com!(tr.ptr(), ProcessMessage(message, 0)) >= 0
 }
 
 /// Find a VP9 encoder. With an input type, it must also accept both types.
@@ -481,25 +471,23 @@ unsafe fn open_encoder(
     out: *mut IMFMediaType,
 ) -> Option<Com<IMFTransform>> {
     let mut tr: *mut IMFTransform = null_mut();
-    if com!(activate.ptr(), ActivateObject(
-        &raw mut IID_IMFTransform => *mut _GUID,
-        (&raw mut tr).cast() => *mut *mut c_void
-    ) -> i32)
-        < 0
+    if com!(
+        activate.ptr(),
+        ActivateObject(&raw mut IID_IMFTransform, (&raw mut tr).cast())
+    ) < 0
     {
         return None;
     }
     let tr = Com::from_raw(tr)?;
     if !in_.is_null()
-        && (com!(tr.ptr(), SetOutputType(0 => u32, out => *mut IMFMediaType, 0 => u32) -> i32) < 0
-            || com!(tr.ptr(), SetInputType(0 => u32, in_ => *mut IMFMediaType, 0 => u32) -> i32)
-                < 0)
+        && (com!(tr.ptr(), SetOutputType(0, out, 0)) < 0
+            || com!(tr.ptr(), SetInputType(0, in_, 0)) < 0)
     {
         std::mem::drop(tr);
-        com!(activate.ptr(), ShutdownObject() -> i32);
+        com!(activate.ptr(), ShutdownObject());
         return None;
     }
-    com!(activate.ptr(), DetachObject() -> i32);
+    com!(activate.ptr(), DetachObject());
     Some(tr)
 }
 
@@ -540,14 +528,12 @@ unsafe fn output_sample(info: &_MFT_OUTPUT_STREAM_INFO) -> Option<Com<IMFSample>
         return None;
     }
     let sample = Com::from_raw(sample)?;
-    (com!(sample.ptr(), AddBuffer(buffer.ptr() => *mut IMFMediaBuffer) -> i32) >= 0)
-        .then_some(sample)
+    (com!(sample.ptr(), AddBuffer(buffer.ptr())) >= 0).then_some(sample)
 }
 
 unsafe fn write_sample(mux: &mut Muxer<NativeStream>, sample: *mut IMFSample) -> bool {
     let mut data: *mut IMFMediaBuffer = null_mut();
-    if com!(sample, ConvertToContiguousBuffer(&raw mut data => *mut *mut IMFMediaBuffer) -> i32) < 0
-    {
+    if com!(sample, ConvertToContiguousBuffer(&raw mut data)) < 0 {
         return false;
     }
     let Some(data) = Com::from_raw(data) else {
@@ -555,28 +541,18 @@ unsafe fn write_sample(mux: &mut Muxer<NativeStream>, sample: *mut IMFSample) ->
     };
     let mut bytes: *mut u8 = null_mut();
     let mut size = 0;
-    if com!(data.ptr(), Lock(
-        &raw mut bytes => *mut *mut u8,
-        null_mut() => *mut u32,
-        &raw mut size => *mut u32
-    ) -> i32)
-        < 0
-    {
+    if com!(data.ptr(), Lock(&raw mut bytes, null_mut(), &raw mut size)) < 0 {
         return false;
     }
     // The buffer stays locked, and so in place, while its bytes are borrowed.
     let ok = !bytes.is_null() && mux.block(slice::from_raw_parts(bytes, size as usize));
-    com!(data.ptr(), Unlock() -> i32);
+    com!(data.ptr(), Unlock());
     ok
 }
 
 impl WebM {
     unsafe fn input(&mut self, sample: *mut IMFSample) -> i32 {
-        com!(self.encoder.ptr(), ProcessInput(
-            0 => u32,
-            sample => *mut IMFSample,
-            0 => u32
-        ) -> i32)
+        com!(self.encoder.ptr(), ProcessInput(0, sample, 0))
     }
 
     /// Pull all pending samples before sending another frame. Finishing a clip
@@ -603,12 +579,10 @@ impl WebM {
                 pEvents: null_mut(),
             };
             let mut status = 0;
-            let hr = com!(self.encoder.ptr(), ProcessOutput(
-                0 => u32,
-                1 => u32,
-                &raw mut out => *mut _MFT_OUTPUT_DATA_BUFFER,
-                &raw mut status => *mut u32
-            ) -> i32);
+            let hr = com!(
+                self.encoder.ptr(),
+                ProcessOutput(0, 1, &raw mut out, &raw mut status)
+            );
             std::mem::drop(Com::<IMFCollection>::from_raw(out.pEvents));
             // A sample that replaced ours, or came with the output, is ours too.
             let _provided = if out.pSample == given {
@@ -666,11 +640,7 @@ pub unsafe extern "C" fn webm_begin(
         },
         mux: Muxer::new(NativeStream(file), fps),
     };
-    if com!(m.encoder.ptr(), GetOutputStreamInfo(
-        0 => u32,
-        &raw mut m.info => *mut _MFT_OUTPUT_STREAM_INFO
-    ) -> i32)
-        < 0
+    if com!(m.encoder.ptr(), GetOutputStreamInfo(0, &raw mut m.info)) < 0
         || !send(&m.encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)
         || !send(&m.encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM)
         || !m.mux.start(w as u32, h as u32)

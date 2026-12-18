@@ -3,7 +3,12 @@ use crate::*;
 #[derive(Copy, Clone)]
 struct SvgFactoryOps {
     pub reserved: [*mut c_void; 13],
-    pub create_wic: *mut c_void,
+    pub create_wic: unsafe extern "system" fn(
+        *mut SvgFactory,
+        *mut IWICBitmap,
+        *mut D2D1_RENDER_TARGET_PROPERTIES,
+        *mut *mut IUnknown,
+    ) -> i32,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -14,14 +19,19 @@ struct SvgFactory {
 #[derive(Copy, Clone)]
 struct SvgTargetOps {
     pub reserved: [*mut c_void; 30],
-    pub transform: *mut c_void,
+    pub transform: unsafe extern "system" fn(*mut SvgTarget, *mut D2D_MATRIX_3X2_F),
     pub reserved2: [*mut c_void; 16],
-    pub clear: *mut c_void,
-    pub begin: *mut c_void,
-    pub end: *mut c_void,
+    pub clear: unsafe extern "system" fn(*mut SvgTarget, *mut _D3DCOLORVALUE),
+    pub begin: unsafe extern "system" fn(*mut SvgTarget),
+    pub end: unsafe extern "system" fn(*mut SvgTarget, *mut u64, *mut u64) -> i32,
     pub reserved3: [*mut c_void; 65],
-    pub create_svg: *mut c_void,
-    pub draw_svg: *mut c_void,
+    pub create_svg: unsafe extern "system" fn(
+        *mut SvgTarget,
+        *mut IStream,
+        D2D_SIZE_F,
+        *mut *mut IUnknown,
+    ) -> i32,
+    pub draw_svg: unsafe extern "system" fn(*mut SvgTarget, *mut IUnknown),
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -120,26 +130,19 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
     {
         return false;
     }
-    let mut valid: bool = (transmute::<
-        *mut c_void,
-        unsafe extern "C" fn(*mut IXmlReader, u32, i64) -> i32,
-    >((*(*reader).lpVtbl).SetProperty)(
+    let mut valid: bool = (((*(*reader).lpVtbl).SetProperty)(
         reader,
         XmlReaderProperty_DtdProcessing as u32,
         DtdProcessing_Prohibit as i64,
     ) >= 0
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IXmlReader, u32, i64) -> i32>(
-            (*(*reader).lpVtbl).SetProperty,
-        )(reader, XmlReaderProperty_MaxElementDepth as u32, 64i64)
+        && ((*(*reader).lpVtbl).SetProperty)(
+            reader,
+            XmlReaderProperty_MaxElementDepth as u32,
+            64i64,
+        ) >= 0
+        && ((*(*reader).lpVtbl).SetProperty)(reader, XmlReaderProperty_XmlResolver as u32, 0i64)
             >= 0
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IXmlReader, u32, i64) -> i32>(
-            (*(*reader).lpVtbl).SetProperty,
-        )(reader, XmlReaderProperty_XmlResolver as u32, 0i64)
-            >= 0
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IXmlReader, *mut IUnknown) -> i32>(
-            (*(*reader).lpVtbl).SetInput,
-        )(reader, src as *mut IUnknown)
-            >= 0);
+        && ((*(*reader).lpVtbl).SetInput)(reader, src as *mut IUnknown) >= 0);
     let mut type_: i32 = 0;
     let mut hr: i32 = 0;
     let mut w: f64 = 0.0f64;
@@ -147,15 +150,11 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
     let mut box_: V = V::default();
     let mut elements: i32 = 0;
     let mut attrs: i32 = 0;
-    'cycle1: while ((valid as i32) != 0
-        && {
-            let value = transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut IXmlReader, *mut i32) -> i32,
-            >((*(*reader).lpVtbl).Read)(reader, &raw mut type_);
-            hr = value;
-            value
-        } == 0)
+    'cycle1: while ((valid as i32) != 0 && {
+        let value = ((*(*reader).lpVtbl).Read)(reader, &raw mut type_);
+        hr = value;
+        value
+    } == 0)
     {
         if type_ == XmlNodeType_ProcessingInstruction || type_ == XmlNodeType_DocumentType {
             valid = false;
@@ -172,12 +171,7 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
             elements += 1;
             elements
         } > 50000
-            || transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut IXmlReader, *mut *mut u16, *mut u32) -> i32,
-            >((*(*reader).lpVtbl).GetLocalName)(
-                reader, &raw mut name, null_mut::<u32>()
-            ) < 0
+            || ((*(*reader).lpVtbl).GetLocalName)(reader, &raw mut name, null_mut::<u32>()) < 0
             || (elements == 1 && wcscmp(name, wide_ptr!("svg")) != 0)
             || _wcsicmp(name, wide_ptr!("script")) == 0
             || _wcsicmp(name, wide_ptr!("foreignObject")) == 0
@@ -185,26 +179,14 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
             valid = false;
             break 'cycle1;
         }
-        hr = transmute::<*mut c_void, unsafe extern "C" fn(*mut IXmlReader) -> i32>(
-            (*(*reader).lpVtbl).MoveToFirstAttribute,
-        )(reader);
+        hr = ((*(*reader).lpVtbl).MoveToFirstAttribute)(reader);
         'cycle2: while hr == 0 {
             if {
                 attrs += 1;
                 attrs
             } > 300000
-                || transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut IXmlReader, *mut *mut u16, *mut u32) -> i32,
-                >((*(*reader).lpVtbl).GetLocalName)(
-                    reader, &raw mut name, null_mut::<u32>()
-                ) < 0
-                || transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut IXmlReader, *mut *mut u16, *mut u32) -> i32,
-                >((*(*reader).lpVtbl).GetValue)(
-                    reader, &raw mut value, null_mut::<u32>()
-                ) < 0
+                || ((*(*reader).lpVtbl).GetLocalName)(reader, &raw mut name, null_mut::<u32>()) < 0
+                || ((*(*reader).lpVtbl).GetValue)(reader, &raw mut value, null_mut::<u32>()) < 0
             {
                 valid = false;
                 break 'cycle2;
@@ -224,22 +206,13 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
                     box_ = svg_box(value);
                 }
             }
-            hr = transmute::<*mut c_void, unsafe extern "C" fn(*mut IXmlReader) -> i32>(
-                (*(*reader).lpVtbl).MoveToNextAttribute,
-            )(reader);
+            hr = ((*(*reader).lpVtbl).MoveToNextAttribute)(reader);
         }
-        if hr < 0
-            || transmute::<*mut c_void, unsafe extern "C" fn(*mut IXmlReader) -> i32>(
-                (*(*reader).lpVtbl).MoveToElement,
-            )(reader)
-                < 0
-        {
+        if hr < 0 || ((*(*reader).lpVtbl).MoveToElement)(reader) < 0 {
             valid = false;
         }
     }
-    transmute::<*mut c_void, unsafe extern "C" fn(*mut IXmlReader) -> u32>(
-        (*(*reader).lpVtbl).Release,
-    )(reader);
+    ((*(*reader).lpVtbl).Release)(reader);
     if !valid || hr != 1 || elements == 0 {
         return false;
     }
@@ -269,10 +242,7 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
     }
     (*size).width = w as f32;
     (*size).height = h as f32;
-    return (transmute::<
-        *mut c_void,
-        unsafe extern "C" fn(*mut IStream, _LARGE_INTEGER, u32, *mut _ULARGE_INTEGER) -> i32,
-    >((*(*src).lpVtbl).Seek)(
+    return (((*(*src).lpVtbl).Seek)(
         src,
         zeroed::<_LARGE_INTEGER>(),
         STREAM_SEEK_SET as u32,
@@ -306,35 +276,13 @@ unsafe fn draw_vector(
         null_mut::<D2D1_FACTORY_OPTIONS>(),
         &raw mut factory as *mut *mut c_void,
     ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut SvgFactory,
-                *mut IWICBitmap,
-                *mut D2D1_RENDER_TARGET_PROPERTIES,
-                *mut *mut IUnknown,
-            ) -> i32,
-        >((*(*factory).methods).create_wic)(
-            factory, bitmap, &raw mut p, &raw mut target
-        ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IUnknown, *mut _GUID, *mut *mut c_void) -> i32,
-        >((*(*target).lpVtbl).QueryInterface)(
+        && ((*(*factory).methods).create_wic)(factory, bitmap, &raw mut p, &raw mut target) >= 0
+        && ((*(*target).lpVtbl).QueryInterface)(
             target,
             &raw mut iid_context,
             &raw mut t as *mut *mut c_void,
         ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut SvgTarget,
-                *mut IStream,
-                D2D_SIZE_F,
-                *mut *mut IUnknown,
-            ) -> i32,
-        >((*(*t).methods).create_svg)(t, src, size, &raw mut doc)
-            >= 0);
+        && ((*(*t).methods).create_svg)(t, src, size, &raw mut doc) >= 0);
     if ok {
         let mut transform: D2D_MATRIX_3X2_F = zeroed::<D2D_MATRIX_3X2_F>();
         transform.anon.second._11 = (w as f32) / size.width;
@@ -344,41 +292,23 @@ unsafe fn draw_vector(
             transform.anon.second._32 = value;
             value
         };
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut SvgTarget)>((*(*t).methods).begin)(t);
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut SvgTarget, *mut _D3DCOLORVALUE)>(
-            (*(*t).methods).clear,
-        )(t, null_mut::<_D3DCOLORVALUE>());
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut SvgTarget, *mut D2D_MATRIX_3X2_F)>(
-            (*(*t).methods).transform,
-        )(t, &raw mut transform);
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut SvgTarget, *mut IUnknown)>(
-            (*(*t).methods).draw_svg,
-        )(t, doc);
-        ok = transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut SvgTarget, *mut u64, *mut u64) -> i32,
-        >((*(*t).methods).end)(t, null_mut::<u64>(), null_mut::<u64>())
-            >= 0;
+        ((*(*t).methods).begin)(t);
+        ((*(*t).methods).clear)(t, null_mut::<_D3DCOLORVALUE>());
+        ((*(*t).methods).transform)(t, &raw mut transform);
+        ((*(*t).methods).draw_svg)(t, doc);
+        ok = ((*(*t).methods).end)(t, null_mut::<u64>(), null_mut::<u64>()) >= 0;
     }
     if !doc.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IUnknown) -> u32>(
-            (*(*doc).lpVtbl).Release,
-        )(doc);
+        ((*(*doc).lpVtbl).Release)(doc);
     }
     if !t.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IUnknown) -> u32>(
-            (*(*(t as *mut IUnknown)).lpVtbl).Release,
-        )(t as *mut IUnknown);
+        ((*(*(t as *mut IUnknown)).lpVtbl).Release)(t as *mut IUnknown);
     }
     if !target.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IUnknown) -> u32>(
-            (*(*target).lpVtbl).Release,
-        )(target);
+        ((*(*target).lpVtbl).Release)(target);
     }
     if !factory.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IUnknown) -> u32>(
-            (*(*(factory as *mut IUnknown)).lpVtbl).Release,
-        )(factory as *mut IUnknown);
+        ((*(*(factory as *mut IUnknown)).lpVtbl).Release)(factory as *mut IUnknown);
     }
     return ok;
 }
@@ -409,11 +339,7 @@ pub unsafe extern "C" fn svg_picture(
     }
     let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
     let mut size: D2D_SIZE_F = D2D_SIZE_F::default();
-    let mut ok: bool = (transmute::<
-        *mut c_void,
-        unsafe extern "C" fn(*mut IStream, *mut tagSTATSTG, u32) -> i32,
-    >((*(*src).lpVtbl).Stat)(src, &raw mut stat, STATFLAG_NONAME as u32)
-        >= 0
+    let mut ok: bool = (((*(*src).lpVtbl).Stat)(src, &raw mut stat, STATFLAG_NONAME as u32) >= 0
         && stat.cbSize.QuadPart > 0u64
         && stat.cbSize.QuadPart <= ((8u32 * 1024u32 * 1024u32) as u64)
         && (svg_viewport(src, &raw mut size) as i32) != 0);
@@ -425,17 +351,7 @@ pub unsafe extern "C" fn svg_picture(
         );
         let w: i32 = fmax(1.0f64, round((size.width as f64) * scale)) as i32;
         let h: i32 = fmax(1.0f64, round((size.height as f64) * scale)) as i32;
-        ok = (transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut IWICImagingFactory,
-                u32,
-                u32,
-                *mut _GUID,
-                i32,
-                *mut *mut IWICBitmap,
-            ) -> i32,
-        >((*(*factory).lpVtbl).CreateBitmap)(
+        ok = (((*(*factory).lpVtbl).CreateBitmap)(
             factory,
             w as u32,
             h as u32,
@@ -447,10 +363,7 @@ pub unsafe extern "C" fn svg_picture(
         if ok {
             let data: *mut u32 =
                 (resize(null_mut::<c_void>(), (w as usize) * (h as usize) * 4usize) as *mut u32);
-            ok = (transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut IWICBitmap, *mut WICRect, u32, u32, *mut u8) -> i32,
-            >((*(*bitmap).lpVtbl).CopyPixels)(
+            ok = (((*(*bitmap).lpVtbl).CopyPixels)(
                 bitmap,
                 null_mut::<WICRect>(),
                 (4 * w) as u32,
@@ -491,13 +404,9 @@ pub unsafe extern "C" fn svg_picture(
         }
     }
     if !bitmap.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmap) -> u32>(
-            (*(*bitmap).lpVtbl).Release,
-        )(bitmap);
+        ((*(*bitmap).lpVtbl).Release)(bitmap);
     }
-    transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream) -> u32>((*(*src).lpVtbl).Release)(
-        src,
-    );
+    ((*(*src).lpVtbl).Release)(src);
     return ok;
 }
 
@@ -508,11 +417,7 @@ parser accepts only our resource format, never an imported drawing. */
 unsafe fn icon_write(out: *mut IStream, data: *mut i8, n: usize) -> bool {
     let mut written: u32 = 0;
     return (n <= ((1024 * 1024) as usize)
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IStream, *mut c_void, u32, *mut u32) -> i32,
-        >((*(*out).lpVtbl).Write)(out, data as *mut c_void, n as u32, &raw mut written)
-            >= 0
+        && ((*(*out).lpVtbl).Write)(out, data as *mut c_void, n as u32, &raw mut written) >= 0
         && (written as usize) == n);
 }
 
@@ -768,10 +673,7 @@ unsafe fn icon_markup(data: *mut u8, bytes: usize, dark: bool) -> *mut IStream {
     }
     ok = ((ok as i32) != 0
         && (icon_write(stream, p, strlen(p)) as i32) != 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IStream, _LARGE_INTEGER, u32, *mut _ULARGE_INTEGER) -> i32,
-        >((*(*stream).lpVtbl).Seek)(
+        && ((*(*stream).lpVtbl).Seek)(
             stream,
             zeroed::<_LARGE_INTEGER>(),
             STREAM_SEEK_SET as u32,
@@ -782,9 +684,7 @@ unsafe fn icon_markup(data: *mut u8, bytes: usize, dark: bool) -> *mut IStream {
     }
     free(copy0 as *mut c_void);
     if !ok && !stream.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream) -> u32>(
-            (*(*stream).lpVtbl).Release,
-        )(stream);
+        ((*(*stream).lpVtbl).Release)(stream);
         stream = null_mut::<IStream>();
     }
     return stream;
@@ -830,17 +730,7 @@ pub unsafe extern "C" fn paint_icon_sheet(n: i32, px: i32, dark: bool, icons: *m
             &raw mut IID_IWICImagingFactory,
             &raw mut factory as *mut *mut c_void,
         ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut IWICImagingFactory,
-                u32,
-                u32,
-                *mut _GUID,
-                i32,
-                *mut *mut IWICBitmap,
-            ) -> i32,
-        >((*(*factory).lpVtbl).CreateBitmap)(
+        && ((*(*factory).lpVtbl).CreateBitmap)(
             factory,
             w as u32,
             h as u32,
@@ -868,10 +758,7 @@ pub unsafe extern "C" fn paint_icon_sheet(n: i32, px: i32, dark: bool, icons: *m
                     Width: px,
                     Height: px,
                 };
-                ok = (transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut IWICBitmap, *mut WICRect, u32, u32, *mut u8) -> i32,
-                >((*(*bitmap).lpVtbl).CopyPixels)(
+                ok = (((*(*bitmap).lpVtbl).CopyPixels)(
                     bitmap,
                     &raw mut box_,
                     (px * 4) as u32,
@@ -883,19 +770,13 @@ pub unsafe extern "C" fn paint_icon_sheet(n: i32, px: i32, dark: bool, icons: *m
         }
     }
     if !bitmap.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmap) -> u32>(
-            (*(*bitmap).lpVtbl).Release,
-        )(bitmap);
+        ((*(*bitmap).lpVtbl).Release)(bitmap);
     }
     if !factory.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICImagingFactory) -> u32>(
-            (*(*factory).lpVtbl).Release,
-        )(factory);
+        ((*(*factory).lpVtbl).Release)(factory);
     }
     if !src.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream) -> u32>(
-            (*(*src).lpVtbl).Release,
-        )(src);
+        ((*(*src).lpVtbl).Release)(src);
     }
     if hr >= 0 {
         CoUninitialize();

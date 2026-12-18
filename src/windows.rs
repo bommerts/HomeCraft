@@ -2751,7 +2751,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                     app.instance,
                     (236u16 as u64) as *mut u16,
                     app.main,
-                    help_proc as *mut c_void,
+                    help_proc,
                     0i64,
                 ) == 10i64
                 {

@@ -504,7 +504,7 @@ pub unsafe extern "C" fn sheet_output(
         owner: h,
         ..Default::default()
     };
-    ui.diagram = output_preview as *mut c_void;
+    ui.diagram = Some(output_preview);
     ui.context = &raw mut context as *mut c_void;
     'cycle1: while inspect_settings(&raw mut ui) {
         let n: i32 = output_pages(a, page, d, &raw mut order as *mut i32);
@@ -813,7 +813,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
             app.instance,
             (211u16 as u64) as *mut u16,
             owner,
-            preview_dialog as *mut c_void,
+            preview_dialog,
             &raw mut e as i64,
         );
         drop(e.layout);
@@ -926,7 +926,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
         owner: owner,
         ..Default::default()
     };
-    ui.diagram = output_preview as *mut c_void;
+    ui.diagram = Some(output_preview);
     ui.context = &raw mut context as *mut c_void;
     if inspect_settings(&raw mut ui) {
         let layout: *mut Json = quick_sheets(plan(), setup);
@@ -4345,7 +4345,7 @@ LY_PREVIEW => {
 {
 let mut preview: Preview = Preview { layout: layout, page:  if  index < 0  { 0 } else { index } , ..Default::default() };
 if  count(a) != 0  {
-native_dialog( app .instance,  ( 211u16  as u64) as *mut u16 , h,  preview_dialog as *mut c_void ,   &raw mut preview  as i64 );
+native_dialog( app .instance,  ( 211u16  as u64) as *mut u16 , h,  preview_dialog ,   &raw mut preview  as i64 );
 }
 else {
 quick_output(h, LY_PREVIEW);
@@ -6071,7 +6071,7 @@ pub unsafe extern "C" fn open_sheets(cmd: i32) {
         202,
         sheet_dialog as *mut c_void,
         session as *mut c_void,
-        destroy_sheet_editor as *mut c_void,
+        Some(destroy_sheet_editor),
     ) {
         destroy_sheet_editor(session as *mut c_void);
         warning(

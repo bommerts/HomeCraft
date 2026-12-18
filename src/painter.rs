@@ -1546,7 +1546,7 @@ unsafe fn adjusted_copy(
         count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
         ..Default::default()
     };
-    ui.on_edit = copy_fields as *mut c_void;
+    ui.on_edit = Some(copy_fields);
     let mut draft: *mut Json = null_mut::<Json>();
     if inspect_settings(&raw mut ui) {
         let all: bool = is(

@@ -1012,7 +1012,7 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
         fit: option(look, c"fit".as_ptr().cast_mut(), true),
         ..Default::default()
     };
-    let mut ui: Inspector = Inspector { title:   &raw mut title  as *mut u16 , target: changes, fields:   &raw mut f  as *mut Setting , count: n, defaults: look, context:   &raw mut form  as *mut c_void , on_edit:  camera_controls as *mut c_void , help: wide_ptr!("Set the view direction and camera height under Position. The camera angle runs counterclockwise from the plan's X axis. Backdrop sets what appears behind the model. For elevations and sections, clipping controls which parts of the model are visible."), ..Default::default() };
+    let mut ui: Inspector = Inspector { title:   &raw mut title  as *mut u16 , target: changes, fields:   &raw mut f  as *mut Setting , count: n, defaults: look, context:   &raw mut form  as *mut c_void , on_edit:  Some(camera_controls), help: wide_ptr!("Set the view direction and camera height under Position. The camera angle runs counterclockwise from the plan's X axis. Backdrop sets what appears behind the model. For elevations and sections, clipping controls which parts of the model are visible."), ..Default::default() };
     form.ui = &raw mut ui;
     let mut ok: bool = false;
     'cycle1: while inspect_settings(&raw mut ui) {

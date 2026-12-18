@@ -1247,7 +1247,7 @@ unsafe fn collect_segments(s: *mut LineSource) {
             (*s).imported,
             false,
             null_mut::<i32>(),
-            imported_lines as *mut c_void,
+            Some(imported_lines),
             s as *mut c_void,
         ) {
             (*s).too_many = true;
@@ -2021,8 +2021,8 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
         ..Default::default()
     };
     ui.context = &raw mut c as *mut c_void;
-    ui.on_edit = trace_controls as *mut c_void;
-    ui.diagram = trace_preview as *mut c_void;
+    ui.on_edit = Some(trace_controls);
+    ui.diagram = Some(trace_preview);
     configure_source(&raw mut c, initial);
     let mut added: i32 = 0;
     if inspect_settings(&raw mut ui) {

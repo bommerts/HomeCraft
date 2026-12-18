@@ -371,16 +371,40 @@ impl<'a> PlanRef<'a> {
         Self(child.and_then(|p| unsafe { Node::from_raw(p) }))
     }
 
+    pub(crate) fn kind(self) -> i32 {
+        self.0.map_or(NIL, Node::kind)
+    }
+
+    pub(crate) fn children(self) -> impl Iterator<Item = Self> {
+        self.0
+            .into_iter()
+            .flat_map(|parent| parent.children())
+            .map(Self)
+    }
+
+    pub(crate) fn as_text(self) -> &'a CStr {
+        self.0
+            .filter(|n| n.kind() == STRING)
+            .and_then(Node::value)
+            .map_or(c"", CText::as_cstr)
+    }
+
+    pub(crate) fn id(self) -> &'a CStr {
+        self.text(c"id")
+    }
+
+    pub(crate) fn find_id(self, id: &CStr) -> Self {
+        self.children()
+            .find(|n| n.is(c"id", id))
+            .unwrap_or(Self(None))
+    }
+
     pub(crate) fn key(self) -> Option<&'a CStr> {
         self.0.and_then(Node::key).map(CText::as_cstr)
     }
 
     pub(crate) fn text(self, name: &CStr) -> &'a CStr {
-        self.field(name)
-            .0
-            .filter(|n| n.kind() == STRING)
-            .and_then(Node::value)
-            .map_or(c"", CText::as_cstr)
+        self.field(name).as_text()
     }
 
     pub(crate) fn is(self, name: &CStr, expected: &CStr) -> bool {
@@ -412,6 +436,139 @@ impl<'a> PlanRef<'a> {
 
     pub(crate) fn flag(self, name: &CStr) -> bool {
         self.option(name, false)
+    }
+}
+
+/// One exclusive edit of a tree. A view or child borrows its parent,
+/// so replacing a field while its contents are still in use cannot compile.
+/// Missing nodes propagate as empty views and ignore writes.
+pub(crate) struct PlanEdit<'a> {
+    root: Tree,
+    lifetime: PhantomData<&'a mut Json>,
+}
+
+impl<'a> PlanEdit<'a> {
+    /// # Safety
+    /// The tree must be null or live, editable and exclusively available
+    /// for this borrow. No callbacks may edit or release it during the borrow.
+    pub(crate) unsafe fn from_raw(root: Tree) -> Self {
+        Self {
+            root,
+            lifetime: PhantomData,
+        }
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut Json {
+        self.root
+    }
+
+    pub(crate) fn view(&self) -> PlanRef<'_> {
+        // SAFETY: the view cannot outlive this shared borrow.
+        unsafe { PlanRef::from_raw(self.root) }
+    }
+
+    pub(crate) fn field(&mut self, name: &CStr) -> PlanEdit<'_> {
+        let child = raw(self.view().field(name).0);
+        // SAFETY: the parent remains exclusively borrowed until this edit ends.
+        unsafe { PlanEdit::from_raw(child) }
+    }
+
+    /// Borrow two separate fields for an edit that depends on a sibling.
+    pub(crate) fn field_with(&mut self, name: &CStr, other: &CStr) -> (PlanEdit<'_>, PlanRef<'_>) {
+        let target = raw(self.view().field(name).0);
+        let sibling = raw(self.view().field(other).0);
+        assert!(target.is_null() || target != sibling);
+        // SAFETY: tree children have separate ownership and neither field
+        // can be replaced through the parent for the lifetime of the pair.
+        unsafe { (PlanEdit::from_raw(target), PlanRef::from_raw(sibling)) }
+    }
+
+    pub(crate) fn set_null(&mut self, name: &CStr) {
+        self.replace(name, Owned::new(NIL));
+    }
+
+    pub(crate) fn at(&mut self, index: i32) -> PlanEdit<'_> {
+        let child = raw(self.view().at(index).0);
+        // SAFETY: this exclusively reborrows one child, or null.
+        unsafe { PlanEdit::from_raw(child) }
+    }
+
+    fn replace(&mut self, name: &CStr, value: Owned) {
+        // SAFETY: put copies the key and consumes the independent value even on failure.
+        unsafe {
+            put(self.root, name.as_ptr().cast_mut(), value.into_raw());
+        }
+    }
+
+    pub(crate) fn set_number(&mut self, name: &CStr, value: f64) {
+        self.replace(name, Owned::number(value));
+    }
+
+    pub(crate) fn set_text(&mut self, name: &CStr, value: &CStr) {
+        self.replace(name, Owned::string(Some(value.to_bytes())));
+    }
+
+    pub(crate) fn set_flag(&mut self, name: &CStr, value: bool) {
+        self.replace(name, Owned::boolean(value));
+    }
+
+    pub(crate) fn default_number(&mut self, name: &CStr, value: f64) {
+        if self.view().field(name).is_null() {
+            self.set_number(name, value);
+        }
+    }
+
+    pub(crate) fn default_object(&mut self, name: &CStr) {
+        if self.view().field(name).is_null() {
+            self.replace_object(name);
+        }
+    }
+
+    pub(crate) fn replace_object(&mut self, name: &CStr) {
+        self.replace(name, Owned::new(OBJECT));
+    }
+
+    pub(crate) fn default_array(&mut self, name: &CStr) {
+        if self.view().field(name).is_null() {
+            self.replace(name, Owned::new(ARRAY));
+        }
+    }
+
+    pub(crate) fn append_object(&mut self) -> PlanEdit<'_> {
+        // SAFETY: push takes ownership. The returned child borrows the list.
+        unsafe { PlanEdit::from_raw(push(self.root, node(OBJECT))) }
+    }
+
+    pub(crate) fn remove(&mut self, index: i32) {
+        // SAFETY: no outstanding child borrows. remove_at checks the index.
+        unsafe { remove_at(self.root, index) }
+    }
+
+    pub(crate) fn unset(&mut self, name: &CStr) {
+        // SAFETY: no outstanding child borrows. unset only reads the key.
+        unsafe { unset(self.root, name.as_ptr().cast_mut()) }
+    }
+
+    fn merge(&mut self, mut source: Owned) {
+        for index in 0..source.node().slots().len() {
+            let Some(item) = source.take_child(index) else {
+                continue;
+            };
+            let Some(name) = item.node().key() else {
+                continue;
+            };
+            let key = name.as_cstr();
+            if item.node().kind() == OBJECT && self.view().field(key).kind() == OBJECT {
+                self.field(key).merge(item);
+            } else {
+                // SAFETY: the detached child owns its key. put copies that key
+                // before replacing it and takes ownership of the whole child.
+                let key = name.0.as_ptr();
+                unsafe {
+                    put(self.root, key, item.into_raw());
+                }
+            }
+        }
     }
 }
 
@@ -480,6 +637,14 @@ impl Owned {
     fn push(&mut self, child: Owned) {
         // SAFETY: Both trees are editable and have separate owners.
         unsafe { push(self.0.as_ptr(), child.into_raw()) };
+    }
+
+    /// Detach one entry, leaving a null slot for the normal destructor.
+    fn take_child(&mut self, index: usize) -> Option<Self> {
+        self.node().slots().get(index)?;
+        // SAFETY: this slot is in bounds and only this tree owns the child.
+        let child = unsafe { self.0.as_ref().child.add(index).replace(null_mut()) };
+        NonNull::new(child).map(Self)
     }
 
     fn node(&self) -> Node<'_> {
@@ -715,27 +880,27 @@ pub unsafe extern "C" fn assign_property(root: Tree, path: Text, value: Tree) ->
     }
 }
 
+/// # Safety
+/// Both pointers must be null or live trees. The destination must be
+/// editable. The source may be part of the destination, or vice versa.
 #[no_mangle]
 pub unsafe extern "C" fn merge_fields(dst: Tree, src: Tree) {
-    if dst.is_null()
-        || src.is_null()
-        || dst == src
-        || (*dst).kind != OBJECT
-        || (*src).kind != OBJECT
-    {
+    if dst == src {
         return;
     }
-    // One tree may contain the other, so read the source again for each field
-    // instead of borrowing it while the destination changes.
-    for i in 0..(*src).n {
-        let item = *(*src).child.add(i as usize);
-        let old = get(dst, (*item).key);
-        if !old.is_null() && (*old).kind == OBJECT && (*item).kind == OBJECT {
-            merge_fields(old, item);
-        } else {
-            put(dst, (*item).key, copy(item));
-        }
+    let Some(target) = (unsafe { Node::from_raw(dst) }) else {
+        return;
+    };
+    if target.kind() != OBJECT || target.compiled() {
+        return;
     }
+    let Some(source) = (unsafe { Node::from_raw(src) }).filter(|s| s.kind() == OBJECT) else {
+        return;
+    };
+    // A merge can replace the field holding its own source. Snapshot before
+    // the first write, then transfer each copied child directly.
+    let snapshot = source.duplicate();
+    unsafe { PlanEdit::from_raw(dst) }.merge(snapshot);
 }
 
 #[no_mangle]
@@ -1654,6 +1819,39 @@ mod tests {
         unsafe { merge_fields(dst.0.as_ptr(), src.0.as_ptr()) };
         let expected = br#"{"a":{"x":1,"y":3.50},"b":{"c":1},"d":[2]}"#;
         assert_eq!(text(dst.node()).unwrap(), expected);
+    }
+
+    #[test]
+    fn merge_can_replace_the_source_or_write_inside_it() {
+        let parent = read(br#"{"nested":{"nested":0,"after":3}}"#).unwrap();
+        let root = parent.0.as_ptr();
+        unsafe { merge_fields(root, get(root, name(c"nested"))) };
+        assert_eq!(text(parent.node()).unwrap(), br#"{"nested":0,"after":3}"#);
+        let parent = read(br#"{"nested":{},"after":2}"#).unwrap();
+        let root = parent.0.as_ptr();
+        unsafe { merge_fields(get(root, name(c"nested")), root) };
+        assert_eq!(
+            text(parent.node()).unwrap(),
+            br#"{"nested":{"nested":{},"after":2},"after":2}"#
+        );
+    }
+
+    #[test]
+    fn child_edits_preserve_siblings_and_ignore_missing_targets() {
+        let root = read(br#"{"rows":[{"n":2},{"n":3}]}"#).unwrap();
+        let mut plan = unsafe { PlanEdit::from_raw(root.0.as_ptr()) };
+        let mut rows = plan.field(c"rows");
+        rows.at(-1).set_number(c"n", 0.0);
+        rows.at(0).default_number(c"n", 10.0);
+        rows.at(1).set_number(c"n", 5.0);
+        rows.remove(2);
+        assert_eq!(
+            rows.view()
+                .children()
+                .map(|r| r.num(c"n"))
+                .collect::<Vec<_>>(),
+            [2.0, 5.0]
+        );
     }
 
     #[test]

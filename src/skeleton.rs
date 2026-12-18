@@ -1,1085 +1,863 @@
 use crate::*;
 const TRACE_LIMIT: i32 = 32768;
 const FRONT_LIMIT: i32 = 2048;
-#[repr(C)]
+/* Most traces one wave may hold: the starting edges plus pitch changes. */
+const TRACE_SLOTS: usize = 1024;
+/* Most segments one trace may collect. */
+const SEGMENT_LIMIT: usize = 4096;
+
 #[derive(Copy, Clone)]
 struct Segment {
-    pub a: V,
-    pub b: V,
+    a: V,
+    b: V,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+#[derive(Clone, Default)]
 struct Trace {
-    pub normal: V,
-    pub dir: V,
-    pub intercept: f64,
-    pub speed: f64,
-    pub start: f64,
-    pub change: f64,
-    pub after: f64,
-    pub edge: i32,
-    pub stage: i32,
-    pub n: i32,
-    pub cap: i32,
-    pub segments: *mut Segment,
+    normal: V,
+    dir: V,
+    intercept: f64,
+    speed: f64,
+    start: f64,
+    change: f64,
+    after: f64,
+    edge: i32,
+    stage: i32,
+    segments: Vec<Segment>,
 }
-#[repr(C)]
+
+/* `in_` and `out` index `Wave::trace`. */
 #[derive(Copy, Clone)]
 struct Corner {
-    pub in_: *mut Trace,
-    pub out: *mut Trace,
-    pub start: V,
-    pub zero: V,
-    pub velocity: V,
+    in_: usize,
+    out: usize,
+    start: V,
+    zero: V,
+    velocity: V,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+#[derive(Clone, Default)]
 struct Front {
-    pub corners: *mut Corner,
-    pub n: i32,
-    pub area: f64,
+    corners: Vec<Corner>,
+    area: f64,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
+
 struct Wave {
-    pub fronts: [Front; 2048],
-    pub n: i32,
-    pub trace: [Trace; 1024],
-    pub traces: i32,
-    pub segments: i32,
-    pub height: f64,
-    pub work: u64,
-    pub failed: bool,
+    fronts: Vec<Front>,
+    trace: Vec<Trace>,
+    segments: i32,
+    height: f64,
+    work: u64,
+    failed: bool,
 }
+
 const PITCH_EVENT: i32 = 0;
 const EDGE_EVENT: i32 = 1;
 const SPLIT_EVENT: i32 = 2;
 const FINISHED: i32 = 3;
-#[repr(C)]
+
 #[derive(Copy, Clone, Default)]
 struct Event {
-    pub type_: i32,
-    pub time: f64,
-    pub loop_: i32,
-    pub i: i32,
-    pub other: i32,
-    pub j: i32,
-    pub edge: *mut Trace,
+    type_: i32,
+    time: f64,
+    loop_: i32,
+    i: i32,
+    other: i32,
+    j: i32,
+    /* Trace index for pitch events. */
+    edge: usize,
 }
+
 fn position(c: Corner, h: f64) -> V {
-    return add(c.zero, mul(c.velocity, h));
+    add(c.zero, mul(c.velocity, h))
 }
 
 fn intersection(a: V, b: V, da: f64, db: f64) -> V {
     let det: f64 = cross(a, b);
-    return v((da * b.y - db * a.y) / det, (db * a.x - da * b.x) / det);
+    v((da * b.y - db * a.y) / det, (db * a.x - da * b.x) / det)
 }
 
-unsafe fn vertex(a: *mut Trace, b: *mut Trace, p: V, height: f64) -> Corner {
+fn vertex(traces: &[Trace], a: usize, b: usize, p: V, height: f64) -> Corner {
+    let (ta, tb) = (&traces[a], &traces[b]);
     let mut velocity: V = V::default();
-    if fabs(cross((*a).normal, (*b).normal)) > 1e-09f64 {
-        velocity = intersection((*a).normal, (*b).normal, (*a).speed, (*b).speed);
-    } else if dot((*a).normal, (*b).normal) > 0.0f64 {
-        velocity = mul((*a).normal, ((*a).speed + (*b).speed) * 0.5f64);
+    if fabs(cross(ta.normal, tb.normal)) > 1e-09f64 {
+        velocity = intersection(ta.normal, tb.normal, ta.speed, tb.speed);
+    } else if dot(ta.normal, tb.normal) > 0.0f64 {
+        velocity = mul(ta.normal, (ta.speed + tb.speed) * 0.5f64);
     }
-    return Corner {
+    Corner {
         in_: a,
         out: b,
         start: p,
         zero: sub(p, mul(velocity, height)),
-        velocity: velocity,
-    };
+        velocity,
+    }
 }
 
-unsafe fn segment(w: *mut Wave, r: *mut Trace, a: V, b: V) {
-    if (*r).speed == 0.0 || dist(a, b) <= 0.0001f64 {
+fn segment(w: &mut Wave, r: usize, a: V, b: V) {
+    let t = &w.trace[r];
+    if t.speed == 0.0 || dist(a, b) <= 0.0001f64 {
         return;
     }
-    if ((*w).segments >= TRACE_LIMIT
-        || (*r).n >= 4096
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (a.x + a.y + b.x + b.y) as f64) <= 0))
+    if w.segments >= TRACE_LIMIT
+        || t.segments.len() >= SEGMENT_LIMIT
+        || !(a.x + a.y + b.x + b.y).is_finite()
     {
-        (*w).failed = true;
+        w.failed = true;
         return;
     }
-    if (*r).n == (*r).cap {
-        (*r).cap = if (*r).cap != 0 { (2 * (*r).cap) } else { 8 };
-        (*r).segments = (resize(
-            (*r).segments as *mut c_void,
-            (size_of::<Segment>() * ((*r).cap as usize)),
-        ) as *mut Segment);
-    }
-    (*(*r).segments.offset({
-        let old = (*r).n;
-        (*r).n += 1;
-        old
-    } as isize)) = Segment { a: a, b: b };
-    (*w).segments += 1;
+    w.trace[r].segments.push(Segment { a, b });
+    w.segments += 1;
 }
 
-unsafe fn finish_vertex(w: *mut Wave, c: Corner, p: V) {
+fn finish_vertex(w: &mut Wave, c: Corner, p: V) {
     segment(w, c.in_, c.start, p);
     segment(w, c.out, c.start, p);
 }
 
-unsafe fn pop_front(w: *mut Wave, k: i32) {
-    free((*w).fronts[k as usize].corners as *mut c_void);
-    (*w).n -= 1;
-    memmove(
-        (&raw mut (*w).fronts as *mut Front).offset(k as isize) as *mut c_void,
-        (&raw mut (*w).fronts as *mut Front)
-            .offset(k as isize)
-            .offset(1isize) as *mut c_void,
-        (size_of::<Front>() * (((*w).n - k) as usize)),
-    );
+fn pop_front(w: &mut Wave, k: usize) {
+    w.fronts.remove(k);
 }
 
-unsafe fn close_front(w: *mut Wave, k: i32) {
-    let f: Front = (*w).fronts[k as usize];
-    {
-        let mut i: i32 = 0;
-        while i < f.n {
-            {
-                let u: Corner = *f.corners.offset(i as isize);
-                let p: V = position(u, (*w).height);
-                if f.n > 1 {
-                    segment(
-                        w,
-                        u.out,
-                        p,
-                        position(*f.corners.offset(((i + 1) % f.n) as isize), (*w).height),
-                    );
-                }
-                finish_vertex(w, u, p);
-            }
-            i += 1;
+fn close_front(w: &mut Wave, k: usize) {
+    let n = w.fronts[k].corners.len();
+    for i in 0..n {
+        let u: Corner = w.fronts[k].corners[i];
+        let p: V = position(u, w.height);
+        if n > 1 {
+            let next = position(w.fronts[k].corners[(i + 1) % n], w.height);
+            segment(w, u.out, p, next);
         }
+        finish_vertex(w, u, p);
     }
     pop_front(w, k);
 }
 
-unsafe fn collapse_edge(w: *mut Wave, k: i32, i: i32) {
-    let f: *mut Front = (&raw mut (*w).fronts as *mut Front).offset(k as isize);
-    let j: i32 = (i + 1) % (*f).n;
-    let c: *mut Corner = (*f).corners;
-    let a: Corner = *c.offset(i as isize);
-    let b: Corner = *c.offset(j as isize);
-    let p: V = mul(
-        add(position(a, (*w).height), position(b, (*w).height)),
-        0.5f64,
-    );
+fn collapse_edge(w: &mut Wave, k: usize, i: usize) {
+    let n = w.fronts[k].corners.len();
+    let j = (i + 1) % n;
+    let a: Corner = w.fronts[k].corners[i];
+    let b: Corner = w.fronts[k].corners[j];
+    let p: V = mul(add(position(a, w.height), position(b, w.height)), 0.5f64);
     finish_vertex(w, a, p);
     finish_vertex(w, b, p);
-    if (*f).n <= 2 {
+    if n <= 2 {
         pop_front(w, k);
         return;
     }
-    (*c.offset(i as isize)) = vertex(a.in_, b.out, p, (*w).height);
-    memmove(
-        c.offset(j as isize) as *mut c_void,
-        c.offset(j as isize).offset(1isize) as *mut c_void,
-        ((((*f).n - 1 - j) as usize) * size_of::<Corner>()),
-    );
-    (*f).n -= 1;
+    let joined = vertex(&w.trace, a.in_, b.out, p, w.height);
+    let corners = &mut w.fronts[k].corners;
+    corners[i] = joined;
+    corners.remove(j);
 }
 
-unsafe fn append_range(dest: *mut Front, src: Front, first: i32, last: i32) {
-    {
-        let mut i: i32 = (first + src.n) % src.n;
-        loop {
-            {
-                (*(*dest).corners.offset({
-                    let old = (*dest).n;
-                    (*dest).n += 1;
-                    old
-                } as isize)) = *src.corners.offset(i as isize);
-                if i == ((last + src.n) % src.n) {
-                    return;
-                }
-            }
-            i = (i + 1) % src.n;
+/* Append src[first..=last], wrapping around the ring. Indices may be one
+past either end. */
+fn append_range(dest: &mut Vec<Corner>, src: &[Corner], first: i32, last: i32) {
+    let n = src.len() as i32;
+    let stop = (last + n) % n;
+    let mut i: i32 = (first + n) % n;
+    loop {
+        dest.push(src[i as usize]);
+        if i == stop {
+            return;
         }
+        i = (i + 1) % n;
     }
 }
 
-unsafe fn split_front(w: *mut Wave, k: i32, i: i32, l: i32, j: i32) {
-    let a: Front = (*w).fronts[k as usize];
-    let b: Front = (*w).fronts[l as usize];
-    if (*w).n >= FRONT_LIMIT - 1
-        || (k != l && a.n + b.n >= FRONT_LIMIT)
-        || a.n < 3
-        || b.n < 3
-        || (k == l && (i == j || i == ((j + 1) % b.n)))
+fn split_front(w: &mut Wave, k: i32, i: i32, l: i32, j: i32) {
+    let an = w.fronts[k as usize].corners.len() as i32;
+    let bn = w.fronts[l as usize].corners.len() as i32;
+    if w.fronts.len() as i32 >= FRONT_LIMIT - 1
+        || (k != l && an + bn >= FRONT_LIMIT)
+        || an < 3
+        || bn < 3
+        || (k == l && (i == j || i == ((j + 1) % bn)))
     {
-        (*w).failed = true;
+        w.failed = true;
         return;
     }
-    let c: Corner = *a.corners.offset(i as isize);
-    let e: *mut Trace = (*b.corners.offset(j as isize)).out;
-    let p: V = position(c, (*w).height);
+    let c: Corner = w.fronts[k as usize].corners[i as usize];
+    let e: usize = w.fronts[l as usize].corners[j as usize].out;
+    let p: V = position(c, w.height);
     finish_vertex(w, c, p);
-    let first: Corner = vertex(c.in_, e, p, (*w).height);
-    let second: Corner = vertex(e, c.out, p, (*w).height);
+    let first: Corner = vertex(&w.trace, c.in_, e, p, w.height);
+    let second: Corner = vertex(&w.trace, e, c.out, p, w.height);
     if k == l {
-        let mut x: Front = Front {
-            corners: (resize(
-                null_mut::<c_void>(),
-                (size_of::<Corner>() * ((a.n + 1) as usize)),
-            ) as *mut Corner),
-            ..Default::default()
+        let a = &w.fronts[k as usize].corners;
+        let mut x: Vec<Corner> = Vec::with_capacity((an + 1) as usize);
+        let mut y: Vec<Corner> = Vec::with_capacity((an + 1) as usize);
+        x.push(first);
+        append_range(&mut x, a, j + 1, i - 1);
+        y.push(second);
+        append_range(&mut y, a, i + 1, j);
+        w.fronts[k as usize] = Front {
+            corners: x,
+            area: 0.0,
         };
-        let mut y: Front = Front {
-            corners: (resize(
-                null_mut::<c_void>(),
-                (size_of::<Corner>() * ((a.n + 1) as usize)),
-            ) as *mut Corner),
-            ..Default::default()
-        };
-        (*x.corners.offset({
-            let old = x.n;
-            x.n += 1;
-            old
-        } as isize)) = first;
-        append_range(&raw mut x, a, j + 1, i - 1);
-        (*y.corners.offset({
-            let old = y.n;
-            y.n += 1;
-            old
-        } as isize)) = second;
-        append_range(&raw mut y, a, i + 1, j);
-        free(a.corners as *mut c_void);
-        memmove(
-            (&raw mut (*w).fronts as *mut Front)
-                .offset(k as isize)
-                .offset(2isize) as *mut c_void,
-            (&raw mut (*w).fronts as *mut Front)
-                .offset(k as isize)
-                .offset(1isize) as *mut c_void,
-            (size_of::<Front>() * (((*w).n - k - 1) as usize)),
+        w.fronts.insert(
+            (k + 1) as usize,
+            Front {
+                corners: y,
+                area: 0.0,
+            },
         );
-        (*w).fronts[k as usize] = x;
-        (*w).fronts[(k + 1) as usize] = y;
-        (*w).n += 1;
     } else {
-        let mut merged: Front = Front {
-            corners: (resize(
-                null_mut::<c_void>(),
-                (size_of::<Corner>() * ((a.n + b.n + 2) as usize)),
-            ) as *mut Corner),
-            ..Default::default()
+        let a = &w.fronts[k as usize].corners;
+        let b = &w.fronts[l as usize].corners;
+        let mut merged: Vec<Corner> = Vec::with_capacity((an + bn + 2) as usize);
+        merged.push(first);
+        append_range(&mut merged, b, j + 1, j);
+        merged.push(second);
+        append_range(&mut merged, a, i + 1, i - 1);
+        w.fronts[k as usize] = Front {
+            corners: merged,
+            area: 0.0,
         };
-        (*merged.corners.offset({
-            let old = merged.n;
-            merged.n += 1;
-            old
-        } as isize)) = first;
-        append_range(&raw mut merged, b, j + 1, j);
-        (*merged.corners.offset({
-            let old = merged.n;
-            merged.n += 1;
-            old
-        } as isize)) = second;
-        append_range(&raw mut merged, a, i + 1, i - 1);
-        free(a.corners as *mut c_void);
-        (*w).fronts[k as usize] = merged;
-        pop_front(w, l);
+        pop_front(w, l as usize);
     }
 }
 
-unsafe fn reflex(c: Corner) -> bool {
-    return cross((*c.in_).dir, (*c.out).dir) < (-1e-09f64);
+fn reflex(traces: &[Trace], c: Corner) -> bool {
+    cross(traces[c.in_].dir, traces[c.out].dir) < (-1e-09f64)
 }
 
-unsafe fn guard_wave(w: *mut Wave, n: i32) -> bool {
-    (*w).work += n as u64;
-    if (*w).work > 64000000u64 {
-        (*w).failed = true;
+fn guard_wave(w: &mut Wave, n: usize) -> bool {
+    w.work += n as u64;
+    if w.work > 64000000u64 {
+        w.failed = true;
     }
-    return !(*w).failed;
+    !w.failed
 }
 
-unsafe fn repair(w: *mut Wave) -> bool {
-    {
-        let mut k: i32 = 0;
-        while k < (*w).n {
-            {
-                let f: *mut Front = (&raw mut (*w).fronts as *mut Front).offset(k as isize);
-                if !guard_wave(w, (*f).n) {
-                    return false;
-                }
-                {
-                    let mut i: i32 = 0;
-                    while (*f).n >= 2 && i < (*f).n {
-                        {
-                            let a: V = position(*(*f).corners.offset(i as isize), (*w).height);
-                            let b: V = position(
-                                *(*f).corners.offset(((i + 1) % (*f).n) as isize),
-                                (*w).height,
-                            );
-                            if dist(a, b) < 0.0001f64 {
-                                collapse_edge(w, k, i);
-                                return true;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            k += 1;
+fn repair(w: &mut Wave) -> bool {
+    let h = w.height;
+    for k in 0..w.fronts.len() {
+        let n = w.fronts[k].corners.len();
+        if !guard_wave(w, n) {
+            return false;
         }
-    }
-    {
-        let mut k: i32 = 0;
-        while k < (*w).n {
-            {
-                let f: *mut Front = (&raw mut (*w).fronts as *mut Front).offset(k as isize);
-                let mut area: f64 = 0.0f64;
-                let mut perimeter: f64 = 0.0f64;
-                {
-                    let mut i: i32 = 0;
-                    while i < (*f).n {
-                        {
-                            let a: V = position(*(*f).corners.offset(i as isize), (*w).height);
-                            let b: V = position(
-                                *(*f).corners.offset(((i + 1) % (*f).n) as isize),
-                                (*w).height,
-                            );
-                            area += cross(a, b);
-                            perimeter += dist(a, b);
-                        }
-                        i += 1;
-                    }
-                }
-                (*f).area = area * 0.5f64;
-                if (*f).n < 3 || fabs((*f).area) < 1e-05f64 * fmax(1.0f64, perimeter) {
-                    close_front(w, k);
+        if n >= 2 {
+            for i in 0..n {
+                let corners = &w.fronts[k].corners;
+                let a: V = position(corners[i], h);
+                let b: V = position(corners[(i + 1) % n], h);
+                if dist(a, b) < 0.0001f64 {
+                    collapse_edge(w, k, i);
                     return true;
                 }
             }
-            k += 1;
         }
     }
-    {
-        let mut k: i32 = 0;
-        while k < (*w).n {
-            {
-                let f: Front = (*w).fronts[k as usize];
-                {
-                    let mut i: i32 = 0;
-                    'cycle6: while i < f.n {
-                        {
-                            let c: Corner = *f.corners.offset(i as isize);
-                            if !reflex(c) {
-                                {
-                                    i += 1;
-                                    continue 'cycle6;
-                                }
-                            }
-                            if !guard_wave(w, f.n) {
-                                return false;
-                            }
-                            let p: V = position(c, (*w).height);
-                            {
-                                let mut j: i32 = 0;
-                                'cycle7: while j < f.n {
-                                    {
-                                        let next: i32 = (j + 1) % f.n;
-                                        if i == j || i == next {
-                                            {
-                                                j += 1;
-                                                continue 'cycle7;
-                                            }
-                                        }
-                                        let a: V =
-                                            position(*f.corners.offset(j as isize), (*w).height);
-                                        let b: V =
-                                            position(*f.corners.offset(next as isize), (*w).height);
-                                        if dist(p, closest(p, a, b)) < 0.0001f64 {
-                                            split_front(w, k, i, k, j);
-                                            return true;
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
+    for k in 0..w.fronts.len() {
+        let f = &mut w.fronts[k];
+        let n = f.corners.len();
+        let mut area: f64 = 0.0f64;
+        let mut perimeter: f64 = 0.0f64;
+        for i in 0..n {
+            let a: V = position(f.corners[i], h);
+            let b: V = position(f.corners[(i + 1) % n], h);
+            area += cross(a, b);
+            perimeter += dist(a, b);
+        }
+        f.area = area * 0.5f64;
+        if n < 3 || fabs(f.area) < 1e-05f64 * fmax(1.0f64, perimeter) {
+            close_front(w, k);
+            return true;
+        }
+    }
+    for k in 0..w.fronts.len() {
+        let n = w.fronts[k].corners.len();
+        for i in 0..n {
+            let c: Corner = w.fronts[k].corners[i];
+            if !reflex(&w.trace, c) {
+                continue;
+            }
+            if !guard_wave(w, n) {
+                return false;
+            }
+            let p: V = position(c, h);
+            for j in 0..n {
+                let next = (j + 1) % n;
+                if i == j || i == next {
+                    continue;
+                }
+                let corners = &w.fronts[k].corners;
+                let a: V = position(corners[j], h);
+                let b: V = position(corners[next], h);
+                if dist(p, closest(p, a, b)) < 0.0001f64 {
+                    split_front(w, k as i32, i as i32, k as i32, j as i32);
+                    return true;
                 }
             }
-            k += 1;
         }
     }
-    return false;
+    false
 }
 
-unsafe fn consider(best: *mut Event, e: Event) {
-    if e.time < (*best).time - 1e-07f64
-        || (fabs(e.time - (*best).time) <= 1e-07f64 && e.type_ < (*best).type_)
+fn consider(best: &mut Event, e: Event) {
+    if e.time < best.time - 1e-07f64
+        || (fabs(e.time - best.time) <= 1e-07f64 && e.type_ < best.type_)
     {
-        (*best) = e;
+        *best = e;
     }
 }
 
-unsafe fn next_event(w: *mut Wave) -> Event {
+fn next_event(w: &mut Wave) -> Event {
+    let h = w.height;
     let mut next: Event = Event {
         type_: FINISHED,
         time: f64::INFINITY,
         ..Default::default()
     };
-    {
-        let mut k: i32 = 0;
-        while k < (*w).n {
-            {
-                let f: Front = (*w).fronts[k as usize];
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < f.n {
-                        {
-                            let a: Corner = *f.corners.offset(i as isize);
-                            let b: Corner = *f.corners.offset(((i + 1) % f.n) as isize);
-                            let edge: *mut Trace = a.out;
-                            if (*edge).change > 0.0f64 {
-                                consider(
-                                    &raw mut next,
-                                    Event {
-                                        type_: PITCH_EVENT,
-                                        time: fmax((*edge).change, (*w).height),
-                                        edge: edge,
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                            let speed: f64 = dot(sub(b.velocity, a.velocity), (*edge).dir);
-                            if speed >= (-1e-12f64) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let h: f64 = (-dot(sub(b.zero, a.zero), (*edge).dir)) / speed;
-                            if h >= (*w).height - 1e-07f64 {
-                                consider(
-                                    &raw mut next,
-                                    Event {
-                                        type_: EDGE_EVENT,
-                                        time: fmax((*w).height, h),
-                                        loop_: k,
-                                        i: i,
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+    for (k, f) in w.fronts.iter().enumerate() {
+        let n = f.corners.len();
+        for i in 0..n {
+            let a: Corner = f.corners[i];
+            let b: Corner = f.corners[(i + 1) % n];
+            let edge = &w.trace[a.out];
+            if edge.change > 0.0f64 {
+                consider(
+                    &mut next,
+                    Event {
+                        type_: PITCH_EVENT,
+                        time: fmax(edge.change, h),
+                        edge: a.out,
+                        ..Default::default()
+                    },
+                );
             }
-            k += 1;
+            let speed: f64 = dot(sub(b.velocity, a.velocity), edge.dir);
+            if speed >= (-1e-12f64) {
+                continue;
+            }
+            let t: f64 = (-dot(sub(b.zero, a.zero), edge.dir)) / speed;
+            if t >= h - 1e-07f64 {
+                consider(
+                    &mut next,
+                    Event {
+                        type_: EDGE_EVENT,
+                        time: fmax(h, t),
+                        loop_: k as i32,
+                        i: i as i32,
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
-    {
-        let mut k: i32 = 0;
-        while k < (*w).n {
-            {
-                let f: Front = (*w).fronts[k as usize];
-                {
-                    let mut i: i32 = 0;
-                    'cycle4: while i < f.n {
-                        {
-                            let c: Corner = *f.corners.offset(i as isize);
-                            if !reflex(c) {
-                                {
-                                    i += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let p: V = position(c, (*w).height);
-                            {
-                                let mut l: i32 = 0;
-                                'cycle5: while l < (*w).n {
-                                    {
-                                        let target: Front = (*w).fronts[l as usize];
-                                        if l != k && f.area > 0.0f64 && target.area > 0.0f64 {
-                                            {
-                                                l += 1;
-                                                continue 'cycle5;
-                                            }
-                                        }
-                                        if !guard_wave(w, target.n) {
-                                            return next;
-                                        }
-                                        {
-                                            let mut j: i32 = 0;
-                                            'cycle6: while j < target.n {
-                                                {
-                                                    let after: i32 = (j + 1) % target.n;
-                                                    if k == l && (i == j || i == after) {
-                                                        {
-                                                            j += 1;
-                                                            continue 'cycle6;
-                                                        }
-                                                    }
-                                                    let a: Corner =
-                                                        *target.corners.offset(j as isize);
-                                                    let b: Corner =
-                                                        *target.corners.offset(after as isize);
-                                                    let e: *mut Trace = a.out;
-                                                    let rel: f64 =
-                                                        dot(c.velocity, (*e).normal) - (*e).speed;
-                                                    if rel >= (-1e-12f64) {
-                                                        {
-                                                            j += 1;
-                                                            continue 'cycle6;
-                                                        }
-                                                    }
-                                                    let d: f64 = dot(p, (*e).normal)
-                                                        - (*e).intercept
-                                                        - (*e).speed * (*w).height;
-                                                    if d < (-0.0001f64) {
-                                                        {
-                                                            j += 1;
-                                                            continue 'cycle6;
-                                                        }
-                                                    }
-                                                    let h: f64 =
-                                                        (*w).height + fmax(0.0f64, d) / (-rel);
-                                                    if h > next.time + 1e-07f64 {
-                                                        {
-                                                            j += 1;
-                                                            continue 'cycle6;
-                                                        }
-                                                    }
-                                                    let x: f64 = dot(position(c, h), (*e).dir);
-                                                    if x < dot(position(a, h), (*e).dir) - 0.0001f64
-                                                        || x > dot(position(b, h), (*e).dir)
-                                                            + 0.0001f64
-                                                    {
-                                                        {
-                                                            j += 1;
-                                                            continue 'cycle6;
-                                                        }
-                                                    }
-                                                    consider(
-                                                        &raw mut next,
-                                                        Event {
-                                                            type_: SPLIT_EVENT,
-                                                            time: h,
-                                                            loop_: k,
-                                                            i: i,
-                                                            other: l,
-                                                            j: j,
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                }
-                                                j += 1;
-                                            }
-                                        }
-                                    }
-                                    l += 1;
-                                }
-                            }
-                        }
-                        i += 1;
+    for k in 0..w.fronts.len() {
+        let n = w.fronts[k].corners.len();
+        let f_area = w.fronts[k].area;
+        for i in 0..n {
+            let c: Corner = w.fronts[k].corners[i];
+            if !reflex(&w.trace, c) {
+                continue;
+            }
+            let p: V = position(c, h);
+            for l in 0..w.fronts.len() {
+                let tn = w.fronts[l].corners.len();
+                if l != k && f_area > 0.0f64 && w.fronts[l].area > 0.0f64 {
+                    continue;
+                }
+                if !guard_wave(w, tn) {
+                    return next;
+                }
+                let target = &w.fronts[l].corners;
+                for j in 0..tn {
+                    let after = (j + 1) % tn;
+                    if k == l && (i == j || i == after) {
+                        continue;
                     }
+                    let a: Corner = target[j];
+                    let b: Corner = target[after];
+                    let e = &w.trace[a.out];
+                    let rel: f64 = dot(c.velocity, e.normal) - e.speed;
+                    if rel >= (-1e-12f64) {
+                        continue;
+                    }
+                    let d: f64 = dot(p, e.normal) - e.intercept - e.speed * h;
+                    if d < (-0.0001f64) {
+                        continue;
+                    }
+                    let t: f64 = h + fmax(0.0f64, d) / (-rel);
+                    if t > next.time + 1e-07f64 {
+                        continue;
+                    }
+                    let x: f64 = dot(position(c, t), e.dir);
+                    if x < dot(position(a, t), e.dir) - 0.0001f64
+                        || x > dot(position(b, t), e.dir) + 0.0001f64
+                    {
+                        continue;
+                    }
+                    consider(
+                        &mut next,
+                        Event {
+                            type_: SPLIT_EVENT,
+                            time: t,
+                            loop_: k as i32,
+                            i: i as i32,
+                            other: l as i32,
+                            j: j as i32,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
-            k += 1;
         }
     }
-    return next;
+    next
 }
 
-unsafe fn change_pitch(w: *mut Wave, r: *mut Trace) {
-    (*r).change = 0.0f64;
-    if fabs((*r).after - (*r).speed) < 1e-09f64 {
+fn change_pitch(w: &mut Wave, r: usize) {
+    w.trace[r].change = 0.0f64;
+    if fabs(w.trace[r].after - w.trace[r].speed) < 1e-09f64 {
         return;
     }
-    if ((*w).traces >= ((size_of::<[Trace; 1024]>() / size_of::<Trace>()) as i32)) {
-        (*w).failed = true;
+    if w.trace.len() >= TRACE_SLOTS {
+        w.failed = true;
         return;
     }
-    let new_trace: *mut Trace = (&raw mut (*w).trace as *mut Trace).offset({
-        let old = (*w).traces;
-        (*w).traces += 1;
-        old
-    } as isize);
-    (*new_trace) = Trace {
-        normal: (*r).normal,
-        dir: (*r).dir,
-        intercept: (*r).intercept + ((*r).speed - (*r).after) * (*w).height,
-        speed: (*r).after,
-        start: (*w).height,
-        edge: (*r).edge,
+    let h = w.height;
+    let old = &w.trace[r];
+    let replacement = Trace {
+        normal: old.normal,
+        dir: old.dir,
+        intercept: old.intercept + (old.speed - old.after) * h,
+        speed: old.after,
+        start: h,
+        edge: old.edge,
         stage: 1,
         ..Default::default()
     };
-    {
-        let mut k: i32 = 0;
-        while k < (*w).n {
-            {
-                let f: Front = (*w).fronts[k as usize];
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < f.n {
-                        {
-                            let c: Corner = *f.corners.offset(i as isize);
-                            if c.out != r {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let a: V = position(c, (*w).height);
-                            let b: V =
-                                position(*f.corners.offset(((i + 1) % f.n) as isize), (*w).height);
-                            segment(w, r, a, b);
-                            segment(w, new_trace, a, b);
-                        }
-                        i += 1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < f.n {
-                        {
-                            let c: Corner = *f.corners.offset(i as isize);
-                            if c.in_ != r && c.out != r {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let p: V = position(c, (*w).height);
-                            finish_vertex(w, c, p);
-                            (*f.corners.offset(i as isize)) = vertex(
-                                if c.in_ == r { new_trace } else { c.in_ },
-                                if c.out == r { new_trace } else { c.out },
-                                p,
-                                (*w).height,
-                            );
-                        }
-                        i += 1;
-                    }
-                }
+    let new_trace = w.trace.len();
+    w.trace.push(replacement);
+    for k in 0..w.fronts.len() {
+        let n = w.fronts[k].corners.len();
+        for i in 0..n {
+            let c: Corner = w.fronts[k].corners[i];
+            if c.out != r {
+                continue;
             }
-            k += 1;
+            let a: V = position(c, h);
+            let b: V = position(w.fronts[k].corners[(i + 1) % n], h);
+            segment(w, r, a, b);
+            segment(w, new_trace, a, b);
+        }
+        for i in 0..n {
+            let c: Corner = w.fronts[k].corners[i];
+            if c.in_ != r && c.out != r {
+                continue;
+            }
+            let p: V = position(c, h);
+            finish_vertex(w, c, p);
+            w.fronts[k].corners[i] = vertex(
+                &w.trace,
+                if c.in_ == r { new_trace } else { c.in_ },
+                if c.out == r { new_trace } else { c.out },
+                p,
+                h,
+            );
         }
     }
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct Link {
-    pub a: i32,
-    pub b: i32,
-    pub used: bool,
-}
-unsafe fn point_index(points: *mut V, n: *mut i32, p: V) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < (*n) {
-            if (fabs((*points.offset(i as isize)).x - p.x) <= 0.001f64
-                && fabs((*points.offset(i as isize)).y - p.y) <= 0.001f64)
-            {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    (*points.offset(*n as isize)) = p;
-    return {
-        let place = n;
-        let old = *place;
-        *place += 1;
-        old
-    };
+    a: i32,
+    b: i32,
+    used: bool,
 }
 
-unsafe fn collect_face(r: *mut Trace, emit: *mut c_void, ctx: *mut c_void, area: *mut f64) -> bool {
-    if (*r).n == 0 || (*r).speed < 1e-09f64 {
+fn point_index(points: &mut Vec<V>, p: V) -> i32 {
+    for (i, q) in points.iter().enumerate() {
+        if fabs(q.x - p.x) <= 0.001f64 && fabs(q.y - p.y) <= 0.001f64 {
+            return i as i32;
+        }
+    }
+    points.push(p);
+    (points.len() - 1) as i32
+}
+
+fn ring_area_of(q: &[V]) -> f64 {
+    let next = q.iter().cycle().skip(1);
+    0.5 * q
+        .iter()
+        .zip(next)
+        .fold(0.0, |area, (&a, &b)| area + cross(a, b))
+}
+
+/* Stitch one trace's segments into closed rings and emit each one. */
+fn collect_face(
+    r: &Trace,
+    emit: &mut dyn FnMut(RoofFace, &mut [V]) -> bool,
+    area: &mut f64,
+) -> bool {
+    if r.segments.is_empty() || r.speed < 1e-09f64 {
         return true;
     }
-    let links: *mut Link = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Link>() * ((*r).n as usize)),
-    ) as *mut Link);
-    let points: *mut V = (resize(
-        null_mut::<c_void>(),
-        (size_of::<V>() * ((*r).n as usize) * (2u64 as usize)),
-    ) as *mut V);
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        (size_of::<V>() * (((*r).n + 1) as usize)),
-    ) as *mut V);
-    let mut m: i32 = 0;
-    let mut n: i32 = 0;
+    let mut links: Vec<Link> = Vec::with_capacity(r.segments.len());
+    let mut points: Vec<V> = Vec::with_capacity(r.segments.len() * 2);
+    let mut q: Vec<V> = Vec::with_capacity(r.segments.len() + 1);
     let mut ok: bool = true;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*r).n {
-            {
-                let a: i32 = point_index(points, &raw mut n, (*(*r).segments.offset(i as isize)).a);
-                let b: i32 = point_index(points, &raw mut n, (*(*r).segments.offset(i as isize)).b);
-                if a == b {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut k: i32 = 0;
-                while (k < m
-                    && !(((*links.offset(k as isize)).a == a
-                        && (*links.offset(k as isize)).b == b)
-                        || ((*links.offset(k as isize)).a == b
-                            && (*links.offset(k as isize)).b == a)))
-                {
-                    k += 1;
-                }
-                if k < m {
-                    (*links.offset(k as isize)).used = !(*links.offset(k as isize)).used;
-                } else {
-                    (*links.offset({
-                        let old = m;
-                        m += 1;
-                        old
-                    } as isize)) = Link {
-                        a: a,
-                        b: b,
-                        used: false,
-                    };
-                }
-            }
-            i += 1;
+    for s in &r.segments {
+        let a: i32 = point_index(&mut points, s.a);
+        let b: i32 = point_index(&mut points, s.b);
+        if a == b {
+            continue;
+        }
+        match links
+            .iter_mut()
+            .find(|l| (l.a == a && l.b == b) || (l.a == b && l.b == a))
+        {
+            Some(l) => l.used = !l.used,
+            None => links.push(Link { a, b, used: false }),
         }
     }
+    let m = links.len();
     let face: RoofFace = RoofFace {
-        normal: (*r).normal,
-        pitch: 12.0f64 / (*r).speed,
-        offset: (*r).intercept + (*r).speed * (*r).start,
-        start: (*r).start,
-        edge: (*r).edge,
-        stage: (*r).stage,
+        normal: r.normal,
+        pitch: 12.0f64 / r.speed,
+        offset: r.intercept + r.speed * r.start,
+        start: r.start,
+        edge: r.edge,
+        stage: r.stage,
     };
-    {
-        let mut k: i32 = 0;
-        'cycle3: while (k < m && (ok as i32) != 0) {
-            {
-                if (*links.offset(k as isize)).used {
-                    {
-                        k += 1;
-                        continue 'cycle3;
-                    }
+    let mut k = 0usize;
+    while k < m && ok {
+        if links[k].used {
+            k += 1;
+            continue;
+        }
+        let first: i32 = links[k].a;
+        let mut prev: i32 = first;
+        let mut current: i32 = links[k].b;
+        q.clear();
+        q.push(points[first as usize]);
+        links[k].used = true;
+        while current != first && q.len() <= m {
+            let mut pick: Option<usize> = None;
+            let mut next: i32 = -1i32;
+            let mut best: f64 = -2.0f64;
+            let dir: V = unit(sub(points[current as usize], points[prev as usize]));
+            for (j, l) in links.iter().enumerate() {
+                if l.used || (l.a != current && l.b != current) {
+                    continue;
                 }
-                let first: i32 = (*links.offset(k as isize)).a;
-                let mut prev: i32 = first;
-                let mut current: i32 = (*links.offset(k as isize)).b;
-                let mut size: i32 = 1;
-                (*q.offset(0isize)) = *points.offset(first as isize);
-                (*links.offset(k as isize)).used = true;
-                'cycle4: while current != first && size <= m {
-                    let mut pick: i32 = -1i32;
-                    let mut next: i32 = -1i32;
-                    let mut best: f64 = -2i32 as f64;
-                    let dir: V = unit(sub(
-                        *points.offset(current as isize),
-                        *points.offset(prev as isize),
-                    ));
-                    {
-                        let mut j: i32 = 0;
-                        'cycle5: while j < m {
-                            {
-                                if ((*links.offset(j as isize)).used as i32) != 0
-                                    || ((*links.offset(j as isize)).a != current
-                                        && (*links.offset(j as isize)).b != current)
-                                {
-                                    {
-                                        j += 1;
-                                        continue 'cycle5;
-                                    }
-                                }
-                                let other: i32 = if (*links.offset(j as isize)).a == current {
-                                    (*links.offset(j as isize)).b
-                                } else {
-                                    (*links.offset(j as isize)).a
-                                };
-                                let score: f64 = dot(
-                                    dir,
-                                    unit(sub(
-                                        *points.offset(other as isize),
-                                        *points.offset(current as isize),
-                                    )),
-                                );
-                                if score > best {
-                                    best = score;
-                                    pick = j;
-                                    next = other;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    if pick < 0 {
-                        ok = false;
-                        break 'cycle4;
-                    }
-                    (*q.offset({
-                        let old = size;
-                        size += 1;
-                        old
-                    } as isize)) = *points.offset(current as isize);
-                    (*links.offset(pick as isize)).used = true;
-                    prev = current;
-                    current = next;
-                }
-                if current != first {
-                    ok = false;
-                    break 'cycle3;
-                }
-                let a: f64 = ring_area(q, size);
-                if fabs(a) < 1e-06f64 {
-                    {
-                        k += 1;
-                        continue 'cycle3;
-                    }
-                }
-                *area += fabs(a);
-                if a < 0.0f64 {
-                    {
-                        let mut i: i32 = 0;
-                        while i < size / 2 {
-                            {
-                                let p: V = *q.offset(i as isize);
-                                (*q.offset(i as isize)) = *q.offset((size - i - 1) as isize);
-                                (*q.offset((size - i - 1) as isize)) = p;
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                if !transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut c_void, RoofFace, *mut V, i32) -> bool,
-                >(emit)(ctx, face, q, size)
-                {
-                    ok = false;
+                let other: i32 = if l.a == current { l.b } else { l.a };
+                let score: f64 = dot(
+                    dir,
+                    unit(sub(points[other as usize], points[current as usize])),
+                );
+                if score > best {
+                    best = score;
+                    pick = Some(j);
+                    next = other;
                 }
             }
-            k += 1;
+            let Some(pick) = pick else {
+                ok = false;
+                break;
+            };
+            q.push(points[current as usize]);
+            links[pick].used = true;
+            prev = current;
+            current = next;
         }
+        if current != first {
+            ok = false;
+            break;
+        }
+        let a: f64 = ring_area_of(&q);
+        if fabs(a) < 1e-06f64 {
+            k += 1;
+            continue;
+        }
+        *area += fabs(a);
+        if a < 0.0f64 {
+            q.reverse();
+        }
+        if !emit(face, &mut q) {
+            ok = false;
+        }
+        k += 1;
     }
-    free(q as *mut c_void);
-    free(points as *mut c_void);
-    free(links as *mut c_void);
-    return ok;
+    ok
 }
 
 fn inward_speed(pitch: f64) -> f64 {
-    return 12.0f64 / clamp(pitch, 0.125f64, 120.0f64);
+    12.0f64 / clamp(pitch, 0.125f64, 120.0f64)
+}
+
+/* Safe core of `roof_skeleton`: `emit` gets each face and its ring. */
+fn skeleton_faces(edges: &[RoofEdge], emit: &mut dyn FnMut(RoofFace, &mut [V]) -> bool) -> bool {
+    let count0 = edges.len() as i32;
+    if count0 < 3 || count0 > ROOF_EDGES {
+        return false;
+    }
+    let mut w = Wave {
+        fronts: Vec::new(),
+        trace: Vec::with_capacity(TRACE_SLOTS),
+        segments: 0,
+        height: f64::INFINITY,
+        work: 0,
+        failed: false,
+    };
+    for e in edges.iter().filter(|e| !e.fixed) {
+        w.height = fmin(w.height, e.base);
+    }
+    if !w.height.is_finite() {
+        return false;
+    }
+    for (i, e) in edges.iter().enumerate() {
+        let dir: V = unit(sub(e.b, e.a));
+        let normal: V = perp(dir);
+        let speed: f64 = if e.fixed {
+            0.0f64
+        } else {
+            inward_speed(e.pitch)
+        };
+        w.trace.push(Trace {
+            normal,
+            dir,
+            intercept: dot(e.a, normal) - speed * e.base,
+            speed,
+            start: w.height,
+            change: e.change,
+            after: if e.upper > 0.0f64 {
+                inward_speed(e.upper)
+            } else {
+                0.0f64
+            },
+            edge: i as i32,
+            ..Default::default()
+        });
+    }
+    let mut order: [i32; 512] = [0; 512];
+    let mut used: [bool; 512] = [false; 512];
+    let mut wanted: f64 = 0.0f64;
+    let mut area: f64 = 0.0f64;
+    let mut i: i32 = 0;
+    while i < count0 && !w.failed {
+        if used[i as usize] {
+            i += 1;
+            continue;
+        }
+        let mut n: i32 = 0;
+        let mut k: i32 = i;
+        loop {
+            if k < 0 || k >= count0 || used[k as usize] {
+                w.failed = true;
+                break;
+            }
+            order[n as usize] = k;
+            n += 1;
+            used[k as usize] = true;
+            k = edges[k as usize].next;
+            if k == i {
+                break;
+            }
+        }
+        if w.failed || n < 3 {
+            w.failed = true;
+            break;
+        }
+        let mut corners: Vec<Corner> = Vec::with_capacity(n as usize);
+        for j in 0..n {
+            let a = order[((j + n - 1) % n) as usize] as usize;
+            let b = order[j as usize] as usize;
+            let (ta, tb) = (&w.trace[a], &w.trace[b]);
+            let mut p: V = edges[b].a;
+            if fabs(cross(ta.normal, tb.normal)) > 1e-06f64 {
+                let x: V = intersection(
+                    ta.normal,
+                    tb.normal,
+                    ta.intercept + ta.speed * w.height,
+                    tb.intercept + tb.speed * w.height,
+                );
+                if dist(x, p) < 10000.0f64 {
+                    p = x;
+                }
+            }
+            corners.push(vertex(&w.trace, a, b, p, w.height));
+        }
+        for j in 0..n as usize {
+            let a: V = corners[j].start;
+            let b: V = corners[(j + 1) % n as usize].start;
+            segment(&mut w, corners[j].out, a, b);
+            wanted += cross(a, b) * 0.5f64;
+        }
+        w.fronts.push(Front { corners, area: 0.0 });
+        i += 1;
+    }
+    let limit: i32 = 60 * count0 + 200;
+    let mut step: i32 = 0;
+    while !w.failed && !w.fronts.is_empty() {
+        if step >= limit {
+            w.failed = true;
+            break;
+        }
+        step += 1;
+        if repair(&mut w) {
+            continue;
+        }
+        let e: Event = next_event(&mut w);
+        if w.failed || e.type_ == FINISHED || e.time > 1000000000.0f64 {
+            break;
+        }
+        w.height = fmax(w.height, e.time);
+        if e.type_ == PITCH_EVENT {
+            change_pitch(&mut w, e.edge);
+        } else if e.type_ == EDGE_EVENT {
+            collapse_edge(&mut w, e.loop_ as usize, e.i as usize);
+        } else {
+            split_front(&mut w, e.loop_, e.i, e.other, e.j);
+        }
+    }
+    while !w.fronts.is_empty() {
+        let last = w.fronts.len() - 1;
+        close_front(&mut w, last);
+    }
+    let mut ok: bool = !w.failed;
+    for r in &w.trace {
+        if ok && !collect_face(r, emit, &mut area) {
+            ok = false;
+        }
+    }
+    ok && wanted > 0.0f64 && fabs(area - wanted) <= fmax(1.0f64, wanted * 0.005f64)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn roof_skeleton(
     edges: *mut RoofEdge,
     count0: i32,
-    emit: *mut c_void,
+    emit: Option<RoofSweep>,
     ctx: *mut c_void,
 ) -> bool {
-    if edges.is_null() || emit.is_null() || count0 < 3 || count0 > ROOF_EDGES {
+    if edges.is_null() || count0 < 3 || count0 > ROOF_EDGES {
         return false;
     }
-    let w: *mut Wave = (calloc(1usize, size_of::<Wave>()) as *mut Wave);
-    if w.is_null() {
+    // SAFETY: the caller passes `count0` readable edges at `edges`, and the
+    // slice is only read while this call runs.
+    let edges = std::slice::from_raw_parts(edges, count0 as usize);
+    let Some(emit_fn) = emit else {
         return false;
-    }
-    (*w).height = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            if !(*edges.offset(i as isize)).fixed {
-                (*w).height = fmin((*w).height, (*edges.offset(i as isize)).base);
-            }
-            i += 1;
-        }
-    }
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, (*w).height as f64) <= 0) {
-        free(w as *mut c_void);
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            {
-                let e: RoofEdge = *edges.offset(i as isize);
-                let dir: V = unit(sub(e.b, e.a));
-                let normal: V = perp(dir);
-                let speed: f64 = if (e.fixed as i32) != 0 {
-                    0.0f64
-                } else {
-                    inward_speed(e.pitch)
-                };
-                (*w).trace[{
-                    let old = (*w).traces;
-                    (*w).traces += 1;
-                    old
-                } as usize] = Trace {
-                    normal: normal,
-                    dir: dir,
-                    intercept: dot(e.a, normal) - speed * e.base,
-                    speed: speed,
-                    start: (*w).height,
-                    change: e.change,
-                    after: if e.upper > 0.0f64 {
-                        inward_speed(e.upper)
-                    } else {
-                        0.0f64
-                    },
-                    edge: i,
+    };
+    skeleton_faces(edges, &mut |face, ring: &mut [V]| {
+        // SAFETY: `ring` is a live buffer of `ring.len()` points for the
+        // duration of the call, and `ctx` is forwarded unchanged.
+        unsafe { emit_fn(ctx, face, ring.as_mut_ptr(), ring.len() as i32) }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ring(points: &[(f64, f64)], pitch: f64) -> Vec<RoofEdge> {
+        let n = points.len();
+        (0..n)
+            .map(|i| {
+                let (ax, ay) = points[i];
+                let (bx, by) = points[(i + 1) % n];
+                RoofEdge {
+                    a: v(ax, ay),
+                    b: v(bx, by),
+                    pitch,
+                    next: ((i + 1) % n) as i32,
                     ..Default::default()
-                };
-            }
-            i += 1;
+                }
+            })
+            .collect()
+    }
+
+    fn run(edges: &[RoofEdge]) -> (bool, Vec<(RoofFace, Vec<V>)>) {
+        let mut faces = Vec::new();
+        let ok = skeleton_faces(edges, &mut |f, q: &mut [V]| {
+            faces.push((f, q.to_vec()));
+            true
+        });
+        (ok, faces)
+    }
+
+    #[test]
+    fn square_hip_roof_has_four_faces() {
+        let edges = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], 6.0);
+        let (ok, faces) = run(&edges);
+        assert!(ok);
+        assert_eq!(faces.len(), 4);
+        let total: f64 = faces.iter().map(|(_, q)| ring_area_of(q)).sum();
+        assert!((total - 100.0).abs() < 1e-6, "{total}");
+        for (f, q) in &faces {
+            assert!(ring_area_of(q) > 0.0);
+            assert!((f.pitch - 6.0).abs() < 1e-9);
         }
     }
-    let mut order: [i32; 512] = [0; 512];
-    let mut used: [bool; 512] = [false; 512];
-    let mut wanted: f64 = 0.0f64;
-    let mut area: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count0 && !(*w).failed {
-            {
-                if used[i as usize] {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut n: i32 = 0;
-                let mut k: i32 = i;
-                'cycle4: loop {
-                    {
-                        if (k < 0 || k >= count0 || (used[k as usize] as i32) != 0) {
-                            (*w).failed = true;
-                            break 'cycle4;
-                        }
-                        order[{
-                            let old = n;
-                            n += 1;
-                            old
-                        } as usize] = k;
-                        used[k as usize] = true;
-                        k = (*edges.offset(k as isize)).next;
-                    }
-                    if !(k != i) {
-                        break;
-                    }
-                }
-                if (((*w).failed as i32) != 0 || n < 3) {
-                    (*w).failed = true;
-                    break 'cycle3;
-                }
-                let f: *mut Front = (&raw mut (*w).fronts as *mut Front).offset({
-                    let old = (*w).n;
-                    (*w).n += 1;
-                    old
-                }
-                    as isize);
-                (*f).corners = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<Corner>()))
-                    as *mut Corner);
-                (*f).n = n;
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            let a: *mut Trace = (&raw mut (*w).trace as *mut Trace)
-                                .offset(order[(((j + n) - 1) % n) as usize] as isize);
-                            let b: *mut Trace = (&raw mut (*w).trace as *mut Trace)
-                                .offset(order[j as usize] as isize);
-                            let mut p: V = (*edges.offset(order[j as usize] as isize)).a;
-                            if fabs(cross((*a).normal, (*b).normal)) > 1e-06f64 {
-                                let x: V = intersection(
-                                    (*a).normal,
-                                    (*b).normal,
-                                    (*a).intercept + (*a).speed * (*w).height,
-                                    (*b).intercept + (*b).speed * (*w).height,
-                                );
-                                if dist(x, p) < 10000.0f64 {
-                                    p = x;
-                                }
-                            }
-                            (*(*f).corners.offset(j as isize)) = vertex(a, b, p, (*w).height);
-                        }
-                        j += 1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        {
-                            let a: V = (*(*f).corners.offset(j as isize)).start;
-                            let b: V = (*(*f).corners.offset(((j + 1) % n) as isize)).start;
-                            segment(w, (*(*f).corners.offset(j as isize)).out, a, b);
-                            wanted += cross(a, b) * 0.5f64;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+
+    #[test]
+    fn l_shape_covers_footprint() {
+        let pts = [
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 10.0),
+            (10.0, 10.0),
+            (10.0, 20.0),
+            (0.0, 20.0),
+        ];
+        let (ok, faces) = run(&ring(&pts, 8.0));
+        assert!(ok);
+        assert_eq!(faces.len(), 6);
+        let total: f64 = faces.iter().map(|(_, q)| ring_area_of(q)).sum();
+        assert!((total - 300.0).abs() < 0.5, "{total}");
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let mut edges = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], 6.0);
+        assert!(!run(&edges[..2]).0);
+        edges[1].next = 7;
+        assert!(!run(&edges).0);
+        let mut fixed = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], 6.0);
+        for e in &mut fixed {
+            e.fixed = true;
         }
+        assert!(!run(&fixed).0);
     }
-    let limit: i32 = 60 * count0 + 200;
-    {
-        let mut step: i32 = 0;
-        'cycle7: while !(*w).failed && (*w).n != 0 {
-            {
-                if step >= limit {
-                    (*w).failed = true;
-                    break 'cycle7;
-                }
-                if repair(w) {
-                    {
-                        step += 1;
-                        continue 'cycle7;
-                    }
-                }
-                let e: Event = next_event(w);
-                if ((*w).failed as i32) != 0 || e.type_ == FINISHED || e.time > 1000000000.0f64 {
-                    break 'cycle7;
-                }
-                (*w).height = fmax((*w).height, e.time);
-                if e.type_ == PITCH_EVENT {
-                    change_pitch(w, e.edge);
-                } else if e.type_ == EDGE_EVENT {
-                    collapse_edge(w, e.loop_, e.i);
-                } else {
-                    split_front(w, e.loop_, e.i, e.other, e.j);
-                }
-            }
-            step += 1;
-        }
+
+    #[test]
+    fn emit_failure_stops() {
+        let edges = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], 6.0);
+        let mut calls = 0;
+        let ok = skeleton_faces(&edges, &mut |_, _: &mut [V]| {
+            calls += 1;
+            false
+        });
+        assert!(!ok);
+        assert_eq!(calls, 1);
     }
-    while (*w).n != 0 {
-        close_front(w, (*w).n - 1);
+
+    unsafe extern "C" fn count_face(ctx: *mut c_void, _: RoofFace, q: *mut V, n: i32) -> bool {
+        assert!(!q.is_null() && n >= 3);
+        *(ctx as *mut i32) += 1;
+        true
     }
-    let mut ok: bool = !(*w).failed;
-    {
-        let mut i: i32 = 0;
-        while i < (*w).traces {
-            {
-                let r: *mut Trace = (&raw mut (*w).trace as *mut Trace).offset(i as isize);
-                if (ok as i32) != 0 && !collect_face(r, emit, ctx, &raw mut area) {
-                    ok = false;
-                }
-                free((*r).segments as *mut c_void);
-            }
-            i += 1;
-        }
+
+    #[test]
+    fn c_entry_point_forwards_faces() {
+        let mut edges = ring(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], 6.0);
+        let mut count = 0i32;
+        let ok = unsafe {
+            roof_skeleton(
+                edges.as_mut_ptr(),
+                edges.len() as i32,
+                Some(count_face),
+                (&mut count as *mut i32).cast(),
+            )
+        };
+        assert!(ok);
+        assert_eq!(count, 4);
+        let none = unsafe { roof_skeleton(edges.as_mut_ptr(), 2, Some(count_face), null_mut()) };
+        assert!(!none);
     }
-    free(w as *mut c_void);
-    return ((ok as i32) != 0
-        && wanted > 0.0f64
-        && fabs(area - wanted) <= fmax(1.0f64, wanted * 0.005f64));
 }

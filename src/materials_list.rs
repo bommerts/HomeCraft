@@ -6804,7 +6804,7 @@ pub unsafe extern "C" fn costs_command(cmd: i32) -> bool {
         203,
         list_dialog as *mut c_void,
         e as *mut c_void,
-        destroy_list_editor as *mut c_void,
+        Some(destroy_list_editor),
     ) {
         destroy_list_editor(e as *mut c_void);
         notice(wide_ptr!(

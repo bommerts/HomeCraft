@@ -2849,7 +2849,7 @@ pub unsafe extern "C" fn show_area_summary() {
         app.instance,
         (235u16 as u64) as *mut u16,
         app.main,
-        area_dialog as *mut c_void,
+        area_dialog,
         &raw mut d as i64,
     ) == 1i64
         && !d.choice.is_null()
@@ -3589,7 +3589,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
         context: &raw mut edit as *mut c_void,
-        on_edit: ceiling_edit_values as *mut c_void,
+        on_edit: Some(ceiling_edit_values),
         ..Default::default()
     };
     if !inspect_settings(&raw mut ui) {
@@ -4423,7 +4423,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         initial_page: null_mut::<u16>(),
         defaults: defaults,
         context: &raw mut options as *mut c_void,
-        on_edit: room_options as *mut c_void,
+        on_edit: Some(room_options),
         ..Default::default()
     };
     if (inspect_settings(&raw mut ui) as i32) != 0 && (room_finish_edit(temp, tag) as i32) != 0 {
@@ -5835,7 +5835,7 @@ unsafe fn type_editor(owner: *mut c_void, model: *mut Json, initial: *mut i8, ch
         app.instance,
         (213u16 as u64) as *mut u16,
         owner,
-        type_dialog as *mut c_void,
+        type_dialog,
         &raw mut d as i64,
     ) == 1i64
         && !choice.is_null()

@@ -1528,7 +1528,7 @@ unsafe fn stem_cost(p: *mut Json, rows: *mut Json, w: *mut Json, faces: *mut Fac
         c"foundation-vent".as_ptr().cast_mut(),
         c"Foundation vent, 8\" x 16\"".as_ptr().cast_mut(),
         c"ea".as_ptr().cast_mut(),
-        (foundation_vents(p, w, faces, null_mut::<c_void>(), null_mut::<c_void>()) as f64),
+        (foundation_vents(p, w, faces, None, null_mut::<c_void>()) as f64),
         18.0f64,
     );
 }
@@ -1930,7 +1930,7 @@ unsafe fn wall_lines(
             p,
             neighbors,
             w,
-            measure_layer as *mut c_void,
+            Some(measure_layer),
             &raw mut context as *mut c_void,
         );
     } else {
@@ -4809,7 +4809,7 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                         let layout: StairLayout = stair_layout(
                                             p,
                                             o,
-                                            count_stringers as *mut c_void,
+                                            Some(count_stringers),
                                             &raw mut cost as *mut c_void,
                                         );
                                         let mut list: RailList = RailList::default();
@@ -6501,7 +6501,7 @@ unsafe fn finish_sheets(room: *mut FinishRooms, p: *mut Json, rows: *mut Json, s
                     (*room).plan,
                     nearby_walls(index, w),
                     w,
-                    measure_layer as *mut c_void,
+                    Some(measure_layer),
                     &raw mut cost as *mut c_void,
                 );
             }

@@ -1680,7 +1680,7 @@ unsafe fn wall_operation(
     count0: i32,
     ends: *mut V,
     paste: bool,
-    preview: *mut c_void,
+    preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
     let walls: *mut Json = get((*e).p, c"walls".as_ptr().cast_mut());
@@ -1766,7 +1766,7 @@ unsafe fn wall_operation(
         } else {
             ok = ((resolve_joints(e, false) as i32) != 0 || (resolve_joints(e, true) as i32) != 0)
                 && (openings_fit(e, by_id, false) as i32) != 0;
-            if !preview.is_null() {
+            if let Some(preview) = preview {
                 {
                     let mut i: i32 = 0;
                     while i < n {
@@ -1778,10 +1778,7 @@ unsafe fn wall_operation(
                                 ((*s).moving as i32)
                             }) != 0
                             {
-                                transmute::<
-                                    *mut c_void,
-                                    unsafe extern "C" fn(*mut c_void, *mut Json, V, V, bool),
-                                >(preview)(
+                                preview(
                                     ctx,
                                     (*s).wall,
                                     if (ok as i32) != 0 {
@@ -1816,7 +1813,7 @@ pub unsafe extern "C" fn transform_walls(
     items: *mut *mut Json,
     count0: i32,
     t: Transform,
-    preview: *mut c_void,
+    preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
     let mut edit: WallEdit = WallEdit {
@@ -1843,7 +1840,7 @@ pub unsafe extern "C" fn stretch_wall(
     a: V,
     b: V,
     merge: bool,
-    preview: *mut c_void,
+    preview: Option<WallPreview>,
     ctx: *mut c_void,
 ) -> bool {
     let mut ends: [V; 2] = [a, b];
@@ -1882,16 +1879,16 @@ pub unsafe extern "C" fn move_wall(p: *mut Json, mut w: *mut Json, a: V, b: V) -
                 delta: delta,
                 ..Default::default()
             },
-            null_mut::<c_void>(),
+            None,
             null_mut::<c_void>(),
         );
     }
-    return stretch_wall(p, w, a, b, true, null_mut::<c_void>(), null_mut::<c_void>());
+    return stretch_wall(p, w, a, b, true, None, null_mut::<c_void>());
 }
 
 unsafe fn wall_selection(
     t: Transform,
-    preview: *mut c_void,
+    preview: Option<WallPreview>,
     ctx: *mut c_void,
     paste: bool,
 ) -> bool {
@@ -1940,18 +1937,17 @@ unsafe fn wall_selection(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn shift_walls(t: Transform, preview: *mut c_void, ctx: *mut c_void) -> bool {
+pub unsafe extern "C" fn shift_walls(
+    t: Transform,
+    preview: Option<WallPreview>,
+    ctx: *mut c_void,
+) -> bool {
     return wall_selection(t, preview, ctx, false);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn merge_pasted_walls() {
-    wall_selection(
-        Transform::default(),
-        null_mut::<c_void>(),
-        null_mut::<c_void>(),
-        true,
-    );
+    wall_selection(Transform::default(), None, null_mut::<c_void>(), true);
 }
 
 unsafe fn end_limit(w: *mut Json) -> f64 {

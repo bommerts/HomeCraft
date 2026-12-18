@@ -2167,7 +2167,7 @@ unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
                 width,
                 height,
                 opt,
-                trace_rows as *mut c_void,
+                Some(trace_rows),
                 source.cast(),
                 cancel,
             );
@@ -2736,7 +2736,7 @@ pub unsafe extern "C" fn render_media(
             app.instance,
             (204u16 as u64) as *mut u16,
             app.main,
-            progress as *mut c_void,
+            progress,
             &raw const task as i64,
         );
         // Wait for the worker before the path, options and walk go away. The job
@@ -3478,7 +3478,7 @@ unsafe fn choose_path(cmd: i32) -> *mut Json {
         app.instance,
         (205u16 as u64) as *mut u16,
         app.main,
-        paths_dialog as *mut c_void,
+        paths_dialog,
         &raw mut p as i64,
     );
     release_route(&raw mut p.route);
@@ -3772,9 +3772,9 @@ unsafe fn still_options(opt: *mut Json, panorama: bool) -> bool {
         count: n,
         context: opt as *mut c_void,
         on_edit: (if (panorama as i32) != 0 {
-            (panorama_width as *mut c_void)
+            Some(panorama_width)
         } else {
-            null_mut::<c_void>()
+            None
         }),
         ..zeroed()
     };

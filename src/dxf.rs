@@ -1,4 +1,5 @@
 use crate::*;
+use core::ffi::CStr;
 const MAX_PAIRS: i32 = 2000000;
 const MAX_RECORDS: i32 = 500000;
 const MAX_ITEMS: i32 = 400000;
@@ -90,18 +91,72 @@ pub unsafe extern "C" fn dxf_guess(d: *mut DxfFile) -> *mut DxfUnit {
     );
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// One DXF group: its code and the offset of its NUL-terminated value in
+/// `Records::text`. Eight bytes keep the largest drawings within budget.
+#[derive(Copy, Clone, Debug, PartialEq)]
 struct Pair {
-    pub code: i32,
-    pub value: *mut i8,
+    code: i32,
+    at: u32,
 }
-#[repr(C)]
+
+/// Every group of a drawing, read once and kept for the whole decode. Each value
+/// in `text` ends with a NUL, so it can go straight to C string functions.
+struct Records {
+    text: Vec<u8>,
+    pairs: Vec<Pair>,
+    /// Index in `pairs` of each record's code 0 group, in file order.
+    heads: Vec<u32>,
+}
+
+impl Records {
+    fn len(&self) -> i32 {
+        self.heads.len() as i32
+    }
+
+    /// Record `i`: the groups after its code 0 group, up to the next record.
+    fn get(&self, i: i32) -> Rec<'_> {
+        let i = i as usize;
+        let head = self.heads[i] as usize;
+        let end = self
+            .heads
+            .get(i + 1)
+            .map_or(self.pairs.len(), |&next| next as usize);
+        Rec {
+            name: text_at(&self.text, self.pairs[head].at),
+            pairs: &self.pairs[head + 1..end],
+            text: &self.text,
+        }
+    }
+}
+
+/// The NUL-terminated string starting at `at`, or "" when `at` is out of range.
+fn text_at(text: &[u8], at: u32) -> &CStr {
+    text.get(at as usize..)
+        .and_then(|rest| CStr::from_bytes_until_nul(rest).ok())
+        .unwrap_or(c"")
+}
+
+/// A record (one entity, table entry or section header) as a view into `Records`.
 #[derive(Copy, Clone)]
-struct Rec {
-    pub name: *mut i8,
-    pub p: *mut Pair,
-    pub n: i32,
+struct Rec<'a> {
+    name: &'a CStr,
+    pairs: &'a [Pair],
+    text: &'a [u8],
+}
+
+impl<'a> Rec<'a> {
+    fn len(self) -> i32 {
+        self.pairs.len() as i32
+    }
+
+    fn value(self, p: Pair) -> &'a CStr {
+        text_at(self.text, p.at)
+    }
+
+    /// The record's groups in file order, as (code, value).
+    fn groups(self) -> impl Iterator<Item = (i32, &'a CStr)> {
+        self.pairs.iter().map(move |&p| (p.code, self.value(p)))
+    }
 }
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -118,18 +173,10 @@ struct Map2 {
     pub v: V,
     pub origin: V,
 }
-static mut identity: Map2 = unsafe {
-    Map2 {
-        u: V {
-            x: 1.0f64,
-            y: 0.0f64,
-        },
-        v: V {
-            x: 0.0f64,
-            y: 1.0f64,
-        },
-        origin: zeroed::<V>(),
-    }
+const IDENTITY: Map2 = Map2 {
+    u: V { x: 1.0, y: 0.0 },
+    v: V { x: 0.0, y: 1.0 },
+    origin: V { x: 0.0, y: 0.0 },
 };
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
@@ -141,14 +188,9 @@ struct Instance {
     pub color: u32,
     pub dash: *mut i8,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Decoder {
+struct Decoder<'a> {
     pub file: *mut DxfFile,
-    pub pairs: *mut Pair,
-    pub np: i32,
-    pub rec: *mut Rec,
-    pub nr: i32,
+    pub records: &'a Records,
     pub blocks: *mut Block,
     pub nb: i32,
     pub visits: i32,
@@ -158,170 +200,215 @@ struct Decoder {
     pub layer_hash: [i32; 8192],
     pub failed: bool,
 }
-unsafe fn decode_name(s: *mut i8) {
-    if strstr(s, c"\\U+".as_ptr().cast_mut()).is_null() {
+/// Decode `\U+XXXX` escapes in a name, in place. `s` holds the name up to its
+/// first NUL; names without a NUL, or longer than 64 KiB, are left alone.
+fn decode_name(s: &mut [u8]) {
+    let Some(len) = s.iter().position(|&b| b == 0) else {
+        return;
+    };
+    if !s[..len].windows(3).any(|w| w == b"\\U+") {
         return;
     }
-    let capacity: i32 = (strlen(s) as i32) + 1;
+    let capacity = len + 1;
     if capacity > 65536 {
         return;
     }
-    let w: *mut u16 = (resize(
-        null_mut::<c_void>(),
-        ((capacity as usize) * size_of::<u16>()),
-    ) as *mut u16);
-    if MultiByteToWideChar(65001u32, 8u32, s, -1i32, w, capacity) != 0 {
-        decode_codes(w, false);
-        WideCharToMultiByte(
+    let mut w: Vec<u16> = vec![0; capacity];
+    // SAFETY: `s` is NUL-terminated within its slice, so the -1 length reads at
+    // most `capacity` bytes, and `w` has room for `capacity` units.
+    let units = unsafe {
+        MultiByteToWideChar(
             65001u32,
-            0u32,
-            w,
+            8u32,
+            s.as_mut_ptr().cast(),
             -1i32,
-            s,
-            capacity,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        );
-    }
-    free(w as *mut c_void);
-}
-
-unsafe fn line_text(next: *mut *mut i8, trim: bool) -> *mut i8 {
-    if (*(*next)) == 0 {
-        return null_mut::<i8>();
-    }
-    let s: *mut i8 = *next;
-    let mut end: *mut i8 = s.offset(strcspn(s, c"\r\n".as_ptr().cast_mut()) as isize);
-    (*next) = end;
-    if (*end) != 0 {
-        let c: i8 = *end;
-        (*end) = 0 as i8;
-        {
-            let place = next;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        };
-        if (c as i32) == 13 && (*(*next) as i32) == 10 {
-            {
-                let place = next;
-                let old = *place;
-                *place = (*place).add(1);
-                old
-            };
+            w.as_mut_ptr(),
+            capacity as i32,
+        )
+    };
+    if units > 0 {
+        decode_codes(&mut w[..units as usize], false);
+        // SAFETY: decode_codes leaves `w` NUL-terminated within its slice, and the
+        // output is limited to `capacity` bytes, which `s` holds.
+        unsafe {
+            WideCharToMultiByte(
+                65001u32,
+                0u32,
+                w.as_mut_ptr(),
+                -1i32,
+                s.as_mut_ptr().cast(),
+                capacity as i32,
+                null_mut::<i8>(),
+                null_mut::<i32>(),
+            );
         }
     }
-    while (trim as i32) != 0 && end > s && isspace((*end.offset(-1i32 as isize) as u8) as i32) != 0
-    {
-        (*{
-            let place = &raw mut end;
-            *place = (*place).sub(1);
-            *place
-        }) = 0 as i8;
+}
+
+/// C `isspace` in the default "C" locale.
+fn c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// Take the next line of `text` starting at `*pos`, like `line_text`: lines end at
+/// CR, LF or CRLF, text ends at a NUL or the slice end, and `trim` drops trailing
+/// C whitespace. Returns None at the end of the text.
+fn next_line<'a>(text: &'a [u8], pos: &mut usize, trim: bool) -> Option<&'a [u8]> {
+    let start = *pos;
+    if start >= text.len() || text[start] == 0 {
+        return None;
     }
-    return s;
+    let rest = &text[start..];
+    let stop = rest
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n' || b == 0)
+        .unwrap_or(rest.len());
+    let mut next = start + stop;
+    if next < text.len() && text[next] != 0 {
+        let c = text[next];
+        next += 1;
+        if c == b'\r' && text.get(next) == Some(&b'\n') {
+            next += 1;
+        }
+    }
+    *pos = next;
+    let mut line = &rest[..stop];
+    while trim {
+        match line {
+            [head @ .., last] if c_space(*last) => line = head,
+            _ => break,
+        }
+    }
+    Some(line)
+}
+
+/// Split C `strtol`/`strtoul` input into (negative, digits, rest) after leading
+/// C whitespace and an optional sign. Returns None when no digit follows.
+fn number_parts(s: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let mut i = s.iter().take_while(|&&b| c_space(b)).count();
+    let negative = s.get(i) == Some(&b'-');
+    if matches!(s.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    let digits = s[i..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    Some((negative, &s[i..i + digits], &s[i + digits..]))
+}
+
+/// A whole field read like `strtol(s, &end, 10)` with `*end == 0`. Out-of-range
+/// values saturate like the 32-bit Windows `long`.
+fn whole_long(s: &[u8]) -> Option<i32> {
+    let (negative, digits, rest) = number_parts(s)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut n: i64 = 0;
+    for &d in digits {
+        n = (n * 10 + (d - b'0') as i64).min(1 << 40);
+    }
+    let n = if negative { -n } else { n };
+    Some(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+}
+
+/// A whole field read like `strtoul(s, &end, 10)` with `*end == 0`: overflow gives
+/// the maximum and a minus sign negates modulo 2^32.
+fn whole_ulong(s: &[u8]) -> Option<u32> {
+    let (negative, digits, rest) = number_parts(s)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &d in digits {
+        n = (n * 10 + (d - b'0') as u64).min(1 << 40);
+    }
+    if n > u32::MAX as u64 {
+        return Some(u32::MAX);
+    }
+    let n = n as u32;
+    Some(if negative { n.wrapping_neg() } else { n })
+}
+
+fn starts_with_ci(s: &[u8], prefix: &[u8]) -> bool {
+    s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 /* Older drawings may contain local text in both labels and layer names.
 Read only the ASCII header tags before converting the drawing as a unit. */
 
-unsafe fn drawing_codepage(s: *mut i8, size: usize) -> u32 {
-    let n: usize = if size < 65536usize { size } else { 65536usize };
-    let sample: *mut i8 = (resize(null_mut::<c_void>(), n + 1usize) as *mut i8);
-    let mut p: *mut i8 = sample;
-    memcpy(sample as *mut c_void, s as *mut c_void, n);
-    (*sample.offset(n as isize)) = 0 as i8;
-    let mut header: bool = false;
-    let mut pending: i32 = 0;
-    let mut version: i32 = 0;
-    let mut page: u32 = 0u32;
-    'cycle1: while (*p) != 0 {
-        let key: *mut i8 = line_text(&raw mut p, true);
-        let mut end: *mut i8 = null_mut::<i8>();
-        if key.is_null() || (*key) == 0 {
-            {
-                continue 'cycle1;
-            }
-        }
-        let code: i32 = strtol(key, &raw mut end, 10);
-        let mut value: *mut i8 = line_text(&raw mut p, true);
-        if (*end as i32) != 0 || value.is_null() {
-            break 'cycle1;
-        }
-        {
-            let place = &raw mut value;
-            *place = (*place).offset(strspn(value, c" \t".as_ptr().cast_mut()) as isize);
-            *place
+fn drawing_codepage(text: &[u8]) -> u32 {
+    let text = &text[..text.len().min(65536)];
+    let mut p = 0;
+    let mut header = false;
+    let mut pending = 0;
+    let mut version = 0;
+    let mut page = 0u32;
+    while p < text.len() && text[p] != 0 {
+        let key = match next_line(text, &mut p, true) {
+            Some(k) if !k.is_empty() => k,
+            _ => continue,
         };
+        let code = whole_long(key);
+        let value = next_line(text, &mut p, true);
+        let (code, value) = match (code, value) {
+            (Some(c), Some(v)) => (c, v),
+            _ => break,
+        };
+        let skip = value
+            .iter()
+            .take_while(|&&b| b == b' ' || b == b'\t')
+            .count();
+        let value = &value[skip..];
         if code == 999 {
-            {
-                continue 'cycle1;
-            }
+            continue;
         }
-        if code == 0 && (header as i32) != 0 {
-            break 'cycle1;
+        if code == 0 && header {
+            break;
         }
-        if code == 2 && _stricmp(value, c"HEADER".as_ptr().cast_mut()) == 0 {
+        if code == 2 && value.eq_ignore_ascii_case(b"HEADER") {
             header = true;
         }
         if !header {
-            {
-                continue 'cycle1;
-            }
+            continue;
         }
         if code == 9 {
-            pending = if _stricmp(value, c"$DWGCODEPAGE".as_ptr().cast_mut()) == 0 {
+            pending = if value.eq_ignore_ascii_case(b"$DWGCODEPAGE") {
                 3
+            } else if value.eq_ignore_ascii_case(b"$ACADVER") {
+                1
             } else {
-                (if _stricmp(value, c"$ACADVER".as_ptr().cast_mut()) == 0 {
-                    1
-                } else {
-                    0
-                })
+                0
             };
-            {
-                continue 'cycle1;
-            }
+            continue;
         }
-        if code == 1 && pending == 1 && _strnicmp(value, c"AC".as_ptr().cast_mut(), 2usize) == 0 {
-            let rev: i32 = strtol(value.offset(2isize), &raw mut end, 10);
-            if (*end) == 0 && rev > 0 && rev <= 9999 {
+        if code == 1 && pending == 1 && starts_with_ci(value, b"AC") {
+            if let Some(rev) = whole_long(&value[2..]).filter(|&r| r > 0 && r <= 9999) {
                 version = rev;
             }
         }
         if code == 3 && pending == 3 {
-            let digits: *mut i8 = if _strnicmp(value, c"ANSI_".as_ptr().cast_mut(), 5usize) == 0 {
-                value.offset(5isize)
+            let digits = if starts_with_ci(value, b"ANSI_") {
+                Some(&value[5..])
+            } else if starts_with_ci(value, b"DOS") {
+                Some(&value[3..])
             } else {
-                (if _strnicmp(value, c"DOS".as_ptr().cast_mut(), 3usize) == 0 {
-                    value.offset(3isize)
-                } else {
-                    null_mut::<i8>()
-                })
+                None
             };
-            if _stricmp(value, c"BIG5".as_ptr().cast_mut()) == 0 {
-                page = 950u32;
-            } else if _stricmp(value, c"GB2312".as_ptr().cast_mut()) == 0 {
-                page = 936u32;
-            } else if _stricmp(value, c"KSC5601".as_ptr().cast_mut()) == 0 {
-                page = 949u32;
-            } else if _stricmp(value, c"JOHAB".as_ptr().cast_mut()) == 0 {
-                page = 1361u32;
-            } else if _stricmp(value, c"MAC-ROMAN".as_ptr().cast_mut()) == 0 {
-                page = 10000u32;
-            } else if !digits.is_null() {
-                let cp: u32 = strtoul(digits, &raw mut end, 10);
-                if (*end) == 0
-                    && ((cp >= 1250u32 && cp <= 1258u32)
-                        || cp == 874u32
-                        || cp == 932u32
-                        || cp == 936u32
-                        || cp == 949u32
-                        || cp == 950u32
-                        || cp == 1361u32
-                        || cp == 437u32
-                        || (cp >= 850u32 && cp <= 869u32))
-                    && IsValidCodePage(cp) != 0
+            if value.eq_ignore_ascii_case(b"BIG5") {
+                page = 950;
+            } else if value.eq_ignore_ascii_case(b"GB2312") {
+                page = 936;
+            } else if value.eq_ignore_ascii_case(b"KSC5601") {
+                page = 949;
+            } else if value.eq_ignore_ascii_case(b"JOHAB") {
+                page = 1361;
+            } else if value.eq_ignore_ascii_case(b"MAC-ROMAN") {
+                page = 10000;
+            } else if let Some(cp) = digits.and_then(whole_ulong) {
+                if matches!(cp, 1250..=1258 | 874 | 932 | 936 | 949 | 950 | 1361 | 437 | 850..=869)
+                    // SAFETY: IsValidCodePage only inspects its integer argument.
+                    && unsafe { IsValidCodePage(cp) } != 0
                 {
                     page = cp;
                 }
@@ -329,266 +416,221 @@ unsafe fn drawing_codepage(s: *mut i8, size: usize) -> u32 {
         }
         pending = 0;
         if version != 0 && page != 0 {
-            break 'cycle1;
+            break;
         }
     }
-    free(sample as *mut c_void);
-    return if version >= 1021 { 0u32 } else { page };
+    if version >= 1021 {
+        0
+    } else {
+        page
+    }
 }
 
-unsafe fn drawing_utf8(mut s: *mut i8, mut size: usize) -> *mut i8 {
-    if s.is_null()
-        || size == 0
-        || size > ((32u32 * 1024u32 * 1024u32) as usize)
-        || !memchr(s as *mut c_void, 0, size).is_null()
-    {
-        return null_mut::<i8>();
+/// Largest drawing accepted, before and after conversion to UTF-8.
+const MAX_SOURCE: usize = 32 * 1024 * 1024;
+
+/// Convert a text drawing to NUL-terminated UTF-8. Bytes that are not valid
+/// UTF-8 are read in the drawing's code page (or 1252). None for empty, binary,
+/// oversized or NUL-containing input, or when memory runs out.
+fn drawing_utf8(input: &[u8]) -> Option<Vec<u8>> {
+    if input.is_empty() || input.len() > MAX_SOURCE || input.contains(&0) {
+        return None;
     }
-    let marked: bool = size >= 3usize
-        && memcmp(
-            s as *mut c_void,
-            c"\xef\xbb\xbf".as_ptr().cast_mut() as *mut c_void,
-            3usize,
-        ) == 0;
-    if marked {
-        {
-            let place = &raw mut s;
-            *place = (*place).offset(3isize);
-            *place
-        };
-        size -= 3usize;
+    let marked = input.starts_with(b"\xef\xbb\xbf");
+    let s = if marked { &input[3..] } else { input };
+    if s.is_empty() || s.starts_with(b"AutoCAD Binary DXF") {
+        return None;
     }
-    if size == 0
-        || (size >= 18usize
-            && memcmp(
-                s as *mut c_void,
-                c"AutoCAD Binary DXF".as_ptr().cast_mut() as *mut c_void,
-                18usize,
-            ) == 0)
-    {
-        return null_mut::<i8>();
-    }
-    let chars: i32 = MultiByteToWideChar(65001u32, 8u32, s, size as i32, null_mut::<u16>(), 0);
-    let codepage: u32 = if (marked as i32) != 0 || (chars as usize) == size {
+    let size = s.len();
+    let source: *mut i8 = s.as_ptr().cast_mut().cast();
+    // SAFETY: reads `size` bytes of `s`; with no output buffer it only counts.
+    let chars = unsafe { MultiByteToWideChar(65001u32, 8u32, source, size as i32, null_mut(), 0) };
+    let codepage = if marked || chars as usize == size {
         0u32
     } else {
-        drawing_codepage(s, size)
+        drawing_codepage(s)
     };
     if codepage == 0 && chars != 0 {
-        let copy0: *mut i8 = malloc(size + 1usize) as *mut i8;
-        if !copy0.is_null() {
-            memcpy(copy0 as *mut c_void, s as *mut c_void, size);
-            (*copy0.offset(size as isize)) = 0 as i8;
-        }
-        return copy0;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(size + 1).ok()?;
+        copy.extend_from_slice(s);
+        copy.push(0);
+        return Some(copy);
     }
-    let wide0: *mut u16 = (malloc(size * size_of::<u16>()) as *mut u16);
-    if wide0.is_null() {
-        return null_mut::<i8>();
-    }
-    let n: i32 = MultiByteToWideChar(
-        if codepage != 0 { codepage } else { 1252u32 },
-        0u32,
-        s,
-        size as i32,
-        wide0,
-        size as i32,
-    );
-    let length0: i32 = if n > 0 {
-        WideCharToMultiByte(
-            65001u32,
+    let mut wide: Vec<u16> = Vec::new();
+    wide.try_reserve_exact(size).ok()?;
+    wide.resize(size, 0);
+    // SAFETY: reads `size` bytes of `s` and writes at most `size` units to `wide`.
+    let n = unsafe {
+        MultiByteToWideChar(
+            if codepage != 0 { codepage } else { 1252u32 },
             0u32,
-            wide0,
-            n,
-            null_mut::<i8>(),
-            0,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
+            source,
+            size as i32,
+            wide.as_mut_ptr(),
+            size as i32,
         )
+    };
+    let length = if n > 0 {
+        // SAFETY: reads the `n` units just written; with no output it only counts.
+        unsafe {
+            WideCharToMultiByte(
+                65001u32,
+                0u32,
+                wide.as_mut_ptr(),
+                n,
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+            )
+        }
     } else {
         0
     };
-    let out: *mut i8 = ((if (length0 > 0 && length0 <= ((32u32 * 1024u32 * 1024u32) as i32)) {
-        malloc((length0 as usize) + 1usize)
-    } else {
-        null_mut::<c_void>()
-    }) as *mut i8);
-    if !out.is_null() {
+    if length <= 0 || length as usize > MAX_SOURCE {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.try_reserve_exact(length as usize + 1).ok()?;
+    out.resize(length as usize + 1, 0);
+    // SAFETY: reads `n` units of `wide` and writes at most `length` bytes, leaving
+    // the final zero byte of `out` as the terminator.
+    unsafe {
         WideCharToMultiByte(
             65001u32,
             0u32,
-            wide0,
+            wide.as_mut_ptr(),
             n,
-            out,
-            length0,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
+            out.as_mut_ptr().cast(),
+            length,
+            null_mut(),
+            null_mut(),
         );
-        (*out.offset(length0 as isize)) = 0 as i8;
     }
-    free(wide0 as *mut c_void);
-    return out;
+    Some(out)
 }
 
-unsafe fn real_value(value: *mut i8, fallback: f64) -> f64 {
-    if value.is_null() {
+/// Read a whole field as a number like C `strtod`. A missing field, trailing
+/// text, or a value that is not finite or is beyond 1e12 gives `fallback`.
+fn real_value(value: Option<&CStr>, fallback: f64) -> f64 {
+    let Some(value) = value else {
         return fallback;
-    }
-    let mut end: *mut i8 = null_mut::<i8>();
-    let val: f64 = strtod(value, &raw mut end);
-    return (if (end != value
-        && (*end) == 0
-        && fpclassify(2, 1, -1i32, -2i32, 0, val as f64) <= 0
-        && fabs(val) <= 1000000000000.0f64)
-    {
+    };
+    let start = value.as_ptr();
+    let mut end: *mut i8 = null_mut();
+    // SAFETY: `value` is NUL-terminated, so strtod reads only within it and sets
+    // `end` to a position inside it.
+    let val = unsafe { strtod(start, &mut end) };
+    let used = (end as usize).wrapping_sub(start as usize);
+    if used != 0 && used == value.to_bytes().len() && val.is_finite() && val.abs() <= 1e12 {
         val
     } else {
         fallback
-    });
+    }
 }
 
-unsafe fn read_records(d: *mut Decoder, source: *mut i8) -> bool {
-    let mut next: *mut i8 = source;
-    let mut cap: i32 = 0;
-    let mut records: i32 = 0;
-    'cycle1: while (*next) != 0 {
-        let code: *mut i8 = line_text(&raw mut next, true);
-        let mut end: *mut i8 = null_mut::<i8>();
-        if code.is_null() || (*code) == 0 {
-            {
-                continue 'cycle1;
-            }
-        }
-        let key: i32 = strtol(code, &raw mut end, 10);
-        if (end == code || (*end as i32) != 0 || key < 0 || key > 1071) {
-            return false;
-        }
-        let mut value: *mut i8 = line_text(&raw mut next, key != 1 && key != 3);
-        if value.is_null() {
-            return false;
-        }
-        if key != 1 && key != 3 {
-            {
-                let place = &raw mut value;
-                *place = (*place).offset(strspn(value, c" \t".as_ptr().cast_mut()) as isize);
-                *place
-            };
+/// Split UTF-8 drawing text into groups: a code line, then a value line. Codes
+/// must be whole numbers from 0 to 1071; 999 comments are dropped, and reading
+/// stops after the EOF record. Values are NUL-terminated in place, with names
+/// (codes 2, 6, 8) unescaped. None when the text is malformed, has no records,
+/// or passes the pair or record limits.
+fn read_records(mut text: Vec<u8>) -> Option<Records> {
+    if text.last() != Some(&0) {
+        text.try_reserve_exact(1).ok()?;
+        text.push(0);
+    }
+    if text.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut pairs: Vec<Pair> = Vec::new();
+    let mut heads: Vec<u32> = Vec::new();
+    let mut pos = 0usize;
+    while text[pos] != 0 {
+        let code = match next_line(&text, &mut pos, true) {
+            Some(code) if !code.is_empty() => code,
+            _ => continue,
+        };
+        let key = whole_long(code).filter(|key| (0..=1071).contains(key))?;
+        let trim = key != 1 && key != 3;
+        let mut at = pos;
+        // The text ends with a NUL, so `end` stays inside it.
+        let end = at + next_line(&text, &mut pos, trim)?.len();
+        text[end] = 0;
+        if trim {
+            at += text[at..end]
+                .iter()
+                .take_while(|&&b| b == b' ' || b == b'\t')
+                .count();
         }
         if key == 2 || key == 6 || key == 8 {
-            decode_name(value);
+            decode_name(&mut text[at..=end]);
         }
         if key == 999 {
-            {
-                continue 'cycle1;
-            }
+            continue;
         }
-        if (*d).np >= MAX_PAIRS {
-            return false;
+        if pairs.len() >= MAX_PAIRS as usize {
+            return None;
         }
-        if (*d).np == cap {
-            cap = if cap != 0 { (cap * 2) } else { 512 };
-            (*d).pairs = (resize(
-                (*d).pairs as *mut c_void,
-                ((cap as usize) * size_of::<Pair>()),
-            ) as *mut Pair);
-        }
-        (*(*d).pairs.offset({
-            let old = (*d).np;
-            (*d).np += 1;
-            old
-        } as isize)) = Pair {
+        pairs.try_reserve(1).ok()?;
+        pairs.push(Pair {
             code: key,
-            value: value,
-        };
+            at: at as u32,
+        });
         if key == 0 {
-            if {
-                records += 1;
-                records
-            } > MAX_RECORDS
-            {
-                return false;
+            if heads.len() >= MAX_RECORDS as usize {
+                return None;
             }
-            if _stricmp(value, c"EOF".as_ptr().cast_mut()) == 0 {
-                break 'cycle1;
+            heads.try_reserve(1).ok()?;
+            heads.push((pairs.len() - 1) as u32);
+            if text[at..end].eq_ignore_ascii_case(b"EOF") {
+                break;
             }
         }
     }
-    if records == 0 {
-        return false;
+    if heads.is_empty() {
+        return None;
     }
-    (*d).rec = (calloc(records as usize, size_of::<Rec>()) as *mut Rec);
-    if (*d).rec.is_null() {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*d).np {
-            {
-                let pair: *mut Pair = (*d).pairs.offset(i as isize);
-                if (*pair).code == 0 {
-                    (*(*d).rec.offset({
-                        let old = (*d).nr;
-                        (*d).nr += 1;
-                        old
-                    } as isize)) = Rec {
-                        name: (*pair).value,
-                        p: pair.offset(1isize),
-                        n: 0,
-                    };
-                } else if (*d).nr != 0 {
-                    (*(*d).rec.offset(((*d).nr - 1) as isize)).n += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
+    Some(Records { text, pairs, heads })
 }
 
-unsafe fn field_value(r: Rec, key: i32) -> *mut i8 {
-    {
-        let mut i: i32 = 0;
-        while i < r.n {
-            if (*r.p.offset(i as isize)).code == key {
-                return (*r.p.offset(i as isize)).value;
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<i8>();
+fn field_value<'a>(r: Rec<'a>, key: i32) -> Option<&'a CStr> {
+    r.groups()
+        .find(|&(code, _)| code == key)
+        .map(|(_, value)| value)
 }
 
-unsafe fn token(r: Rec, key: i32) -> *mut i8 {
-    let s: *mut i8 = field_value(r, key);
-    return if !s.is_null() {
-        s
-    } else {
-        c"".as_ptr().cast_mut()
-    };
+fn token<'a>(r: Rec<'a>, key: i32) -> &'a CStr {
+    field_value(r, key).unwrap_or(c"")
 }
 
-unsafe fn value_or(r: Rec, key: i32, fallback: f64) -> f64 {
-    return real_value(field_value(r, key), fallback);
+fn value_or(r: Rec, key: i32, fallback: f64) -> f64 {
+    real_value(field_value(r, key), fallback)
 }
 
-unsafe fn value_at(r: Rec, key: i32) -> f64 {
-    return value_or(r, key, 0.0f64);
+fn value_at(r: Rec, key: i32) -> f64 {
+    value_or(r, key, 0.0f64)
 }
 
-unsafe fn integer(r: Rec, key: i32, fallback: i32) -> i32 {
-    return clamp(
+fn integer(r: Rec, key: i32, fallback: i32) -> i32 {
+    clamp(
         value_or(r, key, fallback as f64),
         -1000000000i32 as f64,
         1000000000.0f64,
-    ) as i32;
+    ) as i32
 }
 
-unsafe fn position(r: Rec, key: i32) -> V {
-    return v(value_at(r, key), value_at(r, key + 10));
+fn position(r: Rec, key: i32) -> V {
+    v(value_at(r, key), value_at(r, key + 10))
 }
 
-unsafe fn entity(r: Rec, name: *mut i8) -> bool {
-    return _stricmp(r.name, name) == 0;
+/// Case-insensitive ASCII comparison, like `_stricmp(a, b) == 0` in the C locale.
+fn same_name(a: &CStr, b: &CStr) -> bool {
+    a.to_bytes().eq_ignore_ascii_case(b.to_bytes())
+}
+
+fn entity(r: Rec, name: &CStr) -> bool {
+    same_name(r.name, name)
 }
 
 fn map_dir(m: Map2, p: V) -> V {
@@ -621,13 +663,13 @@ fn similarity(m: Map2) -> f64 {
     };
 }
 
-unsafe fn extrusion(r: Rec) -> Map2 {
+fn extrusion(r: Rec) -> Map2 {
     let mut x: f64 = value_at(r, 210);
     let mut y: f64 = value_at(r, 220);
     let mut z: f64 = value_or(r, 230, 1.0f64);
     let len: f64 = sqrt(x * x + y * y + z * z);
     if len < 1e-12f64 || (fabs(x) < 1e-12f64 && fabs(y) < 1e-12f64 && z > 0.0f64) {
-        return identity;
+        return IDENTITY;
     }
     x /= len;
     y /= len;
@@ -659,6 +701,26 @@ fn positive_sweep(mut d: f64) -> f64 {
     };
 }
 
+/// Arc from `a` to `b` for a DXF bulge, as (center, radius, start angle, sweep).
+/// None when the bulge or the chord is too small to form an arc.
+pub(crate) fn bulge_arc(a: V, b: V, bulge: f64) -> Option<(V, f64, f64, f64)> {
+    let span0 = sub(b, a);
+    if fabs(bulge) < 1e-09 || length(span0) < 1e-09 {
+        return None;
+    }
+    let center = add(
+        mul(add(a, b), 0.5),
+        mul(perp(span0), (1.0 / bulge - bulge) * 0.25),
+    );
+    let arm = sub(a, center);
+    Some((
+        center,
+        dist(a, center),
+        atan2(arm.y, arm.x),
+        4.0 * atan(bulge),
+    ))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dxf_bulge(
     a: V,
@@ -669,88 +731,69 @@ pub unsafe extern "C" fn dxf_bulge(
     start: *mut f64,
     sweep: *mut f64,
 ) -> bool {
-    let span0: V = sub(b, a);
-    if fabs(bulge) < 1e-09f64 || length(span0) < 1e-09f64 {
+    let Some((c, r, s, w)) = bulge_arc(a, b, bulge) else {
         return false;
-    }
-    (*center) = add(
-        mul(add(a, b), 0.5f64),
-        mul(perp(span0), (1.0f64 / bulge - bulge) * 0.25f64),
-    );
-    (*radius) = dist(a, *center);
-    let arm: V = sub(a, *center);
-    (*start) = atan2(arm.y, arm.x);
-    (*sweep) = 4.0f64 * atan(bulge);
-    return true;
+    };
+    // SAFETY: callers pass valid, writable out pointers, as the C ABI requires.
+    *center = c;
+    *radius = r;
+    *start = s;
+    *sweep = w;
+    true
 }
 
-unsafe fn arc_bounds(out: *mut Bounds, c: V, radius: f64, mut angle: f64, mut sweep: f64) {
-    if sweep < 0.0f64 {
+fn arc_bounds(out: &mut Bounds, c: V, radius: f64, mut angle: f64, mut sweep: f64) {
+    if sweep < 0.0 {
         angle += sweep;
         sweep = -sweep;
     }
-    include(out, add(c, rotate(v(radius, 0.0f64), angle)));
-    include(out, add(c, rotate(v(radius, 0.0f64), angle + sweep)));
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let a: f64 = (i as f64) * 3.141592653589793f64 * 0.5f64;
-                if positive_sweep(a - angle) <= sweep + 1e-10f64 {
-                    include(out, add(c, rotate(v(radius, 0.0f64), a)));
+    grow(out, add(c, rotate(v(radius, 0.0), angle)));
+    grow(out, add(c, rotate(v(radius, 0.0), angle + sweep)));
+    for i in 0..4 {
+        let a = (i as f64) * 3.141592653589793 * 0.5;
+        if positive_sweep(a - angle) <= sweep + 1e-10 {
+            grow(out, add(c, rotate(v(radius, 0.0), a)));
+        }
+    }
+}
+
+/// Grow `out` to cover one imported item, including the extremes of its arcs.
+fn item_bounds(out: &mut Bounds, item: &DxfItem, vertices: &[DxfVertex]) {
+    if item.kind == IMPORT_CIRCLE || item.kind == IMPORT_ARC {
+        let sweep = if item.kind == IMPORT_CIRCLE {
+            2.0 * 3.141592653589793
+        } else {
+            item.sweep
+        };
+        arc_bounds(out, item.anchor, item.radius, item.angle, sweep);
+    } else if item.kind == IMPORT_PATH {
+        let n = vertices.len();
+        for (i, vertex) in vertices.iter().enumerate() {
+            grow(out, vertex.pos);
+            if vertex.bulge != 0.0 && (item.closed || i + 1 < n) {
+                if let Some((c, r, a, s)) =
+                    bulge_arc(vertex.pos, vertices[(i + 1) % n].pos, vertex.bulge)
+                {
+                    arc_bounds(out, c, r, a, s);
                 }
             }
-            i += 1;
         }
+    } else {
+        grow(out, item.anchor);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dxf_bounds(out: *mut Bounds, item: *mut DxfItem) {
-    if (*item).kind == IMPORT_CIRCLE || (*item).kind == IMPORT_ARC {
-        arc_bounds(
-            out,
-            (*item).anchor,
-            (*item).radius,
-            (*item).angle,
-            if (*item).kind == IMPORT_CIRCLE {
-                (2.0f64 * 3.141592653589793f64)
-            } else {
-                (*item).sweep
-            },
-        );
-    } else if (*item).kind == IMPORT_PATH {
-        {
-            let mut i: i32 = 0;
-            while i < (*item).n {
-                {
-                    let vertex: DxfVertex = *(*item).v.offset(i as isize);
-                    include(out, vertex.pos);
-                    if (vertex.bulge != 0.0 && (((*item).closed as i32) != 0 || i + 1 < (*item).n))
-                    {
-                        let mut c: V = V::default();
-                        let mut r: f64 = 0.0;
-                        let mut a: f64 = 0.0;
-                        let mut s: f64 = 0.0;
-                        if dxf_bulge(
-                            vertex.pos,
-                            (*(*item).v.offset(((i + 1) % (*item).n) as isize)).pos,
-                            vertex.bulge,
-                            &raw mut c,
-                            &raw mut r,
-                            &raw mut a,
-                            &raw mut s,
-                        ) {
-                            arc_bounds(out, c, r, a, s);
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
+    // SAFETY: callers pass valid bounds and item pointers, and a path item owns
+    // `n` initialized vertices at `v`.
+    let item = &*item;
+    let vertices: &[DxfVertex] = if item.kind == IMPORT_PATH && item.n > 0 && !item.v.is_null() {
+        core::slice::from_raw_parts(item.v, item.n as usize)
     } else {
-        include(out, (*item).anchor);
-    }
+        &[]
+    };
+    item_bounds(&mut *out, item, vertices);
 }
 
 unsafe fn store_color(o: *mut Json, key: *mut i8, rgb: u32) {
@@ -777,7 +820,7 @@ unsafe fn layer_index(d: *mut Decoder, mut name: *mut i8) -> i32 {
     {
         let mut s: *mut i8 = name;
         while (*s) != 0 {
-            h = (h ^ ((*s as u8) as u32)) * 16777619u32;
+            h = (h ^ u32::from(*s as u8)).wrapping_mul(16777619);
             s = s.add(1);
         }
     }
@@ -844,17 +887,17 @@ unsafe fn dash_style(d: *mut Decoder, name: *mut i8) -> *mut i8 {
     return c"".as_ptr().cast_mut();
 }
 
-unsafe fn true_rgb(r: Rec) -> u32 {
-    return clamp(value_at(r, 420), 0.0f64, 16777215.0f64) as u32;
+fn true_rgb(r: Rec) -> u32 {
+    clamp(value_at(r, 420), 0.0f64, 16777215.0f64) as u32
 }
 
 unsafe fn table_entry(d: *mut Decoder, r: Rec) {
-    let name: *mut i8 = token(r, 2);
-    if (*name) == 0 {
+    let name = token(r, 2);
+    if name.is_empty() {
         return;
     }
-    if entity(r, c"LAYER".as_ptr().cast_mut()) {
-        let index: i32 = layer_index(d, name);
+    if entity(r, c"LAYER") {
+        let index: i32 = layer_index(d, name.as_ptr().cast_mut());
         if (*d).failed {
             return;
         }
@@ -864,7 +907,7 @@ unsafe fn table_entry(d: *mut Decoder, r: Rec) {
         store_color(
             l,
             c"color".as_ptr().cast_mut(),
-            if !field_value(r, 420).is_null() {
+            if field_value(r, 420).is_some() {
                 true_rgb(r)
             } else {
                 cad_aci(aci)
@@ -876,75 +919,66 @@ unsafe fn table_entry(d: *mut Decoder, r: Rec) {
             c"frozen".as_ptr().cast_mut(),
             (integer(r, 70, 0) & 1) != 0,
         );
-        setstr(l, c"ltype".as_ptr().cast_mut(), token(r, 6));
+        setstr(
+            l,
+            c"ltype".as_ptr().cast_mut(),
+            token(r, 6).as_ptr().cast_mut(),
+        );
         if lw >= 0 {
             setnum(l, c"lw".as_ptr().cast_mut(), lw as f64);
         }
-    } else if entity(r, c"LTYPE".as_ptr().cast_mut()) {
-        if count((*d).linetypes) >= IMPORT_LAYER_LIMIT || strlen(name) > 255usize {
+    } else if entity(r, c"LTYPE") {
+        let name = name.to_bytes();
+        if count((*d).linetypes) >= IMPORT_LAYER_LIMIT || name.len() > 255 {
             return;
         }
+        if r.groups()
+            .any(|(code, value)| code == 49 && real_value(Some(value), 0.0f64) < 0.0f64)
         {
-            let mut i: i32 = 0;
-            'cycle1: while i < r.n {
-                if ((*r.p.offset(i as isize)).code == 49
-                    && real_value((*r.p.offset(i as isize)).value, 0.0f64) < 0.0f64)
-                {
-                    let mut key: [i8; 256] = [0; 256];
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: loop {
-                            {
-                                key[j as usize] =
-                                    toupper((*name.offset(j as isize) as u8) as i32) as i8;
-                                if key[j as usize] == 0 {
-                                    break 'cycle2;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    setbool((*d).linetypes, &raw mut key as *mut i8, true);
-                    break 'cycle1;
-                }
-                i += 1;
+            // Upper-cased like dash_style's key; the name fits with its NUL.
+            let mut key: [i8; 256] = [0; 256];
+            for (k, &b) in key.iter_mut().zip(name) {
+                *k = b.to_ascii_uppercase() as i8;
             }
+            setbool((*d).linetypes, key.as_mut_ptr(), true);
         }
     }
 }
 
 unsafe fn read_header(d: *mut Decoder, r: Rec) {
-    let mut key: *mut i8 = c"".as_ptr().cast_mut();
-    {
-        let mut i: i32 = 0;
-        while i < r.n {
-            {
-                let item: Pair = *r.p.offset(i as isize);
-                if item.code == 9 {
-                    key = item.value;
-                } else if item.code == 70 {
-                    let x: i32 = clamp(real_value(item.value, 0.0f64), 0.0f64, 10000.0f64) as i32;
-                    if _stricmp(key, c"$INSUNITS".as_ptr().cast_mut()) == 0 {
-                        (*(*d).file).units = x;
-                    } else if _stricmp(key, c"$MEASUREMENT".as_ptr().cast_mut()) == 0 {
-                        (*(*d).file).measurement = x;
-                    }
-                } else if item.code == 1 && _stricmp(key, c"$ACADVER".as_ptr().cast_mut()) == 0 {
-                    snprintf(
-                        &raw mut (*(*d).file).version as *mut i8,
-                        size_of::<[i8; 48]>(),
-                        c"%s".as_ptr().cast_mut(),
-                        item.value,
-                    );
-                }
+    let mut key: &CStr = c"";
+    for (code, value) in r.groups() {
+        if code == 9 {
+            key = value;
+        } else if code == 70 {
+            let x: i32 = clamp(real_value(Some(value), 0.0f64), 0.0f64, 10000.0f64) as i32;
+            if same_name(key, c"$INSUNITS") {
+                (*(*d).file).units = x;
+            } else if same_name(key, c"$MEASUREMENT") {
+                (*(*d).file).measurement = x;
             }
-            i += 1;
+        } else if code == 1 && same_name(key, c"$ACADVER") {
+            snprintf(
+                &raw mut (*(*d).file).version as *mut i8,
+                size_of::<[i8; 48]>(),
+                c"%s".as_ptr().cast_mut(),
+                value.as_ptr(),
+            );
         }
     }
 }
 
 unsafe extern "C" fn by_block(a: *mut c_void, b: *mut c_void) -> i32 {
     return _stricmp((*(a as *mut Block)).name, (*(b as *mut Block)).name);
+}
+
+/// False when a coordinate group (codes 10-59, 110-149, 210-239) does not hold a
+/// finite number within range, which marks a corrupt drawing.
+fn finite_coordinates(r: Rec) -> bool {
+    r.groups().all(|(key, value)| {
+        !matches!(key, 10..=59 | 110..=149 | 210..=239)
+            || real_value(Some(value), f64::NAN).is_finite()
+    })
 }
 
 unsafe fn scan_file(d: *mut Decoder, first: *mut i32, end: *mut i32) -> bool {
@@ -955,112 +989,64 @@ unsafe fn scan_file(d: *mut Decoder, first: *mut i32, end: *mut i32) -> bool {
     };
     let mut section: bool = false;
     let mut cap: i32 = 0;
+    let recs: &Records = (*d).records;
     {
         let mut i: i32 = 0;
-        'cycle1: while i < (*d).nr && !(*d).failed {
+        'cycle1: while i < recs.len() && !(*d).failed {
             {
-                let r: Rec = *(*d).rec.offset(i as isize);
-                if !entity(r, c"SECTION".as_ptr().cast_mut()) {
+                let r: Rec = recs.get(i);
+                if !entity(r, c"SECTION") {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
                 section = true;
-                let name: *mut i8 = token(r, 2);
+                let name = token(r, 2);
                 let from: i32 = i + 1;
-                while (i + 1 < (*d).nr
-                    && !entity(
-                        *(*d).rec.offset((i + 1) as isize),
-                        c"ENDSEC".as_ptr().cast_mut(),
-                    )
-                    && !entity(
-                        *(*d).rec.offset((i + 1) as isize),
-                        c"SECTION".as_ptr().cast_mut(),
-                    )
-                    && !entity(
-                        *(*d).rec.offset((i + 1) as isize),
-                        c"EOF".as_ptr().cast_mut(),
-                    ))
+                while i + 1 < recs.len()
+                    && !entity(recs.get(i + 1), c"ENDSEC")
+                    && !entity(recs.get(i + 1), c"SECTION")
+                    && !entity(recs.get(i + 1), c"EOF")
                 {
                     i += 1;
                 }
-                if _stricmp(name, c"ENTITIES".as_ptr().cast_mut()) == 0
-                    || _stricmp(name, c"BLOCKS".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        let mut k: i32 = from;
-                        while k <= i {
-                            {
-                                let item: Rec = *(*d).rec.offset(k as isize);
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < item.n {
-                                        {
-                                            let key: i32 = (*item.p.offset(j as isize)).code;
-                                            if (((key >= 10 && key <= 59)
-                                                || (key >= 110 && key <= 149)
-                                                || (key >= 210 && key <= 239))
-                                                && !(fpclassify(
-                                                    2,
-                                                    1,
-                                                    -1i32,
-                                                    -2i32,
-                                                    0,
-                                                    real_value(
-                                                        (*item.p.offset(j as isize)).value,
-                                                        f32::NAN as f64,
-                                                    )
-                                                        as f64,
-                                                ) <= 0))
-                                            {
-                                                return false;
-                                            }
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            k += 1;
-                        }
+                if same_name(name, c"ENTITIES") || same_name(name, c"BLOCKS") {
+                    if !(from..=i).all(|k| finite_coordinates(recs.get(k))) {
+                        return false;
                     }
                 }
-                if _stricmp(name, c"HEADER".as_ptr().cast_mut()) == 0 {
+                if same_name(name, c"HEADER") {
                     read_header(d, r);
-                } else if _stricmp(name, c"TABLES".as_ptr().cast_mut()) == 0 {
+                } else if same_name(name, c"TABLES") {
                     {
                         let mut k: i32 = from;
                         while k <= i && !(*d).failed {
-                            table_entry(d, *(*d).rec.offset(k as isize));
+                            table_entry(d, recs.get(k));
                             k += 1;
                         }
                     }
-                } else if _stricmp(name, c"BLOCKS".as_ptr().cast_mut()) == 0 {
+                } else if same_name(name, c"BLOCKS") {
                     {
                         let mut k: i32 = from;
                         'cycle6: while k <= i {
                             {
-                                let head: Rec = *(*d).rec.offset(k as isize);
-                                if !entity(head, c"BLOCK".as_ptr().cast_mut()) {
+                                let head: Rec = recs.get(k);
+                                if !entity(head, c"BLOCK") {
                                     {
                                         k += 1;
                                         continue 'cycle6;
                                     }
                                 }
                                 let start: i32 = k + 1;
-                                while (k <= i
-                                    && !entity(
-                                        *(*d).rec.offset(k as isize),
-                                        c"ENDBLK".as_ptr().cast_mut(),
-                                    ))
-                                {
+                                while k <= i && !entity(recs.get(k), c"ENDBLK") {
                                     k += 1;
                                 }
-                                let mut key: *mut i8 = token(head, 2);
-                                if (*key) == 0 {
+                                let mut key = token(head, 2);
+                                if key.is_empty() {
                                     key = token(head, 3);
                                 }
-                                if (*key) == 0 || (integer(head, 70, 0) & 4) != 0 {
+                                if key.is_empty() || (integer(head, 70, 0) & 4) != 0 {
                                     {
                                         k += 1;
                                         continue 'cycle6;
@@ -1082,7 +1068,7 @@ unsafe fn scan_file(d: *mut Decoder, first: *mut i32, end: *mut i32) -> bool {
                                     (*d).nb += 1;
                                     old
                                 } as isize)) = Block {
-                                    name: key,
+                                    name: key.as_ptr().cast_mut(),
                                     base: position(head, 10),
                                     first: start,
                                     end: k,
@@ -1091,7 +1077,7 @@ unsafe fn scan_file(d: *mut Decoder, first: *mut i32, end: *mut i32) -> bool {
                             k += 1;
                         }
                     }
-                } else if _stricmp(name, c"ENTITIES".as_ptr().cast_mut()) == 0 {
+                } else if same_name(name, c"ENTITIES") {
                     (*first) = from;
                     (*end) = i + 1;
                 }
@@ -1125,29 +1111,28 @@ unsafe fn scan_file(d: *mut Decoder, first: *mut i32, end: *mut i32) -> bool {
 }
 
 unsafe fn style_item(d: *mut Decoder, r: Rec, ctx: Instance) -> DxfItem {
-    let name: *mut i8 = token(r, 8);
-    let line: *mut i8 = token(r, 6);
-    let layer: i32 =
-        if ctx.depth != 0 && ((*name) == 0 || strcmp(name, c"0".as_ptr().cast_mut()) == 0) {
-            ctx.layer
-        } else {
-            layer_index(d, name)
-        };
+    let name = token(r, 8);
+    let line = token(r, 6);
+    let layer: i32 = if ctx.depth != 0 && (name.is_empty() || name == c"0") {
+        ctx.layer
+    } else {
+        layer_index(d, name.as_ptr().cast_mut())
+    };
     let l: *mut Json = at((*(*d).file).layers, layer);
     let aci: i32 = integer(r, 62, 256);
     let lw: i32 = integer(r, 370, -1i32);
     let mut rgb: u32 = color(text(l, c"color".as_ptr().cast_mut()), 2039583u32);
-    if !field_value(r, 420).is_null() {
+    if field_value(r, 420).is_some() {
         rgb = true_rgb(r);
     } else if aci == 0 && ctx.depth != 0 {
         rgb = ctx.color;
     } else if aci != 0 && aci != 256 {
         rgb = cad_aci(aci);
     }
-    let dash: *mut i8 = if _stricmp(line, c"BYBLOCK".as_ptr().cast_mut()) == 0 {
+    let dash: *mut i8 = if same_name(line, c"BYBLOCK") {
         ctx.dash
     } else {
-        dash_style(d, line)
+        dash_style(d, line.as_ptr().cast_mut())
     };
     return DxfItem {
         layer: layer,
@@ -1420,8 +1405,8 @@ unsafe fn transform_path(d: *mut Decoder, e: *mut DxfItem, m: Map2) {
 }
 
 unsafe fn conic(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
-    let ellipse: bool = entity(r, c"ELLIPSE".as_ptr().cast_mut());
-    let arc: bool = entity(r, c"ARC".as_ptr().cast_mut());
+    let ellipse: bool = entity(r, c"ELLIPSE");
+    let arc: bool = entity(r, c"ARC");
     let c: V = position(r, 10);
     let major: V = if (ellipse as i32) != 0 {
         position(r, 11)
@@ -1518,10 +1503,10 @@ unsafe fn conic(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
     emit_item(d, e);
 }
 
-unsafe fn upright(r: Rec) -> bool {
-    return value_or(r, 230, 1.0f64) > 0.0f64
+fn upright(r: Rec) -> bool {
+    value_or(r, 230, 1.0f64) > 0.0f64
         && fabs(value_at(r, 210)) < 1e-09f64
-        && fabs(value_at(r, 220)) < 1e-09f64;
+        && fabs(value_at(r, 220)) < 1e-09f64
 }
 
 unsafe fn lightweight_path(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance, leader: bool) {
@@ -1533,28 +1518,24 @@ unsafe fn lightweight_path(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instanc
     } else {
         0.0f64
     };
-    {
-        let mut i: i32 = 0;
-        while i < r.n && !(*d).failed {
-            {
-                let p: Pair = *r.p.offset(i as isize);
-                if p.code == 10 {
-                    if pending {
-                        append_vertex(d, &raw mut e, a, !leader);
-                    }
-                    a = DxfVertex {
-                        pos: v(real_value(p.value, 0.0f64), 0.0f64),
-                        z: z,
-                        bulge: 0.0f64,
-                    };
-                    pending = true;
-                } else if p.code == 20 {
-                    a.pos.y = real_value(p.value, 0.0f64);
-                } else if !leader && p.code == 42 {
-                    a.bulge = real_value(p.value, 0.0f64);
-                }
+    for (code, value) in r.groups() {
+        if (*d).failed {
+            break;
+        }
+        if code == 10 {
+            if pending {
+                append_vertex(d, &raw mut e, a, !leader);
             }
-            i += 1;
+            a = DxfVertex {
+                pos: v(real_value(Some(value), 0.0f64), 0.0f64),
+                z: z,
+                bulge: 0.0f64,
+            };
+            pending = true;
+        } else if code == 20 {
+            a.pos.y = real_value(Some(value), 0.0f64);
+        } else if !leader && code == 42 {
+            a.bulge = real_value(Some(value), 0.0f64);
         }
     }
     if pending {
@@ -1572,7 +1553,7 @@ unsafe fn lightweight_path(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instanc
     emit_item(d, e);
 }
 
-unsafe fn mesh_face(r: Rec) -> bool {
+fn mesh_face(r: Rec) -> bool {
     let vf: i32 = integer(r, 70, 0);
     return (vf & 128) != 0 && (vf & 64) == 0;
 }
@@ -1592,7 +1573,7 @@ unsafe fn poly_mesh(
         let mut i: i32 = start;
         while i < end && !(*d).failed {
             {
-                let vtx: Rec = *(*d).rec.offset(i as isize);
+                let vtx: Rec = (*d).records.get(i);
                 if !((flags & 64) != 0 && (mesh_face(vtx) as i32) != 0) {
                     append_vertex(
                         d,
@@ -1618,7 +1599,7 @@ unsafe fn poly_mesh(
             let mut i: i32 = start;
             'cycle2: while i < end && !(*d).failed {
                 {
-                    let face: Rec = *(*d).rec.offset(i as isize);
+                    let face: Rec = (*d).records.get(i);
                     if !mesh_face(face) {
                         {
                             i += 1;
@@ -1706,7 +1687,7 @@ unsafe fn polyline(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance, start
         let mut i: i32 = start;
         'cycle1: while i < end && !(*d).failed {
             {
-                let vr: Rec = *(*d).rec.offset(i as isize);
+                let vr: Rec = (*d).records.get(i);
                 if (integer(vr, 70, 0) & 16) != 0 {
                     {
                         i += 1;
@@ -1750,13 +1731,13 @@ unsafe fn polyline(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance, start
 
 unsafe fn solid_face(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance) {
     let m: Map2 = ctx.map;
-    e.fill = !entity(r, c"3DFACE".as_ptr().cast_mut());
+    e.fill = !entity(r, c"3DFACE");
     e.mesh = ctx.depth == 0 && !e.fill;
     e.closed = true;
-    let fourth: bool = !field_value(r, 13).is_null()
+    let fourth: bool = field_value(r, 13).is_some()
         && (!same_pos(position(r, 12), position(r, 13))
             || ((e.mesh as i32) != 0
-                && !field_value(r, 33).is_null()
+                && field_value(r, 33).is_some()
                 && value_at(r, 32) != value_at(r, 33)));
     let mut keys: [i32; 4] = [
         10,
@@ -1815,347 +1796,233 @@ fn hex_digit(c: u16) -> i32 {
     return -1i32;
 }
 
-unsafe fn decode_codes(mut s: *mut u16, label: bool) {
-    let mut out: *mut u16 = s;
-    'cycle1: while (*s) != 0 {
-        if (*s as i32) == (92u16 as i32)
-            && (*s.offset(1isize) as i32) == 85
-            && (*s.offset(2isize) as i32) == 43
-        {
+/// Read element `i` of a UTF-16 text buffer, treating positions past the end as NUL.
+fn unit_at(s: &[u16], i: usize) -> u16 {
+    s.get(i).copied().unwrap_or(0)
+}
+
+/// True when `c` is one of the ASCII characters in `set` (like `wcschr` for a non-NUL `c`).
+fn among(set: &[u8], c: u16) -> bool {
+    c != 0 && c < 128 && set.contains(&(c as u8))
+}
+
+/// Borrow a writable NUL-terminated UTF-16 string as a slice that includes the terminator.
+///
+/// # Safety
+/// `s` must be non-null, point to a writable NUL-terminated UTF-16 string, and not be
+/// accessed through any other path while the returned slice is in use.
+unsafe fn wide_text<'a>(s: *mut u16) -> &'a mut [u16] {
+    // SAFETY: the caller guarantees a terminated buffer, so wcslen(s) + 1 units are valid.
+    core::slice::from_raw_parts_mut(s, wcslen(s) + 1)
+}
+
+/// Decode `\U+XXXX` escapes and, for labels, `%%` control codes in place. Text ends at
+/// the first NUL or the end of the slice. The result is NUL-terminated when room
+/// remains, and its length is returned.
+fn decode_codes(s: &mut [u16], label: bool) -> usize {
+    let mut r = 0;
+    let mut w = 0;
+    while unit_at(s, r) != 0 {
+        if s[r] == 92 && unit_at(s, r + 1) == 85 && unit_at(s, r + 2) == 43 {
             let mut code: i32 = 0;
-            let mut i: i32 = 3;
-            'cycle2: while i <= 6 {
-                {
-                    let x: i32 = hex_digit(*s.offset(i as isize));
-                    if x < 0 {
-                        break 'cycle2;
-                    }
-                    code = code * 16 + x;
+            let mut i = 3;
+            while i <= 6 {
+                let x = hex_digit(unit_at(s, r + i));
+                if x < 0 {
+                    break;
                 }
+                code = code * 16 + x;
                 i += 1;
             }
             if i == 7 {
-                (*{
-                    let place = &raw mut out;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = (if code != 0 { code } else { 65533 }) as u16;
-                {
-                    let place = &raw mut s;
-                    *place = (*place).offset(7isize);
-                    *place
-                };
-                {
-                    continue 'cycle1;
-                }
+                s[w] = if code != 0 { code as u16 } else { 65533 };
+                w += 1;
+                r += 7;
+                continue;
             }
         }
-        if (label as i32) != 0
-            && (*s as i32) == 37
-            && (*s.offset(1isize) as i32) == 37
-            && (*s.offset(2isize) as i32) != 0
-        {
-            let c: u16 = *s.offset(2isize);
-            if !wcschr(wide_ptr!("dDpPcC%"), c).is_null() {
-                (*{
-                    let place = &raw mut out;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = (if (c as i32) == 37 {
-                    (37u16 as i32)
-                } else {
-                    (if (c as i32) == 112 || (c as i32) == 80 {
-                        (177u16 as i32)
-                    } else {
-                        (if (c as i32) == 100 || (c as i32) == 68 {
-                            (176u16 as i32)
-                        } else {
-                            (8960u16 as i32)
-                        })
-                    })
-                }) as u16;
-                {
-                    let place = &raw mut s;
-                    *place = (*place).offset(3isize);
-                    *place
+        if label && s[r] == 37 && unit_at(s, r + 1) == 37 && unit_at(s, r + 2) != 0 {
+            let c = s[r + 2];
+            if among(b"dDpPcC%", c) {
+                s[w] = match c {
+                    37 => 37,
+                    112 | 80 => 177,
+                    100 | 68 => 176,
+                    _ => 8960,
                 };
-                {
-                    continue 'cycle1;
-                }
+                w += 1;
+                r += 3;
+                continue;
             }
-            if !wcschr(wide_ptr!("uUoOkK"), c).is_null() {
-                {
-                    let place = &raw mut s;
-                    *place = (*place).offset(3isize);
-                    *place
-                };
-                {
-                    continue 'cycle1;
-                }
+            if among(b"uUoOkK", c) {
+                r += 3;
+                continue;
             }
-            if ((c as i32) >= 48
-                && (c as i32) <= 57
-                && (*s.offset(3isize) as i32) >= 48
-                && (*s.offset(3isize) as i32) <= 57
-                && (*s.offset(4isize) as i32) >= 48
-                && (*s.offset(4isize) as i32) <= 57)
-            {
-                let code: i32 = (100 * ((c as i32) - 48)
-                    + 10 * ((*s.offset(3isize) as i32) - 48)
-                    + (*s.offset(4isize) as i32))
-                    - 48;
-                (*{
-                    let place = &raw mut out;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = (if code != 0 { code } else { 65533 }) as u16;
-                {
-                    let place = &raw mut s;
-                    *place = (*place).offset(5isize);
-                    *place
-                };
-                {
-                    continue 'cycle1;
-                }
+            let digit = |u: u16| (48..=57).contains(&u);
+            if digit(c) && digit(unit_at(s, r + 3)) && digit(unit_at(s, r + 4)) {
+                let code =
+                    100 * (c as i32 - 48) + 10 * (s[r + 3] as i32 - 48) + (s[r + 4] as i32 - 48);
+                s[w] = if code != 0 { code as u16 } else { 65533 };
+                w += 1;
+                r += 5;
+                continue;
             }
         }
-        (*{
-            let place = &raw mut out;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        }) = *{
-            let place = &raw mut s;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        };
+        s[w] = s[r];
+        w += 1;
+        r += 1;
     }
-    (*out) = 0u16;
+    if w < s.len() {
+        s[w] = 0;
+    }
+    w
 }
 
 fn white(c: u16) -> bool {
     return (c as i32) == 32 || (c as i32) == 9 || (c as i32) == 13;
 }
 
-unsafe fn strip_mtext(mut s: *mut u16) {
-    let start: *mut u16 = s;
-    let mut out: *mut u16 = s;
-    let mut end: *mut u16 = null_mut::<u16>();
-    'cycle1: while (*s) != 0 {
-        if (*s as i32) == 123 || (*s as i32) == 125 {
-            s = s.add(1);
-            {
-                continue 'cycle1;
-            }
+/// Position of the first `ch` at or after `from`, stopping at NUL or the slice end.
+fn find_wide(s: &[u16], from: usize, ch: u16) -> Option<usize> {
+    let mut i = from;
+    while unit_at(s, i) != 0 {
+        if s[i] == ch {
+            return Some(i);
         }
-        if (*s as i32) == 92 && (*s.offset(1isize) as i32) != 0 {
-            let key: u16 = *s.offset(1isize);
-            if !wcschr(wide_ptr!("\\{}~"), key).is_null() {
-                (*{
-                    let place = &raw mut out;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = (if (key as i32) == 126 {
-                    32
-                } else {
-                    (key as i32)
-                }) as u16;
-                {
-                    let place = &raw mut s;
-                    *place = (*place).offset(2isize);
-                    *place
-                };
-                {
-                    continue 'cycle1;
-                }
-            }
-            if !wcschr(wide_ptr!("PNX"), key).is_null() {
-                while out > start && (white(*out.offset(-1i32 as isize)) as i32) != 0 {
-                    out = out.sub(1);
-                }
-                if out > start {
-                    (*{
-                        let place = &raw mut out;
-                        let old = *place;
-                        *place = (*place).add(1);
-                        old
-                    }) = 10u16;
-                }
-                {
-                    let place = &raw mut s;
-                    *place = (*place).offset(2isize);
-                    *place
-                };
-                {
-                    continue 'cycle1;
-                }
-            }
-            if !wcschr(wide_ptr!("LlOoKk"), key).is_null() {
-                {
-                    let place = &raw mut s;
-                    *place = (*place).offset(2isize);
-                    *place
-                };
-                {
-                    continue 'cycle1;
-                }
-            }
-            if !wcschr(wide_ptr!("ACcFfHQTWpS"), key).is_null() {
-                if end.is_null() || end < s {
-                    end = wcschr(s, 59u16);
-                }
-                if !end.is_null() && end > s {
-                    if (key as i32) == 83 {
-                        {
-                            let place = &raw mut s;
-                            *place = (*place).offset(2isize);
-                            *place
-                        };
-                        while (s < end && (white(*s) as i32) != 0) {
-                            s = s.add(1);
-                        }
-                        while s < end && wcschr(wide_ptr!("^/#"), *s).is_null() {
-                            (*{
-                                let place = &raw mut out;
-                                let old = *place;
-                                *place = (*place).add(1);
-                                old
-                            }) = *{
-                                let place = &raw mut s;
-                                let old = *place;
-                                *place = (*place).add(1);
-                                old
-                            };
-                        }
-                        if s < end {
-                            while out > start && (white(*out.offset(-1i32 as isize)) as i32) != 0 {
-                                out = out.sub(1);
-                            }
-                            (*{
-                                let place = &raw mut out;
-                                let old = *place;
-                                *place = (*place).add(1);
-                                old
-                            }) = 47u16;
-                            s = s.add(1);
-                            while (s < end && (white(*s) as i32) != 0) {
-                                s = s.add(1);
-                            }
-                            while s < end {
-                                (*{
-                                    let place = &raw mut out;
-                                    let old = *place;
-                                    *place = (*place).add(1);
-                                    old
-                                }) = *{
-                                    let place = &raw mut s;
-                                    let old = *place;
-                                    *place = (*place).add(1);
-                                    old
-                                };
-                            }
-                            while out > start && (white(*out.offset(-1i32 as isize)) as i32) != 0 {
-                                out = out.sub(1);
-                            }
-                        }
-                    }
-                    s = end.offset(1isize);
-                    end = null_mut::<u16>();
-                    {
-                        continue 'cycle1;
-                    }
-                }
-                end = s.offset(wcslen(s) as isize);
-                (*{
-                    let place = &raw mut out;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                }) = *{
-                    let place = &raw mut s;
-                    let old = *place;
-                    *place = (*place).add(1);
-                    old
-                };
-                while (*s) != 0 {
-                    (*{
-                        let place = &raw mut out;
-                        let old = *place;
-                        *place = (*place).add(1);
-                        old
-                    }) = *{
-                        let place = &raw mut s;
-                        let old = *place;
-                        *place = (*place).add(1);
-                        old
-                    };
-                }
-                break 'cycle1;
-            }
-        }
-        (*{
-            let place = &raw mut out;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        }) = *{
-            let place = &raw mut s;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        };
+        i += 1;
     }
-    while out > start
-        && ((white(*out.offset(-1i32 as isize)) as i32) != 0
-            || (*out.offset(-1i32 as isize) as i32) == 10)
-    {
-        out = out.sub(1);
-    }
-    (*out) = 0u16;
+    None
 }
 
-unsafe fn wrap_label(mut s: *mut u16, limit: i32) {
+/// Remove MTEXT formatting codes in place, keeping paragraph breaks and stacked
+/// fractions. Text ends at the first NUL or the slice end. The result is
+/// NUL-terminated when room remains, and its length is returned.
+fn strip_mtext(s: &mut [u16]) -> usize {
+    let mut r = 0;
+    let mut w = 0;
+    let mut end: Option<usize> = None;
+    fn trim(s: &[u16], mut w: usize) -> usize {
+        while w > 0 && white(s[w - 1]) {
+            w -= 1;
+        }
+        w
+    }
+    while unit_at(s, r) != 0 {
+        if s[r] == 123 || s[r] == 125 {
+            r += 1;
+            continue;
+        }
+        if s[r] == 92 && unit_at(s, r + 1) != 0 {
+            let key = s[r + 1];
+            if among(b"\\{}~", key) {
+                s[w] = if key == 126 { 32 } else { key };
+                w += 1;
+                r += 2;
+                continue;
+            }
+            if among(b"PNX", key) {
+                w = trim(s, w);
+                if w > 0 {
+                    s[w] = 10;
+                    w += 1;
+                }
+                r += 2;
+                continue;
+            }
+            if among(b"LlOoKk", key) {
+                r += 2;
+                continue;
+            }
+            if among(b"ACcFfHQTWpS", key) {
+                if end.map_or(true, |e| e < r) {
+                    end = find_wide(s, r, 59);
+                }
+                if let Some(e) = end.filter(|&e| e > r) {
+                    if key == 83 {
+                        r += 2;
+                        while r < e && white(s[r]) {
+                            r += 1;
+                        }
+                        while r < e && !among(b"^/#", s[r]) {
+                            s[w] = s[r];
+                            w += 1;
+                            r += 1;
+                        }
+                        if r < e {
+                            w = trim(s, w);
+                            s[w] = 47;
+                            w += 1;
+                            r += 1;
+                            while r < e && white(s[r]) {
+                                r += 1;
+                            }
+                            while r < e {
+                                s[w] = s[r];
+                                w += 1;
+                                r += 1;
+                            }
+                            w = trim(s, w);
+                        }
+                    }
+                    r = e + 1;
+                    end = None;
+                    continue;
+                }
+                /* No terminator: keep the rest of the text verbatim. */
+                while unit_at(s, r) != 0 {
+                    s[w] = s[r];
+                    w += 1;
+                    r += 1;
+                }
+                break;
+            }
+        }
+        s[w] = s[r];
+        w += 1;
+        r += 1;
+    }
+    while w > 0 && (white(s[w - 1]) || s[w - 1] == 10) {
+        w -= 1;
+    }
+    if w < s.len() {
+        s[w] = 0;
+    }
+    w
+}
+
+/// Break lines at spaces once they reach `limit` characters. Text ends at the
+/// first NUL or the slice end.
+fn wrap_label(s: &mut [u16], limit: i32) {
     if limit < 4 {
         return;
     }
-    let mut line: *mut u16 = s;
-    let mut space: *mut u16 = null_mut::<u16>();
-    while (*s) != 0 {
-        {
-            if (*s as i32) == 10 {
-                line = s.offset(1isize);
-                space = null_mut::<u16>();
-            } else if (*s as i32) == 32 {
-                space = s;
-            } else if !space.is_null() && space > line && s.offset_from(line) >= (limit as isize) {
-                (*space) = 10u16;
-                line = space.offset(1isize);
-                space = null_mut::<u16>();
-            }
+    let limit = limit as usize;
+    let mut line = 0;
+    let mut space: Option<usize> = None;
+    let mut i = 0;
+    while unit_at(s, i) != 0 {
+        if s[i] == 10 {
+            line = i + 1;
+            space = None;
+        } else if s[i] == 32 {
+            space = Some(i);
+        } else if let Some(sp) = space.filter(|&sp| sp > line && i - line >= limit) {
+            s[sp] = 10;
+            line = sp + 1;
+            space = None;
         }
-        s = s.add(1);
+        i += 1;
     }
 }
 
 unsafe fn label_value(d: *mut Decoder, r: Rec, multi: bool, height: f64) -> *mut i8 {
-    let last: *mut i8 = token(r, 1);
-    let mut bytes: usize = strlen(last);
-    if multi {
-        {
-            let mut i: i32 = 0;
-            while i < r.n {
-                if (*r.p.offset(i as isize)).code == 3 {
-                    bytes += strlen((*r.p.offset(i as isize)).value);
-                }
-                i += 1;
-            }
-        }
-    }
+    let last = token(r, 1).to_bytes();
+    let parts = || {
+        r.groups()
+            .filter(|&(code, _)| multi && code == 3)
+            .map(|(_, value)| value.to_bytes())
+    };
+    let bytes: usize = last.len() + parts().map(<[u8]>::len).sum::<usize>();
     if bytes == 0 {
         return null_mut::<i8>();
     }
@@ -2163,40 +2030,23 @@ unsafe fn label_value(d: *mut Decoder, r: Rec, multi: bool, height: f64) -> *mut
         (*d).failed = true;
         return null_mut::<i8>();
     }
-    let raw: *mut i8 = (resize(null_mut::<c_void>(), bytes + 1usize) as *mut i8);
-    let mut q: *mut i8 = raw;
-    if multi {
-        {
-            let mut i: i32 = 0;
-            while i < r.n {
-                if (*r.p.offset(i as isize)).code == 3 {
-                    let n: usize = strlen((*r.p.offset(i as isize)).value);
-                    memcpy(
-                        q as *mut c_void,
-                        (*r.p.offset(i as isize)).value as *mut c_void,
-                        n,
-                    );
-                    {
-                        let place = &raw mut q;
-                        *place = (*place).offset(n as isize);
-                        *place
-                    };
-                }
-                i += 1;
-            }
-        }
-    }
-    memcpy(q as *mut c_void, last as *mut c_void, strlen(last) + 1usize);
+    let mut raw: Vec<u8> = Vec::with_capacity(bytes + 1);
+    parts().for_each(|part| raw.extend_from_slice(part));
+    raw.extend_from_slice(last);
+    raw.push(0);
     let w: *mut u16 =
         (resize(null_mut::<c_void>(), (bytes + 1usize) * size_of::<u16>()) as *mut u16);
-    wide(w, (bytes as i32) + 1, raw);
-    free(raw as *mut c_void);
-    decode_codes(w, true);
+    wide(w, (bytes as i32) + 1, raw.as_mut_ptr().cast());
+    core::mem::drop(raw);
+    // SAFETY: `wide` wrote a terminated string into `w`, and only `text` touches it
+    // until the conversion below.
+    let text = wide_text(w);
+    decode_codes(text, true);
     if multi {
-        strip_mtext(w);
+        strip_mtext(text);
         if height > 0.0f64 {
             wrap_label(
-                w,
+                text,
                 clamp(
                     value_at(r, 41) / (height * 0.62f64),
                     0.0f64,
@@ -2234,8 +2084,8 @@ unsafe fn label_value(d: *mut Decoder, r: Rec, multi: bool, height: f64) -> *mut
 }
 
 unsafe fn text_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, mut m: Map2) {
-    let multi: bool = entity(r, c"MTEXT".as_ptr().cast_mut());
-    if (entity(r, c"ATTRIB".as_ptr().cast_mut()) as i32) != 0 && (integer(r, 70, 0) & 1) != 0 {
+    let multi: bool = entity(r, c"MTEXT");
+    if (entity(r, c"ATTRIB") as i32) != 0 && (integer(r, 70, 0) & 1) != 0 {
         return;
     }
     let h: f64 = value_or(r, 40, 1.0f64);
@@ -2250,7 +2100,7 @@ unsafe fn text_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, mut m: Map2) {
         let attachment: i32 = (clamp(integer(r, 71, 1) as f64, 1.0f64, 9.0f64) as i32) - 1;
         e.align = attachment % 3;
         e.baseline = 2 - attachment / 3;
-        if !field_value(r, 11).is_null() {
+        if field_value(r, 11).is_some() {
             a = atan2(value_at(r, 21), value_at(r, 11));
         }
     } else {
@@ -2259,7 +2109,7 @@ unsafe fn text_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, mut m: Map2) {
         if (horizontal != 0 || vertical != 0)
             && horizontal != 3
             && horizontal != 5
-            && !field_value(r, 11).is_null()
+            && field_value(r, 11).is_some()
         {
             pivot = position(r, 11);
         }
@@ -2477,58 +2327,46 @@ unsafe fn spline_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
     let degree: i32 = integer(r, 71, 3);
     let mut nk: i32 = 0;
     let mut nw: i32 = 0;
-    let values: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((r.n + 1) as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    {
-        let mut i: i32 = 0;
-        while i < r.n && !(*d).failed {
-            {
-                let p: Pair = *r.p.offset(i as isize);
-                if p.code == 10 || p.code == 11 {
-                    append_vertex(
-                        d,
-                        if p.code == 10 {
-                            (&raw mut ctrl)
-                        } else {
-                            (&raw mut fit)
-                        },
-                        DxfVertex {
-                            pos: v(real_value(p.value, 0.0f64), 0.0f64),
-                            z: 1.0f64,
-                            bulge: 0.0f64,
-                        },
-                        false,
-                    );
-                } else if p.code == 20 && ctrl.n != 0 {
-                    (*ctrl.v.offset((ctrl.n - 1) as isize)).pos.y = real_value(p.value, 0.0f64);
-                } else if p.code == 21 && fit.n != 0 {
-                    (*fit.v.offset((fit.n - 1) as isize)).pos.y = real_value(p.value, 0.0f64);
-                } else if p.code == 40 {
-                    (*values.offset({
-                        let old = nk;
-                        nk += 1;
-                        old
-                    } as isize)) = real_value(p.value, 0.0f64);
-                } else if p.code == 41 {
-                    (*values.offset(
-                        (r.n - 1 - {
-                            let old = nw;
-                            nw += 1;
-                            old
-                        }) as isize,
-                    )) = real_value(p.value, 1.0f64);
-                }
-            }
-            i += 1;
+    // Knots fill from the front and weights from the back; a record has at most
+    // r.len() of them combined, so the two never meet.
+    let mut values: Vec<f64> = vec![0.0f64; r.pairs.len() + 1];
+    let last = r.pairs.len().saturating_sub(1);
+    for (code, value) in r.groups() {
+        if (*d).failed {
+            break;
+        }
+        if code == 10 || code == 11 {
+            append_vertex(
+                d,
+                if code == 10 {
+                    (&raw mut ctrl)
+                } else {
+                    (&raw mut fit)
+                },
+                DxfVertex {
+                    pos: v(real_value(Some(value), 0.0f64), 0.0f64),
+                    z: 1.0f64,
+                    bulge: 0.0f64,
+                },
+                false,
+            );
+        } else if code == 20 && ctrl.n != 0 {
+            (*ctrl.v.offset((ctrl.n - 1) as isize)).pos.y = real_value(Some(value), 0.0f64);
+        } else if code == 21 && fit.n != 0 {
+            (*fit.v.offset((fit.n - 1) as isize)).pos.y = real_value(Some(value), 0.0f64);
+        } else if code == 40 {
+            values[nk as usize] = real_value(Some(value), 0.0f64);
+            nk += 1;
+        } else if code == 41 {
+            values[last - nw as usize] = real_value(Some(value), 1.0f64);
+            nw += 1;
         }
     }
     if nw == ctrl.n {
         {
             let mut i: i32 = 0;
             while i < ctrl.n {
-                (*ctrl.v.offset(i as isize)).z = *values.offset((r.n - 1 - i) as isize);
+                (*ctrl.v.offset(i as isize)).z = values[last - i as usize];
                 i += 1;
             }
         }
@@ -2537,66 +2375,59 @@ unsafe fn spline_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
     if fit.n >= 2 && (degree < 1 || degree > 32 || ctrl.n <= degree || nk != ctrl.n + degree + 1) {
         sample_fit_points(d, &raw mut e, fit);
     } else {
-        sample_spline(d, &raw mut e, ctrl, degree, values, nk, 512, false);
+        sample_spline(
+            d,
+            &raw mut e,
+            ctrl,
+            degree,
+            values.as_mut_ptr(),
+            nk,
+            512,
+            false,
+        );
     }
-    free(values as *mut c_void);
     dispose_item(&raw mut fit);
     dispose_item(&raw mut ctrl);
     transform_path(d, &raw mut e, m);
     emit_item(d, e);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Cursor {
-    pub p: *mut Pair,
-    pub n: i32,
-}
-unsafe fn next_key(s: *mut Cursor, key: i32) -> bool {
-    return (*s).n != 0 && (*(*s).p).code == key;
+/// The groups of a record not yet read, consumed in order like HATCH data.
+struct Cursor<'a> {
+    rest: Rec<'a>,
 }
 
-unsafe fn seek_key(s: *mut Cursor, key: i32) -> bool {
-    while (*s).n != 0 && !next_key(s, key) {
-        {
-            let place = &raw mut (*s).p;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        };
-        (*s).n -= 1;
+fn next_key(s: &Cursor, key: i32) -> bool {
+    s.rest.pairs.first().is_some_and(|p| p.code == key)
+}
+
+fn seek_key(s: &mut Cursor, key: i32) -> bool {
+    while !s.rest.pairs.is_empty() && !next_key(s, key) {
+        s.rest.pairs = &s.rest.pairs[1..];
     }
-    return (*s).n > 0;
+    !s.rest.pairs.is_empty()
 }
 
-unsafe fn consume(s: *mut Cursor, key: i32, fallback: f64) -> f64 {
+fn consume(s: &mut Cursor, key: i32, fallback: f64) -> f64 {
     if !next_key(s, key) {
         return fallback;
     }
-    (*s).n -= 1;
-    return real_value(
-        (*{
-            let place = &raw mut (*s).p;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        })
-        .value,
-        fallback,
-    );
+    let p = s.rest.pairs[0];
+    s.rest.pairs = &s.rest.pairs[1..];
+    real_value(Some(s.rest.value(p)), fallback)
 }
 
-unsafe fn qty(s: *mut Cursor, key: i32) -> i32 {
+fn qty(s: &mut Cursor, key: i32) -> i32 {
     let val: f64 = consume(s, key, 0.0f64);
-    return clamp(val, 0.0f64, (*s).n as f64) as i32;
+    clamp(val, 0.0f64, s.rest.len() as f64) as i32
 }
 
-unsafe fn pair_pos(s: *mut Cursor, key: i32) -> V {
+fn pair_pos(s: &mut Cursor, key: i32) -> V {
     let x: f64 = consume(s, key, 0.0f64);
-    return v(x, consume(s, key + 10, 0.0f64));
+    v(x, consume(s, key + 10, 0.0f64))
 }
 
-unsafe fn boundary_spline(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
+unsafe fn boundary_spline(d: *mut Decoder, s: &mut Cursor, e: *mut DxfItem) {
     let degree: i32 = clamp(consume(s, 94, 3.0f64), 1.0f64, 33.0f64) as i32;
     let rational: bool = consume(s, 73, 0.0f64) != 0.0f64;
     consume(s, 74, 0.0f64);
@@ -2642,9 +2473,9 @@ unsafe fn boundary_spline(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
         }
     }
     let mut fit: DxfItem = DxfItem::default();
-    if (next_key(s, 97) as i32) != 0
-        && (real_value((*(*s).p).value, -1i32 as f64) == 0.0f64
-            || ((*s).n > 1 && (*(*s).p.offset(1isize)).code == 11))
+    if next_key(s, 97)
+        && (real_value(s.rest.groups().next().map(|(_, value)| value), -1.0f64) == 0.0f64
+            || s.rest.pairs.get(1).is_some_and(|p| p.code == 11))
     {
         let nf: i32 = qty(s, 97);
         {
@@ -2679,7 +2510,7 @@ unsafe fn boundary_spline(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
     dispose_item(&raw mut ctrl);
 }
 
-unsafe fn boundary_arc(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem, ellipse: bool) {
+unsafe fn boundary_arc(d: *mut Decoder, s: &mut Cursor, e: *mut DxfItem, ellipse: bool) {
     let c: V = pair_pos(s, 10);
     let major: V = if (ellipse as i32) != 0 {
         pair_pos(s, 11)
@@ -2720,7 +2551,7 @@ unsafe fn boundary_arc(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem, ellipse
     }
 }
 
-unsafe fn boundary(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
+unsafe fn boundary(d: *mut Decoder, s: &mut Cursor, e: *mut DxfItem) {
     let flags: i32 = clamp(consume(s, 92, 0.0f64), 0.0f64, 65535.0f64) as i32;
     (*e).closed = true;
     if (flags & 2) != 0 {
@@ -2995,20 +2826,20 @@ unsafe fn emit_hatches(d: *mut Decoder, loops: *mut DxfLoop, n: i32) {
 }
 
 unsafe fn hatch_entity(d: *mut Decoder, style: DxfItem, r: Rec, m: Map2) {
-    let mut s: Cursor = Cursor { p: r.p, n: r.n };
-    if !seek_key(&raw mut s, 91) {
+    let mut s: Cursor = Cursor { rest: r };
+    if !seek_key(&mut s, 91) {
         return;
     }
-    let paths: i32 = qty(&raw mut s, 91);
+    let paths: i32 = qty(&mut s, 91);
     let mut n: i32 = 0;
     let mut loops: *mut DxfLoop = null_mut::<DxfLoop>();
     let mut total: usize = 0usize;
     {
         let mut i: i32 = 0;
-        'cycle1: while (i < paths && !(*d).failed && (seek_key(&raw mut s, 92) as i32) != 0) {
+        'cycle1: while (i < paths && !(*d).failed && seek_key(&mut s, 92)) {
             {
                 let mut path: DxfItem = style;
-                boundary(d, &raw mut s, &raw mut path);
+                boundary(d, &mut s, &raw mut path);
                 if (path.n < 3 || ((*d).failed as i32) != 0) {
                     dispose_item(&raw mut path);
                     {
@@ -3056,13 +2887,11 @@ unsafe fn hatch_entity(d: *mut Decoder, style: DxfItem, r: Rec, m: Map2) {
         }
     }
     let lines: Rec = Rec {
-        name: c"".as_ptr().cast_mut(),
-        p: s.p,
-        n: s.n,
+        name: c"",
+        ..s.rest
     };
-    let solid: bool = integer(r, 70, 0) == 1
-        || _stricmp(token(r, 2), c"SOLID".as_ptr().cast_mut()) == 0
-        || integer(lines, 450, 0) == 1;
+    let solid: bool =
+        integer(r, 70, 0) == 1 || same_name(token(r, 2), c"SOLID") || integer(lines, 450, 0) == 1;
     let angle: f64 =
         (value_or(lines, 53, value_or(lines, 52, 45.0f64)) * 3.141592653589793f64) / 180.0f64;
     let dir: V = v(cos(angle), sin(angle));
@@ -3101,7 +2930,7 @@ unsafe fn hatch_entity(d: *mut Decoder, style: DxfItem, r: Rec, m: Map2) {
 
 unsafe fn insert_block(d: *mut Decoder, e: DxfItem, r: Rec, ctx: Instance) {
     let mut key: Block = Block {
-        name: token(r, 2),
+        name: token(r, 2).as_ptr().cast_mut(),
         ..Default::default()
     };
     let block: *mut Block = ((if (*d).nb != 0 {
@@ -3138,7 +2967,7 @@ unsafe fn insert_block(d: *mut Decoder, e: DxfItem, r: Rec, ctx: Instance) {
         color: e.rgb,
         dash: e.dash,
     };
-    if entity(r, c"DIMENSION".as_ptr().cast_mut()) {
+    if entity(r, c"DIMENSION") {
         expand(d, (*block).first, (*block).end, child);
         return;
     }
@@ -3203,40 +3032,28 @@ unsafe fn expand(d: *mut Decoder, first: i32, end: i32, ctx: Instance) {
         let mut i: i32 = first;
         'cycle1: while i < end && !(*d).failed {
             {
-                let r: Rec = *(*d).rec.offset(i as isize);
+                let r: Rec = (*d).records.get(i);
                 if {
                     (*d).visits += 1;
                     (*d).visits
                 } > MAX_VISITS
-                    || !spend(d, r.n + 1)
+                    || !spend(d, r.len() + 1)
                 {
                     (*d).failed = true;
                     return;
                 }
-                let poly: bool = entity(r, c"POLYLINE".as_ptr().cast_mut());
+                let poly: bool = entity(r, c"POLYLINE");
                 let start: i32 = i + 1;
                 if poly {
-                    while (i + 1 < end
-                        && (entity(
-                            *(*d).rec.offset((i + 1) as isize),
-                            c"VERTEX".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)
-                    {
-                        if !spend(
-                            d,
-                            (*(*d).rec.offset({
-                                i += 1;
-                                i
-                            } as isize))
-                            .n + 1,
-                        ) {
+                    while i + 1 < end && entity((*d).records.get(i + 1), c"VERTEX") {
+                        i += 1;
+                        if !spend(d, (*d).records.get(i).len() + 1) {
                             return;
                         }
                     }
                 }
-                if (entity(r, c"SEQEND".as_ptr().cast_mut()) as i32) != 0
-                    || (entity(r, c"ATTDEF".as_ptr().cast_mut()) as i32) != 0
+                if (entity(r, c"SEQEND") as i32) != 0
+                    || (entity(r, c"ATTDEF") as i32) != 0
                     || integer(r, 60, 0) == 1
                 {
                     {
@@ -3256,7 +3073,7 @@ unsafe fn expand(d: *mut Decoder, first: i32, end: i32, ctx: Instance) {
                     return;
                 }
                 let m: Map2 = ctx.map;
-                if entity(r, c"LINE".as_ptr().cast_mut()) {
+                if entity(r, c"LINE") {
                     e.v = (resize(null_mut::<c_void>(), 2usize * size_of::<DxfVertex>())
                         as *mut DxfVertex);
                     e.n = 2;
@@ -3276,7 +3093,7 @@ unsafe fn expand(d: *mut Decoder, first: i32, end: i32, ctx: Instance) {
                         }
                     }
                     emit_item(d, e);
-                } else if entity(r, c"POINT".as_ptr().cast_mut()) {
+                } else if entity(r, c"POINT") {
                     e.kind = IMPORT_POINT;
                     e.anchor = map_pos(m, position(r, 10));
                     e.z = if ctx.depth != 0 {
@@ -3287,32 +3104,30 @@ unsafe fn expand(d: *mut Decoder, first: i32, end: i32, ctx: Instance) {
                     emit_item(d, e);
                 } else if poly {
                     polyline(d, e, r, ctx, start, i + 1);
-                } else if (entity(r, c"LWPOLYLINE".as_ptr().cast_mut()) as i32) != 0
-                    || (entity(r, c"LEADER".as_ptr().cast_mut()) as i32) != 0
+                } else if (entity(r, c"LWPOLYLINE") as i32) != 0
+                    || (entity(r, c"LEADER") as i32) != 0
                 {
-                    lightweight_path(d, e, r, ctx, entity(r, c"LEADER".as_ptr().cast_mut()));
-                } else if (entity(r, c"CIRCLE".as_ptr().cast_mut()) as i32) != 0
-                    || (entity(r, c"ARC".as_ptr().cast_mut()) as i32) != 0
-                {
+                    lightweight_path(d, e, r, ctx, entity(r, c"LEADER"));
+                } else if (entity(r, c"CIRCLE") as i32) != 0 || (entity(r, c"ARC") as i32) != 0 {
                     conic(d, e, r, composition(m, extrusion(r)));
-                } else if entity(r, c"ELLIPSE".as_ptr().cast_mut()) {
+                } else if entity(r, c"ELLIPSE") {
                     conic(d, e, r, m);
-                } else if (entity(r, c"TEXT".as_ptr().cast_mut()) as i32) != 0
-                    || (entity(r, c"MTEXT".as_ptr().cast_mut()) as i32) != 0
-                    || (entity(r, c"ATTRIB".as_ptr().cast_mut()) as i32) != 0
+                } else if (entity(r, c"TEXT") as i32) != 0
+                    || (entity(r, c"MTEXT") as i32) != 0
+                    || (entity(r, c"ATTRIB") as i32) != 0
                 {
                     text_entity(d, e, r, m);
-                } else if (entity(r, c"3DFACE".as_ptr().cast_mut()) as i32) != 0
-                    || (entity(r, c"SOLID".as_ptr().cast_mut()) as i32) != 0
-                    || (entity(r, c"TRACE".as_ptr().cast_mut()) as i32) != 0
+                } else if (entity(r, c"3DFACE") as i32) != 0
+                    || (entity(r, c"SOLID") as i32) != 0
+                    || (entity(r, c"TRACE") as i32) != 0
                 {
                     solid_face(d, e, r, ctx);
-                } else if entity(r, c"SPLINE".as_ptr().cast_mut()) {
+                } else if entity(r, c"SPLINE") {
                     spline_entity(d, e, r, m);
-                } else if entity(r, c"HATCH".as_ptr().cast_mut()) {
+                } else if entity(r, c"HATCH") {
                     hatch_entity(d, e, r, composition(m, extrusion(r)));
-                } else if (entity(r, c"INSERT".as_ptr().cast_mut()) as i32) != 0
-                    || (entity(r, c"DIMENSION".as_ptr().cast_mut()) as i32) != 0
+                } else if (entity(r, c"INSERT") as i32) != 0
+                    || (entity(r, c"DIMENSION") as i32) != 0
                 {
                     insert_block(d, e, r, ctx);
                 } else {
@@ -3326,35 +3141,44 @@ unsafe fn expand(d: *mut Decoder, first: i32, end: i32, ctx: Instance) {
 
 #[no_mangle]
 pub unsafe extern "C" fn parse_dxf(data: *mut i8, size: usize) -> *mut DxfFile {
-    let source: *mut i8 = drawing_utf8(data, size);
-    if source.is_null() {
+    if data.is_null() || size == 0 || size > MAX_SOURCE {
         return null_mut::<DxfFile>();
     }
-    let d: *mut Decoder = (calloc(1usize, size_of::<Decoder>()) as *mut Decoder);
+    // SAFETY: the caller passes `size` readable bytes at `data`, which stay
+    // untouched while this call reads them.
+    let input = core::slice::from_raw_parts(data as *const u8, size);
+    let Some(records) = drawing_utf8(input).and_then(read_records) else {
+        return null_mut::<DxfFile>();
+    };
     let mut file: *mut DxfFile = (calloc(1usize, size_of::<DxfFile>()) as *mut DxfFile);
-    if d.is_null() || file.is_null() {
-        free(file as *mut c_void);
-        free(source as *mut c_void);
-        free(d as *mut c_void);
+    if file.is_null() {
         return null_mut::<DxfFile>();
     }
     (*file).layers = node(ARRAY);
     (*file).measurement = -1i32;
-    (*d).linetypes = node(OBJECT);
-    (*d).file = file;
-    (*d).budget = 64000000;
+    // Every helper takes the decoder by raw pointer, so own it through one.
+    let d: *mut Decoder = Box::into_raw(Box::new(Decoder {
+        file,
+        records: &records,
+        blocks: null_mut(),
+        nb: 0,
+        visits: 0,
+        budget: 64000000,
+        chain: [null_mut(); 16],
+        linetypes: node(OBJECT),
+        layer_hash: [0; 8192],
+        failed: false,
+    }));
     let mut first: i32 = 0;
     let mut end: i32 = 0;
-    if (read_records(d, source) as i32) != 0
-        && (scan_file(d, &raw mut first, &raw mut end) as i32) != 0
-    {
+    if scan_file(d, &raw mut first, &raw mut end) {
         let base: i32 = layer_index(d, c"0".as_ptr().cast_mut());
         expand(
             d,
             first,
             end,
             Instance {
-                map: identity,
+                map: IDENTITY,
                 layer: base,
                 weight: -1i32,
                 ..Default::default()
@@ -3367,12 +3191,10 @@ pub unsafe extern "C" fn parse_dxf(data: *mut i8, size: usize) -> *mut DxfFile {
         free_dxf(file);
         file = null_mut::<DxfFile>();
     }
-    free((*d).rec as *mut c_void);
-    free((*d).pairs as *mut c_void);
     free((*d).blocks as *mut c_void);
     drop((*d).linetypes);
-    free(d as *mut c_void);
-    free(source as *mut c_void);
+    // SAFETY: `d` came from Box::into_raw above and nothing uses it after this.
+    core::mem::drop(Box::from_raw(d));
     return file;
 }
 
@@ -3397,4 +3219,238 @@ pub unsafe extern "C" fn read_dxf(path: *mut u16) -> *mut DxfFile {
     free(bytes as *mut c_void);
     fclose(stream);
     return result;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    fn text(s: &[u16]) -> String {
+        let n = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+        String::from_utf16(&s[..n]).unwrap()
+    }
+
+    #[test]
+    fn decodes_unicode_and_control_codes() {
+        let mut s = wide("A\\U+00B0B%%d%%p%%c%%%%%u%%123\\U+12");
+        let n = decode_codes(&mut s, true);
+        assert_eq!(text(&s), "A\u{b0}B\u{b0}\u{b1}\u{2300}%{\\U+12");
+        assert_eq!(n, text(&s).encode_utf16().count());
+        let mut s = wide("%%d\\U+0000");
+        decode_codes(&mut s, false);
+        assert_eq!(text(&s), "%%d\u{fffd}");
+        let mut unterminated: Vec<u16> = "\\U+0041x".encode_utf16().collect();
+        assert_eq!(decode_codes(&mut unterminated, false), 2);
+    }
+
+    #[test]
+    fn strips_mtext_formatting() {
+        let mut s = wide("{\\fArial|b0;Hello}  \\Pworld\\~x\\\\");
+        strip_mtext(&mut s);
+        assert_eq!(text(&s), "Hello\nworld x\\");
+        let mut s = wide("\\S 1 ^ 2;in\\P\\P");
+        strip_mtext(&mut s);
+        assert_eq!(text(&s), "1/2in");
+        let mut s = wide("a\\Hunterminated");
+        strip_mtext(&mut s);
+        assert_eq!(text(&s), "a\\Hunterminated");
+    }
+
+    #[test]
+    fn wraps_long_lines_at_spaces() {
+        let mut s = wide("one two three four");
+        wrap_label(&mut s, 6);
+        assert_eq!(text(&s), "one\ntwo\nthree\nfour");
+        let mut s = wide("one two");
+        wrap_label(&mut s, 3);
+        assert_eq!(text(&s), "one two");
+    }
+
+    #[test]
+    fn reads_codepage_from_header() {
+        let dxf = b"0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1015\r\n9\r\n$DWGCODEPAGE\r\n3\r\nANSI_1251\r\n0\r\nENDSEC\r\n";
+        assert_eq!(drawing_codepage(dxf), 1251);
+        let modern = b"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n9\n$DWGCODEPAGE\n3\nANSI_1251\n0\nENDSEC\n";
+        assert_eq!(drawing_codepage(modern), 0);
+        let big5 = b"  2 \nheader\n9\n$dwgcodepage\n3\n  big5\n";
+        assert_eq!(drawing_codepage(big5), 950);
+        assert_eq!(
+            drawing_codepage(b"0\nSECTION\n2\nHEADER\n9\n$DWGCODEPAGE\n3\nANSI_9999\n"),
+            0
+        );
+        assert_eq!(drawing_codepage(b"x\n2\nHEADER\n"), 0);
+    }
+
+    #[test]
+    fn parses_numbers_like_the_c_library() {
+        assert_eq!(whole_long(b" -42"), Some(-42));
+        assert_eq!(whole_long(b"+7"), Some(7));
+        assert_eq!(whole_long(b"7x"), None);
+        assert_eq!(whole_long(b"-"), None);
+        assert_eq!(whole_long(b"99999999999"), Some(i32::MAX));
+        assert_eq!(whole_ulong(b"1252"), Some(1252));
+        assert_eq!(whole_ulong(b"-1"), Some(u32::MAX));
+    }
+
+    #[test]
+    fn bulge_and_arc_bounds() {
+        let (c, r, start, sweep) = bulge_arc(v(0.0, 0.0), v(2.0, 0.0), 1.0).unwrap();
+        assert!(dist(c, v(1.0, 0.0)) < 1e-12);
+        assert!((r - 1.0).abs() < 1e-12);
+        assert!((start - 3.141592653589793).abs() < 1e-12);
+        assert!((sweep - 3.141592653589793).abs() < 1e-12);
+        assert!(bulge_arc(v(0.0, 0.0), v(0.0, 0.0), 1.0).is_none());
+        assert!(bulge_arc(v(0.0, 0.0), v(1.0, 0.0), 0.0).is_none());
+
+        let mut b = Bounds::default();
+        let item = DxfItem {
+            kind: IMPORT_PATH,
+            ..Default::default()
+        };
+        let path = [
+            DxfVertex {
+                pos: v(0.0, 0.0),
+                z: 0.0,
+                bulge: 1.0,
+            },
+            DxfVertex {
+                pos: v(2.0, 0.0),
+                z: 0.0,
+                bulge: 0.0,
+            },
+        ];
+        item_bounds(&mut b, &item, &path);
+        assert!(b.valid);
+        assert!((b.lo.y + 1.0).abs() < 1e-12 && b.hi.y.abs() < 1e-12);
+        assert!(b.lo.x.abs() < 1e-12 && (b.hi.x - 2.0).abs() < 1e-12);
+    }
+
+    fn records(dxf: &[u8]) -> Records {
+        read_records(dxf.to_vec()).expect("records")
+    }
+
+    fn groups(r: Rec) -> Vec<(i32, String)> {
+        r.groups()
+            .map(|(code, value)| (code, value.to_str().unwrap().to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn splits_records_and_groups() {
+        let recs = records(
+            b"999\r\nnote\r\n  0  \r\nsection\r\n2\r\n \tENTITIES \r\n0\nLINE\n8\nWalls\n1\n  keep  \n10\n1.5\n0\neof\n0\nIGNORED\n",
+        );
+        assert_eq!(recs.len(), 3);
+        assert_eq!(size_of::<Pair>(), 8);
+        let section = recs.get(0);
+        assert!(entity(section, c"SECTION"));
+        assert_eq!(groups(section), [(2, "ENTITIES".to_owned())]);
+        let line = recs.get(1);
+        assert_eq!(line.name, c"LINE");
+        assert_eq!(
+            groups(line),
+            [
+                (8, "Walls".to_owned()),
+                (1, "  keep  ".to_owned()),
+                (10, "1.5".to_owned()),
+            ]
+        );
+        assert!(entity(recs.get(2), c"EOF"));
+        assert_eq!(recs.get(2).len(), 0);
+        // Groups before the first record belong to none, and blank code lines skip.
+        let recs = records(b"5\nA1\n\n0\nPOINT\n10\n2");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(groups(recs.get(0)), [(10, "2".to_owned())]);
+    }
+
+    #[test]
+    fn rejects_malformed_records() {
+        assert!(read_records(b"x\nLINE\n".to_vec()).is_none());
+        assert!(read_records(b"1072\nLINE\n".to_vec()).is_none());
+        assert!(read_records(b"-1\nLINE\n".to_vec()).is_none());
+        assert!(read_records(b"0\n".to_vec()).is_none());
+        assert!(read_records(b"8\nWalls\n".to_vec()).is_none());
+        assert!(read_records(Vec::new()).is_none());
+        let mut many = Vec::new();
+        for _ in 0..=MAX_RECORDS {
+            many.extend_from_slice(b"0\nX\n");
+        }
+        assert!(read_records(many).is_none());
+    }
+
+    #[test]
+    fn decodes_escaped_names_in_place() {
+        let recs = records(b"0\nLAYER\n2\nCaf\\U+00E9\n1\nA\\U+00E9\n");
+        let r = recs.get(0);
+        assert_eq!(token(r, 2).to_str().unwrap(), "Caf\u{e9}");
+        assert_eq!(token(r, 1).to_str().unwrap(), "A\\U+00E9");
+        let mut name = *b"\\U+0041\0tail";
+        decode_name(&mut name);
+        assert_eq!(text_at(&name, 0), c"A");
+        let mut open = *b"\\U+0041";
+        decode_name(&mut open);
+        assert_eq!(&open, b"\\U+0041");
+    }
+
+    #[test]
+    fn reads_fields_like_the_c_decoder() {
+        let recs =
+            records(b"0\nline\n10\n 2.5\n20\n3x\n40\n1e13\n62\n99999999999\n70\n-7.9\n10\n9\n");
+        let r = recs.get(0);
+        assert!(entity(r, c"LINE") && !entity(r, c"LIN"));
+        assert_eq!(value_at(r, 10), 2.5);
+        assert_eq!(value_or(r, 20, 4.0), 4.0);
+        assert_eq!(value_or(r, 40, 1.0), 1.0);
+        assert_eq!(value_or(r, 41, 6.0), 6.0);
+        assert_eq!(integer(r, 62, 0), 1000000000);
+        assert_eq!(integer(r, 70, 0), -7);
+        assert!(field_value(r, 30).is_none());
+        assert_eq!(token(r, 30), c"");
+        assert_eq!(position(r, 10).x, 2.5);
+        assert!(!finite_coordinates(r));
+        assert_eq!(real_value(Some(c""), 3.0), 3.0);
+        assert_eq!(real_value(Some(c"inf"), 3.0), 3.0);
+        assert_eq!(real_value(Some(c"-1e12"), 3.0), -1e12);
+        assert_eq!(real_value(None, 3.0), 3.0);
+        assert!(same_name(c"$InsUnits", c"$INSUNITS"));
+    }
+
+    #[test]
+    fn walks_hatch_groups_in_order() {
+        let recs = records(b"0\nHATCH\n2\nSOLID\n91\n5\n92\n2\n10\n1\n20\n2\n53\n30\n");
+        let r = recs.get(0);
+        let mut s = Cursor { rest: r };
+        assert!(seek_key(&mut s, 91));
+        assert_eq!(qty(&mut s, 91), 4);
+        assert_eq!(consume(&mut s, 10, -1.0), -1.0);
+        assert_eq!(consume(&mut s, 92, 0.0), 2.0);
+        let p = pair_pos(&mut s, 10);
+        assert_eq!((p.x, p.y), (1.0, 2.0));
+        let lines = Rec {
+            name: c"",
+            ..s.rest
+        };
+        assert_eq!(value_at(lines, 53), 30.0);
+        assert!(field_value(lines, 2).is_none());
+        assert!(!seek_key(&mut s, 91));
+        assert!(!next_key(&s, 53));
+    }
+
+    #[test]
+    fn converts_drawings_to_utf8() {
+        assert_eq!(drawing_utf8(b"\xef\xbb\xbf0\nEOF").unwrap(), b"0\nEOF\0");
+        assert_eq!(
+            drawing_utf8(b"0\nCaf\xc3\xa9").unwrap(),
+            b"0\nCaf\xc3\xa9\0"
+        );
+        assert_eq!(drawing_utf8(b"0\nCaf\xe9").unwrap(), b"0\nCaf\xc3\xa9\0");
+        assert!(drawing_utf8(b"AutoCAD Binary DXF\r\n").is_none());
+        assert!(drawing_utf8(b"\xef\xbb\xbf").is_none());
+        assert!(drawing_utf8(b"0\n\0").is_none());
+        assert!(drawing_utf8(b"").is_none());
+    }
 }

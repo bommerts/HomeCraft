@@ -493,15 +493,9 @@ unsafe extern "C" fn project_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
         canonical.z * 10000.0f64,
         dot3(a, canonical) * 100.0f64,
     ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[f64; 4]>() / size_of::<f64>()) as i32)) {
-            surface = (surface
-                ^ ((clamp(round(values[i as usize]), -2000000000.0f64, 2000000000.0f64) as i32)
-                    as u32))
-                * 16777619u32;
-            i += 1;
-        }
+    for value in values {
+        let coordinate = value.round().clamp(-2e9, 2e9) as i32;
+        surface = (surface ^ coordinate as u32).wrapping_mul(16777619);
     }
     if surface == 0 {
         surface = 1u32;

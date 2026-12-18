@@ -795,12 +795,7 @@ unsafe fn draped_slab(h: *mut Hardscape, ring: *mut Json) {
             rings = cut;
         }
     }
-    terrain_triangles(
-        (*s).ground,
-        rings,
-        slab_face as *mut c_void,
-        h as *mut c_void,
-    );
+    terrain_triangles((*s).ground, rings, Some(slab_face), h as *mut c_void);
     {
         let mut k: i32 = 0;
         while k < count(rings) {

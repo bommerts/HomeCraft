@@ -20,9 +20,6 @@ const NO_BOUNDS: Bounds = Bounds {
     valid: false,
 };
 
-type TriangleVisitor = unsafe extern "C" fn(*mut c_void, V, V, V);
-type SegmentVisitor = unsafe extern "C" fn(*mut c_void, V, V, f64, bool);
-
 /// The graded profile along one paved path. The field owns a list of these,
 /// newest first.
 struct TerrainBand {
@@ -1947,14 +1944,12 @@ unsafe fn visit_triangles(field: *mut TerrainField, rings: *mut Json, emit: impl
 pub unsafe extern "C" fn terrain_triangles(
     field: *mut TerrainField,
     rings: *mut Json,
-    visit: *mut c_void,
+    visit: Option<GroundTriangle>,
     context: *mut c_void,
 ) {
-    if visit.is_null() {
+    let Some(visit) = visit else {
         return;
-    }
-    // SAFETY: callers pass a visitor with this signature and its context.
-    let visit = transmute::<*mut c_void, TriangleVisitor>(visit);
+    };
     visit_triangles(field, rings, |a, b, c| visit(context, a, b, c));
 }
 
@@ -1977,7 +1972,7 @@ unsafe fn ground_point(f: *mut TerrainField, q: V) -> V3 {
 pub unsafe extern "C" fn terrain_mesh(
     p: *mut Json,
     scene: *mut Scene,
-    contour: *mut c_void,
+    contour: Option<Contour>,
     context: *mut c_void,
 ) {
     let mut f = if scene.is_null() {
@@ -2001,9 +1996,7 @@ pub unsafe extern "C" fn terrain_mesh(
             draw_face(scene, a, c, b, rgb);
         });
     }
-    if !contour.is_null() {
-        // SAFETY: callers pass a visitor with this signature and its context.
-        let visit = transmute::<*mut c_void, SegmentVisitor>(contour);
+    if let Some(visit) = contour {
         visit_contours(f, t, units(p), |path, n, z, primary| {
             for i in 1..n as usize {
                 visit(context, *path.add(i - 1), *path.add(i), z, primary);
@@ -2243,7 +2236,7 @@ mod tests {
     fn c_interface_accepts_missing_objects() {
         unsafe {
             terrain_free(null_mut());
-            terrain_triangles(null_mut(), null_mut(), null_mut(), null_mut());
+            terrain_triangles(null_mut(), null_mut(), None, null_mut());
             assert_eq!(terrain_value(null_mut(), ORIGIN), 0.0);
             assert_eq!(site_height(null_mut(), ORIGIN, 4.0), 4.0);
             assert!(!terrain_inside(null_mut(), ORIGIN));

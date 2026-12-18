@@ -578,8 +578,8 @@ pub unsafe extern "C" fn print_table(
     let ok: bool = native_print(
         owner,
         name,
-        report_pages as *mut c_void,
-        report_page as *mut c_void,
+        report_pages,
+        report_page,
         &raw mut r as *mut c_void,
     );
     if !r.regular.is_null() {

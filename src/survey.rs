@@ -1526,7 +1526,7 @@ unsafe fn import_data() {
         target: opts,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
-        diagram: survey_diagram as *mut c_void,
+        diagram: Some(survey_diagram),
         context: &raw mut d as *mut c_void,
         ..Default::default()
     };
@@ -2167,7 +2167,7 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
         },
         ..Default::default()
     };
-    ui.diagram = parcel_diagram as *mut c_void;
+    ui.diagram = Some(parcel_diagram);
     ui.context = &raw mut tr as *mut c_void;
     'cycle3: while inspect_settings(&raw mut ui) {
         let mut error: i32 = 0;

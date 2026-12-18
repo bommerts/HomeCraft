@@ -3447,7 +3447,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                     app.instance,
                     (210u16 as u64) as *mut u16,
                     h,
-                    schedule_dialog as *mut c_void,
+                    schedule_dialog,
                     &raw mut detail as i64,
                 );
                 drop(t);
@@ -3537,7 +3537,7 @@ pub unsafe extern "C" fn show_report(t: *mut Json) {
         app.instance,
         (210u16 as u64) as *mut u16,
         app.main,
-        schedule_dialog as *mut c_void,
+        schedule_dialog,
         &raw mut e as i64,
     );
 }
@@ -3571,7 +3571,7 @@ pub unsafe extern "C" fn object_report(key: *mut i8) {
         app.instance,
         (210u16 as u64) as *mut u16,
         app.main,
-        schedule_dialog as *mut c_void,
+        schedule_dialog,
         &raw mut e as i64,
     );
     if result == 18i64 && !e.locate.is_null() {
@@ -3634,7 +3634,7 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
         app.instance,
         (210u16 as u64) as *mut u16,
         app.main,
-        schedule_dialog as *mut c_void,
+        schedule_dialog,
         &raw mut e as i64,
     );
     drop(e.table);

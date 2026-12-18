@@ -267,9 +267,29 @@ pub unsafe extern "C" fn include(b: *mut Bounds, p: V) {
 /// Keep the part of a polygon at or beyond `threshold` along `normal`. Returns
 /// None when the result does not fit.
 fn clip(points: &[V], normal: V, threshold: f64, out: &mut [MaybeUninit<V>]) -> Option<usize> {
+    clipped_points(points, normal, threshold, |i, p| {
+        out.get_mut(i)?.write(p);
+        Some(())
+    })
+}
+
+pub(crate) fn clip_into(points: &[V], normal: V, threshold: f64, out: &mut [V]) -> usize {
+    clipped_points(points, normal, threshold, |i, p| {
+        *out.get_mut(i)? = p;
+        Some(())
+    })
+    .unwrap_or(0)
+}
+
+fn clipped_points(
+    points: &[V],
+    normal: V,
+    threshold: f64,
+    mut write: impl FnMut(usize, V) -> Option<()>,
+) -> Option<usize> {
     let mut n = 0;
     let mut keep = |p: V| {
-        out.get_mut(n)?.write(p);
+        write(n, p)?;
         n += 1;
         Some(())
     };
@@ -432,7 +452,7 @@ unsafe fn grow_item(b: &mut Bounds, plan: *mut Json, level: *mut i8, group: &CSt
     }
     if !get(x, key(c"x")).is_null() {
         if group == b"stairs" {
-            let layout = stair_layout(plan, x, null_mut(), null_mut());
+            let layout = stair_layout(plan, x, None, null_mut());
             grow(b, layout.box_.lo);
             grow(b, layout.box_.hi);
             return;
@@ -1195,13 +1215,15 @@ pub unsafe extern "C" fn framing_edges(
     walls: *mut Json,
     w: *mut Json,
     corners: *mut V,
-    emit: *mut c_void,
+    emit: Option<FrameEdge>,
     context: *mut c_void,
 ) {
-    if emit.is_null() || !framed_wall(p, w) {
+    let Some(emit) = emit else {
+        return;
+    };
+    if !framed_wall(p, w) {
         return;
     }
-    let emit: unsafe extern "C" fn(*mut c_void, V, V) = transmute(emit);
     let corners = corners.cast::<[V; 4]>().read();
     let host = Host::read(w);
     let width = num(w, key(c"thickness"));
@@ -1322,7 +1344,7 @@ pub unsafe extern "C" fn wall_strips(
     w: *mut Json,
     section: i32,
     spacing: f64,
-    visit: *mut c_void,
+    visit: Option<StripVisitor>,
     ctx: *mut c_void,
 ) {
     let types = get(p, key(c"wallTypes"));
@@ -1338,10 +1360,12 @@ pub unsafe extern "C" fn wall_strips(
     let full = band.hi - band.lo;
     let total = type_width(type_);
     let host = Host::read(w);
-    if visit.is_null() || total <= 0.0 || full <= 0.0 || host.len <= 0.0 || section == WALL_CAP {
+    let Some(visit) = visit else {
+        return;
+    };
+    if total <= 0.0 || full <= 0.0 || host.len <= 0.0 || section == WALL_CAP {
         return;
     }
-    let visit: unsafe extern "C" fn(*mut c_void, *mut V, *mut Json, bool) = transmute(visit);
     let mut q = [v(0.0, 0.0); 4];
     section_outline(p, walls, w, section, 0.0, host.len, q.as_mut_ptr());
     let gaps = layer_gaps(p, walls, w, section, band);
@@ -1497,7 +1521,7 @@ pub unsafe extern "C" fn measure_wall_layers(
     p: *mut Json,
     walls: *mut Json,
     w: *mut Json,
-    visit: *mut c_void,
+    visit: Option<LayerMeasure>,
     context: *mut c_void,
 ) {
     let types = get(p, key(c"wallTypes"));
@@ -1506,10 +1530,12 @@ pub unsafe extern "C" fn measure_wall_layers(
     let lower = find_id(types, text(pony, key(c"lowerTypeId")));
     let host = Host::read(w);
     let width = wall_width(w);
-    if visit.is_null() || upper.is_null() || host.len < 0.001 || width < 0.001 {
+    let Some(visit) = visit else {
+        return;
+    };
+    if upper.is_null() || host.len < 0.001 || width < 0.001 {
         return;
     }
-    let visit: unsafe extern "C" fn(*mut c_void, *mut Json, i32, f64) = transmute(visit);
     let slope = Slope::read(w);
     let q = joined_outline(null_mut(), walls, w, WALL_UPPER);
     let tees = find_tees(walls, w, true);
@@ -2681,6 +2707,10 @@ mod tests {
         assert!(near(q[0], v(4.0, 0.0)) && near(q[3], v(4.0, 10.0)));
         assert_eq!(clip(&SQUARE, right, 4.0, &mut out[..3]), None);
         assert_eq!(clip(&SQUARE, right, 11.0, &mut []), Some(0));
+        let mut points = [V::default(); 4];
+        assert_eq!(clip_into(&SQUARE, right, 4.0, &mut points), 4);
+        assert!(points.iter().zip(q).all(|(&a, b)| near(a, b)));
+        assert_eq!(clip_into(&SQUARE, right, 4.0, &mut points[..3]), 0);
     }
 
     #[test]

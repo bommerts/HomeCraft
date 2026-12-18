@@ -27,7 +27,7 @@ struct Flight {
     pub runs: i32,
     pub stair: *mut Json,
     pub spiral: bool,
-    pub visitor: *mut c_void,
+    pub visitor: Option<TreadVisitor>,
     pub context: *mut c_void,
 }
 /* Work in inches across and up the flight. Every view consumes the same
@@ -184,11 +184,8 @@ unsafe fn emit(
             0.25f64,
         );
     }
-    if !(*f).visitor.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut Tread)>((*f).visitor)(
-            (*f).context,
-            &raw mut slab0,
-        );
+    if let Some(visit) = (*f).visitor {
+        visit((*f).context, &raw mut slab0);
     }
 }
 
@@ -781,7 +778,7 @@ pub unsafe extern "C" fn new_stair(
         fit_stair_run(p, o, dist(a, b), true);
     }
     if (down as i32) != 0 && kind == 0 {
-        let layout: StairLayout = stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>());
+        let layout: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
         setxy(
             o,
             sub(
@@ -809,7 +806,7 @@ pub unsafe extern "C" fn spiral_well_half(o: *mut Json) -> f64 {
 pub unsafe extern "C" fn stair_layout(
     p: *mut Json,
     o: *mut Json,
-    visitor: *mut c_void,
+    visitor: Option<TreadVisitor>,
     context: *mut c_void,
 ) -> StairLayout {
     let defaults: *mut Json = get(settings(p), c"stairs".as_ptr().cast_mut());
@@ -1311,7 +1308,7 @@ pub unsafe extern "C" fn stair_well(p: *mut Json, o: *mut Json, upper: *mut Json
         c"type".as_ptr().cast_mut(),
         c"spiral".as_ptr().cast_mut(),
     ) {
-        let l: StairLayout = stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>());
+        let l: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
         if l.base + l.rise > cuts.threshold {
             let side: f64 = 2.0f64 * spiral_well_half(o);
             let mut q: [V; 4] = [V::default(); 4];
@@ -1326,12 +1323,7 @@ pub unsafe extern "C" fn stair_well(p: *mut Json, o: *mut Json, upper: *mut Json
         }
         return cuts.rings;
     }
-    stair_layout(
-        p,
-        o,
-        open_tread as *mut c_void,
-        &raw mut cuts as *mut c_void,
-    );
+    stair_layout(p, o, Some(open_tread), &raw mut cuts as *mut c_void);
     if is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut()) {
         let lo: f64 = fmax(cuts.lo[0], cuts.lo[1]);
         let hi: f64 = fmin(cuts.hi[0], cuts.hi[1]);
@@ -1454,7 +1446,7 @@ pub unsafe extern "C" fn stair_openings(p: *mut Json, index: i32) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn stair_center(p: *mut Json, o: *mut Json) -> V {
-    let b: Bounds = stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>()).local;
+    let b: Bounds = stair_layout(p, o, None, null_mut::<c_void>()).local;
     return add(
         xy(o),
         rotate(
@@ -1565,7 +1557,7 @@ pub unsafe extern "C" fn reverse_stair(p: *mut Json, o: *mut Json) -> bool {
     {
         return false;
     }
-    let mut h: StairLayout = stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>());
+    let mut h: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
     let end: V = mul(add(h.top[0], h.top[1]), 0.5f64);
     let mut angle: f64 = num(o, c"rotation".as_ptr().cast_mut());
     let left: bool = is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut());
@@ -2147,11 +2139,6 @@ pub unsafe extern "C" fn stair_surface(p: *mut Json, o: *mut Json, pos: V, near_
         best: -(1e+300f64 as f32) as f64,
         delta: f64::INFINITY,
     };
-    stair_layout(
-        p,
-        o,
-        inspect_step as *mut c_void,
-        &raw mut test as *mut c_void,
-    );
+    stair_layout(p, o, Some(inspect_step), &raw mut test as *mut c_void);
     return test.best;
 }

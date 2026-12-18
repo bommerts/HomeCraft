@@ -12,8 +12,6 @@ const BOUNDARY_LIMIT: i32 = 8192;
 /// Every caller of `contour_label` provides a buffer of this size.
 const LABEL_BYTES: usize = 64;
 
-type PathVisitor = unsafe extern "C" fn(*mut c_void, *mut V, i32, f64, bool);
-
 #[derive(Copy, Clone)]
 struct IsoLine {
     first: usize,
@@ -638,14 +636,12 @@ pub unsafe extern "C" fn terrain_contours(
     f: *mut TerrainField,
     terrain: *mut Json,
     u: i32,
-    visit: *mut c_void,
+    visit: Option<ContourPath>,
     context: *mut c_void,
 ) -> i32 {
-    if visit.is_null() {
+    let Some(visit) = visit else {
         return 0;
-    }
-    // SAFETY: callers pass a visitor with this signature and its context.
-    let visit = transmute::<*mut c_void, PathVisitor>(visit);
+    };
     visit_contours(f, terrain, u, |path, n, z, major| {
         visit(context, path, n, z, major)
     })
@@ -789,7 +785,7 @@ mod tests {
             free_contours(null_mut());
             let visit = null_mut();
             assert_eq!(
-                terrain_contours(null_mut(), null_mut(), FEET, visit, visit),
+                terrain_contours(null_mut(), null_mut(), FEET, None, visit),
                 0
             );
         }

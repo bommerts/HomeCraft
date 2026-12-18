@@ -1,19 +1,27 @@
 //! Measurement parsing and display. Lengths are stored in inches. The plan picks
 //! the unit that people type and read.
-use crate::{get, is, number, settings, text, Json, FEET, MM};
+use crate::{Json, PlanRef, FEET, MM};
 use std::{borrow::Cow, ffi::CStr};
 
 const UNIT_NAMES: [&CStr; 5] = [c"ft-in", c"in", c"mm", c"cm", c"m"];
 
-/// Display names indexed by unit, kept as a C array for the dialogs.
+/// The native header declares an immutable table of immutable strings.
+#[repr(transparent)]
+struct UnitNames([*const i8; 5]);
+// SAFETY: every pointer addresses a static, immutable string literal.
+unsafe impl Sync for UnitNames {}
 #[no_mangle]
-pub static mut unit_names: [*mut i8; 5] = [
-    UNIT_NAMES[0].as_ptr().cast_mut(),
-    UNIT_NAMES[1].as_ptr().cast_mut(),
-    UNIT_NAMES[2].as_ptr().cast_mut(),
-    UNIT_NAMES[3].as_ptr().cast_mut(),
-    UNIT_NAMES[4].as_ptr().cast_mut(),
-];
+static unit_names: UnitNames = UnitNames([
+    UNIT_NAMES[0].as_ptr(),
+    UNIT_NAMES[1].as_ptr(),
+    UNIT_NAMES[2].as_ptr(),
+    UNIT_NAMES[3].as_ptr(),
+    UNIT_NAMES[4].as_ptr(),
+]);
+
+pub(crate) fn unit_name(index: i32) -> &'static CStr {
+    UNIT_NAMES.get(index as usize).copied().unwrap_or(c"?")
+}
 
 /// Discriminants match the C constants `FEET` through `METERS`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -301,35 +309,34 @@ unsafe fn write_label(out: *mut i8, label: &str) {
     }
 }
 
-/// # Safety
-/// `p` must be null or a live plan.
-unsafe fn display_number(p: *mut Json, key: &CStr, fallback: f64) -> f64 {
-    // SAFETY: the JSON lookups accept null and missing members.
-    unsafe {
-        let display = get(settings(p), c"unitDisplay".as_ptr().cast_mut());
-        number(display, key.as_ptr().cast_mut(), fallback)
+fn display_settings(plan: PlanRef<'_>) -> PlanRef<'_> {
+    plan.settings().field(c"unitDisplay")
+}
+
+fn display_unit(plan: PlanRef<'_>, display: PlanRef<'_>) -> i32 {
+    if let Some(unit) = Unit::from_name(display.text(c"units")) {
+        unit as i32
+    } else if plan.is(c"units", c"metric") {
+        MM
+    } else {
+        FEET
     }
 }
 
+fn display_fraction(display: PlanRef<'_>) -> i32 {
+    fraction_setting(display.number(c"fraction", 8.0))
+}
+
+fn display_decimals(display: PlanRef<'_>) -> i32 {
+    decimals_setting(display.number(c"decimals", -1.0))
+}
+
+/// # Safety
+/// The plan must be null or remain readable during the call.
 #[no_mangle]
 pub unsafe extern "C" fn units(p: *mut Json) -> i32 {
-    // SAFETY: JSON lookups accept null and always return a terminated string,
-    // which stays alive while the plan does.
-    unsafe {
-        let display = get(settings(p), c"unitDisplay".as_ptr().cast_mut());
-        let name = CStr::from_ptr(text(display, c"units".as_ptr().cast_mut()));
-        if let Some(unit) = Unit::from_name(name) {
-            unit as i32
-        } else if is(
-            p,
-            c"units".as_ptr().cast_mut(),
-            c"metric".as_ptr().cast_mut(),
-        ) {
-            MM
-        } else {
-            FEET
-        }
-    }
+    let plan = unsafe { PlanRef::from_raw(p) };
+    display_unit(plan, display_settings(plan))
 }
 
 #[no_mangle]
@@ -362,19 +369,27 @@ pub unsafe extern "C" fn format_length(out: *mut i8, x: f64, u: i32, fraction: i
 #[no_mangle]
 pub unsafe extern "C" fn plan_fraction(p: *mut Json) -> i32 {
     // SAFETY: the caller provides a live plan or null.
-    fraction_setting(unsafe { display_number(p, c"fraction", 8.0) })
+    display_fraction(display_settings(unsafe { PlanRef::from_raw(p) }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn plan_decimals(p: *mut Json) -> i32 {
     // SAFETY: the caller provides a live plan or null.
-    decimals_setting(unsafe { display_number(p, c"decimals", -1.0) })
+    display_decimals(display_settings(unsafe { PlanRef::from_raw(p) }))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn plan_length(out: *mut i8, x: f64, p: *mut Json) {
     // SAFETY: the caller provides the 64-byte buffer and a live plan or null.
-    unsafe { format_measurement(out, x, units(p), plan_fraction(p), plan_decimals(p)) }
+    let plan = unsafe { PlanRef::from_raw(p) };
+    let display = display_settings(plan);
+    let label = measurement_text(
+        x,
+        display_unit(plan, display),
+        display_fraction(display),
+        display_decimals(display),
+    );
+    unsafe { write_label(out, &label) }
 }
 
 #[no_mangle]
@@ -582,6 +597,27 @@ mod tests {
         for (value, expected) in [(-9.0, -1), (-1.0, -1), (0.0, 0), (2.5, 3), (99.0, 6)] {
             assert_eq!(decimals_setting(value), expected);
         }
+    }
+
+    #[test]
+    fn units_and_precision_follow_the_plan() {
+        let input = c"{\"units\":\"metric\",\"settings\":{\"unitDisplay\":{\"units\":\"in\",\"decimals\":2,\"fraction\":16}}}";
+        unsafe {
+            let plan = crate::parse(input.as_ptr().cast_mut(), input.to_bytes().len());
+            assert!(!plan.is_null());
+            assert_eq!(units(plan), INCHES);
+            assert_eq!(plan_fraction(plan), 16);
+            assert_eq!(plan_decimals(plan), 2);
+            let mut out = [0i8; 64];
+            plan_length(out.as_mut_ptr(), 1.125, plan);
+            assert_eq!(
+                CStr::from_ptr(out.as_ptr()).to_bytes(),
+                measurement_text(1.125, INCHES, 16, 2).as_bytes()
+            );
+            crate::drop(plan);
+        }
+        assert_eq!(unit_name(-1), c"?");
+        assert_eq!(unit_name(METERS + 1), c"?");
     }
 
     #[test]

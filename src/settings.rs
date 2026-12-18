@@ -1688,7 +1688,7 @@ unsafe fn preferences() {
         ..Default::default()
     };
     let mut ui: Inspector = Inspector { title: wide_ptr!("Preferences"), target:  app .prefs, fields:   &raw mut f  as *mut Setting , count: ((size_of::<[Setting; 89]>() / size_of::<Setting>()) as i32), help: wide_ptr!("Preferences apply to the program across plans. You can preview changes such as the interface colors and toolbar layout while this dialog is open."), ..Default::default() };
-    ui.on_edit = preview_preferences as *mut c_void;
+    ui.on_edit = Some(preview_preferences);
     ui.context = &raw mut draft as *mut c_void;
     template_preferences_begin();
     in_preferences = true;
@@ -2476,7 +2476,7 @@ unsafe fn choose_device(owner: *mut c_void, cfg: *mut Json, slot: *mut i8) -> bo
         app.instance,
         (230u16 as u64) as *mut u16,
         owner,
-        device_dialog as *mut c_void,
+        device_dialog,
         &raw mut d as i64,
     ) == 1i64;
     if (ok as i32) != 0 && !slot.is_null() && !d.selected.is_null() {
@@ -2687,7 +2687,7 @@ unsafe extern "C" fn plan_format_edit(h: *mut c_void, changes: *mut Json, ctx: *
             if is(
                 changes,
                 c"unitDisplay.units".as_ptr().cast_mut(),
-                unit_names[i as usize],
+                unit_name(i).as_ptr().cast_mut(),
             ) {
                 u = i;
             }
@@ -2905,7 +2905,7 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
         }
     }
     ui.context = &raw mut state as *mut c_void;
-    ui.on_edit = plan_format_edit as *mut c_void;
+    ui.on_edit = Some(plan_format_edit);
     if inspect_settings(&raw mut ui) {
         {
             let mut i: i32 = 0;

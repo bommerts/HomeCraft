@@ -2212,7 +2212,9 @@ unsafe extern "C" fn finish_run(pts: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn run_drawing() -> bool {
-    return app.sketch_done == (finish_run as *mut c_void)
+    return app
+        .sketch_done
+        .is_some_and(|done| std::ptr::fn_addr_eq(done, finish_run as SketchDone))
         && app.view == PLAN_VIEW
         && (*mep_tool_kind(app.variant) as i32) != 0
         && app.edit_mode == 0;
@@ -3334,13 +3336,7 @@ pub unsafe extern "C" fn mep_command(cmd: i32) -> bool {
                 cmd
             })
         };
-        start_sketch(
-            base,
-            cmd,
-            false,
-            finish_run as *mut c_void,
-            null_mut::<Json>(),
-        );
+        start_sketch(base, cmd, false, Some(finish_run), null_mut::<Json>());
         return true;
     }
     if cmd < PIPE_CONNECT || cmd > MEP_XRAY {

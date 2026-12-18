@@ -8,8 +8,6 @@ use std::ptr::{addr_of, null_mut};
 use std::rc::Rc;
 use std::slice;
 
-// Every path buffer crossing the desktop ABI holds this many UTF-16 units.
-const PATH_UNITS: usize = 32_768;
 const MESH_LIMIT: usize = 1_048_576;
 
 #[link(name = "cabinet")]
@@ -332,7 +330,7 @@ pub(crate) fn cached_stock_mesh(offset: usize, size: usize) -> Option<Rc<[i16]>>
 // Long path buffers live on the heap. Nested dialogs have a limited stack.
 #[no_mangle]
 pub unsafe extern "C" fn file_buffer() -> *mut u16 {
-    let path = resize(null_mut(), PATH_UNITS * size_of::<u16>()).cast::<u16>();
+    let path = resize(null_mut(), DRAWING_PATH_UNITS * size_of::<u16>()).cast::<u16>();
     path.write(0);
     path
 }
@@ -507,7 +505,7 @@ unsafe fn finish_name(out: *mut u16, mut name: Vec<u16>, suffix: *const u16) {
         name.insert(0, 95);
     }
     name.extend_from_slice(wide_units(suffix));
-    put_wide(out, PATH_UNITS, &name);
+    put_wide(out, DRAWING_PATH_UNITS, &name);
 }
 
 #[no_mangle]
@@ -631,7 +629,7 @@ fn stage_path(full: &[u16], pid: u32) -> Option<Vec<u16>> {
 pub unsafe extern "C" fn saving_name(path: *mut u16, temp: *mut u16) -> bool {
     !temp.is_null()
         && stage_path(wide_units(path), GetCurrentProcessId())
-            .is_some_and(|stage| put_wide(temp, PATH_UNITS, &stage))
+            .is_some_and(|stage| put_wide(temp, DRAWING_PATH_UNITS, &stage))
 }
 
 #[no_mangle]

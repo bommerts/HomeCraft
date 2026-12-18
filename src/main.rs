@@ -84,8 +84,8 @@ pub unsafe extern "C" fn native_popup(
 pub unsafe extern "C" fn native_print(
     owner: *mut c_void,
     name: *mut u16,
-    prepare: *mut c_void,
-    draw: *mut c_void,
+    prepare: PreparePrint,
+    draw: PrintPage,
     state: *mut c_void,
 ) -> bool {
     let mut dlg: tagPDW = tagPDW {
@@ -117,10 +117,7 @@ pub unsafe extern "C" fn native_print(
         if area.paper_height <= 0 {
             area.paper_height = area.height;
         }
-        let pages: i32 = transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut PrintArea, *mut c_void) -> i32,
-        >(prepare)(&raw mut area, state);
+        let pages: i32 = prepare(&raw mut area, state);
         ok = pages >= 0;
         if pages > 0 {
             let mut info: _DOCINFOW = _DOCINFOW {
@@ -135,12 +132,7 @@ pub unsafe extern "C" fn native_print(
                     while (page < pages && (ok as i32) != 0) {
                         {
                             ok = (StartPage(dc) > 0
-                                && (transmute::<
-                                    *mut c_void,
-                                    unsafe extern "C" fn(*mut c_void, i32, *mut c_void) -> bool,
-                                >(draw)(dc, page, state)
-                                    as i32)
-                                    != 0
+                                && (draw(dc, page, state) as i32) != 0
                                 && EndPage(dc) > 0);
                         }
                         page += 1;
@@ -217,72 +209,125 @@ impl Default for Screens {
     }
 }
 
+impl Screens {
+    fn push(&mut self, rect: tagRECT) {
+        if let Some(slot) = self.bounds.get_mut(self.count as usize) {
+            *slot = rect;
+            self.count += 1;
+        }
+    }
+}
+
 unsafe extern "C" fn collect_screen(
-    monitor: *mut c_void,
-    dc: *mut c_void,
+    _: *mut c_void,
+    _: *mut c_void,
     rect: *mut tagRECT,
     arg: i64,
 ) -> i32 {
-    monitor;
-    dc;
-    let screens: *mut Screens = arg as *mut Screens;
-    if ((*screens).count < ((size_of::<[tagRECT; 64]>() / size_of::<tagRECT>()) as i32)) {
-        (*screens).bounds[{
-            let old = (*screens).count;
-            (*screens).count += 1;
-            old
-        } as usize] = *rect;
-    }
-    return 1;
+    // SAFETY: EnumDisplayMonitors passes a live RECT and forwards the
+    // address of our Screens value synchronously on the startup thread.
+    unsafe { (*(arg as *mut Screens)).push(*rect) };
+    1
 }
 
-#[cfg(not(test))]
-#[no_mangle]
-pub extern "C" fn wWinMain(
+#[test]
+fn monitor_list_respects_its_capacity() {
+    let mut screens = Screens::default();
+    for left in 0..100 {
+        screens.push(tagRECT {
+            left,
+            ..Default::default()
+        });
+    }
+    assert_eq!(screens.count as usize, screens.bounds.len());
+    assert_eq!(screens.bounds.last().unwrap().left, 63);
+}
+
+// Serializes instance detection and window creation across editor processes.
+struct StartupGate(*mut c_void);
+impl StartupGate {
+    fn acquire() -> Option<Self> {
+        // SAFETY: the mutex name is a static wide string. A successful wait
+        // gives this thread ownership even if the previous owner exited.
+        unsafe {
+            let gate = CreateMutexW(null_mut(), 0, wide_ptr!("Local\\OpenArchitect.Startup"));
+            if gate.is_null() {
+                return None;
+            }
+            match WaitForSingleObject(gate, 30_000) {
+                0 | 128 => Some(Self(gate)),
+                _ => {
+                    CloseHandle(gate);
+                    None
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StartupGate {
+    fn drop(&mut self) {
+        // SAFETY: the guard cannot leave the owning thread or be copied.
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn startup_path() -> Vec<u16> {
+    let mut path = vec![0; DRAWING_PATH_UNITS];
+    let mut argc = 0;
+    // SAFETY: the argument vector is valid through plan_argument, which
+    // copies at most DRAWING_PATH_UNITS units into the owned destination.
+    unsafe {
+        let argv = CommandLineToArgvW(GetCommandLineW(), &raw mut argc);
+        if !argv.is_null() {
+            plan_argument(argc, argv, path.as_mut_ptr());
+            LocalFree(argv.cast());
+        }
+    }
+    path
+}
+
+fn data_folder(name: &str) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let value = std::env::var_os(name)?;
+    let mut wide: Vec<_> = value.encode_wide().take(900).collect();
+    if wide.is_empty() || wide.len() >= 900 {
+        return None;
+    }
+    wide.push(0);
+    Some(wide)
+}
+
+/// # Safety
+/// Called once by the Windows runtime on the UI thread with the process
+/// instance handle. This thread exclusively manages the editor globals.
+#[cfg_attr(not(test), no_mangle)]
+pub unsafe extern "system" fn wWinMain(
     instance: *mut c_void,
-    previous: *mut c_void,
-    command: *mut u16,
+    _previous: *mut c_void,
+    _command: *mut u16,
     show: i32,
 ) -> i32 {
-    previous;
-    command;
     SetProcessDpiAwarenessContext(-4i32 as *mut c_void);
     app.instance = instance;
-    let mut argc: i32 = 0;
-    let argv: *mut *mut u16 = CommandLineToArgvW(GetCommandLineW(), &raw mut argc);
-    let path: *mut u16 = file_buffer();
-    plan_argument(argc, argv, path);
-    LocalFree(argv as *mut c_void);
-    let gate: *mut c_void = CreateMutexW(
-        null_mut::<_SECURITY_ATTRIBUTES>(),
-        0,
-        wide_ptr!("Local\\OpenArchitect.Startup"),
-    );
-    let wait: u32 = if !gate.is_null() {
-        WaitForSingleObject(gate, 30000u32)
-    } else {
-        4294967295u32
-    };
-    if wait != 0u32 + 0u32 && wait != 128u32 + 0u32 {
-        if !gate.is_null() {
-            CloseHandle(gate);
-        }
-        free(path as *mut c_void);
+    let mut path = startup_path();
+    let Some(gate) = StartupGate::acquire() else {
         notice(wide_ptr!(
             "Open Architect could not finish starting. Try opening the drawing again."
         ));
         return 1;
-    }
+    };
     let peer: *mut c_void = running_editor();
     if !peer.is_null() {
-        ReleaseMutex(gate);
-        CloseHandle(gate);
+        std::mem::drop(gate);
         if IsIconic(peer) != 0 {
             ShowWindowAsync(peer, 9);
         }
         SetForegroundWindow(GetLastActivePopup(peer));
-        let accepted: bool = forward_drawing(peer, path);
-        free(path as *mut c_void);
+        let accepted: bool = forward_drawing(peer, path.as_mut_ptr());
         if accepted {
             return 0;
         }
@@ -291,35 +336,15 @@ pub extern "C" fn wWinMain(
         ));
         return 1;
     }
-    let mut local: [u16; 900] = [0; 900];
-    let n: u32 = GetEnvironmentVariableW(
-        wide_ptr!("LOCALAPPDATA"),
-        &raw mut local as *mut u16,
-        (((size_of::<[u16; 900]>() / size_of::<u16>()) as i32) as u32),
-    );
-    let mut roaming: [u16; 900] = [0; 900];
-    let mdir: u32 = GetEnvironmentVariableW(
-        wide_ptr!("APPDATA"),
-        &raw mut roaming as *mut u16,
-        (((size_of::<[u16; 900]>() / size_of::<u16>()) as i32) as u32),
-    );
+    let mut local = data_folder("LOCALAPPDATA");
+    let mut roaming = data_folder("APPDATA");
     if !desktop_init(
         instance,
         wide_ptr!("OpenArchitect"),
-        (if (n != 0 && n < (((size_of::<[u16; 900]>() / size_of::<u16>()) as i32) as u32)) {
-            (&raw mut local as *mut u16)
-        } else {
-            null_mut::<u16>()
-        }),
-        (if (mdir != 0 && mdir < (((size_of::<[u16; 900]>() / size_of::<u16>()) as i32) as u32)) {
-            (&raw mut roaming as *mut u16)
-        } else {
-            null_mut::<u16>()
-        }),
+        local.as_mut().map_or(null_mut(), Vec::as_mut_ptr),
+        roaming.as_mut().map_or(null_mut(), Vec::as_mut_ptr),
     ) {
-        ReleaseMutex(gate);
-        CloseHandle(gate);
-        free(path as *mut c_void);
+        std::mem::drop(gate);
         notice(wide_ptr!(
             "Windows could not initialize the desktop or load the built-in library."
         ));
@@ -370,10 +395,8 @@ pub extern "C" fn wWinMain(
         instance,
         null_mut::<c_void>(),
     );
-    ReleaseMutex(gate);
-    CloseHandle(gate);
+    std::mem::drop(gate);
     if h.is_null() {
-        free(path as *mut c_void);
         desktop_dispose();
         return 1;
     }
@@ -420,8 +443,8 @@ pub extern "C" fn wWinMain(
     );
     UpdateWindow(h);
     SetFocus(app.canvas);
-    desktop_start(path);
-    free(path as *mut c_void);
+    desktop_start(path.as_mut_ptr());
+    std::mem::drop(path);
     let mut m: tagMSG = tagMSG::default();
     'cycle1: loop {
         desktop_requests();

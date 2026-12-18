@@ -431,7 +431,7 @@ pub unsafe extern "C" fn single_properties(command: i32) {
             setnum(
                 temp,
                 c"rise".as_ptr().cast_mut(),
-                stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>()).rise,
+                stair_layout(p, o, None, null_mut::<c_void>()).rise,
             );
             field(
                 &raw mut f,
@@ -463,8 +463,7 @@ pub unsafe extern "C" fn single_properties(command: i32) {
                     POSITIVE,
                 );
             }
-            let stairs: StairLayout =
-                stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>());
+            let stairs: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
             setnum(temp, c"risers".as_ptr().cast_mut(), stairs.risers as f64);
             setnum(temp, c"rise".as_ptr().cast_mut(), stairs.rise);
             field(
@@ -665,7 +664,7 @@ pub unsafe extern "C" fn single_properties(command: i32) {
         }
         if (!get(o, c"risers".as_ptr().cast_mut()).is_null()
             && num(o, c"risers".as_ptr().cast_mut())
-                != (stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>()).risers as f64))
+                != (stair_layout(p, o, None, null_mut::<c_void>()).risers as f64))
         {
             ok = false;
         }
@@ -913,19 +912,41 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
 
 #[no_mangle]
 pub unsafe extern "C" fn selected(o: *mut Json) -> bool {
-    if o.is_null() {
+    if o.is_null() || app.sel.is_null() {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            if selected_at(i) == o {
-                return true;
-            }
-            i += 1;
-        }
+    let n = (selection_count() - 1) as usize;
+    o == app.sel || app.others[..n].contains(&o)
+}
+
+// The last secondary object replaces any object removed from the group.
+// Clear the vacated slot so it never points into a released document.
+fn toggle_existing(
+    primary: &mut *mut Json,
+    others: &mut [*mut Json],
+    count: &mut i32,
+    item: *mut Json,
+) -> bool {
+    let Ok(n) = usize::try_from(*count) else {
+        return false;
+    };
+    let Some(active) = others.get_mut(..n) else {
+        return false;
+    };
+    if item == *primary {
+        *primary = active.last_mut().map_or(null_mut(), std::mem::take);
+        *count = count.saturating_sub(1).max(0);
+    } else if let Some(i) = active.iter().position(|&other| other == item) {
+        active.swap(i, n - 1);
+        active[n - 1] = null_mut();
+        *count -= 1;
+    } else if let Some(free) = others.get_mut(n) {
+        *free = item;
+        *count += 1;
+    } else {
+        return false;
     }
-    return false;
+    true
 }
 
 #[no_mangle]
@@ -939,39 +960,25 @@ pub unsafe extern "C" fn toggle_selection(o: *mut Json) -> bool {
         select_one(o);
         return true;
     }
-    if o == app.sel {
-        app.sel = (if app.others_count != 0 {
-            app.others[{
-                app.others_count -= 1;
-                app.others_count
-            } as usize]
-        } else {
-            null_mut::<Json>()
-        });
-        return true;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < app.others_count {
-            if app.others[i as usize] == o {
-                app.others[i as usize] = app.others[{
-                    app.others_count -= 1;
-                    app.others_count
-                } as usize];
-                return true;
-            }
-            i += 1;
-        }
-    }
-    if (app.others_count == ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32)) {
-        return false;
-    }
-    app.others[{
-        let old = app.others_count;
-        app.others_count += 1;
-        old
-    } as usize] = o;
-    return true;
+    // The UI thread owns these separate fields. No callbacks run during the edit.
+    toggle_existing(&mut app.sel, &mut app.others, &mut app.others_count, o)
+}
+
+#[test]
+fn toggling_preserves_order_and_clears_unused_slots() {
+    let [mut a, b, c, d] = [1, 2, 3, 4].map(|i| std::ptr::without_provenance_mut::<Json>(i));
+    let mut others = [b, c];
+    let mut n = 2;
+    assert!(!toggle_existing(&mut a, &mut others, &mut n, d));
+    assert!(toggle_existing(&mut a, &mut others, &mut n, b));
+    assert_eq!((others, n), ([c, null_mut()], 1));
+    assert!(toggle_existing(&mut a, &mut others, &mut n, d));
+    let first = a;
+    assert!(toggle_existing(&mut a, &mut others, &mut n, first));
+    assert_eq!((a, others, n), (d, [c, null_mut()], 1));
+    assert!(toggle_existing(&mut a, &mut others, &mut n, d));
+    assert!(toggle_existing(&mut a, &mut others, &mut n, c));
+    assert!(a.is_null() && n == 0);
 }
 
 unsafe fn move_selection(delta: V, turn: bool) -> bool {
@@ -1327,7 +1334,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                     setstr(
                         get(settings(p), c"unitDisplay".as_ptr().cast_mut()),
                         c"units".as_ptr().cast_mut(),
-                        unit_names[(command - UNITS_MENU) as usize],
+                        unit_name((command - UNITS_MENU)).as_ptr().cast_mut(),
                     );
                 } else if command >= 37 && command <= 40 {
                     let step: f64 = if (keydown(16) as i32) != 0 {
@@ -2162,7 +2169,7 @@ unsafe fn snap_drawing(s: *mut Snap, drawing: bool) {
                     o,
                     true,
                     &raw mut budget,
-                    snap_import as *mut c_void,
+                    Some(snap_import),
                     &raw mut src as *mut c_void,
                 ) {
                     break 'cycle1;
@@ -2364,7 +2371,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                             }
                             if strcmp(group, c"stairs".as_ptr().cast_mut()) == 0 {
                                 let mut flight: StairLayout =
-                                    stair_layout(p, o, null_mut::<c_void>(), null_mut::<c_void>());
+                                    stair_layout(p, o, None, null_mut::<c_void>());
                                 if !flight.box_.valid {
                                     {
                                         i += 1;
@@ -2864,7 +2871,7 @@ pub unsafe extern "C" fn start_sketch(
     base: i32,
     cmd: i32,
     closed: bool,
-    done: *mut c_void,
+    done: Option<SketchDone>,
     options: *mut Json,
 ) {
     start_variant(base, cmd, options);
@@ -2874,7 +2881,10 @@ pub unsafe extern "C" fn start_sketch(
 
 #[no_mangle]
 pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
-    if app.sketch_done.is_null() || app.sketch.is_null() {
+    let Some(finish) = app.sketch_done else {
+        return false;
+    };
+    if app.sketch.is_null() {
         return false;
     }
     if (run_key(key) as i32) != 0 || (site_key(key) as i32) != 0 {
@@ -2915,7 +2925,7 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
     }
     app.sketch = null_mut::<Json>();
     app.typed[0] = 0 as i8;
-    transmute::<*mut c_void, unsafe extern "C" fn(*mut Json)>(app.sketch_done)(pts);
+    finish(pts);
     drop(pts);
     redraw();
     return true;
@@ -2923,7 +2933,7 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn sketch_point(p: V) {
-    if app.sketch_done.is_null() {
+    if app.sketch_done.is_none() {
         return;
     }
     if app.tool >= COLD && app.tool <= DUCT {
@@ -2951,7 +2961,7 @@ pub unsafe extern "C" fn sketch_point(p: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn finish_line(a: V, b: V) {
-    if !app.sketch_done.is_null() {
+    if app.sketch_done.is_some() {
         if !app.sketch.is_null() {
             sketch_point(b);
         } else if (app.sketch_closed as i32) != 0
@@ -3046,7 +3056,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                                 angle: angle,
                                 ..Default::default()
                             },
-                            null_mut::<c_void>(),
+                            None,
                             null_mut::<c_void>(),
                         ) as i32)
                             != 0)
@@ -3086,7 +3096,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                         if app.handle == 1 { b } else { x },
                         if app.handle == 2 { b } else { y },
                         true,
-                        null_mut::<c_void>(),
+                        None,
                         null_mut::<c_void>(),
                     ) as i32)
                 } else {
@@ -3098,7 +3108,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                             delta: sub(b, a),
                             ..Default::default()
                         },
-                        null_mut::<c_void>(),
+                        None,
                         null_mut::<c_void>(),
                     ) as i32)
                 }) != 0);
@@ -4081,7 +4091,7 @@ unsafe fn wall_gesture() -> bool {
         && app.variant != WALL_REGION
         && app.variant != WALL_HATCH
         && !app.bending
-        && app.sketch_done.is_null();
+        && app.sketch_done.is_none();
 }
 
 unsafe fn chain_tool() -> bool {
@@ -4586,7 +4596,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
         context: &raw mut e as *mut c_void,
-        on_edit: location_changed as *mut c_void,
+        on_edit: Some(location_changed),
         ..Default::default()
     };
     e.ui = &raw mut ui;
@@ -4833,7 +4843,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                                 && !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null()))
                     {
                         cad_finish();
-                    } else if !app.sketch_done.is_null() && !app.sketch.is_null() {
+                    } else if app.sketch_done.is_some() && !app.sketch.is_null() {
                         sketch_key(13);
                     } else if t == WALK_PATH && !app.draft_path.is_null() {
                         media_command(WALK_PATH);
@@ -5114,7 +5124,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                 redraw();
                 return;
             }
-            if app.sketch_done.is_null()
+            if app.sketch_done.is_none()
                 && t != SELECT_TOOL
                 && t != STAIR
                 && dist(app.start, end) < 0.5f64
@@ -5307,7 +5317,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         redraw();
         return;
     }
-    if !app.sketch_done.is_null() && !app.sketch.is_null() {
+    if app.sketch_done.is_some() && !app.sketch.is_null() {
         if msg == 515u32 || msg == 516u32 {
             sketch_key(13);
             return;

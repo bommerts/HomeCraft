@@ -3051,9 +3051,9 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
         target: opts,
         fields: &raw mut f as *mut Setting,
         count: n,
-        diagram: route_diagram as *mut c_void,
+        diagram: Some(route_diagram),
         context: &raw mut d as *mut c_void,
-        on_edit: route_fields as *mut c_void,
+        on_edit: Some(route_fields),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {

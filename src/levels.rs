@@ -1044,7 +1044,7 @@ unsafe fn edit_floor() {
         above_text: &raw mut info as *mut i8,
         ..Default::default()
     };
-    let mut ui: Inspector = Inspector { title:   &raw mut wide_title  as *mut u16 , target: temp, fields:   &raw mut fields  as *mut Setting , count: n, diagram:  floor_diagram as *mut c_void , context:   &raw mut e  as *mut c_void , on_edit:  floor_edits as *mut c_void , help: wide_ptr!("The rough ceiling sets the usual height for rooms and walls on this floor. The floor above sits on this ceiling plus its floor structure. Raising the ceiling raises all floors above it. Floor 1 stays at zero. Editing an upper floor's elevation changes the ceiling below it."), ..Default::default() };
+    let mut ui: Inspector = Inspector { title:   &raw mut wide_title  as *mut u16 , target: temp, fields:   &raw mut fields  as *mut Setting , count: n, diagram:  Some(floor_diagram), context:   &raw mut e  as *mut c_void , on_edit:  Some(floor_edits), help: wide_ptr!("The rough ceiling sets the usual height for rooms and walls on this floor. The floor above sits on this ceiling plus its floor structure. Raising the ceiling raises all floors above it. Floor 1 stays at zero. Editing an upper floor's elevation changes the ceiling below it."), ..Default::default() };
     e.ui = &raw mut ui;
     if inspect_settings(&raw mut ui) {
         unset(temp, c"_ceiling".as_ptr().cast_mut());
@@ -1189,7 +1189,7 @@ unsafe fn build_floor(insert: bool) {
         target: options,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
-        diagram: floor_diagram as *mut c_void,
+        diagram: Some(floor_diagram),
         context: &raw mut e as *mut c_void,
         ..Default::default()
     };
@@ -1337,7 +1337,7 @@ unsafe fn change_reference() {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
         context: opts as *mut c_void,
-        on_edit: reference_edit as *mut c_void,
+        on_edit: Some(reference_edit),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {

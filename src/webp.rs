@@ -6,7 +6,7 @@
 //! compression is safe Rust. Only the adapters at the end of this file touch the
 //! C stream, the row callback and caller pixel memory.
 
-use crate::{ferror, fseek, ftell, fwrite, image_strip};
+use crate::{ferror, fseek, ftell, fwrite, image_strip, PixelRows};
 use std::ffi::c_void;
 use std::slice;
 
@@ -454,11 +454,9 @@ impl Output for NativeFile {
     }
 }
 
-type ReadRows = unsafe extern "C" fn(*mut c_void, i32, i32) -> *mut u8;
-
 /// Rows from a C callback. Each strip is valid until the next one is read.
 struct NativeRows {
-    read: ReadRows,
+    read: PixelRows,
     context: *mut c_void,
     stride: usize,
 }
@@ -468,7 +466,7 @@ impl NativeRows {
     /// For lines within the image, `read` must accept `context` and return null
     /// or `stride` initialized bytes for each line. They must not change until
     /// the next call.
-    unsafe fn new(read: ReadRows, context: *mut c_void, stride: usize) -> Self {
+    unsafe fn new(read: PixelRows, context: *mut c_void, stride: usize) -> Self {
         NativeRows {
             read,
             context,
@@ -524,13 +522,15 @@ pub unsafe extern "C" fn webp_rows(
     w: i32,
     h: i32,
     quality: i32,
-    read_rows: *mut c_void,
+    read_rows: Option<PixelRows>,
     source: *mut c_void,
 ) -> bool {
-    if file.is_null() || read_rows.is_null() || !valid_image(w, h, quality) {
+    if file.is_null() || !valid_image(w, h, quality) {
         return false;
     }
-    let read = std::mem::transmute::<*mut c_void, ReadRows>(read_rows);
+    let Some(read) = read_rows else {
+        return false;
+    };
     let mut rows = NativeRows::new(read, source, w as usize * 4);
     encode_native(file, &mut rows, w, h, quality)
 }
@@ -795,15 +795,15 @@ mod tests {
             let file = tmpfile();
             assert!(!file.is_null());
             let source = (&raw mut pixels).cast();
-            let read = borrowed_rows as *mut c_void;
+            let read: Option<PixelRows> = Some(borrowed_rows);
             assert!(webp_rows(file, 50, 40, 80, read, source));
             assert_eq!(contents(file), expected);
 
             let file = tmpfile();
             assert!(!file.is_null());
             let p = pixels.as_mut_ptr();
-            assert!(!webp_rows(file, 50, 40, 80, no_rows as *mut c_void, source));
-            assert!(!webp_rows(file, 50, 40, 80, null_mut(), source));
+            assert!(!webp_rows(file, 50, 40, 80, Some(no_rows), source));
+            assert!(!webp_rows(file, 50, 40, 80, None, source));
             assert!(!webp_rows(null_mut(), 50, 40, 80, read, source));
             assert!(!write_webp(file, null_mut(), 50, 40, 80));
             assert!(!write_webp(null_mut(), p, 50, 40, 80));

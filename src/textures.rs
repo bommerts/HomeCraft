@@ -15,11 +15,7 @@ unsafe fn image_quality(bag: *mut IPropertyBag2, quality: f64) -> bool {
     let mut value: tagVARIANT = zeroed::<tagVARIANT>();
     (*(&raw mut value)).anon.anon.vt = VT_R4 as u16;
     (*(&raw mut value)).anon.anon.anon.fltVal = (quality * 0.01f64) as f32;
-    return transmute::<
-        *mut c_void,
-        unsafe extern "C" fn(*mut IPropertyBag2, u32, *mut tagPROPBAG2, *mut tagVARIANT) -> i32,
-    >((*(*bag).lpVtbl).Write)(bag, 1u32, &raw mut key, &raw mut value)
-        >= 0;
+    return ((*(*bag).lpVtbl).Write)(bag, 1u32, &raw mut key, &raw mut value) >= 0;
 }
 
 /* Plans may be 16000 pixels on a side. Feed the Windows encoder bounded
@@ -33,7 +29,7 @@ unsafe fn encode_wic(
     h: i32,
     alpha: bool,
     options: *mut Json,
-    read_rows: *mut c_void,
+    read_rows: Option<PixelRows>,
     source: *mut c_void,
 ) -> bool {
     let jpeg: bool = is(
@@ -65,15 +61,7 @@ unsafe fn encode_wic(
         (&raw mut GUID_WICPixelFormat24bppBGR)
     };
     let mut fmt: _GUID = *requested;
-    let mut ok: bool = (transmute::<
-        *mut c_void,
-        unsafe extern "C" fn(
-            *mut IWICImagingFactory,
-            *mut _GUID,
-            *mut _GUID,
-            *mut *mut IWICBitmapEncoder,
-        ) -> i32,
-    >((*(*factory).lpVtbl).CreateEncoder)(
+    let mut ok: bool = (((*(*factory).lpVtbl).CreateEncoder)(
         factory,
         if (jpeg as i32) != 0 {
             (&raw mut GUID_ContainerFormatJpeg)
@@ -83,19 +71,8 @@ unsafe fn encode_wic(
         null_mut::<_GUID>(),
         &raw mut encoder,
     ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICBitmapEncoder, *mut IStream, i32) -> i32,
-        >((*(*encoder).lpVtbl).Initialize)(encoder, stream, WICBitmapEncoderNoCache)
-            >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut IWICBitmapEncoder,
-                *mut *mut IWICBitmapFrameEncode,
-                *mut *mut IPropertyBag2,
-            ) -> i32,
-        >((*(*encoder).lpVtbl).CreateNewFrame)(
+        && ((*(*encoder).lpVtbl).Initialize)(encoder, stream, WICBitmapEncoderNoCache) >= 0
+        && ((*(*encoder).lpVtbl).CreateNewFrame)(
             encoder,
             &raw mut frame0,
             (if (jpeg as i32) != 0 {
@@ -114,26 +91,10 @@ unsafe fn encode_wic(
                 ),
             ) as i32)
                 != 0)
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICBitmapFrameEncode, *mut IPropertyBag2) -> i32,
-        >((*(*frame0).lpVtbl).Initialize)(frame0, bag)
-            >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICBitmapFrameEncode, u32, u32) -> i32,
-        >((*(*frame0).lpVtbl).SetSize)(frame0, w as u32, h as u32)
-            >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICBitmapFrameEncode, f64, f64) -> i32,
-        >((*(*frame0).lpVtbl).SetResolution)(frame0, dpi, dpi)
-            >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICBitmapFrameEncode, *mut _GUID) -> i32,
-        >((*(*frame0).lpVtbl).SetPixelFormat)(frame0, &raw mut fmt)
-            >= 0
+        && ((*(*frame0).lpVtbl).Initialize)(frame0, bag) >= 0
+        && ((*(*frame0).lpVtbl).SetSize)(frame0, w as u32, h as u32) >= 0
+        && ((*(*frame0).lpVtbl).SetResolution)(frame0, dpi, dpi) >= 0
+        && ((*(*frame0).lpVtbl).SetPixelFormat)(frame0, &raw mut fmt) >= 0
         && memcmp(
             requested as *mut c_void,
             &raw mut fmt as *mut c_void,
@@ -154,16 +115,7 @@ unsafe fn encode_wic(
             {
                 let rows: i32 = if h - y < lines { (h - y) } else { lines };
                 if alpha {
-                    ok = (transmute::<
-                        *mut c_void,
-                        unsafe extern "C" fn(
-                            *mut IWICBitmapFrameEncode,
-                            u32,
-                            u32,
-                            u32,
-                            *mut u8,
-                        ) -> i32,
-                    >((*(*frame0).lpVtbl).WritePixels)(
+                    ok = (((*(*frame0).lpVtbl).WritePixels)(
                         frame0,
                         rows as u32,
                         (4 * w) as u32,
@@ -171,11 +123,8 @@ unsafe fn encode_wic(
                         pixels.offset(((y as usize) * (w as usize) * 4usize) as isize),
                     ) >= 0);
                 } else {
-                    let src: *mut u8 = (if !read_rows.is_null() {
-                        transmute::<
-                            *mut c_void,
-                            unsafe extern "C" fn(*mut c_void, i32, i32) -> *mut u8,
-                        >(read_rows)(source, y, rows)
+                    let src: *mut u8 = (if let Some(read) = read_rows {
+                        read(source, y, rows)
                     } else {
                         pixels.offset(((y as usize) * (w as usize) * 4usize) as isize)
                     });
@@ -194,16 +143,7 @@ unsafe fn encode_wic(
                             i += 1;
                         }
                     }
-                    ok = (transmute::<
-                        *mut c_void,
-                        unsafe extern "C" fn(
-                            *mut IWICBitmapFrameEncode,
-                            u32,
-                            u32,
-                            u32,
-                            *mut u8,
-                        ) -> i32,
-                    >((*(*frame0).lpVtbl).WritePixels)(
+                    ok = (((*(*frame0).lpVtbl).WritePixels)(
                         frame0,
                         rows as u32,
                         (3 * w) as u32,
@@ -217,28 +157,16 @@ unsafe fn encode_wic(
     }
     free(packed as *mut c_void);
     ok = ((ok as i32) != 0
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmapFrameEncode) -> i32>(
-            (*(*frame0).lpVtbl).Commit,
-        )(frame0)
-            >= 0
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmapEncoder) -> i32>(
-            (*(*encoder).lpVtbl).Commit,
-        )(encoder)
-            >= 0);
+        && ((*(*frame0).lpVtbl).Commit)(frame0) >= 0
+        && ((*(*encoder).lpVtbl).Commit)(encoder) >= 0);
     if !bag.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IPropertyBag2) -> u32>(
-            (*(*bag).lpVtbl).Release,
-        )(bag);
+        ((*(*bag).lpVtbl).Release)(bag);
     }
     if !frame0.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmapFrameEncode) -> u32>(
-            (*(*frame0).lpVtbl).Release,
-        )(frame0);
+        ((*(*frame0).lpVtbl).Release)(frame0);
     }
     if !encoder.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmapEncoder) -> u32>(
-            (*(*encoder).lpVtbl).Release,
-        )(encoder);
+        ((*(*encoder).lpVtbl).Release)(encoder);
     }
     return ok;
 }
@@ -269,12 +197,10 @@ unsafe fn image_stream(
         h as i32,
         alpha,
         options,
-        null_mut::<c_void>(),
+        None,
         null_mut::<c_void>(),
     ) {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream) -> u32>(
-            (*(*stream).lpVtbl).Release,
-        )(stream);
+        ((*(*stream).lpVtbl).Release)(stream);
         return null_mut::<IStream>();
     }
     return stream;
@@ -286,11 +212,11 @@ pub unsafe extern "C" fn save_image_rows(
     w: i32,
     h: i32,
     options: *mut Json,
-    read_rows: *mut c_void,
+    read_rows: Option<PixelRows>,
     source: *mut c_void,
     cancel: *mut i32,
 ) -> bool {
-    if read_rows.is_null() || w < 1 || h < 1 || w > 16384 || h > 16384 {
+    if read_rows.is_none() || w < 1 || h < 1 || w > 16384 || h > 16384 {
         return false;
     }
     if is(
@@ -364,13 +290,8 @@ pub unsafe extern "C" fn save_image_rows(
                 source,
             ) as i32)
                 != 0
-            && transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream, u32) -> i32>(
-                (*(*out).lpVtbl).Commit,
-            )(out, STGC_DEFAULT as u32)
-                >= 0);
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream) -> u32>(
-            (*(*out).lpVtbl).Release,
-        )(out);
+            && ((*(*out).lpVtbl).Commit)(out, STGC_DEFAULT as u32) >= 0);
+        ((*(*out).lpVtbl).Release)(out);
         ok = (ok as i32) != 0
             && (cancel.is_null() || load_shared(cancel) == 0)
             && MoveFileExW(temp, path, (1 | 8) as u32) != 0;
@@ -380,9 +301,7 @@ pub unsafe extern "C" fn save_image_rows(
     }
     free(temp as *mut c_void);
     if !factory.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICImagingFactory) -> u32>(
-            (*(*factory).lpVtbl).Release,
-        )(factory);
+        ((*(*factory).lpVtbl).Release)(factory);
     }
     if init >= 0 {
         CoUninitialize();
@@ -422,20 +341,8 @@ unsafe fn read_bitmap(
     };
     let mut ok: bool = (limit > 0
         && limit <= 4096
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut IWICBitmapDecoder,
-                u32,
-                *mut *mut IWICBitmapFrameDecode,
-            ) -> i32,
-        >((*(*decoder).lpVtbl).GetFrame)(decoder, 0u32, &raw mut frame0)
-            >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICBitmapFrameDecode, *mut u32, *mut u32) -> i32,
-        >((*(*frame0).lpVtbl).GetSize)(frame0, &raw mut w, &raw mut h)
-            >= 0
+        && ((*(*decoder).lpVtbl).GetFrame)(decoder, 0u32, &raw mut frame0) >= 0
+        && ((*(*frame0).lpVtbl).GetSize)(frame0, &raw mut w, &raw mut h) >= 0
         && w > 0u32
         && h > 0u32
         && w <= 32768u32
@@ -446,43 +353,14 @@ unsafe fn read_bitmap(
         let ratio: f64 = (limit as f64) / fmax(w as f64, h as f64);
         w = fmax(1.0f64, round((w as f64) * ratio)) as u32;
         h = fmax(1.0f64, round((h as f64) * ratio)) as u32;
-        ok = transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICImagingFactory, *mut *mut IWICBitmapScaler) -> i32,
-        >((*(*factory).lpVtbl).CreateBitmapScaler)(factory, &raw mut scale)
-            >= 0
-            && transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(
-                    *mut IWICBitmapScaler,
-                    *mut IWICBitmapSource,
-                    u32,
-                    u32,
-                    i32,
-                ) -> i32,
-            >((*(*scale).lpVtbl).Initialize)(
-                scale, src, w, h, WICBitmapInterpolationModeFant
-            ) >= 0;
+        ok = ((*(*factory).lpVtbl).CreateBitmapScaler)(factory, &raw mut scale) >= 0
+            && ((*(*scale).lpVtbl).Initialize)(scale, src, w, h, WICBitmapInterpolationModeFant)
+                >= 0;
         src = scale as *mut IWICBitmapSource;
     }
     if ok {
-        ok = transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICImagingFactory, *mut *mut IWICFormatConverter) -> i32,
-        >((*(*factory).lpVtbl).CreateFormatConverter)(factory, &raw mut converter)
-            >= 0
-            && transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(
-                    *mut IWICFormatConverter,
-                    *mut IWICBitmapSource,
-                    *mut _GUID,
-                    i32,
-                    *mut IWICPalette,
-                    f64,
-                    i32,
-                ) -> i32,
-            >((*(*converter).lpVtbl).Initialize)(
+        ok = ((*(*factory).lpVtbl).CreateFormatConverter)(factory, &raw mut converter) >= 0
+            && ((*(*converter).lpVtbl).Initialize)(
                 converter,
                 src,
                 &raw mut GUID_WICPixelFormat32bppBGRA,
@@ -496,10 +374,7 @@ unsafe fn read_bitmap(
         let stride: u32 = w * 4u32;
         let data: *mut u32 =
             (resize(null_mut::<c_void>(), (stride as usize) * (h as usize)) as *mut u32);
-        ok = (transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICFormatConverter, *mut WICRect, u32, u32, *mut u8) -> i32,
-        >((*(*converter).lpVtbl).CopyPixels)(
+        ok = (((*(*converter).lpVtbl).CopyPixels)(
             converter,
             null_mut::<WICRect>(),
             stride,
@@ -515,19 +390,13 @@ unsafe fn read_bitmap(
         }
     }
     if !converter.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICFormatConverter) -> u32>(
-            (*(*converter).lpVtbl).Release,
-        )(converter);
+        ((*(*converter).lpVtbl).Release)(converter);
     }
     if !scale.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmapScaler) -> u32>(
-            (*(*scale).lpVtbl).Release,
-        )(scale);
+        ((*(*scale).lpVtbl).Release)(scale);
     }
     if !frame0.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmapFrameDecode) -> u32>(
-            (*(*frame0).lpVtbl).Release,
-        )(frame0);
+        ((*(*frame0).lpVtbl).Release)(frame0);
     }
     return ok;
 }
@@ -580,14 +449,11 @@ unsafe fn embed_picture(picture: *mut Json, stream: *mut IStream, jpeg: bool) ->
     }
     let mut mem: *mut c_void = null_mut::<c_void>();
     let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
-    let mut ok: bool =
-        (transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream, *mut tagSTATSTG, u32) -> i32>(
-            (*(*stream).lpVtbl).Stat,
-        )(stream, &raw mut stat, STATFLAG_NONAME as u32)
-            >= 0
-            && stat.cbSize.QuadPart > 0u64
-            && stat.cbSize.QuadPart <= ((6 * 1024 * 1024) as u64)
-            && GetHGlobalFromStream(stream, &raw mut mem) >= 0);
+    let mut ok: bool = (((*(*stream).lpVtbl).Stat)(stream, &raw mut stat, STATFLAG_NONAME as u32)
+        >= 0
+        && stat.cbSize.QuadPart > 0u64
+        && stat.cbSize.QuadPart <= ((6 * 1024 * 1024) as u64)
+        && GetHGlobalFromStream(stream, &raw mut mem) >= 0);
     let data: *mut u8 = ((if (ok as i32) != 0 {
         GlobalLock(mem)
     } else {
@@ -599,9 +465,7 @@ unsafe fn embed_picture(picture: *mut Json, stream: *mut IStream, jpeg: bool) ->
     } else {
         ok = false;
     }
-    transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream) -> u32>(
-        (*(*stream).lpVtbl).Release,
-    )(stream);
+    ((*(*stream).lpVtbl).Release)(stream);
     return ok;
 }
 
@@ -634,9 +498,7 @@ pub unsafe extern "C" fn picture_jpeg(picture: *mut Json, pixels: *mut u8, w: i3
             != 0);
     drop(options);
     if !factory.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICImagingFactory) -> u32>(
-            (*(*factory).lpVtbl).Release,
-        )(factory);
+        ((*(*factory).lpVtbl).Release)(factory);
     }
     if init >= 0 {
         CoUninitialize();
@@ -682,17 +544,7 @@ pub unsafe extern "C" fn import_picture(
             &raw mut h,
         );
     } else if ok {
-        ok = (transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut IWICImagingFactory,
-                *mut u16,
-                *mut _GUID,
-                u32,
-                i32,
-                *mut *mut IWICBitmapDecoder,
-            ) -> i32,
-        >((*(*factory).lpVtbl).CreateDecoderFromFilename)(
+        ok = (((*(*factory).lpVtbl).CreateDecoderFromFilename)(
             factory,
             path,
             null_mut::<_GUID>(),
@@ -775,14 +627,10 @@ pub unsafe extern "C" fn import_picture(
     }
     free(pixels as *mut c_void);
     if !decoder.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmapDecoder) -> u32>(
-            (*(*decoder).lpVtbl).Release,
-        )(decoder);
+        ((*(*decoder).lpVtbl).Release)(decoder);
     }
     if !factory.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICImagingFactory) -> u32>(
-            (*(*factory).lpVtbl).Release,
-        )(factory);
+        ((*(*factory).lpVtbl).Release)(factory);
     }
     if init >= 0 {
         CoUninitialize();
@@ -851,25 +699,9 @@ pub unsafe extern "C" fn decode_picture(
             &raw mut IID_IWICImagingFactory,
             &raw mut factory as *mut *mut c_void,
         ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IWICImagingFactory, *mut *mut IWICStream) -> i32,
-        >((*(*factory).lpVtbl).CreateStream)(factory, &raw mut stream)
-            >= 0
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICStream, *mut u8, u32) -> i32>(
-            (*(*stream).lpVtbl).InitializeFromMemory,
-        )(stream, raw, bytes)
-            >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut IWICImagingFactory,
-                *mut IStream,
-                *mut _GUID,
-                i32,
-                *mut *mut IWICBitmapDecoder,
-            ) -> i32,
-        >((*(*factory).lpVtbl).CreateDecoderFromStream)(
+        && ((*(*factory).lpVtbl).CreateStream)(factory, &raw mut stream) >= 0
+        && ((*(*stream).lpVtbl).InitializeFromMemory)(stream, raw, bytes) >= 0
+        && ((*(*factory).lpVtbl).CreateDecoderFromStream)(
             factory,
             stream as *mut IStream,
             null_mut::<_GUID>(),
@@ -878,19 +710,13 @@ pub unsafe extern "C" fn decode_picture(
         ) >= 0
         && (read_bitmap(factory, decoder, limit, pixels, width, height) as i32) != 0);
     if !decoder.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICBitmapDecoder) -> u32>(
-            (*(*decoder).lpVtbl).Release,
-        )(decoder);
+        ((*(*decoder).lpVtbl).Release)(decoder);
     }
     if !stream.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICStream) -> u32>(
-            (*(*stream).lpVtbl).Release,
-        )(stream);
+        ((*(*stream).lpVtbl).Release)(stream);
     }
     if !factory.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICImagingFactory) -> u32>(
-            (*(*factory).lpVtbl).Release,
-        )(factory);
+        ((*(*factory).lpVtbl).Release)(factory);
     }
     if init >= 0 {
         CoUninitialize();
@@ -1493,11 +1319,12 @@ pub unsafe extern "C" fn material_pattern(m: *mut Json) -> *mut Json {
 
 #[no_mangle]
 pub extern "C" fn hash3(x: i32, y: i32, seed: u32) -> f64 {
-    let mut h: u32 = (((x as u32) * 668265261u32) ^ ((y as u32) * 374761393u32))
-        ^ ((seed + 1013904242u32) * 2654435761u32);
-    h = (h ^ (h >> 15)) * 2246822507u32;
-    h = (h ^ (h >> 13)) * 3266489909u32;
-    return ((h ^ (h >> 16)) as f64) / 4294967296.0f64;
+    let mut h = (x as u32).wrapping_mul(668265261)
+        ^ (y as u32).wrapping_mul(374761393)
+        ^ seed.wrapping_add(1013904242).wrapping_mul(2654435761);
+    h = (h ^ (h >> 15)).wrapping_mul(2246822507);
+    h = (h ^ (h >> 13)).wrapping_mul(3266489909);
+    f64::from(h ^ (h >> 16)) / 4294967296.0
 }
 
 fn wrap_index(i: i32, d: i32) -> i32 {
@@ -1531,14 +1358,16 @@ fn sample_cells(u: f64, t: f64, cols: i32, rows: i32, seed: u32, jitter: f64) ->
                         let c: i32 = wrap_index(j, rows);
                         let delta: V = v(
                             x - (i as f64) - 0.5f64 - (hash3(a, c, seed) - 0.5f64) * jitter,
-                            y - (j as f64) - 0.5f64 - (hash3(a, c, seed + 1u32) - 0.5f64) * jitter,
+                            y - (j as f64)
+                                - 0.5f64
+                                - (hash3(a, c, seed.wrapping_add(1)) - 0.5f64) * jitter,
                         );
                         let d: f64 = dot(delta, delta);
                         offset[k as usize] = delta;
                         if d < best {
                             best = d;
                             b = k;
-                            result.r = hash3(a, c, seed + 2u32);
+                            result.r = hash3(a, c, seed.wrapping_add(2));
                             result.point = delta;
                         }
                         k += 1;
@@ -1901,7 +1730,13 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
             while i < 4 {
                 if y > ((250 + i * 55) as f64)
                     - sin(x / ((70 + i * 25) as f64) + (i as f64) * 1.7f64) * ((30 - i * 4) as f64)
-                    - noise(x / 512.0f64, 0.1f64, 32, 1, (*g).seed + (i as u32)) * 6.0f64
+                    - noise(
+                        x / 512.0f64,
+                        0.1f64,
+                        32,
+                        1,
+                        (*g).seed.wrapping_add(i as u32),
+                    ) * 6.0f64
                 {
                     c = hills[i as usize];
                 }
@@ -2183,6 +2018,12 @@ pub extern "C" fn card_uv(p: V3, normal: V3, a: V3, b: V3, c: V3) -> V {
 
 #[no_mangle]
 pub unsafe extern "C" fn texture_uv(map: *mut MaterialMap, p: V3, normal: V3) -> V {
+    // SAFETY: the caller passes a live map.
+    map_uv(&*map, p, normal)
+}
+
+/// Projects a model point onto the map's tiled texture plane.
+fn map_uv(map: &MaterialMap, p: V3, normal: V3) -> V {
     let mut pos: V = v(p.x, -p.z);
     if fabs(normal.y) < 0.9999f64 {
         let horizontal: V = unit(v(normal.z, -normal.x));
@@ -2194,77 +2035,110 @@ pub unsafe extern "C" fn texture_uv(map: *mut MaterialMap, p: V3, normal: V3) ->
         let up: V3 = normalized(normal3(normal, u));
         pos = v(dot3(u, p), dot3(up, p));
     }
-    pos = rotate(sub(pos, (*map).offset), -(*map).angle);
-    return v(pos.x / (*map).tile.x, (-pos.y) / (*map).tile.y);
+    pos = rotate(sub(pos, map.offset), -map.angle);
+    v(pos.x / map.tile.x, (-pos.y) / map.tile.y)
+}
+
+/// The texel grid of a map, row major. A map either has no buffer or one of
+/// exactly `width * height` items, which holds for every map this crate fills.
+struct Texels<'a, T> {
+    data: &'a [T],
+    w: i32,
+    h: i32,
+}
+
+impl<'a, T: Copy> Texels<'a, T> {
+    /// # Safety
+    /// `data` must be null, or point to `w * h` initialized items which stay
+    /// unchanged for `'a`.
+    unsafe fn from_raw(data: *const T, w: i32, h: i32) -> Option<Self> {
+        if data.is_null() || w < 1 || h < 1 {
+            return None;
+        }
+        let len = (w as usize) * (h as usize);
+        Some(Self {
+            data: std::slice::from_raw_parts(data, len),
+            w,
+            h,
+        })
+    }
+
+    /// The four texels around `uv` (wrapping at the edges) and the blend
+    /// weights between them. `uv` must be finite.
+    fn quad(&self, uv: V) -> ([T; 4], f64, f64) {
+        let (w, h) = (self.w, self.h);
+        let x: f64 = frac(uv.x) * (w as f64) - 0.5f64;
+        let y: f64 = frac(uv.y) * (h as f64) - 0.5f64;
+        let i: i32 = wrap_index(floor(x) as i32, w);
+        let j: i32 = wrap_index(floor(y) as i32, h);
+        let ii: i32 = (i + 1) % w;
+        let jj: i32 = (j + 1) % h;
+        let at = |col: i32, row: i32| self.data[(row * w + col) as usize];
+        (
+            [at(i, j), at(ii, j), at(i, jj), at(ii, jj)],
+            frac(x),
+            frac(y),
+        )
+    }
+
+    fn color(&self, uv: V) -> u32
+    where
+        T: Into<u32>,
+    {
+        let ([a, b, c, d], fx, fy) = self.quad(uv);
+        mix_rgba(
+            mix_rgba(a.into(), b.into(), fx),
+            mix_rgba(c.into(), d.into(), fx),
+            fy,
+        )
+    }
+
+    fn height(&self, uv: V) -> f64
+    where
+        T: Into<f64>,
+    {
+        let ([a, b, c, d], fx, fy) = self.quad(uv);
+        interpolate(
+            interpolate(a.into(), b.into(), fx),
+            interpolate(c.into(), d.into(), fx),
+            fy,
+        ) / 255.0f64
+    }
+}
+
+fn luma(c: u32) -> f64 {
+    (0.299f64 * (((c >> 16) & 255u32) as f64)
+        + 0.587f64 * (((c >> 8) & 255u32) as f64)
+        + 0.114f64 * ((c & 255u32) as f64))
+        / 255.0f64
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn texture_color(map: *mut MaterialMap, uv: V) -> u32 {
-    if ((*map).pixels.is_null()
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, uv.x as f64) <= 0)
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, uv.y as f64) <= 0))
-    {
-        return (*map).color | 4278190080u32;
+    // SAFETY: the caller passes a live map whose buffers match its size.
+    let map: &MaterialMap = &*map;
+    match Texels::from_raw(map.pixels, map.width, map.height) {
+        Some(texels) if uv.x.is_finite() && uv.y.is_finite() => texels.color(uv),
+        _ => map.color | 4278190080u32,
     }
-    let w: i32 = (*map).width;
-    let h: i32 = (*map).height;
-    let x: f64 = frac(uv.x) * (w as f64) - 0.5f64;
-    let y: f64 = frac(uv.y) * (h as f64) - 0.5f64;
-    let i: i32 = wrap_index(floor(x) as i32, w);
-    let j: i32 = wrap_index(floor(y) as i32, h);
-    let ii: i32 = (i + 1) % w;
-    let jj: i32 = (j + 1) % h;
-    let buf: *mut u32 = (*map).pixels;
-    return mix_rgba(
-        mix_rgba(
-            *buf.offset((j * w + i) as isize),
-            *buf.offset((j * w + ii) as isize),
-            frac(x),
-        ),
-        mix_rgba(
-            *buf.offset((jj * w + i) as isize),
-            *buf.offset((jj * w + ii) as isize),
-            frac(x),
-        ),
-        frac(y),
-    );
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn texture_height(m: *mut MaterialMap, uv: V) -> f64 {
-    if (*m).relief.is_null() {
-        let c: u32 = texture_color(m, uv);
-        return (0.299f64 * (((c >> 16) & 255u32) as f64)
-            + 0.587f64 * (((c >> 8) & 255u32) as f64)
-            + 0.114f64 * ((c & 255u32) as f64))
-            / 255.0f64;
+    // SAFETY: the caller passes a live map whose buffers match its size.
+    let map: &MaterialMap = &*m;
+    if map.relief.is_null() {
+        return luma(texture_color(m, uv));
     }
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, uv.x as f64) <= 0)
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, uv.y as f64) <= 0))
-    {
+    if !uv.x.is_finite() || !uv.y.is_finite() {
         return 0.5f64;
     }
-    let x: f64 = frac(uv.x) * ((*m).width as f64) - 0.5f64;
-    let y: f64 = frac(uv.y) * ((*m).height as f64) - 0.5f64;
-    let i: i32 = wrap_index(floor(x) as i32, (*m).width);
-    let j: i32 = wrap_index(floor(y) as i32, (*m).height);
-    let ii: i32 = (i + 1) % (*m).width;
-    let jj: i32 = (j + 1) % (*m).height;
-    let a: *mut u8 = (*m).relief.offset((j * (*m).width) as isize);
-    let b: *mut u8 = (*m).relief.offset((jj * (*m).width) as isize);
-    return interpolate(
-        interpolate(
-            *a.offset(i as isize) as f64,
-            *a.offset(ii as isize) as f64,
-            frac(x),
-        ),
-        interpolate(
-            *b.offset(i as isize) as f64,
-            *b.offset(ii as isize) as f64,
-            frac(x),
-        ),
-        frac(y),
-    ) / 255.0f64;
+    match Texels::from_raw(map.relief, map.width, map.height) {
+        Some(texels) => texels.height(uv),
+        // The original read through the buffer regardless of its size; an
+        // empty grid has no texel, so give the neutral height instead.
+        None => 0.5f64,
+    }
 }
 
 #[no_mangle]
@@ -3534,12 +3408,7 @@ pub unsafe extern "C" fn encode_pixels(
         if !stream.is_null() {
             let mut memory: *mut c_void = null_mut::<c_void>();
             let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
-            if (transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut IStream, *mut tagSTATSTG, u32) -> i32,
-            >((*(*stream).lpVtbl).Stat)(
-                stream, &raw mut stat, STATFLAG_NONAME as u32
-            ) >= 0
+            if (((*(*stream).lpVtbl).Stat)(stream, &raw mut stat, STATFLAG_NONAME as u32) >= 0
                 && GetHGlobalFromStream(stream, &raw mut memory) >= 0)
             {
                 let data: *mut u8 = GlobalLock(memory) as *mut u8;
@@ -3549,13 +3418,9 @@ pub unsafe extern "C" fn encode_pixels(
                     GlobalUnlock(memory);
                 }
             }
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut IStream) -> u32>(
-                (*(*stream).lpVtbl).Release,
-            )(stream);
+            ((*(*stream).lpVtbl).Release)(stream);
         }
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IWICImagingFactory) -> u32>(
-            (*(*factory).lpVtbl).Release,
-        )(factory);
+        ((*(*factory).lpVtbl).Release)(factory);
     }
     if init >= 0 {
         CoUninitialize();
@@ -4042,4 +3907,61 @@ pub unsafe extern "C" fn backdrop_image(s: *mut Sky, asset: *mut Json) {
     (*s).w = (*b).w;
     (*s).h = (*b).h;
     (*s).hdr = hdr;
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn texels_blend_and_wrap() {
+        let pixels: [u32; 4] = [0xff000000, 0xffffffff, 0xffffffff, 0xff000000];
+        let relief: [u8; 4] = [0, 255, 255, 0];
+        let colors = Texels {
+            data: &pixels[..],
+            w: 2,
+            h: 2,
+        };
+        let heights = Texels {
+            data: &relief[..],
+            w: 2,
+            h: 2,
+        };
+        // Texel centers return the texel itself.
+        assert_eq!(colors.color(v(0.25, 0.25)), 0xff000000);
+        assert_eq!(colors.color(v(0.75, 0.25)), 0xffffffff);
+        assert_eq!(heights.height(v(0.25, 0.75)), 1.0);
+        // Coordinates wrap, including negative ones.
+        assert_eq!(colors.color(v(-0.75, 1.25)), colors.color(v(0.25, 0.25)));
+        // Between centers the result is the bilinear mix.
+        assert_eq!(heights.height(v(0.5, 0.25)), 0.5);
+    }
+
+    #[test]
+    fn maps_without_texels_use_their_flat_color() {
+        let mut map = MaterialMap {
+            color: 0x123456,
+            ..Default::default()
+        };
+        // SAFETY: the map is live and has no buffers.
+        unsafe {
+            assert_eq!(texture_color(&mut map, v(0.3, 0.3)), 0xff123456);
+            assert!((texture_height(&mut map, v(0.3, 0.3)) - luma(0x123456)).abs() < 1e-12);
+        }
+        let mut pixels = [0xff808080u32; 4];
+        let mut relief = [64u8; 4];
+        map.pixels = pixels.as_mut_ptr();
+        map.relief = relief.as_mut_ptr();
+        map.width = 2;
+        map.height = 2;
+        // SAFETY: both buffers hold `width * height` texels and outlive the calls.
+        unsafe {
+            assert_eq!(texture_color(&mut map, v(0.4, 0.9)), 0xff808080);
+            assert_eq!(texture_color(&mut map, v(f64::NAN, 0.0)), 0xff123456);
+            assert_eq!(texture_height(&mut map, v(0.4, 0.9)), 64.0 / 255.0);
+            assert_eq!(texture_height(&mut map, v(0.0, f64::INFINITY)), 0.5);
+        }
+        assert!(unsafe { Texels::<u8>::from_raw(null_mut(), 2, 2) }.is_none());
+        assert!(unsafe { Texels::from_raw(relief.as_ptr(), 0, 2) }.is_none());
+    }
 }

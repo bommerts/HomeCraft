@@ -200,7 +200,7 @@ unsafe fn output_layer(w: *mut DxfWriter) -> i32 {
     {
         let mut p: *mut i8 = &raw mut (*w).name as *mut i8;
         while (*p) != 0 {
-            key = (key ^ (toupper((*p as u8) as i32) as u32)) * 16777619u32;
+            key = (key ^ (toupper((*p as u8) as i32) as u32)).wrapping_mul(16777619);
             p = p.add(1);
         }
     }
@@ -1752,7 +1752,7 @@ pub unsafe extern "C" fn export_drawing(command: i32) -> bool {
         &raw mut (*s).version as *mut i8,
     );
     ui.context = &raw mut context as *mut c_void;
-    ui.on_edit = drawing_fields as *mut c_void;
+    ui.on_edit = Some(drawing_fields);
     let mut ok: bool = true;
     if inspect_settings(&raw mut ui) {
         dwg = is(

@@ -22,7 +22,6 @@ const PLAN_BYTES: u64 = 32 * MB;
 const RECOVERY_FILES: usize = 30;
 const RECOVERY_BYTES: u64 = 256 * MB;
 const LIST_LIMIT: usize = 4096;
-const PATH_UNITS: usize = 32_768;
 // Archive and recovery paths cross the ABI in shorter buffers.
 const FOLDER_UNITS: usize = 1024;
 const AUTO_SAVE: &str = "_auto_save.house";
@@ -173,7 +172,7 @@ fn exclusive(path: &Wide) -> Option<OwnedHandle> {
 
 fn full_path(path: &[u16]) -> Option<Vec<u16>> {
     let path = Wide::new(path);
-    let mut full = vec![0; PATH_UNITS];
+    let mut full = vec![0; DRAWING_PATH_UNITS];
     let capacity = full.len() as u32;
     // SAFETY: the API receives the length of the output it may fill.
     let n = unsafe { GetFullPathNameW(path.as_ptr(), capacity, full.as_mut_ptr(), null_mut()) };
@@ -296,14 +295,14 @@ pub unsafe extern "C" fn dropped_drawing(files: *mut c_void, path: *mut u16) -> 
     };
     for i in 0..n {
         let len = DragQueryFileW(files, i, null_mut(), 0) as usize;
-        if len == 0 || len >= PATH_UNITS {
+        if len == 0 || len >= DRAWING_PATH_UNITS {
             continue;
         }
         let mut name = vec![0; len + 1];
         let copied = DragQueryFileW(files, i, name.as_mut_ptr(), name.len() as u32);
         let name = Wide::new(&name);
         if copied as usize == len && drawing_path(name.units()) {
-            return put_wide(path, PATH_UNITS, name.units());
+            return put_wide(path, DRAWING_PATH_UNITS, name.units());
         }
     }
     path.write(0);
@@ -323,7 +322,11 @@ pub unsafe extern "C" fn plan_argument(argc: i32, argv: *mut *mut u16, path: *mu
         .map(|&arg| wide_units(arg))
         .filter(|arg| drawing_path(arg) && arg.first() != Some(&45))
         .find_map(full_path);
-    put_wide(path, PATH_UNITS, full.as_deref().unwrap_or_default());
+    put_wide(
+        path,
+        DRAWING_PATH_UNITS,
+        full.as_deref().unwrap_or_default(),
+    );
     full.is_some()
 }
 
@@ -361,9 +364,9 @@ fn editor_window(h: *mut c_void) -> bool {
             return false;
         }
         let process = OwnedHandle::from_raw_handle(process);
-        let mut mine = vec![0u16; PATH_UNITS];
-        let mut other = vec![0u16; PATH_UNITS];
-        let capacity = PATH_UNITS as u32;
+        let mut mine = vec![0u16; DRAWING_PATH_UNITS];
+        let mut other = vec![0u16; DRAWING_PATH_UNITS];
+        let capacity = DRAWING_PATH_UNITS as u32;
         let mut len = capacity;
         let n = GetModuleFileNameW(null_mut(), mine.as_mut_ptr(), capacity);
         let handle = process.as_raw_handle();
@@ -383,7 +386,7 @@ fn editor_window(h: *mut c_void) -> bool {
 
 // Decode bytes because another process does not promise any alignment.
 fn request_text(bytes: &[u8]) -> Option<Vec<u16>> {
-    if bytes.len() % 2 != 0 || bytes.len() > PATH_UNITS * 2 {
+    if bytes.len() % 2 != 0 || bytes.len() > DRAWING_PATH_UNITS * 2 {
         return None;
     }
     let mut text: Vec<u16> = bytes
@@ -423,7 +426,7 @@ pub unsafe extern "C" fn request_drawing(
     let bytes = request.cbData as usize;
     if request.dwData != OPEN_DRAWING
         || request.lpData.is_null()
-        || bytes > PATH_UNITS * 2
+        || bytes > DRAWING_PATH_UNITS * 2
         || !editor_window(sender)
     {
         return false;
@@ -474,7 +477,7 @@ pub unsafe extern "C" fn forward_drawing(peer: *mut c_void, path: *mut u16) -> b
         return false;
     }
     let n = wide_units(path).len();
-    if n >= PATH_UNITS {
+    if n >= DRAWING_PATH_UNITS {
         return false;
     }
     let Some(sender) = MessageWindow::new() else {
@@ -1654,7 +1657,7 @@ mod tests {
         assert_eq!(request_text(&valid[..valid.len() - 1]), None);
         assert_eq!(request_text(&valid[..valid.len() - 2]), None);
         assert_eq!(request_text(&bytes(&w("C:\\a.house\0b\0"))), None);
-        assert_eq!(request_text(&vec![0; PATH_UNITS * 2 + 2]), None);
+        assert_eq!(request_text(&vec![0; DRAWING_PATH_UNITS * 2 + 2]), None);
 
         let mut queue = VecDeque::new();
         assert!(queue_drawing(&mut queue, &[]) && queue.is_empty());

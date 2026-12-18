@@ -1528,11 +1528,11 @@ pub unsafe extern "C" fn inspect_render(ui: *mut Inspector) -> bool {
         defaults: (*ui).defaults,
         last: copy((*ui).defaults),
     };
-    (*ui).on_edit = preview_render_edit as *mut c_void;
+    (*ui).on_edit = Some(preview_render_edit);
     (*ui).context = &raw mut edit as *mut c_void;
     let ok: bool = inspect_settings(ui);
     drop(edit.last);
-    (*ui).on_edit = null_mut::<c_void>();
+    (*ui).on_edit = None;
     (*ui).context = null_mut::<c_void>();
     drop(app.render_preview);
     app.render_preview = before;
@@ -2754,7 +2754,7 @@ unsafe fn slide_view() {
         app.instance,
         (209u16 as u64) as *mut u16,
         app.main,
-        slider_proc as *mut c_void,
+        slider_proc,
         &raw mut s as i64,
     );
     let patch: *mut Json = app.render_preview;
@@ -3075,7 +3075,7 @@ pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
             9
         }),
         context: &raw mut form as *mut c_void,
-        on_edit: picture_edit as *mut c_void,
+        on_edit: Some(picture_edit),
         ..Default::default()
     };
     while inspect_settings(&raw mut ui) {

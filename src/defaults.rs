@@ -1514,7 +1514,7 @@ pub unsafe extern "C" fn default_settings(first: *mut i8) {
         app.instance,
         (222u16 as u64) as *mut u16,
         app.main,
-        defaults_proc as *mut c_void,
+        defaults_proc,
         &raw mut d as i64,
     );
 }

@@ -1967,7 +1967,7 @@ pub extern "C" fn output_color(style: SheetStyle, c: u32, fill: bool) -> u32 {
 #[derive(Copy, Clone)]
 struct Output {
     pub style: SheetStyle,
-    pub writer: *mut c_void,
+    pub writer: Option<RecordWriter>,
     pub context: *mut c_void,
 }
 unsafe extern "C" fn restyle(
@@ -2008,7 +2008,7 @@ unsafe extern "C" fn restyle(
                 let pen: *mut tagLOGPEN =
                     (&raw mut (*((&raw mut data) as *mut tagEMRCREATEPEN)).lopn);
                 (*pen).lopnColor = output_color(style, (*pen).lopnColor, false);
-                if ((((style).fine as i32) != 0) && ((*out).writer).is_null()) {
+                if ((((style).fine as i32) != 0) && (*out).writer.is_none()) {
                     ((*pen).lopnWidth).x = 0;
                 }
                 break 'cases2;
@@ -2017,7 +2017,7 @@ unsafe extern "C" fn restyle(
                 let pen: *mut tagEXTLOGPEN32 =
                     (&raw mut (*((&raw mut data) as *mut tagEMREXTCREATEPEN)).elp);
                 (*pen).elpColor = output_color(style, (*pen).elpColor, false);
-                if ((((style).fine as i32) != 0) && ((*out).writer).is_null()) {
+                if ((((style).fine as i32) != 0) && (*out).writer.is_none()) {
                     (*pen).elpWidth = (1u32);
                 }
                 break 'cases2;
@@ -2053,17 +2053,8 @@ unsafe extern "C" fn restyle(
             _ => {}
         }
     }
-    if !((*out).writer).is_null() {
-        return transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut c_void,
-                *mut tagHANDLETABLE,
-                *mut tagENHMETARECORD,
-                i32,
-                i64,
-            ) -> i32,
-        >((*out).writer)(dc, objects, rec, count0, ((*out).context as i64));
+    if let Some(writer) = (*out).writer {
+        return writer(dc, objects, rec, count0, ((*out).context as i64));
     }
     return PlayEnhMetaFileRecord(dc, objects, rec, (count0 as u32));
 }
@@ -2074,12 +2065,12 @@ pub unsafe extern "C" fn output_records(
     emf: *mut c_void,
     area: *mut tagRECT,
     style: SheetStyle,
-    writer: *mut c_void,
+    writer: Option<RecordWriter>,
     context: *mut c_void,
 ) -> bool {
     if (((style).color == 0) && !(style).fine) {
-        return ((if !(writer).is_null() {
-            ((EnumEnhMetaFile(dc, emf, writer, context, area) != 0) as i32)
+        return ((if let Some(writer) = writer {
+            ((EnumEnhMetaFile(dc, emf, writer as *mut c_void, context, area) != 0) as i32)
         } else {
             ((PlayEnhMetaFile(dc, emf, area) != 0) as i32)
         }) != 0);
@@ -2141,14 +2132,7 @@ pub unsafe extern "C" fn draw_output(
         && (GetEnhMetaFileHeader(emf, (size_of::<tagENHMETAHEADER>() as u32), (&raw mut head))
             != 0))
         && ((head).nBytes <= ((128u32 * 1024u32) * 1024u32)))
-        && ((output_records(
-            dc,
-            emf,
-            (&raw mut area),
-            style,
-            null_mut::<c_void>(),
-            null_mut::<c_void>(),
-        ) as i32)
+        && ((output_records(dc, emf, (&raw mut area), style, None, null_mut::<c_void>()) as i32)
             != 0));
     if (saved != 0) {
         RestoreDC(dc, saved);
@@ -2551,8 +2535,8 @@ pub unsafe extern "C" fn print_pages(
     return native_print(
         owner,
         wide_ptr!("Open Architect Drawings"),
-        (drawing_pages as *mut c_void),
-        (drawing_page as *mut c_void),
+        drawing_pages,
+        drawing_page,
         ((&raw mut job) as *mut c_void),
     );
 }

@@ -164,80 +164,46 @@ pub unsafe extern "C" fn host(p: *mut Json, o: *mut Json) -> *mut Json {
     );
 }
 
-unsafe fn defaults(obj: *mut Json, key: *mut i8, x: f64) {
-    if get(obj, key).is_null() {
-        setnum(obj, key, x);
-    }
+fn valid_point(point: PlanRef<'_>) -> bool {
+    point.kind() == OBJECT
+        && [c"x", c"y"]
+            .iter()
+            .all(|key| point.number(key, f64::INFINITY).abs() < 1e7)
 }
 
-unsafe fn valid_point(j: *mut Json) -> bool {
-    return !j.is_null()
-        && (*j).kind == OBJECT
-        && fabs(number(j, c"x".as_ptr().cast_mut(), 100000000.0f64)) < 10000000.0f64
-        && fabs(number(j, c"y".as_ptr().cast_mut(), 100000000.0f64)) < 10000000.0f64;
+fn stack_levels(levels: &mut PlanEdit<'_>) {
+    let count = levels.view().count();
+    if count == 0 {
+        return;
+    }
+    let base = (0..count)
+        .find(|&i| !levels.view().at(i).is(c"kind", c"basement"))
+        .unwrap_or(count - 1);
+    let mut floor = levels.at(base);
+    if !floor.view().is(c"kind", c"floor") {
+        floor.set_text(c"kind", c"floor");
+    }
+    floor.set_number(c"elevation", 0.0);
+    for i in base + 1..count {
+        let prev = levels.view().at(i - 1);
+        let elevation = prev.num(c"elevation")
+            + prev.num(c"height")
+            + levels.view().at(i).num(c"floorThickness");
+        levels.at(i).set_number(c"elevation", elevation);
+    }
+    for i in (0..base).rev() {
+        let above = levels.view().at(i + 1);
+        let elevation = above.num(c"elevation")
+            - above.num(c"floorThickness")
+            - levels.view().at(i).num(c"height");
+        levels.at(i).set_number(c"elevation", elevation);
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn restack(p: *mut Json) {
-    let a: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let mut base: i32 = 0;
-    while (base + 1 < count(a)
-        && (is(
-            at(a, base),
-            c"kind".as_ptr().cast_mut(),
-            c"basement".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-    {
-        base += 1;
-    }
-    let floor: *mut Json = at(a, base);
-    if !is(
-        floor,
-        c"kind".as_ptr().cast_mut(),
-        c"floor".as_ptr().cast_mut(),
-    ) {
-        setstr(
-            floor,
-            c"kind".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        );
-    }
-    setnum(floor, c"elevation".as_ptr().cast_mut(), 0.0f64);
-    {
-        let mut i: i32 = base + 1;
-        while i < count(a) {
-            {
-                let prev: *mut Json = at(a, i - 1);
-                let l: *mut Json = at(a, i);
-                setnum(
-                    l,
-                    c"elevation".as_ptr().cast_mut(),
-                    num(prev, c"elevation".as_ptr().cast_mut())
-                        + num(prev, c"height".as_ptr().cast_mut())
-                        + num(l, c"floorThickness".as_ptr().cast_mut()),
-                );
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = base - 1;
-        while i >= 0 {
-            {
-                let above: *mut Json = at(a, i + 1);
-                let l: *mut Json = at(a, i);
-                setnum(
-                    l,
-                    c"elevation".as_ptr().cast_mut(),
-                    num(above, c"elevation".as_ptr().cast_mut())
-                        - num(above, c"floorThickness".as_ptr().cast_mut())
-                        - num(l, c"height".as_ptr().cast_mut()),
-                );
-            }
-            i -= 1;
-        }
-    }
+    // SAFETY: the editor grants exclusive access to this plan for the call.
+    stack_levels(&mut unsafe { PlanEdit::from_raw(p) }.field(c"levels"));
 }
 
 #[no_mangle]
@@ -265,95 +231,62 @@ pub unsafe extern "C" fn create(p: *mut Json, collection: *mut i8, level: *mut i
     return obj;
 }
 
-unsafe fn fill(obj: *mut Json, key: *mut i8, kind: i32) {
-    if get(obj, key).is_null() {
-        put(obj, key, node(kind));
-    }
-}
-
-unsafe fn normalize_schedules(p: *mut Json) {
-    let a: *mut Json = get(p, c"planSchedules".as_ptr().cast_mut());
-    if !a.is_null() && (*a).kind != ARRAY {
-        unset(p, c"planSchedules".as_ptr().cast_mut());
+fn normalize_schedules(plan: &mut PlanEdit<'_>) {
+    let rows = plan.view().field(c"planSchedules");
+    if rows.is_null() {
         return;
     }
-    {
-        let mut i: i32 = count(a) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let r: *mut Json = at(a, i);
-                if (*id(r)) == 0
-                    || (*text(r, c"scheduleId".as_ptr().cast_mut())) == 0
-                    || !valid_point(get(r, c"at".as_ptr().cast_mut()))
-                    || find_id(
-                        get(p, c"levels".as_ptr().cast_mut()),
-                        text(r, c"levelId".as_ptr().cast_mut()),
-                    )
-                    .is_null()
-                {
-                    remove_at(a, i);
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                if num(r, c"size".as_ptr().cast_mut()) <= 0.0f64 {
-                    setnum(r, c"size".as_ptr().cast_mut(), 6.0f64);
-                }
-            }
-            i -= 1;
+    if rows.kind() != ARRAY {
+        plan.unset(c"planSchedules");
+        return;
+    }
+    let (mut rows, levels) = plan.field_with(c"planSchedules", c"levels");
+    for i in (0..rows.view().count()).rev() {
+        let row = rows.view().at(i);
+        if row.id().is_empty()
+            || row.text(c"scheduleId").is_empty()
+            || !valid_point(row.field(c"at"))
+            || levels.find_id(row.text(c"levelId")).is_null()
+        {
+            rows.remove(i);
+        } else if row.num(c"size") <= 0.0 {
+            rows.at(i).set_number(c"size", 6.0);
         }
     }
 }
 
-/* Keep the editable per-floor label independent of any particular room.
-The position itself follows the footprint and need not be saved. */
+// These labels follow the footprint of a floor, independently of room names.
+fn normalize_living_labels(plan: &mut PlanEdit<'_>) {
+    if plan.view().field(c"livingAreaLabels").kind() != OBJECT {
+        plan.replace_object(c"livingAreaLabels");
+    }
+    let (mut labels, levels) = plan.field_with(c"livingAreaLabels", c"levels");
+    for i in (0..labels.view().count()).rev() {
+        let label = labels.view().at(i);
+        if label.kind() != OBJECT || label.key().is_none_or(|id| levels.find_id(id).is_null()) {
+            labels.remove(i);
+        }
+    }
+    for level in levels.children() {
+        labels.default_object(level.id());
+    }
+}
 
-unsafe fn normalize_living_labels(p: *mut Json) {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if get(p, c"livingAreaLabels".as_ptr().cast_mut()).is_null()
-        || (*get(p, c"livingAreaLabels".as_ptr().cast_mut())).kind != OBJECT
-    {
-        put(p, c"livingAreaLabels".as_ptr().cast_mut(), node(OBJECT));
-    }
-    let labels: *mut Json = get(p, c"livingAreaLabels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(labels) - 1;
-        while i >= 0 {
-            if (*at(labels, i)).kind != OBJECT || find_id(levels, (*at(labels, i)).key).is_null() {
-                remove_at(labels, i);
-            }
-            i -= 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            fill(labels, id(at(levels, i)), OBJECT);
-            i += 1;
-        }
-    }
+fn covers_opening(line: PlanRef<'_>, opening: &CStr) -> bool {
+    !opening.is_empty()
+        && (line.is(c"openingId", opening)
+            || line
+                .field(c"otherOpeningIds")
+                .children()
+                .any(|link| link.as_text() == opening))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn gable_covers(line: *mut Json, opening: *mut i8) -> bool {
-    if opening.is_null() || (*opening) == 0 {
+    if opening.is_null() {
         return false;
     }
-    if is(line, c"openingId".as_ptr().cast_mut(), opening) {
-        return true;
-    }
-    let links: *mut Json = get(line, c"otherOpeningIds".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 0;
-        while k < count(links) {
-            if strcmp(str(at(links, k)), opening) == 0 {
-                return true;
-            }
-            k += 1;
-        }
-    }
-    return false;
+    covers_opening(PlanRef::from_raw(line), CStr::from_ptr(opening))
 }
 
 // An opening can belong to a shared gable. Promote a surviving member when
@@ -452,303 +385,225 @@ unsafe fn prune_roof_links(p: *mut Json) {
     }
 }
 
-unsafe fn migrate(p: *mut Json) -> bool {
-    if (num(p, c"version".as_ptr().cast_mut()) != 1.0f64
-        && num(p, c"version".as_ptr().cast_mut()) != 2.0f64)
-        || get(p, c"walls".as_ptr().cast_mut()).is_null()
-    {
+fn prepare_settings(plan: &mut PlanEdit<'_>, auto_roof: bool) -> bool {
+    for name in COLLECTIONS {
+        plan.default_array(name);
+        let list = plan.view().field(name);
+        if list.kind() != ARRAY || list.children().any(|item| item.kind() != OBJECT) {
+            return false;
+        }
+    }
+    for key in [c"settings", c"materials", c"layers3d"] {
+        plan.default_object(key);
+    }
+    let mut s = plan.field(c"settings");
+    if s.view().kind() != OBJECT {
         return false;
     }
-    let old: bool = num(p, c"version".as_ptr().cast_mut()) == 1.0f64;
-    let had_roof: bool =
-        (get(p, c"roofPlanes".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
-    normalize_schedules(p);
-    setnum(p, c"version".as_ptr().cast_mut(), 2.0f64);
-    if (*text(p, c"ifcProjectId".as_ptr().cast_mut())) == 0 {
+    if s.view().field(c"autoRoof").is_null() {
+        s.set_flag(c"autoRoof", auto_roof);
+    }
+    for (key, value) in [
+        (c"roofPitch", 6.0),
+        (c"roofThickness", 8.75),
+        (c"eaveOverhang", 18.0),
+        (c"gableOverhang", 12.0),
+        (c"rafterDepth", 7.25),
+        (c"fasciaHeight", 7.25),
+    ] {
+        s.default_number(key, value);
+    }
+    for (key, value) in [
+        (c"roofFraming", c"rafters"),
+        (c"roofMaterial", c"roof-shingle-charcoal"),
+        (c"soffit", c"boxed"),
+    ] {
+        if s.view().field(key).is_null() {
+            s.set_text(key, value);
+        }
+    }
+    if s.view().field(c"gutters").is_null() {
+        s.set_flag(c"gutters", true);
+    }
+    for (key, value) in [
+        (c"exteriorWallThickness", 6.0),
+        (c"interiorWallThickness", 4.5),
+        (c"ceilingHeight", 96.0),
+        (c"floorThickness", 12.0),
+    ] {
+        s.default_number(key, value);
+    }
+    let mut labels = s.field(c"roomLabels");
+    if !labels.view().is_null() {
+        if labels.view().num(c"rev") < 2.0 {
+            labels.unset(c"unspecified");
+        }
+        labels.set_number(c"rev", 2.0);
+    }
+    s.default_number(c"northAngle", 0.0);
+    s.default_number(c"latitude", 39.1);
+    s.default_number(c"longitude", -94.6);
+    s.default_object(c"door");
+    s.default_object(c"window");
+    true
+}
+
+fn prepare_floors(plan: &mut PlanEdit<'_>) -> bool {
+    let mut s = plan.field(c"settings");
+    let mut door = s.field(c"door");
+    door.default_number(c"width", 36.0);
+    door.default_number(c"height", 80.0);
+    let mut window = s.field(c"window");
+    window.default_number(c"width", 36.0);
+    window.default_number(c"height", 48.0);
+    window.default_number(c"sill", 32.0);
+    let ceiling = s.view().num(c"ceilingHeight");
+    let thickness = s.view().num(c"floorThickness");
+    let mut levels = plan.field(c"levels");
+    if levels.view().count() == 0 {
+        levels.append_object();
+    }
+    if !(1..=256).contains(&levels.view().count()) {
+        return false;
+    }
+    for i in 0..levels.view().count() {
+        if levels.view().at(i).id().is_empty() {
+            levels.at(i).set_text(c"id", &c_text(format!("L{}", i + 1)));
+        }
+        let id = levels.view().at(i).id();
+        if levels
+            .view()
+            .children()
+            .take(i as usize)
+            .any(|prev| prev.id() == id)
+        {
+            return false;
+        }
+        let mut floor = levels.at(i);
+        if floor.view().text(c"name").is_empty() {
+            floor.set_text(c"name", &c_text(format!("Floor {}", i + 1)));
+        }
+        floor.default_number(c"height", ceiling);
+        floor.default_number(c"floorThickness", thickness);
+        if !floor.view().is(c"kind", c"basement") {
+            floor.set_text(c"kind", c"floor");
+        }
+        let height = floor.view().num(c"height");
+        if height <= 0.0
+            || height > 100000.0
+            || floor.view().num(c"floorThickness").abs() > 100000.0
+        {
+            return false;
+        }
+    }
+    stack_levels(&mut levels);
+    true
+}
+
+fn prepare_entities(plan: &mut PlanEdit<'_>) -> bool {
+    let levels = plan.view().field(c"levels");
+    let first = levels
+        .children()
+        .find(|l| l.is(c"kind", c"floor"))
+        .unwrap_or(levels.at(0))
+        .id()
+        .to_owned();
+    let (mut walls, settings) = plan.field_with(c"walls", c"settings");
+    for i in 0..walls.view().count() {
+        let mut wall = walls.at(i);
+        if !valid_point(wall.view().field(c"a"))
+            || !valid_point(wall.view().field(c"b"))
+            || wall.view().id().is_empty()
+        {
+            return false;
+        }
+        wall.default_number(c"height", settings.num(c"ceilingHeight"));
+        wall.default_number(c"thickness", settings.num(c"exteriorWallThickness"));
+        if !(0.0..=100000.0).contains(&wall.view().num(c"height"))
+            || wall.view().num(c"thickness").abs() > 100000.0
+        {
+            return false;
+        }
+    }
+    for name in [c"walls", c"roomTags", c"objects"] {
+        let mut list = plan.field(name);
+        for i in 0..list.view().count() {
+            let mut item = list.at(i);
+            if item.view().text(c"levelId").is_empty() {
+                item.set_text(c"levelId", &first);
+            }
+        }
+    }
+    let mut openings = plan.field(c"openings");
+    for i in 0..openings.view().count() {
+        let mut opening = openings.at(i);
+        opening.default_number(c"sill", 0.0);
+        opening.default_number(c"width", 36.0);
+        opening.default_number(c"height", 80.0);
+        if opening.view().text(c"kind").is_empty() {
+            opening.set_text(c"kind", c"door");
+        }
+    }
+    let active = plan.view().text(c"activeLayerSet").to_owned();
+    let mut sets = plan.field(c"layerSets");
+    if sets.view().count() == 0 {
+        let mut set = sets.append_object();
+        set.set_text(c"id", c"working");
+        set.set_text(c"name", c"Working Plan");
+    }
+    if sets.view().find_id(&active).is_null() {
+        let id = sets.view().at(0).id().to_owned();
+        plan.set_text(c"activeLayerSet", &id);
+    }
+    let mut sets = plan.field(c"layerSets");
+    for i in 0..sets.view().count() {
+        sets.at(i).default_object(c"overrides");
+    }
+    let mut planes = plan.field(c"roofPlanes");
+    for i in 0..planes.view().count() {
+        let mut plane = planes.at(i);
+        if !valid_point(plane.view().field(c"baseB")) && valid_point(plane.view().field(c"baseA")) {
+            let point = sub(
+                plane.view().point(c"baseA"),
+                perp(plane.view().point(c"up")),
+            );
+            if plane.view().field(c"baseB").kind() != OBJECT {
+                plane.replace_object(c"baseB");
+            }
+            let mut base = plane.field(c"baseB");
+            base.set_number(c"x", point.x);
+            base.set_number(c"y", point.y);
+        }
+        plane.default_number(c"thickness", 9.0);
+        if plane.view().text(c"levelId").is_empty() {
+            plane.set_text(c"levelId", &first);
+        }
+    }
+    true
+}
+
+unsafe fn migrate(p: *mut Json) -> bool {
+    let mut plan = PlanEdit::from_raw(p);
+    let version = plan.view().num(c"version");
+    if !matches!(version, 1.0 | 2.0) || plan.view().field(c"walls").is_null() {
+        return false;
+    }
+    let old = version == 1.0;
+    let auto_roof = !old && plan.view().field(c"roofPlanes").is_null();
+    normalize_schedules(&mut plan);
+    plan.set_number(c"version", 2.0);
+    if plan.view().text(c"ifcProjectId").is_empty() {
         assign_project_id(p);
     }
-    {
-        let mut i: i32 = 0;
-        while (i < (COLLECTIONS.len() as i32)) {
-            {
-                fill(p, COLLECTIONS[i as usize].as_ptr().cast_mut(), ARRAY);
-                let a: *mut Json = get(p, COLLECTIONS[i as usize].as_ptr().cast_mut());
-                if (*a).kind != ARRAY {
-                    return false;
-                }
-                {
-                    let mut k: i32 = 0;
-                    while k < count(a) {
-                        if (*at(a, k)).kind != OBJECT {
-                            return false;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    fill(p, c"settings".as_ptr().cast_mut(), OBJECT);
-    fill(p, c"materials".as_ptr().cast_mut(), OBJECT);
-    fill(p, c"layers3d".as_ptr().cast_mut(), OBJECT);
-    let s: *mut Json = settings(p);
-    if (*s).kind != OBJECT {
+    if !prepare_settings(&mut PlanEdit::from_raw(p), auto_roof) {
         return false;
     }
-    if get(s, c"autoRoof".as_ptr().cast_mut()).is_null() {
-        setbool(s, c"autoRoof".as_ptr().cast_mut(), !old && !had_roof);
-    }
-    defaults(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64);
-    defaults(s, c"roofThickness".as_ptr().cast_mut(), 8.75f64);
-    defaults(s, c"eaveOverhang".as_ptr().cast_mut(), 18.0f64);
-    defaults(s, c"gableOverhang".as_ptr().cast_mut(), 12.0f64);
-    defaults(s, c"rafterDepth".as_ptr().cast_mut(), 7.25f64);
-    defaults(s, c"fasciaHeight".as_ptr().cast_mut(), 7.25f64);
-    if get(s, c"roofFraming".as_ptr().cast_mut()).is_null() {
-        setstr(
-            s,
-            c"roofFraming".as_ptr().cast_mut(),
-            c"rafters".as_ptr().cast_mut(),
-        );
-    }
-    if get(s, c"roofMaterial".as_ptr().cast_mut()).is_null() {
-        setstr(
-            s,
-            c"roofMaterial".as_ptr().cast_mut(),
-            c"roof-shingle-charcoal".as_ptr().cast_mut(),
-        );
-    }
-    if get(s, c"soffit".as_ptr().cast_mut()).is_null() {
-        setstr(
-            s,
-            c"soffit".as_ptr().cast_mut(),
-            c"boxed".as_ptr().cast_mut(),
-        );
-    }
-    if get(s, c"gutters".as_ptr().cast_mut()).is_null() {
-        setbool(s, c"gutters".as_ptr().cast_mut(), true);
-    }
-    defaults(s, c"exteriorWallThickness".as_ptr().cast_mut(), 6.0f64);
-    defaults(s, c"interiorWallThickness".as_ptr().cast_mut(), 4.5f64);
-    defaults(s, c"ceilingHeight".as_ptr().cast_mut(), 96.0f64);
-    defaults(s, c"floorThickness".as_ptr().cast_mut(), 12.0f64);
-    if !get(s, c"roomLabels".as_ptr().cast_mut()).is_null() {
-        let labels: *mut Json = get(s, c"roomLabels".as_ptr().cast_mut());
-        if num(labels, c"rev".as_ptr().cast_mut()) < 2.0f64 {
-            unset(labels, c"unspecified".as_ptr().cast_mut());
-        }
-        setnum(labels, c"rev".as_ptr().cast_mut(), 2.0f64);
-    }
-    defaults(s, c"northAngle".as_ptr().cast_mut(), 0.0f64);
-    defaults(s, c"latitude".as_ptr().cast_mut(), 39.1f64);
-    defaults(s, c"longitude".as_ptr().cast_mut(), -94.6f64);
-    fill(s, c"door".as_ptr().cast_mut(), OBJECT);
-    fill(s, c"window".as_ptr().cast_mut(), OBJECT);
     normalize_plan_units(p);
-    defaults(
-        get(s, c"door".as_ptr().cast_mut()),
-        c"width".as_ptr().cast_mut(),
-        36.0f64,
-    );
-    defaults(
-        get(s, c"door".as_ptr().cast_mut()),
-        c"height".as_ptr().cast_mut(),
-        80.0f64,
-    );
-    defaults(
-        get(s, c"window".as_ptr().cast_mut()),
-        c"width".as_ptr().cast_mut(),
-        36.0f64,
-    );
-    defaults(
-        get(s, c"window".as_ptr().cast_mut()),
-        c"height".as_ptr().cast_mut(),
-        48.0f64,
-    );
-    defaults(
-        get(s, c"window".as_ptr().cast_mut()),
-        c"sill".as_ptr().cast_mut(),
-        32.0f64,
-    );
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if count(levels) == 0 {
-        push(levels, node(OBJECT));
-    }
-    if count(levels) > 256 {
+    let mut plan = PlanEdit::from_raw(p);
+    if !prepare_floors(&mut plan) || !prepare_entities(&mut plan) {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                if (*id(l)) == 0 {
-                    let name = c_text(format!("L{}", i + 1));
-                    setstr(l, c"id".as_ptr().cast_mut(), name.as_ptr().cast_mut());
-                }
-                if find_id(levels, id(l)) != l {
-                    return false;
-                }
-                if (*text(l, c"name".as_ptr().cast_mut())) == 0 {
-                    let name = c_text(format!("Floor {}", i + 1));
-                    setstr(l, c"name".as_ptr().cast_mut(), name.as_ptr().cast_mut());
-                }
-                defaults(
-                    l,
-                    c"height".as_ptr().cast_mut(),
-                    num(s, c"ceilingHeight".as_ptr().cast_mut()),
-                );
-                defaults(
-                    l,
-                    c"floorThickness".as_ptr().cast_mut(),
-                    num(s, c"floorThickness".as_ptr().cast_mut()),
-                );
-                if !is(
-                    l,
-                    c"kind".as_ptr().cast_mut(),
-                    c"basement".as_ptr().cast_mut(),
-                ) {
-                    setstr(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut());
-                }
-                if num(l, c"height".as_ptr().cast_mut()) <= 0.0f64
-                    || num(l, c"height".as_ptr().cast_mut()) > 100000.0f64
-                    || fabs(num(l, c"floorThickness".as_ptr().cast_mut())) > 100000.0f64
-                {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    restack(p);
-    let mut first: *mut i8 = id(at(levels, 0));
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(levels) {
-            if is(
-                at(levels, i),
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ) {
-                first = id(at(levels, i));
-                break 'cycle4;
-            }
-            i += 1;
-        }
-    }
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !valid_point(get(w, c"a".as_ptr().cast_mut()))
-                    || !valid_point(get(w, c"b".as_ptr().cast_mut()))
-                    || (*id(w)) == 0
-                {
-                    return false;
-                }
-                defaults(
-                    w,
-                    c"height".as_ptr().cast_mut(),
-                    num(s, c"ceilingHeight".as_ptr().cast_mut()),
-                );
-                defaults(
-                    w,
-                    c"thickness".as_ptr().cast_mut(),
-                    num(s, c"exteriorWallThickness".as_ptr().cast_mut()),
-                );
-                if num(w, c"height".as_ptr().cast_mut()) < 0.0f64
-                    || num(w, c"height".as_ptr().cast_mut()) > 100000.0f64
-                    || fabs(num(w, c"thickness".as_ptr().cast_mut())) > 100000.0f64
-                {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 1;
-        while i <= 4 {
-            if i != 2 {
-                let a: *mut Json = get(p, COLLECTIONS[i as usize].as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(a) {
-                        if (*text(at(a, j), c"levelId".as_ptr().cast_mut())) == 0 {
-                            setstr(at(a, j), c"levelId".as_ptr().cast_mut(), first);
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                defaults(o, c"sill".as_ptr().cast_mut(), 0.0f64);
-                defaults(o, c"width".as_ptr().cast_mut(), 36.0f64);
-                defaults(o, c"height".as_ptr().cast_mut(), 80.0f64);
-                if (*text(o, c"kind".as_ptr().cast_mut())) == 0 {
-                    setstr(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut());
-                }
-            }
-            i += 1;
-        }
-    }
-    let sets: *mut Json = get(p, c"layerSets".as_ptr().cast_mut());
-    if count(sets) == 0 {
-        let l: *mut Json = push(sets, node(OBJECT));
-        setstr(l, c"id".as_ptr().cast_mut(), c"working".as_ptr().cast_mut());
-        setstr(
-            l,
-            c"name".as_ptr().cast_mut(),
-            c"Working Plan".as_ptr().cast_mut(),
-        );
-    }
-    if find_id(sets, text(p, c"activeLayerSet".as_ptr().cast_mut())).is_null() {
-        setstr(p, c"activeLayerSet".as_ptr().cast_mut(), id(at(sets, 0)));
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(sets) {
-            fill(at(sets, i), c"overrides".as_ptr().cast_mut(), OBJECT);
-            i += 1;
-        }
-    }
-    let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(planes) {
-            {
-                let r: *mut Json = at(planes, i);
-                if !valid_point(get(r, c"baseB".as_ptr().cast_mut()))
-                    && (valid_point(get(r, c"baseA".as_ptr().cast_mut())) as i32) != 0
-                {
-                    setpt(
-                        r,
-                        c"baseB".as_ptr().cast_mut(),
-                        sub(
-                            pt(r, c"baseA".as_ptr().cast_mut()),
-                            perp(pt(r, c"up".as_ptr().cast_mut())),
-                        ),
-                    );
-                }
-                defaults(r, c"thickness".as_ptr().cast_mut(), 9.0f64);
-                if (*text(r, c"levelId".as_ptr().cast_mut())) == 0 {
-                    setstr(r, c"levelId".as_ptr().cast_mut(), first);
-                }
-            }
-            i += 1;
-        }
-    }
+    let s = settings(p);
     remove_duplicate_walls(p);
     normalize_wall_types(p, true, old);
     normalize_openings(p, true);
@@ -785,7 +640,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
     normalize_solar(p, true);
     normalize_render(p, true);
     site_normalize(p, true);
-    normalize_living_labels(p);
+    normalize_living_labels(&mut PlanEdit::from_raw(p));
     normalize_regions(p);
     prune_layers(p);
     return true;
@@ -1850,7 +1705,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     normalize_structure((*d).plan, false);
     normalize_stairs((*d).plan, false);
     normalize_frames((*d).plan, false);
-    normalize_schedules((*d).plan);
+    normalize_schedules(&mut PlanEdit::from_raw((*d).plan));
     normalize_layout((*d).plan, false);
     normalize_dimensions((*d).plan, false);
     normalize_cameras((*d).plan, false);
@@ -1858,7 +1713,7 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     normalize_render((*d).plan, false);
     site_normalize((*d).plan, false);
     terrain_commit(d);
-    normalize_living_labels((*d).plan);
+    normalize_living_labels(&mut PlanEdit::from_raw((*d).plan));
     normalize_regions((*d).plan);
     if !adopt_finishes((*d).plan) {
         (*d).edit_error = wide_ptr!(
@@ -4224,7 +4079,7 @@ pub unsafe extern "C" fn add_level(p: *mut Json, from: *mut Json, basement: bool
     return l;
 }
 
-fn outline_area(q: &[V]) -> f64 {
+pub(crate) fn outline_area(q: &[V]) -> f64 {
     let next = q.iter().cycle().skip(1);
     0.5 * q
         .iter()
@@ -4668,6 +4523,63 @@ pub unsafe extern "C" fn apply_wall_type(p: *mut Json, w: *mut Json, type_: *mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basement_and_floor_heights_stack_in_both_directions() {
+        let doc = TestDoc::new(
+            r#"{"levels":[{"kind":"basement","height":80},{"kind":"floor","height":100,"floorThickness":10},{"height":90,"floorThickness":8}]}"#,
+        );
+        let mut plan = unsafe { PlanEdit::from_raw(doc.0.plan) };
+        stack_levels(&mut plan.field(c"levels"));
+        let levels = plan.view().field(c"levels");
+        assert_eq!(
+            levels
+                .children()
+                .map(|l| l.num(c"elevation"))
+                .collect::<Vec<_>>(),
+            [-90.0, 0.0, 108.0]
+        );
+    }
+
+    #[test]
+    fn loading_plan_fills_missing_geometry_and_rejects_duplicate_floors() {
+        let mut doc = TestDoc::new(
+            r#"{"walls":[{"id":"w","a":{"x":1,"y":2},"b":{"x":2,"y":3}}],"roofPlanes":[{"baseA":{"x":5,"y":2},"up":{"x":0,"y":1}}]}"#,
+        );
+        let mut plan = unsafe { PlanEdit::from_raw(doc.0.plan) };
+        assert!(prepare_settings(&mut plan, false));
+        assert!(prepare_floors(&mut plan));
+        assert!(prepare_entities(&mut plan));
+        let wall = plan.view().field(c"walls").at(0);
+        assert_eq!(wall.num(c"height"), 96.0);
+        assert_eq!(wall.text(c"levelId"), c"L1");
+        assert_eq!(
+            plan.view().field(c"roofPlanes").at(0).point(c"baseB").x,
+            6.0
+        );
+        assert_eq!(plan.view().text(c"activeLayerSet"), c"working");
+        doc.set(r#"{"levels":[{"id":"x"},{"id":"x"}]}"#);
+        let mut plan = unsafe { PlanEdit::from_raw(doc.0.plan) };
+        assert!(prepare_settings(&mut plan, true));
+        assert!(!prepare_floors(&mut plan));
+    }
+
+    #[test]
+    fn cleanup_preserves_known_labels_and_removes_orphaned_schedules() {
+        let doc = TestDoc::new(
+            r#"{"levels":[{"id":"L1"},{"id":"L2"}],"livingAreaLabels":{"L1":{"text":"First"},"lost":{}},"planSchedules":[{"id":"s","scheduleId":"a","levelId":"L1","at":{"x":1,"y":2}},{"id":"other","scheduleId":"b","levelId":"lost","at":{"x":1,"y":2}}]}"#,
+        );
+        let mut plan = unsafe { PlanEdit::from_raw(doc.0.plan) };
+        normalize_living_labels(&mut plan);
+        normalize_schedules(&mut plan);
+        let labels = plan.view().field(c"livingAreaLabels");
+        assert_eq!(labels.count(), 2);
+        assert_eq!(labels.field(c"L1").text(c"text"), c"First");
+        assert_eq!(labels.field(c"L2").kind(), OBJECT);
+        let rows = plan.view().field(c"planSchedules");
+        assert_eq!(rows.count(), 1);
+        assert_eq!(rows.at(0).num(c"size"), 6.0);
+    }
 
     /// A document that skips plan migration, so each test controls its fields.
     struct TestDoc(Box<Document>);

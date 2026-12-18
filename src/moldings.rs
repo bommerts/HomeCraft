@@ -2664,7 +2664,7 @@ unsafe fn pick_profile(owner: *mut c_void, key: *mut i8) -> *mut Json {
         app.instance,
         (225u16 as u64) as *mut u16,
         owner,
-        profile_dialog as *mut c_void,
+        profile_dialog,
         &raw mut d as i64,
     ) != 1i64
         || d.choice.is_null()
@@ -3205,9 +3205,9 @@ unsafe fn trim_options(d: *mut TrimEditor, item: *mut Json) -> bool {
             ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32)
         }),
         owner: (*d).h,
-        diagram: preview_trim as *mut c_void,
+        diagram: Some(preview_trim),
         context: &raw mut t as *mut c_void,
-        on_edit: adjust_trim as *mut c_void,
+        on_edit: Some(adjust_trim),
         ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
@@ -3809,7 +3809,7 @@ unsafe fn trim_list(owner: *mut c_void, list: *mut Json, covering: bool, path: b
         app.instance,
         (226u16 as u64) as *mut u16,
         owner,
-        trim_dialog as *mut c_void,
+        trim_dialog,
         &raw mut d as i64,
     ) == 1i64;
     if ok {
@@ -4669,7 +4669,7 @@ unsafe extern "C" fn path_edited(h: *mut c_void, edits: *mut Json, context: *mut
             app.instance,
             (227u16 as u64) as *mut u16,
             h,
-            edge_dialog as *mut c_void,
+            edge_dialog,
             &raw mut e as i64,
         ) == 1i64
         {
@@ -4833,7 +4833,7 @@ pub unsafe extern "C" fn trim_specification(o: *mut Json) -> bool {
         count: (((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32)
             - ((count(get(o, c"pts".as_ptr().cast_mut())) < 3) as i32)),
         context: &raw mut context as *mut c_void,
-        on_edit: path_edited as *mut c_void,
+        on_edit: Some(path_edited),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
@@ -4993,7 +4993,7 @@ unsafe fn convert_room(idx: i32) {
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
         context: &raw mut ctx as *mut c_void,
-        on_edit: conversion_height as *mut c_void,
+        on_edit: Some(conversion_height),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {

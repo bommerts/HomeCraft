@@ -1,125 +1,93 @@
 use crate::*;
-static mut palette: [u32; 256] = [0; 256];
-unsafe fn init_palette() {
-    static mut primary: [u32; 10] = [
-        0u32,
-        16711680u32,
-        16776960u32,
-        65280u32,
-        65535u32,
-        255u32,
-        16711935u32,
-        16777215u32,
-        8421504u32,
-        12632256u32,
+
+/// Build the AutoCAD Color Index palette: ten fixed colors, 240 hue ramps and
+/// six greys. Computed at compile time, so lookups need no lazy setup.
+const fn build_palette() -> [u32; 256] {
+    const PRIMARY: [u32; 10] = [
+        0, 16711680, 16776960, 65280, 65535, 255, 16711935, 16777215, 8421504, 12632256,
     ];
-    static LEVELS: [i32; 5] = [255, 204, 153, 127, 76];
-    static mut grey: [i32; 6] = [51, 91, 132, 173, 214, 255];
-    memcpy(
-        (&raw mut palette as *mut u32) as *mut c_void,
-        (&raw mut primary as *mut u32) as *mut c_void,
-        size_of::<[u32; 10]>(),
-    );
-    {
-        let mut i: i32 = 10;
-        while i < 250 {
-            {
-                let hue: i32 = (i - 10) / 10;
-                let value: i32 = LEVELS[((i % 10) / 2) as usize];
-                let ramp: i32 = if (hue % 8) <= 4 {
-                    (hue % 8)
-                } else {
-                    (8 - (hue % 8))
-                };
-                let mid: i32 = if (i % 2) != 0 {
-                    ((value * (4 + ramp)) / 8)
-                } else {
-                    ((value * ramp) / 4)
-                };
-                let lo: i32 = if (i % 2) != 0 { (value / 2) } else { 0 };
-                let mut parts: [i32; 6] = [value, mid, lo, lo, mid, value];
-                let j: i32 = hue / 4;
-                palette[i as usize] = ((((parts[j as usize] << 16)
-                    | (parts[((j + 4) % 6) as usize] << 8))
-                    | parts[((j + 2) % 6) as usize]) as u32);
-            }
-            i += 1;
-        }
+    const LEVELS: [i32; 5] = [255, 204, 153, 127, 76];
+    const GREY: [i32; 6] = [51, 91, 132, 173, 214, 255];
+    let mut palette = [0u32; 256];
+    let mut i = 0;
+    while i < 10 {
+        palette[i] = PRIMARY[i];
+        i += 1;
     }
-    {
-        let mut i: i32 = 0;
-        while i < 6 {
-            palette[(250 + i) as usize] = (grey[i as usize] as u32) * 65793u32;
-            i += 1;
-        }
+    let mut i: i32 = 10;
+    while i < 250 {
+        let hue = (i - 10) / 10;
+        let value = LEVELS[((i % 10) / 2) as usize];
+        let ramp = if hue % 8 <= 4 { hue % 8 } else { 8 - hue % 8 };
+        let mid = if i % 2 != 0 {
+            value * (4 + ramp) / 8
+        } else {
+            value * ramp / 4
+        };
+        let lo = if i % 2 != 0 { value / 2 } else { 0 };
+        let parts = [value, mid, lo, lo, mid, value];
+        let j = (hue / 4) as usize;
+        palette[i as usize] =
+            ((parts[j] << 16) | (parts[(j + 4) % 6] << 8) | parts[(j + 2) % 6]) as u32;
+        i += 1;
     }
+    let mut i = 0;
+    while i < 6 {
+        palette[250 + i] = (GREY[i] as u32) * 65793;
+        i += 1;
+    }
+    palette
+}
+
+static PALETTE: [u32; 256] = build_palette();
+
+#[no_mangle]
+pub extern "C" fn cad_aci(index: i32) -> u32 {
+    if index <= -256 || index >= 256 || index == 0 || index == 7 || index == -7 {
+        return 2039583;
+    }
+    PALETTE[index.unsigned_abs() as usize]
+}
+
+/// Channel extremes of a packed RGB color as (lowest, highest).
+fn spread(c: u32) -> (i32, i32) {
+    let r = ((c >> 16) & 255) as i32;
+    let g = ((c >> 8) & 255) as i32;
+    let b = (c & 255) as i32;
+    (r.min(g).min(b), r.max(g).max(b))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn cad_aci(index: i32) -> u32 {
-    if palette[1] == 0 {
-        init_palette();
-    }
-    if index <= (-256i32) || index >= 256 || index == 0 || index == 7 || index == (-7i32) {
-        return 2039583u32;
-    }
-    return palette[abs(index) as usize];
-}
-
-unsafe fn spread(c: u32, lo: *mut i32, hi: *mut i32) -> i32 {
-    let r: i32 = ((c >> 16) & 255u32) as i32;
-    let g: i32 = ((c >> 8) & 255u32) as i32;
-    let b: i32 = (c & 255u32) as i32;
-    (*hi) = fmax(r as f64, fmax(g as f64, b as f64)) as i32;
-    (*lo) = fmin(r as f64, fmin(g as f64, b as f64)) as i32;
-    return (*hi) - (*lo);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn cad_nearest(c: u32, fill: bool) -> i32 {
-    if palette[1] == 0 {
-        init_palette();
-    }
-    let mut lo: i32 = 0;
-    let mut hi: i32 = 0;
-    let range: i32 = spread(c, &raw mut lo, &raw mut hi);
-    if hi <= 72 && range <= 24 {
+pub extern "C" fn cad_nearest(c: u32, fill: bool) -> i32 {
+    let (lo, hi) = spread(c);
+    if hi <= 72 && hi - lo <= 24 {
         return 7;
     }
     if lo >= 245 {
-        return if (fill as i32) != 0 { 255 } else { 7 };
+        return if fill { 255 } else { 7 };
     }
-    let mut best: i32 = 7;
-    let mut score: f64 = 1e+20f64;
-    {
-        let mut i: i32 = 1;
-        'cycle1: while i < 256 {
-            {
-                if i == 7 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: u32 = palette[i as usize];
-                let r: i32 = ((c >> 16) & 255u32) as i32;
-                let rx: i32 = ((x >> 16) & 255u32) as i32;
-                let rm: f64 = ((rx + r) as f64) * 0.5f64;
-                let dr: f64 = (rx - r) as f64;
-                let dg: f64 = ((((x >> 8) & 255u32) as i32) - (((c >> 8) & 255u32) as i32)) as f64;
-                let db: f64 = (((x & 255u32) as i32) - ((c & 255u32) as i32)) as f64;
-                let d: f64 = (2.0f64 + rm / 256.0f64) * dr * dr
-                    + 4.0f64 * dg * dg
-                    + (2.0f64 + (255.0f64 - rm) / 256.0f64) * db * db;
-                if d < score {
-                    score = d;
-                    best = i;
-                }
-            }
-            i += 1;
+    let r = ((c >> 16) & 255) as i32;
+    let g = ((c >> 8) & 255) as i32;
+    let b = (c & 255) as i32;
+    let mut best = 7;
+    let mut score = 1e20f64;
+    for (i, &x) in PALETTE.iter().enumerate().skip(1) {
+        if i == 7 {
+            continue;
+        }
+        let rx = ((x >> 16) & 255) as i32;
+        let rm = (rx + r) as f64 * 0.5;
+        let dr = (rx - r) as f64;
+        let dg = (((x >> 8) & 255) as i32 - g) as f64;
+        let db = ((x & 255) as i32 - b) as f64;
+        let d =
+            (2.0 + rm / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rm) / 256.0) * db * db;
+        if d < score {
+            score = d;
+            best = i as i32;
         }
     }
-    return best;
+    best
 }
 
 fn intensity(mut c: f64) -> f64 {
@@ -132,43 +100,35 @@ fn intensity(mut c: f64) -> f64 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn cad_paper_color(c: u32, fill: bool, mono: bool) -> u32 {
-    let r: f64 = ((c >> 16) & 255u32) as f64;
-    let g: f64 = ((c >> 8) & 255u32) as f64;
-    let b: f64 = (c & 255u32) as f64;
+pub extern "C" fn cad_paper_color(c: u32, fill: bool, mono: bool) -> u32 {
+    let r = ((c >> 16) & 255) as f64;
+    let g = ((c >> 8) & 255) as f64;
+    let b = (c & 255) as f64;
     if mono {
-        return if (fill as i32) != 0 {
-            ((round(0.299f64 * r + 0.587f64 * g + 0.114f64 * b) as u32) * 65793u32)
+        return if fill {
+            (round(0.299 * r + 0.587 * g + 0.114 * b) as u32) * 65793
         } else {
-            4013373u32
+            4013373
         };
     }
     if fill {
         return c;
     }
-    let mut k: f64 = 1.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < 12 {
-            {
-                let lum: f64 = 0.2126f64 * intensity(r * k)
-                    + 0.7152f64 * intensity(g * k)
-                    + 0.0722f64 * intensity(b * k);
-                if lum <= 0.45f64 {
-                    break 'cycle1;
-                }
-                let mut lo: i32 = 0;
-                let mut hi: i32 = 0;
-                if i == 0 && spread(c, &raw mut lo, &raw mut hi) < 24 {
-                    return (if lum > 0.75f64 { 2500134 } else { 5921370 }) as u32;
-                }
-                k *= 0.85f64;
-            }
-            i += 1;
+    let mut k = 1.0f64;
+    for i in 0..12 {
+        let lum = 0.2126 * intensity(r * k) + 0.7152 * intensity(g * k) + 0.0722 * intensity(b * k);
+        if lum <= 0.45 {
+            break;
         }
+        if i == 0 {
+            let (lo, hi) = spread(c);
+            if hi - lo < 24 {
+                return if lum > 0.75 { 2500134 } else { 5921370 };
+            }
+        }
+        k *= 0.85;
     }
-    return ((((round(r * k) as u32) << 16) | ((round(g * k) as u32) << 8))
-        | (round(b * k) as u32));
+    ((round(r * k) as u32) << 16) | ((round(g * k) as u32) << 8) | (round(b * k) as u32)
 }
 
 #[no_mangle]
@@ -617,15 +577,18 @@ pub unsafe extern "C" fn visit_import(
     imp: *mut Json,
     displayed: bool,
     remaining: *mut i32,
-    visit: *mut c_void,
+    visit: Option<ImportVisitor>,
     ctx: *mut c_void,
 ) -> bool {
     let d: *mut Json = cad_source_data(p, imp);
     let layers: *mut Json = get(d, c"layers".as_ptr().cast_mut());
     let shapes: *mut Json = get(d, c"shapes".as_ptr().cast_mut());
-    if count(layers) == 0 || count(shapes) == 0 || visit.is_null() {
+    if count(layers) == 0 || count(shapes) == 0 {
         return true;
     }
+    let Some(visit) = visit else {
+        return true;
+    };
     let style: *mut CadDisplay =
         (calloc(count(layers) as usize, size_of::<CadDisplay>()) as *mut CadDisplay);
     if style.is_null() {
@@ -804,11 +767,7 @@ pub unsafe extern "C" fn visit_import(
                 if !remaining.is_null() {
                     *remaining -= 1;
                 }
-                if !transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut c_void, *mut ImportElement) -> bool,
-                >(visit)(ctx, &raw mut e)
-                {
+                if !visit(ctx, &raw mut e) {
                     ok = false;
                     break 'cycle2;
                 }
@@ -1653,7 +1612,7 @@ pub unsafe extern "C" fn edit_import_layers(
         app.instance,
         (218u16 as u64) as *mut u16,
         owner,
-        layer_dialog as *mut c_void,
+        layer_dialog,
         &raw mut s as i64,
     ) == 1i64;
     if ok {
@@ -1878,7 +1837,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
         owner: app.main,
         ..Default::default()
     };
-    ui.on_edit = drawing_options as *mut c_void;
+    ui.on_edit = Some(drawing_options);
     ui.context = draft as *mut c_void;
     if inspect_settings(&raw mut ui) {
         let convert: bool = flag(draft, c"_walls".as_ptr().cast_mut());
@@ -1930,4 +1889,41 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
     }
     drop(draft);
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_matches_known_colors() {
+        assert_eq!(cad_aci(1), 0xff0000);
+        assert_eq!(cad_aci(-5), 0x0000ff);
+        assert_eq!(cad_aci(10), 0xff0000);
+        assert_eq!(cad_aci(250), 51 * 65793);
+        assert_eq!(cad_aci(255), 0xffffff);
+        for bad in [0, 7, -7, 256, -256] {
+            assert_eq!(cad_aci(bad), 2039583);
+        }
+    }
+
+    #[test]
+    fn nearest_color_round_trips_primaries() {
+        assert_eq!(cad_nearest(0xff0000, false), 1);
+        assert_eq!(cad_nearest(0x0000ff, false), 5);
+        assert_eq!(cad_nearest(0x101010, false), 7);
+        assert_eq!(cad_nearest(0xffffff, true), 255);
+        assert_eq!(cad_nearest(0xffffff, false), 7);
+    }
+
+    #[test]
+    fn paper_color_darkens_light_ink() {
+        assert_eq!(cad_paper_color(0x123456, true, false), 0x123456);
+        assert_eq!(cad_paper_color(0xffffff, false, true), 4013373);
+        assert_eq!(cad_paper_color(0xffffff, true, true), 0xffffff);
+        assert_eq!(cad_paper_color(0xffffff, false, false), 2500134);
+        assert_eq!(cad_paper_color(0x000080, false, false), 0x000080);
+        let dark = cad_paper_color(0xffff00, false, false);
+        assert!(dark != 0xffff00 && (dark & 0xff) == 0);
+    }
 }

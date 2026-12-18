@@ -3723,12 +3723,7 @@ unsafe fn export_stairs(w: *mut Writer, parts: *mut Refs, l: *mut Json) {
                     base: num(l, c"elevation".as_ptr().cast_mut()),
                     ..Default::default()
                 };
-                stair_layout(
-                    plan(),
-                    o,
-                    stair_part as *mut c_void,
-                    &raw mut s as *mut c_void,
-                );
+                stair_layout(plan(), o, Some(stair_part), &raw mut s as *mut c_void);
                 close_flight(&raw mut s);
                 if !(*w).failed {
                     let mut rails: RailList = RailList::default();

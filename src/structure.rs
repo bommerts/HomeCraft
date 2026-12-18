@@ -924,7 +924,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             ((size_of::<[Setting; 16]>() / size_of::<Setting>()) as i32)
         }),
         context: &raw mut e as *mut c_void,
-        on_edit: beam_edited as *mut c_void,
+        on_edit: Some(beam_edited),
         ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
@@ -1199,7 +1199,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 10]>() / size_of::<Setting>()) as i32),
         context: &raw mut e as *mut c_void,
-        on_edit: structure_edited as *mut c_void,
+        on_edit: Some(structure_edited),
         ..Default::default()
     };
     if inspect_settings(&raw mut ui) {

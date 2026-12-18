@@ -17,46 +17,31 @@ pub struct Movie {
     pub created: bool,
 }
 unsafe fn media_format(type_: *mut IMFMediaType, m: *mut Movie, codec: *mut _GUID) -> bool {
-    return (transmute::<
-        *mut c_void,
-        unsafe extern "C" fn(*mut IMFMediaType, *mut _GUID, *mut _GUID) -> i32,
-    >((*(*type_).lpVtbl).SetGUID)(
-        type_, &raw mut MF_MT_MAJOR_TYPE, &raw mut MFMediaType_Video
+    return (((*(*type_).lpVtbl).SetGUID)(
+        type_,
+        &raw mut MF_MT_MAJOR_TYPE,
+        &raw mut MFMediaType_Video,
     ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFMediaType, *mut _GUID, *mut _GUID) -> i32,
-        >((*(*type_).lpVtbl).SetGUID)(type_, &raw mut MF_MT_SUBTYPE, codec)
-            >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFMediaType, *mut _GUID, u32) -> i32,
-        >((*(*type_).lpVtbl).SetUINT32)(
+        && ((*(*type_).lpVtbl).SetGUID)(type_, &raw mut MF_MT_SUBTYPE, codec) >= 0
+        && ((*(*type_).lpVtbl).SetUINT32)(
             type_,
             &raw mut MF_MT_INTERLACE_MODE,
             MFVideoInterlace_Progressive as u32,
         ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFMediaType, *mut _GUID, u64) -> i32,
-        >((*(*type_).lpVtbl).SetUINT64)(
+        && ((*(*type_).lpVtbl).SetUINT64)(
             type_,
             &raw mut MF_MT_FRAME_SIZE,
             ((((*m).width as u64) << 32) | (((*m).height as u32) as u64)),
         ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFMediaType, *mut _GUID, u64) -> i32,
-        >((*(*type_).lpVtbl).SetUINT64)(
+        && ((*(*type_).lpVtbl).SetUINT64)(
             type_,
             &raw mut MF_MT_FRAME_RATE,
             ((((*m).fps as u64) << 32) | 1u64),
         ) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFMediaType, *mut _GUID, u64) -> i32,
-        >((*(*type_).lpVtbl).SetUINT64)(
-            type_, &raw mut MF_MT_PIXEL_ASPECT_RATIO, 4294967297u64
+        && ((*(*type_).lpVtbl).SetUINT64)(
+            type_,
+            &raw mut MF_MT_PIXEL_ASPECT_RATIO,
+            4294967297u64,
         ) >= 0);
 }
 
@@ -161,9 +146,7 @@ pub unsafe extern "C" fn movie_begin(
             },
         ) as i32)
             != 0
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaType, *mut _GUID, u32) -> i32>(
-            (*(*out).lpVtbl).SetUINT32,
-        )(
+        && ((*(*out).lpVtbl).SetUINT32)(
             out,
             &raw mut MF_MT_AVG_BITRATE,
             video_bitrate(width, height, fps, quality),
@@ -180,40 +163,20 @@ pub unsafe extern "C" fn movie_begin(
             null_mut::<IMFAttributes>(),
             &raw mut (*m).writer,
         ) >= 0
-            && transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut IMFSinkWriter, *mut IMFMediaType, *mut u32) -> i32,
-            >((*(*(*m).writer).lpVtbl).AddStream)(
-                (*m).writer, out, &raw mut (*m).track
-            ) >= 0
-            && transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(
-                    *mut IMFSinkWriter,
-                    u32,
-                    *mut IMFMediaType,
-                    *mut IMFAttributes,
-                ) -> i32,
-            >((*(*(*m).writer).lpVtbl).SetInputMediaType)(
+            && ((*(*(*m).writer).lpVtbl).AddStream)((*m).writer, out, &raw mut (*m).track) >= 0
+            && ((*(*(*m).writer).lpVtbl).SetInputMediaType)(
                 (*m).writer,
                 (*m).track,
                 in_,
                 null_mut::<IMFAttributes>(),
             ) >= 0
-            && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSinkWriter) -> i32>(
-                (*(*(*m).writer).lpVtbl).BeginWriting,
-            )((*m).writer)
-                >= 0);
+            && ((*(*(*m).writer).lpVtbl).BeginWriting)((*m).writer) >= 0);
     }
     if !in_.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaType) -> u32>(
-            (*(*in_).lpVtbl).Release,
-        )(in_);
+        ((*(*in_).lpVtbl).Release)(in_);
     }
     if !out.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaType) -> u32>(
-            (*(*out).lpVtbl).Release,
-        )(out);
+        ((*(*out).lpVtbl).Release)(out);
     }
     if !ok {
         movie_end(m, false);
@@ -288,62 +251,31 @@ pub unsafe extern "C" fn movie_frame(m: *mut Movie, pixels: *mut u32) -> bool {
     let end: i64 = ((((*m).frame + 1) as i64) * 10000000i64) / ((*m).fps as i64);
     let mut bytes: u64 = 0u64;
     let mut ok: bool = (*m).frame < 18000
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFByteStream, *mut u64) -> i32>(
-            (*(*(*m).stream).lpVtbl).GetLength,
-        )((*m).stream, &raw mut bytes)
-            >= 0
+        && ((*(*(*m).stream).lpVtbl).GetLength)((*m).stream, &raw mut bytes) >= 0
         && bytes < 512u64 * 1024u64 * 1024u64
         && MFCreateMemoryBuffer(size, &raw mut buffer) >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFMediaBuffer, *mut *mut u8, *mut u32, *mut u32) -> i32,
-        >((*(*buffer).lpVtbl).Lock)(
-            buffer, &raw mut dst, null_mut::<u32>(), null_mut::<u32>()
-        ) >= 0;
+        && ((*(*buffer).lpVtbl).Lock)(buffer, &raw mut dst, null_mut::<u32>(), null_mut::<u32>())
+            >= 0;
     if ok {
         nv12(dst, pixels, (*m).width, (*m).height);
-        ok = (transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaBuffer) -> i32>(
-            (*(*buffer).lpVtbl).Unlock,
-        )(buffer)
-            >= 0
-            && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaBuffer, u32) -> i32>(
-                (*(*buffer).lpVtbl).SetCurrentLength,
-            )(buffer, size)
-                >= 0
+        ok = (((*(*buffer).lpVtbl).Unlock)(buffer) >= 0
+            && ((*(*buffer).lpVtbl).SetCurrentLength)(buffer, size) >= 0
             && MFCreateSample(&raw mut sample) >= 0
-            && transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut IMFSample, *mut IMFMediaBuffer) -> i32,
-            >((*(*sample).lpVtbl).AddBuffer)(sample, buffer)
-                >= 0
-            && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSample, i64) -> i32>(
-                (*(*sample).lpVtbl).SetSampleTime,
-            )(sample, start)
-                >= 0
-            && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSample, i64) -> i32>(
-                (*(*sample).lpVtbl).SetSampleDuration,
-            )(sample, end - start)
-                >= 0
+            && ((*(*sample).lpVtbl).AddBuffer)(sample, buffer) >= 0
+            && ((*(*sample).lpVtbl).SetSampleTime)(sample, start) >= 0
+            && ((*(*sample).lpVtbl).SetSampleDuration)(sample, end - start) >= 0
             && (if !(*m).webm.is_null() {
                 (webm_push((*m).webm, sample) as i32)
             } else {
-                ((transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut IMFSinkWriter, u32, *mut IMFSample) -> i32,
-                >((*(*(*m).writer).lpVtbl).WriteSample)(
-                    (*m).writer, (*m).track, sample
-                ) >= 0) as i32)
+                ((((*(*(*m).writer).lpVtbl).WriteSample)((*m).writer, (*m).track, sample) >= 0)
+                    as i32)
             }) != 0);
     }
     if !sample.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSample) -> u32>(
-            (*(*sample).lpVtbl).Release,
-        )(sample);
+        ((*(*sample).lpVtbl).Release)(sample);
     }
     if !buffer.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaBuffer) -> u32>(
-            (*(*buffer).lpVtbl).Release,
-        )(buffer);
+        ((*(*buffer).lpVtbl).Release)(buffer);
     }
     if ok {
         (*m).frame += 1;
@@ -362,23 +294,14 @@ pub unsafe extern "C" fn movie_end(m: *mut Movie, save: bool) -> bool {
         (((save as i32) != 0
             && (*m).frame != 0
             && !(*m).writer.is_null()
-            && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSinkWriter) -> i32>(
-                (*(*(*m).writer).lpVtbl).Finalize,
-            )((*m).writer)
-                >= 0) as i32)
+            && ((*(*(*m).writer).lpVtbl).Finalize)((*m).writer) >= 0) as i32)
     }) != 0);
     if !(*m).writer.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSinkWriter) -> u32>(
-            (*(*(*m).writer).lpVtbl).Release,
-        )((*m).writer);
+        ((*(*(*m).writer).lpVtbl).Release)((*m).writer);
     }
     if !(*m).stream.is_null() {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFByteStream) -> i32>(
-            (*(*(*m).stream).lpVtbl).Close,
-        )((*m).stream);
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFByteStream) -> u32>(
-            (*(*(*m).stream).lpVtbl).Release,
-        )((*m).stream);
+        ((*(*(*m).stream).lpVtbl).Close)((*m).stream);
+        ((*(*(*m).stream).lpVtbl).Release)((*m).stream);
     }
     if (*m).startup {
         MFShutdown();
@@ -645,9 +568,7 @@ pub unsafe extern "C" fn recording_frame(
         (*r).full = (*r).frames >= 300 * (*r).fps;
         if !(*r).full && ((*r).frames % (*r).fps) == 0 {
             let mut bytes: u64 = 0u64;
-            if (transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFByteStream, *mut u64) -> i32>(
-                (*(*(*(*r).movie).stream).lpVtbl).GetLength,
-            )((*(*r).movie).stream, &raw mut bytes)
+            if (((*(*(*(*r).movie).stream).lpVtbl).GetLength)((*(*r).movie).stream, &raw mut bytes)
                 >= 0
                 && bytes >= 512u64 * 1024u64 * 1024u64 - ((24 * 1024 * 1024) as u64))
             {

@@ -461,18 +461,11 @@ unsafe fn shell_layer(layer: *mut i8) -> bool {
     return false;
 }
 
-unsafe fn hash_text(mut h: u32, mut s: *mut i8) -> u32 {
-    while (*s) != 0 {
-        h = (h
-            ^ ((*{
-                let place = &raw mut s;
-                let old = *place;
-                *place = (*place).add(1);
-                old
-            } as u8) as u32))
-            * 16777619u32;
-    }
-    return h;
+unsafe fn hash_text(h: u32, s: *mut i8) -> u32 {
+    let bytes = unsafe { std::ffi::CStr::from_ptr(s) }.to_bytes();
+    bytes
+        .iter()
+        .fold(h, |h, &byte| (h ^ u32::from(byte)).wrapping_mul(16777619))
 }
 
 unsafe fn edge_layer(d: *mut Display, ref_: *mut FinishRef) {
@@ -538,7 +531,7 @@ unsafe fn edge_layer(d: *mut Display, ref_: *mut FinishRef) {
         || strcmp(layer, c"site-ground".as_ptr().cast_mut()) == 0
         || strcmp(layer, c"water".as_ptr().cast_mut()) == 0;
     (*d).group = hash_text(
-        hash_text(2166136261u32, layer) * 16777619u32,
+        hash_text(2166136261u32, layer).wrapping_mul(16777619),
         if !level.is_null() {
             id(level)
         } else {
@@ -560,12 +553,12 @@ unsafe fn record_features(d: *mut Display, o: *mut Json) {
         amplitude: num(o, c"hdAmplitude".as_ptr().cast_mut()),
         frequency: num(o, c"hdFrequency".as_ptr().cast_mut()),
         seed: (*mesh).hash,
-        draw: draw_edge as *mut c_void,
+        draw: Some(draw_edge),
         context: &raw mut n as *mut c_void,
     };
     app.feature_list = glGenLists(1);
     if app.feature_list == 0 {
-        feature_edges(mesh, null_mut::<c_void>(), null_mut::<c_void>());
+        feature_edges(mesh, None, null_mut::<c_void>());
         return;
     }
     glNewList(app.feature_list, 4864u32);
@@ -596,13 +589,9 @@ unsafe fn record_features(d: *mut Display, o: *mut Json) {
     glLineWidth(style.width as f32);
     glBegin(1u32);
     if hand {
-        feature_edges(
-            mesh,
-            sketch_edge as *mut c_void,
-            &raw mut pen as *mut c_void,
-        );
+        feature_edges(mesh, Some(sketch_edge), &raw mut pen as *mut c_void);
     } else {
-        feature_edges(mesh, draw_edge as *mut c_void, &raw mut n as *mut c_void);
+        feature_edges(mesh, Some(draw_edge), &raw mut n as *mut c_void);
     }
     glEnd();
     glPopAttrib();
@@ -627,11 +616,7 @@ unsafe fn ghost_edges(d: *mut Display) {
     glLineWidth(1.0f32);
     glColor4ub(111u8, 122u8, 135u8, 102u8);
     glBegin(1u32);
-    feature_edges(
-        &raw mut (*d).edges,
-        draw_edge as *mut c_void,
-        null_mut::<c_void>(),
-    );
+    feature_edges(&raw mut (*d).edges, Some(draw_edge), null_mut::<c_void>());
     glEnd();
 }
 
@@ -657,11 +642,7 @@ unsafe fn record_outline(d: *mut Display) {
             235u8,
         );
         glBegin(1u32);
-        feature_edges(
-            &raw mut (*d).edges,
-            draw_edge as *mut c_void,
-            null_mut::<c_void>(),
-        );
+        feature_edges(&raw mut (*d).edges, Some(draw_edge), null_mut::<c_void>());
         glColor4ub(
             ((ink as u64) & 255u64) as u8,
             (((((ink as u16) as i32) >> 8) as u64) & 255u64) as u8,
@@ -713,11 +694,7 @@ unsafe fn record_outline(d: *mut Display) {
         glPopAttrib();
         glEndList();
     } else {
-        feature_edges(
-            &raw mut (*d).edges,
-            null_mut::<c_void>(),
-            null_mut::<c_void>(),
-        );
+        feature_edges(&raw mut (*d).edges, None, null_mut::<c_void>());
     }
 }
 
@@ -1220,7 +1197,7 @@ unsafe fn overview_box(view: i32) -> ViewBox {
         omit_roofs: floor0,
         glass: Triangle::new(measure_vertex_range),
         skip_terrain: true,
-        part: measure_part as *mut c_void,
+        part: Some(measure_part),
         ..Default::default()
     };
     scene_build(&raw mut s);

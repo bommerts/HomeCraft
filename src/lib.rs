@@ -10,7 +10,7 @@
 )]
 pub use core::{
     ffi::c_void,
-    mem::{offset_of, size_of, transmute, zeroed},
+    mem::{offset_of, size_of, zeroed},
     ptr::null_mut,
 };
 
@@ -65,6 +65,21 @@ pub fn fpclassify(nan: i32, infinite: i32, normal: i32, subnormal: i32, zero: i3
         core::num::FpCategory::Infinite => infinite,
         core::num::FpCategory::Subnormal => subnormal,
     }
+}
+
+/// FNV-1a over bytes or UTF-16 code units. Multiplication wraps modulo 2^64.
+pub(crate) fn fnv64<T: Into<u64>>(h: u64, units: impl IntoIterator<Item = T>) -> u64 {
+    units
+        .into_iter()
+        .fold(h, |h, unit| (h ^ unit.into()).wrapping_mul(1099511628211))
+}
+
+#[test]
+fn hashing_can_resume_at_a_buffer_boundary() {
+    let basis = 14695981039346656037;
+    let first = fnv64(basis, *b"foo");
+    assert_eq!(fnv64(first, *b"bar"), 0x85944171f73967e8);
+    assert_eq!(fnv64(basis, "foobar".encode_utf16()), 0x85944171f73967e8);
 }
 
 /// Drop incomplete characters from precision-limited printf fields. Preserve
