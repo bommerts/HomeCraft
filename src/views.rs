@@ -1807,11 +1807,7 @@ pub unsafe extern "C" fn view_command(cmd: i32) -> bool {
                                 book.tabs.get().order[i as usize],
                                 &raw mut name as *mut u16,
                             );
-                            escape_menu(
-                                &raw mut escaped as *mut u16,
-                                ((size_of::<[u16; 1152]>() / size_of::<u16>()) as i32),
-                                &raw mut name as *mut u16,
-                            );
+                            write_menu_label(&mut escaped, &name);
                             AppendMenuW(
                                 menu,
                                 (0 | (if i == current_index() { 8 } else { 0 })) as u32,
@@ -2033,20 +2029,9 @@ pub unsafe extern "C" fn view_menu(m: *mut c_void, first: i32) {
             {
                 let mut label: [u16; 384] = [0; 384];
                 let mut title: [u16; 784] = [0; 784];
-                let n: i32 = swprintf(
-                    &raw mut title as *mut u16,
-                    (((size_of::<[u16; 784]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("&%d   "),
-                    i + 1,
-                );
-                escape_menu(
-                    (&raw mut title as *mut u16).offset(n as isize),
-                    (((size_of::<[u16; 784]>() / size_of::<u16>()) as i32) - n),
-                    view_label(
-                        book.tabs.get().order[i as usize],
-                        &raw mut label as *mut u16,
-                    ),
-                );
+                title[..5].copy_from_slice(&[38, u16::from(b'1') + i as u16, 32, 32, 32]);
+                view_label(book.tabs.get().order[i as usize], label.as_mut_ptr());
+                write_menu_label(&mut title[5..], &label);
                 menu_line(
                     m,
                     VIEW_FIRST + i,

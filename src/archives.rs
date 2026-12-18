@@ -41,7 +41,7 @@ static FOLDERS: Mutex<Folders> = Mutex::new(Folders {
 });
 // Holding the .live file open tells other editors that a copy is in use.
 static LIVE: Mutex<Option<OwnedHandle>> = Mutex::new(None);
-static PENDING: Mutex<VecDeque<Wide>> = Mutex::new(VecDeque::new());
+static PENDING: Mutex<VecDeque<DrawingPath>> = Mutex::new(VecDeque::new());
 
 // Never hold a lock while showing a dialog: its message loop can return here.
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -263,7 +263,7 @@ unsafe fn json_text(j: *mut Json, name: &'static CStr) -> CString {
     }
 }
 
-fn target_allowed(path: &[u16]) -> bool {
+pub(crate) fn target_allowed(path: &[u16]) -> bool {
     if path.is_empty() || path.len() > 32_730 {
         return false;
     }
@@ -280,14 +280,100 @@ pub unsafe extern "C" fn plan_target(path: *mut u16) -> bool {
     target_allowed(wide_units(path))
 }
 
+/// A drawing name always fits the editor's path field, including its
+/// terminator. Preserve Windows code units exactly, including names not
+/// representable in UTF-8. An empty path means an untitled plan.
+#[derive(Clone)]
+pub struct DrawingPath(Wide);
+
+impl Default for DrawingPath {
+    fn default() -> Self {
+        Self(Wide::new(&[]))
+    }
+}
+
+impl DrawingPath {
+    pub fn new(units: &[u16]) -> Option<Self> {
+        (units.len() < DRAWING_PATH_UNITS && !units.contains(&0)).then(|| Self(Wide::new(units)))
+    }
+
+    /// # Safety
+    /// The host must supply a readable terminated string. Copy before
+    /// running any prompt that can reenter the editor or change the path.
+    pub unsafe fn from_native(path: *const u16) -> Option<Self> {
+        if path.is_null() {
+            return None;
+        }
+        // SAFETY: the input is borrowed only for the duration of this copy.
+        Self::new(unsafe { wide_units(path) })
+    }
+
+    pub fn units(&self) -> &[u16] {
+        self.0.units()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.units().is_empty()
+    }
+
+    /// Read-only pointer for legacy APIs whose declaration omits const.
+    pub fn as_ptr(&self) -> *mut u16 {
+        self.0.as_ptr()
+    }
+
+    pub fn has_extension(&self, suffix: &str) -> bool {
+        has_suffix(self.units(), suffix)
+    }
+
+    pub fn allowed_target(&self) -> bool {
+        target_allowed(self.units())
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        same_text(self.units(), other.units())
+    }
+
+    pub fn same_file_name(&self, other: &Self) -> bool {
+        // SAFETY: both paths are terminated and neither is modified.
+        unsafe { CompareStringOrdinal(self.as_ptr(), -1, other.as_ptr(), -1, 1) == 2 }
+    }
+
+    pub fn exists(&self) -> bool {
+        attributes(&self.0).is_ok()
+    }
+
+    pub fn current(editor: &App) -> Self {
+        let field = editor.path.as_array_of_cells();
+        let Some(n) = field.iter().position(|c| c.get() == 0) else {
+            return Self::default();
+        };
+        Self(Wide(field[..=n].iter().map(|c| c.get()).collect()))
+    }
+
+    pub fn store(&self, editor: &App) {
+        // The constructor checks capacity. Copy through the terminator only,
+        // with no long-lived reference into the editor across a dialog.
+        for (dest, unit) in editor
+            .path
+            .as_array_of_cells()
+            .iter()
+            .zip(self.units().iter().copied().chain([0]))
+        {
+            dest.set(unit);
+        }
+    }
+}
+
 fn drawing_path(path: &[u16]) -> bool {
     [".house", ".plan", ".json", ".ifc", ".dxf", ".dwg"]
         .iter()
         .any(|end| has_suffix(path, end))
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dropped_drawing(files: *mut c_void, path: *mut u16) -> bool {
+/// # Safety
+/// The drop handle belongs to the current WM_DROPFILES message and must
+/// remain valid until this function returns.
+pub unsafe fn drawing_from_drop(files: *mut c_void) -> Option<DrawingPath> {
     let n = if files.is_null() {
         0
     } else {
@@ -300,13 +386,25 @@ pub unsafe extern "C" fn dropped_drawing(files: *mut c_void, path: *mut u16) -> 
         }
         let mut name = vec![0; len + 1];
         let copied = DragQueryFileW(files, i, name.as_mut_ptr(), name.len() as u32);
-        let name = Wide::new(&name);
-        if copied as usize == len && drawing_path(name.units()) {
-            return put_wide(path, DRAWING_PATH_UNITS, name.units());
+        if copied as usize == len && drawing_path(&name[..len]) {
+            return DrawingPath::new(&name[..len]);
         }
     }
-    path.write(0);
-    false
+    None
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dropped_drawing(files: *mut c_void, path: *mut u16) -> bool {
+    if path.is_null() {
+        return false;
+    }
+    let drawing = drawing_from_drop(files);
+    put_wide(
+        path,
+        DRAWING_PATH_UNITS,
+        drawing.as_ref().map_or(&[], DrawingPath::units),
+    );
+    drawing.is_some()
 }
 
 #[no_mangle]
@@ -333,13 +431,21 @@ pub unsafe extern "C" fn plan_argument(argc: i32, argv: *mut *mut u16, path: *mu
 const OPEN_DRAWING: u64 = 1329672241;
 const PENDING_LIMIT: usize = 16;
 
+pub fn take_drawing() -> Option<DrawingPath> {
+    lock(&PENDING).pop_front()
+}
+
+pub fn clear_drawing_requests() {
+    lock(&PENDING).clear();
+}
+
 // The caller releases the path with the CRT's free.
 #[no_mangle]
 pub unsafe extern "C" fn next_drawing() -> *mut u16 {
-    let Some(path) = lock(&PENDING).pop_front() else {
+    let Some(path) = take_drawing() else {
         return null_mut();
     };
-    let n = path.0.len();
+    let n = path.units().len() + 1;
     let out = resize(null_mut(), n * size_of::<u16>()).cast::<u16>();
     put_wide(out, n, path.units());
     out
@@ -397,7 +503,7 @@ fn request_text(bytes: &[u8]) -> Option<Vec<u16>> {
 }
 
 // An empty request only brings the running editor forward.
-fn queue_drawing(pending: &mut VecDeque<Wide>, file: &[u16]) -> bool {
+fn queue_drawing(pending: &mut VecDeque<DrawingPath>, file: &[u16]) -> bool {
     if file.is_empty() {
         return true;
     }
@@ -410,7 +516,10 @@ fn queue_drawing(pending: &mut VecDeque<Wide>, file: &[u16]) -> bool {
     if pending.len() >= PENDING_LIMIT {
         return false;
     }
-    pending.push_back(Wide::new(file));
+    let Some(path) = DrawingPath::new(file) else {
+        return false;
+    };
+    pending.push_back(path);
     true
 }
 
@@ -1727,4 +1836,37 @@ mod tests {
         assert!(archive_folder().is_none());
         std::fs::remove_dir_all(&parent).unwrap();
     }
+}
+
+#[test]
+fn drawing_paths_preserve_code_units_and_cannot_overrun_the_editor() {
+    let editor = app();
+    let mut input = vec![b'x' as u16; DRAWING_PATH_UNITS - 1];
+    input[4] = 0xd801;
+    let path = DrawingPath::new(&input).unwrap();
+    path.store(&editor);
+    input.fill(32);
+    assert_eq!(DrawingPath::current(&editor).units(), path.units());
+    assert_eq!(path.units()[4], 0xd801);
+    assert!(DrawingPath::new(&[65, 0, 66]).is_none());
+    input.push(32);
+    assert!(DrawingPath::new(&input).is_none());
+    input.push(0);
+    // SAFETY: the input is terminated, but too long to store.
+    assert!(unsafe { DrawingPath::from_native(input.as_ptr()) }.is_none());
+    DrawingPath::default().store(&editor);
+    assert!(DrawingPath::current(&editor).is_empty());
+}
+
+#[test]
+fn import_extensions_ignore_case_and_folder_names() {
+    let path = |name: &str| DrawingPath::new(&utf16_text(name)).unwrap();
+    let house = path(r"C:\Folder.PLAN\example.house");
+    assert!(house.allowed_target());
+    assert!(!house.has_extension(".plan"));
+    let chief = path(r"C:\Folder\MODEL.Plan");
+    assert!(chief.has_extension(".plan"));
+    assert!(!chief.allowed_target());
+    assert!(chief.matches(&path(r"c:\folder\Model.plan")));
+    assert!(!path("model.plan. ").allowed_target());
 }

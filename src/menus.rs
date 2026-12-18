@@ -30,26 +30,36 @@ impl Menus {
     }
 }
 
-fn menu_label(out: &mut [std::mem::MaybeUninit<u16>], name: &[u16]) {
+fn menu_units(size: usize, name: &[u16], mut write: impl FnMut(usize, u16)) {
+    if size == 0 {
+        return;
+    }
     let mut used = 0;
-    for &ch in name {
+    for (i, &ch) in name.iter().enumerate() {
         let ampersand = ch == u16::from(b'&');
-        if used + 1 + usize::from(ampersand) >= out.len() {
+        let pair =
+            matches!(ch, 0xd800..=0xdbff) && matches!(name.get(i + 1), Some(0xdc00..=0xdfff));
+        if ch == 0 || used + 1 + usize::from(ampersand || pair) >= size {
             break;
         }
         if ampersand {
-            out[used].write(ch);
+            write(used, ch);
             used += 1;
         }
-        out[used].write(match ch {
-            9 | 10 | 13 => 32,
-            _ => ch,
-        });
+        write(
+            used,
+            match ch {
+                9 | 10 | 13 => 32,
+                _ => ch,
+            },
+        );
         used += 1;
     }
-    if let Some(end) = out.get_mut(used) {
-        end.write(0);
-    }
+    write(used, 0);
+}
+
+pub(crate) fn write_menu_label(out: &mut [u16], name: &[u16]) {
+    menu_units(out.len(), name, |index, unit| out[index] = unit);
 }
 
 /// # Safety
@@ -59,8 +69,11 @@ fn menu_label(out: &mut [std::mem::MaybeUninit<u16>], name: &[u16]) {
 pub unsafe extern "C" fn escape_menu(out: *mut u16, size: i32, name: *mut u16) {
     if size > 0 && !out.is_null() {
         let label = unsafe { crate::files::wide_units(name) };
-        let dest = unsafe { std::slice::from_raw_parts_mut(out.cast(), size as usize) };
-        menu_label(dest, label);
+        let dest: &mut [std::mem::MaybeUninit<u16>] =
+            unsafe { std::slice::from_raw_parts_mut(out.cast(), size as usize) };
+        menu_units(dest.len(), label, |i, unit| {
+            dest[i].write(unit);
+        });
     }
 }
 
@@ -188,63 +201,37 @@ pub unsafe extern "C" fn main_menu() -> *mut c_void {
     root
 }
 
-unsafe fn recent_plans(m: *mut c_void) {
-    let files: *mut Json = get(app().prefs.get(), c"recentFiles".as_ptr().cast_mut());
-    let n: i32 = count(files);
-    let path: *mut u16 = if n != 0 {
-        file_buffer()
-    } else {
-        null_mut::<u16>()
-    };
-    {
-        let mut i: i32 = 0;
-        while i < n && i < CLEAR_RECENT - RECENT_PLAN {
-            {
-                let mut label: [u16; 640] = [0; 640];
-                wide(path, PATH_CHARS, str(at(files, i)));
-                let len: usize = wcslen(path);
-                let skip: usize = if len > 300usize {
-                    (len - 300usize)
-                } else {
-                    0usize
-                };
-                let start: i32 = swprintf(
-                    &raw mut label as *mut u16,
-                    (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize),
-                    wide_ptr!("&%d  %ls"),
-                    (i + 1) % 10,
-                    if skip != 0 {
-                        wide_ptr!("...")
-                    } else {
-                        wide_ptr!("")
-                    },
-                );
-                escape_menu(
-                    (&raw mut label as *mut u16).offset(start as isize),
-                    (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) - start),
-                    path.offset(skip as isize),
-                );
-                AppendMenuW(
-                    m,
-                    0u32,
-                    (RECENT_PLAN + i) as u64,
-                    &raw mut label as *mut u16,
-                );
-            }
-            i += 1;
+fn recent_label(index: usize, path: &DrawingPath) -> Vec<u16> {
+    let units = path.units();
+    let mut skip = units.len().saturating_sub(300);
+    let mut label = vec![38, u16::from(b'0') + ((index + 1) % 10) as u16, 32, 32];
+    if skip != 0 {
+        // Keep the full path for opening. The menu shows its last 300
+        // units, starting after a split UTF-16 pair if necessary.
+        if matches!(units[skip], 0xdc00..=0xdfff) && matches!(units[skip - 1], 0xd800..=0xdbff) {
+            skip += 1;
         }
+        label.extend([46; 3]);
     }
-    free(path as *mut c_void);
-    if n != 0 {
-        AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
-        AppendMenuW(
-            m,
-            0u32,
-            CLEAR_RECENT as u64,
-            wide_ptr!("Clear Recent Files"),
-        );
+    menu_units(640 - label.len(), &units[skip..], |_, unit| {
+        label.push(unit)
+    });
+    label
+}
+
+unsafe fn recent_plans(m: *mut c_void) {
+    // Snapshot before calling Windows so a callback can update preferences.
+    let labels: Vec<_> = (0..CLEAR_RECENT - RECENT_PLAN)
+        .filter_map(|i| recent_drawing(i).map(|path| (i, recent_label(i as usize, &path))))
+        .collect();
+    for (i, label) in &labels {
+        AppendMenuW(m, 0, (RECENT_PLAN + i) as u64, label.as_ptr().cast_mut());
+    }
+    if labels.is_empty() {
+        AppendMenuW(m, 1, 0, wide_ptr!("No recent files"));
     } else {
-        AppendMenuW(m, 1u32, 0u64, wide_ptr!("No recent files"));
+        AppendMenuW(m, 2048, 0, null_mut());
+        AppendMenuW(m, 0, CLEAR_RECENT as u64, wide_ptr!("Clear Recent Files"));
     }
 }
 
@@ -294,11 +281,7 @@ unsafe fn definition_menu(m: *mut c_void, source: *mut i8) {
                 let mut name: [u16; 256] = [0; 256];
                 let mut label: [u16; 512] = [0; 512];
                 write_wide(&mut name, PlanRef::from_raw(item).text(c"name"));
-                escape_menu(
-                    &raw mut label as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    &raw mut name as *mut u16,
-                );
+                write_menu_label(&mut label, &name);
                 let mut mode: u32 = (if !templates && strcmp(id(item), selected0) == 0 {
                     8
                 } else {
@@ -552,4 +535,21 @@ pub unsafe extern "C" fn main_menu_popup(m: *mut c_void, view: i32) -> bool {
         }
     }
     return true;
+}
+
+#[test]
+fn recent_menu_keeps_shortcuts_and_never_splits_a_character() {
+    let name = format!("Q{}&{}", '\u{1f30d}', "x".repeat(298));
+    let path = DrawingPath::new(&name.encode_utf16().collect::<Vec<_>>()).unwrap();
+    let label = recent_label(9, &path);
+    assert_eq!(label.last(), Some(&0));
+    assert_eq!(
+        String::from_utf16(&label[..label.len() - 1]).unwrap(),
+        format!("&0  ...&&{}", "x".repeat(298))
+    );
+    let mut dest = [86; 4];
+    write_menu_label(&mut dest[..3], &[65, 0xd83c, 0xdf0d, 0]);
+    assert_eq!(dest, [65, 0, 86, 86]);
+    write_menu_label(&mut dest, &[65, 0xd83c, 0xdf0d, 0]);
+    assert_eq!(dest, [65, 0xd83c, 0xdf0d, 0]);
 }

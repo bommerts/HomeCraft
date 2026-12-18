@@ -431,6 +431,49 @@ fn show_message(text: &str) {
     unsafe { notice(text.as_mut_ptr()) };
 }
 
+/// The common dialog receives an initialized, full-size buffer. Take a
+/// fresh bounded copy of the result before releasing the dialog storage.
+///
+/// # Safety
+/// Call on the initialized desktop thread. The host's native_file must
+/// obey its ABI and retain no pointers after the modal dialog returns.
+pub unsafe fn choose_drawing(command: i32, current: &DrawingPath) -> Option<DrawingPath> {
+    let (save, ext, filter) = match command {
+        SAVE_PLAN | SAVE_AS => (true, "house", "Open Architect Plan (*.house)\0*.house\0JSON (*.json)\0*.json\0"),
+        OPEN_PLAN => (false, "house", "House plans (*.house, *.plan, *.json)\0*.house;*.plan;*.json\0Open Architect Plan (*.house)\0*.house\0Chief Architect plan (*.plan)\0*.plan\0JSON (*.json)\0*.json\0"),
+        CHIEF_OPEN => (false, "plan", "Chief Architect plan (*.plan)\0*.plan\0"),
+        IFC_OPEN => (false, "ifc", "IFC building (*.ifc)\0*.ifc\0"),
+        DXF_OPEN => (false, "dxf", "AutoCAD drawings (*.dxf, *.dwg)\0*.dxf;*.dwg\0"),
+        _ => return None,
+    };
+    let mut ext = wide_z(ext);
+    let mut filter = wide_z(filter);
+    let mut file = vec![0; DRAWING_PATH_UNITS];
+    if save {
+        if current.is_empty() {
+            let name = wide_z("My House.house");
+            file[..name.len()].copy_from_slice(&name);
+        } else {
+            file[..current.units().len()].copy_from_slice(current.units());
+        }
+    }
+    let _dialog = EditorGuard::enter();
+    if !native_file(
+        file.as_mut_ptr(),
+        save,
+        ext.as_mut_ptr(),
+        filter.as_mut_ptr(),
+    ) {
+        return None;
+    }
+    let n = file.iter().position(|&unit| unit == 0)?;
+    let path = DrawingPath::new(&file[..n])?;
+    if path.is_empty() || save && !check_format(path.units(), &ext[..ext.len() - 1]) {
+        return None;
+    }
+    Some(path)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn select_file(
     path: *mut u16,
@@ -444,11 +487,14 @@ pub unsafe extern "C" fn select_file(
     if !save {
         return true;
     }
-    let expected = wide_units(ext);
-    if matches_format(path_leaf(wide_units(path)), expected) {
+    check_format(wide_units(path), wide_units(ext))
+}
+
+fn check_format(path: &[u16], expected: &[u16]) -> bool {
+    if matches_format(path_leaf(path), expected) {
         return true;
     }
-    if same_ascii(expected, "house") && !plan_target(path) {
+    if same_ascii(expected, "house") && !crate::archives::target_allowed(path) {
         show_message(
             "Chief Architect .plan files are import-only. Choose a .house file to save your work.",
         );

@@ -551,6 +551,18 @@ impl<'a> PlanEdit<'a> {
         self.replace(name, Owned::string(Some(value.to_bytes())));
     }
 
+    pub(crate) fn set_strings<'s>(
+        &mut self,
+        name: &CStr,
+        values: impl IntoIterator<Item = &'s CStr>,
+    ) {
+        let mut list = Owned::new(ARRAY);
+        for value in values {
+            list.push(Owned::string(Some(value.to_bytes())));
+        }
+        self.replace(name, list);
+    }
+
     pub(crate) fn set_flag(&mut self, name: &CStr, value: bool) {
         self.replace(name, Owned::boolean(value));
     }

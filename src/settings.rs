@@ -103,24 +103,7 @@ pub unsafe extern "C" fn preferences_init(dir: *mut u16) {
         app().templates_path.as_ptr().cast::<u16>(),
         32u32 * 1024u32 * 1024u32,
     ));
-    let recent: *mut Json = get(app().prefs.get(), c"recentFiles".as_ptr().cast_mut());
-    if recent.is_null() || (*recent).kind != ARRAY {
-        put(
-            app().prefs.get(),
-            c"recentFiles".as_ptr().cast_mut(),
-            node(ARRAY),
-        );
-    } else {
-        {
-            let mut i: i32 = count(recent) - 1;
-            while i >= 0 {
-                if i >= 10 || (*str(at(recent, i))) == 0 {
-                    remove_at(recent, i);
-                }
-                i -= 1;
-            }
-        }
-    }
+    normalize_recent(PlanEdit::from_raw(app().prefs.get()));
     if ensure(app().templates.get(), c"items".as_ptr().cast_mut(), ARRAY).is_null() {
         put(
             app().templates.get(),
@@ -180,62 +163,84 @@ pub unsafe extern "C" fn preferences_apply() {
     );
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn preferences_recent(path: *mut u16) {
-    if path.is_null() || (*path) == 0 || app().prefs.get().is_null() || wcslen(path) >= 32768usize {
+const RECENT_LIMIT: usize = 10;
+
+fn recent_path(item: PlanRef<'_>) -> Option<DrawingPath> {
+    let path: Vec<_> = windows_units(item.as_text())
+        .take(DRAWING_PATH_UNITS)
+        .collect();
+    DrawingPath::new(&path).filter(|p| !p.is_empty())
+}
+
+fn normalize_recent(mut prefs: PlanEdit<'_>) {
+    let list = prefs.view().field(c"recentFiles");
+    if list.kind() != ARRAY {
+        prefs.set_strings(c"recentFiles", []);
         return;
     }
-    let n: i32 = WideCharToMultiByte(
-        65001u32,
-        128u32,
-        path,
-        -1i32,
-        null_mut::<i8>(),
-        0,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    );
-    if n == 0 {
-        return;
+    let keep: Vec<_> = list
+        .children()
+        .enumerate()
+        .map(|(index, item)| index < RECENT_LIMIT && recent_path(item).is_some())
+        .collect();
+    prefs.field(c"recentFiles").retain_slots(&keep);
+}
+
+/// # Safety
+/// Read on the desktop thread with live preferences. No tree reference
+/// escapes the call, even when opening the drawing dispatches messages.
+pub unsafe fn recent_drawing(index: i32) -> Option<DrawingPath> {
+    if !(0..RECENT_LIMIT as i32).contains(&index) {
+        return None;
     }
-    let file: *mut i8 = (resize(null_mut::<c_void>(), n as usize) as *mut i8);
-    WideCharToMultiByte(
-        65001u32,
-        128u32,
-        path,
-        -1i32,
-        file,
-        n,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    );
-    let old: *mut Json = get(app().prefs.get(), c"recentFiles".as_ptr().cast_mut());
-    let recent: *mut Json = node(ARRAY);
-    push(recent, string_value(file));
-    free(file as *mut c_void);
-    let other: *mut u16 = file_buffer();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(old) {
-            {
-                wide(other, PATH_CHARS, str(at(old, i)));
-                if (*other as i32) != 0 && CompareStringOrdinal(path, -1i32, other, -1i32, 1) != 2 {
-                    push(recent, copy(at(old, i)));
-                }
-                if count(recent) >= 10 {
-                    break 'cycle1;
+    recent_path(
+        PlanRef::from_raw(app().prefs.get())
+            .field(c"recentFiles")
+            .at(index),
+    )
+}
+
+fn remember_path(mut prefs: PlanEdit<'_>, path: &DrawingPath) -> bool {
+    if path.is_empty() || prefs.view().is_null() {
+        return false;
+    }
+    // Match WideCharToMultiByte with WC_ERR_INVALID_CHARS. A path that
+    // cannot be represented in the JSON preferences is never substituted.
+    let Ok(text) = String::from_utf16(path.units()) else {
+        return false;
+    };
+    let Ok(first) = std::ffi::CString::new(text) else {
+        return false;
+    };
+    let mut files = Vec::with_capacity(RECENT_LIMIT);
+    files.push(first);
+    for old in prefs.view().field(c"recentFiles").children() {
+        if let Some(other) = recent_path(old) {
+            if !path.same_file_name(&other) {
+                files.push(old.as_text().to_owned());
+                if files.len() == RECENT_LIMIT {
+                    break;
                 }
             }
-            i += 1;
         }
     }
-    free(other as *mut c_void);
-    put(
-        app().prefs.get(),
-        c"recentFiles".as_ptr().cast_mut(),
-        recent,
-    );
-    preferences_save();
+    prefs.set_strings(c"recentFiles", files.iter().map(|s| s.as_c_str()));
+    true
+}
+
+/// # Safety
+/// The desktop must own editable preferences on the current thread.
+pub unsafe fn remember_drawing(path: &DrawingPath) {
+    if remember_path(PlanEdit::from_raw(app().prefs.get()), path) {
+        preferences_save();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn preferences_recent(path: *mut u16) {
+    if let Some(path) = DrawingPath::from_native(path) {
+        remember_drawing(&path);
+    }
 }
 
 unsafe fn standard_wall(w: *mut Json) -> bool {
@@ -3307,4 +3312,40 @@ pub unsafe extern "C" fn settings_action(cmd: i32) -> bool {
         }
     }
     return true;
+}
+
+#[test]
+fn recent_files_deduplicate_windows_names_and_reject_bad_utf16() {
+    let mut prefs = crate::json::Owned::empty_object();
+    let new = |s: &str| DrawingPath::new(&s.encode_utf16().collect::<Vec<_>>()).unwrap();
+    for i in 0..12 {
+        assert!(remember_path(
+            prefs.edit(),
+            &new(&format!("C:\\Étude\\{i}.house"))
+        ));
+    }
+    assert!(remember_path(prefs.edit(), &new("c:\\étude\\6.house")));
+    let invalid = DrawingPath::new(&[0xd801]).unwrap();
+    assert!(!remember_path(prefs.edit(), &invalid));
+    assert!(!remember_path(prefs.edit(), &DrawingPath::default()));
+    let list = prefs.view().field(c"recentFiles");
+    assert_eq!(list.count(), 10);
+    assert_eq!(list.at(0).as_text(), c"c:\\étude\\6.house");
+    assert_eq!(list.at(1).as_text(), c"C:\\Étude\\11.house");
+    assert_eq!(list.at(9).as_text(), c"C:\\Étude\\2.house");
+}
+
+#[test]
+fn recent_preferences_are_compacted_without_changing_valid_order() {
+    let mut prefs =
+        crate::json::Owned::from_bytes(br#"{"recentFiles":["","a",17,null,"b"]}"#).unwrap();
+    normalize_recent(prefs.edit());
+    let list = prefs.view().field(c"recentFiles");
+    assert_eq!(list.count(), 2);
+    assert_eq!(list.at(0).as_text(), c"a");
+    assert_eq!(list.at(1).as_text(), c"b");
+    let long = std::ffi::CString::new("x".repeat(DRAWING_PATH_UNITS)).unwrap();
+    prefs.edit().set_strings(c"recentFiles", [long.as_c_str()]);
+    normalize_recent(prefs.edit());
+    assert_eq!(prefs.view().field(c"recentFiles").count(), 0);
 }

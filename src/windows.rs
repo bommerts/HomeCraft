@@ -26,11 +26,6 @@ fn desktop_available() -> bool {
     matches!(DESKTOP_PHASE.get(), Phase::Running | Phase::Closing)
 }
 
-const filter: &[u16; 60] = &[
-    79u16, 112, 101, 110, 32, 65, 114, 99, 104, 105, 116, 101, 99, 116, 32, 80, 108, 97, 110, 32,
-    40, 42, 46, 104, 111, 117, 115, 101, 41, 0, 42, 46, 104, 111, 117, 115, 101, 0, 74, 83, 79, 78,
-    32, 40, 42, 46, 106, 115, 111, 110, 41, 0, 42, 46, 106, 115, 111, 110, 0, 0,
-];
 const VIEWS: [*mut u16; 8] = [
     wide_ptr!("Floor Plan"),
     wide_ptr!("3D Overview"),
@@ -2194,43 +2189,34 @@ unsafe fn save(save_as: bool) -> bool {
     if !finish_measure(true, true) {
         return false;
     }
-    let path: *mut u16 = file_buffer();
-    wcscpy(
-        path,
-        if (*(app().path.as_ptr().cast::<u16>()) as i32) != 0 {
-            (app().path.as_ptr().cast::<u16>())
-        } else {
-            wide_ptr!("My House.house")
-        },
-    );
-    if ((save_as as i32) != 0 || (*(app().path.as_ptr().cast::<u16>())) == 0)
-        && !select_file(path, true, wide_ptr!("house"), filter.as_ptr().cast_mut())
-    {
-        free(path as *mut c_void);
-        return false;
-    }
-    if !plan_target(path) {
-        free(path as *mut c_void);
+    let current = DrawingPath::current(&app());
+    let path = if save_as || current.is_empty() {
+        let Some(path) = choose_drawing(SAVE_AS, &current) else {
+            return false;
+        };
+        path
+    } else {
+        current
+    };
+    if !path.allowed_target() {
         notice(wide_ptr!(
             "Chief Architect .plan files are import-only. Choose a .house file to save your work."
         ));
         return false;
     }
     let result: i32 = save_with_archive(
-        path,
+        path.as_ptr(),
         app().current_snapshot().map_or(null_mut(), |s| s.json),
         null_mut::<_SYSTEMTIME>(),
     );
     if result == SAVE_ERROR {
-        free(path as *mut c_void);
         notice(wide_ptr!(
             "Unable to save the plan. The existing file was left in place."
         ));
         return false;
     }
-    wcscpy(app().path.as_ptr().cast::<u16>(), path);
-    preferences_recent(path);
-    free(path as *mut c_void);
+    path.store(&app());
+    remember_drawing(&path);
     mark_saved(app().doc.as_ptr());
     recovery_close(true);
     update_ui();
@@ -2272,14 +2258,14 @@ unsafe fn proceed() -> bool {
     return answer == 7 || (answer == 6 && (save(false) as i32) != 0);
 }
 
-unsafe fn replace_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
+unsafe fn replace_plan(p: *mut Json, path: &DrawingPath, recovered: bool) -> bool {
     if p.is_null() {
         notice(wide_ptr!(
             "Could not read this plan. Check the file format and the 32 MB size limit."
         ));
         return false;
     }
-    let converted: bool = (*path as i32) != 0 && num(p, c"version".as_ptr().cast_mut()) == 1.0f64;
+    let converted = !path.is_empty() && num(p, c"version".as_ptr().cast_mut()) == 1.0f64;
     recording_finish();
     cancel_drag();
     if !load_doc(app().doc.as_ptr(), p) {
@@ -2295,15 +2281,15 @@ unsafe fn replace_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
     clear_camera();
     render_reset();
     dispose_plots();
-    wcscpy(app().path.as_ptr().cast::<u16>(), path);
+    path.store(&app());
     app().zoom_count.set(0);
     app().wheel_tick.set(0u64);
     drop(app().cad_points.get());
     app().cad_points.set(null_mut::<Json>());
     recovery_close(true);
     preferences_apply();
-    if !recovered && (*path as i32) != 0 {
-        preferences_recent(path);
+    if !recovered && !path.is_empty() {
+        remember_drawing(path);
     }
     if (converted as i32) != 0 || (recovered as i32) != 0 {
         {
@@ -2348,23 +2334,28 @@ unsafe fn replace_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn install_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
+    let Some(path) = DrawingPath::from_native(path) else {
+        drop(p);
+        return false;
+    };
+    install_drawing(p, &path, recovered)
+}
+
+unsafe fn install_drawing(p: *mut Json, path: &DrawingPath, recovered: bool) -> bool {
     if !p.is_null() && !proceed() {
         drop(p);
         return false;
     }
-    return replace_plan(p, path, recovered);
+    replace_plan(p, path, recovered)
 }
 
-unsafe fn open_path(path: *mut u16) -> bool {
-    if ((*path) == 0
-        || wcslen(path) >= (((size_of::<[u16; 32768]>() / size_of::<u16>()) as i32) as usize))
-    {
+unsafe fn open_path(path: &DrawingPath) -> bool {
+    if path.is_empty() {
         return false;
     }
-    let ext: *mut u16 = wcsrchr(path, 46u16);
-    if !ext.is_null() && _wcsicmp(ext, wide_ptr!(".plan")) == 0 {
+    if path.has_extension(".plan") {
         let mut report: ChiefReport = zeroed::<ChiefReport>();
-        let p: *mut Json = read_chief(path, &raw mut report);
+        let p: *mut Json = read_chief(path.as_ptr(), &raw mut report);
         let mut summary: [u16; 2048] = [0; 2048];
         chief_summary(&raw mut report, p, &raw mut summary as *mut u16);
         if p.is_null() {
@@ -2377,19 +2368,23 @@ unsafe fn open_path(path: *mut u16) -> bool {
                 (1 | 64) as u32,
             ) == 1
             {
-                return install_plan(p, wide_ptr!(""), true);
+                return install_drawing(p, &DrawingPath::default(), true);
             } else {
                 drop(p);
             }
         }
-    } else if !ext.is_null() && _wcsicmp(ext, wide_ptr!(".ifc")) == 0 {
+    } else if path.has_extension(".ifc") {
         let mut skipped: i32 = 0;
         let mut summary: [u16; 2048] = [0; 2048];
         let previous: *mut c_void = SetCursor(LoadCursorW(
             null_mut::<c_void>(),
             (32514u16 as u64) as *mut u16,
         ));
-        let p: *mut Json = read_ifc_details(path, &raw mut skipped, &raw mut summary as *mut u16);
+        let p: *mut Json = read_ifc_details(
+            path.as_ptr(),
+            &raw mut skipped,
+            &raw mut summary as *mut u16,
+        );
         SetCursor(previous);
         if p.is_null() {
             notice(wide_ptr!(
@@ -2403,22 +2398,20 @@ unsafe fn open_path(path: *mut u16) -> bool {
                 (1 | 64) as u32,
             ) == 1
             {
-                return install_plan(p, wide_ptr!(""), true);
+                return install_drawing(p, &DrawingPath::default(), true);
             } else {
                 drop(p);
             }
         }
-    } else if !ext.is_null()
-        && (_wcsicmp(ext, wide_ptr!(".dxf")) == 0 || _wcsicmp(ext, wide_ptr!(".dwg")) == 0)
-    {
-        let dwg: bool = _wcsicmp(ext, wide_ptr!(".dwg")) == 0;
+    } else if path.has_extension(".dxf") || path.has_extension(".dwg") {
+        let dwg = path.has_extension(".dwg");
         let mut exe: [u16; 260] = [0; 260];
         if (dwg as i32) != 0 && !find_converter(&raw mut exe as *mut u16) {
             notice(wide_ptr!("DWG requires ODA File Converter. Install it in Program Files or import an ASCII DXF drawing."));
             return false;
         }
         let result: i32 = import_drawing(
-            path,
+            path.as_ptr(),
             (if (dwg as i32) != 0 {
                 (&raw mut exe as *mut u16)
             } else {
@@ -2438,7 +2431,7 @@ unsafe fn open_path(path: *mut u16) -> bool {
         fit_plan();
         return true;
     } else {
-        return (proceed() as i32) != 0 && (replace_plan(read_plan(path), path, false) as i32) != 0;
+        return proceed() && replace_plan(read_plan(path.as_ptr()), path, false);
     }
     return false;
 }
@@ -2494,20 +2487,10 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
         }
         return;
     }
-    if cmd >= RECENT_PLAN && cmd < CLEAR_RECENT {
-        let path: *mut u16 = file_buffer();
-        wide(
-            path,
-            PATH_CHARS,
-            str(at(
-                get(app().prefs.get(), c"recentFiles".as_ptr().cast_mut()),
-                cmd - RECENT_PLAN,
-            )),
-        );
-        if (*path) != 0 {
-            open_path(path);
+    if (RECENT_PLAN..CLEAR_RECENT).contains(&cmd) {
+        if let Some(path) = recent_drawing(cmd - RECENT_PLAN) {
+            open_path(&path);
         }
-        free(path as *mut c_void);
         return;
     }
     if is_library_command(cmd) {
@@ -2546,7 +2529,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
         return;
     }
     if cmd >= TEMPLATES && cmd < STYLES {
-        install_plan(
+        install_drawing(
             plan_from_template(
                 at(
                     get(app().lib.get().data, c"templates".as_ptr().cast_mut()),
@@ -2558,7 +2541,7 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
                     true,
                 ),
             ),
-            wide_ptr!(""),
+            &DrawingPath::default(),
             false,
         );
         return;
@@ -2599,30 +2582,16 @@ pub unsafe extern "C" fn dispatch(cmd: i32) {
     'cases2: {
         match cmd {
             SAMPLE_HOUSE => {
-                install_plan(sample_plan(), wide_ptr!(""), false);
+                install_drawing(sample_plan(), &DrawingPath::default(), false);
             }
             NEW_PLAN => {
-                install_plan(default_plan(), wide_ptr!(""), false);
+                install_drawing(default_plan(), &DrawingPath::default(), false);
                 return;
             }
             OPEN_PLAN | CHIEF_OPEN | IFC_OPEN | DXF_OPEN => {
-                let path: *mut u16 = file_buffer();
-                let mut ext: *mut u16 = wide_ptr!("house");
-                let mut types: *mut u16 = wide_ptr!("House plans (*.house, *.plan, *.json)\0*.house;*.plan;*.json\0Open Architect Plan (*.house)\0*.house\0Chief Architect plan (*.plan)\0*.plan\0JSON (*.json)\0*.json\0");
-                if cmd == CHIEF_OPEN {
-                    ext = wide_ptr!("plan");
-                    types = wide_ptr!("Chief Architect plan (*.plan)\0*.plan\0");
-                } else if cmd == IFC_OPEN {
-                    ext = wide_ptr!("ifc");
-                    types = wide_ptr!("IFC building (*.ifc)\0*.ifc\0");
-                } else if cmd == DXF_OPEN {
-                    ext = wide_ptr!("dxf");
-                    types = wide_ptr!("AutoCAD drawings (*.dxf, *.dwg)\0*.dxf;*.dwg\0");
+                if let Some(path) = choose_drawing(cmd, &DrawingPath::default()) {
+                    open_path(&path);
                 }
-                if select_file(path, false, ext, types) {
-                    open_path(path);
-                }
-                free(path as *mut c_void);
                 return;
             }
             SAVE_PLAN | SAVE_AS => {
@@ -3765,12 +3734,11 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 }
             }
             563 => {
-                let path: *mut u16 = file_buffer();
-                let drop0: *mut c_void = wp as *mut c_void;
-                let valid: bool = dropped_drawing(drop0, path);
-                DragFinish(drop0);
-                if valid {
-                    open_path(path);
+                let files = wp as *mut c_void;
+                let path = drawing_from_drop(files);
+                DragFinish(files);
+                if let Some(path) = path {
+                    open_path(&path);
                 } else {
                     SetWindowTextW(
                         app().status.get(),
@@ -3779,7 +3747,6 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                         ),
                     );
                 }
-                free(path as *mut c_void);
                 return 0i64;
             }
             16 => {
@@ -3926,31 +3893,19 @@ pub unsafe extern "C" fn desktop_start(path: *mut u16) {
     {
         return;
     }
-    let opened: bool = (*path as i32) != 0 && (open_path(path) as i32) != 0;
-    if !opened
-        && (is(
+    let path = DrawingPath::from_native(path).unwrap_or_default();
+    if !open_path(&path)
+        && is(
             app().prefs.get(),
             c"startup".as_ptr().cast_mut(),
             c"last".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+        )
     {
-        let last: *mut u16 = file_buffer();
-        wide(
-            last,
-            PATH_CHARS,
-            str(at(
-                get(app().prefs.get(), c"recentFiles".as_ptr().cast_mut()),
-                0,
-            )),
-        );
-        if (*last as i32) != 0
-            && _wcsicmp(last, path) != 0
-            && GetFileAttributesW(last) != (-1i32 as u32)
-        {
-            open_path(last);
+        if let Some(last) = recent_drawing(0) {
+            if !last.matches(&path) && last.exists() {
+                open_path(&last);
+            }
         }
-        free(last as *mut c_void);
     }
     recovery_dialog(true);
 }
@@ -3960,20 +3915,13 @@ pub unsafe extern "C" fn desktop_requests() {
     if !on_editor_thread() || editor_busy() || DESKTOP_PHASE.get() != Phase::Running {
         return;
     }
-    let mut path: *mut u16 = null_mut::<u16>();
-    while (IsWindowEnabled(app().main.get()) != 0 && GetCapture().is_null() && {
-        let value = next_drawing();
-        path = value;
-        value
-    } != (null_mut::<
-        c_void,
-    >()
-        as *mut u16))
-    {
-        if _wcsicmp(path, app().path.as_ptr().cast::<u16>()) != 0 {
-            open_path(path);
+    while IsWindowEnabled(app().main.get()) != 0 && GetCapture().is_null() {
+        let Some(path) = take_drawing() else {
+            break;
+        };
+        if !path.matches(&DrawingPath::current(&app())) {
+            open_path(&path);
         }
-        free(path as *mut c_void);
     }
 }
 
@@ -4057,13 +4005,7 @@ unsafe fn dispose_desktop() {
     vr_stop();
     release_gl();
     clear_walk_world();
-    loop {
-        let path = next_drawing();
-        if path.is_null() {
-            break;
-        }
-        free(path.cast());
-    }
+    clear_drawing_requests();
     free_faces(app().faces.as_ptr());
     render_reset();
     dispose_plots();
