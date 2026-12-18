@@ -1210,7 +1210,7 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
     let Some(w) = m.work.as_mut() else {
         return false;
     };
-    let mut dxf: *mut DxfWriter = null_mut::<DxfWriter>();
+    let mut dxf = None;
     let mut ds: Option<Studio> = None;
     let scale: f64 = model_scale(m.options);
     let mut base: V3 = times(plus(m.bounds.lo, m.bounds.hi), 0.5f64);
@@ -1233,10 +1233,10 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
         chunk(f, 256u16, 10u32);
         write_bytes(f, &1.0f32.to_ne_bytes());
     } else {
-        dxf = dxf_begin(m.options);
-        if !dxf_ready(dxf) {
-            return dxf_finish(dxf, null_mut::<c_void>());
-        }
+        let Some(writer) = DxfWriter::new(PlanRef::from_raw(m.options)) else {
+            return false;
+        };
+        dxf = Some(writer);
     }
     let mut ok: bool = true;
     for part in &m.pieces {
@@ -1249,8 +1249,10 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
             ok = false;
             break;
         }
-        if !dxf.is_null() {
-            dxf_layer(dxf, part.group.as_ptr().cast_mut(), true);
+        if let Some(writer) = dxf.as_deref_mut() {
+            let group = part.group.map(|byte| byte as u8);
+            let label = std::ffi::CStr::from_bytes_until_nul(&group).unwrap_or(c"0");
+            writer.select_layer(if label.is_empty() { c"0" } else { label });
         }
         for corner in w.index[..g.indices as usize].chunks_exact(3) {
             if !ok {
@@ -1260,8 +1262,8 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
             for (point, id0) in q.iter_mut().zip(corner) {
                 *point = world_point(part, &w.v[*id0 as usize]);
             }
-            if !dxf.is_null() {
-                ok = write_triangle(dxf, &q, color0);
+            if let Some(writer) = dxf.as_deref_mut() {
+                ok = write_triangle(writer, &q, color0);
                 continue;
             }
             let n: [f32; 3] = w.v[corner[0] as usize].n;
@@ -1299,8 +1301,8 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
         }
         ok = ok && model_size_ok(f);
     }
-    if !dxf.is_null() {
-        return dxf_finish(dxf, (if ok { f } else { null_mut::<c_void>() }));
+    if let Some(writer) = dxf {
+        return ok && writer.finish(f);
     }
     if let Some(ds) = ds.as_mut() {
         ok = ok && studio_flush(ds, f);

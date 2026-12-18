@@ -1,5 +1,5 @@
 use crate::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 /* Keep the entity section on disk until the layer table and extents are known.
 Closing the handle removes the spool, including on a failed export. */
 
@@ -60,48 +60,136 @@ const FIRST_LAYER: i32 = 256;
 const FIRST_HANDLE: i32 = 65536;
 const MAX_ENTITIES: i32 = 2000000;
 const MAX_BYTES: i64 = 512 * 1024 * 1024;
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct OutLayer {
-    pub name: [i8; 256],
-    pub counts: [i32; 256],
-    pub aci: i32,
+    name: CString,
+    counts: [i32; 256],
+    aci: i32,
 }
-impl Default for OutLayer {
-    fn default() -> Self {
-        Self {
-            name: [0; 256],
-            counts: [0; 256],
-            aci: 0,
+
+/// Layer order determines the entity handles. Keep first-use order even when
+/// the drawing references the same layer with different capitalization.
+#[derive(Default)]
+struct Layers {
+    rows: Vec<OutLayer>,
+    index: std::collections::HashMap<Vec<u8>, usize>,
+    current: Option<usize>,
+    name: CString,
+}
+
+impl Layers {
+    fn select(&mut self, name: CString) {
+        self.name = name;
+        self.current = None;
+    }
+
+    fn active(&mut self) -> Option<&mut OutLayer> {
+        let index = match self.current {
+            Some(i) => i,
+            None => {
+                let key = self.name.as_bytes().to_ascii_uppercase();
+                let i = if let Some(&i) = self.index.get(&key) {
+                    i
+                } else {
+                    if self.rows.len() >= MAX_OUTPUT_LAYERS as usize {
+                        return None;
+                    }
+                    let i = self.rows.len();
+                    self.rows.push(OutLayer {
+                        name: self.name.clone(),
+                        counts: [0; 256],
+                        aci: 7,
+                    });
+                    self.index.insert(key, i);
+                    i
+                };
+                self.current = Some(i);
+                i
+            }
+        };
+        self.rows.get_mut(index)
+    }
+
+    fn record(&mut self, aci: i32) -> bool {
+        let Some(row) = self.active() else {
+            return false;
+        };
+        let Some(count) = row.counts.get_mut(aci as usize) else {
+            return false;
+        };
+        *count += 1;
+        if row.counts[aci as usize] > row.counts[row.aci as usize] {
+            row.aci = aci;
+        }
+        true
+    }
+}
+
+/// The C interface sees this as an opaque pointer. Only the writer owns its
+/// scratch stream. Closing it also deletes the temporary file.
+pub struct DxfWriter {
+    file: std::ptr::NonNull<c_void>,
+    unit_code: i32,
+    box_: Bounds,
+    zmin: f64,
+    zmax: f64,
+    zoom: f64,
+    scale: f64,
+    count: i32,
+    layers: Layers,
+    prefix: String,
+    modern: bool,
+    rgb: bool,
+    fills: bool,
+    patterns: bool,
+    centerlines: bool,
+    failed: bool,
+}
+
+impl Drop for DxfWriter {
+    fn drop(&mut self) {
+        // SAFETY: the stream is opened once by new and never handed to another owner.
+        unsafe {
+            fclose(self.file.as_ptr());
         }
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct DxfWriter {
-    pub file: *mut c_void,
-    unit_code: i32,
-    pub box_: Bounds,
-    pub zmin: f64,
-    pub zmax: f64,
-    pub zoom: f64,
-    pub scale: f64,
-    pub options: *mut Json,
-    pub n: i32,
-    pub allocated: i32,
-    pub count: i32,
-    pub layer: i32,
-    pub hash: *mut i32,
-    layers: *mut OutLayer,
-    pub prefix: [i8; 512],
-    pub name: [i8; 256],
-    pub rgb: bool,
-    pub fills: bool,
-    pub patterns: bool,
-    pub centerlines: bool,
-    pub failed: bool,
+impl DxfWriter {
+    pub(crate) fn new(options: PlanRef<'_>) -> Option<Box<Self>> {
+        let unit = drawing_unit(options.text(c"units"));
+        let rgb = !options.option(c"aci", true);
+        // SAFETY: scratch_stream has no input pointers and transfers ownership.
+        let file = std::ptr::NonNull::new(unsafe { scratch_stream() })?;
+        let mut writer = Box::new(Self {
+            file,
+            unit_code: unit.code,
+            box_: Bounds::default(),
+            zmin: 0.0,
+            zmax: 0.0,
+            zoom: clamp(options.number(c"zoom", 2.0), 0.01, 256.0),
+            scale: unit.scale.recip(),
+            count: 0,
+            layers: Layers::default(),
+            prefix: String::new(),
+            modern: rgb || options.is(c"version", c"AC1018"),
+            rgb,
+            fills: options.option(c"fills", true),
+            patterns: options.option(c"patterns", true),
+            centerlines: options.flag(c"centerlines"),
+            failed: false,
+        });
+        writer.select_layer(c"0");
+        writer.layers.active()?;
+        Some(writer)
+    }
+
+    pub(crate) fn select_layer(&mut self, name: &CStr) {
+        if !self.failed {
+            self.layers.select(ascii_layer(&self.prefix, name));
+        }
+    }
 }
+
 fn to_rgb(c: u32) -> u32 {
     return (((((((c as u64) & 255u64) as u8) as u32) << 16)
         | ((((((((c as u16) as i32) >> 8) as u64) & 255u64) as u8) as u32) << 8))
@@ -113,231 +201,112 @@ fn from_rgb(c: u32) -> u32 {
         | (((c as u8) as u32) << 16));
 }
 
-unsafe fn ascii_layer(out: *mut i8, name: *mut i8) {
-    let mut wide0: [u16; 1536] = [0; 1536];
-    wide(
-        &raw mut wide0 as *mut u16,
-        ((size_of::<[u16; 1536]>() / size_of::<u16>()) as i32),
-        name,
-    );
-    let mut p: i32 = 0;
-    let mut space: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while ((wide0[i as usize] as i32) != 0 && p < 250) {
-            {
-                let c: u16 = wide0[i as usize];
-                if ((c as i32) <= 32) {
-                    space = p > 0;
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((space as i32) != 0 && p < 249) {
-                    (*out.offset({
-                        let old = p;
-                        p += 1;
-                        old
-                    } as isize)) = 32 as i8;
-                }
-                space = false;
-                if (c as i32) >= 127 {
-                    let pair: bool = ((c as i32) >= 55296 && (c as i32) <= 56319);
-                    if p + (if (pair as i32) != 0 { 14 } else { 7 }) > 250 {
-                        break 'cycle1;
-                    }
-                    p += snprintf(
-                        out.offset(p as isize),
-                        256usize - (p as usize),
-                        c"\\U+%04X".as_ptr().cast_mut(),
-                        c as u32,
-                    );
-                    if ((pair as i32) != 0
-                        && (wide0[(i + 1) as usize] as i32) >= 56320
-                        && (wide0[(i + 1) as usize] as i32) <= 57343)
-                    {
-                        p += snprintf(
-                            out.offset(p as isize),
-                            256usize - (p as usize),
-                            c"\\U+%04X".as_ptr().cast_mut(),
-                            wide0[{
-                                i += 1;
-                                i
-                            } as usize] as u32,
-                        );
-                    }
-                } else {
-                    (*out.offset({
-                        let old = p;
-                        p += 1;
-                        old
-                    } as isize)) =
-                        ((if !strchr(c"<>/\\\":;?*|=,`".as_ptr().cast_mut(), c as i32).is_null() {
-                            95
-                        } else {
-                            ((c as i8) as i32)
-                        }) as i8);
-                }
+/// Match the native byte limits. Drop incomplete UTF-8 sequences at a cut.
+fn limited_name(value: &CStr, limit: usize) -> String {
+    let bytes = value.to_bytes();
+    bytes[..limit.min(bytes.len())]
+        .utf8_chunks()
+        .map(|part| part.valid())
+        .collect()
+}
+
+fn ascii_layer(prefix: &str, name: &CStr) -> CString {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(64);
+    let mut space = false;
+    let name = limited_name(name, 900);
+    for ch in prefix.chars().chain(name.chars()) {
+        if out.len() >= 250 {
+            break;
+        }
+        if ch <= ' ' {
+            space = !out.is_empty();
+            continue;
+        }
+        if space && out.len() < 249 {
+            out.push(' ');
+        }
+        space = false;
+        if ch >= '\x7f' {
+            if out.len() + 7 * ch.len_utf16() > 250 {
+                break;
             }
-            i += 1;
-        }
-    }
-    if p == 0 {
-        (*out.offset({
-            let old = p;
-            p += 1;
-            old
-        } as isize)) = 48 as i8;
-    }
-    (*out.offset(p as isize)) = 0 as i8;
-}
-
-unsafe fn output_layer(w: *mut DxfWriter) -> i32 {
-    if (*w).layer >= 0 {
-        return (*w).layer;
-    }
-    let mut key: u32 = 2166136261u32;
-    {
-        let mut p: *mut i8 = &raw mut (*w).name as *mut i8;
-        while (*p) != 0 {
-            key = (key ^ (toupper((*p as u8) as i32) as u32)).wrapping_mul(16777619);
-            p = p.add(1);
-        }
-    }
-    key %= (2 * MAX_OUTPUT_LAYERS) as u32;
-    while (*(*w).hash.offset(key as isize)) != 0 {
-        let i: i32 = (*(*w).hash.offset(key as isize)) - 1;
-        if _stricmp(
-            &raw mut (*(*w).layers.offset(i as isize)).name as *mut i8,
-            &raw mut (*w).name as *mut i8,
-        ) == 0
-        {
-            return {
-                let value = i;
-                (*w).layer = value;
-                value
-            };
-        }
-        key = (key + 1u32) % ((2 * MAX_OUTPUT_LAYERS) as u32);
-    }
-    if (*w).n >= MAX_OUTPUT_LAYERS {
-        (*w).failed = true;
-        return 0;
-    }
-    if (*w).n == (*w).allocated {
-        (*w).allocated = if (*w).allocated != 0 {
-            (2 * (*w).allocated)
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                write!(&mut out, "\\U+{unit:04X}").unwrap();
+            }
+        } else if "<>/\\\":;?*|=,\x60".contains(ch) {
+            out.push('_');
         } else {
-            16
-        };
-        (*w).layers = (resize(
-            (*w).layers as *mut c_void,
-            (((*w).allocated as usize) * size_of::<OutLayer>()),
-        ) as *mut OutLayer);
+            out.push(ch);
+        }
     }
-    let layer: *mut OutLayer = (*w).layers.offset((*w).n as isize);
-    (*layer) = OutLayer {
-        aci: 7,
-        ..Default::default()
-    };
-    strcpy(
-        &raw mut (*layer).name as *mut i8,
-        &raw mut (*w).name as *mut i8,
-    );
-    (*(*w).hash.offset(key as isize)) = (*w).n + 1;
-    return {
-        let value = {
-            let old = (*w).n;
-            (*w).n += 1;
-            old
-        };
-        (*w).layer = value;
-        value
-    };
+    if out.is_empty() {
+        out.push('0');
+    }
+    // All control characters, including NUL, have been removed.
+    CString::new(out).expect("ASCII layer name")
 }
 
+fn after_prefix<'a>(name: &'a CStr, prefix: &[u8]) -> Option<&'a CStr> {
+    CStr::from_bytes_with_nul(name.to_bytes_with_nul().strip_prefix(prefix)?).ok()
+}
+
+fn layer_label<'a>(library: PlanRef<'a>, plan: PlanRef<'a>, key: &'a CStr) -> &'a CStr {
+    let mut layer = library.field(c"layers").find_id(key);
+    if layer.is_null() {
+        let id = after_prefix(key, b"user:").unwrap_or(key);
+        layer = plan.field(c"userLayers").find_id(id);
+    }
+    let name = layer.text(c"name");
+    if name.is_empty() {
+        key
+    } else {
+        name
+    }
+}
+
+/// # Safety
+/// The writer must be null or a live, exclusive export. The name must be
+/// null or terminated. Resolving a plan layer requires a live scene.
 #[no_mangle]
-pub unsafe extern "C" fn dxf_layer(w: *mut DxfWriter, mut name: *mut i8, source: bool) {
-    if w.is_null() || ((*w).failed as i32) != 0 {
+pub unsafe extern "C" fn dxf_layer(w: *mut DxfWriter, name: *const i8, source: bool) {
+    // SAFETY: the caller exclusively borrows the writer for this operation.
+    let Some(writer) = (unsafe { w.as_mut() }) else {
+        return;
+    };
+    if writer.failed {
         return;
     }
-    if name.is_null() || (*name) == 0 {
-        name = c"0".as_ptr().cast_mut();
+    // SAFETY: native input text stays live until the name is copied.
+    let name = if name.is_null() {
+        c"0"
+    } else {
+        unsafe { CStr::from_ptr(name) }
+    };
+    let name = if name.is_empty() { c"0" } else { name };
+    if source || writer.centerlines {
+        writer.select_layer(name);
+    } else if let Some(name) = after_prefix(name, b"cad:") {
+        writer.select_layer(name);
+    } else {
+        // SAFETY: both lookups are synchronous reads of this scene only.
+        let (library, drawing) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            )
+        };
+        writer.select_layer(layer_label(library, drawing, name));
     }
-    if !source && !(*w).centerlines {
-        if strncmp(name, c"cad:".as_ptr().cast_mut(), 4usize) == 0 {
-            {
-                let place = &raw mut name;
-                *place = (*place).offset(4isize);
-                *place
-            };
-        } else {
-            let mut l: *mut Json = find_id(
-                get(scene_library().data, c"layers".as_ptr().cast_mut()),
-                name,
-            );
-            if l.is_null() {
-                l = find_id(
-                    get(plan(), c"userLayers".as_ptr().cast_mut()),
-                    if strncmp(name, c"user:".as_ptr().cast_mut(), 5usize) == 0 {
-                        name.offset(5isize)
-                    } else {
-                        name
-                    },
-                );
-            }
-            if (*text(l, c"name".as_ptr().cast_mut())) != 0 {
-                name = text(l, c"name".as_ptr().cast_mut());
-            }
-        }
-    }
-    let mut full: [i8; 1440] = [0; 1440];
-    format_utf8!(
-        ((&raw mut full) as *mut i8),
-        size_of::<[i8; 1440]>(),
-        c"%s%.900s".as_ptr().cast_mut(),
-        ((&raw mut (*w).prefix) as *mut i8),
-        name
-    );
-    ascii_layer(&raw mut (*w).name as *mut i8, &raw mut full as *mut i8);
-    (*w).layer = -1i32;
 }
 
+/// # Safety
+/// The options must be null or a live read-only tree for the call. Transfer
+/// each non-null result once to dxf_finish, including on cancellation.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_begin(options: *mut Json) -> *mut DxfWriter {
-    let file: *mut c_void = scratch_stream();
-    if file.is_null() {
-        return null_mut::<DxfWriter>();
-    }
-    let w: *mut DxfWriter = (calloc(1usize, size_of::<DxfWriter>()) as *mut DxfWriter);
-    if w.is_null() {
-        fclose(file);
-        return null_mut::<DxfWriter>();
-    }
-    (*w).hash = (calloc((2 * MAX_OUTPUT_LAYERS) as usize, size_of::<i32>()) as *mut i32);
-    if (*w).hash.is_null() {
-        fclose(file);
-        free(w as *mut c_void);
-        return null_mut::<DxfWriter>();
-    }
-    (*w).file = file;
-    let unit = drawing_unit(PlanRef::from_raw(options).text(c"units"));
-    (*w).unit_code = unit.code;
-    (*w).scale = unit.scale.recip();
-    (*w).zoom = clamp(
-        number(options, c"zoom".as_ptr().cast_mut(), 2.0f64),
-        0.01f64,
-        256.0f64,
-    );
-    (*w).options = options;
-    (*w).rgb = !option(options, c"aci".as_ptr().cast_mut(), true);
-    (*w).fills = option(options, c"fills".as_ptr().cast_mut(), true);
-    (*w).patterns = option(options, c"patterns".as_ptr().cast_mut(), true);
-    (*w).centerlines = flag(options, c"centerlines".as_ptr().cast_mut());
-    dxf_layer(w, c"0".as_ptr().cast_mut(), true);
-    output_layer(w);
-    return w;
+    // SAFETY: new copies every option it needs before returning.
+    DxfWriter::new(unsafe { PlanRef::from_raw(options) }).map_or(null_mut(), Box::into_raw)
 }
 
 #[no_mangle]
@@ -381,21 +350,18 @@ unsafe fn begin(
     if !dxf_ready(w) {
         return false;
     }
-    if (*w).count >= MAX_ENTITIES || (((*w).count & 127) == 0 && _ftelli64((*w).file) > MAX_BYTES) {
+    if (*w).count >= MAX_ENTITIES
+        || (((*w).count & 127) == 0 && _ftelli64((*w).file.as_ptr()) > MAX_BYTES)
+    {
         (*w).failed = true;
         return false;
     }
-    let i: i32 = output_layer(w);
-    if (*w).failed {
+    let aci = cad_nearest(color0, fill);
+    if !(*w).layers.record(aci) {
+        (*w).failed = true;
         return false;
     }
-    let layer: *mut OutLayer = (*w).layers.offset(i as isize);
-    let aci: i32 = cad_nearest(color0, fill);
-    (*layer).counts[aci as usize] += 1;
-    if (*layer).counts[aci as usize] > (*layer).counts[(*layer).aci as usize] {
-        (*layer).aci = aci;
-    }
-    let f: *mut c_void = (*w).file;
+    let f: *mut c_void = (*w).file.as_ptr();
     fprintf(
         f,
         c"0\n%s\n5\n%X\n330\n20\n100\nAcDbEntity\n8\n%s\n62\n%d\n"
@@ -407,7 +373,7 @@ unsafe fn begin(
             (*w).count += 1;
             old
         },
-        &raw mut (*w).name as *mut i8,
+        (*w).layers.name.as_ptr(),
         aci,
     );
     if ((*w).rgb as i32) != 0 && aci != 7 {
@@ -454,7 +420,7 @@ unsafe fn write_xy(w: *mut DxfWriter, index: i32, mut p: V, z: bool) {
     p = dxf_xy(w, p);
     track(w, p);
     fprintf(
-        (*w).file,
+        (*w).file.as_ptr(),
         c"%d\n%.13g\n%d\n%.13g\n".as_ptr().cast_mut(),
         10 + index,
         p.x,
@@ -462,7 +428,11 @@ unsafe fn write_xy(w: *mut DxfWriter, index: i32, mut p: V, z: bool) {
         p.y,
     );
     if z {
-        fprintf((*w).file, c"%d\n0\n".as_ptr().cast_mut(), 30 + index);
+        fprintf(
+            (*w).file.as_ptr(),
+            c"%d\n0\n".as_ptr().cast_mut(),
+            30 + index,
+        );
     }
 }
 
@@ -501,7 +471,7 @@ unsafe fn hatch(
     {
         return;
     }
-    let f: *mut c_void = (*w).file;
+    let f: *mut c_void = (*w).file.as_ptr();
     fprintf(f, c"100\nAcDbHatch\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\n%s\n70\n%d\n71\n0\n91\n1\n92\n3\n72\n%d\n73\n1\n93\n%d\n".as_ptr().cast_mut(),  if  (patterned as i32) != 0  { c"_USER".as_ptr().cast_mut() } else { c"SOLID".as_ptr().cast_mut() } ,  !patterned as i32 ,  circle as i32 , n);
     let mut sum = V::default();
     for &p in points {
@@ -650,12 +620,12 @@ pub(crate) unsafe fn write_dxf_path(
         return;
     }
     if line {
-        fputs(c"100\nAcDbLine\n".as_ptr().cast_mut(), (*w).file);
+        fputs(c"100\nAcDbLine\n".as_ptr().cast_mut(), (*w).file.as_ptr());
         write_xy(w, 0, points[0], true);
         write_xy(w, 1, points[1], true);
     } else {
         fprintf(
-            (*w).file,
+            (*w).file.as_ptr(),
             c"100\nAcDbPolyline\n90\n%d\n70\n%d\n43\n0\n"
                 .as_ptr()
                 .cast_mut(),
@@ -708,10 +678,10 @@ pub unsafe extern "C" fn dxf_circle(
     {
         return;
     }
-    fputs(c"100\nAcDbCircle\n".as_ptr().cast_mut(), (*w).file);
+    fputs(c"100\nAcDbCircle\n".as_ptr().cast_mut(), (*w).file.as_ptr());
     write_xy(w, 0, c, true);
     fprintf(
-        (*w).file,
+        (*w).file.as_ptr(),
         c"40\n%.13g\n".as_ptr().cast_mut(),
         radius * (*w).scale,
     );
@@ -722,7 +692,7 @@ pub unsafe extern "C" fn dxf_circle(
     };
     if !full {
         fprintf(
-            (*w).file,
+            (*w).file.as_ptr(),
             c"100\nAcDbArc\n50\n%.13g\n51\n%.13g\n".as_ptr().cast_mut(),
             degrees_of(start),
             degrees_of(start + fabs(sweep)),
@@ -752,7 +722,7 @@ unsafe fn spot(w: *mut DxfWriter, pos: V, ink: u32) {
         0,
         false,
     ) {
-        fputs(c"100\nAcDbPoint\n".as_ptr().cast_mut(), (*w).file);
+        fputs(c"100\nAcDbPoint\n".as_ptr().cast_mut(), (*w).file.as_ptr());
         write_xy(w, 0, pos, true);
     }
 }
@@ -867,7 +837,10 @@ pub unsafe extern "C" fn dxf_shape(w: *mut DxfWriter, o: *mut Json) -> bool {
         ) {
             return true;
         }
-        fputs(c"100\nAcDbEllipse\n".as_ptr().cast_mut(), (*w).file);
+        fputs(
+            c"100\nAcDbEllipse\n".as_ptr().cast_mut(),
+            (*w).file.as_ptr(),
+        );
         write_xy(w, 0, c, true);
         let axis: V = dxf_xy(w, major);
         let a: V = rotate(v(rx, 0.0f64), angle);
@@ -876,7 +849,7 @@ pub unsafe extern "C" fn dxf_shape(w: *mut DxfWriter, o: *mut Json) -> bool {
         track(w, dxf_xy(w, sub(c, span)));
         track(w, dxf_xy(w, add(c, span)));
         fprintf(
-            (*w).file,
+            (*w).file.as_ptr(),
             c"11\n%.13g\n21\n%.13g\n31\n0\n40\n%.13g\n41\n0\n42\n6.283185307179586\n"
                 .as_ptr()
                 .cast_mut(),
@@ -890,127 +863,106 @@ pub unsafe extern "C" fn dxf_shape(w: *mut DxfWriter, o: *mut Json) -> bool {
     return true;
 }
 
-/* DXF versions before 2007 use Unicode escapes. Encode each UTF-16 word so
-characters outside the basic plane survive the return trip as well. */
-
-unsafe fn escaped_label(s: *mut i8, multi: *mut bool) -> *mut i8 {
-    let n: i32 = MultiByteToWideChar(65001u32, 8u32, s, -1i32, null_mut::<u16>(), 0);
-    if n <= 1 || n > 262144 {
-        return null_mut::<i8>();
-    }
-    let wide0: *mut u16 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<u16>())) as *mut u16);
-    wide(wide0, n, s);
-    (*multi) = (wcspbrk(wide0, wide_ptr!("\r\n")) != (null_mut::<c_void>() as *mut u16));
-    let mut length0: usize = 0usize;
-    {
-        let mut i: i32 = 0;
-        while i < n - 1 {
-            length0 += (if (*wide0.offset(i as isize) as i32) >= 127
-                || (*wide0.offset(i as isize) as i32) == 37
-            {
-                7
-            } else {
-                1
-            }) as usize;
-            i += 1;
+/// DXF versions before 2007 store non-ASCII characters as one escape per
+/// UTF-16 word. A supplementary character therefore needs two escapes.
+fn escaped_label(text: &CStr) -> Option<(CString, bool)> {
+    use std::fmt::Write;
+    let text = text.to_str().ok()?;
+    let mut length = 0;
+    let mut multi = false;
+    let mut units = 0;
+    for c in text.encode_utf16() {
+        units += 1;
+        if units >= 262144 {
+            return None;
         }
+        multi |= c == 10 || c == 13;
+        length += if c >= 127 || c == 37 { 7 } else { 1 };
     }
-    if length0 > 249usize {
-        (*multi) = true;
+    if units == 0 {
+        return None;
     }
-    let out: *mut i8 = (resize(null_mut::<c_void>(), (n as usize) * 7usize + 1usize) as *mut i8);
-    let mut p: *mut i8 = out;
-    {
-        let mut i: i32 = 0;
-        while i < n - 1 {
-            {
-                let c: u16 = *wide0.offset(i as isize);
-                if (c as i32) == 10 || (c as i32) == 13 {
-                    if (c as i32) == 13 && (*wide0.offset((i + 1) as isize) as i32) == 10 {
-                        i += 1;
-                    }
-                    (*{
-                        let place = &raw mut p;
-                        let old = *place;
-                        *place = (*place).add(1);
-                        old
-                    }) = 92 as i8;
-                    (*{
-                        let place = &raw mut p;
-                        let old = *place;
-                        *place = (*place).add(1);
-                        old
-                    }) = 80 as i8;
-                } else if (c as i32) >= 127
-                    || (c as i32) == 37
-                    || ((c as i32) == 92 && (*wide0.offset((i + 1) as isize) as i32) == 85)
-                {
-                    {
-                        let place = &raw mut p;
-                        *place = (*place).offset(snprintf(
-                            p,
-                            8usize,
-                            c"\\U+%04X".as_ptr().cast_mut(),
-                            c as u32,
-                        ) as isize);
-                        *place
-                    };
-                } else if (c as i32) >= 32 || (c as i32) == 9 {
-                    if (*multi as i32) != 0
-                        && ((c as i32) == 92 || (c as i32) == 123 || (c as i32) == 125)
-                    {
-                        (*{
-                            let place = &raw mut p;
-                            let old = *place;
-                            *place = (*place).add(1);
-                            old
-                        }) = 92 as i8;
-                    }
-                    (*{
-                        let place = &raw mut p;
-                        let old = *place;
-                        *place = (*place).add(1);
-                        old
-                    }) = (if (c as i32) == 9 {
-                        32
-                    } else {
-                        ((c as i8) as i32)
-                    }) as i8;
+    multi |= length > 249;
+    let mut out = String::with_capacity(length);
+    let mut chars = text.encode_utf16().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            10 | 13 => {
+                if c == 13 && chars.peek() == Some(&10) {
+                    chars.next();
                 }
+                out.push_str("\\P");
             }
-            i += 1;
+            9 => out.push(' '),
+            0..=31 => {}
+            _ if c >= 127 || c == 37 || (c == 92 && chars.peek() == Some(&85)) => {
+                write!(&mut out, "\\U+{c:04X}").ok()?;
+            }
+            _ => {
+                if multi && matches!(c, 92 | 123 | 125) {
+                    out.push('\\');
+                }
+                out.push(c as u8 as char);
+            }
         }
     }
-    (*p) = 0 as i8;
-    free(wide0 as *mut c_void);
-    return out;
+    Some((CString::new(out).ok()?, multi))
 }
 
+/// Group 3 is limited to 250 ASCII bytes. Keep a seven-byte escape intact.
+fn label_chunk(bytes: &[u8]) -> usize {
+    if bytes.len() <= 250 {
+        return bytes.len();
+    }
+    (244..250)
+        .find(|&i| bytes[i..].starts_with(b"\\U+"))
+        .unwrap_or(250)
+}
+
+/// # Safety
+/// The writer must be null or a live export. Text must be null or terminated.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_caption(
     w: *mut DxfWriter,
     p: V,
-    s: *mut i8,
+    s: *const i8,
     size: f64,
     angle: f64,
     ink: u32,
     align: u32,
     baseline: i32,
 ) {
-    if (!dxf_ready(w)
-        || s.is_null()
-        || (*s.offset(strspn(s, c" \t\r\n".as_ptr().cast_mut()) as isize)) == 0
-        || size <= 0.0f64)
+    if s.is_null() {
+        return;
+    }
+    // SAFETY: the input string is read only during this export operation.
+    unsafe { write_caption(w, p, CStr::from_ptr(s), size, angle, ink, align, baseline) }
+}
+
+pub(crate) unsafe fn write_caption(
+    w: *mut DxfWriter,
+    p: V,
+    text: &CStr,
+    size: f64,
+    angle: f64,
+    ink: u32,
+    align: u32,
+    baseline: i32,
+) {
+    if !dxf_ready(w)
+        || text
+            .to_bytes()
+            .iter()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        || size <= 0.0
     {
         return;
     }
-    let mut multi: bool = false;
-    let encoded: *mut i8 = escaped_label(s, &raw mut multi);
-    if encoded.is_null() {
+    let Some((encoded, multi)) = escaped_label(text) else {
         (*w).failed = true;
         return;
-    }
+    };
+
     if !begin(
         w,
         if (multi as i32) != 0 {
@@ -1023,10 +975,9 @@ pub unsafe extern "C" fn dxf_caption(
         0,
         false,
     ) {
-        free(encoded as *mut c_void);
         return;
     }
-    let f: *mut c_void = (*w).file;
+    let f: *mut c_void = (*w).file.as_ptr();
     let col: i32 = if align == 6u32 {
         1
     } else {
@@ -1054,37 +1005,23 @@ pub unsafe extern "C" fn dxf_caption(
             c"41\n0\n71\n%d\n72\n1\n".as_ptr().cast_mut(),
             1 + row * 3 + col,
         );
-        let mut t: *mut i8 = encoded;
-        let mut left: usize = strlen(t);
-        while left > 250usize {
-            let mut chunk: usize = 250usize;
-            {
-                let mut j: usize = 244usize;
-                'cycle2: while j < 250usize {
-                    if (*t.offset(j as isize) as i32) == 92
-                        && (*t.offset((j + 1usize) as isize) as i32) == 85
-                        && (*t.offset((j + 2usize) as isize) as i32) == 43
-                    {
-                        chunk = j;
-                        break 'cycle2;
-                    }
-                    j += 1;
-                }
-            }
-            fprintf(f, c"3\n%.*s\n".as_ptr().cast_mut(), chunk as i32, t);
-            left -= chunk;
-            {
-                let place = &raw mut t;
-                *place = (*place).offset(chunk as isize);
-                *place
-            };
+        let mut rest = encoded.as_c_str();
+        while rest.count_bytes() > 250 {
+            let chunk = label_chunk(rest.to_bytes());
+            fprintf(
+                f,
+                c"3\n%.*s\n".as_ptr().cast_mut(),
+                chunk as i32,
+                rest.as_ptr(),
+            );
+            rest = &rest[chunk..];
         }
         fprintf(
             f,
             c"1\n%s\n7\nStandard\n11\n%.13g\n21\n%.13g\n31\n0\n"
                 .as_ptr()
                 .cast_mut(),
-            t,
+            rest.as_ptr(),
             cos(angle),
             -sin(angle),
         );
@@ -1094,7 +1031,7 @@ pub unsafe extern "C" fn dxf_caption(
             c"1\n%s\n50\n%.13g\n7\nStandard\n72\n%d\n"
                 .as_ptr()
                 .cast_mut(),
-            encoded,
+            encoded.as_ptr(),
             degrees_of(-angle),
             col,
         );
@@ -1105,7 +1042,6 @@ pub unsafe extern "C" fn dxf_caption(
             baseline + 1,
         );
     }
-    free(encoded as *mut c_void);
 }
 
 /// # Safety
@@ -1146,7 +1082,14 @@ pub unsafe extern "C" fn dxf_primitive(w: *mut DxfWriter, e: *const ImportElemen
 
 pub(crate) unsafe fn write_primitive(w: *mut DxfWriter, shape: ImportedShape<'_>) -> bool {
     let e = shape.element;
-    dxf_layer(w, shape.layer.as_ptr().cast_mut(), true);
+    if !dxf_ready(w) {
+        return false;
+    }
+    (*w).select_layer(if shape.layer.is_empty() {
+        c"0"
+    } else {
+        shape.layer
+    });
     let dash = stroke_code(shape.dash);
     let width = if e.weight < 0.0 {
         0.75
@@ -1187,10 +1130,10 @@ pub(crate) unsafe fn write_primitive(w: *mut DxfWriter, shape: ImportedShape<'_>
         IMPORT_POINT => spot(w, e.anchor, ink),
         IMPORT_LABEL => {
             let (align, base) = cad_alignment(shape.source);
-            dxf_caption(
+            write_caption(
                 w,
                 e.anchor,
-                shape.source.text(c"s").as_ptr().cast_mut(),
+                shape.source.text(c"s"),
                 e.height,
                 e.angle,
                 ink,
@@ -1227,7 +1170,7 @@ pub(crate) unsafe fn write_triangle(w: *mut DxfWriter, q: &[V3; 3], color0: u32)
     ) {
         return false;
     }
-    fputs(c"100\nAcDbFace\n".as_ptr().cast_mut(), (*w).file);
+    fputs(c"100\nAcDbFace\n".as_ptr().cast_mut(), (*w).file.as_ptr());
     {
         let mut i: i32 = 0;
         while i < 4 {
@@ -1242,7 +1185,7 @@ pub(crate) unsafe fn write_triangle(w: *mut DxfWriter, q: &[V3; 3], color0: u32)
                 (*w).zmin = fmin((*w).zmin, z);
                 (*w).zmax = fmax((*w).zmax, z);
                 fprintf(
-                    (*w).file,
+                    (*w).file.as_ptr(),
                     c"%d\n%.13g\n%d\n%.13g\n%d\n%.13g\n".as_ptr().cast_mut(),
                     10 + i,
                     pos.x,
@@ -1343,14 +1286,7 @@ unsafe fn space_block(f: *mut c_void, name: *mut i8, paper_local: bool) {
 unsafe fn write_header(w: *mut DxfWriter, f: *mut c_void) {
     let lo: V = (*w).box_.lo;
     let hi: V = (*w).box_.hi;
-    let version: *mut i8 = if ((*w).rgb as i32) != 0
-        || (is(
-            (*w).options,
-            c"version".as_ptr().cast_mut(),
-            c"AC1018".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
+    let version = if (*w).modern {
         c"AC1018".as_ptr().cast_mut()
     } else {
         c"AC1015".as_ptr().cast_mut()
@@ -1430,30 +1366,24 @@ unsafe fn write_header(w: *mut DxfWriter, f: *mut c_void) {
         scale,
     );
     end_dxf_table(f);
-    table(f, c"LAYER".as_ptr().cast_mut(), 11, (*w).n);
-    {
-        let mut i: i32 = 0;
-        while i < (*w).n {
-            {
-                let l: *mut OutLayer = (*w).layers.offset(i as isize);
-                record(
-                    f,
-                    c"LAYER".as_ptr().cast_mut(),
-                    FIRST_LAYER + i,
-                    11,
-                    c"Layer".as_ptr().cast_mut(),
-                );
-                fprintf(
-                    f,
-                    c"2\n%s\n70\n0\n62\n%d\n6\nContinuous\n370\n-3\n"
-                        .as_ptr()
-                        .cast_mut(),
-                    &raw mut (*l).name as *mut i8,
-                    (*l).aci,
-                );
-            }
-            i += 1;
-        }
+    let layers = &(*w).layers.rows;
+    table(f, c"LAYER".as_ptr().cast_mut(), 11, layers.len() as i32);
+    for (i, layer) in layers.iter().enumerate() {
+        record(
+            f,
+            c"LAYER".as_ptr().cast_mut(),
+            FIRST_LAYER + i as i32,
+            11,
+            c"Layer".as_ptr().cast_mut(),
+        );
+        fprintf(
+            f,
+            c"2\n%s\n70\n0\n62\n%d\n6\nContinuous\n370\n-3\n"
+                .as_ptr()
+                .cast_mut(),
+            layer.name.as_ptr(),
+            layer.aci,
+        );
     }
     end_dxf_table(f);
     table(f, c"STYLE".as_ptr().cast_mut(), 12, 1);
@@ -1515,95 +1445,75 @@ unsafe fn write_header(w: *mut DxfWriter, f: *mut c_void) {
     );
 }
 
+/// # Safety
+/// The writer must be null or the unique result of dxf_begin. This consumes
+/// it even if the output is null or writing fails. Output is a separate,
+/// live writable CRT stream if present.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_finish(w: *mut DxfWriter, out: *mut c_void) -> bool {
     if w.is_null() {
         return false;
     }
-    let mut ok: bool = !out.is_null()
-        && !(*w).failed
-        && (*w).count != 0
-        && ferror((*w).file) == 0
-        && _ftelli64((*w).file) <= MAX_BYTES
-        && _fseeki64((*w).file, 0i64, 0) == 0;
-    if ok {
-        write_header(w, out);
-        let mut data: [i8; 32768] = [0; 32768];
-        let mut n: usize = 0;
-        'cycle1: while ({
-            let value = fread(
-                (&raw mut data as *mut i8) as *mut c_void,
-                1usize,
-                size_of::<[i8; 32768]>(),
-                (*w).file,
-            );
-            n = value;
-            value
-        } > 0usize)
-        {
-            if fwrite((&raw mut data as *mut i8) as *mut c_void, 1usize, n, out) != n {
-                ok = false;
-                break 'cycle1;
+    // SAFETY: the host transfers the box back exactly once.
+    unsafe { Box::from_raw(w).finish(out) }
+}
+
+impl DxfWriter {
+    /// # Safety
+    /// The output stream is null or open for writing and distinct from our file.
+    pub(crate) unsafe fn finish(mut self: Box<Self>, out: *mut c_void) -> bool {
+        let file = self.file.as_ptr();
+        let mut ok: bool = !out.is_null()
+            && !self.failed
+            && self.count != 0
+            && ferror(file) == 0
+            && _ftelli64(file) <= MAX_BYTES
+            && _fseeki64(file, 0i64, 0) == 0;
+        if ok {
+            write_header(self.as_mut(), out);
+            let mut data = [0u8; 32768];
+            loop {
+                let n = fread(data.as_mut_ptr().cast(), 1, data.len(), file);
+                if n == 0 {
+                    break;
+                }
+                if fwrite(data.as_ptr().cast_mut().cast(), 1, n, out) != n {
+                    ok = false;
+                    break;
+                }
             }
+            fputs(c"0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n0\nDICTIONARY\n5\n26\n330\n0\n100\nAcDbDictionary\n281\n1\n3\nACAD_GROUP\n350\n27\n0\nDICTIONARY\n5\n27\n330\n26\n100\nAcDbDictionary\n281\n1\n0\nENDSEC\n0\nEOF\n".as_ptr().cast_mut(), out);
+            ok = ok && ferror(out) == 0 && ferror(file) == 0 && _ftelli64(out) <= MAX_BYTES;
         }
-        fputs(c"0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n0\nDICTIONARY\n5\n26\n330\n0\n100\nAcDbDictionary\n281\n1\n3\nACAD_GROUP\n350\n27\n0\nDICTIONARY\n5\n27\n330\n26\n100\nAcDbDictionary\n281\n1\n0\nENDSEC\n0\nEOF\n".as_ptr().cast_mut(), out);
-        ok = ((ok as i32) != 0
-            && ferror(out) == 0
-            && ferror((*w).file) == 0
-            && _ftelli64(out) <= MAX_BYTES);
+        ok
     }
-    fclose((*w).file);
-    free((*w).hash as *mut c_void);
-    free((*w).layers as *mut c_void);
-    free(w as *mut c_void);
-    return ok;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dxf_write(out: *mut c_void, options: *mut Json) -> bool {
-    let w: *mut DxfWriter = dxf_begin(options);
-    if w.is_null() {
+    let Some(mut writer) = DxfWriter::new(PlanRef::from_raw(options)) else {
         return false;
-    }
-    let all: bool = flag(options, c"all".as_ptr().cast_mut());
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                if !all && i != app().level.get() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if all {
-                    if (*w).centerlines {
-                        snprintf(
-                            &raw mut (*w).prefix as *mut i8,
-                            size_of::<[i8; 512]>(),
-                            c"Floor_%d_".as_ptr().cast_mut(),
-                            i + 1,
-                        );
-                    } else {
-                        format_utf8!(
-                            ((&raw mut (*w).prefix) as *mut i8),
-                            size_of::<[i8; 512]>(),
-                            c"%.480s - ".as_ptr().cast_mut(),
-                            text(at(levels, i), c"name".as_ptr().cast_mut())
-                        );
-                    }
-                }
-                dxf_layer(w, c"0".as_ptr().cast_mut(), true);
-                if !dxf_floor_plan(w, i, options) {
-                    (*w).failed = true;
-                    break 'cycle1;
-                }
-            }
-            i += 1;
+    };
+    let all = PlanRef::from_raw(options).flag(c"all");
+    let levels = get(plan(), c"levels".as_ptr().cast_mut());
+    for i in 0..count(levels) {
+        if !all && i != app().level.get() {
+            continue;
+        }
+        if all {
+            writer.prefix = if writer.centerlines {
+                format!("Floor_{}_", i + 1)
+            } else {
+                let name = PlanRef::from_raw(levels).at(i).text(c"name");
+                format!("{} - ", limited_name(name, 480))
+            };
+        }
+        writer.select_layer(c"0");
+        if !dxf_floor_plan(writer.as_mut(), i, options) {
+            return false;
         }
     }
-    return dxf_finish(w, out);
+    writer.finish(out)
 }
 
 #[no_mangle]
@@ -1871,4 +1781,72 @@ pub unsafe extern "C" fn export_drawing(command: i32) -> bool {
     }
     drop(options);
     return ok;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_layer_spelling_and_insertion_order_survive_reuse() {
+        let mut layers = Layers::default();
+        for (name, aci) in [(c"Roof", 5), (c"Framing", 8), (c"ROOF", 6), (c"roof", 6)] {
+            layers.select(ascii_layer("", name));
+            assert!(layers.record(aci));
+        }
+        assert_eq!(layers.rows.len(), 2);
+        assert_eq!(layers.rows[0].name.as_c_str(), c"Roof");
+        assert_eq!(layers.rows[0].aci, 6);
+        assert_eq!(layers.rows[1].name.as_c_str(), c"Framing");
+        assert!(!layers.record(-1));
+        assert!(!layers.record(256));
+    }
+
+    #[test]
+    fn layer_escapes_and_length_limit_preserve_complete_code_points() {
+        assert_eq!(
+            ascii_layer("  Floor 1 - ", c"\t A:B \nC").as_c_str(),
+            c"Floor 1 - A_B C"
+        );
+        assert_eq!(ascii_layer("", c" \t ").as_c_str(), c"0");
+        assert_eq!(
+            ascii_layer("", c"é\u{1F3E0}").as_c_str(),
+            c"\\U+00E9\\U+D83C\\U+DFE0"
+        );
+        let prefix = "a".repeat(237);
+        assert_eq!(ascii_layer(&prefix, c"\u{1F3E0}").count_bytes(), 237);
+        assert_eq!(limited_name(c"abcé", 4), "abc");
+    }
+
+    #[test]
+    fn dxf_labels_keep_crlf_escapes_and_chunk_boundaries() {
+        let (encoded, multi) = escaped_label(c"Unit 25%\r\n{é}\t\\U").unwrap();
+        assert!(multi);
+        assert_eq!(
+            encoded.as_c_str(),
+            c"Unit 25\\U+0025\\P\\{\\U+00E9\\} \\U+005CU"
+        );
+        let label = CString::new(format!("{}é{}", "x".repeat(247), "z".repeat(2))).unwrap();
+        let (encoded, multi) = escaped_label(&label).unwrap();
+        assert!(multi);
+        assert_eq!(label_chunk(encoded.to_bytes()), 247);
+        assert_eq!(&encoded.as_c_str()[247..], c"\\U+00E9zz");
+        assert!(!escaped_label(c"abc").unwrap().1);
+        assert!(escaped_label(&CString::new(vec![0xff]).unwrap()).is_none());
+    }
+
+    #[test]
+    fn export_owns_options_and_closes_on_cancellation() {
+        let options =
+            json::Owned::from_bytes(br#"{"version":"AC1018","units":"mm","zoom":5,"fills":false}"#)
+                .unwrap();
+        let writer = DxfWriter::new(options.view()).unwrap();
+        std::mem::drop(options);
+        assert!(writer.modern);
+        assert_eq!(writer.unit_code, 4);
+        assert_eq!(writer.zoom, 5.0);
+        assert!(!writer.fills);
+        // SAFETY: null is the native cancellation signal and consumes this writer.
+        assert!(!unsafe { dxf_finish(Box::into_raw(writer), null_mut()) });
+    }
 }
