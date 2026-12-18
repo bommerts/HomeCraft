@@ -1075,341 +1075,202 @@ pub unsafe extern "C" fn search_action(edit: bool) -> i32 {
     unsafe { prompt.show(null_mut()) }.max(0)
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct CommandsRecord845 {
-    pub code: i32,
-    pub token: *mut i8,
-}
-const key_names: &[CommandsRecord845; 27] = &[
-    CommandsRecord845 {
-        code: 107,
-        token: c"NumAdd".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 109,
-        token: c"NumSub".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 46,
-        token: c"Delete".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 32,
-        token: c"Space".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 9,
-        token: c"Tab".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 192,
-        token: c"`".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 186,
-        token: c";".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 222,
-        token: c"'".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 13,
-        token: c"Enter".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 38,
-        token: c"Up".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 40,
-        token: c"Down".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 37,
-        token: c"Left".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 39,
-        token: c"Right".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 188,
-        token: c",".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 190,
-        token: c".".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 219,
-        token: c"[".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 221,
-        token: c"]".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 220,
-        token: c"\\".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 189,
-        token: c"-".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 187,
-        token: c"=".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 191,
-        token: c"/".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 36,
-        token: c"Home".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 35,
-        token: c"End".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 33,
-        token: c"PageUp".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 34,
-        token: c"PageDown".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 45,
-        token: c"Insert".as_ptr().cast_mut(),
-    },
-    CommandsRecord845 {
-        code: 8,
-        token: c"Backspace".as_ptr().cast_mut(),
-    },
+const KEY_NAMES: &[(i32, &[u8])] = &[
+    (107, b"NumAdd"),
+    (109, b"NumSub"),
+    (46, b"Delete"),
+    (32, b"Space"),
+    (9, b"Tab"),
+    (192, b"`"),
+    (186, b";"),
+    (222, b"'"),
+    (13, b"Enter"),
+    (38, b"Up"),
+    (40, b"Down"),
+    (37, b"Left"),
+    (39, b"Right"),
+    (188, b","),
+    (190, b"."),
+    (219, b"["),
+    (221, b"]"),
+    (220, b"\\"),
+    (189, b"-"),
+    (187, b"="),
+    (191, b"/"),
+    (36, b"Home"),
+    (35, b"End"),
+    (33, b"PageUp"),
+    (34, b"PageDown"),
+    (45, b"Insert"),
+    (8, b"Backspace"),
 ];
-unsafe fn key_token(mut key: i32, ctrl: bool, shift: bool, alt: bool, out: *mut i8) -> bool {
-    let mut base: [i8; 24] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if key >= 96 && key <= 105 {
-        key = (key - 96) + 48;
+
+const KEY_ALIASES: &[(&[u8], &[u8])] = &[
+    (b"PGUP", b"PageUp"),
+    (b"PGDN", b"PageDown"),
+    (b"DEL", b"Delete"),
+    (b"RETURN", b"Enter"),
+    (b"INS", b"Insert"),
+    (b"NUMPADADD", b"NumAdd"),
+    (b"NUMPADSUBTRACT", b"NumSub"),
+    (b"NUM-", b"NumSub"),
+    (b"ARROWUP", b"Up"),
+    (b"ARROWDOWN", b"Down"),
+    (b"ARROWLEFT", b"Left"),
+    (b"ARROWRIGHT", b"Right"),
+];
+
+// Keep the legacy field size at the native boundary. Internally a key is
+// always a complete, terminated token, including any modifiers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeyToken([u8; 64]);
+
+impl KeyToken {
+    fn as_cstr(&self) -> &CStr {
+        CStr::from_bytes_until_nul(&self.0).unwrap_or_default()
     }
-    if key == 192 && (shift as i32) != 0 && !ctrl && !alt {
-        strcpy(out, c"~".as_ptr().cast_mut());
-        return true;
-    }
-    if (key >= 65 && key <= 90) || (key >= 48 && key <= 57) {
-        base[0] = key as i8;
-    } else if key >= 112 && key <= 135 {
-        snprintf(
-            &raw mut base as *mut i8,
-            size_of::<[i8; 24]>(),
-            c"F%d".as_ptr().cast_mut(),
-            (key - 112) + 1,
-        );
-    } else {
-        {
-            let mut i: i32 = 0;
-            while (i
-                < ((size_of::<[CommandsRecord845; 27]>() / size_of::<CommandsRecord845>()) as i32))
-            {
-                if key_names[i as usize].code == key {
-                    strcpy(&raw mut base as *mut i8, key_names[i as usize].token);
+
+    fn physical(key: i32, ctrl: bool, shift: bool, alt: bool) -> Option<Self> {
+        let mut token = Self([0; 64]);
+        let mut pos = 0;
+        let mut append = |bytes: &[u8]| {
+            let end = pos + bytes.len();
+            token
+                .0
+                .get_mut(..63)?
+                .get_mut(pos..end)?
+                .copy_from_slice(bytes);
+            pos = end;
+            Some(())
+        };
+        if key == 192 && shift && !ctrl && !alt {
+            append(b"~")?;
+            return Some(token);
+        }
+        if ctrl {
+            append(b"Ctrl+")?;
+        }
+        if alt {
+            append(b"Alt+")?;
+        }
+        if shift {
+            append(b"Shift+")?;
+        }
+        match key {
+            96..=105 => append(&[b'0' + (key - 96) as u8])?,
+            65..=90 | 48..=57 => append(&[key as u8])?,
+            112..=135 => {
+                let number = (key - 111) as u8;
+                append(b"F")?;
+                if number >= 10 {
+                    append(&[b'0' + number / 10])?;
                 }
-                i += 1;
+                append(&[b'0' + number % 10])?;
+            }
+            _ => append(KEY_NAMES.iter().find(|(code, _)| *code == key)?.1)?,
+        }
+        Some(token)
+    }
+
+    fn parse(input: &[u8]) -> Option<Self> {
+        let mut bytes = [0; 84];
+        let mut used = 0;
+        for &byte in input {
+            if byte.is_ascii_whitespace() || byte == 11 {
+                continue;
+            }
+            *bytes.get_mut(used)? = byte.to_ascii_uppercase();
+            used += 1;
+        }
+        let mut base = &bytes[..used];
+        let mut flags = 0;
+        while let Some(separator) = base.iter().position(|&c| c == b'+') {
+            if base == b"NUM+" {
+                base = b"NumAdd";
+                break;
+            }
+            let flag = match &base[..separator] {
+                b"CTRL" | b"CONTROL" | b"CMD" | b"CMDORCTRL" | b"META" => 1,
+                b"ALT" | b"OPTION" => 2,
+                b"SHIFT" => 4,
+                _ => return None,
+            };
+            if flags & flag != 0 {
+                return None;
+            }
+            flags |= flag;
+            base = &base[separator + 1..];
+        }
+        if base == b"~" {
+            base = b"`";
+            flags |= 4;
+        }
+        if let Some((_, name)) = KEY_ALIASES.iter().find(|(alias, _)| *alias == base) {
+            base = name;
+        }
+        let code = match base {
+            [letter] if letter.is_ascii_alphanumeric() => i32::from(*letter),
+            [b'F', digits @ ..]
+                if (1..=2).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit) =>
+            {
+                let n = digits
+                    .iter()
+                    .fold(0, |acc, digit| acc * 10 + i32::from(digit - b'0'));
+                if !(1..=24).contains(&n) {
+                    return None;
+                }
+                111 + n
+            }
+            _ => {
+                KEY_NAMES
+                    .iter()
+                    .find(|(_, name)| name.eq_ignore_ascii_case(base))?
+                    .0
+            }
+        };
+        if matches!(code, 115 | 9) && flags & 2 != 0 {
+            return None;
+        }
+        Self::physical(code, flags & 1 != 0, flags & 4 != 0, flags & 2 != 0)
+    }
+}
+
+fn parse_keys(keys: &CStr) -> Option<Vec<KeyToken>> {
+    if keys.to_bytes().len() >= 512 {
+        return None;
+    }
+    let mut result = Vec::new();
+    if !keys.is_empty() {
+        for part in keys.to_bytes().split(|&c| c == b'|') {
+            let key = KeyToken::parse(part)?;
+            if !result.contains(&key) {
+                if result.len() == 4 {
+                    return None;
+                }
+                result.push(key);
             }
         }
     }
-    if (*(&raw mut base as *mut i8)) == 0 {
-        return false;
-    }
-    snprintf(
-        out,
-        64usize,
-        c"%s%s%s%s".as_ptr().cast_mut(),
-        if (ctrl as i32) != 0 {
-            c"Ctrl+".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        if (alt as i32) != 0 {
-            c"Alt+".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        if (shift as i32) != 0 {
-            c"Shift+".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        &raw mut base as *mut i8,
-    );
-    return true;
+    Some(result)
 }
 
+/// # Safety
+/// Supply a terminated input and space for 64 bytes at out. They may overlap.
 #[no_mangle]
-pub unsafe extern "C" fn normalize_key(mut input: *mut i8, out: *mut i8) -> bool {
-    let mut s: [i8; 96] = [0; 96];
-    let mut n: i32 = 0;
-    'cycle1: while (*input) != 0 {
-        {
-            if isspace((*input as u8) as i32) != 0 {
-                {
-                    input = input.add(1);
-                    continue 'cycle1;
-                }
-            }
-            if (n >= ((size_of::<[i8; 96]>() / size_of::<i8>()) as i32) - 12) {
-                return false;
-            }
-            s[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = toupper((*input as u8) as i32) as i8;
-        }
-        input = input.add(1);
-    }
-    s[n as usize] = 0 as i8;
-    let mut flags: u32 = 0u32;
-    let mut base: *mut i8 = &raw mut s as *mut i8;
-    let mut delimiter: *mut i8 = null_mut::<i8>();
-    'cycle2: while ({
-        let value = strchr(base, 43);
-        delimiter = value;
-        value
-    } != (null_mut::<c_void>() as *mut i8))
-    {
-        if strcmp(base, c"NUM+".as_ptr().cast_mut()) == 0 {
-            strcpy(base, c"NumAdd".as_ptr().cast_mut());
-            break 'cycle2;
-        }
-        (*delimiter) = 0 as i8;
-        let mask: u32 = (if strcmp(base, c"CTRL".as_ptr().cast_mut()) == 0
-            || strcmp(base, c"CONTROL".as_ptr().cast_mut()) == 0
-            || strcmp(base, c"CMD".as_ptr().cast_mut()) == 0
-            || strcmp(base, c"CMDORCTRL".as_ptr().cast_mut()) == 0
-            || strcmp(base, c"META".as_ptr().cast_mut()) == 0
-        {
-            1
-        } else {
-            (if strcmp(base, c"ALT".as_ptr().cast_mut()) == 0
-                || strcmp(base, c"OPTION".as_ptr().cast_mut()) == 0
-            {
-                2
-            } else {
-                (if strcmp(base, c"SHIFT".as_ptr().cast_mut()) == 0 {
-                    4
-                } else {
-                    0
-                })
-            })
-        }) as u32;
-        if mask == 0 || (flags & mask) != 0 {
-            return false;
-        }
-        flags |= mask;
-        base = delimiter.offset(1isize);
-    }
-    if strcmp(base, c"~".as_ptr().cast_mut()) == 0 {
-        base = c"`".as_ptr().cast_mut();
-        flags |= 4u32;
-    }
-    let mut aliases: [[*mut i8; 2]; 12] = [
-        [c"PGUP".as_ptr().cast_mut(), c"PageUp".as_ptr().cast_mut()],
-        [c"PGDN".as_ptr().cast_mut(), c"PageDown".as_ptr().cast_mut()],
-        [c"DEL".as_ptr().cast_mut(), c"Delete".as_ptr().cast_mut()],
-        [c"RETURN".as_ptr().cast_mut(), c"Enter".as_ptr().cast_mut()],
-        [c"INS".as_ptr().cast_mut(), c"Insert".as_ptr().cast_mut()],
-        [
-            c"NUMPADADD".as_ptr().cast_mut(),
-            c"NumAdd".as_ptr().cast_mut(),
-        ],
-        [
-            c"NUMPADSUBTRACT".as_ptr().cast_mut(),
-            c"NumSub".as_ptr().cast_mut(),
-        ],
-        [c"NUM-".as_ptr().cast_mut(), c"NumSub".as_ptr().cast_mut()],
-        [c"ARROWUP".as_ptr().cast_mut(), c"Up".as_ptr().cast_mut()],
-        [
-            c"ARROWDOWN".as_ptr().cast_mut(),
-            c"Down".as_ptr().cast_mut(),
-        ],
-        [
-            c"ARROWLEFT".as_ptr().cast_mut(),
-            c"Left".as_ptr().cast_mut(),
-        ],
-        [
-            c"ARROWRIGHT".as_ptr().cast_mut(),
-            c"Right".as_ptr().cast_mut(),
-        ],
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[*mut i8; 2]; 12]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if strcmp(
-                base,
-                *((&raw mut aliases as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(0isize),
-            ) == 0
-            {
-                strcpy(
-                    base,
-                    *((&raw mut aliases as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                        .offset(1isize),
-                );
-            }
-            i += 1;
-        }
-    }
-    let mut code: i32 = 0;
-    if (*base as i32) != 0 && (*base.offset(1isize)) == 0 && isalnum((*base as u8) as i32) != 0 {
-        code = (*base as u8) as i32;
-    } else if ((*base.offset(0isize) as i32) == 70
-        && isdigit((*base.offset(1isize) as u8) as i32) != 0
-        && strlen(base) <= 3usize
-        && strspn(base.offset(1isize), c"0123456789".as_ptr().cast_mut())
-            == strlen(base.offset(1isize)))
-    {
-        let index: i32 = atoi(base.offset(1isize));
-        if index >= 1 && index <= 24 {
-            code = (112 + index) - 1;
-        }
-    } else {
-        {
-            let mut i: i32 = 0;
-            while (i
-                < ((size_of::<[CommandsRecord845; 27]>() / size_of::<CommandsRecord845>()) as i32))
-            {
-                if _stricmp(base, key_names[i as usize].token) == 0 {
-                    code = key_names[i as usize].code;
-                }
-                i += 1;
-            }
-        }
-    }
-    if code == 0 || (code == 115 && (flags & 2u32) != 0) || (code == 9 && (flags & 2u32) != 0) {
+pub unsafe extern "C" fn normalize_key(input: *mut i8, out: *mut i8) -> bool {
+    if input.is_null() || out.is_null() {
         return false;
     }
-    return key_token(
-        code,
-        (flags & 1u32) != 0u32,
-        (flags & 4u32) != 0u32,
-        (flags & 2u32) != 0u32,
-        out,
-    );
-}
-
-unsafe fn matches_key(keys: *mut Json, key: *mut i8) -> bool {
-    if key.is_null() {
+    // SAFETY: finish reading the input before touching the output.
+    let Some(token) = KeyToken::parse(unsafe { CStr::from_ptr(input) }.to_bytes()) else {
         return false;
+    };
+    let bytes = token.as_cstr().to_bytes_with_nul();
+    // SAFETY: the result comes from local storage and fits in the caller's 64 bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.cast(), bytes.len());
     }
-    // SAFETY: the legacy editor lends this key and the list for comparison.
-    unsafe { has_binding(PlanRef::from_raw(keys), CStr::from_ptr(key)) }
+    true
 }
 
 fn allowed(a: PlanRef<'_>, view: i32) -> bool {
@@ -1426,12 +1287,10 @@ fn allowed(a: PlanRef<'_>, view: i32) -> bool {
         return plan_view;
     }
     if a.is(c"scope", c"model") {
-        return (plan_view as i32) != 0 || (three as i32) != 0;
+        return plan_view || three;
     }
     if a.is(c"category", c"tool") {
-        return (plan_view as i32) != 0
-            || (a.is(c"id", c"select") as i32) != 0
-            || ((three as i32) != 0 && (a.flag(c"in3d") as i32) != 0);
+        return plan_view || a.is(c"id", c"select") || (three && a.flag(c"in3d"));
     }
     if a.is(c"category", c"edit") {
         return plan_view;
@@ -1485,11 +1344,18 @@ pub unsafe extern "C" fn shortcut_for_view(
     shift: bool,
     alt: bool,
 ) -> i32 {
-    let mut token: [i8; 64] = [0; 64];
-    if !key_token(key, ctrl, shift, alt, &raw mut token as *mut i8) {
+    let Some(token) = KeyToken::physical(key, ctrl, shift, alt) else {
         return 0;
+    };
+    // SAFETY: the shortcut is complete and lives through this lookup.
+    unsafe {
+        ShortcutMap::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().prefs.get()),
+            view,
+        )
+        .resolve(token.as_cstr(), || cad_selected(app().sel.get()))
     }
-    return shortcut_token(view, &raw mut token as *mut i8);
 }
 
 #[no_mangle]
@@ -1563,467 +1429,476 @@ pub unsafe extern "C" fn hotkey_text(a: *mut Json) -> *mut i8 {
 }
 
 static KEY_VIEWS: [i32; 4] = [PLAN_VIEW, ORBIT_VIEW, SHEETS, ESTIMATE];
-const key_view_labels: &[*mut i8; 4] = &[
-    c"Plan".as_ptr().cast_mut(),
-    c"3D".as_ptr().cast_mut(),
-    c"Layout".as_ptr().cast_mut(),
-    c"Materials List".as_ptr().cast_mut(),
-];
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct CommandsRecord1061 {
-    pub keys: *mut i8,
-    pub label: *mut i8,
-    pub group: *mut i8,
-    pub mask: u32,
+const KEY_VIEW_LABELS: [&CStr; 4] = [c"Plan", c"3D", c"Layout", c"Materials List"];
+
+struct EditorKey {
+    keys: &'static CStr,
+    label: &'static CStr,
+    group: &'static CStr,
+    mask: u32,
 }
-const EDITOR_KEYS: [CommandsRecord1061; 20] = [
-    CommandsRecord1061 {
-        keys: c"Esc".as_ptr().cast_mut(),
-        label: c"Cancel, clear the selection or return to the previous tool"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+const EDITOR_KEYS: [EditorKey; 20] = [
+    EditorKey {
+        keys: c"Esc",
+        label: c"Cancel, clear the selection or return to the previous tool",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Shift+Esc".as_ptr().cast_mut(),
-        label: c"Go forward to the next tool".as_ptr().cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Shift+Esc",
+        label: c"Go forward to the next tool",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Backspace".as_ptr().cast_mut(),
-        label: c"Delete the selection or remove the last sketch point"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Backspace",
+        label: c"Delete the selection or remove the last sketch point",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Enter".as_ptr().cast_mut(),
-        label: c"Open the selected object".as_ptr().cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Enter",
+        label: c"Open the selected object",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Arrows".as_ptr().cast_mut(),
-        label: c"Nudge by one snap grid step or scroll the plan"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Arrows",
+        label: c"Nudge by one snap grid step or scroll the plan",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Shift+Arrows".as_ptr().cast_mut(),
-        label: c"Nudge by one drawing grid step".as_ptr().cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Shift+Arrows",
+        label: c"Nudge by one drawing grid step",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Tab / Enter".as_ptr().cast_mut(),
-        label: c"Enter coordinates or draw to a typed length"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Drawing walls".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Tab / Enter",
+        label: c"Enter coordinates or draw to a typed length",
+        group: c"Drawing walls",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Shift+Click / Ctrl+Click".as_ptr().cast_mut(),
-        label: c"Add to the selection or toggle an object"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Shift+Click / Ctrl+Click",
+        label: c"Add to the selection or toggle an object",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Shift+Drag / Ctrl+Drag".as_ptr().cast_mut(),
-        label: c"Add or toggle objects inside the marquee"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Shift+Drag / Ctrl+Drag",
+        label: c"Add or toggle objects inside the marquee",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Right-click".as_ptr().cast_mut(),
-        label: c"Select an object and open its context menu"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Right-click",
+        label: c"Select an object and open its context menu",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Both mouse buttons".as_ptr().cast_mut(),
-        label: c"Cancel the current action".as_ptr().cast_mut(),
-        group: c"Plan editing".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Both mouse buttons",
+        label: c"Cancel the current action",
+        group: c"Plan editing",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Wheel".as_ptr().cast_mut(),
-        label: c"Zoom about the pointer".as_ptr().cast_mut(),
-        group: c"Navigation".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Wheel",
+        label: c"Zoom about the pointer",
+        group: c"Navigation",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Middle drag".as_ptr().cast_mut(),
-        label: c"Pan the plan".as_ptr().cast_mut(),
-        group: c"Navigation".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Middle drag",
+        label: c"Pan the plan",
+        group: c"Navigation",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Shift".as_ptr().cast_mut(),
-        label: c"Restrict angles while drawing or dragging"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Hold keys".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Shift",
+        label: c"Restrict angles while drawing or dragging",
+        group: c"Hold keys",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Ctrl".as_ptr().cast_mut(),
-        label: c"Move without angle, grid or object snaps"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Hold keys".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Ctrl",
+        label: c"Move without angle, grid or object snaps",
+        group: c"Hold keys",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"S".as_ptr().cast_mut(),
-        label: c"Suspend object snaps".as_ptr().cast_mut(),
-        group: c"Hold keys".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"S",
+        label: c"Suspend object snaps",
+        group: c"Hold keys",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"Alt / Right drag".as_ptr().cast_mut(),
-        label: c"Draw walls continuously".as_ptr().cast_mut(),
-        group: c"Hold keys".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"Alt / Right drag",
+        label: c"Draw walls continuously",
+        group: c"Hold keys",
+        mask: 1,
     },
-    CommandsRecord1061 {
-        keys: c"W A S D / Arrows".as_ptr().cast_mut(),
-        label: c"Move, hold Shift to run".as_ptr().cast_mut(),
-        group: c"Walkthrough".as_ptr().cast_mut(),
-        mask: 2u32,
+    EditorKey {
+        keys: c"W A S D / Arrows",
+        label: c"Move, hold Shift to run",
+        group: c"Walkthrough",
+        mask: 2,
     },
-    CommandsRecord1061 {
-        keys: c"Esc".as_ptr().cast_mut(),
-        label: c"Release the mouse or leave the walkthrough"
-            .as_ptr()
-            .cast_mut(),
-        group: c"Walkthrough".as_ptr().cast_mut(),
-        mask: 2u32,
+    EditorKey {
+        keys: c"Esc",
+        label: c"Release the mouse or leave the walkthrough",
+        group: c"Walkthrough",
+        mask: 2,
     },
-    CommandsRecord1061 {
-        keys: c"R / Shift+R".as_ptr().cast_mut(),
-        label: c"Rotate the selection by 90 degrees".as_ptr().cast_mut(),
-        group: c"Classic keys".as_ptr().cast_mut(),
-        mask: 1u32,
+    EditorKey {
+        keys: c"R / Shift+R",
+        label: c"Rotate the selection by 90 degrees",
+        group: c"Classic keys",
+        mask: 1,
     },
 ];
-unsafe fn key_mask(a: *mut Json) -> u32 {
-    let mut mask: u32 = 0u32;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
-            if allowed(PlanRef::from_raw(a), KEY_VIEWS[i as usize]) {
-                mask |= 1u32 << i;
-            }
-            i += 1;
-        }
-    }
-    return mask;
+fn key_mask(a: PlanRef<'_>) -> u32 {
+    KEY_VIEWS.iter().enumerate().fold(0, |mask, (i, &view)| {
+        mask | (u32::from(allowed(a, view)) << i)
+    })
 }
 
-unsafe fn key_scope(mask: u32, out: *mut i8) {
-    (*out.offset(0isize)) = 0 as i8;
-    if mask == 15u32 {
-        strcpy(out, c"All views".as_ptr().cast_mut());
-        return;
+fn key_scope(mask: u32) -> CString {
+    if mask == 15 {
+        return c"All views".into();
     }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
-            if (mask & (1u32 << i)) != 0 {
-                if (*out) != 0 {
-                    strcat(out, c", ".as_ptr().cast_mut());
+    let names: Vec<_> = KEY_VIEW_LABELS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, name)| name.to_bytes())
+        .collect();
+    CString::new(names.join(&b", "[..])).unwrap_or_default()
+}
+
+struct KeyRow {
+    fields: [CString; 4],
+    shortcut: Option<EditableKey>,
+}
+
+struct EditableKey {
+    id: CString,
+    keys: CString,
+    hint: CString,
+    custom: bool,
+}
+
+impl KeyRow {
+    fn id(&self) -> Option<&CStr> {
+        self.shortcut.as_ref().map(|item| item.id.as_c_str())
+    }
+
+    fn compare(&self, other: &Self, column: usize) -> std::cmp::Ordering {
+        name_order(&self.fields[column], &other.fields[column])
+            .then_with(|| name_order(&self.fields[0], &other.fields[0]))
+    }
+
+    fn description(&self) -> Vec<u16> {
+        let mut detail = Vec::new();
+        let mut label = &self.fields[0];
+        if let Some(item) = &self.shortcut {
+            if item.custom {
+                detail.extend("Custom shortcut. ".encode_utf16());
+            }
+            if !item.hint.is_empty() {
+                label = &item.hint;
+            }
+        }
+        detail.extend(windows_units(label).take(1535 - detail.len()));
+        detail.push(0);
+        detail
+    }
+}
+
+#[derive(Default)]
+struct KeyDialog {
+    layout: DialogLayout,
+    sort: Option<usize>,
+    reverse: bool,
+    rows: Vec<KeyRow>,
+    can_reset: bool,
+    classic: bool,
+}
+
+impl KeyDialog {
+    fn tags(&self) -> Vec<i64> {
+        list_tags(&self.rows, self.reverse, |a, b| match self.sort {
+            Some(col) => a.compare(b, col),
+            None => std::cmp::Ordering::Equal,
+        })
+    }
+
+    fn column(&mut self, column: i32) -> bool {
+        if !(0..4).contains(&column) {
+            return false;
+        }
+        self.reverse = self.sort == Some(column as usize) && !self.reverse;
+        self.sort = Some(column as usize);
+        true
+    }
+
+    fn refresh(&mut self, keys: ShortcutMap<'_>, context: i32, selected_cad: bool) {
+        let views = if (1..=4).contains(&context) {
+            1 << (context - 1)
+        } else {
+            15
+        };
+        self.can_reset = keys.custom().count() > 0;
+        self.classic = keys.prefs.is(c"hotkeyPreset", c"classic");
+        self.rows.clear();
+        for action in keys.library.field(c"actions").children() {
+            let mask = key_mask(action);
+            if mask & views == 0 || command_for(keys.library, action.id().to_bytes()) == 0 {
+                continue;
+            }
+            let path = action.text(c"path");
+            let path = if path.is_empty() {
+                action.text(c"menu")
+            } else {
+                path
+            };
+            self.rows.push(KeyRow {
+                fields: [
+                    action.text(c"label").into(),
+                    keys.keys_text(action, Some(mask & views), selected_cad),
+                    key_scope(mask),
+                    path.into(),
+                ],
+                shortcut: Some(EditableKey {
+                    id: action.id().into(),
+                    keys: keys.keys_text(action, None, selected_cad),
+                    hint: action.text(c"hint").into(),
+                    custom: !keys.custom().field(action.id()).is_null(),
+                }),
+            });
+        }
+        let count = EDITOR_KEYS.len() - usize::from(!self.classic);
+        for item in &EDITOR_KEYS[..count] {
+            if item.mask & views != 0 {
+                self.rows.push(KeyRow {
+                    fields: [
+                        item.label.into(),
+                        item.keys.into(),
+                        key_scope(item.mask),
+                        item.group.into(),
+                    ],
+                    shortcut: None,
+                });
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum KeyWarning {
+    InUse(String),
+    Reassign(String),
+}
+
+impl ShortcutMap<'_> {
+    fn keys_text(self, action: PlanRef<'_>, display: Option<u32>, selected_cad: bool) -> CString {
+        let bindings = self.bindings(action);
+        let extra = self.custom().field(action.id()).is_null();
+        let silent = action
+            .field(c"silentKeys")
+            .children()
+            .filter(|key| extra && !has_binding(bindings, key.as_text()));
+        let mut result = Vec::new();
+        let command = command_for(self.library, action.id().to_bytes());
+        for key in bindings.children().chain(silent) {
+            let token = key.as_text();
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(mask) = display {
+                let active = KEY_VIEWS.iter().enumerate().any(|(i, &view)| {
+                    mask & (1 << i) != 0
+                        && Self { view, ..self }.resolve(token, || selected_cad) == command
+                });
+                if !active {
+                    continue;
                 }
-                strcat(out, key_view_labels[i as usize]);
             }
-            i += 1;
+            if result.len() + token.to_bytes().len() + 3 >= 256 {
+                break;
+            }
+            if !result.is_empty() {
+                result.extend(if display.is_some() { b" / " } else { b" | " });
+            }
+            result.extend_from_slice(token.to_bytes());
         }
+        CString::new(result).unwrap_or_default()
+    }
+
+    // Resolve every conflict while the current tables are stable. A prompt
+    // may dispatch more messages, so no row or catalog borrow may escape.
+    fn conflicts(
+        self,
+        id: &CStr,
+        assign: &[KeyToken],
+        selected_cad: bool,
+    ) -> Option<Vec<KeyWarning>> {
+        let actions = self.library.field(c"actions");
+        let action = actions.find_id(id);
+        if action.is_null() {
+            return None;
+        }
+        let mask = key_mask(action);
+        for entry in self.custom().children() {
+            let Some(name) = entry.key() else { continue };
+            if name == id {
+                continue;
+            }
+            let other = actions.find_id(name);
+            if other.is_null() || mask & key_mask(other) == 0 {
+                continue;
+            }
+            if let Some(key) = assign.iter().find(|k| has_binding(entry, k.as_cstr())) {
+                return Some(vec![KeyWarning::InUse(format!(
+                    "{} is assigned to {} in the same view. Change that shortcut first or choose another key.",
+                    key.as_cstr().to_string_lossy(), other.text(c"label").to_string_lossy()))]);
+            }
+        }
+        let mut warnings = Vec::new();
+        let own = command_for(self.library, id.to_bytes());
+        for key in assign {
+            let token = key.as_cstr();
+            if has_binding(self.custom().field(id), token) {
+                continue;
+            }
+            for (i, &view) in KEY_VIEWS.iter().enumerate() {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                let other = Self { view, ..self }.resolve(token, || selected_cad);
+                if other == 0 || other == own {
+                    continue;
+                }
+                warnings.push(KeyWarning::Reassign(format!(
+                    "{} runs {} in {}. Assign it to {} instead in the views where both commands are available?",
+                    token.to_string_lossy(), action_label(self.library, other).to_string_lossy(),
+                    KEY_VIEW_LABELS[i].to_string_lossy(), action.text(c"label").to_string_lossy())));
+                break;
+            }
+        }
+        Some(warnings)
     }
 }
 
-unsafe fn append_token(result: *mut i8, key: *mut i8, divider: *mut i8) -> bool {
-    let length0: usize = strlen(result);
-    if (*key) == 0 || length0 + strlen(key) + strlen(divider) >= (256u64 as usize) {
+// The closure must be a read-only operation on the editor thread. The
+// higher-ranked borrow prevents returning a reference into the live tables.
+unsafe fn read_shortcuts<R>(read: impl for<'a> FnOnce(ShortcutMap<'a>, bool) -> R) -> R {
+    let map = unsafe {
+        ShortcutMap::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().prefs.get()),
+            PLAN_VIEW,
+        )
+    };
+    read(map, unsafe { cad_selected(app().sel.get()) })
+}
+
+enum KeyChange<'a> {
+    Assign(&'a CStr, &'a [KeyToken]),
+    Reset(&'a CStr),
+    ResetAll,
+}
+
+impl KeyChange<'_> {
+    fn apply(self, mut prefs: PlanEdit<'_>) -> Option<json::Owned> {
+        let old = prefs.view().field(c"hotkeys").duplicate();
+        if prefs.view().field(c"hotkeys").kind() != OBJECT {
+            prefs.replace(c"hotkeys", json::Owned::empty_object());
+        }
+        match self {
+            Self::Assign(id, keys) => prefs
+                .field(c"hotkeys")
+                .set_strings(id, keys.iter().map(KeyToken::as_cstr)),
+            Self::Reset(id) => prefs.field(c"hotkeys").unset(id),
+            Self::ResetAll => prefs.unset(c"hotkeys"),
+        }
+        if prefs.view().field(c"hotkeys").count() == 0 {
+            prefs.unset(c"hotkeys");
+        }
+        old
+    }
+}
+
+fn restore_keys(mut prefs: PlanEdit<'_>, old: Option<json::Owned>) {
+    if let Some(old) = old {
+        prefs.replace(c"hotkeys", old);
+    } else {
+        prefs.unset(c"hotkeys");
+    }
+}
+
+unsafe fn save_hotkeys(window: DialogWindow<'_>, change: KeyChange<'_>) -> bool {
+    if !window.is_live() {
         return false;
     }
-    if length0 != 0 {
-        strcat(result, divider);
-    }
-    strcat(result, key);
-    return true;
-}
-
-unsafe fn keys_text(a: *mut Json, result: *mut i8, context: u32, display: bool) {
-    let keys: *mut Json = action_keys(a);
-    let silent: *mut Json = if !get(
-        get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut()),
-        id(a),
-    )
-    .is_null()
-    {
-        null_mut::<Json>()
-    } else {
-        get(a, c"silentKeys".as_ptr().cast_mut())
-    };
-    (*result) = 0 as i8;
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let group: *mut Json = if k != 0 { silent } else { keys };
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(group) {
-                        {
-                            let token: *mut i8 = str(at(group, i));
-                            if (*token) == 0 || (k != 0 && (matches_key(keys, token) as i32) != 0) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if display {
-                                let mut used: bool = false;
-                                {
-                                    let mut j: i32 = 0;
-                                    'cycle3: while (j
-                                        < ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32))
-                                    {
-                                        if ((context & (1u32 << j)) != 0
-                                            && shortcut_token(KEY_VIEWS[j as usize], token)
-                                                == command_id(id(a)))
-                                        {
-                                            used = true;
-                                            break 'cycle3;
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                                if !used {
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                            }
-                            if !append_token(
-                                result,
-                                token,
-                                if (display as i32) != 0 {
-                                    c" / ".as_ptr().cast_mut()
-                                } else {
-                                    c" | ".as_ptr().cast_mut()
-                                },
-                            ) {
-                                return;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-}
-
-unsafe fn save_hotkeys(h: *mut c_void, map: *mut Json) -> bool {
-    let old: *mut Json = copy(get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut()));
-    if count(map) != 0 {
-        put(app().prefs.get(), c"hotkeys".as_ptr().cast_mut(), map);
-    } else {
-        drop(map);
-        unset(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
-    }
-    if preferences_save() {
-        drop(old);
-        update_ui();
+    // SAFETY: on the editor thread. No borrow of the live preferences
+    // overlaps disk I/O, a UI update or another message dispatch.
+    let old = change.apply(unsafe { PlanEdit::from_raw(app().prefs.get()) });
+    if unsafe { preferences_save() } {
+        unsafe { update_ui() };
         return true;
     }
-    if !old.is_null() {
-        put(app().prefs.get(), c"hotkeys".as_ptr().cast_mut(), old);
-    } else {
-        unset(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
-    }
-    native_prompt(
-        h,
-        wide_ptr!(
+    restore_keys(unsafe { PlanEdit::from_raw(app().prefs.get()) }, old);
+    if window.is_live() {
+        unsafe {
+            native_prompt(
+                window.handle,
+                wide_ptr!(
             "Windows could not save the shortcut changes. The previous shortcuts are still in use."
         ),
-        wide_ptr!("Keyboard Shortcuts"),
-        (0 | 48) as u32,
-    );
-    return false;
+                wide_ptr!("Keyboard Shortcuts"),
+                48,
+            );
+        }
+    }
+    false
 }
 
-unsafe fn parse_keys(keys: *mut i8) -> *mut Json {
-    let mut text0: [i8; 512] = [0; 512];
-    if strlen(keys) >= size_of::<[i8; 512]>() {
-        return null_mut::<Json>();
-    }
-    strcpy(&raw mut text0 as *mut i8, keys);
-    let result: *mut Json = node(ARRAY);
-    let mut part: *mut i8 = &raw mut text0 as *mut i8;
-    'cycle1: while (*part) != 0 {
-        let mut next: *mut i8 = strchr(part, 124);
-        if !next.is_null() {
-            (*{
-                let place = &raw mut next;
-                let old = *place;
-                *place = (*place).add(1);
-                old
-            }) = 0 as i8;
-        }
-        let mut token: [i8; 64] = [0; 64];
-        if !normalize_key(part, &raw mut token as *mut i8)
-            || (!next.is_null() && (*next) == 0)
-            || (count(result) >= 4 && !matches_key(result, &raw mut token as *mut i8))
-        {
-            drop(result);
-            return null_mut::<Json>();
-        }
-        if !matches_key(result, &raw mut token as *mut i8) {
-            push(result, string_value(&raw mut token as *mut i8));
-        }
-        if next.is_null() {
-            break 'cycle1;
-        }
-        part = next;
-    }
-    return result;
-}
-
-unsafe fn confirm_keys(h: *mut c_void, a: *mut Json, assign: *mut Json) -> bool {
-    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
-    let custom: *mut Json = get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
-    let mask: u32 = key_mask(a);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(custom) {
-            {
-                let item: *mut Json = at(custom, i);
-                if (*item).key.is_null() || strcmp(id(a), (*item).key) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let other: *mut Json = find_id(actions, (*item).key);
-                if other.is_null() || (mask & key_mask(other)) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < count(assign) {
-                        {
-                            let key: *mut i8 = str(at(assign, j));
-                            if matches_key(item, key) {
-                                let mut name: [u16; 256] = [0; 256];
-                                let mut answer: [u16; 512] = [0; 512];
-                                write_wide(&mut name, PlanRef::from_raw(other).text(c"label"));
-                                swprintf(  &raw mut answer  as *mut u16 , (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%hs is assigned to %ls in the same view. Change that shortcut first or choose another key."), key,   &raw mut name  as *mut u16 );
-                                native_prompt(
-                                    h,
-                                    &raw mut answer as *mut u16,
-                                    wide_ptr!("Keyboard Shortcuts"),
-                                    (0 | 48) as u32,
-                                );
-                                return false;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        'cycle3: while j < count(assign) {
-            {
-                let key: *mut i8 = str(at(assign, j));
-                let own: i32 = command_id(id(a));
-                if matches_key(get(custom, id(a)), key) {
-                    {
-                        j += 1;
-                        continue 'cycle3;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle4: while (i < ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
-                        {
-                            if (mask & (1u32 << i)) == 0 {
-                                {
-                                    i += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let other: i32 = shortcut_token(KEY_VIEWS[i as usize], key);
-                            if other == 0 || other == own {
-                                {
-                                    i += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let mut name: [u16; 256] = [0; 256];
-                            let mut title: [u16; 256] = [0; 256];
-                            let mut prompt: [u16; 740] = [0; 740];
-                            wide_source(&mut name, action_name(other));
-                            write_wide(&mut title, PlanRef::from_raw(a).text(c"label"));
-                            swprintf(  &raw mut prompt  as *mut u16 , (((size_of::<[u16; 740]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%hs runs %ls in %hs. Assign it to %ls instead in the views where both commands are available?"), key,   &raw mut name  as *mut u16 ,  key_view_labels[i as usize] ,   &raw mut title  as *mut u16 );
-                            if native_prompt(
-                                h,
-                                &raw mut prompt as *mut u16,
-                                wide_ptr!("Keyboard Shortcuts"),
-                                ((4 | 32) | 256) as u32,
-                            ) != 6
-                            {
-                                return false;
-                            }
-                            break 'cycle4;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn hotkey_map() -> *mut Json {
-    let existing: *mut Json = get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
-    return if !existing.is_null() && (*existing).kind == OBJECT {
-        copy(existing)
-    } else {
-        node(OBJECT)
+unsafe fn confirm_keys(window: DialogWindow<'_>, id: &CStr, keys: &[KeyToken]) -> bool {
+    // SAFETY: the read returns only owned messages.
+    let Some(warnings) = (unsafe { read_shortcuts(|map, cad| map.conflicts(id, keys, cad)) })
+    else {
+        return false;
     };
+    for warning in warnings {
+        if !window.is_live() {
+            return false;
+        }
+        let (message, flags) = match warning {
+            KeyWarning::InUse(text) => (text, 48),
+            KeyWarning::Reassign(text) => (text, 4 | 32 | 256),
+        };
+        let mut message: Vec<_> = message.encode_utf16().chain([0]).collect();
+        // SAFETY: the local terminated message outlives the modal prompt.
+        let answer = unsafe {
+            native_prompt(
+                window.handle,
+                message.as_mut_ptr(),
+                wide_ptr!("Keyboard Shortcuts"),
+                flags,
+            )
+        };
+        if flags == 48 || answer != 6 {
+            return false;
+        }
+    }
+    window.is_live()
 }
 
-unsafe fn edit_shortcut(h: *mut c_void, a: *mut Json) -> bool {
-    let mut keys: [i8; 256] = [0; 256];
-    let mut scope: [i8; 96] = [0; 96];
-    keys_text(a, &raw mut keys as *mut i8, 0u32, false);
-    key_scope(key_mask(a), &raw mut scope as *mut i8);
-    let mut f: [Setting; 3] = [
+unsafe fn edit_shortcut(window: DialogWindow<'_>, row: &KeyRow, item: &EditableKey) -> bool {
+    let mut fields = [
         Setting {
             page: wide_ptr!("Shortcut"),
             path: c"keys".as_ptr().cast_mut(),
@@ -2036,10 +1911,7 @@ unsafe fn edit_shortcut(h: *mut c_void, a: *mut Json) -> bool {
             path: c"_views".as_ptr().cast_mut(),
             label: wide_ptr!("Available in"),
             type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: &raw mut scope as *mut i8,
+            options: row.fields[2].as_ptr().cast_mut(),
             ..Default::default()
         },
         Setting {
@@ -2047,653 +1919,396 @@ unsafe fn edit_shortcut(h: *mut c_void, a: *mut Json) -> bool {
             path: c"_clear".as_ptr().cast_mut(),
             label: wide_ptr!("Remove shortcut"),
             type_: READ_FIELD,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
             options: c"Clear the Keys field to unassign.".as_ptr().cast_mut(),
             ..Default::default()
         },
     ];
-    let data: *mut Json = node(OBJECT);
-    setstr(data, c"keys".as_ptr().cast_mut(), &raw mut keys as *mut i8);
-    let mut title: [u16; 256] = [0; 256];
-    write_wide(&mut title, PlanRef::from_raw(a).text(c"label"));
-    let mut ui: Inspector = Inspector {
-        title: &raw mut title as *mut u16,
-        target: data,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
-        owner: h,
+    let mut data = json::Owned::empty_object();
+    data.edit().set_text(c"keys", &item.keys);
+    let mut title = [0; 256];
+    write_wide(&mut title, &row.fields[0]);
+    let mut ui = Inspector {
+        title: title.as_mut_ptr(),
+        target: data.as_mut_ptr(),
+        fields: fields.as_mut_ptr(),
+        count: fields.len() as i32,
+        owner: window.handle,
         ..Default::default()
     };
-    let mut ok: bool = false;
-    'cycle1: while inspect_settings(&raw mut ui) {
-        let assign: *mut Json = parse_keys(text(data, c"keys".as_ptr().cast_mut()));
-        if assign.is_null() {
-            native_prompt(h, wide_ptr!("Enter up to four keys, such as Ctrl+Shift+M or F10. Separate choices with | or leave the field empty."), wide_ptr!("Keyboard Shortcuts"),  (0 | 48) as u32 );
-            {
-                continue 'cycle1;
+    // SAFETY: the row, descriptors and private draft live through each
+    // modal edit. The parent cannot change rows during nested dispatch.
+    while window.is_live() && unsafe { inspect_settings(&raw mut ui) } && window.is_live() {
+        let Some(assign) = parse_keys(data.view().text(c"keys")) else {
+            unsafe {
+                native_prompt(window.handle, wide_ptr!("Enter up to four keys, such as Ctrl+Shift+M or F10. Separate choices with | or leave the field empty."), wide_ptr!("Keyboard Shortcuts"), 48);
             }
+            continue;
+        };
+        if unsafe { confirm_keys(window, &item.id, &assign) } {
+            return unsafe { save_hotkeys(window, KeyChange::Assign(&item.id, &assign)) };
         }
-        if !confirm_keys(h, a, assign) {
-            drop(assign);
-            {
-                continue 'cycle1;
-            }
-        }
-        let map: *mut Json = hotkey_map();
-        put(map, id(a), assign);
-        ok = save_hotkeys(h, map);
-        break 'cycle1;
     }
-    drop(data);
-    return ok;
+    false
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct KeyDialog {
-    pub layout: DialogLayout,
-    pub filling: bool,
-    pub sort: i32,
-    pub reverse: bool,
-    pub rows: *mut Json,
-}
-const KEY_COLUMNS: [*mut i8; 4] = [
-    c"label".as_ptr().cast_mut(),
-    c"keys".as_ptr().cast_mut(),
-    c"scope".as_ptr().cast_mut(),
-    c"path".as_ptr().cast_mut(),
-];
-unsafe fn key_row(h: *mut c_void, d: *mut KeyDialog) -> *mut Json {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let mut q: tagLVITEMW = tagLVITEMW {
-        mask: 4u32,
-        iItem: (SendMessageW(
-            list,
-            (4096 + 12) as u32,
-            -1i32 as u64,
-            (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32),
-        ..Default::default()
+fn key_match(fields: &[[u16; 512]; 4], query: &[u16]) -> bool {
+    let used = |s: &[u16]| s.iter().position(|&u| u == 0).unwrap_or(s.len());
+    let Ok(len) = i32::try_from(used(query)) else {
+        return false;
     };
-    return (if q.iItem >= 0
-        && (SendMessageW(list, (4096 + 75) as u32, 0u64, &raw mut q as i64) as i32) != 0
-    {
-        at((*d).rows, q.lParam as i32)
-    } else {
-        null_mut::<Json>()
-    });
+    len == 0
+        || fields.iter().any(|field| {
+            let count = used(field) as i32;
+            // SAFETY: the invariant locale is terminated. Both input lengths
+            // are explicit and cover only initialized UTF-16 code units.
+            count > 0
+                && unsafe {
+                    FindNLSStringEx(
+                        wide_ptr!(""),
+                        4194304 | 1,
+                        field.as_ptr().cast_mut(),
+                        count,
+                        query.as_ptr().cast_mut(),
+                        len,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        0,
+                    )
+                } >= 0
+        })
 }
 
-unsafe fn key_action(r: *mut Json) -> *mut Json {
-    return (if !get(r, c"entry".as_ptr().cast_mut()).is_null() {
-        at(
-            get(scene_library().data, c"actions".as_ptr().cast_mut()),
-            num(r, c"entry".as_ptr().cast_mut()) as i32,
-        )
-    } else {
-        null_mut::<Json>()
-    });
+unsafe fn key_row(h: *mut c_void, d: &KeyDialog) -> Option<&KeyRow> {
+    // SAFETY: the keyboard dialog uses a single-selection list in slot 10.
+    let index = unsafe {
+        let list = GetDlgItem(h, 10);
+        let selected = SendMessageW(list, 4096 + 12, u64::MAX, 2) as i32;
+        list_row_number(list, selected, d.rows.len())?
+    };
+    d.rows.get(index)
 }
 
-unsafe fn key_detail(h: *mut c_void, d: *mut KeyDialog) {
-    let row: *mut Json = key_row(h, d);
-    let a: *mut Json = key_action(row);
-    let custom: bool = !a.is_null()
-        && !get(
-            get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut()),
-            id(a),
-        )
-        .is_null();
-    EnableWindow(
-        GetDlgItem(h, 14),
-        ((a != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-    EnableWindow(GetDlgItem(h, 15), custom as i32);
-    EnableWindow(
-        GetDlgItem(h, 16),
-        (count(get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut())) > 0) as i32,
-    );
-    let mut description: [u16; 1536] = [0; 1536];
-    let mut text0: [i8; 1536] = [0; 1536];
-    let detail: *mut i8 = text(a, c"hint".as_ptr().cast_mut());
-    snprintf(
-        &raw mut text0 as *mut i8,
-        size_of::<[i8; 1536]>(),
-        c"%s%s".as_ptr().cast_mut(),
-        if (custom as i32) != 0 {
-            c"Custom shortcut. ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        if (*detail as i32) != 0 {
-            detail
-        } else {
-            text(row, c"label".as_ptr().cast_mut())
-        },
-    );
-    write_wide(&mut description, fixed_cstr(&text0));
-    SetDlgItemTextW(h, 17, &raw mut description as *mut u16);
-}
-
-unsafe extern "C" fn compare_keys(left: i64, right: i64, data: i64) -> i32 {
-    let d: *mut KeyDialog = data as *mut KeyDialog;
-    let a: *mut Json = at((*d).rows, left as i32);
-    let b: *mut Json = at((*d).rows, right as i32);
-    let mut order: i32 = _stricmp(
-        text(a, KEY_COLUMNS[(*d).sort as usize]),
-        text(b, KEY_COLUMNS[(*d).sort as usize]),
-    );
-    if order == 0 {
-        order = _stricmp(
-            text(a, c"label".as_ptr().cast_mut()),
-            text(b, c"label".as_ptr().cast_mut()),
+unsafe fn key_detail(h: *mut c_void, d: &KeyDialog) {
+    let row = unsafe { key_row(h, d) };
+    let item = row.and_then(|r| r.shortcut.as_ref());
+    let mut description = row.map_or_else(|| vec![0], KeyRow::description);
+    // SAFETY: the dialog owns these controls. SetDlgItemText copies the
+    // terminated description before the local buffer goes away.
+    unsafe {
+        EnableWindow(GetDlgItem(h, 14), item.is_some() as i32);
+        EnableWindow(
+            GetDlgItem(h, 15),
+            item.is_some_and(|item| item.custom) as i32,
         );
+        EnableWindow(GetDlgItem(h, 16), d.can_reset as i32);
+        SetDlgItemTextW(h, 17, description.as_mut_ptr());
     }
-    return if ((*d).reverse as i32) != 0 {
-        (-order)
-    } else {
-        order
-    };
 }
 
-unsafe fn fill_key_list(h: *mut c_void, d: *mut KeyDialog, selected0: *mut Json) {
-    let list: *mut c_void = GetDlgItem(h, 10);
-    let mut query: [u16; 256] = [0; 256];
-    GetDlgItemTextW(
-        h,
-        11,
-        &raw mut query as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    let all: bool = IsDlgButtonChecked(h, 13) == 1u32;
-    let mut picked: i32 = -1i32;
-    (*d).filling = true;
-    SendMessageW(list, 11u32, 0u64, 0i64);
-    (SendMessageW(list, (4096 + 9) as u32, 0u64, 0i64) as i32);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count((*d).rows) {
-            {
-                let r: *mut Json = at((*d).rows, i);
-                if !all && (*text(r, c"keys".as_ptr().cast_mut())) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut fields: [[u16; 512]; 4] = [[0; 512]; 4];
-                let mut match_: bool = (*(&raw mut query as *mut u16)) == 0;
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                        {
-                            wide_source(&mut fields[j as usize], text(r, KEY_COLUMNS[j as usize]));
-                            if (!match_
-                                && (*((&raw mut fields as *mut [u16; 512]).offset(j as isize)
-                                    as *mut u16) as i32)
-                                    != 0
-                                && FindNLSStringEx(
-                                    wide_ptr!(""),
-                                    (4194304 | 1) as u32,
-                                    (&raw mut fields as *mut [u16; 512]).offset(j as isize)
-                                        as *mut u16,
-                                    -1i32,
-                                    &raw mut query as *mut u16,
-                                    -1i32,
-                                    null_mut::<i32>(),
-                                    null_mut::<_nlsversioninfo>(),
-                                    null_mut::<c_void>(),
-                                    0i64,
-                                ) >= 0)
-                            {
-                                match_ = true;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if !match_ {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut item: tagLVITEMW = tagLVITEMW {
-                    mask: (1 | 4) as u32,
-                    iItem: SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32,
-                    pszText: (&raw mut fields as *mut [u16; 512]).offset(0isize) as *mut u16,
-                    lParam: i as i64,
+unsafe fn fill_key_list(window: DialogWindow<'_>, d: &KeyDialog, selected: Option<&CStr>) {
+    let h = window.handle;
+    let mut query = [0; 256];
+    // SAFETY: the query buffer has exactly the reported length. The control
+    // may send notifications, but the callback holds the only dialog edit.
+    let (list, all) = unsafe {
+        let list = GetDlgItem(h, 10);
+        GetDlgItemTextW(h, 11, query.as_mut_ptr(), query.len() as i32);
+        let all = IsDlgButtonChecked(h, 13) == 1;
+        SendMessageW(list, 11, 0, 0);
+        SendMessageW(list, 4096 + 9, 0, 0);
+        (list, all)
+    };
+    let mut picked = None;
+    for (row, tag) in d.rows.iter().zip(d.tags()) {
+        if !all && row.fields[1].is_empty() {
+            continue;
+        }
+        let mut fields = [[0; 512]; 4];
+        for (out, field) in fields.iter_mut().zip(&row.fields) {
+            write_wide(out, field);
+        }
+        if !key_match(&fields, &query) {
+            continue;
+        }
+        if !window.is_live() {
+            return;
+        }
+        // SAFETY: all four local strings are terminated, and the tag
+        // contains only integers. Windows copies them synchronously.
+        let pos = unsafe { insert_tagged_row(list, fields.each_ref().map(|f| &f[..]), tag) };
+        if pos >= 0 && selected.is_some() && row.id() == selected {
+            picked = Some(tag);
+        }
+    }
+    if !window.is_live() {
+        return;
+    }
+    // SAFETY: only local structures are used in the list messages. Find
+    // the stable item tag after sorting so the selection follows the row.
+    let n = unsafe {
+        if d.sort.is_some() {
+            sort_tagged_list(list, None);
+        }
+        let n = SendMessageW(list, 4096 + 4, 0, 0) as i32;
+        if n > 0 {
+            let pos = picked.map_or(0, |tag| {
+                let mut find = tagLVFINDINFOW {
+                    flags: 1,
+                    lParam: tag,
                     ..Default::default()
                 };
-                let row: i32 =
-                    SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
-                if row < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 1;
-                    while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                        {
-                            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-                            _macro_lvi.iSubItem = j;
-                            _macro_lvi.pszText =
-                                (&raw mut fields as *mut [u16; 512]).offset(j as isize) as *mut u16;
-                            SendMessageW(
-                                list,
-                                (4096 + 116) as u32,
-                                row as u64,
-                                &raw mut _macro_lvi as i64,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                if !selected0.is_null() && key_action(r) == selected0 {
-                    picked = i;
-                }
+                SendMessageW(list, 4096 + 83, u64::MAX, &raw mut find as i64).max(0) as u64
+            });
+            let mut state = tagLVITEMW {
+                stateMask: 3,
+                state: 3,
+                ..Default::default()
+            };
+            SendMessageW(list, 4096 + 43, pos, &raw mut state as i64);
+            SendMessageW(list, 4096 + 19, pos, 0);
+        }
+        n
+    };
+    let units = if n == 1 { "entry" } else { "entries" };
+    let preset = if d.classic { "Classic" } else { "Default" };
+    let mut status: Vec<_> = format!("{n} {units}    {preset} shortcuts")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    if window.is_live() {
+        // SAFETY: restore redraw after the synchronous list update.
+        unsafe {
+            SetDlgItemTextW(h, 18, status.as_mut_ptr());
+            SendMessageW(list, 11, 1, 0);
+            InvalidateRect(list, null_mut(), 1);
+            key_detail(h, d);
+        }
+    }
+}
+
+unsafe fn refresh_keys(window: DialogWindow<'_>, d: &mut KeyDialog, selected: Option<&CStr>) {
+    let context = unsafe { SendDlgItemMessageW(window.handle, 12, 327, 0, 0) } as i32;
+    // SAFETY: build owned rows without calling Windows while inspecting the tables.
+    unsafe {
+        read_shortcuts(|map, cad| d.refresh(map, context, cad));
+        fill_key_list(window, d, selected);
+    }
+}
+
+unsafe fn key_button(window: DialogWindow<'_>, d: &mut KeyDialog, cmd: i32) {
+    let h = window.handle;
+    let row = unsafe { key_row(h, d) };
+    let selected = row.and_then(KeyRow::id).map(CStr::to_owned);
+    // SAFETY: editor dispatch is exclusive. Child dialogs own their
+    // changes and check that the parent is still live before committing.
+    let changed = unsafe {
+        match (cmd, row, row.and_then(|r| r.shortcut.as_ref())) {
+            (16, _, _) => {
+                native_prompt(
+                    h,
+                    wide_ptr!("Restore all default keyboard shortcuts?"),
+                    wide_ptr!("Keyboard Shortcuts"),
+                    32 | 4 | 256,
+                ) == 6
+                    && save_hotkeys(window, KeyChange::ResetAll)
             }
-            i += 1;
+            (15, _, Some(item)) => save_hotkeys(window, KeyChange::Reset(&item.id)),
+            (14, Some(row), Some(item)) => edit_shortcut(window, row, item),
+            _ => false,
+        }
+    };
+    if changed && window.is_live() {
+        unsafe {
+            refresh_keys(window, d, selected.as_deref());
         }
     }
-    if (*d).sort >= 0 {
-        (SendMessageW(
-            list,
-            (4096 + 48) as u32,
-            (d as i64) as u64,
-            (compare_keys as *mut c_void) as i64,
-        ) as i32);
-    }
-    let n: i32 = SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32;
-    if n != 0 {
-        let mut f: tagLVFINDINFOW = tagLVFINDINFOW {
-            flags: 1u32,
-            lParam: picked as i64,
-            ..Default::default()
-        };
-        let mut pos: i32 = (if picked < 0 {
-            0
-        } else {
-            (SendMessageW(list, (4096 + 83) as u32, -1i32 as u64, &raw mut f as i64) as i32)
-        });
-        pos = if pos < 0 { 0 } else { pos };
-        {
-            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
-            _macro_lvi.stateMask = (2 | 1) as u32;
-            _macro_lvi.state = (2 | 1) as u32;
-            SendMessageW(
-                list,
-                (4096 + 43) as u32,
-                pos as u64,
-                &raw mut _macro_lvi as i64,
-            );
-        }
-        (SendMessageW(
-            list,
-            (4096 + 19) as u32,
-            pos as u64,
-            (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                as i32) as u32) as i64),
-        ) as i32);
-    }
-    let mut count0: [u16; 128] = [0; 128];
-    swprintf(
-        &raw mut count0 as *mut u16,
-        (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
-        wide_ptr!("%d %ls    %ls"),
-        n,
-        if n == 1 {
-            wide_ptr!("entry")
-        } else {
-            wide_ptr!("entries")
+}
+
+unsafe fn key_init(window: DialogWindow<'_>, d: &mut KeyDialog) {
+    let h = window.handle;
+    static ANCHORS: [DialogAnchor; 10] = [
+        DialogAnchor {
+            id: 11,
+            flags: GROW_X,
         },
-        if (is(
-            app().prefs.get(),
-            c"hotkeyPreset".as_ptr().cast_mut(),
-            c"classic".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            wide_ptr!("Classic shortcuts")
-        } else {
-            wide_ptr!("Default shortcuts")
+        DialogAnchor {
+            id: 12,
+            flags: MOVE_X,
         },
-    );
-    SetDlgItemTextW(h, 18, &raw mut count0 as *mut u16);
-    SendMessageW(list, 11u32, 1u64, 0i64);
-    InvalidateRect(list, null_mut::<tagRECT>(), 1);
-    (*d).filling = false;
-    key_detail(h, d);
-}
+        DialogAnchor {
+            id: 13,
+            flags: MOVE_X,
+        },
+        DialogAnchor {
+            id: 10,
+            flags: GROW_X | GROW_Y,
+        },
+        DialogAnchor {
+            id: 14,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 15,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 16,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 17,
+            flags: GROW_X | MOVE_Y,
+        },
+        DialogAnchor {
+            id: 18,
+            flags: GROW_X | MOVE_Y,
+        },
+        DialogAnchor {
+            id: 1,
+            flags: MOVE_X | MOVE_Y,
+        },
+    ];
 
-unsafe fn key_rows(h: *mut c_void, d: *mut KeyDialog, selected0: *mut Json) {
-    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
-    let context: i32 = (SendMessageW(GetDlgItem(h, 12), 327u32, 0u64, 0i64) as u32) as i32;
-    let views: u32 =
-        (if (context > 0 && context <= ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
-            (1u32 << (context - 1))
-        } else {
-            15u32
-        });
-    drop((*d).rows);
-    (*d).rows = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(actions) {
-            {
-                let a: *mut Json = at(actions, i);
-                let mask: u32 = key_mask(a);
-                if (views & mask) == 0 || command_id(id(a)) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut scope: [i8; 96] = [0; 96];
-                let mut keys: [i8; 256] = [0; 256];
-                key_scope(mask, &raw mut scope as *mut i8);
-                keys_text(a, &raw mut keys as *mut i8, mask & views, true);
-                let row: *mut Json = list_row(
-                    (*d).rows,
-                    text(a, c"label".as_ptr().cast_mut()),
-                    null_mut::<i8>(),
-                );
-                setnum(row, c"entry".as_ptr().cast_mut(), i as f64);
-                setstr(row, c"keys".as_ptr().cast_mut(), &raw mut keys as *mut i8);
-                setstr(row, c"scope".as_ptr().cast_mut(), &raw mut scope as *mut i8);
-                setstr(
-                    row,
-                    c"path".as_ptr().cast_mut(),
-                    if (*text(a, c"path".as_ptr().cast_mut()) as i32) != 0 {
-                        text(a, c"path".as_ptr().cast_mut())
-                    } else {
-                        text(a, c"menu".as_ptr().cast_mut())
-                    },
-                );
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while (i
-            < ((size_of::<[CommandsRecord1061; 20]>() / size_of::<CommandsRecord1061>()) as i32))
-        {
-            {
-                if ((EDITOR_KEYS[i as usize].mask & views) == 0
-                    || (i
-                        == ((size_of::<[CommandsRecord1061; 20]>()
-                            / size_of::<CommandsRecord1061>()) as i32)
-                            - 1
-                        && !is(
-                            app().prefs.get(),
-                            c"hotkeyPreset".as_ptr().cast_mut(),
-                            c"classic".as_ptr().cast_mut(),
-                        )))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let row: *mut Json =
-                    list_row((*d).rows, EDITOR_KEYS[i as usize].label, null_mut::<i8>());
-                setstr(
-                    row,
-                    c"keys".as_ptr().cast_mut(),
-                    EDITOR_KEYS[i as usize].keys,
-                );
-                setstr(
-                    row,
-                    c"scope".as_ptr().cast_mut(),
-                    if EDITOR_KEYS[i as usize].mask == 2u32 {
-                        c"3D".as_ptr().cast_mut()
-                    } else {
-                        c"Plan".as_ptr().cast_mut()
-                    },
-                );
-                setstr(
-                    row,
-                    c"path".as_ptr().cast_mut(),
-                    EDITOR_KEYS[i as usize].group,
-                );
-            }
-            i += 1;
-        }
-    }
-    fill_key_list(h, d, selected0);
-}
-
-unsafe fn key_button(h: *mut c_void, d: *mut KeyDialog, cmd: i32) {
-    let a: *mut Json = key_action(key_row(h, d));
-    let mut changed0: bool = false;
-    if cmd == 16 {
-        if native_prompt(
-            h,
-            wide_ptr!("Restore all default keyboard shortcuts?"),
-            wide_ptr!("Keyboard Shortcuts"),
-            ((32 | 4) | 256) as u32,
-        ) == 6
-        {
-            changed0 = save_hotkeys(h, null_mut::<Json>());
-        }
-    } else if !a.is_null() && cmd == 15 {
-        let map: *mut Json = hotkey_map();
-        unset(map, id(a));
-        changed0 = save_hotkeys(h, map);
-    } else if !a.is_null() && cmd == 14 {
-        changed0 = edit_shortcut(h, a);
-    }
-    if changed0 {
-        key_rows(h, d, a);
-    }
-}
-
-unsafe extern "C" fn key_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut d: *mut KeyDialog = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut KeyDialog);
-    if msg == 272u32 {
-        static anchors: [DialogAnchor; 10] = [
-            DialogAnchor {
-                id: 11,
-                flags: GROW_X,
-            },
-            DialogAnchor {
-                id: 12,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: MOVE_X,
-            },
-            DialogAnchor {
-                id: 10,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 15,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 16,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 17,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 18,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ];
-        d = lp as *mut KeyDialog;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        (*d).layout = dialog_layout(h, &anchors);
-        SendDlgItemMessageW(h, 11, 197u32, 255u64, 0i64);
+    // SAFETY: this dialog resource defines the controls, their IDs and
+    // styles. All titles are terminated and copied before each send returns.
+    unsafe {
+        d.layout = dialog_layout(h, &ANCHORS);
+        SendDlgItemMessageW(h, 11, 197, 255, 0);
         SendDlgItemMessageW(
             h,
             11,
-            (5376 + 1) as u32,
-            1u64,
+            5377,
+            1,
             wide_ptr!("Find a shortcut, command or menu") as i64,
         );
-        let list: *mut c_void = GetDlgItem(h, 10);
-        let combo: *mut c_void = GetDlgItem(h, 12);
-        ((SendMessageW(combo, 323u32, 0u64, wide_ptr!("All views") as i64) as u32) as i32);
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
-                {
-                    let mut title: [u16; 48] = [0; 48];
-                    wide_source(&mut title, key_view_labels[i as usize]);
-                    ((SendMessageW(combo, 323u32, 0u64, (&raw mut title as *mut u16) as i64) as u32)
-                        as i32);
-                }
-                i += 1;
-            }
+        let list = GetDlgItem(h, 10);
+        let combo = GetDlgItem(h, 12);
+        SendMessageW(combo, 323, 0, wide_ptr!("All views") as i64);
+        for name in KEY_VIEW_LABELS {
+            let mut title = [0; 48];
+            write_wide(&mut title, name);
+            SendMessageW(combo, 323, 0, title.as_ptr() as i64);
         }
-        ((SendMessageW(combo, 334u32, 0u64, 0i64) as u32) as i32);
-        (SendMessageW(
-            list,
-            (4096 + 54) as u32,
-            0u64,
-            (((32 | 65536) | 16384) | 16) as i64,
-        ) as u32);
-        let mut bounds: tagRECT = tagRECT::default();
+        SendMessageW(combo, 334, 0, 0);
+        SendMessageW(list, 4096 + 54, 0, 32 | 65536 | 16384 | 16);
+        let mut bounds = tagRECT::default();
         GetClientRect(list, &raw mut bounds);
-        static WIDTHS: [i32; 4] = [37, 22, 17, 24];
-        const HEADINGS: [*mut u16; 4] = [
-            wide_ptr!("Command"),
-            wide_ptr!("Shortcut"),
-            wide_ptr!("View"),
-            wide_ptr!("Menu or group"),
+        let width = bounds.right - GetSystemMetricsForDpi(2, window_dpi(h) as u32) - ui_px(4);
+        let headings = [
+            (37, wide_ptr!("Command")),
+            (22, wide_ptr!("Shortcut")),
+            (17, wide_ptr!("View")),
+            (24, wide_ptr!("Menu or group")),
         ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
-                {
-                    let mut col: tagLVCOLUMNW = tagLVCOLUMNW {
-                        mask: (4 | 2) as u32,
-                        cx: ((bounds.right
-                            - GetSystemMetricsForDpi(2, window_dpi(h) as u32)
-                            - ui_px(4))
-                            * WIDTHS[i as usize])
-                            / 100,
-                        pszText: HEADINGS[i as usize],
-                        ..Default::default()
-                    };
-                    (SendMessageW(list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
-                }
-                i += 1;
-            }
+        for (i, (weight, title)) in headings.into_iter().enumerate() {
+            let mut col = tagLVCOLUMNW {
+                mask: 4 | 2,
+                cx: width * weight / 100,
+                pszText: title,
+                ..Default::default()
+            };
+            SendMessageW(list, 4096 + 97, i as u64, &raw mut col as i64);
         }
-        key_rows(h, d, null_mut::<Json>());
-        SetFocus(GetDlgItem(h, 11));
-        return 0i64;
-    }
-    if d.is_null() {
-        return 0i64;
-    }
-    if resize_dialog(h, (*d).layout, msg, wp, lp) {
-        return 1i64;
-    }
-    if msg == 78u32 && wp == 10u64 && !(*d).filling {
-        let note: *mut tagNMHDR = lp as *mut tagNMHDR;
-        if (*note).code == (-101i32 as u32) {
-            key_detail(h, d);
-        } else if (*note).code == (-4i32 as u32)
-            || ((*note).code == (-3i32 as u32) && (*(lp as *mut tagNMITEMACTIVATE)).iItem >= 0)
-        {
-            key_button(h, d, 14);
-        } else if (*note).code == (-108i32 as u32) {
-            let col: i32 = (*(lp as *mut tagNMLISTVIEW)).iSubItem;
-            if (col < 0 || col >= ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                return 0i64;
-            }
-            (*d).reverse = (*d).sort == col && !(*d).reverse;
-            (*d).sort = col;
-            (SendMessageW(
-                (*note).hwndFrom,
-                (4096 + 48) as u32,
-                (d as i64) as u64,
-                (compare_keys as *mut c_void) as i64,
-            ) as i32);
-            let i: i32 = (SendMessageW(
-                (*note).hwndFrom,
-                (4096 + 12) as u32,
-                -1i32 as u64,
-                (((((((2u64 & 65535u64) as u16) as u32)
-                    | ((((0u64 & 65535u64) as u16) as u32) << 16)) as i32) as u32)
-                    as i64),
-            ) as i32);
-            if i >= 0 {
-                (SendMessageW(
-                    (*note).hwndFrom,
-                    (4096 + 19) as u32,
-                    i as u64,
-                    (((((((0u64 & 65535u64) as u16) as u32)
-                        | ((((0u64 & 65535u64) as u16) as u32) << 16))
-                        as i32) as u32) as i64),
-                ) as i32);
-            }
-        } else {
-            return 0i64;
+        refresh_keys(window, d, None);
+        if window.is_live() {
+            SetFocus(GetDlgItem(h, 11));
         }
-        return 1i64;
     }
-    if msg != 273u32 {
-        return 0i64;
-    }
-    let code: i32 = ((wp & 65535u64) as u16) as i32;
-    let notify: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
-    if code == 2 || code == 1 {
-        EndDialog(h, code as i64);
-    } else if code == 12 && notify == 1 {
-        key_rows(h, d, key_action(key_row(h, d)));
-    } else if (code == 11 && notify == 768) || (code == 13 && notify == 0) {
-        fill_key_list(h, d, key_action(key_row(h, d)));
-    } else if code >= 14 && code <= 16 && notify == 0 {
-        key_button(h, d, code);
-    } else {
-        return 0i64;
-    }
-    return 1i64;
 }
 
+unsafe fn key_proc(window: DialogWindow<'_>, d: &mut KeyDialog, msg: u32, wp: u64, lp: i64) -> i64 {
+    let h = window.handle;
+    if msg == 272 {
+        unsafe {
+            key_init(window, d);
+        }
+        return 0;
+    }
+    if unsafe { resize_dialog(h, d.layout, msg, wp, lp) } {
+        return 1;
+    }
+    if msg == 78 && wp == 10 && lp != 0 {
+        // SAFETY: WM_NOTIFY lends the matching header and the payload
+        // selected by its code. Copy the fields before sending more messages.
+        let note = unsafe { (lp as *const tagNMHDR).read() };
+        if note.hwndFrom != unsafe { GetDlgItem(h, 10) } || note.idFrom != 10 {
+            return 0;
+        }
+        match note.code as i32 {
+            -101 => unsafe {
+                key_detail(h, d);
+            },
+            -4 => unsafe {
+                key_button(window, d, 14);
+            },
+            -3 if unsafe { (*(lp as *const tagNMITEMACTIVATE)).iItem } >= 0 => unsafe {
+                key_button(window, d, 14);
+            },
+            -108 => {
+                let column = unsafe { (*(lp as *const tagNMLISTVIEW)).iSubItem };
+                if !d.column(column) {
+                    return 0;
+                }
+                let tags = d.tags();
+                unsafe {
+                    sort_tagged_list(note.hwndFrom, Some(&tags));
+                    let i = SendMessageW(note.hwndFrom, 4096 + 12, u64::MAX, 2);
+                    if i >= 0 {
+                        SendMessageW(note.hwndFrom, 4096 + 19, i as u64, 0);
+                    }
+                }
+            }
+            _ => return 0,
+        }
+        return 1;
+    }
+    if msg != 273 {
+        return 0;
+    }
+    let code = (wp & 65535) as i32;
+    let notify = ((wp >> 16) & 65535) as i32;
+    // SAFETY: all controls belong to this live dialog. Preserve an owned
+    // selection across replacement of the visible rows.
+    unsafe {
+        match (code, notify) {
+            (1 | 2, _) => {
+                EndDialog(h, i64::from(code));
+            }
+            (12, 1) => {
+                let id = key_row(h, d).and_then(KeyRow::id).map(CStr::to_owned);
+                refresh_keys(window, d, id.as_deref());
+            }
+            (11, 768) | (13, 0) => fill_key_list(window, d, key_row(h, d).and_then(KeyRow::id)),
+            (14..=16, 0) => key_button(window, d, code),
+            _ => return 0,
+        }
+    }
+    1
+}
+
+/// # Safety
+/// The desktop and preferences must be initialized for this modal edit.
 #[no_mangle]
 pub unsafe extern "C" fn shortcut_editor() {
-    let mut d: KeyDialog = KeyDialog {
-        sort: -1i32,
-        ..Default::default()
-    };
-    native_dialog(
-        app().instance.get(),
-        (221u16 as u64) as *mut u16,
-        app().main.get(),
-        key_proc,
-        &raw mut d as i64,
-    );
-    drop(d.rows);
+    if !on_editor_thread() {
+        return;
+    }
+    let _guard = EditorGuard::enter();
+    let state = std::cell::RefCell::new(KeyDialog::default());
+    // SAFETY: the registration owns the state. Notifications during a
+    // refill, sort or nested inspector cannot start a second edit.
+    unsafe {
+        run_dialog(app().main.get(), 221, move |window, msg, wp, lp| {
+            if !window.is_live() {
+                return 0;
+            }
+            let Ok(mut d) = state.try_borrow_mut() else {
+                return 0;
+            };
+            key_proc(window, &mut d, msg, wp, lp)
+        });
+    }
 }
 
 #[derive(Default)]
@@ -3302,5 +2917,147 @@ mod shortcut_map_tests {
             ..keys
         };
         assert_eq!(model.resolve(c"X", || false), 0);
+    }
+
+    #[test]
+    fn assignable_key_combinations_round_trip_through_the_editor() {
+        for key in 0..=255 {
+            for flags in 0..8 {
+                let Some(token) =
+                    KeyToken::physical(key, flags & 1 != 0, flags & 4 != 0, flags & 2 != 0)
+                else {
+                    continue;
+                };
+                let bytes = token.as_cstr().to_bytes();
+                assert!(!bytes.is_empty() && bytes.len() < 64);
+                let expected = (!matches!(key, 115 | 9) || flags & 2 == 0).then_some(token.clone());
+                assert_eq!(
+                    KeyToken::parse(bytes),
+                    expected,
+                    "virtual key {key}, flags {flags}"
+                );
+            }
+        }
+        for code in [i32::MIN, -1, 256, i32::MAX] {
+            assert!(KeyToken::physical(code, true, false, false).is_none());
+        }
+    }
+
+    #[test]
+    fn shortcut_parser_limits_unique_keys_without_counting_aliases_twice() {
+        let tokens = parse_keys(c"CmdOrCtrl + PgUp|Num +|option+INS|f01|Ctrl+PageUp|F1").unwrap();
+        let keys: Vec<_> = tokens.iter().map(KeyToken::as_cstr).collect();
+        assert_eq!(keys, [c"Ctrl+PageUp", c"NumAdd", c"Alt+Insert", c"F1"]);
+        assert!(parse_keys(c"").unwrap().is_empty());
+        for bad in [
+            c"F25",
+            c"F00",
+            c"F001",
+            c"F1|",
+            c"|F1",
+            c"A||B",
+            c"   ",
+            c"A|B|C|D|E",
+            c"Ctrl+Meta+R",
+            c"Shift+Shift+X",
+            c"Ctrl+Option+F4",
+            c"\xff",
+        ] {
+            assert!(parse_keys(bad).is_none(), "{bad:?}");
+        }
+        assert!(KeyToken::parse(&[b'X'; 85]).is_none());
+        assert_eq!(
+            KeyToken::parse(b"\x0bmeta\t+\tDEL\n").unwrap().as_cstr(),
+            c"Ctrl+Delete"
+        );
+        for size in [511, 512] {
+            let text = CString::new(format!("{}K", " ".repeat(size - 1))).unwrap();
+            assert_eq!(parse_keys(&text).is_some(), size == 511);
+        }
+    }
+
+    #[test]
+    fn applying_resetting_and_rolling_back_shortcuts_preserves_other_preferences() {
+        let mut prefs =
+            json::Owned::from_bytes(br#"{"unrelated":19,"hotkeys":{"door":["Q"]}}"#).unwrap();
+        let assign = parse_keys(c"Ctrl+N | F9").unwrap();
+        let old = KeyChange::Assign(c"wall", &assign).apply(prefs.edit());
+        assert_eq!(prefs.view().field(c"hotkeys").field(c"wall").count(), 2);
+        KeyChange::Assign(c"door", &[]).apply(prefs.edit());
+        assert_eq!(prefs.view().field(c"hotkeys").field(c"door").kind(), ARRAY);
+        KeyChange::Reset(c"wall").apply(prefs.edit());
+        assert!(prefs.view().field(c"hotkeys").field(c"wall").is_null());
+        KeyChange::ResetAll.apply(prefs.edit());
+        assert!(prefs.view().field(c"hotkeys").is_null());
+        restore_keys(prefs.edit(), old);
+        assert_eq!(prefs.view().num(c"unrelated"), 19.);
+        assert_eq!(
+            prefs
+                .view()
+                .field(c"hotkeys")
+                .field(c"door")
+                .at(0)
+                .as_text(),
+            c"Q"
+        );
+        KeyChange::Reset(c"door").apply(prefs.edit());
+        assert!(prefs.view().field(c"hotkeys").is_null());
+    }
+
+    #[test]
+    fn shortcut_rows_and_warning_messages_survive_table_replacement() {
+        let mut dialog = KeyDialog::default();
+        let (block, ask) = {
+            let library = json::Owned::from_bytes(br#"{"actions":[
+                {"id":"wall","label":"Wall","scope":"plan","keys":["A"],"hint":"Draw a wall"},
+                {"id":"door","label":"Door","scope":"model","keys":["B"],"silentKeys":["b","F5"],"menu":"Build"}
+            ]}"#).unwrap();
+            let prefs = json::Owned::from_bytes(br#"{"hotkeys":{"wall":["F6"]}}"#).unwrap();
+            let map = ShortcutMap::new(library.view(), prefs.view(), PLAN_VIEW);
+            let f6 = parse_keys(c"F6").unwrap();
+            dialog.refresh(map, 3, false);
+            assert!(dialog.rows.iter().all(|r| r.shortcut.is_none()));
+            dialog.refresh(map, 1, false);
+            let blocked = map.conflicts(c"door", &f6, false).unwrap();
+            let ask = map
+                .conflicts(c"wall", &parse_keys(c"B").unwrap(), false)
+                .unwrap();
+            assert!(map.conflicts(c"missing", &f6, false).is_none());
+            (blocked, ask)
+        };
+        assert!(
+            matches!(&block[..], [KeyWarning::InUse(text)] if text.contains("F6 is assigned to Wall"))
+        );
+        assert!(matches!(&ask[..], [KeyWarning::Reassign(text)] if text.contains("in Plan.")));
+        let wall = &dialog.rows[0];
+        assert_eq!(wall.id(), Some(c"wall"));
+        assert_eq!(wall.fields[1].as_c_str(), c"F6");
+        assert_eq!(
+            String::from_utf16(&wall.description()).unwrap(),
+            "Custom shortcut. Draw a wall\0"
+        );
+        let door = &dialog.rows[1];
+        assert_eq!(door.fields[1].as_c_str(), c"B / F5");
+        assert_eq!(door.fields[2].as_c_str(), c"Plan, 3D");
+        assert_eq!(door.fields[3].as_c_str(), c"Build");
+        assert_eq!(door.shortcut.as_ref().unwrap().keys.as_c_str(), c"B | F5");
+        assert!(!dialog.column(-1) && !dialog.column(4));
+        assert!(dialog.column(0) && !dialog.reverse);
+        let before = dialog.tags();
+        assert!(dialog.column(0) && dialog.reverse);
+        let after = dialog.tags();
+        assert!(before[0] > before[1] && after[0] < after[1]);
+        assert_eq!(list_tag_index(after[1], dialog.rows.len()), Some(1));
+    }
+
+    #[test]
+    fn keyboard_search_observes_utf16_buffer_limits_and_invariant_case() {
+        let mut fields = [[0; 512]; 4];
+        fields[0] = [b'M' as u16; 512];
+        write_wide(&mut fields[3], c"Build");
+        assert!(key_match(&fields, &[]));
+        assert!(key_match(&fields, &[b'm' as u16; 512]));
+        assert!(!key_match(&fields, &[b'M' as u16; 513]));
+        assert!(key_match(&fields, &[b'u' as u16, b'I' as u16, 0, 42]));
     }
 }

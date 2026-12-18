@@ -10487,6 +10487,10 @@ static void test_keymap(void) {
     CHECK(normalize_key("Ctrl + Del", key) && SAME(key, "Ctrl+Delete"));
     CHECK(normalize_key("Option+CmdOrCtrl+ArrowUp", key) && SAME(key, "Ctrl+Alt+Up"));
     CHECK(!normalize_key("Ctrl+Ctrl+F", key) && !normalize_key("Alt+Tab", key));
+    strcpy(key, "Ctrl + Option + Shift + F01");
+    CHECK(normalize_key(key, key) && SAME(key, "Ctrl+Alt+Shift+F1"));
+    CHECK(!normalize_key("x+", key) && SAME(key, "Ctrl+Alt+Shift+F1"));
+    CHECK(normalize_key("Meta+NumPadSubtract", key) && SAME(key, "Ctrl+NumSub"));
     setstr(app.prefs, "hotkeyPreset", "classic");
     CHECK(shortcut_token(PLAN_VIEW, "D") == DOOR && shortcut_token(ORBIT_VIEW, "D") == NAV_DOWN);
     CHECK(shortcut_token(PLAN_VIEW, "I") == command_id("interior-wall") &&

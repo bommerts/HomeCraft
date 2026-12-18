@@ -552,7 +552,7 @@ impl<'a> PlanEdit<'a> {
         unsafe { PlanEdit::from_raw(child) }
     }
 
-    fn replace(&mut self, name: &CStr, value: Owned) {
+    pub(crate) fn replace(&mut self, name: &CStr, value: Owned) {
         // SAFETY: put copies the key and consumes the independent value even on failure.
         unsafe {
             put(self.root, name.as_ptr().cast_mut(), value.into_raw());

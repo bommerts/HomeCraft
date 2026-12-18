@@ -3447,73 +3447,12 @@ unsafe fn managed_finish(data: &mut json::Owned, user: bool, name: &CStr) -> *mu
     }
 }
 
-// Windows preserves selection and focus when it sorts list items. Supply
-// only a numeric rank and a checked index, never a row or manager pointer.
-// Both parts fit in 31 bits because the native row count is an i32.
 fn finish_tags(rows: &[FinishRow], column: i32, descending: bool) -> Vec<i64> {
-    let mut order: Vec<_> = (0..rows.len()).collect();
-    order.sort_by(|&i, &j| {
-        let result = rows[i].compare(&rows[j], column);
-        if descending {
-            result.reverse()
-        } else {
-            result
-        }
-    });
-    let mut tags = vec![0; rows.len()];
-    for (rank, index) in order.into_iter().enumerate() {
-        tags[index] = ((rank as i64) << 32) | (index as i64 + 1);
-    }
-    tags
-}
-
-fn finish_index(tag: i64, len: usize) -> Option<usize> {
-    let tag = u64::try_from(tag).ok()?;
-    let index = (tag as u32 as usize).checked_sub(1)?;
-    (index < len && (tag >> 32) < len as u64).then_some(index)
-}
-
-extern "system" fn sort_finishes(a: i64, b: i64, _context: i64) -> i32 {
-    a.cmp(&b) as i32
-}
-
-unsafe fn list_row_number(list: *mut c_void, index: i32, len: usize) -> Option<usize> {
-    let mut item = tagLVITEMW {
-        mask: 4,
-        iItem: index,
-        ..Default::default()
-    };
-    if index < 0 || unsafe { SendMessageW(list, 4096 + 75, 0, &raw mut item as i64) } == 0 {
-        return None;
-    }
-    finish_index(item.lParam, len)
+    list_tags(rows, descending, |a, b| a.compare(b, column))
 }
 
 unsafe fn row_item(rows: &[FinishRow], list: *mut c_void, index: i32) -> Option<&FinishRow> {
     rows.get(unsafe { list_row_number(list, index, rows.len()) }?)
-}
-
-unsafe fn sort_finish_list(list: *mut c_void, tags: Option<&[i64]>) {
-    if let Some(tags) = tags {
-        let shown = SendMessageW(list, 4096 + 4, 0, 0) as i32;
-        for i in 0..shown {
-            let Some(index) = list_row_number(list, i, tags.len()) else {
-                continue;
-            };
-            let mut item = tagLVITEMW {
-                mask: 4,
-                iItem: i,
-                lParam: tags[index],
-                ..Default::default()
-            };
-            SendMessageW(list, 4096 + 76, 0, &raw mut item as i64);
-        }
-    }
-    // SAFETY: LVM_SORTITEMS is synchronous. The comparator is a static
-    // CALLBACK over integer values and needs no mutable context.
-    unsafe {
-        SendMessageW(list, 4096 + 48, 0, sort_finishes as *const () as i64);
-    }
 }
 
 fn material_search(name: &[u16], words: &[u16]) -> bool {
@@ -3666,32 +3605,15 @@ unsafe fn list_finishes(h: *mut c_void, e: &mut FinishManager, select: &CStr, re
         if !material_search(&line, &words) {
             continue;
         }
-        let mut item = tagLVITEMW {
-            mask: 1 | 4,
-            iItem: SendMessageW(list, 4096 + 4, 0, 0) as i32,
-            pszText: title.as_mut_ptr(),
-            lParam: tag,
-            ..Default::default()
-        };
-        let j = SendMessageW(list, 4096 + 77, 0, &raw mut item as i64) as i32;
+        if !e.user {
+            write_wide(
+                &mut uses,
+                &CString::new(row.uses.to_string()).unwrap_or_default(),
+            );
+        }
+        let j = insert_tagged_row(list, [&title[..], &uses, &source, &hint], tag);
         if j < 0 {
             continue;
-        }
-        swprintf(uses.as_mut_ptr(), uses.len(), wide_ptr!("%d"), row.uses);
-        for (i, text) in [
-            (1, uses.as_mut_ptr()),
-            (2, source.as_mut_ptr()),
-            (3, hint.as_mut_ptr()),
-        ] {
-            if e.user && i == 1 {
-                continue;
-            }
-            let mut cell = tagLVITEMW {
-                iSubItem: i,
-                pszText: text,
-                ..Default::default()
-            };
-            SendMessageW(list, 4096 + 116, j as u64, &raw mut cell as i64);
         }
         if row.id.as_c_str() == select {
             let mut state = tagLVITEMW {
@@ -3702,7 +3624,7 @@ unsafe fn list_finishes(h: *mut c_void, e: &mut FinishManager, select: &CStr, re
             SendMessageW(list, 4096 + 43, j as u64, &raw mut state as i64);
         }
     }
-    sort_finish_list(list, None);
+    sort_tagged_list(list, None);
     let mut j = SendMessageW(list, 4096 + 12, u64::MAX, 2) as i32;
     if j < 0 && SendMessageW(list, 4096 + 4, 0, 0) > 0 {
         j = 0;
@@ -4126,7 +4048,7 @@ unsafe fn manager_proc(h: *mut c_void, e: &mut FinishManager, msg: u32, wp: u64,
             e.descending = e.sort == col && !e.descending;
             e.sort = col;
             let tags = finish_tags(&e.rows, e.sort, e.descending);
-            sort_finish_list(list, Some(&tags));
+            sort_tagged_list(list, Some(&tags));
             manager_buttons(h, e);
         } else if (*header).code == (-155i32 as u32) {
             let key: i32 = (*(lp as *mut tagLVKEYDOWN)).wVKey as i32;
@@ -4353,10 +4275,10 @@ mod material_tests {
         ] {
             for descending in [false, true] {
                 let mut tags = finish_tags(&entries, column, descending);
-                tags.sort_by(|&a, &b| sort_finishes(a, b, 0).cmp(&0));
+                tags.sort_by(|&a, &b| compare_list_tags(a, b, 0).cmp(&0));
                 let got: Vec<_> = tags
                     .into_iter()
-                    .map(|tag| finish_index(tag, entries.len()).unwrap())
+                    .map(|tag| list_tag_index(tag, entries.len()).unwrap())
                     .collect();
                 let mut expected = indices;
                 if descending {
@@ -4366,9 +4288,9 @@ mod material_tests {
             }
         }
         for tag in [-1, 0, 4, 1 << 32, (3 << 32) + 1, i64::MAX] {
-            assert_eq!(finish_index(tag, 3), None);
+            assert_eq!(list_tag_index(tag, 3), None);
         }
-        assert_eq!(finish_index(1, 0), None);
+        assert_eq!(list_tag_index(1, 0), None);
     }
 
     #[test]

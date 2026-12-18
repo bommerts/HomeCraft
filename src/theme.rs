@@ -1217,7 +1217,7 @@ pub(crate) unsafe fn insert_report_row<const N: usize>(
         return -1;
     };
     // SAFETY: as for list_columns, the list view copies the strings.
-    unsafe { insert_row(grid, &labels) }
+    unsafe { insert_row(grid, &labels, None) }
 }
 
 fn column_widths(width: i32, weights: &[i32]) -> Option<impl Iterator<Item = i32> + '_> {
@@ -1308,11 +1308,102 @@ pub unsafe extern "C" fn report_row(grid: *mut c_void, cells: *const *mut u16, n
     // SAFETY: snapshot the caller's array before sending any messages.
     unsafe {
         let labels = std::slice::from_raw_parts(cells, n as usize).to_vec();
-        insert_row(grid, &labels)
+        insert_row(grid, &labels, None)
     }
 }
 
-unsafe fn insert_row(grid: *mut c_void, cells: &[*mut u16]) -> i32 {
+// Windows preserves selection and focus when it sorts list items. Supply
+// only a numeric rank and a checked index, never a row or manager pointer.
+// Both parts fit in 31 bits because the native row count is an i32.
+pub(crate) fn list_tags<T>(
+    rows: &[T],
+    descending: bool,
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Vec<i64> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by(|&i, &j| {
+        let result = compare(&rows[i], &rows[j]);
+        if descending {
+            result.reverse()
+        } else {
+            result
+        }
+    });
+    let mut tags = vec![0; rows.len()];
+    for (rank, index) in order.into_iter().enumerate() {
+        tags[index] = ((rank as i64) << 32) | (index as i64 + 1);
+    }
+    tags
+}
+
+pub(crate) fn list_tag_index(tag: i64, len: usize) -> Option<usize> {
+    let tag = u64::try_from(tag).ok()?;
+    let index = (tag as u32 as usize).checked_sub(1)?;
+    (index < len && (tag >> 32) < len as u64).then_some(index)
+}
+
+pub(crate) extern "system" fn compare_list_tags(a: i64, b: i64, _context: i64) -> i32 {
+    a.cmp(&b) as i32
+}
+
+/// # Safety
+/// Supply a live list view with numeric tags created by list_tags.
+pub(crate) unsafe fn list_row_number(list: *mut c_void, index: i32, len: usize) -> Option<usize> {
+    let mut item = tagLVITEMW {
+        mask: 4,
+        iItem: index,
+        ..Default::default()
+    };
+    if index < 0 || unsafe { SendMessageW(list, 4096 + 75, 0, &raw mut item as i64) } == 0 {
+        return None;
+    }
+    list_tag_index(item.lParam, len)
+}
+
+/// # Safety
+/// Supply a live list view with numeric tags. Re-sorting must use the same rows.
+pub(crate) unsafe fn sort_tagged_list(list: *mut c_void, tags: Option<&[i64]>) {
+    if let Some(tags) = tags {
+        // SAFETY: all item data are initialized local copies and the
+        // checked tag index looks up only a number in the new table.
+        unsafe {
+            let shown = SendMessageW(list, 4096 + 4, 0, 0) as i32;
+            for i in 0..shown {
+                let Some(index) = list_row_number(list, i, tags.len()) else {
+                    continue;
+                };
+                let mut item = tagLVITEMW {
+                    mask: 4,
+                    iItem: i,
+                    lParam: tags[index],
+                    ..Default::default()
+                };
+                SendMessageW(list, 4096 + 76, 0, &raw mut item as i64);
+            }
+        }
+    }
+    // SAFETY: LVM_SORTITEMS is synchronous. The comparator is a static
+    // CALLBACK over integer values and needs no mutable context.
+    unsafe {
+        SendMessageW(list, 4096 + 48, 0, compare_list_tags as *const () as i64);
+    }
+}
+
+/// # Safety
+/// Supply a live list view. The list copies these cells during the call.
+pub(crate) unsafe fn insert_tagged_row<const N: usize>(
+    grid: *mut c_void,
+    cells: [&[u16]; N],
+    tag: i64,
+) -> i32 {
+    let Some(labels) = list_labels(cells) else {
+        return -1;
+    };
+    // SAFETY: each terminated cell is borrowed for these synchronous messages.
+    unsafe { insert_row(grid, &labels, Some(tag)) }
+}
+
+unsafe fn insert_row(grid: *mut c_void, cells: &[*mut u16], tag: Option<i64>) -> i32 {
     let Some(&first) = cells.first() else {
         return -1;
     };
@@ -1322,7 +1413,8 @@ unsafe fn insert_row(grid: *mut c_void, cells: &[*mut u16]) -> i32 {
     // SAFETY: the list messages read the local items during the call only.
     unsafe {
         let mut item = tagLVITEMW {
-            mask: 1,
+            mask: if tag.is_some() { 1 | 4 } else { 1 },
+            lParam: tag.unwrap_or_default(),
             iItem: SendMessageW(grid, 4096 + 4, 0, 0) as i32,
             pszText: first,
             ..Default::default()

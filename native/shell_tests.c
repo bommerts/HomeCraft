@@ -2026,7 +2026,13 @@ static void key_select(HWND h, const wchar_t *name) {
     ListView_SetItemState(list, pos, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     CHECK(IsWindowEnabled(GetDlgItem(h, 14)));
 }
+static HWND shortcuts_under_test;
 static int keys_invalid(HWND h) {
+    HWND parent = shortcuts_under_test;
+    CHECK(parent && GetDlgItem(parent, 14));
+    // The modal edit pins the selection and ignores reentrant edit and reset requests.
+    CHECK(!SendMessageW(parent, WM_COMMAND, 14, 0));
+    CHECK(!SendMessageW(parent, WM_COMMAND, 16, 0));
     inspector_page(h, L"Shortcut");
     inspector_change(h, 0, L"Alt+F4");
     return IDOK;
@@ -2065,10 +2071,18 @@ static int custom_keys(HWND h) {
     NMLISTVIEW sort = {.hdr = {list, 10, LVN_COLUMNCLICK}, .iSubItem = 1};
     SendMessageW(h, WM_NOTIFY, 10, (LPARAM)&sort);
     CHECK(ListView_GetNextItem(list, -1, LVNI_SELECTED) == grid_row(h, L"Command", L"Wall"));
+    SendMessageW(h, WM_NOTIFY, 10, (LPARAM)&sort);
+    CHECK(ListView_GetNextItem(list, -1, LVNI_SELECTED) == grid_row(h, L"Command", L"Wall"));
+    sort.iSubItem = 4;
+    CHECK(!SendMessageW(h, WM_NOTIFY, 10, (LPARAM)&sort));
+    CHECK(!SendMessageW(h, WM_NOTIFY, 10, 0));
+    CHECK(ListView_GetNextItem(list, -1, LVNI_SELECTED) == grid_row(h, L"Command", L"Wall"));
     expect_inspector(L"Wall", keys_invalid);
     expect_inspector(L"Wall", keys_shared);
     expect_prompt(L"Keyboard Shortcuts", L"four keys", IDOK);
+    shortcuts_under_test = h;
     SendMessageW(h, WM_COMMAND, 14, 0);
+    shortcuts_under_test = NULL;
     CHECK(!step_count && shortcut_token(PLAN_VIEW, "Ctrl+Shift+M") == EXTERIOR &&
           shortcut_token(PLAN_VIEW, "F11") == EXTERIOR);
     CHECK(count(property(app.prefs, "hotkeys.wall")) == 2 &&
