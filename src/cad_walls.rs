@@ -3,7 +3,7 @@ const MAX_SEGMENTS: i32 = 16384;
 const MAX_TRACES: i32 = 4096;
 const MAX_PAIRS: i32 = 200000;
 const MAX_WORK: i32 = 48000000;
-static mut degree: f64 = unsafe { (3.141592653589793f64 / 180.0f64) };
+static mut degree: f64 = (3.141592653589793f64 / 180.0f64);
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct Range {
@@ -11,7 +11,7 @@ struct Range {
     pub end: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FaceLine {
     pub a: V,
     pub b: V,
@@ -40,7 +40,7 @@ struct Gap {
 }
 /* Normalize before evaluating lengths at a wall threshold. */
 
-unsafe fn trace_length(d: V) -> f64 {
+fn trace_length(d: V) -> f64 {
     let x: f64 = fabs(d.x);
     let y: f64 = fabs(d.y);
     let longest: f64 = fmax(x, y);
@@ -52,11 +52,11 @@ unsafe fn trace_length(d: V) -> f64 {
     return longest * sqrt(1.0f64 + t * t);
 }
 
-unsafe fn trace_distance(a: V, b: V) -> f64 {
+fn trace_distance(a: V, b: V) -> f64 {
     return trace_length(sub(a, b));
 }
 
-unsafe fn precision(x: f64) -> f64 {
+fn precision(x: f64) -> f64 {
     return floor(x * 100000000.0f64 + 0.5f64) / 100000000.0f64;
 }
 
@@ -92,7 +92,7 @@ unsafe fn line_of(line: *mut FaceLine, w: WallTrace, index: i32) -> bool {
         hi: dot(u, b),
         width: w.thickness,
         index: index,
-        ..zeroed()
+        ..Default::default()
     };
     return true;
 }
@@ -296,14 +296,10 @@ unsafe fn merge_lines(walls: *mut WallTrace, count0: i32, gap: f64, bridge: bool
                                                 256.0f64,
                                             )
                                                 as i32;
-                                            if (*(&raw mut first as *mut i32).offset(w as isize))
-                                                == 0
-                                            {
-                                                (*(&raw mut first as *mut i32)
-                                                    .offset(w as isize)) = b + 1;
+                                            if first[w as usize] == 0 {
+                                                first[w as usize] = b + 1;
                                             }
-                                            (*lines.offset(b as isize)).group =
-                                                *(&raw mut first as *mut i32).offset(w as isize);
+                                            (*lines.offset(b as isize)).group = first[w as usize];
                                         }
                                         b += 1;
                                     }
@@ -327,9 +323,8 @@ unsafe fn merge_lines(walls: *mut WallTrace, count0: i32, gap: f64, bridge: bool
                                                 == (*lines.offset(h as isize)).group)
                                         {
                                             sum += (*lines.offset({
-                                                let place = &raw mut until;
-                                                let old = *place;
-                                                *place += 1;
+                                                let old = until;
+                                                until += 1;
                                                 old
                                             }
                                                 as isize))
@@ -354,9 +349,8 @@ unsafe fn merge_lines(walls: *mut WallTrace, count0: i32, gap: f64, bridge: bool
                                                             && (*lines.offset(next as isize)).lo > b
                                                         {
                                                             (*gaps.offset({
-                                                                let place = &raw mut ng;
-                                                                let old = *place;
-                                                                *place += 1;
+                                                                let old = ng;
+                                                                ng += 1;
                                                                 old
                                                             }
                                                                 as isize)) = Gap {
@@ -376,9 +370,8 @@ unsafe fn merge_lines(walls: *mut WallTrace, count0: i32, gap: f64, bridge: bool
                                                         next += 1;
                                                     }
                                                     (*result.offset({
-                                                        let place = &raw mut out;
-                                                        let old = *place;
-                                                        *place += 1;
+                                                        let old = out;
+                                                        out += 1;
                                                         old
                                                     }
                                                         as isize)) =
@@ -415,15 +408,14 @@ unsafe fn merge_lines(walls: *mut WallTrace, count0: i32, gap: f64, bridge: bool
         let mut i: i32 = 0;
         while i < out {
             {
-                let mut l: FaceLine = zeroed::<FaceLine>();
+                let mut l: FaceLine = FaceLine::default();
                 if ng == 0
                     || ((line_of(&raw mut l, *result.offset(i as isize), i) as i32) != 0
                         && !in_opening(&raw mut l, gaps, ng))
                 {
                     (*walls.offset({
-                        let place = &raw mut kept;
-                        let old = *place;
-                        *place += 1;
+                        let old = kept;
+                        kept += 1;
                         old
                     } as isize)) = *result.offset(i as isize);
                 }
@@ -496,14 +488,13 @@ unsafe fn mark_used(l: *mut FaceLine, part: Range) {
         ) as *mut Range);
     }
     (*(*l).used.offset({
-        let place = &raw mut (*l).n;
-        let old = *place;
-        *place += 1;
+        let old = (*l).n;
+        (*l).n += 1;
         old
     } as isize)) = part;
 }
 
-unsafe fn sixteenth(value: f64) -> f64 {
+fn sixteenth(value: f64) -> f64 {
     return floor(value * 16.0f64 + 0.5f64) / 16.0f64;
 }
 
@@ -561,9 +552,8 @@ unsafe fn pair_faces(walls: *mut WallTrace, count0: i32, o: TraceOptions) -> i32
                             {
                                 {
                                     if {
-                                        let place = &raw mut work;
-                                        *place -= 1;
-                                        *place
+                                        work -= 1;
+                                        work
                                     } < 0
                                     {
                                         break 'to_overflow;
@@ -614,9 +604,8 @@ unsafe fn pair_faces(walls: *mut WallTrace, count0: i32, o: TraceOptions) -> i32
                                             as *mut Match);
                                     }
                                     (*pairs.offset({
-                                        let place = &raw mut np;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = np;
+                                        np += 1;
                                         old
                                     }
                                         as isize)) = Match {
@@ -698,9 +687,8 @@ unsafe fn pair_faces(walls: *mut WallTrace, count0: i32, o: TraceOptions) -> i32
                                             break 'to_overflow;
                                         }
                                         (*walls.offset({
-                                            let place = &raw mut m;
-                                            let old = *place;
-                                            *place += 1;
+                                            let old = m;
+                                            m += 1;
                                             old
                                         }
                                             as isize)) = WallTrace {
@@ -815,9 +803,7 @@ unsafe fn extend_walls(walls: *mut WallTrace, n: i32, paired: bool, join: f64) {
                                         let end: V = if k != 0 { a.b } else { a.a };
                                         let t: f64 = cross(sub(b.a, end), bdir) / den;
                                         if fabs(t) > reachB + 1e-07f64
-                                            || fabs(t)
-                                                >= (*(&raw mut best as *mut f64).offset(k as isize))
-                                                    - 1e-07f64
+                                            || fabs(t) >= best[k as usize] - 1e-07f64
                                             || (if k != 0 { (-t) } else { t })
                                                 > (*lengths.offset(i as isize)) * 0.5f64 + 1e-07f64
                                         {
@@ -838,18 +824,12 @@ unsafe fn extend_walls(walls: *mut WallTrace, n: i32, paired: bool, join: f64) {
                                                 continue 'cycle4;
                                             }
                                         }
-                                        (*(&raw mut best as *mut f64).offset(k as isize)) = fabs(t);
+                                        best[k as usize] = fabs(t);
                                         (*(if k != 0 {
                                             (&raw mut (*result.offset(i as isize)).b)
                                         } else {
                                             (&raw mut (*result.offset(i as isize)).a)
-                                        })) = if (*(&raw mut best as *mut f64).offset(k as isize))
-                                            > 1e-06f64
-                                        {
-                                            q
-                                        } else {
-                                            end
-                                        };
+                                        })) = if best[k as usize] > 1e-06f64 { q } else { end };
                                     }
                                     k += 1;
                                 }
@@ -907,7 +887,7 @@ unsafe fn join_tips(walls: *mut WallTrace, n: i32, mut tolerance: f64) {
                 } else {
                     (*walls.offset((i / 2) as isize)).a
                 },
-                sum: zeroed::<V>(),
+                sum: V::default(),
                 parent: i,
                 n: 0,
             };
@@ -977,7 +957,7 @@ unsafe fn join_tips(walls: *mut WallTrace, n: i32, mut tolerance: f64) {
     free(a as *mut c_void);
 }
 
-unsafe fn rounded(p: V) -> V {
+fn rounded(p: V) -> V {
     return v(sixteenth(p.x), sixteenth(p.y));
 }
 
@@ -1072,9 +1052,8 @@ pub unsafe extern "C" fn trace_cad_walls(
                 {
                     (*walls.offset(i as isize)).thickness = o.thickness;
                     (*walls.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
+                        let old = m;
+                        m += 1;
                         old
                     } as isize)) = *walls.offset(i as isize);
                 }
@@ -1101,9 +1080,8 @@ pub unsafe extern "C" fn trace_cad_walls(
                 w.b = rounded(add(origin, add(mul(axis, w.b.x), mul(normal, w.b.y))));
                 if trace_distance(w.a, w.b) >= 1.0f64 {
                     (*walls.offset({
-                        let place = &raw mut count0;
-                        let old = *place;
-                        *place += 1;
+                        let old = count0;
+                        count0 += 1;
                         old
                     } as isize)) = w;
                 }
@@ -1116,7 +1094,7 @@ pub unsafe extern "C" fn trace_cad_walls(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct LineSource {
     pub imported: *mut Json,
     pub layers: *mut Json,
@@ -1132,7 +1110,7 @@ unsafe fn clear_source(source: *mut LineSource) {
     drop((*source).options);
     free((*source).include as *mut c_void);
     free((*source).segments as *mut c_void);
-    (*source) = zeroed::<LineSource>();
+    (*source) = LineSource::default();
 }
 
 unsafe fn wall_layer(mut name: *mut i8) -> bool {
@@ -1172,9 +1150,8 @@ unsafe fn add_segment(source: *mut LineSource, a: V, b: V) -> bool {
         ) as *mut WallTrace);
     }
     (*(*source).segments.offset({
-        let place = &raw mut (*source).n;
-        let old = *place;
-        *place += 1;
+        let old = (*source).n;
+        (*source).n += 1;
         old
     } as isize)) = WallTrace {
         a: a,
@@ -1488,7 +1465,7 @@ pub unsafe extern "C" fn walls_from_cad(
         shortest: min_length,
         gap: gap,
     };
-    let mut s: LineSource = zeroed::<LineSource>();
+    let mut s: LineSource = LineSource::default();
     select_source(
         &raw mut s,
         (if (here(app.sel) as i32) != 0 && !cad_source_data(plan(), app.sel).is_null() {
@@ -1510,7 +1487,7 @@ pub unsafe extern "C" fn walls_from_cad(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Conversion {
     pub draft: *mut Json,
     pub source: LineSource,
@@ -1611,7 +1588,7 @@ unsafe fn compute_traces(c: *mut Conversion, opts: *mut Json) {
     };
 }
 
-unsafe fn preview_tip(pos: V, offset: V, zoom: f64) -> tagPOINT {
+fn preview_tip(pos: V, offset: V, zoom: f64) -> tagPOINT {
     let p: V = add(offset, mul(pos, zoom));
     return tagPOINT {
         x: round(p.x) as i32,
@@ -1630,7 +1607,7 @@ unsafe extern "C" fn trace_preview(
     FillRect(dc, &raw mut rect, GetSysColorBrush(5));
     SetBkMode(dc, 1);
     SetTextColor(dc, GetSysColor(8));
-    let mut tm: tagTEXTMETRICW = zeroed::<tagTEXTMETRICW>();
+    let mut tm: tagTEXTMETRICW = tagTEXTMETRICW::default();
     GetTextMetricsW(dc, &raw mut tm);
     let mut message: tagRECT = rect;
     message.top = {
@@ -1639,7 +1616,7 @@ unsafe extern "C" fn trace_preview(
         *place
     };
     let mut caption: [u16; 384] = [0; 384];
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     let mut total: f64 = 0.0f64;
     {
         let mut i: i32 = 0;
@@ -1810,14 +1787,12 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
         pub maximum: f64,
         pub gap: f64,
     }
-    static mut last: CadWallsRecord726 = unsafe {
-        CadWallsRecord726 {
-            single: false,
-            hide: false,
-            minimum: 2.0f64,
-            maximum: 16.0f64,
-            gap: 0.0f64,
-        }
+    static mut last: CadWallsRecord726 = CadWallsRecord726 {
+        single: false,
+        hide: false,
+        minimum: 2.0f64,
+        maximum: 16.0f64,
+        gap: 0.0f64,
     };
     let items: *mut Json = get(plan(), c"cadImports".as_ptr().cast_mut());
     let sources: *mut Json = node(ARRAY);
@@ -1926,7 +1901,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Select Layers...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1939,7 +1914,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             options: c"pairs=Wall faces (double lines)|centerlines=Centerlines (single lines)"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1949,7 +1924,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             initial: 6.0f64,
             min: 0.5f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1959,7 +1934,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             initial: 2.0f64,
             min: 0.5f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1969,7 +1944,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             initial: 16.0f64,
             min: 1.0f64,
             max: 60.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1979,14 +1954,14 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
             path: c"hide".as_ptr().cast_mut(),
             label: wide_ptr!("Hide converted drawing layers"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Options"),
@@ -1996,7 +1971,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             initial: 1.0f64,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Options"),
@@ -2006,7 +1981,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             initial: 6.0f64,
             min: 1.0f64,
             max: 120000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Options"),
@@ -2017,7 +1992,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Set the gap to zero to keep openings.".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Options"),
@@ -2030,12 +2005,12 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             options: c"16,384 segments and 4,096 walls per conversion."
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut c: Conversion = Conversion {
         draft: draft,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Convert CAD to Walls"),
@@ -2043,7 +2018,7 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
         owner: app.main,
-        ..zeroed()
+        ..Default::default()
     };
     ui.context = &raw mut c as *mut c_void;
     ui.on_edit = trace_controls as *mut c_void;

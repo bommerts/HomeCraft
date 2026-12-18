@@ -603,7 +603,7 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
         wide_ptr!("Locate - exterior"),
         wide_ptr!("Locate - room"),
     ];
-    let mut fields: [Setting; 192] = [zeroed::<Setting>(); 192];
+    let mut fields: [Setting; 192] = [Setting::default(); 192];
     let mut keys: [[i8; 64]; 192] = [[0; 64]; 192];
     let mut n: i32 = 0;
     let p: *mut Json = plan();
@@ -640,12 +640,11 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
             c"_measure".as_ptr().cast_mut(),
             &raw mut measurement as *mut i8,
         );
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"_measure".as_ptr().cast_mut(),
             label: wide_ptr!("Measured total"),
@@ -654,14 +653,13 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: text(draft, c"_measure".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"offset".as_ptr().cast_mut(),
             label: if (is(
@@ -679,88 +677,82 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"textOverride".as_ptr().cast_mut(),
             label: wide_ptr!("Label (<> for value)"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         if !is(
             d,
             c"kind".as_ptr().cast_mut(),
             c"angular".as_ptr().cast_mut(),
         ) {
-            (*(( &raw mut fields  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("General"), path: c"kind".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"aligned=Aligned|horizontal=Horizontal|vertical=Vertical|linear=Specified angle".as_ptr().cast_mut(), ..zeroed() };
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            (*(( &raw mut fields  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("General"), path: c"kind".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"aligned=Aligned|horizontal=Horizontal|vertical=Vertical|linear=Specified angle".as_ptr().cast_mut(), ..Default::default() };
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("General"),
                 path: c"dir".as_ptr().cast_mut(),
                 label: wide_ptr!("Angle in degrees"),
                 type_: DEGREES,
                 initial: atan2(vec(d).y, vec(d).x),
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("General"),
                 path: c"wallWidths".as_ptr().cast_mut(),
                 label: wide_ptr!("Show wall widths"),
                 type_: CHECK_BOX,
                 initial: 1.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("General"),
                 path: c"running".as_ptr().cast_mut(),
                 label: wide_ptr!("Running dimensions"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("General"),
                 path: c"_reset".as_ptr().cast_mut(),
                 label: wide_ptr!("Reset label positions"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"_unlink".as_ptr().cast_mut(),
             label: wide_ptr!("Detach from objects"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
         if flag(d, c"auto".as_ptr().cast_mut()) {
             setstr(
@@ -773,12 +765,11 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
         {
             let mut j: i32 = 0;
             while (j < ((size_of::<[Setting; 19]>() / size_of::<Setting>()) as i32)) {
-                (*(&raw mut fields as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                fields[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = *(&raw mut defaults_only as *mut Setting).offset(j as isize);
+                } as usize] = defaults_only[j as usize];
                 j += 1;
             }
         }
@@ -786,12 +777,11 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
     {
         let mut j: i32 = 0;
         while (j < ((size_of::<[Setting; 22]>() / size_of::<Setting>()) as i32)) {
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = *(&raw mut appearance as *mut Setting).offset(j as isize);
+            } as usize] = appearance[j as usize];
             j += 1;
         }
     }
@@ -802,17 +792,16 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
             c"angular".as_ptr().cast_mut(),
         )
     {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Extensions"),
             path: c"_defaultLengths".as_ptr().cast_mut(),
             label: wide_ptr!("Reset all extension lengths"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     {
@@ -826,17 +815,16 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
         {
             {
                 if k == 1 {
-                    (*(&raw mut fields as *mut Setting).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                    fields[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize)) = Setting {
-                        page: *(&raw mut titles as *mut *mut u16).offset(k as isize),
+                    } as usize] = Setting {
+                        page: titles[k as usize],
                         path: c"fmt2.on".as_ptr().cast_mut(),
                         label: wide_ptr!("Show secondary units"),
                         type_: CHECK_BOX,
-                        ..zeroed()
+                        ..Default::default()
                     };
                 }
                 {
@@ -850,9 +838,9 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
                     {
                         {
                             let mut f: Setting = (if k < 2 {
-                                (*(&raw mut formats as *mut Setting).offset(i as isize))
+                                formats[i as usize]
                             } else {
-                                (*(&raw mut locations as *mut Setting).offset(i as isize))
+                                locations[i as usize]
                             });
                             if k == 1 && strcmp(f.path, c"angleDecimals".as_ptr().cast_mut()) == 0 {
                                 {
@@ -864,18 +852,16 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
                                 (&raw mut keys as *mut [i8; 64]).offset(n as isize) as *mut i8,
                                 size_of::<[i8; 64]>(),
                                 c"%s.%s".as_ptr().cast_mut(),
-                                *(&raw mut prefix as *mut *mut i8).offset(k as isize),
+                                prefix[k as usize],
                                 f.path,
                             );
-                            f.page = *(&raw mut titles as *mut *mut u16).offset(k as isize);
+                            f.page = titles[k as usize];
                             f.path = (&raw mut keys as *mut [i8; 64]).offset(n as isize) as *mut i8;
-                            (*(&raw mut fields as *mut Setting).offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                            fields[{
+                                let old = n;
+                                n += 1;
                                 old
-                            }
-                                as isize)) = f;
+                            } as usize] = f;
                         }
                         i += 1;
                     }
@@ -896,7 +882,7 @@ unsafe fn dim_inspect(d: *mut Json) -> bool {
         defaults: s,
         context: d as *mut c_void,
         on_edit: dimension_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if (ok as i32) != 0 && !d.is_null() {
@@ -1193,7 +1179,7 @@ unsafe fn extension_dialog(d: *mut Json, i: i32, s: *mut Json) -> bool {
             })
         })
     };
-    let mut f: [Setting; 8] = [Setting { page: wide_ptr!("Extension"), path: c"info".as_ptr().cast_mut(), label: wide_ptr!("Attached to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: description, ..zeroed() }, Setting { page: wide_ptr!("Extension"), path: c"action".as_ptr().cast_mut(), label: wide_ptr!("Action"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"edit=Change this extension|add=Add at coordinates|remove=Remove this extension|detach=Detach from object".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Extension"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("X position"), type_: DISTANCE, ..zeroed() }, Setting { page: wide_ptr!("Extension"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Y position"), type_: DISTANCE, ..zeroed() }, Setting { page: wide_ptr!("Extension"), path: c"center".as_ptr().cast_mut(), label: wide_ptr!("Centerline"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Extension"), path: c"gap".as_ptr().cast_mut(), label: wide_ptr!("Gap at object"), type_: DISTANCE, initial: number(s, c"extGap".as_ptr().cast_mut(), 3.0f64), min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Extension"), path: c"over".as_ptr().cast_mut(), label: wide_ptr!("Beyond line"), type_: DISTANCE, initial: number(s, c"extOver".as_ptr().cast_mut(), 3.0f64), min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Extension"), path: c"defaults".as_ptr().cast_mut(), label: wide_ptr!("Use default lengths"), type_: CHECK_BOX, ..zeroed() }];
+    let mut f: [Setting; 8] = [Setting { page: wide_ptr!("Extension"), path: c"info".as_ptr().cast_mut(), label: wide_ptr!("Attached to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: description, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"action".as_ptr().cast_mut(), label: wide_ptr!("Action"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"edit=Change this extension|add=Add at coordinates|remove=Remove this extension|detach=Detach from object".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("X position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Y position"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"center".as_ptr().cast_mut(), label: wide_ptr!("Centerline"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"gap".as_ptr().cast_mut(), label: wide_ptr!("Gap at object"), type_: DISTANCE, initial: number(s, c"extGap".as_ptr().cast_mut(), 3.0f64), min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"over".as_ptr().cast_mut(), label: wide_ptr!("Beyond line"), type_: DISTANCE, initial: number(s, c"extOver".as_ptr().cast_mut(), 3.0f64), min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Extension"), path: c"defaults".as_ptr().cast_mut(), label: wide_ptr!("Use default lengths"), type_: CHECK_BOX, ..Default::default() }];
     let mut state: ExtensionEdit = ExtensionEdit {
         ui: null_mut::<Inspector>(),
         dimension: d,
@@ -1206,7 +1192,7 @@ unsafe fn extension_dialog(d: *mut Json, i: i32, s: *mut Json) -> bool {
         count: ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32),
         context: &raw mut state as *mut c_void,
         on_edit: extension_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     state.ui = &raw mut ui;
     let mut ok: bool = inspect_settings(&raw mut ui);
@@ -1315,42 +1301,42 @@ unsafe fn segment_dialog(d: *mut Json, i: i32, l: *mut DimLayout) -> bool {
             path: c"lead".as_ptr().cast_mut(),
             label: wide_ptr!("Before measurement"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Text"),
             path: c"trail".as_ptr().cast_mut(),
             label: wide_ptr!("After measurement"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Text"),
             path: c"suppress".as_ptr().cast_mut(),
             label: wide_ptr!("Hide measured number"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Text"),
             path: c"blank".as_ptr().cast_mut(),
             label: wide_ptr!("Hide entire label"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Text"),
             path: c"dx".as_ptr().cast_mut(),
             label: wide_ptr!("Horizontal offset"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Text"),
             path: c"dy".as_ptr().cast_mut(),
             label: wide_ptr!("Vertical offset"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Text"),
@@ -1358,14 +1344,14 @@ unsafe fn segment_dialog(d: *mut Json, i: i32, l: *mut DimLayout) -> bool {
             label: wide_ptr!("Angle in degrees"),
             type_: DEGREES,
             initial: (*l).angle,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Text"),
             path: c"reset".as_ptr().cast_mut(),
             label: wide_ptr!("Reset label position"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1374,7 +1360,7 @@ unsafe fn segment_dialog(d: *mut Json, i: i32, l: *mut DimLayout) -> bool {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32),
         on_edit: segment_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -1388,15 +1374,8 @@ unsafe fn segment_dialog(d: *mut Json, i: i32, l: *mut DimLayout) -> bool {
         {
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-                if (*trim_field(
-                    params,
-                    *(&raw mut strings as *mut *mut i8).offset(k as isize),
-                )) == 0
-                {
-                    unset(
-                        params,
-                        *(&raw mut strings as *mut *mut i8).offset(k as isize),
-                    );
+                if (*trim_field(params, strings[k as usize])) == 0 {
+                    unset(params, strings[k as usize]);
                 }
                 k += 1;
             }

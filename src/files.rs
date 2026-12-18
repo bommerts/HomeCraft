@@ -3,10 +3,14 @@ use crate::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{c_void, CStr};
-use std::mem::{size_of, zeroed};
+use std::mem::size_of;
 use std::ptr::{addr_of, null_mut};
 use std::rc::Rc;
 use std::slice;
+
+// Every path buffer crossing the desktop ABI holds this many UTF-16 units.
+const PATH_UNITS: usize = 32_768;
+const MESH_LIMIT: usize = 1_048_576;
 
 #[link(name = "cabinet")]
 extern "system" {
@@ -22,8 +26,10 @@ extern "system" {
     fn CloseDecompressor(handle: *mut c_void) -> i32;
 }
 
-// The main executable stays mapped for the lifetime of the process.
 fn resource(id: usize) -> Option<&'static [u8]> {
+    // SAFETY: a resource ID stands in for its name pointer. The main module
+    // stays mapped and read-only for the lifetime of the process, and Windows
+    // reports the exact size of the block which LockResource returns.
     unsafe {
         let entry = FindResourceW(null_mut(), id as *mut u16, 10 as *mut u16);
         if entry.is_null() {
@@ -31,77 +37,115 @@ fn resource(id: usize) -> Option<&'static [u8]> {
         }
         let len = SizeofResource(null_mut(), entry) as usize;
         let data = LockResource(LoadResource(null_mut(), entry)).cast::<u8>();
-        if data.is_null() || len == 0 {
-            return None;
-        }
-        Some(slice::from_raw_parts(data, len))
+        (!data.is_null() && len != 0).then(|| slice::from_raw_parts(data, len))
     }
 }
 
-fn unpack(frame: &[u8], output: &mut [u8]) -> bool {
-    unsafe {
+struct Decompressor(*mut c_void);
+
+impl Decompressor {
+    fn new() -> Option<Self> {
         let mut handle = null_mut();
-        if CreateDecompressor(4, std::ptr::null(), &mut handle) == 0 {
-            return false;
-        }
-        let mut bytes = 0;
-        let ok = Decompress(
-            handle,
+        // SAFETY: the handle is written only when the call succeeds.
+        let ok = unsafe { CreateDecompressor(4, std::ptr::null(), &mut handle) };
+        (ok != 0).then_some(Self(handle))
+    }
+}
+
+impl Drop for Decompressor {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the handle.
+        unsafe { CloseDecompressor(self.0) };
+    }
+}
+
+// Succeeds only when the frame fills the output exactly.
+fn unpack(frame: &[u8], output: &mut [u8]) -> bool {
+    let Some(codec) = Decompressor::new() else {
+        return false;
+    };
+    let mut bytes = 0;
+    // SAFETY: both lengths come from the slices which own the memory.
+    let ok = unsafe {
+        Decompress(
+            codec.0,
             frame.as_ptr(),
             frame.len(),
             output.as_mut_ptr(),
             output.len(),
             &mut bytes,
-        );
-        CloseDecompressor(handle);
-        ok != 0 && bytes == output.len()
-    }
+        )
+    };
+    ok != 0 && bytes == output.len()
 }
 
 fn word(data: &[u8], offset: usize) -> Option<usize> {
     Some(u32::from_le_bytes(data.get(offset..offset + 4)?.try_into().ok()?) as usize)
 }
 
+// The json module frees a whole catalog through its root pointer, so every
+// node, link and string shares a single zeroed block from the Windows CRT.
+struct Arena(*mut u8);
+
+impl Arena {
+    fn new(bytes: usize) -> Option<Self> {
+        // SAFETY: calloc has no preconditions.
+        let base = unsafe { calloc(1, bytes) }.cast::<u8>();
+        (!base.is_null()).then_some(Self(base))
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        // SAFETY: the block came from calloc and has not been handed out.
+        unsafe { free(self.0.cast()) };
+    }
+}
+
+// Final addresses inside the arena. These are only computed here. Bounds are
+// checked against the matching slice before an address is stored in a node.
+struct Layout {
+    root: *mut Json,
+    links: *mut *mut Json,
+    pool: *mut i8,
+}
+
 // tools/resources.rs emits one record for each immutable Json node. The
 // records decompress directly into spare space in the child pointer array.
 // Once every record has been read we reuse that space for the pointers.
 // Regular plans and copies of templates remain independently editable.
-unsafe fn populate(
-    root: *mut Json,
-    count: usize,
+fn populate(
+    at: &Layout,
+    nodes: &mut [Json],
     slots: usize,
     records: &[u8],
     pool: &[u8],
 ) -> Option<()> {
+    // With a trailing NUL, every offset within the pool starts a C string.
     if pool.last() != Some(&0) {
         return None;
     }
-    let string = |offset: usize| -> Option<*mut i8> {
-        (offset < pool.len()).then(|| pool.as_ptr().add(offset).cast_mut().cast())
-    };
+    let string = |offset: usize| (offset < pool.len()).then(|| at.pool.wrapping_add(offset));
+    let count = nodes.len();
     let mut cursor = 1;
     let mut used = 0;
-    let links = root.add(count).cast::<*mut Json>();
-    for i in 0..count {
-        let item = &mut *root.add(i);
-        let key = word(records, i * 8)?;
+    for (i, (item, record)) in nodes.iter_mut().zip(records.chunks_exact(8)).enumerate() {
+        let key = word(record, 0)?;
         if key != 0 {
             item.key = string(key)?;
         }
-        let tag = word(records, i * 8 + 4)?;
+        let tag = word(record, 4)?;
         let value = tag >> 3;
         item.cap = -2;
         item.kind = (tag & 7) as i32;
         match item.kind {
             ARRAY | OBJECT => {
-                item.child = links.add(used);
+                item.child = at.links.wrapping_add(used);
                 item.n = value as i32;
-                item.cap = if i != 0 && item.kind == OBJECT && value >= 32 {
+                if i != 0 && item.kind == OBJECT && value >= 32 {
+                    item.cap = -1; // Sorted index follows the ordinary child array.
                     used += value;
-                    -1 // Sorted index follows the ordinary child array.
-                } else {
-                    -2
-                };
+                }
                 used += value;
                 cursor += value;
                 if used > slots || cursor > count {
@@ -119,73 +163,95 @@ unsafe fn populate(
             _ => return None,
         }
     }
-    if used + 1 != slots || cursor != count || (*root).kind != OBJECT {
-        return None;
-    }
-    Some(())
+    (used + 1 == slots && cursor == count && nodes[0].kind == OBJECT).then_some(())
 }
 
-unsafe fn connect(root: *mut Json, count: usize) -> Option<()> {
+// Child lists are laid out in node order, just as populate assigned them.
+fn connect(at: &Layout, nodes: &[Json], links: &mut [*mut Json], pool: &[u8]) -> Option<()> {
+    let name = |child: *mut Json| -> &[u8] {
+        let index = (child as usize - at.root as usize) / size_of::<Json>();
+        let offset = nodes[index].key as usize - at.pool as usize;
+        CStr::from_bytes_until_nul(&pool[offset..]).map_or(&[], CStr::to_bytes)
+    };
     let mut cursor = 1;
-    for i in 0..count {
-        let item = &*root.add(i);
+    let mut used = 0;
+    for item in nodes {
         let n = item.n as usize;
-        if n > 0 {
-            let children = slice::from_raw_parts_mut(item.child, n);
-            for child in children.iter_mut() {
-                *child = root.add(cursor);
-                if item.kind == OBJECT && (**child).key.is_null() {
-                    return None;
-                }
-                cursor += 1;
-            }
-            if item.cap == -1 {
-                let sorted = slice::from_raw_parts_mut(item.child.add(n), n);
-                sorted.copy_from_slice(children);
-                sorted.sort_unstable_by_key(|p| CStr::from_ptr((**p).key).to_bytes());
-            }
+        let group = nodes.get(cursor..cursor + n)?;
+        if item.kind == OBJECT && group.iter().any(|child| child.key.is_null()) {
+            return None;
         }
+        let children = links.get_mut(used..used + n)?;
+        for (i, child) in children.iter_mut().enumerate() {
+            *child = at.root.wrapping_add(cursor + i);
+        }
+        if item.cap == -1 {
+            links.copy_within(used..used + n, used + n);
+            used += n;
+            links[used..used + n].sort_unstable_by_key(|&child| name(child));
+        }
+        used += n;
+        cursor += n;
     }
-    // The JSON destructor recognizes this marker only at an arena root.
-    (*root).cap = i32::MIN;
     Some(())
 }
 
-unsafe fn catalog(data: &[u8]) -> Option<*mut Json> {
-    let count = word(data, 0)?;
-    let extra = word(data, 4)?;
-    let chars = word(data, 8)?;
+// `fill` writes all records, then the string pool, to the slice it receives.
+fn assemble(
+    count: usize,
+    extra: usize,
+    chars: usize,
+    fill: impl FnOnce(&mut [u8]) -> bool,
+) -> Option<*mut Json> {
     if count == 0 || count > 1_000_000 || extra > count || chars > 32 * 1024 * 1024 {
         return None;
     }
-    let nodes = count * size_of::<Json>();
     let slots = count + extra;
-    let bytes = nodes + slots * size_of::<*mut Json>() + chars;
-    let base = calloc(1, bytes).cast::<u8>();
-    if base.is_null() {
-        return None;
-    }
-    let root = base.cast::<Json>();
-    let size = 8 * count + chars;
-    let body = slice::from_raw_parts_mut(base.add(bytes - size), size);
-    let (records, pool) = if unpack(&data[12..], body) {
-        body.split_at(8 * count)
-    } else {
-        free(base.cast());
-        return None;
+    let heads = count * size_of::<Json>();
+    let table = slots * size_of::<*mut Json>();
+    let arena = Arena::new(heads + table + chars)?;
+    let at = Layout {
+        root: arena.0.cast(),
+        links: arena.0.wrapping_add(heads).cast(),
+        pool: arena.0.wrapping_add(heads + table).cast(),
     };
-    if populate(root, count, slots, records, pool).is_none() || connect(root, count).is_none() {
-        free(base.cast());
-        return None;
+    // SAFETY: nodes, links and text split the block without overlapping. The
+    // CRT aligns it for pointers. Zeroes and every other bit pattern are valid
+    // nodes, pointers and bytes. No slice outlives this function, while stored
+    // addresses derive from the block itself and remain valid afterwards.
+    unsafe {
+        let nodes = slice::from_raw_parts_mut(at.root, count);
+        {
+            let tail = slice::from_raw_parts_mut(arena.0.add(heads), table + chars);
+            let body = &mut tail[table - 8 * count..];
+            if !fill(body) {
+                return None;
+            }
+            let (records, pool) = body.split_at(8 * count);
+            populate(&at, nodes, slots, records, pool)?;
+        }
+        let links = slice::from_raw_parts_mut(at.links, slots);
+        let pool = slice::from_raw_parts(at.pool.cast::<u8>(), chars);
+        connect(&at, nodes, links, pool)?;
+        // The JSON destructor recognizes this marker only at an arena root.
+        nodes[0].cap = i32::MIN;
     }
-    Some(root)
+    std::mem::forget(arena);
+    Some(at.root)
 }
 
+fn catalog(data: &[u8]) -> Option<*mut Json> {
+    assemble(word(data, 0)?, word(data, 4)?, word(data, 8)?, |body| {
+        unpack(&data[12..], body)
+    })
+}
+
+// SAFETY: root must be an unreleased catalog returned by `assemble`.
 pub(crate) unsafe fn drop_catalog(root: *mut Json) {
     free(root.cast());
 }
 
-unsafe fn library() -> Option<Library> {
+fn library() -> Option<Library> {
     let base = resource(102)?;
     let stock = resource(105)?;
     let stock_bytes = word(stock, 0)?;
@@ -207,91 +273,94 @@ unsafe fn library() -> Option<Library> {
 
 #[no_mangle]
 pub unsafe extern "C" fn embedded_library() -> Library {
-    library().unwrap_or_else(|| zeroed())
+    library().unwrap_or_default()
 }
 
 // A render can invoke callbacks which load another object. Rc keeps an active
 // mesh alive even when recursive rendering evicts it from the per-thread cache.
-pub(crate) enum Mesh {
-    Original(*const i16),
-    Stock(Rc<[i16]>),
-}
-impl Mesh {
-    pub(crate) fn as_ptr(&self) -> *const i16 {
-        match self {
-            Self::Original(p) => *p,
-            Self::Stock(v) => v.as_ptr(),
-        }
-    }
-}
-
 thread_local! {
     static CACHE: RefCell<VecDeque<(usize, Rc<[i16]>)>> = const { RefCell::new(VecDeque::new()) };
 }
 
-// The caller checks bounds in the original, uncompressed address space.
-pub(crate) unsafe fn mesh(
-    bank: *const u8,
-    stock: bool,
-    offset: usize,
-    size: usize,
-) -> Option<Mesh> {
-    if !stock {
-        return Some(Mesh::Original(bank.add(offset).cast()));
+// Each frame is keyed by its offset in the original, uncompressed bank.
+fn stock_mesh(data: &[u8], offset: usize, size: usize) -> Option<Rc<[i16]>> {
+    let frames = word(data, 4)?;
+    let mut lo = 0;
+    let mut hi = frames;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if word(data, 8 + mid * 8)? < offset {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
+    let i = 8 + lo * 8;
+    if lo == frames
+        || word(data, i)? != offset
+        || word(data, i + 8)?.checked_sub(offset) != Some(size)
+        || size > MESH_LIMIT
+        || size % 2 != 0
+    {
+        return None;
+    }
+    let packed = data.get(16 + frames * 8..)?;
+    let frame = packed.get(word(data, i + 4)?..word(data, i + 12)?)?;
+    let mut raw = vec![0; size];
+    unpack(frame, &mut raw).then(|| {
+        raw.chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect()
+    })
+}
+
+pub(crate) fn cached_stock_mesh(offset: usize, size: usize) -> Option<Rc<[i16]>> {
+    CACHE.with_borrow_mut(|cache| {
         if let Some((_, words)) = cache.iter().find(|(key, _)| *key == offset) {
-            return (words.len() * 2 == size).then(|| Mesh::Stock(words.clone()));
+            return (words.len() * 2 == size).then(|| words.clone());
         }
-        let data = resource(105)?;
-        let frames = word(data, 4)?;
-        let mut lo = 0;
-        let mut hi = frames;
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if word(data, 8 + mid * 8)? < offset {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let i = 8 + lo * 8;
-        if lo == frames
-            || word(data, i)? != offset
-            || word(data, i + 8)? != offset + size
-            || size > 1_048_576
-            || size % 2 != 0
-        {
-            return None;
-        }
-        let start = 16 + frames * 8;
-        let frame = data.get(start + word(data, i + 4)?..start + word(data, i + 12)?)?;
-        let mut words = Rc::<[i16]>::new_uninit_slice(size / 2);
-        let raw = Rc::get_mut(&mut words)?.as_mut_ptr().cast::<u8>();
-        std::ptr::write_bytes(raw, 0, size);
-        if !unpack(frame, slice::from_raw_parts_mut(raw, size)) {
-            return None;
-        }
-        let words = words.assume_init();
+        let words = stock_mesh(resource(105)?, offset, size)?;
         let mut total = size + cache.iter().map(|(_, v)| v.len() * 2).sum::<usize>();
-        while cache.len() >= 64 || total > 1_048_576 {
+        while cache.len() >= 64 || total > MESH_LIMIT {
             total -= cache.pop_front()?.1.len() * 2;
         }
         cache.push_back((offset, words.clone()));
-        Some(Mesh::Stock(words))
+        Some(words)
     })
 }
 
 // Long path buffers live on the heap. Nested dialogs have a limited stack.
 #[no_mangle]
 pub unsafe extern "C" fn file_buffer() -> *mut u16 {
-    let path = resize(null_mut(), 32_768 * size_of::<u16>()).cast::<u16>();
-    *path = 0;
+    let path = resize(null_mut(), PATH_UNITS * size_of::<u16>()).cast::<u16>();
+    path.write(0);
     path
 }
 
-unsafe fn units_of<'a>(s: *const u16) -> &'a [u16] {
+// A path buffer owned by this module until it passes to a native caller.
+struct PathBuffer(*mut u16);
+
+impl PathBuffer {
+    fn new() -> Self {
+        // SAFETY: file_buffer has no preconditions and aborts without memory.
+        Self(unsafe { file_buffer() })
+    }
+
+    fn into_raw(self) -> *mut u16 {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for PathBuffer {
+    fn drop(&mut self) {
+        // SAFETY: every buffer here comes from file_buffer.
+        unsafe { free(self.0.cast()) };
+    }
+}
+
+// Borrow native text without its terminator. Null is the empty string.
+// SAFETY: s must be null or NUL-terminated, and unchanged during 'a.
+pub(crate) unsafe fn wide_units<'a>(s: *const u16) -> &'a [u16] {
     if s.is_null() {
         &[]
     } else {
@@ -299,7 +368,19 @@ unsafe fn units_of<'a>(s: *const u16) -> &'a [u16] {
     }
 }
 
-fn leaf(path: &[u16]) -> &[u16] {
+// Copy text and its terminator, or leave an empty string if it cannot fit.
+// The buffer may not be initialized, so it never becomes a slice.
+// SAFETY: out must be writable for `capacity` units (at least one), and must
+// not overlap the text.
+pub(crate) unsafe fn put_wide(out: *mut u16, capacity: usize, text: &[u16]) -> bool {
+    let fits = text.len() < capacity;
+    let n = if fits { text.len() } else { 0 };
+    std::ptr::copy_nonoverlapping(text.as_ptr(), out, n);
+    out.add(n).write(0);
+    fits
+}
+
+pub(crate) fn path_leaf(path: &[u16]) -> &[u16] {
     path.rsplit(|&c| c == 47 || c == 92)
         .next()
         .unwrap_or_default()
@@ -314,22 +395,42 @@ fn same_ascii(s: &[u16], name: &str) -> bool {
 
 fn reserved_name(name: &[u16]) -> bool {
     let mut base = name.split(|&c| c == 46).next().unwrap_or_default();
-    while base.last() == Some(&32) {
-        base = &base[..base.len() - 1];
+    while let [rest @ .., 32] = base {
+        base = rest;
     }
-    matches!(base, [_, _, _, 48..=57 | 0xb9 | 0xb2 | 0xb3])
-        && (same_ascii(&base[..3], "com") || same_ascii(&base[..3], "lpt"))
-        || ["con", "nul", "aux", "prn", "conin$", "conout$"]
-            .iter()
-            .any(|key| same_ascii(base, key))
+    if let [device @ .., 48..=57 | 0xb9 | 0xb2 | 0xb3] = base {
+        if same_ascii(device, "com") || same_ascii(device, "lpt") {
+            return true;
+        }
+    }
+    ["con", "nul", "aux", "prn", "conin$", "conout$"]
+        .iter()
+        .any(|key| same_ascii(base, key))
+}
+
+// The picker appends extensions only to names without one. Never write
+// an export over a plan chosen with a different extension.
+fn matches_format(name: &[u16], expected: &[u16]) -> bool {
+    if expected.is_empty() || name.contains(&58) || reserved_name(name) {
+        return false;
+    }
+    let Some(dot) = name.iter().rposition(|&ch| ch == 46).filter(|&i| i > 0) else {
+        return false;
+    };
+    let suffix = &name[dot + 1..];
+    same_ascii(suffix, &String::from_utf16_lossy(expected))
+        || same_ascii(expected, "jpg") && same_ascii(suffix, "jpeg")
+        || same_ascii(expected, "html") && same_ascii(suffix, "htm")
 }
 
 fn wide_z(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-unsafe fn show_message(text: &str) {
-    notice(wide_z(text).as_mut_ptr());
+fn show_message(text: &str) {
+    let mut text = wide_z(text);
+    // SAFETY: the text is terminated and lives until the message closes.
+    unsafe { notice(text.as_mut_ptr()) };
 }
 
 #[no_mangle]
@@ -345,20 +446,9 @@ pub unsafe extern "C" fn select_file(
     if !save {
         return true;
     }
-    // The picker appends extensions only to names without one. Never write
-    // an export over a plan chosen with a different extension.
-    let name = leaf(units_of(path));
-    let expected = units_of(ext);
-    if !expected.is_empty() && !name.contains(&58) && !reserved_name(name) {
-        if let Some(dot) = name.iter().rposition(|&ch| ch == 46).filter(|&i| i > 0) {
-            let suffix = &name[dot + 1..];
-            if same_ascii(suffix, &String::from_utf16_lossy(expected))
-                || same_ascii(expected, "jpg") && same_ascii(suffix, "jpeg")
-                || same_ascii(expected, "html") && same_ascii(suffix, "htm")
-            {
-                return true;
-            }
-        }
+    let expected = wide_units(ext);
+    if matches_format(path_leaf(wide_units(path)), expected) {
+        return true;
     }
     if same_ascii(expected, "house") && !plan_target(path) {
         show_message(
@@ -375,15 +465,15 @@ pub unsafe extern "C" fn select_file(
 
 #[no_mangle]
 pub unsafe extern "C" fn select_path(save: bool, ext: *mut u16, filter: *mut u16) -> *mut u16 {
-    let path = file_buffer();
-    if select_file(path, save, ext, filter) {
-        path
+    let path = PathBuffer::new();
+    if select_file(path.0, save, ext, filter) {
+        path.into_raw()
     } else {
-        free(path.cast());
         null_mut()
     }
 }
 
+// SAFETY: text must be null or NUL-terminated.
 unsafe fn title_part(text: *const i8) -> Vec<u16> {
     if text.is_null() {
         return Vec::new();
@@ -410,17 +500,14 @@ fn trim_end(base: &mut Vec<u16>, limit: usize) {
     }
 }
 
+// SAFETY: out must hold a full path buffer, and suffix must be null or
+// NUL-terminated.
 unsafe fn finish_name(out: *mut u16, mut name: Vec<u16>, suffix: *const u16) {
     if reserved_name(&name) {
         name.insert(0, 95);
     }
-    name.extend_from_slice(units_of(suffix));
-    name.push(0);
-    if name.len() <= 32_768 {
-        std::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len());
-    } else {
-        *out = 0;
-    }
+    name.extend_from_slice(wide_units(suffix));
+    put_wide(out, PATH_UNITS, &name);
 }
 
 #[no_mangle]
@@ -429,7 +516,7 @@ pub unsafe extern "C" fn media_filename(name: *mut u16, title: *mut i8, extensio
     base.truncate(220);
     if let Some(dot) = base.iter().rposition(|&ch| ch == 46) {
         let ext = &base[dot..];
-        if same_ascii(ext, &String::from_utf16_lossy(units_of(extension)))
+        if same_ascii(ext, &String::from_utf16_lossy(wide_units(extension)))
             || same_ascii(ext, ".webm")
             || same_ascii(ext, ".mp4")
         {
@@ -478,7 +565,7 @@ pub unsafe extern "C" fn export_filename(
 ) {
     let mut base = filename_part(&title_part(title), 220);
     if base.is_empty() {
-        let file = leaf(units_of(addr_of!(app.path).cast()));
+        let file = path_leaf(wide_units(addr_of!(app.path).cast()));
         let dot = file
             .iter()
             .rposition(|&ch| ch == 46)
@@ -505,7 +592,7 @@ pub unsafe extern "C" fn read_plan(path: *mut u16) -> *mut Json {
     use std::ffi::OsString;
     use std::io::Read;
     use std::os::windows::ffi::OsStringExt;
-    let Ok(mut file) = std::fs::File::open(OsString::from_wide(units_of(path))) else {
+    let Ok(mut file) = std::fs::File::open(OsString::from_wide(wide_units(path))) else {
         return null_mut();
     };
     let size = file.metadata().map(|info| info.len()).unwrap_or(0);
@@ -521,19 +608,11 @@ pub unsafe extern "C" fn read_plan(path: *mut u16) -> *mut Json {
 
 // Stage beside the destination, keeping long names within component limits.
 // Never truncate an existing stage file, even after an earlier failed save.
-#[no_mangle]
-pub unsafe extern "C" fn saving_name(path: *mut u16, temp: *mut u16) -> bool {
-    let full = units_of(path);
-    let name = leaf(full);
-    if name.is_empty()
-        || name.contains(&58)
-        || reserved_name(name)
-        || full.len() > 32_730
-        || temp.is_null()
-    {
-        return false;
+fn stage_path(full: &[u16], pid: u32) -> Option<Vec<u16>> {
+    let name = path_leaf(full);
+    if name.is_empty() || name.contains(&58) || reserved_name(name) || full.len() > 32_730 {
+        return None;
     }
-    let pid = GetCurrentProcessId();
     let (prefix, tail) = if (full.len() + 20 >= 260 || name.len() > 235) && name.len() > 29 {
         let hash = name.iter().fold(2166136261u32, |h, &ch| {
             (h ^ ch as u32).wrapping_mul(16777619)
@@ -545,10 +624,14 @@ pub unsafe extern "C" fn saving_name(path: *mut u16, temp: *mut u16) -> bool {
     } else {
         (full, format!(".{pid}.tmp"))
     };
-    let suffix = wide_z(&tail);
-    std::ptr::copy_nonoverlapping(prefix.as_ptr(), temp, prefix.len());
-    std::ptr::copy_nonoverlapping(suffix.as_ptr(), temp.add(prefix.len()), suffix.len());
-    true
+    Some(prefix.iter().copied().chain(tail.encode_utf16()).collect())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn saving_name(path: *mut u16, temp: *mut u16) -> bool {
+    !temp.is_null()
+        && stage_path(wide_units(path), GetCurrentProcessId())
+            .is_some_and(|stage| put_wide(temp, PATH_UNITS, &stage))
 }
 
 #[no_mangle]
@@ -556,22 +639,21 @@ pub unsafe extern "C" fn saving(path: *mut u16, temp: *mut u16) -> *mut c_void {
     if !saving_name(path, temp) {
         return null_mut();
     }
-    _wfopen(temp, [119u16, 98, 120, 0].as_mut_ptr()) // wbx
+    _wfopen(temp, wide_ptr!("wbx"))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn begin_output(out: *mut FileOutput, target: *mut u16) -> *mut c_void {
-    let temp = file_buffer();
-    let stream = saving(target, temp);
-    if stream.is_null() {
-        free(temp.cast());
-        *out = zeroed();
-    } else {
-        *out = FileOutput {
+    // Callers may pass an uninitialized record.
+    out.write(FileOutput::default());
+    let temp = PathBuffer::new();
+    let stream = saving(target, temp.0);
+    if !stream.is_null() {
+        out.write(FileOutput {
             target,
-            temp,
+            temp: temp.into_raw(),
             stream,
-        };
+        });
     }
     stream
 }
@@ -584,64 +666,102 @@ pub unsafe extern "C" fn close_output(stream: *mut c_void, written: bool) -> boo
 
 #[no_mangle]
 pub unsafe extern "C" fn end_output(out: *mut FileOutput, written: bool) -> bool {
-    if (*out).stream.is_null() {
+    let FileOutput {
+        target,
+        temp,
+        stream,
+    } = out.read();
+    if stream.is_null() {
         return false;
     }
+    out.write(FileOutput::default());
+    let temp = PathBuffer(temp);
     const REPLACE_EXISTING: u32 = 1;
     const WRITE_THROUGH: u32 = 8;
-    let ok = close_output((*out).stream, written)
-        && MoveFileExW((*out).temp, (*out).target, REPLACE_EXISTING | WRITE_THROUGH) != 0;
+    let ok = close_output(stream, written)
+        && MoveFileExW(temp.0, target, REPLACE_EXISTING | WRITE_THROUGH) != 0;
     if !ok {
-        DeleteFileW((*out).temp);
+        DeleteFileW(temp.0);
     }
-    free((*out).temp.cast());
-    *out = zeroed();
     ok
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn save_bytes(path: *mut u16, text: *mut i8) -> bool {
-    let mut out = zeroed();
+    let mut out = FileOutput::default();
     let stream = begin_output(&mut out, path);
     !stream.is_null() && end_output(&mut out, fputs(text, stream) >= 0)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn csv_cell(stream: *mut c_void, value: *mut i8) {
-    let data = CStr::from_ptr(value).to_bytes();
-    fputc(34, stream);
+fn quoted_cell(data: &[u8]) -> Vec<u8> {
+    let mut cell = Vec::with_capacity(data.len() + 3);
+    cell.push(b'"');
     // Preserve spreadsheet formula escaping, including leading tab or CR.
     if data.first().is_some_and(|c| b"=+-@\t\r".contains(c)) {
-        fputc(39, stream);
+        cell.push(b'\'');
     }
     for &ch in data {
-        if ch == 34 {
-            fputc(34, stream);
+        if ch == b'"' {
+            cell.push(b'"');
         }
-        fputc(ch as i32, stream);
+        cell.push(ch);
     }
-    fputc(34, stream);
+    cell.push(b'"');
+    cell
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn csv_cell(stream: *mut c_void, value: *mut i8) {
+    let mut cell = quoted_cell(CStr::from_ptr(value).to_bytes());
+    // The stream records a failed write, which close_output then reports.
+    fwrite(cell.as_mut_ptr().cast(), 1, cell.len(), stream);
 }
 
 fn key(name: &'static CStr) -> *mut i8 {
     name.as_ptr().cast_mut()
 }
 
+// SAFETY: j must be null or a live node whose child list stays unchanged
+// during 'a.
+unsafe fn children<'a>(j: *mut Json) -> &'a [*mut Json] {
+    match count(j) {
+        n if n > 0 => slice::from_raw_parts((*j).child, n as usize),
+        _ => &[],
+    }
+}
+
+struct Rooms(Faces);
+
+impl Rooms {
+    fn list(&self) -> &[Room] {
+        if self.0.n <= 0 || self.0.room.is_null() {
+            return &[];
+        }
+        // SAFETY: detect returns n initialized rooms, owned by this value.
+        unsafe { slice::from_raw_parts(self.0.room, self.0.n as usize) }
+    }
+}
+
+impl Drop for Rooms {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the result of detect.
+        unsafe { free_faces(&mut self.0) };
+    }
+}
+
+// SAFETY: stream must be open and the current plan must stay unchanged.
 unsafe fn schedule(stream: *mut c_void) {
     fputs(key(c"\xef\xbb\xbfFloor,Category,Item,Width (in),Depth (in),Height (in),Length (ft),Area (sq ft)\r\n"), stream);
     let p = plan();
-    let levels = get(p, key(c"levels"));
-    for i in 0..count(levels) {
-        let floor = at(levels, i);
-        let mut faces = detect(p, id(floor));
-        for j in 0..faces.n {
-            let room = &*faces.room.add(j as usize);
+    for &floor in children(get(p, key(c"levels"))) {
+        let rooms = Rooms(detect(p, id(floor)));
+        for room in rooms.list() {
             csv_cell(stream, text(floor, key(c"name")));
             fputs(key(c",Room,"), stream);
             csv_cell(stream, text(room.tag, key(c"name")));
             fprintf(stream, key(c",,,,,%.3f\r\n"), room.area / 144.0);
         }
-        free_faces(&mut faces);
+        std::mem::drop(rooms);
         for (kind, group) in [
             c"walls",
             c"openings",
@@ -653,9 +773,7 @@ unsafe fn schedule(stream: *mut c_void) {
         .into_iter()
         .enumerate()
         {
-            let items = get(p, key(group));
-            for j in 0..count(items) {
-                let item = at(items, j);
+            for &item in children(get(p, key(group))) {
                 let parent = if kind == 1 { host(p, item) } else { item };
                 if !is(parent, key(c"levelId"), id(floor)) {
                     continue;
@@ -669,9 +787,8 @@ unsafe fn schedule(stream: *mut c_void) {
                 };
                 csv_cell(stream, if *label == 0 { key(group) } else { label });
                 let mut len = length(vec(item));
-                let points = get(item, key(c"pts"));
-                for t in 1..count(points) {
-                    len += dist(xy(at(points, t - 1)), xy(at(points, t)));
+                for pair in children(get(item, key(c"pts"))).windows(2) {
+                    len += dist(xy(pair[0]), xy(pair[1]));
                 }
                 let width = number(item, key(c"width"), num(item, key(c"thickness")));
                 let depth = num(item, key(c"depth"));
@@ -722,9 +839,10 @@ pub unsafe extern "C" fn export_file(command: i32) -> bool {
         wide_z(extension).as_mut_ptr(),
         wide_z(filter).as_mut_ptr(),
     );
-    let result = path.is_null() || write_export(path, command);
-    free(path.cast());
-    result
+    if path.is_null() {
+        return true;
+    }
+    write_export(PathBuffer(path).0, command)
 }
 
 #[no_mangle]
@@ -736,7 +854,7 @@ pub unsafe extern "C" fn write_export(path: *mut u16, command: i32) -> bool {
         crate::drop(model);
         return result;
     }
-    let mut out = zeroed();
+    let mut out = FileOutput::default();
     let stream = begin_output(&mut out, path);
     if stream.is_null() {
         return false;
@@ -758,4 +876,229 @@ pub unsafe extern "C" fn write_export(path: *mut u16, command: i32) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn printing() {
     quick_output(app.main, PRINT_PLAN);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "cabinet")]
+    extern "system" {
+        fn CreateCompressor(algorithm: u32, alloc: *const c_void, handle: *mut *mut c_void) -> i32;
+        fn Compress(
+            handle: *mut c_void,
+            src: *const u8,
+            size: usize,
+            dst: *mut u8,
+            capacity: usize,
+            written: *mut usize,
+        ) -> i32;
+        fn CloseCompressor(handle: *mut c_void) -> i32;
+    }
+
+    fn w(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    fn pack(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0; data.len() * 2 + 4096];
+        let mut len = 0;
+        unsafe {
+            let mut handle = null_mut();
+            assert_ne!(CreateCompressor(4, std::ptr::null(), &mut handle), 0);
+            let ok = Compress(
+                handle,
+                data.as_ptr(),
+                data.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut len,
+            );
+            CloseCompressor(handle);
+            assert_ne!(ok, 0);
+        }
+        out.truncate(len);
+        out
+    }
+
+    fn words(values: &[usize]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&value| (value as u32).to_le_bytes())
+            .collect()
+    }
+
+    fn tag(kind: i32, value: usize) -> usize {
+        value << 3 | kind as usize
+    }
+
+    // An object whose 33 members appear in reverse order, inside a root.
+    fn sample() -> (Vec<usize>, Vec<u8>) {
+        let mut pool = b"\0items\0".to_vec();
+        let mut records = vec![0, tag(OBJECT, 1), 1, tag(OBJECT, 33)];
+        for i in (0..33).rev() {
+            let name = pool.len();
+            pool.extend_from_slice(format!("k{i:02}\0").as_bytes());
+            pool.extend_from_slice(&f64::from(i).to_le_bytes());
+            let value = pool.len();
+            pool.extend_from_slice(format!("{i}\0").as_bytes());
+            records.extend([name, tag(NUMBER, value)]);
+        }
+        (records, pool)
+    }
+
+    fn load(records: &[usize], extra: usize, pool: &[u8]) -> Option<*mut Json> {
+        assemble(records.len() / 2, extra, pool.len(), |body| {
+            body.copy_from_slice(&[&words(records), pool].concat());
+            true
+        })
+    }
+
+    #[test]
+    fn catalogs_keep_file_order_and_find_sorted_members() {
+        let (records, pool) = sample();
+        let root = load(&records, 33, &pool).unwrap();
+        unsafe {
+            assert_eq!((*root).cap, i32::MIN);
+            let items = get(root, key(c"items"));
+            assert_eq!(((*items).n, (*items).cap), (33, -1));
+            assert_eq!(CStr::from_ptr((*at(items, 0)).key), c"k32");
+            assert_eq!(number(items, key(c"k00"), -1.0), 0.0);
+            assert_eq!(number(items, key(c"k17"), -1.0), 17.0);
+            assert_eq!(number(items, key(c"k32"), -1.0), 32.0);
+            assert!(get(items, key(c"k33")).is_null());
+            crate::drop(root);
+        }
+    }
+
+    #[test]
+    fn packed_catalogs_must_fill_their_exact_size() {
+        let (records, pool) = sample();
+        let frame = pack(&[words(&records), pool.clone()].concat());
+        let count = records.len() / 2;
+        let head = words(&[count, 33, pool.len()]);
+        let root = catalog(&[head, frame.clone()].concat()).unwrap();
+        unsafe { crate::drop(root) };
+        let head = words(&[count, 33, pool.len() + 1]);
+        assert!(catalog(&[head, frame].concat()).is_none());
+        assert!(catalog(&[]).is_none());
+        assert!(catalog(&words(&[1, 0, 1])).is_none());
+        assert!(catalog(&words(&[0, 0, 1])).is_none());
+        assert!(catalog(&words(&[2_000_000, 0, 1])).is_none());
+    }
+
+    #[test]
+    fn damaged_catalog_records_are_rejected() {
+        let (records, pool) = sample();
+        let broken = |index: usize, value: usize| {
+            let mut records = records.clone();
+            records[index] = value;
+            load(&records, 33, &pool).is_none()
+        };
+        assert!(broken(1, tag(ARRAY, 1)));
+        assert!(broken(1, tag(OBJECT, 2)));
+        assert!(broken(2, 0));
+        assert!(broken(2, pool.len()));
+        assert!(broken(3, tag(OBJECT, 32)));
+        assert!(broken(3, tag(OBJECT, 1 << 28)));
+        assert!(broken(5, tag(NUMBER, 7)));
+        assert!(broken(5, tag(NUMBER, pool.len() + 1)));
+        assert!(broken(5, tag(6, 0)));
+        assert!(load(&records, 32, &pool).is_none());
+        assert!(load(&records, 33, &pool[..pool.len() - 1]).is_none());
+        assert!(load(&records, 33, &[]).is_none());
+    }
+
+    #[test]
+    fn stock_meshes_come_from_matching_frames_only() {
+        let first: Vec<u8> = (0..40).collect();
+        let second: Vec<u8> = [-2i16, 300, 7]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let (a, b) = (pack(&first), pack(&second));
+        let index = words(&[46, 2, 0, 0, 40, a.len(), 46, a.len() + b.len()]);
+        let data = [index, a, b].concat();
+        assert_eq!(stock_mesh(&data, 40, 6).as_deref(), Some(&[-2, 300, 7][..]));
+        assert_eq!(stock_mesh(&data, 0, 40).unwrap().len(), 20);
+        for (offset, size) in [(0, 38), (2, 38), (40, 8), (46, 0), (99, 2)] {
+            assert!(stock_mesh(&data, offset, size).is_none());
+        }
+        assert!(stock_mesh(&data[..data.len() - 1], 40, 6).is_none());
+        assert!(stock_mesh(&data[..20], 0, 40).is_none());
+        assert!(stock_mesh(&[], 0, 40).is_none());
+    }
+
+    #[test]
+    fn text_never_exceeds_the_native_buffer() {
+        let mut out = [7u16; 5];
+        unsafe {
+            assert!(put_wide(out.as_mut_ptr(), 4, &w("abc")));
+            assert_eq!(out, [97, 98, 99, 0, 7]);
+            assert!(!put_wide(out.as_mut_ptr(), 4, &w("abcd")));
+            assert_eq!(out, [0, 98, 99, 0, 7]);
+            assert!(wide_units(std::ptr::null()).is_empty());
+            assert!(wide_units(out.as_ptr()).is_empty());
+        }
+    }
+
+    #[test]
+    fn stages_stay_beside_the_destination() {
+        let stage = |path: &str| stage_path(&w(path), 12).map(|s| String::from_utf16(&s).unwrap());
+        assert_eq!(
+            stage("C:\\p\\a.house").as_deref(),
+            Some("C:\\p\\a.house.12.tmp")
+        );
+        let long = stage(&format!("C:\\p\\{}.house", "n".repeat(240))).unwrap();
+        assert!(long.starts_with("C:\\p\\.oa-0000000c-") && long.ends_with(".tmp"));
+        assert_eq!(long.len(), "C:\\p\\".len() + 25);
+        for path in [
+            "",
+            "C:\\p\\",
+            "a:b",
+            "NUL",
+            "nul.house",
+            "Com1 .txt",
+            "lpt\u{b2}",
+        ] {
+            assert!(stage(path).is_none(), "{path}");
+        }
+        assert!(stage("com.house").is_some() && stage("com10.house").is_some());
+        assert!(stage(&"x".repeat(32_731)).is_none());
+    }
+
+    #[test]
+    fn exports_keep_the_selected_format() {
+        let ok = |name: &str, format: &str| matches_format(&w(name), &w(format));
+        assert!(ok("a.PNG", "png") && ok("a.jpeg", "jpg") && ok("a.htm", "html"));
+        assert!(!ok("a.house", "png") && !ok("png", "png") && !ok(".png", "png"));
+        assert!(!ok("a.png", "") && !ok("a:b.png", "png") && !ok("con.png", "png"));
+    }
+
+    #[test]
+    fn suggested_names_are_valid_files() {
+        let name = |title: &CStr, suffix: &CStr| unsafe {
+            let out = PathBuffer::new();
+            export_filename(
+                out.0,
+                title.as_ptr().cast_mut(),
+                suffix.as_ptr().cast_mut(),
+                wide_ptr!(".pdf"),
+            );
+            String::from_utf16(wide_units(out.0)).unwrap()
+        };
+        assert_eq!(name(c"  A/B:  plan. ", c""), "A B plan.pdf");
+        assert_eq!(name(c"Plan", c"3D"), "Plan - 3D.pdf");
+        assert_eq!(name(c"aux", c""), "_aux.pdf");
+        let long = std::ffi::CString::new("x".repeat(5000)).unwrap();
+        assert_eq!(name(&long, c"3D").len(), 224);
+    }
+
+    #[test]
+    fn spreadsheet_cells_quote_text_and_disarm_formulas() {
+        assert_eq!(quoted_cell(b""), b"\"\"");
+        assert_eq!(quoted_cell(b"6\" wall, x"), b"\"6\"\" wall, x\"");
+        assert_eq!(quoted_cell(b"=1+1"), b"\"'=1+1\"");
+        assert_eq!(quoted_cell(b"\tx"), b"\"'\tx\"");
+    }
 }

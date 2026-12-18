@@ -103,9 +103,9 @@ unsafe fn wall_gaps(
                             (*out.offset(k as isize)) = Clearance {
                                 a: x,
                                 b: add(x, mul(normal, d * (side as f64))),
-                                shift: zeroed::<V>(),
+                                shift: V::default(),
                                 value: d,
-                                ..zeroed()
+                                ..Default::default()
                             };
                         }
                         i += 1;
@@ -190,30 +190,28 @@ unsafe fn opening_gaps(p: *mut Json, o: *mut Json, zoom: f64, out: *mut Clearanc
     let base: V = add(a, mul(n, num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64));
     if s0 - lo > 0.05f64 {
         (*out.offset({
-            let place = &raw mut count0;
-            let old = *place;
-            *place += 1;
+            let old = count0;
+            count0 += 1;
             old
         } as isize)) = Clearance {
             a: add(base, mul(u, s0)),
             b: add(base, mul(u, lo)),
             shift: shift,
             value: s0 - lo,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if hi - s1 > 0.05f64 {
         (*out.offset({
-            let place = &raw mut count0;
-            let old = *place;
-            *place += 1;
+            let old = count0;
+            count0 += 1;
             old
         } as isize)) = Clearance {
             a: add(base, mul(u, s1)),
             b: add(base, mul(u, hi)),
             shift: shift,
             value: hi - s1,
-            ..zeroed()
+            ..Default::default()
         };
     }
     return count0;
@@ -230,7 +228,7 @@ unsafe fn object_gaps(p: *mut Json, o: *mut Json, reach: f64, out: *mut Clearanc
         reach + 1.0f64,
     ];
     let mut dir: [V; 4] = [x, mul(x, -1i32 as f64), y, mul(y, -1i32 as f64)];
-    let mut origin: [V; 4] = [zeroed::<V>(); 4];
+    let mut origin: [V; 4] = [V::default(); 4];
     {
         let mut k: i32 = 0;
         while k < 4 {
@@ -251,10 +249,10 @@ unsafe fn object_gaps(p: *mut Json, o: *mut Json, reach: f64, out: *mut Clearanc
                         c"width".as_ptr().cast_mut()
                     },
                 ) * 0.25f64;
-                (*(&raw mut origin as *mut V).offset(k as isize)) = add(
+                origin[k as usize] = add(
                     xy(o),
                     sub(
-                        mul(*(&raw mut dir as *mut V).offset(k as isize), half),
+                        mul(dir[k as usize], half),
                         mul(if k < 2 { y } else { x }, h),
                     ),
                 );
@@ -277,17 +275,14 @@ unsafe fn object_gaps(p: *mut Json, o: *mut Json, reach: f64, out: *mut Clearanc
                         continue 'cycle2;
                     }
                 }
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 outline(walls, w, &raw mut q as *mut V);
                 {
                     let mut k: i32 = 0;
                     'cycle3: while k < 4 {
                         {
                             if inside(
-                                sub(
-                                    *(&raw mut origin as *mut V).offset(k as isize),
-                                    mul(*(&raw mut dir as *mut V).offset(k as isize), 0.01f64),
-                                ),
+                                sub(origin[k as usize], mul(dir[k as usize], 0.01f64)),
                                 &raw mut q as *mut V,
                                 4,
                             ) {
@@ -300,36 +295,23 @@ unsafe fn object_gaps(p: *mut Json, o: *mut Json, reach: f64, out: *mut Clearanc
                                 let mut j: i32 = 0;
                                 'cycle4: while j < 4 {
                                     {
-                                        let arm: V = sub(
-                                            *(&raw mut q as *mut V).offset(((j + 1) % 4) as isize),
-                                            *(&raw mut q as *mut V).offset(j as isize),
-                                        );
-                                        let delta: V = sub(
-                                            *(&raw mut q as *mut V).offset(j as isize),
-                                            *(&raw mut origin as *mut V).offset(k as isize),
-                                        );
-                                        let det: f64 = cross(
-                                            *(&raw mut dir as *mut V).offset(k as isize),
-                                            arm,
-                                        );
+                                        let arm: V = sub(q[((j + 1) % 4) as usize], q[j as usize]);
+                                        let delta: V = sub(q[j as usize], origin[k as usize]);
+                                        let det: f64 = cross(dir[k as usize], arm);
                                         if fabs(det) < 1e-09f64 {
                                             {
                                                 j += 1;
                                                 continue 'cycle4;
                                             }
                                         }
-                                        let s: f64 = cross(
-                                            delta,
-                                            *(&raw mut dir as *mut V).offset(k as isize),
-                                        ) / det;
+                                        let s: f64 = cross(delta, dir[k as usize]) / det;
                                         let t: f64 = cross(delta, arm) / det;
                                         if (t >= (-0.01f64)
                                             && s >= (-1e-06f64)
                                             && s <= 1.0f64 + 1e-06f64
-                                            && t < (*(&raw mut best as *mut f64)
-                                                .offset(k as isize)))
+                                            && t < best[k as usize])
                                         {
-                                            (*(&raw mut best as *mut f64).offset(k as isize)) = t;
+                                            best[k as usize] = t;
                                         }
                                     }
                                     j += 1;
@@ -347,26 +329,17 @@ unsafe fn object_gaps(p: *mut Json, o: *mut Json, reach: f64, out: *mut Clearanc
     {
         let mut k: i32 = 0;
         while k < 4 {
-            if ((*(&raw mut best as *mut f64).offset(k as isize)) >= 0.05f64
-                && (*(&raw mut best as *mut f64).offset(k as isize)) <= reach)
-            {
+            if (best[k as usize] >= 0.05f64 && best[k as usize] <= reach) {
                 (*out.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = Clearance {
-                    a: *(&raw mut origin as *mut V).offset(k as isize),
-                    b: add(
-                        *(&raw mut origin as *mut V).offset(k as isize),
-                        mul(
-                            *(&raw mut dir as *mut V).offset(k as isize),
-                            *(&raw mut best as *mut f64).offset(k as isize),
-                        ),
-                    ),
-                    shift: zeroed::<V>(),
-                    value: *(&raw mut best as *mut f64).offset(k as isize),
-                    ..zeroed()
+                    a: origin[k as usize],
+                    b: add(origin[k as usize], mul(dir[k as usize], best[k as usize])),
+                    shift: V::default(),
+                    value: best[k as usize],
+                    ..Default::default()
                 };
             }
             k += 1;
@@ -480,6 +453,22 @@ struct DistanceEdit {
     pub resize: bool,
     pub initial: [u16; 80],
 }
+impl Default for DistanceEdit {
+    fn default() -> Self {
+        Self {
+            field: null_mut(),
+            plan: null_mut(),
+            object: null_mut(),
+            revision: 0,
+            at: Default::default(),
+            direction: Default::default(),
+            current: 0.0,
+            resize: false,
+            initial: [0; 80],
+        }
+    }
+}
+
 static mut edit: DistanceEdit = unsafe { zeroed::<DistanceEdit>() };
 unsafe fn still_current() -> bool {
     return app.view == PLAN_VIEW
@@ -513,7 +502,7 @@ pub unsafe extern "C" fn position_measure() {
         0.0f64,
         fmax(0.0f64, (app.height - height) as f64),
     ) as i32;
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetWindowRect(edit.field, &raw mut r);
     MapWindowPoints(
         null_mut::<c_void>(),
@@ -551,7 +540,7 @@ unsafe fn ask_gap(at0: V, dir: V, current: f64, resize_wall: bool) -> bool {
         direction: dir,
         current: current,
         resize: resize_wall,
-        ..zeroed()
+        ..Default::default()
     };
     wide(
         &raw mut edit.initial as *mut u16,
@@ -627,7 +616,7 @@ pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
                 initial: 0.0f64,
                 min: 0.0f64,
                 max: 1000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
             valid = (WideCharToMultiByte(
                 65001u32,
@@ -665,7 +654,7 @@ pub unsafe extern "C" fn finish_measure(apply: bool, retry: bool) -> bool {
         }
     }
     let prior: DistanceEdit = edit;
-    edit = zeroed::<DistanceEdit>();
+    edit = DistanceEdit::default();
     let focus: bool = GetFocus() == h;
     if IsWindow(h) != 0 {
         DestroyWindow(h);
@@ -742,13 +731,13 @@ pub unsafe extern "C" fn measure_click(q: V) -> bool {
     let p: *mut Json = plan();
     let sel: *mut Json = app.sel;
     if option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) {
-        let mut list: [Clearance; 8] = [zeroed::<Clearance>(); 8];
+        let mut list: [Clearance; 8] = [Clearance::default(); 8];
         let n: i32 = clearances(p, sel, tool_zoom(), &raw mut list as *mut Clearance);
         {
             let mut i: i32 = 0;
             while i < n {
                 {
-                    let mut g: Clearance = *(&raw mut list as *mut Clearance).offset(i as isize);
+                    let mut g: Clearance = list[i as usize];
                     let a: V = add(g.a, g.shift);
                     let b: V = add(g.b, g.shift);
                     let d: V = mul(sub(q, mul(add(a, b), 0.5f64)), tool_zoom());

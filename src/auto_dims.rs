@@ -2,7 +2,7 @@ use crate::*;
 const MAX_AUTO_ROWS: i32 = 4096;
 const MAX_AUTO_EXTENSIONS: i32 = 32768;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct DimFloor {
     pub p: *mut Json,
     pub style: *mut Json,
@@ -13,7 +13,7 @@ struct DimFloor {
     pub points: i32,
     pub limited: bool,
 }
-unsafe fn positive_axis(u: V) -> V {
+fn positive_axis(u: V) -> V {
     return (if u.x < (-1e-09f64) || (fabs(u.x) < 1e-09f64 && u.y < 0.0f64) {
         mul(u, -1i32 as f64)
     } else {
@@ -54,7 +54,7 @@ unsafe fn add_row(f: *mut DimFloor, row: *mut Json) {
 }
 
 unsafe fn corner_ref(f: *mut DimFloor, q: V) -> *mut Json {
-    let mut snapped: V = zeroed::<V>();
+    let mut snapped: V = V::default();
     let a: *mut Json = dim_snap((*f).p, (*f).level, q, 0.75f64, &raw mut snapped);
     if is(a, c"k".as_ptr().cast_mut(), c"wend".as_ptr().cast_mut()) {
         return a;
@@ -111,7 +111,7 @@ unsafe fn dimension_opening_marks(f: *mut DimFloor, hits: *mut DimHits, edge: St
                                 }
                             }
                             let a: *mut Json = dim_open(o, side, mark, extra);
-                            let mut q: V = zeroed::<V>();
+                            let mut q: V = V::default();
                             if dim_resolve((*f).p, (*f).level, a, null_mut::<V>(), &raw mut q) {
                                 dim_hit(hits, q, a, mark == 0);
                             } else {
@@ -309,7 +309,7 @@ unsafe fn same_row(a: *mut DimHits, b: *mut DimHits, u: V) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Facade {
     pub a: V,
     pub b: V,
@@ -421,9 +421,9 @@ unsafe fn exterior_side(
                 }) + number((*f).style, c"firstOffset".as_ptr().cast_mut(), 40.0f64);
             let overall: bool = option((*f).style, c"overall".as_ptr().cast_mut(), true);
             let inner: bool = option((*f).style, c"inner".as_ptr().cast_mut(), true);
-            let mut corners: DimHits = zeroed::<DimHits>();
-            let mut openings: DimHits = zeroed::<DimHits>();
-            let mut all: DimHits = zeroed::<DimHits>();
+            let mut corners: DimHits = DimHits::default();
+            let mut openings: DimHits = DimHits::default();
+            let mut all: DimHits = DimHits::default();
             {
                 let mut k: i32 = i;
                 while k < end {
@@ -526,9 +526,9 @@ unsafe fn exterior_side(
     }
 }
 
-unsafe fn straight_side(a: *mut Json, b: *mut Json, c: *mut Json) -> bool {
-    let first: V = unit(sub(xy(b), xy(a)));
-    let next: V = unit(sub(xy(c), xy(b)));
+fn straight_side(a: PlanRef<'_>, b: PlanRef<'_>, c: PlanRef<'_>) -> bool {
+    let first: V = unit(sub(b.xy(), a.xy()));
+    let next: V = unit(sub(c.xy(), b.xy()));
     return fabs(cross(first, next)) < 0.0001f64 && dot(first, next) > 0.0f64;
 }
 
@@ -546,17 +546,22 @@ unsafe fn clean_boundary(ring: *mut Json) {
                         continue 'cycle1;
                     }
                 }
-                while n > 1 && (straight_side(at(ring, n - 2), at(ring, n - 1), q) as i32) != 0 {
+                while n > 1
+                    && (straight_side(
+                        PlanRef::from_raw(at(ring, n - 2)),
+                        PlanRef::from_raw(at(ring, n - 1)),
+                        PlanRef::from_raw(q),
+                    ) as i32)
+                        != 0
+                {
                     drop(at(ring, {
-                        let place = &raw mut n;
-                        *place -= 1;
-                        *place
+                        n -= 1;
+                        n
                     }));
                 }
                 (*(*ring).child.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = q;
             }
@@ -571,10 +576,19 @@ unsafe fn clean_boundary(ring: *mut Json) {
     } > 3
     {
         if (dist(xy(at(ring, n - 1)), xy(at(ring, 0))) < 0.05f64
-            || (straight_side(at(ring, n - 2), at(ring, n - 1), at(ring, 0)) as i32) != 0)
+            || (straight_side(
+                PlanRef::from_raw(at(ring, n - 2)),
+                PlanRef::from_raw(at(ring, n - 1)),
+                PlanRef::from_raw(at(ring, 0)),
+            ) as i32)
+                != 0)
         {
             remove_at(ring, n - 1);
-        } else if straight_side(at(ring, n - 1), at(ring, 0), at(ring, 1)) {
+        } else if straight_side(
+            PlanRef::from_raw(at(ring, n - 1)),
+            PlanRef::from_raw(at(ring, 0)),
+            PlanRef::from_raw(at(ring, 1)),
+        ) {
             remove_at(ring, 0);
         } else {
             break 'cycle3;
@@ -599,7 +613,7 @@ unsafe fn exterior_polygon(f: *mut DimFloor, ring: *mut Json) {
         (*f).limited = true;
         return;
     }
-    let mut main_axis: V = zeroed::<V>();
+    let mut main_axis: V = V::default();
     let mut longest: f64 = 0.0f64;
     {
         let mut i: i32 = 0;
@@ -617,7 +631,7 @@ unsafe fn exterior_polygon(f: *mut DimFloor, ring: *mut Json) {
                     b: b,
                     n: n,
                     ext: dot(a, n),
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
             i += 1;
@@ -644,9 +658,8 @@ unsafe fn exterior_polygon(f: *mut DimFloor, ring: *mut Json) {
                             (*edges.offset(j as isize)).used = true;
                             (*set.offset(count0 as isize)) = *edges.offset(j as isize);
                             (*set.offset({
-                                let place = &raw mut count0;
-                                let old = *place;
-                                *place += 1;
+                                let old = count0;
+                                count0 += 1;
                                 old
                             } as isize))
                             .ext = dot((*edges.offset(j as isize)).a, n);
@@ -720,27 +733,21 @@ pub unsafe extern "C" fn room_span_dim(
     if !inside(q, (*r).p, (*r).n) {
         return null_mut::<Json>();
     }
-    let mut hits: [DimHit; 2] = [zeroed::<DimHit>(); 2];
+    let mut hits: [DimHit; 2] = [DimHit::default(); 2];
     {
         let mut j: i32 = 0;
         while j < 2 {
-            (*(&raw mut hits as *mut DimHit).offset(j as isize)).anchor = room_hit(
+            hits[j as usize].anchor = room_hit(
                 faces,
                 r,
                 q,
                 mul(u, (if j != 0 { 1 } else { (-1i32) }) as f64),
-                &raw mut (*(&raw mut hits as *mut DimHit).offset(j as isize)).p,
+                &raw mut hits[j as usize].p,
             );
             j += 1;
         }
     }
-    let row: *mut Json = (if !(*(&raw mut hits as *mut DimHit).offset(0isize))
-        .anchor
-        .is_null()
-        && !(*(&raw mut hits as *mut DimHit).offset(1isize))
-            .anchor
-            .is_null()
-    {
+    let row: *mut Json = (if !hits[0].anchor.is_null() && !hits[1].anchor.is_null() {
         dim_from_hits(
             level,
             &raw mut hits as *mut DimHit,
@@ -754,8 +761,8 @@ pub unsafe extern "C" fn room_span_dim(
     } else {
         null_mut::<Json>()
     });
-    drop((*(&raw mut hits as *mut DimHit).offset(0isize)).anchor);
-    drop((*(&raw mut hits as *mut DimHit).offset(1isize)).anchor);
+    drop(hits[0].anchor);
+    drop(hits[1].anchor);
     return row;
 }
 
@@ -810,7 +817,7 @@ unsafe fn room_ref(f: *mut DimFloor, r: *mut Room, first: i32, count0: i32, q: V
                     while j < 2 {
                         {
                             let ref_: *mut Json = dim_wall_end(w, j, side);
-                            let mut x: V = zeroed::<V>();
+                            let mut x: V = V::default();
                             if ((dim_resolve((*f).p, (*f).level, ref_, null_mut::<V>(), &raw mut x)
                                 as i32)
                                 != 0
@@ -884,7 +891,7 @@ unsafe fn room_ref(f: *mut DimFloor, r: *mut Room, first: i32, count0: i32, q: V
                                                 {
                                                     let ref_: *mut Json =
                                                         dim_wall_end(w, end, side);
-                                                    let mut x: V = zeroed::<V>();
+                                                    let mut x: V = V::default();
                                                     if ((dim_resolve(
                                                         (*f).p,
                                                         (*f).level,
@@ -968,7 +975,7 @@ unsafe fn room_run(f: *mut DimFloor, r: *mut Room, first: i32, count0: i32, prio
             },
         ),
     );
-    let mut hits: DimHits = zeroed::<DimHits>();
+    let mut hits: DimHits = DimHits::default();
     {
         let mut i: i32 = 0;
         while i < count0 {
@@ -1186,7 +1193,7 @@ unsafe fn signature(p: *mut Json, level: *mut i8, rooms: bool, key: *mut i8, sta
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let list: *mut Json = get(p, *(&raw mut sets as *mut *mut i8).offset(j as isize));
+                let list: *mut Json = get(p, sets[j as usize]);
                 {
                     let mut i: i32 = 0;
                     'cycle2: while i < count(list) {
@@ -1207,13 +1214,7 @@ unsafe fn signature(p: *mut Json, level: *mut i8, rooms: bool, key: *mut i8, sta
                                 while (k
                                     < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32))
                                 {
-                                    h = json_stamp(
-                                        h,
-                                        get(
-                                            o,
-                                            *(&raw mut fields as *mut *mut i8).offset(k as isize),
-                                        ),
-                                    );
+                                    h = json_stamp(h, get(o, fields[k as usize]));
                                     k += 1;
                                 }
                             }
@@ -1242,10 +1243,7 @@ unsafe fn signature(p: *mut Json, level: *mut i8, rooms: bool, key: *mut i8, sta
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 11]>() / size_of::<*mut i8>()) as i32)) {
-            h = json_stamp(
-                h,
-                get(s, *(&raw mut options as *mut *mut i8).offset(i as isize)),
-            );
+            h = json_stamp(h, get(s, options[i as usize]));
             i += 1;
         }
     }
@@ -1284,7 +1282,7 @@ unsafe fn generate(
         rows: node(ARRAY),
         level: level,
         f: detect_boundaries(p, level, rings),
-        ..zeroed()
+        ..Default::default()
     };
     f.loc = property(
         f.style,

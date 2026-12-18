@@ -1,18 +1,48 @@
+use crate::effects::{active_processors, film_response, zero_buffer, SkyShade};
 use crate::*;
-unsafe fn diff(a: V3, b: V3) -> V3 {
-    return V3 {
+use std::cell::{Cell, OnceCell};
+use std::slice::ChunksExactMut;
+use std::sync::{
+    atomic::{AtomicI32, Ordering},
+    Arc, Mutex, MutexGuard, PoisonError, RwLock,
+};
+use std::thread::{self, JoinHandle};
+use trace_maps::{TraceMap, TraceMaps};
+
+const WHITE: V3 = V3 {
+    x: 1.0,
+    y: 1.0,
+    z: 1.0,
+};
+const ZERO: V3 = V3 {
+    x: 0.0,
+    y: 0.0,
+    z: 0.0,
+};
+const SUNLIGHT: V3 = V3 {
+    x: 1.0,
+    y: 0.93,
+    z: 0.81,
+};
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn diff(a: V3, b: V3) -> V3 {
+    V3 {
         x: a.x - b.x,
         y: a.y - b.y,
         z: a.z - b.z,
-    };
+    }
 }
 
-unsafe fn tint(a: V3, b: V3) -> V3 {
-    return V3 {
+fn tint(a: V3, b: V3) -> V3 {
+    V3 {
         x: a.x * b.x,
         y: a.y * b.y,
         z: a.z * b.z,
-    };
+    }
 }
 
 unsafe fn vector3(j: *mut Json) -> V3 {
@@ -23,179 +53,341 @@ unsafe fn vector3(j: *mut Json) -> V3 {
     };
 }
 
-unsafe fn component(a: V3, k: i32) -> f64 {
-    return if k == 0 {
-        a.x
-    } else {
-        (if k == 1 { a.y } else { a.z })
-    };
+fn component(a: V3, k: i32) -> f64 {
+    match k {
+        0 => a.x,
+        1 => a.y,
+        _ => a.z,
+    }
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct Facet {
-    pub p: V3,
-    pub ab: V3,
-    pub ac: V3,
-    pub color: u32,
-    pub map: i32,
-    pub image: i32,
+    p: V3,
+    ab: V3,
+    ac: V3,
+    color: u32,
+    map: i32,
+    image: i32,
 }
-#[repr(C)]
+/// A leaf holds `count` faces from `first`. When `count` is zero, `first` and
+/// `second` are the child nodes.
 #[derive(Copy, Clone)]
 struct Branch {
-    pub lo: V3,
-    pub hi: V3,
-    pub first: i32,
-    pub count: i32,
-    pub second: i32,
-    pub axis: i32,
+    lo: V3,
+    hi: V3,
+    first: i32,
+    count: i32,
+    second: i32,
+    axis: i32,
 }
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct Lens {
-    pub eye: V3,
-    pub forward: V3,
-    pub right: V3,
-    pub up: V3,
-    pub scale: f64,
-    pub ortho: bool,
+    eye: V3,
+    forward: V3,
+    right: V3,
+    up: V3,
+    scale: f64,
+    ortho: bool,
 }
-#[repr(C)]
+
+/// Progress and cancellation, shared by the interface and every worker.
+#[derive(Default)]
+struct Control {
+    cancel: AtomicI32,
+    completed: AtomicI32,
+    frames: AtomicI32,
+    published: AtomicI32,
+}
+impl Control {
+    fn canceled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire) != 0
+    }
+
+    fn stop(&self) {
+        self.cancel.store(1, Ordering::SeqCst);
+    }
+}
+
+/// Plain settings for one frame. Nothing here changes while rows are traced.
 #[derive(Copy, Clone)]
-struct Job {
-    pub cancel: i32,
-    pub completed: i32,
-    pub next: i32,
-    pub frames: i32,
-    pub worker: *mut c_void,
-    pub command: i32,
-    pub width: i32,
-    pub height: i32,
-    pub samples: i32,
-    pub bounces: i32,
-    pub fps: i32,
-    pub first_row: i32,
-    pub rows: i32,
-    pub capacity_rows: i32,
-    pub output_first: i32,
-    pub output_end: i32,
-    pub strips: bool,
-    pub path: *mut u16,
-    pub options: *mut Json,
-    pub walk: *mut Json,
-    pub model: *mut Json,
-    pub camera: *mut Json,
-    pub render: *mut Json,
-    pub ground: *mut TerrainField,
-    pub sky: Sky,
-    pub tone: i32,
-    pub transmission: i32,
-    pub sample: i32,
-    pub limit: i32,
-    pub environment: f64,
-    pub lighting: f64,
-    pub shadow: f64,
-    pub aperture: f64,
-    pub focus: f64,
-    pub near_clip: f64,
-    pub peak: f64,
-    pub lamp_shadows: bool,
-    pub hue_sin: f64,
-    pub hue_cos: f64,
-    pub saturation: f64,
-    pub brightness: f64,
-    pub reflect: bool,
-    pub opaque: bool,
-    pub only_backdrop: bool,
-    pub denoising: bool,
-    pub animated: bool,
-    pub radiance: *mut f32,
-    pub front: *mut u32,
-    pub lock: _RTL_SRWLOCK,
-    pub published: i32,
-    pub view: i32,
-    pub level: i32,
-    pub exposure: f64,
-    pub day: f64,
-    pub sun: V3,
-    pub lights: Lamps,
-    pub lens: Lens,
-    pub book: MaterialBook,
-    pub faces: *mut Facet,
-    tree: *mut Branch,
-    pub count: i32,
-    pub branches: i32,
-    pub pixels: *mut u32,
-    pub surfaces: *mut u32,
-    pub filtered: *mut u32,
-    pub failed: bool,
-    pub success: bool,
+struct TraceSettings {
+    command: i32,
+    width: i32,
+    height: i32,
+    samples: i32,
+    sample: i32,
+    bounces: i32,
+    transmission: i32,
+    tone: i32,
+    environment: f64,
+    lighting: f64,
+    shadow: f64,
+    aperture: f64,
+    focus: f64,
+    near_clip: f64,
+    peak: f64,
+    exposure: f64,
+    day: f64,
+    hue_sin: f64,
+    hue_cos: f64,
+    saturation: f64,
+    brightness: f64,
+    lamp_shadows: bool,
+    reflect: bool,
+    opaque: bool,
+    only_backdrop: bool,
+    sun: V3,
+    lens: Lens,
 }
-const TRI_LIMIT: i32 = 1000000;
-const GLASS_BIT: i32 = 16777216;
+impl TraceSettings {
+    fn new(command: i32, width: i32, height: i32, samples: i32, bounces: i32) -> Self {
+        TraceSettings {
+            command,
+            width,
+            height,
+            samples,
+            sample: 0,
+            bounces,
+            transmission: 0,
+            tone: 0,
+            environment: 0.0,
+            lighting: 0.0,
+            shadow: 0.0,
+            aperture: 0.0,
+            focus: 0.0,
+            near_clip: 0.0,
+            peak: 0.0,
+            exposure: 1.0,
+            day: 0.0,
+            hue_sin: 0.0,
+            hue_cos: 0.0,
+            saturation: 0.0,
+            brightness: 0.0,
+            lamp_shadows: false,
+            reflect: false,
+            opaque: false,
+            only_backdrop: false,
+            sun: ZERO,
+            lens: Lens {
+                eye: ZERO,
+                forward: ZERO,
+                right: ZERO,
+                up: ZERO,
+                scale: 0.0,
+                ortho: false,
+            },
+        }
+    }
+
+    fn panorama(&self) -> bool {
+        self.command == PANORAMA_FILE
+    }
+
+    fn primary(&self, x: f64, y: f64) -> Ray {
+        primary(&self.lens, self.width, self.height, self.panorama(), x, y)
+    }
+}
+
+/// Everything the tracer reads.
+struct TraceData {
+    set: TraceSettings,
+    sky: Sky,
+    lights: Lamps,
+    book: MaterialBook,
+    faces: Vec<Facet>,
+    tree: Vec<Branch>,
+}
+impl TraceData {
+    fn mesh(&self) -> Mesh3<'_> {
+        Mesh3 {
+            faces: &self.faces,
+            tree: &self.tree,
+        }
+    }
+
+    /// # Safety
+    /// The sky picture and every material image used by a face must be loaded,
+    /// and must stay allocated and unchanged while the tracer is in use.
+    unsafe fn tracer<'a>(&'a self, varied: bool, control: &'a Control) -> Tracer<'a> {
+        let lights = self.lights.count.clamp(0, self.lights.lamps.len() as i32);
+        Tracer {
+            set: self.set,
+            sky: SkyShade::new(&self.sky),
+            sunlight: tint(self.sky.tint, SUNLIGHT),
+            intensity: self.sky.intensity,
+            lights: &self.lights.lamps[..lights as usize],
+            maps: TraceMaps::new(&self.book),
+            mesh: self.mesh(),
+            varied,
+            control,
+        }
+    }
+}
+
+/// Pixel buffers for the rows being traced.
+struct FrameBuffers {
+    first_row: i32,
+    rows: i32,
+    capacity_rows: i32,
+    output_first: i32,
+    output_end: i32,
+    pixels: Vec<u32>,
+    filtered: Vec<u32>,
+    surfaces: Option<Vec<u32>>,
+    radiance: Option<Vec<f32>>,
+}
+
+/// A still, movie or live preview. One thread owns it at a time.
+struct Job {
+    control: Arc<Control>,
+    data: TraceData,
+    frame: FrameBuffers,
+    fps: i32,
+    limit: i32,
+    view: i32,
+    level: i32,
+    strips: bool,
+    denoising: bool,
+    path: *mut u16,
+    options: *mut Json,
+    walk: *mut Json,
+    model: *mut Json,
+    camera: *mut Json,
+    render: *mut Json,
+    ground: *mut TerrainField,
+}
+// SAFETY: the model, camera, render options, sky and materials belong to this
+// job. The terrain is only read, and its reference count only changes on the
+// interface thread, which gets the job back from its worker before dropping it.
+// The path, options and walk are borrowed from render_media, which stays on the
+// stack until the worker has finished.
+unsafe impl Send for Job {}
+
+impl Job {
+    /// # Safety
+    /// `model` and `camera` must be null or JSON trees that the job may free.
+    unsafe fn new(set: TraceSettings, model: *mut Json, camera: *mut Json) -> Box<Job> {
+        Box::new(Job {
+            control: Arc::default(),
+            data: TraceData {
+                set,
+                // SAFETY: zero is the documented empty state of these C structs.
+                sky: zeroed(),
+                lights: zeroed(),
+                book: zeroed(),
+                faces: Vec::new(),
+                tree: Vec::new(),
+            },
+            frame: FrameBuffers {
+                first_row: 0,
+                rows: 0,
+                capacity_rows: 0,
+                output_first: 0,
+                output_end: 0,
+                pixels: Vec::new(),
+                filtered: Vec::new(),
+                surfaces: None,
+                radiance: None,
+            },
+            fps: 0,
+            limit: 0,
+            view: app.view,
+            level: app.level,
+            strips: false,
+            denoising: false,
+            path: null_mut(),
+            options: null_mut(),
+            walk: null_mut(),
+            model,
+            camera,
+            render: null_mut(),
+            ground: null_mut(),
+        })
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: the job is the only owner of these values, each accepts its
+        // empty state, and no worker can still hold a borrow of the job.
+        unsafe {
+            free_material_book(&raw mut self.data.book);
+            sky_free(&raw mut self.data.sky);
+            drop(self.render);
+            drop(self.camera);
+            terrain_free(self.ground);
+            drop(self.model);
+        }
+    }
+}
+
+const TRI_LIMIT: usize = 1000000;
+const GLASS_BIT: u32 = 16777216;
+
+/// Receives the triangles of a view through the scene callbacks.
+struct Collector<'a> {
+    faces: Vec<Facet>,
+    failed: bool,
+    opaque: bool,
+    model: *mut Json,
+    book: *mut MaterialBook,
+    control: &'a Control,
+}
+
+/// # Safety
+/// `data` must be the Collector given to build_view, with nothing else using it
+/// during the call. Its book must be the one that assigned the colors.
 unsafe extern "C" fn collect(data: *mut c_void, a: V3, b: V3, c: V3, mut color0: u32) {
-    let j: *mut Job = data as *mut Job;
-    if ((*j).failed as i32) != 0 || load_shared(&raw mut (*j).cancel) != 0 {
+    let j = &mut *data.cast::<Collector>();
+    if j.failed || j.control.canceled() {
         return;
     }
-    let ab: V3 = diff(b, a);
-    let ac: V3 = diff(c, a);
-    let n: V3 = normal3(ab, ac);
-    if dot3(n, n) < 1e-17f64 {
+    let ab = diff(b, a);
+    let ac = diff(c, a);
+    let n = normal3(ab, ac);
+    if dot3(n, n) < 1e-17 {
         return;
     }
-    if ((*j).count >= TRI_LIMIT
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (dot3(n, n) + dot3(a, a)) as f64) <= 0))
-    {
-        (*j).failed = true;
+    if j.faces.len() >= TRI_LIMIT || !(dot3(n, n) + dot3(a, a)).is_finite() {
+        j.failed = true;
         return;
     }
-    if ((*j).count % 8192) == 0 {
-        (*j).faces = (resize(
-            (*j).faces as *mut c_void,
-            ((((*j).count as usize) + 8192usize) * size_of::<Facet>()),
-        ) as *mut Facet);
+    let mut map = -1;
+    let mut image = 0;
+    if (color0 & 536870912) != 0 {
+        color0 = 3749427;
     }
-    let mut map: i32 = -1i32;
-    let mut image: i32 = 0;
-    if (color0 & 536870912u32) != 0 {
-        color0 = 3749427u32;
-    }
-    if ((color0 & 1073741824u32) != 0 && ((color0 & 16777215u32) as i32) < (*j).book.count) {
-        let ref_: *mut FinishRef = (*j)
-            .book
-            .refs
-            .offset(((color0 & 16777215u32) as i32) as isize);
+    let index = (color0 & 16777215) as i32;
+    if (color0 & 1073741824) != 0 && index < (*j.book).count {
+        let ref_: *mut FinishRef = (*j.book).refs.add(index as usize);
         let props: *mut Json = get((*ref_).owner, c"props".as_ptr().cast_mut());
-        if (is(
+        if is(
             props,
             c"render".as_ptr().cast_mut(),
             c"image".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && (option(props, c"facesCamera".as_ptr().cast_mut(), true) as i32) != 0
+        ) && option(props, c"facesCamera".as_ptr().cast_mut(), true)
             && strncmp(
                 text((*ref_).owner, c"catalogId".as_ptr().cast_mut()),
                 c"plant-".as_ptr().cast_mut(),
-                6usize,
+                6,
             ) == 0
         {
-            image = ((color0 & 16777215u32) as i32) + 1;
+            image = index + 1;
         }
         map = (*ref_).map;
-        color0 = (*ref_).rgb | (color0 & (GLASS_BIT as u32));
+        color0 = (*ref_).rgb | (color0 & GLASS_BIT);
         if map >= 0 {
-            let m: *mut MaterialMap = (*j).book.maps.offset(map as isize);
+            let m: *mut MaterialMap = (*j.book).maps.add(map as usize);
             if !(*m).prepared {
                 prepare_map(
-                    &raw mut (*j).book,
+                    j.book,
                     map,
-                    (*j).model,
+                    j.model,
                     if strncmp(
                         text((*m).def, c"texture".as_ptr().cast_mut()),
                         c"asset:".as_ptr().cast_mut(),
-                        6usize,
+                        6,
                     ) == 0
                     {
                         512
@@ -205,1251 +397,1122 @@ unsafe extern "C" fn collect(data: *mut c_void, a: V3, b: V3, c: V3, mut color0:
                     false,
                 );
             }
-            if (*m).opacity < 0.5f64 || (*m).transmission > 0.5f64 {
-                color0 |= GLASS_BIT as u32;
-            } else if (*surface_override(
-                (*j).model,
-                (*ref_).owner,
-                &raw mut (*ref_).slot as *mut i8,
-            )) != 0
+            if (*m).opacity < 0.5 || (*m).transmission > 0.5 {
+                color0 |= GLASS_BIT;
+            } else if *surface_override(j.model, (*ref_).owner, (&raw mut (*ref_).slot).cast()) != 0
             {
-                color0 &= !(GLASS_BIT as u32);
+                color0 &= !GLASS_BIT;
             }
         }
     }
-    if (*j).opaque {
-        color0 &= !(GLASS_BIT as u32);
+    if j.opaque {
+        color0 &= !GLASS_BIT;
     }
-    (*(*j).faces.offset({
-        let place = &raw mut (*j).count;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = Facet {
+    // Grow by a fixed step. Doubling would waste up to half of a large model.
+    if j.faces.len() == j.faces.capacity() {
+        j.faces.reserve_exact(8192);
+    }
+    j.faces.push(Facet {
         p: a,
-        ab: ab,
-        ac: ac,
+        ab,
+        ac,
         color: color0,
-        map: map,
-        image: image,
-    };
+        map,
+        image,
+    });
 }
 
 unsafe extern "C" fn glass(data: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    collect(data, a, b, c, rgb | (GLASS_BIT as u32));
+    collect(data, a, b, c, rgb | GLASS_BIT);
 }
 
-unsafe fn enclose(branch: *mut Branch, q: V3) {
-    if q.x < (*branch).lo.x {
-        (*branch).lo.x = q.x;
+fn enclose(branch: &mut Branch, q: V3) {
+    if q.x < branch.lo.x {
+        branch.lo.x = q.x;
     }
-    if q.y < (*branch).lo.y {
-        (*branch).lo.y = q.y;
+    if q.y < branch.lo.y {
+        branch.lo.y = q.y;
     }
-    if q.z < (*branch).lo.z {
-        (*branch).lo.z = q.z;
+    if q.z < branch.lo.z {
+        branch.lo.z = q.z;
     }
-    if q.x > (*branch).hi.x {
-        (*branch).hi.x = q.x;
+    if q.x > branch.hi.x {
+        branch.hi.x = q.x;
     }
-    if q.y > (*branch).hi.y {
-        (*branch).hi.y = q.y;
+    if q.y > branch.hi.y {
+        branch.hi.y = q.y;
     }
-    if q.z > (*branch).hi.z {
-        (*branch).hi.z = q.z;
+    if q.z > branch.hi.z {
+        branch.hi.z = q.z;
     }
 }
 
 /* Split the longest centroid range, falling back to an even split for coincident triangles. */
 
-unsafe fn build_tree(j: *mut Job, start: i32, n: i32, depth: i32) -> i32 {
-    let ref_: i32 = {
-        let place = &raw mut (*j).branches;
-        let old = *place;
-        *place += 1;
-        old
-    };
-    let b: *mut Branch = (*j).tree.offset(ref_ as isize);
-    let base: *mut Facet = (*j).faces.offset(start as isize);
-    (*b) = Branch {
-        lo: (*base).p,
-        hi: (*base).p,
+/// `faces` is the part of the mesh that begins at `start`, and is not empty.
+fn build_tree(
+    faces: &mut [Facet],
+    start: i32,
+    depth: i32,
+    tree: &mut Vec<Branch>,
+    control: &Control,
+) -> i32 {
+    let n = faces.len();
+    let mut b = Branch {
+        lo: faces[0].p,
+        hi: faces[0].p,
         first: start,
-        count: n,
-        ..zeroed()
+        count: n as i32,
+        second: 0,
+        axis: 0,
     };
-    let mut centers: Branch = Branch {
-        lo: V3 {
-            x: 1e+30f64,
-            y: 1e+30f64,
-            z: 1e+30f64,
-        },
-        hi: V3 {
-            x: -1e+30f64,
-            y: -1e+30f64,
-            z: -1e+30f64,
-        },
-        ..zeroed()
+    let far = |x| V3 { x, y: x, z: x };
+    let mut centers = Branch {
+        lo: far(1e+30),
+        hi: far(-1e+30),
+        ..b
     };
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let t: *mut Facet = base.offset(i as isize);
-                enclose(b, (*t).p);
-                enclose(b, plus((*t).p, (*t).ab));
-                enclose(b, plus((*t).p, (*t).ac));
-                enclose(
-                    &raw mut centers,
-                    plus(times((*t).p, 3.0f64), plus((*t).ab, (*t).ac)),
-                );
-            }
-            i += 1;
-        }
+    for t in faces.iter() {
+        enclose(&mut b, t.p);
+        enclose(&mut b, plus(t.p, t.ab));
+        enclose(&mut b, plus(t.p, t.ac));
+        enclose(&mut centers, plus(times(t.p, 3.0), plus(t.ab, t.ac)));
     }
-    if n <= 8 || depth >= 36 || load_shared(&raw mut (*j).cancel) != 0 {
-        return ref_;
+    let node = tree.len();
+    tree.push(b);
+    if n <= 8 || depth >= MAX_DEPTH || control.canceled() {
+        return node as i32;
     }
-    let size: V3 = diff(centers.hi, centers.lo);
-    let k: i32 = {
-        let value = if size.x > size.y {
-            (if size.x > size.z { 0 } else { 2 })
+    let size = diff(centers.hi, centers.lo);
+    let k = if size.x > size.y {
+        if size.x > size.z {
+            0
         } else {
-            (if size.y > size.z { 1 } else { 2 })
-        };
-        (*b).axis = value;
-        value
+            2
+        }
+    } else if size.y > size.z {
+        1
+    } else {
+        2
     };
-    let mid: f64 = component(plus(centers.lo, centers.hi), k) / 2.0f64;
-    let mut left: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let t: Facet = *base.offset(i as isize);
-                let at0: f64 = component(t.p, k) * 3.0f64 + component(t.ab, k) + component(t.ac, k);
-                if at0 < mid {
-                    (*base.offset(i as isize)) = *base.offset(left as isize);
-                    (*base.offset({
-                        let place = &raw mut left;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = t;
-                }
-            }
-            i += 1;
+    let mid = component(plus(centers.lo, centers.hi), k) / 2.0;
+    let mut left = 0;
+    for i in 0..n {
+        let t = &faces[i];
+        if component(t.p, k) * 3.0 + component(t.ab, k) + component(t.ac, k) < mid {
+            faces.swap(i, left);
+            left += 1;
         }
     }
     if left < n / 16 + 1 || left >= n - n / 16 {
         left = n / 2;
     }
-    (*b).count = 0;
-    (*b).first = build_tree(j, start, left, depth + 1);
-    (*b).second = build_tree(j, start + left, n - left, depth + 1);
-    return ref_;
+    let (low, high) = faces.split_at_mut(left);
+    let first = build_tree(low, start, depth + 1, tree, control);
+    let second = build_tree(high, start + left as i32, depth + 1, tree, control);
+    tree[node] = Branch {
+        count: 0,
+        first,
+        second,
+        axis: k,
+        ..b
+    };
+    node as i32
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct Ray {
-    pub origin: V3,
-    pub dir: V3,
+    origin: V3,
+    dir: V3,
 }
-unsafe fn slab_hit(a: f64, b: f64, inv: f64, lo: *mut f64, hi: *mut f64) -> bool {
-    let mut x: f64 = a * inv;
-    let mut y: f64 = b * inv;
+fn slab_hit(a: f64, b: f64, inv: f64, lo: &mut f64, hi: &mut f64) -> bool {
+    let mut x = a * inv;
+    let mut y = b * inv;
     if x > y {
-        let t: f64 = x;
-        x = y;
-        y = t;
+        (x, y) = (y, x);
     }
-    if x > (*lo) {
-        (*lo) = x;
+    if x > *lo {
+        *lo = x;
     }
-    if y < (*hi) {
-        (*hi) = y;
+    if y < *hi {
+        *hi = y;
     }
-    return (*hi) >= (*lo);
+    *hi >= *lo
 }
 
-unsafe fn inverse(x: f64) -> f64 {
-    return if fabs(x) < 1e-18f64 {
-        copysign(1e+18f64, x)
+fn inverse(x: f64) -> f64 {
+    if fabs(x) < 1e-18 {
+        1e+18f64.copysign(x)
     } else {
-        (1.0f64 / x)
-    };
-}
-
-unsafe fn hit(j: *mut Job, ray: Ray, range: *mut f64, shadow: bool) -> *mut Facet {
-    let mut stack: [i32; 40] = [0; 40];
-    let mut top: i32 = 1;
-    let dir: V3 = ray.dir;
-    let o: V3 = ray.origin;
-    let inv: V3 = V3 {
-        x: inverse(dir.x),
-        y: inverse(dir.y),
-        z: inverse(dir.z),
-    };
-    let mut best: *mut Facet = null_mut::<Facet>();
-    'cycle1: while top != 0 {
-        let b: *mut Branch = (*j).tree.offset(*(&raw mut stack as *mut i32).offset({
-            let place = &raw mut top;
-            *place -= 1;
-            *place
-        }
-            as isize) as isize);
-        let mut lo: f64 = 5e-05f64;
-        let mut hi: f64 = *range;
-        if !slab_hit(
-            (*b).lo.x - o.x,
-            (*b).hi.x - o.x,
-            inv.x,
-            &raw mut lo,
-            &raw mut hi,
-        ) || !slab_hit(
-            (*b).lo.y - o.y,
-            (*b).hi.y - o.y,
-            inv.y,
-            &raw mut lo,
-            &raw mut hi,
-        ) || !slab_hit(
-            (*b).lo.z - o.z,
-            (*b).hi.z - o.z,
-            inv.z,
-            &raw mut lo,
-            &raw mut hi,
-        ) {
-            {
-                continue 'cycle1;
-            }
-        }
-        if (*b).count == 0 {
-            let back: bool = component(dir, (*b).axis) < 0.0f64;
-            (*(&raw mut stack as *mut i32).offset({
-                let place = &raw mut top;
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = if (back as i32) != 0 {
-                (*b).first
-            } else {
-                (*b).second
-            };
-            (*(&raw mut stack as *mut i32).offset({
-                let place = &raw mut top;
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = if (back as i32) != 0 {
-                (*b).second
-            } else {
-                (*b).first
-            };
-            {
-                continue 'cycle1;
-            }
-        }
-        {
-            let mut k: i32 = 0;
-            'cycle2: while k < (*b).count {
-                {
-                    let t: *mut Facet = (*j).faces.offset(((*b).first + k) as isize);
-                    if (shadow as i32) != 0 && ((*t).color & (GLASS_BIT as u32)) != 0 {
-                        {
-                            k += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let p: V3 = normal3(dir, (*t).ac);
-                    let det: f64 = dot3((*t).ab, p);
-                    if fabs(det) < 1e-11f64 {
-                        {
-                            k += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let r: V3 = diff(o, (*t).p);
-                    let u: f64 = dot3(r, p) / det;
-                    if u < 0.0f64 || u > 1.0f64 {
-                        {
-                            k += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let q: V3 = normal3(r, (*t).ab);
-                    let v0: f64 = dot3(dir, q) / det;
-                    if v0 < 0.0f64 || u + v0 > 1.0f64 {
-                        {
-                            k += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let d: f64 = dot3((*t).ac, q) / det;
-                    if d <= 5e-05f64 || d >= (*range) {
-                        {
-                            k += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    if shadow {
-                        return t;
-                    }
-                    best = t;
-                    (*range) = d;
-                }
-                k += 1;
-            }
-        }
+        1.0 / x
     }
-    return best;
 }
 
-unsafe fn random01(state: *mut u32) -> f64 {
-    let mut x: u32 = *state;
+const MAX_DEPTH: i32 = 36;
+
+/// Triangles in tree order.
+#[derive(Copy, Clone)]
+struct Mesh3<'a> {
+    faces: &'a [Facet],
+    tree: &'a [Branch],
+}
+impl<'a> Mesh3<'a> {
+    /// The nearest face within `range` and its distance. Shadow rays skip glass
+    /// and stop at the first face they meet.
+    fn hit(&self, ray: Ray, mut range: f64, shadow: bool) -> Option<(&'a Facet, f64)> {
+        // Each level leaves at most one sibling waiting.
+        let mut stack = [0; MAX_DEPTH as usize + 4];
+        let mut top = if self.tree.is_empty() { 0 } else { 1 };
+        let dir = ray.dir;
+        let o = ray.origin;
+        let inv = V3 {
+            x: inverse(dir.x),
+            y: inverse(dir.y),
+            z: inverse(dir.z),
+        };
+        let mut best = None;
+        while top != 0 {
+            top -= 1;
+            let b = &self.tree[stack[top] as usize];
+            let mut lo = 5e-05;
+            let mut hi = range;
+            if !slab_hit(b.lo.x - o.x, b.hi.x - o.x, inv.x, &mut lo, &mut hi)
+                || !slab_hit(b.lo.y - o.y, b.hi.y - o.y, inv.y, &mut lo, &mut hi)
+                || !slab_hit(b.lo.z - o.z, b.hi.z - o.z, inv.z, &mut lo, &mut hi)
+            {
+                continue;
+            }
+            if b.count == 0 {
+                let back = component(dir, b.axis) < 0.0;
+                let (far, near) = if back {
+                    (b.first, b.second)
+                } else {
+                    (b.second, b.first)
+                };
+                stack[top] = far;
+                stack[top + 1] = near;
+                top += 2;
+                continue;
+            }
+            let first = b.first as usize;
+            for t in &self.faces[first..first + b.count as usize] {
+                if shadow && (t.color & GLASS_BIT) != 0 {
+                    continue;
+                }
+                let p = normal3(dir, t.ac);
+                let det = dot3(t.ab, p);
+                if fabs(det) < 1e-11 {
+                    continue;
+                }
+                let r = diff(o, t.p);
+                let u = dot3(r, p) / det;
+                if u < 0.0 || u > 1.0 {
+                    continue;
+                }
+                let q = normal3(r, t.ab);
+                let v0 = dot3(dir, q) / det;
+                if v0 < 0.0 || u + v0 > 1.0 {
+                    continue;
+                }
+                let d = dot3(t.ac, q) / det;
+                if d <= 5e-05 || d >= range {
+                    continue;
+                }
+                best = Some((t, d));
+                if shadow {
+                    return best;
+                }
+                range = d;
+            }
+        }
+        best
+    }
+}
+
+fn random01(state: &mut u32) -> f64 {
+    let mut x = *state;
     x ^= x << 13;
     x ^= x >> 17;
     x ^= x << 5;
-    (*state) = x;
-    return (x as f64) * (1.0f64 / 4294967296.0f64);
+    *state = x;
+    (x as f64) * (1.0 / 4294967296.0)
 }
 
-unsafe fn random_direction(state: *mut u32) -> V3 {
-    let a: f64 = random01(state) * 2.0f64 * 3.141592653589793f64;
-    let y: f64 = random01(state) * 2.0f64 - 1.0f64;
-    let r: f64 = sqrt(1.0f64 - y * y);
-    return V3 {
-        x: r * cos(a),
-        y: y,
-        z: r * sin(a),
-    };
+fn random_direction(state: &mut u32) -> V3 {
+    let a = random01(state) * 2.0 * 3.141592653589793;
+    let y = random01(state) * 2.0 - 1.0;
+    let r = (1.0 - y * y).sqrt();
+    V3 {
+        x: r * a.cos(),
+        y,
+        z: r * a.sin(),
+    }
 }
 
-unsafe fn sky(j: *mut Job, ray: V3) -> V3 {
-    let z: f64 = fmax(1e-08f64, dot3((*j).lens.forward, ray));
-    let k: f64 = 0.5f64 / (z * fmax(0.001f64, (*j).lens.scale));
-    let u: f64 =
-        0.5f64 + (k * dot3(ray, (*j).lens.right) * ((*j).height as f64)) / ((*j).width as f64);
-    let v0: f64 = 0.5f64 - k * dot3(ray, (*j).lens.up);
-    let c: V3 = sky_color(&raw mut (*j).sky, ray, u, v0);
-    return times(tint(c, c), (*j).environment);
+fn rgb_vector(c: u32) -> V3 {
+    V3 {
+        x: (((c >> 16) & 255) as f64) / 255.0,
+        y: (((c >> 8) & 255) as f64) / 255.0,
+        z: ((c & 255) as f64) / 255.0,
+    }
 }
 
-unsafe fn rgb_vector(c: u32) -> V3 {
-    return V3 {
-        x: (((c >> 16) & 255u32) as f64) / 255.0f64,
-        y: (((c >> 8) & 255u32) as f64) / 255.0f64,
-        z: ((c & 255u32) as f64) / 255.0f64,
-    };
+mod trace_maps {
+    use crate::{texture_color, texture_height, texture_uv, MaterialBook, MaterialMap, V, V3};
+    use core::ptr::from_ref;
+
+    /// Prepared materials that render workers can share.
+    #[derive(Copy, Clone)]
+    pub struct TraceMaps<'a>(&'a [MaterialMap]);
+    /// One prepared material. Only TraceMaps hands these out.
+    #[derive(Copy, Clone)]
+    pub struct TraceMap<'a>(&'a MaterialMap);
+    // SAFETY: TraceMaps::new requires the images to stay allocated and unchanged
+    // for 'a, so workers only read through the raw pointers in each map.
+    unsafe impl Sync for TraceMaps<'_> {}
+
+    impl<'a> TraceMaps<'a> {
+        /// # Safety
+        /// `book.maps` must hold `book.n` maps. Each map's `pixels` and `relief`
+        /// must be null or hold `width * height` initialized values. All of it
+        /// must stay allocated and unchanged for `'a`.
+        pub unsafe fn new(book: &'a MaterialBook) -> Self {
+            TraceMaps(if book.maps.is_null() || book.n <= 0 {
+                &[]
+            } else {
+                core::slice::from_raw_parts(book.maps, book.n as usize)
+            })
+        }
+
+        /// Faces without a material use a negative index.
+        pub fn get(&self, index: i32) -> Option<TraceMap<'a>> {
+            let maps = self.0;
+            maps.get(usize::try_from(index).ok()?).map(TraceMap)
+        }
+    }
+
+    // SAFETY, for each call below: TraceMaps::new established the image sizes.
+    // The texture functions only read, and they wrap positions into the image.
+    impl<'a> TraceMap<'a> {
+        pub fn values(self) -> &'a MaterialMap {
+            self.0
+        }
+
+        pub fn uv(self, p: V3, normal: V3) -> V {
+            unsafe { texture_uv(from_ref(self.0).cast_mut(), p, normal) }
+        }
+
+        pub fn color(self, uv: V) -> u32 {
+            unsafe { texture_color(from_ref(self.0).cast_mut(), uv) }
+        }
+
+        pub fn height(self, uv: V) -> f64 {
+            unsafe { texture_height(from_ref(self.0).cast_mut(), uv) }
+        }
+    }
 }
 
-unsafe fn raised_normal(m: *mut MaterialMap, n: V3, uv: V) -> V3 {
-    let du: f64 = 1.0f64 / ((*m).width as f64);
-    let dv: f64 = 1.0f64 / ((*m).height as f64);
-    let u: f64 =
-        texture_height(m, add(uv, v(du, 0.0f64))) - texture_height(m, sub(uv, v(du, 0.0f64)));
-    let t: f64 =
-        texture_height(m, add(uv, v(0.0f64, dv))) - texture_height(m, sub(uv, v(0.0f64, dv)));
-    let tx: V3 = if fabs(n.y) > 0.9999f64 {
+fn raised_normal(map: TraceMap, n: V3, uv: V) -> V3 {
+    let m = map.values();
+    let du = 1.0 / (m.width as f64);
+    let dv = 1.0 / (m.height as f64);
+    let u = map.height(add(uv, v(du, 0.0))) - map.height(sub(uv, v(du, 0.0)));
+    let t = map.height(add(uv, v(0.0, dv))) - map.height(sub(uv, v(0.0, dv)));
+    let level = fabs(n.y) > 0.9999;
+    let tx = if level {
         V3 {
-            x: 1.0f64,
-            y: 0.0f64,
-            z: 0.0f64,
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
         }
     } else {
         normalized(V3 {
             x: n.z,
-            y: 0.0f64,
+            y: 0.0,
             z: -n.x,
         })
     };
-    let ty: V3 = if fabs(n.y) > 0.9999f64 {
+    let ty = if level {
         V3 {
-            x: 0.0f64,
-            y: 0.0f64,
-            z: -1i32 as f64,
+            x: 0.0,
+            y: 0.0,
+            z: -1.0,
         }
     } else {
         normal3(n, tx)
     };
-    let gradient: V = rotate(v(-u, t), (*m).angle);
-    return normalized(plus(
+    let gradient = rotate(v(-u, t), m.angle);
+    normalized(plus(
         n,
         times(
             plus(times(tx, gradient.x), times(ty, gradient.y)),
-            (*m).bump * 1.8f64,
+            m.bump * 1.8,
         ),
-    ));
+    ))
 }
 
-unsafe fn radiance(j: *mut Job, mut ray: Ray, seed: *mut u32, surface_id: *mut u32) -> V3 {
-    let mut flux: V3 = V3 {
-        x: 1.0f64,
-        y: 1.0f64,
-        z: 1.0f64,
-    };
-    let mut sum: V3 = zeroed::<V3>();
-    let mut panes: i32 = 0;
-    {
-        let mut bounce: i32 = 0;
-        'cycle1: while bounce <= (*j).bounces {
-            let mut d: f64 = 1000000000000.0f64;
-            let facet: *mut Facet = hit(j, ray, &raw mut d, false);
-            let mut n: V3 = zeroed::<V3>();
-            let mut albedo: V3 = zeroed::<V3>();
-            let map: *mut MaterialMap = (if !facet.is_null() && (*facet).map >= 0 {
-                (*j).book.maps.offset((*facet).map as isize)
-            } else {
-                null_mut::<MaterialMap>()
-            });
-            if facet.is_null() {
-                return plus(sum, tint(flux, sky(j, ray.dir)));
-            }
-            {
-                n = normalized(normal3((*facet).ab, (*facet).ac));
-                let surface: V3 = plus(ray.origin, times(ray.dir, d));
-                let mut rgb: u32 = (*facet).color & 16777215u32;
-                let mut opacity: f64 = if !map.is_null() {
-                    (*map).opacity
+/// A read-only view of a job that every render worker borrows.
+struct Tracer<'a> {
+    set: TraceSettings,
+    sky: SkyShade<'a>,
+    sunlight: V3,
+    intensity: f64,
+    lights: &'a [Lamp],
+    maps: TraceMaps<'a>,
+    mesh: Mesh3<'a>,
+    /// More than one sample reaches each pixel, so rays may vary at random.
+    varied: bool,
+    control: &'a Control,
+}
+
+impl Tracer<'_> {
+    fn sky(&self, ray: V3) -> V3 {
+        let set = &self.set;
+        let z = fmax(1e-08, dot3(set.lens.forward, ray));
+        let k = 0.5 / (z * fmax(0.001, set.lens.scale));
+        let u = 0.5 + (k * dot3(ray, set.lens.right) * (set.height as f64)) / (set.width as f64);
+        let v0 = 0.5 - k * dot3(ray, set.lens.up);
+        let c = self.sky.color(ray, u, v0);
+        times(tint(c, c), set.environment)
+    }
+
+    fn radiance(&self, mut ray: Ray, seed: &mut u32, mut surface_id: Option<&mut u32>) -> V3 {
+        let set = &self.set;
+        let mut flux = WHITE;
+        let mut sum = ZERO;
+        let mut panes = 0;
+        let mut bounce = 0;
+        while bounce <= set.bounces {
+            let Some((facet, d)) = self.mesh.hit(ray, 1000000000000.0, false) else {
+                return plus(sum, tint(flux, self.sky(ray.dir)));
+            };
+            let map = self.maps.get(facet.map);
+            let material = map.map(TraceMap::values);
+            let mut n = normalized(normal3(facet.ab, facet.ac));
+            let surface = plus(ray.origin, times(ray.dir, d));
+            let mut rgb = facet.color & 16777215;
+            let mut opacity = material.map_or(1.0, |m| m.opacity);
+            if let Some(map) = map.filter(|m| !m.values().pixels.is_null()) {
+                let m = map.values();
+                let uv = if m.flame {
+                    card_uv(
+                        surface,
+                        n,
+                        facet.p,
+                        plus(facet.p, facet.ab),
+                        plus(facet.p, facet.ac),
+                    )
                 } else {
-                    1.0f64
+                    map.uv(surface, n)
                 };
-                if !map.is_null() && !(*map).pixels.is_null() {
-                    let uv: V = if ((*map).flame as i32) != 0 {
-                        card_uv(
-                            surface,
-                            n,
-                            (*facet).p,
-                            plus((*facet).p, (*facet).ab),
-                            plus((*facet).p, (*facet).ac),
-                        )
-                    } else {
-                        texture_uv(map, surface, n)
-                    };
-                    let pixel: u32 = texture_color(map, uv);
-                    rgb = pixel & 16777215u32;
-                    opacity *= ((pixel >> 24) as f64) / 255.0f64;
-                    if (*map).bump > 0.0f64 {
-                        n = raised_normal(map, n, uv);
-                    }
+                let pixel = map.color(uv);
+                rgb = pixel & 16777215;
+                opacity *= ((pixel >> 24) as f64) / 255.0;
+                if m.bump > 0.0 {
+                    n = raised_normal(map, n, uv);
                 }
-                if dot3(n, ray.dir) > 0.0f64 {
-                    n = times(n, -1i32 as f64);
-                }
-                let mut pass: f64 = 1.0f64
-                    - opacity
-                        * (1.0f64
-                            - (if !map.is_null() {
-                                (*map).transmission
-                            } else {
-                                0.0f64
-                            }));
-                if (((*facet).color & (GLASS_BIT as u32)) != 0 && pass < 0.01f64) {
-                    pass = 1.0f64;
-                }
-                if ((*j).opaque as i32) != 0 && !map.is_null() && (*map).transmission > 0.0f64 {
-                    pass = 0.0f64;
-                }
-                if pass > 0.0f64
-                    && panes < (*j).transmission
-                    && (pass >= 1.0f64 || random01(seed) < pass)
-                {
-                    panes += 1;
-                    let reflect: f64 = 0.04f64 + 0.9f64 * pow(1.0f64 + dot3(ray.dir, n), 5.0f64);
-                    if (((*j).reflect as i32) != 0
-                        && opacity > 0.01f64
-                        && ((*j).samples > 1 || !(*j).radiance.is_null())
-                        && random01(seed) < reflect)
-                    {
-                        ray.dir = diff(ray.dir, times(n, 2.0f64 * dot3(n, ray.dir)));
-                    } else if opacity > 0.01f64 {
-                        flux = tint(
-                            flux,
-                            plus(
-                                V3 {
-                                    x: 0.8f64,
-                                    y: 0.8f64,
-                                    z: 0.8f64,
-                                },
-                                times(rgb_vector(rgb), 0.2f64),
-                            ),
-                        );
-                    }
-                    ray.origin = plus(surface, times(ray.dir, 0.0003f64));
-                    {
-                        continue 'cycle1;
-                    }
-                }
-                if !map.is_null() && (*map).glow > 0.0f64 {
-                    sum = plus(
-                        sum,
-                        times(tint(flux, rgb_vector((*map).light)), (*map).glow),
-                    );
-                }
-                if !surface_id.is_null() && bounce == 0 {
-                    let normal: u32 = (((round((n.x + 1.0f64) * 31.0f64) as u32)
-                        | ((round((n.y + 1.0f64) * 31.0f64) as u32) << 6))
-                        | ((round((n.z + 1.0f64) * 31.0f64) as u32) << 12));
-                    (*surface_id) = 2u32 + ((rgb * 2654435761u32) ^ normal);
-                }
-                albedo = rgb_vector(rgb);
-                albedo = tint(albedo, albedo);
             }
-            let p: V3 = plus(plus(ray.origin, times(ray.dir, d)), times(n, 0.0003f64));
-            if (((*j).reflect as i32) != 0 && !map.is_null() && (*map).rough < 0.95f64) {
-                let gloss: f64 = clamp(
-                    (1.0f64 - (*map).rough) * (0.055f64 + (*map).metal * 0.945f64),
-                    0.0f64,
-                    1.0f64,
-                );
-                let direction: V3 = diff(ray.dir, times(n, 2.0f64 * dot3(n, ray.dir)));
-                if bounce < (*j).bounces && random01(seed) < gloss {
+            if dot3(n, ray.dir) > 0.0 {
+                n = times(n, -1.0);
+            }
+            let transmission = material.map_or(0.0, |m| m.transmission);
+            let mut pass = 1.0 - opacity * (1.0 - transmission);
+            if (facet.color & GLASS_BIT) != 0 && pass < 0.01 {
+                pass = 1.0;
+            }
+            if set.opaque && transmission > 0.0 {
+                pass = 0.0;
+            }
+            if pass > 0.0 && panes < set.transmission && (pass >= 1.0 || random01(seed) < pass) {
+                panes += 1;
+                let reflect = 0.04 + 0.9 * (1.0 + dot3(ray.dir, n)).powf(5.0);
+                if set.reflect && opacity > 0.01 && self.varied && random01(seed) < reflect {
+                    ray.dir = diff(ray.dir, times(n, 2.0 * dot3(n, ray.dir)));
+                } else if opacity > 0.01 {
                     flux = tint(
                         flux,
                         plus(
-                            times(
-                                V3 {
-                                    x: 1.0f64,
-                                    y: 1.0f64,
-                                    z: 1.0f64,
-                                },
-                                1.0f64 - (*map).metal,
-                            ),
-                            times(albedo, (*map).metal),
+                            V3 {
+                                x: 0.8,
+                                y: 0.8,
+                                z: 0.8,
+                            },
+                            times(rgb_vector(rgb), 0.2),
                         ),
+                    );
+                }
+                ray.origin = plus(surface, times(ray.dir, 0.0003));
+                continue;
+            }
+            if let Some(m) = material.filter(|m| m.glow > 0.0) {
+                sum = plus(sum, times(tint(flux, rgb_vector(m.light)), m.glow));
+            }
+            if bounce == 0 {
+                if let Some(id) = surface_id.as_deref_mut() {
+                    let step = |x: f64| ((x + 1.0) * 31.0).round() as u32;
+                    let normal = step(n.x) | (step(n.y) << 6) | (step(n.z) << 12);
+                    *id = (rgb.wrapping_mul(2654435761) ^ normal).wrapping_add(2);
+                }
+            }
+            let mut albedo = rgb_vector(rgb);
+            albedo = tint(albedo, albedo);
+            let p = plus(surface, times(n, 0.0003));
+            if let Some(m) = material.filter(|m| set.reflect && m.rough < 0.95) {
+                let gloss = clamp((1.0 - m.rough) * (0.055 + m.metal * 0.945), 0.0, 1.0);
+                let direction = diff(ray.dir, times(n, 2.0 * dot3(n, ray.dir)));
+                if bounce < set.bounces && random01(seed) < gloss {
+                    flux = tint(
+                        flux,
+                        plus(times(WHITE, 1.0 - m.metal), times(albedo, m.metal)),
                     );
                     ray = Ray {
                         origin: p,
                         dir: normalized(plus(
                             direction,
-                            times(random_direction(seed), (*map).rough * (*map).rough),
+                            times(random_direction(seed), m.rough * m.rough),
                         )),
                     };
-                    if dot3(ray.dir, n) <= 0.0f64 {
+                    if dot3(ray.dir, n) <= 0.0 {
                         ray.dir = direction;
                     }
                     bounce += 1;
-                    {
-                        continue 'cycle1;
-                    }
+                    continue;
                 }
-                if bounce == (*j).bounces && gloss > 0.01f64 {
-                    let mut environment: V3 = sky(j, direction);
-                    let specular: f64 = pow(
-                        fmax(0.0f64, dot3((*j).sun, direction)),
-                        4.0f64 + 124.0f64 * (1.0f64 - (*map).rough),
-                    );
-                    environment = plus(
-                        environment,
-                        times(
-                            V3 {
-                                x: 1.0f64,
-                                y: 0.93f64,
-                                z: 0.81f64,
-                            },
-                            specular * (*j).day,
-                        ),
-                    );
+                if bounce == set.bounces && gloss > 0.01 {
+                    let specular =
+                        fmax(0.0, dot3(set.sun, direction)).powf(4.0 + 124.0 * (1.0 - m.rough));
+                    let environment =
+                        plus(self.sky(direction), times(SUNLIGHT, specular * set.day));
                     sum = plus(sum, times(tint(flux, environment), gloss));
-                    albedo = times(albedo, 1.0f64 - gloss);
+                    albedo = times(albedo, 1.0 - gloss);
                 }
             }
             flux = tint(flux, albedo);
-            {
-                let mut i: i32 = 0;
-                'cycle2: while i < (*j).lights.count {
-                    {
-                        let l: Lamp = *(&raw mut (*j).lights.lamps as *mut Lamp).offset(i as isize);
-                        let delta: V3 = diff(l.point, p);
-                        let d2: f64 = dot3(delta, delta);
-                        if d2 < 1e-05f64 || d2 >= l.range * l.range {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        let distance: f64 = sqrt(d2);
-                        let dir: V3 = times(delta, 1.0f64 / distance);
-                        let mut facing: f64 = dot3(n, dir);
-                        if facing <= 0.0f64 {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        if l.spot {
-                            let dot: f64 = -dot3(dir, l.dir);
-                            if dot <= l.cosine {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let edge: f64 = clamp(
-                                (dot - l.cosine) / fmax(1e-05f64, l.dropoff * (1.0f64 - l.cosine)),
-                                0.0f64,
-                                1.0f64,
-                            );
-                            facing *= edge * edge * (3.0f64 - 2.0f64 * edge);
-                        }
-                        let mut far_lamp: f64 = distance - 0.001f64;
-                        if (l.shadows as i32) != 0
-                            && ((*j).lamp_shadows as i32) != 0
-                            && !hit(
-                                j,
-                                Ray {
-                                    origin: p,
-                                    dir: dir,
-                                },
-                                &raw mut far_lamp,
-                                true,
-                            )
-                            .is_null()
-                        {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        let a: f64 = d2 / (l.range * l.range);
-                        let t: f64 = 1.0f64 - a * a;
-                        let gain: f64 = (facing * t * t * l.gain) / fmax(9.0f64, d2);
-                        sum = plus(sum, times(tint(flux, l.rgb), gain));
+            for l in self.lights {
+                let delta = diff(l.point, p);
+                let d2 = dot3(delta, delta);
+                if d2 < 1e-05 || d2 >= l.range * l.range {
+                    continue;
+                }
+                let distance = d2.sqrt();
+                let dir = times(delta, 1.0 / distance);
+                let mut facing = dot3(n, dir);
+                if facing <= 0.0 {
+                    continue;
+                }
+                if l.spot {
+                    let dot = -dot3(dir, l.dir);
+                    if dot <= l.cosine {
+                        continue;
                     }
-                    i += 1;
+                    let edge = clamp(
+                        (dot - l.cosine) / fmax(1e-05, l.dropoff * (1.0 - l.cosine)),
+                        0.0,
+                        1.0,
+                    );
+                    facing *= edge * edge * (3.0 - 2.0 * edge);
                 }
-            }
-            let mut sun: V3 = (*j).sun;
-            if (*j).samples > 1 || !(*j).radiance.is_null() {
-                sun = normalized(plus(sun, times(random_direction(seed), 0.00465f64)));
-            }
-            let mut light: f64 = dot3(sun, n);
-            let mut far0: f64 = 1000000000000.0f64;
-            if light > 0.0f64 && sun.y > 0.0f64 && !(*j).only_backdrop {
-                if (*j).shadow > 0.0f64
-                    && !hit(
-                        j,
-                        Ray {
-                            origin: p,
-                            dir: sun,
-                        },
-                        &raw mut far0,
-                        true,
-                    )
-                    .is_null()
+                if l.shadows
+                    && set.lamp_shadows
+                    && self
+                        .mesh
+                        .hit(Ray { origin: p, dir }, distance - 0.001, true)
+                        .is_some()
                 {
-                    light *= 1.0f64 - (*j).shadow;
+                    continue;
                 }
-                let gain: f64 = (light * 1.85f64 * (*j).sky.intensity) / 2.6f64;
-                sum = plus(
-                    sum,
-                    times(
-                        tint(
-                            flux,
-                            tint(
-                                (*j).sky.tint,
-                                V3 {
-                                    x: 1.0f64,
-                                    y: 0.93f64,
-                                    z: 0.81f64,
-                                },
-                            ),
-                        ),
-                        gain,
-                    ),
-                );
+                let a = d2 / (l.range * l.range);
+                let t = 1.0 - a * a;
+                let gain = (facing * t * t * l.gain) / fmax(9.0, d2);
+                sum = plus(sum, times(tint(flux, l.rgb), gain));
             }
-            if {
-                let place = &raw mut bounce;
-                let old = *place;
-                *place += 1;
-                old
-            } == (*j).bounces
-            {
-                let fill: f64 =
-                    (0.06f64 + 0.51f64 * (*j).day) * (0.8f64 + 0.2f64 * n.y) * (*j).lighting;
-                sum = plus(sum, times(flux, fill));
-                break 'cycle1;
+            let mut sun = set.sun;
+            if self.varied {
+                sun = normalized(plus(sun, times(random_direction(seed), 0.00465)));
             }
-            sum = plus(sum, times(flux, 0.065f64 * (*j).lighting));
+            let mut light = dot3(sun, n);
+            if light > 0.0 && sun.y > 0.0 && !set.only_backdrop {
+                let ray = Ray {
+                    origin: p,
+                    dir: sun,
+                };
+                if set.shadow > 0.0 && self.mesh.hit(ray, 1000000000000.0, true).is_some() {
+                    light *= 1.0 - set.shadow;
+                }
+                let gain = (light * 1.85 * self.intensity) / 2.6;
+                sum = plus(sum, times(tint(flux, self.sunlight), gain));
+            }
+            if bounce == set.bounces {
+                let fill = (0.06 + 0.51 * set.day) * (0.8 + 0.2 * n.y) * set.lighting;
+                return plus(sum, times(flux, fill));
+            }
+            bounce += 1;
+            sum = plus(sum, times(flux, 0.065 * set.lighting));
             ray = Ray {
                 origin: p,
                 dir: normalized(plus(n, random_direction(seed))),
             };
         }
+        sum
     }
-    return sum;
+
+    /// Measure a coarse grid. Returns the exposure gain and the sample clamp, or
+    /// nothing when the job is canceled.
+    fn meter(&self) -> Option<(f64, f64)> {
+        let set = &self.set;
+        let mut values = [0.0; 1024];
+        let mut seed = 7879;
+        for (i, value) in values.iter_mut().enumerate() {
+            if self.control.canceled() {
+                return None;
+            }
+            let mut ray = set.primary(
+                ((((i % 32) as f64) + 0.5) * (set.width as f64)) / 32.0,
+                ((((i / 32) as f64) + 0.5) * (set.height as f64)) / 32.0,
+            );
+            if set.near_clip > 0.0 && !set.panorama() {
+                let front = fmax(0.001, dot3(ray.dir, set.lens.forward));
+                ray.origin = plus(ray.origin, times(ray.dir, set.near_clip / front));
+            }
+            *value = luminance(self.radiance(ray, &mut seed, None));
+        }
+        Some(exposure_gain(&mut values))
+    }
+
+    /// Trace rows until the queue is empty or the job is canceled.
+    fn scanlines(&self, rows: &Mutex<RowQueue>, strip: &Strip) {
+        loop {
+            let row = lock(rows).next();
+            let Some(row) = row else {
+                return;
+            };
+            let y = row.index + strip.first_row;
+            if self.control.canceled() || !self.trace_row(y, row) {
+                return;
+            }
+            if y >= strip.output_first && y < strip.output_end {
+                self.control.completed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Returns false when the job is canceled partway.
+    fn trace_row(&self, y: i32, row: PixelRow) -> bool {
+        let set = &self.set;
+        let PixelRow {
+            pixels,
+            mut surfaces,
+            mut radiance,
+            ..
+        } = row;
+        for (x, pixel) in pixels.iter_mut().enumerate() {
+            let mut seed = (y.wrapping_mul(set.width).wrapping_add(x as i32) as u32)
+                .wrapping_add(1)
+                .wrapping_mul(2654435761)
+                .wrapping_add((set.sample as u32).wrapping_mul(2246822519));
+            let mut rgb = ZERO;
+            for s in 0..set.samples {
+                if (s & 15) == 0 && self.control.canceled() {
+                    return false;
+                }
+                let (a, b) = if self.varied {
+                    (random01(&mut seed), random01(&mut seed))
+                } else {
+                    (0.5, 0.5)
+                };
+                let mut ray = set.primary((x as f64) + a, (y as f64) + b);
+                let mut front = fmax(0.001, dot3(ray.dir, set.lens.forward));
+                if set.aperture > 0.0 && self.varied && !set.lens.ortho && !set.panorama() {
+                    let focus = plus(ray.origin, times(ray.dir, set.focus / front));
+                    let angle = random01(&mut seed) * 2.0 * 3.141592653589793;
+                    let r = random01(&mut seed).sqrt() * set.aperture;
+                    ray.origin = plus(
+                        ray.origin,
+                        plus(
+                            times(set.lens.right, r * angle.cos()),
+                            times(set.lens.up, r * angle.sin()),
+                        ),
+                    );
+                    ray.dir = normalized(diff(focus, ray.origin));
+                    front = fmax(0.001, dot3(ray.dir, set.lens.forward));
+                }
+                if set.near_clip > 0.0 && !set.panorama() {
+                    ray.origin = plus(ray.origin, times(ray.dir, set.near_clip / front));
+                }
+                let id = if s == 0 {
+                    surfaces.as_deref_mut().map(|ids| &mut ids[x])
+                } else {
+                    None
+                };
+                let mut c = self.radiance(ray, &mut seed, id);
+                let energy = luminance(c);
+                if set.peak > 0.0 && energy > set.peak {
+                    c = times(c, set.peak / energy);
+                }
+                rgb = plus(rgb, c);
+            }
+            if let Some(total) = radiance.as_deref_mut() {
+                let total = &mut total[x * 3..x * 3 + 3];
+                total[0] += rgb.x as f32;
+                total[1] += rgb.y as f32;
+                total[2] += rgb.z as f32;
+                rgb = times(
+                    V3 {
+                        x: total[0] as f64,
+                        y: total[1] as f64,
+                        z: total[2] as f64,
+                    },
+                    set.exposure / ((set.sample + 1) as f64),
+                );
+            } else {
+                rgb = times(rgb, set.exposure / (set.samples as f64));
+            }
+            *pixel = display_color(set, rgb);
+            if (x & 31) == 31 && self.control.canceled() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
-unsafe fn channel(x: f64, tone: i32) -> i32 {
-    return (255.0f64 * sqrt(film_curve(x, tone)) + 0.5f64) as i32;
-}
-
-unsafe fn display_color(j: *mut Job, mut rgb: V3) -> u32 {
-    if (*j).saturation != 1.0f64 || (*j).hue_sin != 0.0f64 || (*j).hue_cos != 1.0f64 {
-        let val: f64 = dot3(
+fn display_color(set: &TraceSettings, mut rgb: V3) -> u32 {
+    if set.saturation != 1.0 || set.hue_sin != 0.0 || set.hue_cos != 1.0 {
+        let val = dot3(
             rgb,
             V3 {
-                x: 0.299f64,
-                y: 0.587f64,
-                z: 0.114f64,
+                x: 0.299,
+                y: 0.587,
+                z: 0.114,
             },
         );
-        let a: f64 = (rgb.z - val) * 0.565f64;
-        let b: f64 = (rgb.x - val) * 0.713f64;
-        let u: f64 = (*j).saturation * (a * (*j).hue_cos - b * (*j).hue_sin);
-        let v0: f64 = (*j).saturation * (b * (*j).hue_cos + a * (*j).hue_sin);
+        let a = (rgb.z - val) * 0.565;
+        let b = (rgb.x - val) * 0.713;
+        let u = set.saturation * (a * set.hue_cos - b * set.hue_sin);
+        let v0 = set.saturation * (b * set.hue_cos + a * set.hue_sin);
         rgb = V3 {
-            x: val + 1.403f64 * v0,
-            y: val - 0.344f64 * u - 0.714f64 * v0,
-            z: val + 1.77f64 * u,
+            x: val + 1.403 * v0,
+            y: val - 0.344 * u - 0.714 * v0,
+            z: val + 1.77 * u,
         };
     }
-    rgb = times(rgb, (*j).brightness);
-    return ((((channel(rgb.x, (*j).tone) << 16) | (channel(rgb.y, (*j).tone) << 8))
-        | channel(rgb.z, (*j).tone)) as u32);
+    rgb = times(rgb, set.brightness);
+    let channel = |x| (255.0 * film_response(x, set.tone).sqrt() + 0.5) as i32;
+    ((channel(rgb.x) << 16) | (channel(rgb.y) << 8) | channel(rgb.z)) as u32
 }
 
-unsafe fn primary(j: *mut Job, x: f64, y: f64) -> Ray {
-    let l: Lens = (*j).lens;
-    if (*j).command == PANORAMA_FILE {
-        let a: f64 = ((2.0f64 * x) / ((*j).width as f64) - 1.0f64) * 3.141592653589793f64;
-        let p: f64 = (0.5f64 - y / ((*j).height as f64)) * 3.141592653589793f64;
-        let mut d: V3 = plus(
-            times(l.forward, cos(a) * cos(p)),
-            times(l.right, sin(a) * cos(p)),
+fn primary(l: &Lens, width: i32, height: i32, panorama: bool, x: f64, y: f64) -> Ray {
+    let width = width as f64;
+    let height = height as f64;
+    if panorama {
+        let a = ((2.0 * x) / width - 1.0) * 3.141592653589793;
+        let p = (0.5 - y / height) * 3.141592653589793;
+        let mut dir = plus(
+            times(l.forward, a.cos() * p.cos()),
+            times(l.right, a.sin() * p.cos()),
         );
-        d.y = sin(p);
-        return Ray {
-            origin: l.eye,
-            dir: d,
-        };
+        dir.y = p.sin();
+        return Ray { origin: l.eye, dir };
     }
-    let offset: V3 = plus(
-        times(
-            l.right,
-            ((2.0f64 * x - ((*j).width as f64)) * l.scale) / ((*j).height as f64),
-        ),
-        times(
-            l.up,
-            ((((*j).height as f64) - 2.0f64 * y) * l.scale) / ((*j).height as f64),
-        ),
+    let offset = plus(
+        times(l.right, ((2.0 * x - width) * l.scale) / height),
+        times(l.up, ((height - 2.0 * y) * l.scale) / height),
     );
     if l.ortho {
-        return Ray {
+        Ray {
             origin: plus(l.eye, offset),
             dir: l.forward,
-        };
+        }
+    } else {
+        Ray {
+            origin: l.eye,
+            dir: normalized(plus(l.forward, offset)),
+        }
     }
-    return Ray {
-        origin: l.eye,
-        dir: normalized(plus(l.forward, offset)),
-    };
-}
-
-unsafe extern "C" fn compare_lum(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
 }
 
 // Take the geometric mean below the brightest two percent. The light
 // meter and the sample clamp use the same scene brightness.
 
-#[no_mangle]
-pub unsafe extern "C" fn trace_exposure(values: *mut f64, count0: i32, limit: *mut f64) -> f64 {
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            if (fpclassify(2, 1, -1i32, -2i32, 0, *values.offset(i as isize) as f64) <= 0) {
-                (*values.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = fmax(*values.offset(i as isize), 1e-05f64);
-            }
-            i += 1;
+/// Returns the exposure gain and the sample clamp. Reorders `values`.
+fn exposure_gain(values: &mut [f64]) -> (f64, f64) {
+    let mut n = 0;
+    for i in 0..values.len() {
+        if values[i].is_finite() {
+            values[n] = fmax(values[i], 1e-05);
+            n += 1;
         }
     }
     if n == 0 {
-        (*limit) = 8.0f64;
-        return 1.0f64;
+        return (1.0, 8.0);
     }
-    qsort(
-        values as *mut c_void,
-        n as usize,
-        size_of::<f64>(),
-        compare_lum as *mut c_void,
-    );
-    n = fmax(1.0f64, floor((n as f64) * 0.98f64)) as i32;
-    let mut sum: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            sum += log(*values.offset(i as isize));
-            i += 1;
-        }
+    let values = &mut values[..n];
+    values.sort_unstable_by(f64::total_cmp);
+    let n = fmax(1.0, ((n as f64) * 0.98).floor()) as usize;
+    let mut sum = 0.0;
+    for x in &values[..n] {
+        sum += x.ln();
     }
-    let avg: f64 = exp(sum / (n as f64));
-    (*limit) = clamp(avg * 12.0f64, 0.6f64, 16.0f64);
-    return clamp(
-        (0.2f64
-            * (if avg < 0.02f64 {
-                pow(avg / 0.02f64, 0.25f64)
-            } else {
-                1.0f64
-            }))
-            / avg,
-        0.05f64,
-        24.0f64,
-    );
+    let avg = (sum / (n as f64)).exp();
+    let dim = if avg < 0.02 {
+        (avg / 0.02).powf(0.25)
+    } else {
+        1.0
+    };
+    (
+        clamp((0.2 * dim) / avg, 0.05, 24.0),
+        clamp(avg * 12.0, 0.6, 16.0),
+    )
 }
 
-unsafe fn luminance(v0: V3) -> f64 {
-    return dot3(
+/// # Safety
+/// `values` must hold `count0` initialized numbers that nothing else is using,
+/// and `limit` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn trace_exposure(values: *mut f64, count0: i32, limit: *mut f64) -> f64 {
+    let values = if count0 > 0 && !values.is_null() {
+        core::slice::from_raw_parts_mut(values, count0 as usize)
+    } else {
+        &mut []
+    };
+    let (gain, peak) = exposure_gain(values);
+    *limit = peak;
+    gain
+}
+
+fn luminance(v0: V3) -> f64 {
+    dot3(
         v0,
         V3 {
-            x: 0.2126f64,
-            y: 0.7152f64,
-            z: 0.0722f64,
+            x: 0.2126,
+            y: 0.7152,
+            z: 0.0722,
         },
-    );
+    )
 }
 
-unsafe fn meter_scene(j: *mut Job) {
-    let mut values: [f64; 1024] = [0.0; 1024];
-    let mut seed: u32 = 7879u32;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[f64; 1024]>() / size_of::<f64>()) as i32)) {
-            {
-                if load_shared(&raw mut (*j).cancel) != 0 {
-                    return;
-                }
-                let mut ray: Ray = primary(
-                    j,
-                    ((((i % 32) as f64) + 0.5f64) * ((*j).width as f64)) / 32.0f64,
-                    ((((i / 32) as f64) + 0.5f64) * ((*j).height as f64)) / 32.0f64,
-                );
-                if (*j).near_clip > 0.0f64 && (*j).command != PANORAMA_FILE {
-                    ray.origin = plus(
-                        ray.origin,
-                        times(
-                            ray.dir,
-                            (*j).near_clip / fmax(0.001f64, dot3(ray.dir, (*j).lens.forward)),
-                        ),
-                    );
-                }
-                (*(&raw mut values as *mut f64).offset(i as isize)) =
-                    luminance(radiance(j, ray, &raw mut seed, null_mut::<u32>()));
-            }
-            i += 1;
-        }
-    }
-    let gain: f64 = trace_exposure(
-        &raw mut values as *mut f64,
-        ((size_of::<[f64; 1024]>() / size_of::<f64>()) as i32),
-        &raw mut (*j).peak,
-    );
-    if flag((*j).render, c"autoExposure".as_ptr().cast_mut()) {
-        (*j).exposure *= gain;
+/// # Safety
+/// The scene must be collected, so that the job's material images are final.
+unsafe fn meter_scene(job: &mut Job) {
+    let varied = job.data.set.samples > 1 || job.frame.radiance.is_some();
+    // SAFETY: the job owns the sky and materials, and is borrowed until this ends.
+    let Some((gain, peak)) = job.data.tracer(varied, &job.control).meter() else {
+        return;
+    };
+    job.data.set.peak = peak;
+    if flag(job.render, c"autoExposure".as_ptr().cast_mut()) {
+        job.data.set.exposure *= gain;
     }
 }
 
-unsafe extern "C" fn scanlines(data: *mut c_void) -> u32 {
-    let j: *mut Job = data as *mut Job;
-    'cycle1: loop {
-        let row: i32 = _InterlockedIncrement(&raw mut (*j).next) - 1;
-        if row >= (*j).rows || load_shared(&raw mut (*j).cancel) != 0 {
-            break 'cycle1;
+/// One image row with its optional side buffers.
+struct PixelRow<'a> {
+    index: i32,
+    pixels: &'a mut [u32],
+    surfaces: Option<&'a mut [u32]>,
+    radiance: Option<&'a mut [f32]>,
+}
+/// Gives out each row once. A worker owns the rows it takes, so no two workers
+/// can write the same pixel.
+struct RowQueue<'a> {
+    next: i32,
+    pixels: ChunksExactMut<'a, u32>,
+    surfaces: Option<ChunksExactMut<'a, u32>>,
+    radiance: Option<ChunksExactMut<'a, f32>>,
+}
+impl<'a> RowQueue<'a> {
+    /// Clears the surface numbers, which the denoiser reads after the pass.
+    fn new(frame: &'a mut FrameBuffers, width: i32) -> Self {
+        let width = width as usize;
+        let size = width * frame.rows as usize;
+        RowQueue {
+            next: 0,
+            pixels: frame.pixels[..size].chunks_exact_mut(width),
+            surfaces: frame.surfaces.as_mut().map(|ids| {
+                let ids = &mut ids[..size];
+                ids.fill(0);
+                ids.chunks_exact_mut(width)
+            }),
+            radiance: frame
+                .radiance
+                .as_mut()
+                .map(|total| total[..size * 3].chunks_exact_mut(width * 3)),
         }
-        let y: i32 = row + (*j).first_row;
-        {
-            let mut x: i32 = 0;
-            while x < (*j).width {
-                {
-                    let index: i32 = row * (*j).width + x;
-                    let mut seed: u32 = (((y * (*j).width + x) as u32) + 1u32) * 2654435761u32
-                        + ((*j).sample as u32) * 2246822519u32;
-                    let mut rgb: V3 = zeroed::<V3>();
-                    {
-                        let mut s: i32 = 0;
-                        while s < (*j).samples {
-                            {
-                                if (s & 15) == 0 && load_shared(&raw mut (*j).cancel) != 0 {
-                                    return 0u32;
-                                }
-                                let vary: bool = ((*j).samples > 1
-                                    || (*j).radiance != (null_mut::<c_void>() as *mut f32));
-                                let a: f64 = if (vary as i32) != 0 {
-                                    random01(&raw mut seed)
-                                } else {
-                                    0.5f64
-                                };
-                                let b: f64 = if (vary as i32) != 0 {
-                                    random01(&raw mut seed)
-                                } else {
-                                    0.5f64
-                                };
-                                let mut ray: Ray = primary(j, (x as f64) + a, (y as f64) + b);
-                                let mut front: f64 =
-                                    fmax(0.001f64, dot3(ray.dir, (*j).lens.forward));
-                                if (*j).aperture > 0.0f64
-                                    && (vary as i32) != 0
-                                    && !(*j).lens.ortho
-                                    && (*j).command != PANORAMA_FILE
-                                {
-                                    let focus: V3 =
-                                        plus(ray.origin, times(ray.dir, (*j).focus / front));
-                                    let angle: f64 =
-                                        random01(&raw mut seed) * 2.0f64 * 3.141592653589793f64;
-                                    let r: f64 = sqrt(random01(&raw mut seed)) * (*j).aperture;
-                                    ray.origin = plus(
-                                        ray.origin,
-                                        plus(
-                                            times((*j).lens.right, r * cos(angle)),
-                                            times((*j).lens.up, r * sin(angle)),
-                                        ),
-                                    );
-                                    ray.dir = normalized(diff(focus, ray.origin));
-                                    front = fmax(0.001f64, dot3(ray.dir, (*j).lens.forward));
-                                }
-                                if (*j).near_clip > 0.0f64 && (*j).command != PANORAMA_FILE {
-                                    ray.origin =
-                                        plus(ray.origin, times(ray.dir, (*j).near_clip / front));
-                                }
-                                let mut c: V3 = radiance(
-                                    j,
-                                    ray,
-                                    &raw mut seed,
-                                    (if !(*j).surfaces.is_null() && s == 0 {
-                                        (*j).surfaces.offset(index as isize)
-                                    } else {
-                                        null_mut::<u32>()
-                                    }),
-                                );
-                                let energy: f64 = luminance(c);
-                                if (*j).peak > 0.0f64 && energy > (*j).peak {
-                                    c = times(c, (*j).peak / energy);
-                                }
-                                rgb = plus(rgb, c);
-                            }
-                            s += 1;
-                        }
-                    }
-                    if !(*j).radiance.is_null() {
-                        let acc: *mut f32 =
-                            (*j).radiance.offset(((index as usize) * 3usize) as isize);
-                        *acc.offset(0isize) += rgb.x as f32;
-                        *acc.offset(1isize) += rgb.y as f32;
-                        *acc.offset(2isize) += rgb.z as f32;
-                        rgb = times(
-                            V3 {
-                                x: *acc.offset(0isize) as f64,
-                                y: *acc.offset(1isize) as f64,
-                                z: *acc.offset(2isize) as f64,
-                            },
-                            (*j).exposure / (((*j).sample + 1) as f64),
-                        );
-                    } else {
-                        rgb = times(rgb, (*j).exposure / ((*j).samples as f64));
-                    }
-                    (*(*j).pixels.offset(index as isize)) = display_color(j, rgb);
-                    if (x & 31) == 31 && load_shared(&raw mut (*j).cancel) != 0 {
-                        return 0u32;
-                    }
-                }
-                x += 1;
+    }
+}
+impl<'a> Iterator for RowQueue<'a> {
+    type Item = PixelRow<'a>;
+    fn next(&mut self) -> Option<PixelRow<'a>> {
+        let pixels = self.pixels.next()?;
+        let index = self.next;
+        self.next += 1;
+        Some(PixelRow {
+            index,
+            pixels,
+            surfaces: self.surfaces.as_mut().and_then(Iterator::next),
+            radiance: self.radiance.as_mut().and_then(Iterator::next),
+        })
+    }
+}
+
+/// Where the traced rows lie in the image, and which of them count as progress.
+struct Strip {
+    first_row: i32,
+    output_first: i32,
+    output_end: i32,
+}
+
+/// # Safety
+/// The scene must be collected, so that the job's material images are final.
+unsafe fn render_frame(job: &mut Job) {
+    let varied = job.data.set.samples > 1 || job.frame.radiance.is_some();
+    // SAFETY: the job owns the sky and materials. It stays borrowed until the
+    // scope below has joined every worker.
+    let tracer = job.data.tracer(varied, &job.control);
+    let strip = Strip {
+        first_row: job.frame.first_row,
+        output_first: job.frame.output_first,
+        output_end: job.frame.output_end,
+    };
+    let rows = Mutex::new(RowQueue::new(&mut job.frame, tracer.set.width));
+    let work = || tracer.scanlines(&rows, &strip);
+    let helpers = active_processors().saturating_sub(1).min(15);
+    thread::scope(|scope| {
+        for _ in 0..helpers {
+            if thread::Builder::new().spawn_scoped(scope, &work).is_err() {
+                break;
             }
         }
-        if y >= (*j).output_first && y < (*j).output_end {
-            _InterlockedIncrement(&raw mut (*j).completed);
-        }
-    }
-    return 0u32;
-}
-
-unsafe fn render_frame(j: *mut Job) {
-    let mut pool: [*mut c_void; 15] = [null_mut::<c_void>(); 15];
-    let mut n: u32 = 0u32;
-    let processors: u32 = GetActiveProcessorCount(65535u16);
-    (*j).next = 0;
-    if !(*j).surfaces.is_null() {
-        memset(
-            (*j).surfaces as *mut c_void,
-            0,
-            (((*j).width as usize) * ((*j).rows as usize) * size_of::<u32>()),
-        );
-    }
-    'cycle1: while (n + 1u32 < processors
-        && n < (((size_of::<[*mut c_void; 15]>() / size_of::<*mut c_void>()) as i32) as u32))
-    {
-        (*(&raw mut pool as *mut *mut c_void).offset(n as isize)) = (_beginthreadex(
-            null_mut::<c_void>(),
-            0u32,
-            scanlines as *mut c_void,
-            j as *mut c_void,
-            0u32,
-            null_mut::<u32>(),
-        ) as *mut c_void);
-        if (*(&raw mut pool as *mut *mut c_void).offset(n as isize)).is_null() {
-            break 'cycle1;
-        }
-        n += 1;
-    }
-    scanlines(j as *mut c_void);
-    if n != 0 {
-        WaitForMultipleObjects(n, &raw mut pool as *mut *mut c_void, 1, 4294967295u32);
-    }
-    {
-        let mut i: u32 = 0u32;
-        while i < n {
-            CloseHandle(*(&raw mut pool as *mut *mut c_void).offset(i as isize));
-            i += 1;
-        }
-    }
+        work();
+    });
 }
 
 /* Smooth low-sample indirect light across coplanar surfaces. The material,
 normal and local color difference keep silhouettes and shadow edges sharp. */
 
-unsafe fn denoise(j: *mut Job) {
-    if (*j).surfaces.is_null() || load_shared(&raw mut (*j).cancel) != 0 {
-        return;
-    }
-    let w: i32 = (*j).width;
-    let h: i32 = (*j).rows;
-    if (*j).filtered.is_null() {
-        (*j).filtered = (resize(
-            null_mut::<c_void>(),
-            ((w as usize) * ((*j).capacity_rows as usize) * size_of::<u32>()),
-        ) as *mut u32);
-    }
-    let out: *mut u32 = (*j).filtered;
-    {
-        let mut y: i32 = 0;
-        while y < h && load_shared(&raw mut (*j).cancel) == 0 {
-            {
-                {
-                    let mut x: i32 = 0;
-                    'cycle2: while x < w {
-                        {
-                            let i: i32 = y * w + x;
-                            let key: u32 = *(*j).surfaces.offset(i as isize);
-                            let p: u32 = *(*j).pixels.offset(i as isize);
-                            if key == 0 {
-                                (*out.offset(i as isize)) = p;
-                                {
-                                    x += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let r: i32 = ((p >> 16) & 255u32) as i32;
-                            let g: i32 = ((p >> 8) & 255u32) as i32;
-                            let b: i32 = (p & 255u32) as i32;
-                            let mut red: i32 = 0;
-                            let mut green: i32 = 0;
-                            let mut blue: i32 = 0;
-                            let mut total: i32 = 0;
-                            {
-                                let mut dy: i32 = -2i32;
-                                'cycle3: while dy <= 2 {
-                                    {
-                                        if y + dy < 0 || y + dy >= h {
-                                            {
-                                                dy += 1;
-                                                continue 'cycle3;
-                                            }
-                                        }
-                                        {
-                                            let mut dx: i32 = -2i32;
-                                            'cycle4: while dx <= 2 {
-                                                {
-                                                    let mut col: i32 = x + dx;
-                                                    if (*j).command == PANORAMA_FILE {
-                                                        col = (col + w) % w;
-                                                    } else if col < 0 || col >= w {
-                                                        {
-                                                            dx += 1;
-                                                            continue 'cycle4;
-                                                        }
-                                                    }
-                                                    let q: i32 = (y + dy) * w + col;
-                                                    if (*(*j).surfaces.offset(q as isize)) != key {
-                                                        {
-                                                            dx += 1;
-                                                            continue 'cycle4;
-                                                        }
-                                                    }
-                                                    let other: u32 =
-                                                        *(*j).pixels.offset(q as isize);
-                                                    let a: i32 = ((other >> 16) & 255u32) as i32;
-                                                    let c: i32 = ((other >> 8) & 255u32) as i32;
-                                                    let d: i32 = (other & 255u32) as i32;
-                                                    let delta: i32 =
-                                                        abs(a - r) + abs(c - g) + abs(d - b);
-                                                    if delta > 140 {
-                                                        {
-                                                            dx += 1;
-                                                            continue 'cycle4;
-                                                        }
-                                                    }
-                                                    let weight: i32 = (4 - abs(dx))
-                                                        * (4 - abs(dy))
-                                                        * (141 - delta);
-                                                    red += weight * a;
-                                                    green += weight * c;
-                                                    blue += weight * d;
-                                                    total += weight;
-                                                }
-                                                dx += 1;
-                                            }
-                                        }
-                                    }
-                                    dy += 1;
-                                }
-                            }
-                            (*out.offset(i as isize)) = (((((red / total) << 16)
-                                | ((green / total) << 8))
-                                | (blue / total))
-                                as u32);
-                        }
-                        x += 1;
+/// `keys` number the surface behind each pixel. Panoramas wrap sideways.
+fn smooth_surfaces(
+    width: usize,
+    wrap: bool,
+    pixels: &[u32],
+    keys: &[u32],
+    out: &mut [u32],
+    control: &Control,
+) {
+    let split = |p: u32| {
+        [
+            ((p >> 16) & 255) as i32,
+            ((p >> 8) & 255) as i32,
+            (p & 255) as i32,
+        ]
+    };
+    let w = width as i32;
+    let rows = out.len() / width;
+    for (y, out) in out.chunks_exact_mut(width).enumerate() {
+        if control.canceled() {
+            return;
+        }
+        for (x, out) in out.iter_mut().enumerate() {
+            let i = y * width + x;
+            let key = keys[i];
+            let p = pixels[i];
+            if key == 0 {
+                *out = p;
+                continue;
+            }
+            let [r, g, b] = split(p);
+            let mut sum = [0; 3];
+            let mut total = 0;
+            for row in y.saturating_sub(2)..(y + 3).min(rows) {
+                let dy = row.abs_diff(y) as i32;
+                for dx in -2..=2i32 {
+                    let mut col = x as i32 + dx;
+                    if wrap {
+                        col = (col + w) % w;
+                    } else if col < 0 || col >= w {
+                        continue;
                     }
+                    let q = row * width + col as usize;
+                    if keys[q] != key {
+                        continue;
+                    }
+                    let [a, c, d] = split(pixels[q]);
+                    let delta = (a - r).abs() + (c - g).abs() + (d - b).abs();
+                    if delta > 140 {
+                        continue;
+                    }
+                    let weight = (4 - dx.abs()) * (4 - dy) * (141 - delta);
+                    sum[0] += weight * a;
+                    sum[1] += weight * c;
+                    sum[2] += weight * d;
+                    total += weight;
                 }
             }
-            y += 1;
+            // The pixel itself always counts, so the total is never zero.
+            *out = (((sum[0] / total) << 16) | ((sum[1] / total) << 8) | (sum[2] / total)) as u32;
         }
     }
-    (*j).filtered = (*j).pixels;
-    (*j).pixels = out;
+}
+
+fn denoise(job: &mut Job) {
+    let set = &job.data.set;
+    let frame = &mut job.frame;
+    let Some(keys) = &frame.surfaces else {
+        return;
+    };
+    if job.control.canceled() {
+        return;
+    }
+    let width = set.width as usize;
+    let size = width * frame.rows as usize;
+    if frame.filtered.is_empty() {
+        frame.filtered = vec![0; width * frame.capacity_rows as usize];
+    }
+    smooth_surfaces(
+        width,
+        set.panorama(),
+        &frame.pixels[..size],
+        &keys[..size],
+        &mut frame.filtered[..size],
+        &job.control,
+    );
+    core::mem::swap(&mut frame.pixels, &mut frame.filtered);
 }
 
 // Two rows on each side let the denoiser use the same neighborhood at a
 // strip boundary. Ray directions and noise seeds stay in image coordinates.
 
+/// # Safety
+/// `source` must be the Job that draw_sequence gave to save_image_rows. The
+/// result holds `lines` rows and stays valid until the next call.
 unsafe extern "C" fn trace_rows(source: *mut c_void, y: i32, lines: i32) -> *mut u8 {
-    let j: *mut Job = source as *mut Job;
-    if load_shared(&raw mut (*j).cancel) != 0 {
-        return null_mut::<u8>();
+    let job = &mut *source.cast::<Job>();
+    if job.control.canceled() {
+        return null_mut();
     }
-    let pad: i32 = if !(*j).surfaces.is_null() { 2 } else { 0 };
-    (*j).output_first = y;
-    (*j).output_end = y + lines;
-    (*j).first_row = if y > pad { (y - pad) } else { 0 };
-    let end: i32 = y + lines + pad;
-    (*j).rows = (if end > (*j).height { (*j).height } else { end }) - (*j).first_row;
-    if (*j).rows > (*j).capacity_rows {
-        return null_mut::<u8>();
+    let height = job.data.set.height;
+    let width = job.data.set.width as usize;
+    let frame = &mut job.frame;
+    let pad = if frame.surfaces.is_some() { 2 } else { 0 };
+    frame.output_first = y;
+    frame.output_end = y + lines;
+    frame.first_row = if y > pad { y - pad } else { 0 };
+    let end = y + lines + pad;
+    frame.rows = (if end > height { height } else { end }) - frame.first_row;
+    if frame.rows > frame.capacity_rows {
+        return null_mut();
     }
-    render_frame(j);
-    denoise(j);
-    return (if load_shared(&raw mut (*j).cancel) != 0 {
-        null_mut::<u8>()
-    } else {
-        ((*j)
-            .pixels
-            .offset((((y - (*j).first_row) as usize) * ((*j).width as usize)) as isize)
-            as *mut u8)
-    });
+    let skipped = (y - frame.first_row) as usize * width;
+    render_frame(job);
+    denoise(job);
+    if job.control.canceled() {
+        return null_mut();
+    }
+    job.frame.pixels[skipped..].as_mut_ptr().cast()
 }
 
 /* Interpolate by distance along a centripetal Catmull-Rom curve. */
 
-unsafe fn aim(j: *mut Job, pos: V3, target: V3, fov: f64, ortho: bool) {
-    let mut forward: V3 = diff(target, pos);
-    if (*j).command == PANORAMA_FILE {
-        forward.y = 0.0f64;
+fn aim(panorama: bool, pos: V3, target: V3, fov: f64, ortho: bool) -> Lens {
+    let mut forward = diff(target, pos);
+    if panorama {
+        forward.y = 0.0;
     }
     forward = normalized(forward);
-    if dot3(forward, forward) < 0.5f64 {
+    if dot3(forward, forward) < 0.5 {
         forward = V3 {
-            x: 0.0f64,
-            y: 0.0f64,
-            z: -1i32 as f64,
+            x: 0.0,
+            y: 0.0,
+            z: -1.0,
         };
     }
-    let mut right: V3 = normalized(normal3(
+    let mut right = normalized(normal3(
         forward,
         V3 {
-            x: 0.0f64,
-            y: 1.0f64,
-            z: 0.0f64,
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
         },
     ));
-    if dot3(right, right) < 0.5f64 {
+    if dot3(right, right) < 0.5 {
         right = V3 {
-            x: 1.0f64,
-            y: 0.0f64,
-            z: 0.0f64,
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
         };
     }
-    (*j).lens = Lens {
+    Lens {
         eye: pos,
-        forward: forward,
-        right: right,
+        forward,
+        right,
         up: normal3(right, forward),
-        scale: if (ortho as i32) != 0 {
-            (fov / 2.0f64)
+        scale: if ortho {
+            fov / 2.0
         } else {
-            tan((clamp(fov, 10.0f64, 130.0f64) * (3.141592653589793f64 / 180.0f64)) / 2.0f64)
+            ((clamp(fov, 10.0, 130.0) * (3.141592653589793 / 180.0)) / 2.0).tan()
         },
-        ortho: ortho,
-    };
+        ortho,
+    }
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct PointerRay {
-    pub ray: Ray,
-    pub distance: f64,
-    pub clip: f64,
-    pub surface: u32,
-    pub normal: V3,
-    pub member: *mut Timber,
-    pub nearest: Timber,
-    pub wood: bool,
-    pub far_clip: f64,
+    ray: Ray,
+    distance: f64,
+    clip: f64,
+    surface: u32,
+    normal: V3,
+    member: *mut Timber,
+    nearest: Timber,
+    wood: bool,
+    far_clip: f64,
 }
+
+/// Distance along the ray to a triangle, and the triangle's edge vectors.
+fn pointer_hit(ray: Ray, a: V3, b: V3, c: V3) -> Option<(f64, V3, V3)> {
+    let ab = diff(b, a);
+    let ac = diff(c, a);
+    let p = normal3(ray.dir, ac);
+    let det = dot3(ab, p);
+    if fabs(det) < 1e-12 {
+        return None;
+    }
+    let r = diff(ray.origin, a);
+    let q = normal3(r, ab);
+    let u = dot3(r, p) / det;
+    let v0 = dot3(ray.dir, q) / det;
+    if u < 0.0 || v0 < 0.0 || u + v0 > 1.0 {
+        return None;
+    }
+    Some((dot3(ac, q) / det, ab, ac))
+}
+
+/// # Safety
+/// `data` must be the PointerRay given to build_view, with nothing else using it
+/// during the call. Its `member` must be null or the timber being drawn.
 unsafe extern "C" fn closest_model(data: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    let mouse: *mut PointerRay = data as *mut PointerRay;
-    if (rgb & 134217728u32) != 0
-        || (((*mouse).surface & 268435456u32) != 0 && (rgb & 268435456u32) == 0)
-    {
+    let mouse = &mut *data.cast::<PointerRay>();
+    if (rgb & 134217728) != 0 || ((mouse.surface & 268435456) != 0 && (rgb & 268435456) == 0) {
         return;
     }
-    let ab: V3 = diff(b, a);
-    let ac: V3 = diff(c, a);
-    let p: V3 = normal3((*mouse).ray.dir, ac);
-    let det: f64 = dot3(ab, p);
-    if fabs(det) < 1e-12f64 {
+    let Some((d, ab, ac)) = pointer_hit(mouse.ray, a, b, c) else {
         return;
-    }
-    let r: V3 = diff((*mouse).ray.origin, a);
-    let q: V3 = normal3(r, ab);
-    let u: f64 = dot3(r, p) / det;
-    let v0: f64 = dot3((*mouse).ray.dir, q) / det;
-    if u < 0.0f64 || v0 < 0.0f64 || u + v0 > 1.0f64 {
-        return;
-    }
-    let d: f64 = dot3(ac, q) / det;
-    let bound: f64 = if (rgb & 268435456u32) != 0 && ((*mouse).surface & 268435456u32) == 0 {
-        (*mouse).far_clip
-    } else {
-        (*mouse).distance
     };
-    if d > (*mouse).clip && d < bound {
-        (*mouse).distance = d;
-        (*mouse).surface = rgb;
-        (*mouse).wood = ((*mouse).member != (null_mut::<c_void>() as *mut Timber));
-        if !(*mouse).member.is_null() {
-            (*mouse).nearest = *(*mouse).member;
+    let bound = if (rgb & 268435456) != 0 && (mouse.surface & 268435456) == 0 {
+        mouse.far_clip
+    } else {
+        mouse.distance
+    };
+    if d > mouse.clip && d < bound {
+        mouse.distance = d;
+        mouse.surface = rgb;
+        mouse.wood = !mouse.member.is_null();
+        if mouse.wood {
+            mouse.nearest = *mouse.member;
         }
-        let normal: V3 = normalized(normal3(ab, ac));
-        (*mouse).normal = if dot3((*mouse).ray.dir, normal) > 0.0f64 {
-            times(normal, -1i32 as f64)
+        let normal = normalized(normal3(ab, ac));
+        mouse.normal = if dot3(mouse.ray.dir, normal) > 0.0 {
+            times(normal, -1.0)
         } else {
             normal
         };
@@ -1475,13 +1538,13 @@ pub unsafe extern "C" fn walk_surface(start: V3, direction: V3, hit: *mut V3) ->
     let mut scene: Scene = Scene {
         lib: app.lib,
         plan: plan(),
-        triangle: closest_model as *mut c_void,
+        triangle: Triangle::new(closest_model),
         user: &raw mut pick0 as *mut c_void,
         framing: false,
         ceilings: true,
         only_level: null_mut::<i8>(),
         omit_roofs: false,
-        glass: closest_model as *mut c_void,
+        glass: Triangle::new(closest_model),
         book: &raw mut book,
         ..zeroed()
     };
@@ -1518,13 +1581,8 @@ pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V
     }
     let cam: *mut Json = node(OBJECT);
     capture_camera(cam);
-    let mut job: Job = Job {
-        width: app.width,
-        height: app.height,
-        ..zeroed()
-    };
-    aim(
-        &raw mut job,
+    let lens = aim(
+        false,
         vector3(get(cam, c"position".as_ptr().cast_mut())),
         vector3(get(cam, c"target".as_ptr().cast_mut())),
         num(cam, c"fov".as_ptr().cast_mut()),
@@ -1534,7 +1592,14 @@ pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V
             c"orthographic".as_ptr().cast_mut(),
         ),
     );
-    let r: Ray = primary(&raw mut job, pixel.x + 0.5f64, pixel.y + 0.5f64);
+    let r = primary(
+        &lens,
+        app.width,
+        app.height,
+        false,
+        pixel.x + 0.5,
+        pixel.y + 0.5,
+    );
     (*position) = r.origin;
     (*direction) = r.dir;
     drop(cam);
@@ -1554,11 +1619,6 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
     let options: *mut Json = render_options(plan(), app.lens);
     display_slices(options, camera);
     drop(options);
-    let mut job: Job = Job {
-        width: app.width,
-        height: app.height,
-        ..zeroed()
-    };
     let ortho: bool = is(
         camera,
         c"kind".as_ptr().cast_mut(),
@@ -1566,15 +1626,22 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
     );
     let walk: bool = app.view == WALK_VIEW;
     let overview: bool = app.view == FLOOR_VIEW;
-    aim(
-        &raw mut job,
+    let lens = aim(
+        false,
         vector3(get(camera, c"position".as_ptr().cast_mut())),
         vector3(get(camera, c"target".as_ptr().cast_mut())),
         num(camera, c"fov".as_ptr().cast_mut()),
         ortho,
     );
-    let ray: Ray = primary(&raw mut job, (x as f64) + 0.5f64, (y as f64) + 0.5f64);
-    let factor: f64 = fmax(0.001f64, dot3(job.lens.forward, ray.dir));
+    let ray = primary(
+        &lens,
+        app.width,
+        app.height,
+        false,
+        (x as f64) + 0.5,
+        (y as f64) + 0.5,
+    );
+    let factor: f64 = fmax(0.001f64, dot3(lens.forward, ray.dir));
     let far0: f64 = fmax(1600.0f64, 4.0f64 * app.distance);
     let mut pick0: PointerRay = PointerRay {
         ray: ray,
@@ -1591,7 +1658,7 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
     let mut scene: Scene = Scene {
         lib: app.lib,
         plan: plan(),
-        triangle: closest_model as *mut c_void,
+        triangle: Triangle::new(closest_model),
         user: &raw mut pick0 as *mut c_void,
         framing: false,
         ceilings: walk,
@@ -1601,7 +1668,7 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
             null_mut::<i8>()
         }),
         omit_roofs: overview,
-        glass: closest_model as *mut c_void,
+        glass: Triangle::new(closest_model),
         book: &raw mut book,
         ..zeroed()
     };
@@ -1611,7 +1678,7 @@ unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool)
     if select_member {
         scene.drawing_member = &raw mut pick0.member;
     }
-    scene.camera = v(job.lens.eye.x, job.lens.eye.z);
+    scene.camera = v(lens.eye.x, lens.eye.z);
     scene.camera_known = true;
     draw_ground(&raw mut scene, camera, app.level, walk);
     build_view(&raw mut scene, camera);
@@ -1727,826 +1794,715 @@ pub unsafe extern "C" fn paint_model_hit(x: i32, y: i32) -> bool {
     return (view_surface(x, y, &raw mut target) as i32) != 0 && (paint_hit(target) as i32) != 0;
 }
 
-unsafe fn walk_pose(j: *mut Job, r: *mut Route, fraction: f64) {
-    let mut pos: V3 = zeroed::<V3>();
-    let mut target: V3 = zeroed::<V3>();
+unsafe fn walk_pose(job: &Job, r: *mut Route, fraction: f64) -> Lens {
+    let mut pos = ZERO;
+    let mut target = ZERO;
     route_pose(
-        (*j).model,
-        (*j).walk,
+        job.model,
+        job.walk,
         r,
         fraction * (*r).duration,
-        1.0f64 / ((*j).fps as f64),
+        1.0 / (job.fps as f64),
         &raw mut pos,
         &raw mut target,
     );
+    let fov = number(
+        job.walk,
+        c"fov".as_ptr().cast_mut(),
+        number(camera_defaults(job.model), c"fov".as_ptr().cast_mut(), 55.0),
+    );
     aim(
-        j,
+        job.data.set.panorama(),
         pos,
         target,
-        clamp(
-            number(
-                (*j).walk,
-                c"fov".as_ptr().cast_mut(),
-                number(
-                    camera_defaults((*j).model),
-                    c"fov".as_ptr().cast_mut(),
-                    55.0f64,
-                ),
-            ),
-            10.0f64,
-            120.0f64,
-        ),
+        clamp(fov, 10.0, 120.0),
         false,
-    );
+    )
 }
 
-unsafe fn trace_settings(j: *mut Job, options: *mut Json) {
-    (*j).render = copy(options);
-    display_slices((*j).render, (*j).camera);
-    let eye: V3 = vector3(get((*j).camera, c"position".as_ptr().cast_mut()));
-    let target: V3 = vector3(get((*j).camera, c"target".as_ptr().cast_mut()));
-    let forward: V3 = normalized(diff(target, eye));
+unsafe fn trace_settings(job: &mut Job, options: *mut Json) {
+    job.render = copy(options);
+    display_slices(job.render, job.camera);
+    let eye: V3 = vector3(get(job.camera, c"position".as_ptr().cast_mut()));
+    let target: V3 = vector3(get(job.camera, c"target".as_ptr().cast_mut()));
     sky_build(
-        &raw mut (*j).sky,
+        &raw mut job.data.sky,
         plan(),
-        (*j).render,
-        (*j).camera,
-        forward,
+        job.render,
+        job.camera,
+        normalized(diff(target, eye)),
         true,
     );
-    (*j).sun = (*j).sky.key;
-    (*j).day = (*j).sky.day;
-    (*j).transmission = clamp(
-        number(options, c"ptTransBounces".as_ptr().cast_mut(), 8.0f64),
-        1.0f64,
-        30.0f64,
+    let sky = &job.data.sky;
+    let set = &mut job.data.set;
+    set.sun = sky.key;
+    set.day = sky.day;
+    set.transmission = clamp(
+        number(options, c"ptTransBounces".as_ptr().cast_mut(), 8.0),
+        1.0,
+        30.0,
     ) as i32;
-    (*j).reflect = option(options, c"reflections".as_ptr().cast_mut(), true);
-    (*j).lamp_shadows = option(options, c"shadows".as_ptr().cast_mut(), true);
-    (*j).opaque = flag(options, c"opaqueGlass".as_ptr().cast_mut());
-    (*j).shadow = if ((*j).sky.casts as i32) != 0 {
+    set.reflect = option(options, c"reflections".as_ptr().cast_mut(), true);
+    set.lamp_shadows = option(options, c"shadows".as_ptr().cast_mut(), true);
+    set.opaque = flag(options, c"opaqueGlass".as_ptr().cast_mut());
+    set.shadow = if sky.casts {
         clamp(
-            num(options, c"shadowIntensity".as_ptr().cast_mut()) * 1.8f64,
-            0.0f64,
-            1.0f64,
+            num(options, c"shadowIntensity".as_ptr().cast_mut()) * 1.8,
+            0.0,
+            1.0,
         )
     } else {
-        0.0f64
+        0.0
     };
-    (*j).only_backdrop = flag(options, c"ptOnlyBackdrop".as_ptr().cast_mut());
-    (*j).environment = number(
-        options,
-        if ((*j).sky.night as i32) != 0 {
-            c"ptNightEnvironment".as_ptr().cast_mut()
-        } else {
-            c"ptEnvironment".as_ptr().cast_mut()
-        },
-        1.0f64,
-    ) * 1.6f64;
-    (*j).lighting = number(
-        options,
-        if (*j).view == WALK_VIEW {
-            c"interiorAmbient".as_ptr().cast_mut()
-        } else {
-            (if ((*j).sky.night as i32) != 0 {
-                c"nighttimeAmbient".as_ptr().cast_mut()
-            } else {
-                c"daytimeAmbient".as_ptr().cast_mut()
-            })
-        },
-        1.0f64,
-    );
-    (*j).tone = film_type(options);
-    (*j).exposure *= number(options, c"exposure".as_ptr().cast_mut(), 1.0f64);
-    (*j).hue_sin =
-        sin(num(options, c"hue".as_ptr().cast_mut()) * (3.141592653589793f64 / 180.0f64));
-    (*j).hue_cos =
-        cos(num(options, c"hue".as_ptr().cast_mut()) * (3.141592653589793f64 / 180.0f64));
-    (*j).saturation = number(options, c"saturation".as_ptr().cast_mut(), 1.0f64);
-    (*j).brightness = number(options, c"brightness".as_ptr().cast_mut(), 1.0f64);
-    (*j).denoising = option(options, c"ptDenoise".as_ptr().cast_mut(), true);
+    set.only_backdrop = flag(options, c"ptOnlyBackdrop".as_ptr().cast_mut());
+    let environment = if sky.night {
+        c"ptNightEnvironment"
+    } else {
+        c"ptEnvironment"
+    };
+    set.environment = number(options, environment.as_ptr().cast_mut(), 1.0) * 1.6;
+    let ambient = if job.view == WALK_VIEW {
+        c"interiorAmbient"
+    } else if sky.night {
+        c"nighttimeAmbient"
+    } else {
+        c"daytimeAmbient"
+    };
+    set.lighting = number(options, ambient.as_ptr().cast_mut(), 1.0);
+    set.tone = film_type(options);
+    set.exposure *= number(options, c"exposure".as_ptr().cast_mut(), 1.0);
+    let hue = num(options, c"hue".as_ptr().cast_mut()) * (3.141592653589793 / 180.0);
+    set.hue_sin = hue.sin();
+    set.hue_cos = hue.cos();
+    set.saturation = number(options, c"saturation".as_ptr().cast_mut(), 1.0);
+    set.brightness = number(options, c"brightness".as_ptr().cast_mut(), 1.0);
+    job.denoising = option(options, c"ptDenoise".as_ptr().cast_mut(), true);
     if flag(options, c"dof".as_ptr().cast_mut()) {
-        (*j).aperture = 0.23622f64
-            / (tan(clamp(
-                num((*j).camera, c"fov".as_ptr().cast_mut()),
-                5.0f64,
-                150.0f64,
-            ) * 0.5f64
-                * (3.141592653589793f64 / 180.0f64))
-                * fmax(0.5f64, num(options, c"fStop".as_ptr().cast_mut())));
+        let fov = clamp(num(job.camera, c"fov".as_ptr().cast_mut()), 5.0, 150.0);
+        set.aperture = 0.23622
+            / ((fov * 0.5 * (3.141592653589793 / 180.0)).tan()
+                * fmax(0.5, num(options, c"fStop".as_ptr().cast_mut())));
     }
-    (*j).focus = num(options, c"focusDistance".as_ptr().cast_mut());
+    set.focus = num(options, c"focusDistance".as_ptr().cast_mut());
     if !is(
-        (*j).camera,
+        job.camera,
         c"kind".as_ptr().cast_mut(),
         c"orthographic".as_ptr().cast_mut(),
     ) {
-        (*j).near_clip = near_plane((*j).view == WALK_VIEW, app.distance, (*j).camera);
+        set.near_clip = near_plane(job.view == WALK_VIEW, app.distance, job.camera);
     }
 }
 
-unsafe fn trace_scene(j: *mut Job, out: *mut Scene, eye: V3, walk: bool, movie: bool) -> bool {
-    let camera: *mut Json = (*j).camera;
-    let overview: bool = (*j).view == FLOOR_VIEW && !movie;
+/// What draw_sequence needs to know about a collected scene.
+struct TracedScene {
+    camera: V,
+    framing: bool,
+    turning_plants: bool,
+}
+
+unsafe fn trace_scene(job: &mut Job, eye: V3, walk: bool, movie: bool) -> Option<TracedScene> {
+    let camera: *mut Json = if movie { null_mut() } else { job.camera };
+    let overview = job.view == FLOOR_VIEW && !movie;
+    let control = Arc::clone(&job.control);
+    let book = &raw mut job.data.book;
+    let mut collector = Collector {
+        faces: Vec::new(),
+        failed: false,
+        opaque: job.data.set.opaque,
+        model: job.model,
+        book,
+        control: &control,
+    };
     let mut scene: Scene = Scene {
         lib: app.lib,
-        plan: (*j).model,
-        triangle: collect as *mut c_void,
-        user: j as *mut c_void,
-        framing: (*j).view == FRAME_VIEW && !walk,
-        ceilings: (walk as i32) != 0 || (*j).view == WALK_VIEW,
-        only_level: (if (overview as i32) != 0 {
-            id(at(
-                get((*j).model, c"levels".as_ptr().cast_mut()),
-                (*j).level,
-            ))
+        plan: job.model,
+        triangle: Triangle::new(collect),
+        user: (&raw mut collector).cast(),
+        framing: job.view == FRAME_VIEW && !walk,
+        ceilings: walk || job.view == WALK_VIEW,
+        only_level: if overview {
+            id(at(get(job.model, c"levels".as_ptr().cast_mut()), job.level))
         } else {
-            null_mut::<i8>()
-        }),
+            null_mut()
+        },
         omit_roofs: overview,
-        glass: glass as *mut c_void,
-        book: &raw mut (*j).book,
+        glass: Triangle::new(glass),
+        book,
         ..zeroed()
     };
-    scene.ground = (*j).ground;
+    scene.ground = job.ground;
     scene.camera = v(eye.x, eye.z);
     scene.camera_known = true;
-    if !(*j).only_backdrop {
-        draw_ground(
-            &raw mut scene,
-            (if (movie as i32) != 0 {
-                null_mut::<Json>()
-            } else {
-                camera
-            }),
-            (*j).level,
-            scene.ceilings,
-        );
+    if !job.data.set.only_backdrop {
+        draw_ground(&raw mut scene, camera, job.level, scene.ceilings);
     }
-    build_view(
-        &raw mut scene,
-        (if (movie as i32) != 0 {
-            null_mut::<Json>()
-        } else {
-            camera
-        }),
-    );
-    if (*j).count == 0 || load_shared(&raw mut (*j).cancel) != 0 || ((*j).failed as i32) != 0 {
-        return false;
+    build_view(&raw mut scene, camera);
+    let mut faces = collector.faces;
+    if faces.is_empty() || control.canceled() || collector.failed {
+        return None;
     }
-    (*j).tree = (resize(
-        null_mut::<c_void>(),
-        (2usize * ((*j).count as usize) * size_of::<Branch>()),
-    ) as *mut Branch);
-    build_tree(j, 0, (*j).count, 0);
-    if load_shared(&raw mut (*j).cancel) != 0 {
-        return false;
+    let mut tree = Vec::with_capacity(2 * faces.len());
+    build_tree(&mut faces, 0, 0, &mut tree, &control);
+    job.data.faces = faces;
+    job.data.tree = tree;
+    if control.canceled() {
+        return None;
     }
-    (*j).strips = !movie
-        && (*j).command != R_PBR
+    let set = &job.data.set;
+    let live = set.command == R_PBR;
+    job.strips = !movie
+        && !live
         && !is(
-            (*j).options,
+            job.options,
             c"format".as_ptr().cast_mut(),
             c"webp".as_ptr().cast_mut(),
         )
-        && !flag((*j).options, c"alpha".as_ptr().cast_mut());
-    (*j).output_end = {
-        let value = (*j).height;
-        (*j).rows = value;
-        value
-    };
-    (*j).capacity_rows = if ((*j).strips as i32) != 0 {
-        (image_strip((*j).width, (*j).height) + 4)
+        && !flag(job.options, c"alpha".as_ptr().cast_mut());
+    let frame = &mut job.frame;
+    frame.rows = set.height;
+    frame.output_end = set.height;
+    frame.capacity_rows = if job.strips {
+        (image_strip(set.width, set.height) + 4).min(set.height)
     } else {
-        (*j).height
+        set.height
     };
-    if (*j).capacity_rows > (*j).height {
-        (*j).capacity_rows = (*j).height;
+    let capacity = (set.width as usize) * (frame.capacity_rows as usize);
+    frame.pixels = vec![0; capacity];
+    if !movie && (set.samples > 1 || live) && set.bounces != 0 && job.denoising {
+        // Without room for surface numbers, the image is only left unsmoothed.
+        frame.surfaces = zero_buffer(capacity);
     }
-    let capacity: usize = ((*j).width as usize) * ((*j).capacity_rows as usize);
-    (*j).pixels = (resize(null_mut::<c_void>(), capacity * size_of::<u32>()) as *mut u32);
-    if !movie
-        && ((*j).samples > 1 || (*j).command == R_PBR)
-        && (*j).bounces != 0
-        && ((*j).denoising as i32) != 0
-    {
-        (*j).surfaces = (calloc(capacity, size_of::<u32>()) as *mut u32);
-    }
-    (*out) = scene;
-    return true;
+    Some(TracedScene {
+        camera: scene.camera,
+        framing: scene.framing,
+        turning_plants: scene.turning_plants,
+    })
 }
 
-unsafe fn auto_focus(j: *mut Job) {
-    if (*j).focus > 0.0f64 || (*j).aperture <= 0.0f64 {
+fn auto_focus(data: &mut TraceData) {
+    let set = &data.set;
+    if set.focus > 0.0 || set.aperture <= 0.0 {
         return;
     }
-    let mut distance: f64 = 100000000.0f64;
-    let mid: Ray = primary(
-        j,
-        ((*j).width as f64) * 0.5f64,
-        ((*j).height as f64) * 0.5f64,
-    );
-    (*j).focus = if !hit(j, mid, &raw mut distance, false).is_null() {
-        distance
-    } else {
-        180.0f64
-    };
+    let mid = set.primary((set.width as f64) * 0.5, (set.height as f64) * 0.5);
+    data.set.focus = data
+        .mesh()
+        .hit(mid, 100000000.0, false)
+        .map_or(180.0, |(_, distance)| distance);
 }
 
-unsafe fn trace_free(j: *mut Job) {
-    free((*j).pixels as *mut c_void);
-    free((*j).filtered as *mut c_void);
-    free((*j).surfaces as *mut c_void);
-    free((*j).faces as *mut c_void);
-    free((*j).tree as *mut c_void);
-    free((*j).radiance as *mut c_void);
-    free((*j).front as *mut c_void);
-    free_material_book(&raw mut (*j).book);
-    sky_free(&raw mut (*j).sky);
-    drop((*j).render);
-}
-
-unsafe fn draw_sequence(j: *mut Job, route: *mut Route) -> bool {
-    let movie: bool = (*j).command == WALK_FILE || (*j).command == ORBIT_FILE;
-    let walk: bool = (*j).command == WALK_FILE;
-    if (walk as i32) != 0 && !path_curve((*j).walk, route) {
-        return false;
+fn turn_facet(f: &mut Facet, center: V, turn: f64) {
+    let origin = v(0.0, 0.0);
+    for (q, pivot) in [(&mut f.p, center), (&mut f.ab, origin), (&mut f.ac, origin)] {
+        let turned = add(pivot, rotate(sub(v(q.x, q.z), pivot), turn));
+        q.x = turned.x;
+        q.z = turned.y;
     }
+}
+
+/// Turn plant pictures from the old camera position to the new one.
+///
+/// # Safety
+/// The finish references in the job's material book must still be live.
+unsafe fn turn_plants(data: &mut TraceData, from: V, to: V) {
+    for f in data.faces.iter_mut().filter(|f| f.image != 0) {
+        let owner: *mut Json = (*data.book.refs.add((f.image - 1) as usize)).owner;
+        let center: V = xy(owner);
+        let next_dir = sub(to, center);
+        if length(next_dir) < 1e-05 {
+            continue;
+        }
+        let old_dir = sub(from, center);
+        let prior = if length(old_dir) > 1e-05 {
+            (-old_dir.x).atan2(old_dir.y)
+        } else {
+            num(owner, c"rotation".as_ptr().cast_mut())
+        };
+        turn_facet(f, center, (-next_dir.x).atan2(next_dir.y) - prior);
+    }
+}
+
+unsafe fn draw_sequence(job: &mut Job, route: *mut Route) -> bool {
+    let command = job.data.set.command;
+    let width = job.data.set.width;
+    let height = job.data.set.height;
+    let walk = command == WALK_FILE;
+    let movie = walk || command == ORBIT_FILE;
     if walk {
-        route_heights((*j).model, (*j).walk, route);
+        if !path_curve(job.walk, route) {
+            return false;
+        }
+        route_heights(job.model, job.walk, route);
     }
-    let opt: *mut Json = (*j).options;
-    let duration: f64 = if (walk as i32) != 0 {
+    let opt: *mut Json = job.options;
+    let duration = if walk {
         (*route).duration
     } else {
-        number(opt, c"duration".as_ptr().cast_mut(), 10.0f64)
+        number(opt, c"duration".as_ptr().cast_mut(), 10.0)
     };
-    if (movie as i32) != 0
-        && (!(duration > 0.0f64)
-            || duration > 300.0f64
-            || duration * ((*j).fps as f64) > 18000.0f64)
-    {
+    if movie && (!(duration > 0.0) || duration > 300.0 || duration * (job.fps as f64) > 18000.0) {
         return false;
     }
-    let mut frames: i32 = if (movie as i32) != 0 {
-        (fmax(
-            2.0f64,
-            round(duration * ((*j).fps as f64))
-                + ((if (walk as i32) != 0 && !(*route).closed {
-                    1
-                } else {
-                    0
-                }) as f64),
-        ) as i32)
+    let frames = if movie {
+        let last = if walk && !(*route).closed { 1.0 } else { 0.0 };
+        (fmax(2.0, (duration * (job.fps as f64)).round() + last) as i32).min(18000)
     } else {
         1
     };
-    if frames > 18000 {
-        frames = 18000;
-    }
-    _InterlockedExchange(&raw mut (*j).frames, frames);
-    let camera: *mut Json = (*j).camera;
+    job.control.frames.store(frames, Ordering::SeqCst);
+    let camera: *mut Json = job.camera;
     let mut eye: V3 = vector3(get(camera, c"position".as_ptr().cast_mut()));
     let mut target: V3 = vector3(get(camera, c"target".as_ptr().cast_mut()));
-    let ortho: bool = is(
+    let ortho = is(
         camera,
         c"kind".as_ptr().cast_mut(),
         c"orthographic".as_ptr().cast_mut(),
     );
-    let fov: f64 = num(camera, c"fov".as_ptr().cast_mut());
-    if (*j).command == ORBIT_FILE && (*j).view == WALK_VIEW {
-        let b: Bounds = bounds((*j).model, null_mut::<i8>());
-        let center: V = mul(add(b.lo, b.hi), 0.5f64);
-        let size: f64 = fmax(180.0f64, dist(b.lo, b.hi));
+    let fov = num(camera, c"fov".as_ptr().cast_mut());
+    if command == ORBIT_FILE && job.view == WALK_VIEW {
+        let b: Bounds = bounds(job.model, null_mut());
+        let center = mul(add(b.lo, b.hi), 0.5);
+        let size = fmax(180.0, dist(b.lo, b.hi));
         target = V3 {
             x: center.x,
-            y: 45.0f64,
+            y: 45.0,
             z: center.y,
         };
         eye = plus(
             target,
             V3 {
-                x: 0.0f64,
-                y: size * 0.5f64,
-                z: size * 1.2f64,
+                x: 0.0,
+                y: size * 0.5,
+                z: size * 1.2,
             },
         );
     }
-    let mut scene: Scene = zeroed::<Scene>();
-    if !trace_scene(j, &raw mut scene, eye, walk, movie) {
+    let Some(mut scene) = trace_scene(job, eye, walk, movie) else {
         return false;
-    }
-    let stream: *mut Movie = (if (movie as i32) != 0 {
+    };
+    let stream: *mut Movie = if movie {
         movie_begin(
-            (*j).path,
-            (*j).width,
-            (*j).height,
-            (*j).fps,
+            job.path,
+            width,
+            height,
+            job.fps,
             text(opt, c"quality".as_ptr().cast_mut()),
         )
     } else {
-        null_mut::<Movie>()
-    });
-    if (movie as i32) != 0 && stream.is_null() {
+        null_mut()
+    };
+    if movie && stream.is_null() {
         return false;
     }
-    let mut ok: bool = true;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < frames && load_shared(&raw mut (*j).cancel) == 0 && (ok as i32) != 0) {
-            {
-                if walk {
-                    walk_pose(
-                        j,
-                        route,
-                        (i as f64)
-                            / ((if ((*route).closed as i32) != 0 {
-                                frames
-                            } else {
-                                (if frames > 1 { (frames - 1) } else { 1 })
-                            }) as f64),
-                    );
-                } else {
-                    let mut pos: V3 = eye;
-                    if movie {
-                        let d: V = rotate(
-                            v(eye.x - target.x, eye.z - target.z),
-                            (2.0f64 * 3.141592653589793f64 * (i as f64)) / (frames as f64),
-                        );
-                        pos.x = target.x + d.x;
-                        pos.z = target.z + d.y;
-                    }
-                    aim(j, pos, target, fov, ortho);
-                }
-                if (movie as i32) != 0
-                    && (flag((*j).render, c"sunFollowsCamera".as_ptr().cast_mut()) as i32) != 0
-                {
-                    render_sun(
-                        (*j).render,
-                        (*j).model,
-                        (*j).lens.forward,
-                        &raw mut (*j).sun,
-                        &raw mut (*j).sky.tint,
-                    );
-                    (*j).sky.sun = (*j).sun;
-                }
-                auto_focus(j);
-                if (scene.turning_plants as i32) != 0 && (movie as i32) != 0 {
-                    let target_eye: V = v((*j).lens.eye.x, (*j).lens.eye.z);
-                    if dist(scene.camera, target_eye) > 0.001f64 {
-                        {
-                            let mut k: i32 = 0;
-                            'cycle2: while k < (*j).count {
-                                {
-                                    let f: *mut Facet = (*j).faces.offset(k as isize);
-                                    if (*f).image == 0 {
-                                        {
-                                            k += 1;
-                                            continue 'cycle2;
-                                        }
-                                    }
-                                    let center: V =
-                                        xy((*(*j).book.refs.offset(((*f).image - 1) as isize))
-                                            .owner);
-                                    let next_dir: V = sub(target_eye, center);
-                                    if length(next_dir) < 1e-05f64 {
-                                        {
-                                            k += 1;
-                                            continue 'cycle2;
-                                        }
-                                    }
-                                    let old_dir: V = sub(scene.camera, center);
-                                    let prior: f64 = if length(old_dir) > 1e-05f64 {
-                                        atan2(-old_dir.x, old_dir.y)
-                                    } else {
-                                        num(
-                                            (*(*j).book.refs.offset(((*f).image - 1) as isize))
-                                                .owner,
-                                            c"rotation".as_ptr().cast_mut(),
-                                        )
-                                    };
-                                    let turn: f64 = atan2(-next_dir.x, next_dir.y) - prior;
-                                    let mut parts: [*mut V3; 3] =
-                                        [&raw mut (*f).p, &raw mut (*f).ab, &raw mut (*f).ac];
-                                    {
-                                        let mut u: i32 = 0;
-                                        while u < 3 {
-                                            {
-                                                let pivot: V =
-                                                    if u == 0 { center } else { v(0.0f64, 0.0f64) };
-                                                let point0: V = add(
-                                                    pivot,
-                                                    rotate(
-                                                        sub(
-                                                            v(
-                                                                (*(*(&raw mut parts
-                                                                    as *mut *mut V3)
-                                                                    .offset(u as isize)))
-                                                                .x,
-                                                                (*(*(&raw mut parts
-                                                                    as *mut *mut V3)
-                                                                    .offset(u as isize)))
-                                                                .z,
-                                                            ),
-                                                            pivot,
-                                                        ),
-                                                        turn,
-                                                    ),
-                                                );
-                                                (*(*(&raw mut parts as *mut *mut V3)
-                                                    .offset(u as isize)))
-                                                .x = point0.x;
-                                                (*(*(&raw mut parts as *mut *mut V3)
-                                                    .offset(u as isize)))
-                                                .z = point0.y;
-                                            }
-                                            u += 1;
-                                        }
-                                    }
-                                }
-                                k += 1;
-                            }
-                        }
-                        scene.camera = target_eye;
-                        (*j).branches = 0;
-                        build_tree(j, 0, (*j).count, 0);
-                        if load_shared(&raw mut (*j).cancel) != 0 {
-                            break 'cycle1;
-                        }
-                    }
-                }
-                if !scene.framing
-                    && (interior_lights(
-                        (*j).model,
-                        if (walk as i32) != 0 {
-                            WALK_VIEW
-                        } else {
-                            (*j).view
-                        },
-                    ) as i32)
-                        != 0
-                {
-                    collect_lamps(
-                        (*j).model,
-                        (*j).lens.eye,
-                        &raw mut (*j).lights,
-                        light_limit((*j).model),
-                    );
-                }
-                if !movie {
-                    meter_scene(j);
-                }
-                if (*j).strips {
-                    return load_shared(&raw mut (*j).cancel) == 0
-                        && (save_image_rows(
-                            (*j).path,
-                            (*j).width,
-                            (*j).height,
-                            (*j).options,
-                            trace_rows as *mut c_void,
-                            j as *mut c_void,
-                            &raw mut (*j).cancel,
-                        ) as i32)
-                            != 0;
-                }
-                render_frame(j);
-                if (movie as i32) != 0 && load_shared(&raw mut (*j).cancel) == 0 {
-                    ok = movie_frame(stream, (*j).pixels);
+    let mut ok = true;
+    for i in 0..frames {
+        if job.control.canceled() || !ok {
+            break;
+        }
+        job.data.set.lens = if walk {
+            let steps = if (*route).closed {
+                frames
+            } else {
+                (frames - 1).max(1)
+            };
+            walk_pose(job, route, (i as f64) / (steps as f64))
+        } else {
+            let mut pos = eye;
+            if movie {
+                let d = rotate(
+                    v(eye.x - target.x, eye.z - target.z),
+                    (2.0 * 3.141592653589793 * (i as f64)) / (frames as f64),
+                );
+                pos.x = target.x + d.x;
+                pos.z = target.z + d.y;
+            }
+            aim(job.data.set.panorama(), pos, target, fov, ortho)
+        };
+        if movie && flag(job.render, c"sunFollowsCamera".as_ptr().cast_mut()) {
+            render_sun(
+                job.render,
+                job.model,
+                job.data.set.lens.forward,
+                &raw mut job.data.set.sun,
+                &raw mut job.data.sky.tint,
+            );
+            job.data.sky.sun = job.data.set.sun;
+        }
+        auto_focus(&mut job.data);
+        let lens_eye = job.data.set.lens.eye;
+        if scene.turning_plants && movie {
+            let target_eye = v(lens_eye.x, lens_eye.z);
+            if dist(scene.camera, target_eye) > 0.001 {
+                turn_plants(&mut job.data, scene.camera, target_eye);
+                scene.camera = target_eye;
+                let data = &mut job.data;
+                data.tree.clear();
+                build_tree(&mut data.faces, 0, 0, &mut data.tree, &job.control);
+                if job.control.canceled() {
+                    break;
                 }
             }
-            i += 1;
+        }
+        if !scene.framing && interior_lights(job.model, if walk { WALK_VIEW } else { job.view }) {
+            collect_lamps(
+                job.model,
+                lens_eye,
+                &raw mut job.data.lights,
+                light_limit(job.model),
+            );
+        }
+        if !movie {
+            meter_scene(job);
+        }
+        if job.strips {
+            if job.control.canceled() {
+                return false;
+            }
+            let path = job.path;
+            let cancel = job.control.cancel.as_ptr();
+            // trace_rows is the only user of the job until this returns.
+            let source: *mut Job = job;
+            return save_image_rows(
+                path,
+                width,
+                height,
+                opt,
+                trace_rows as *mut c_void,
+                source.cast(),
+                cancel,
+            );
+        }
+        render_frame(job);
+        if movie && !job.control.canceled() {
+            ok = movie_frame(stream, job.frame.pixels.as_mut_ptr());
         }
     }
     if !stream.is_null() {
-        return movie_end(
-            stream,
-            (ok as i32) != 0 && load_shared(&raw mut (*j).cancel) == 0,
-        );
+        return movie_end(stream, ok && !job.control.canceled());
     }
-    denoise(j);
-    if load_shared(&raw mut (*j).cancel) != 0 {
+    denoise(job);
+    if job.control.canceled() {
         return false;
     }
     let mut out: FileOutput = zeroed::<FileOutput>();
-    let f: *mut c_void = begin_output(&raw mut out, (*j).path);
-    return !f.is_null()
-        && (end_output(
-            &raw mut out,
-            (encode_pixels(
-                f,
-                (*j).pixels as *mut u8,
-                (*j).width,
-                (*j).height,
-                (*j).options,
-            ) as i32)
-                != 0
-                && load_shared(&raw mut (*j).cancel) == 0,
-        ) as i32)
-            != 0;
+    let f: *mut c_void = begin_output(&raw mut out, job.path);
+    if f.is_null() {
+        return false;
+    }
+    let written = encode_pixels(f, job.frame.pixels.as_mut_ptr().cast(), width, height, opt)
+        && !job.control.canceled();
+    end_output(&raw mut out, written)
 }
 
-static mut live: *mut Job = unsafe { null_mut::<Job>() };
-static mut last_signature: u64 = unsafe { 0 };
-static mut last_move: u64 = unsafe { 0 };
-static mut last_sample: i32 = unsafe { 0 };
-unsafe extern "C" fn progressive(arg: *mut c_void) -> u32 {
-    let j: *mut Job = arg as *mut Job;
-    let n: i32 = (*j).width * (*j).height;
-    meter_scene(j);
-    {
-        (*j).sample = 0;
-        'cycle1: while (*j).sample < (*j).limit && load_shared(&raw mut (*j).cancel) == 0 {
-            {
-                _InterlockedExchange(&raw mut (*j).completed, 0);
-                render_frame(j);
-                if load_shared(&raw mut (*j).cancel) != 0 {
-                    break 'cycle1;
-                }
-                if !(*j).surfaces.is_null() {
-                    denoise(j);
-                }
-                if load_shared(&raw mut (*j).cancel) != 0 {
-                    break 'cycle1;
-                }
-                AcquireSRWLockExclusive(&raw mut (*j).lock);
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let pixel: u32 = *(*j).pixels.offset(i as isize);
-                            (*(*j).front.offset(i as isize)) =
-                                ((4278190080u32 | (pixel & 65280u32)) | ((pixel >> 16) & 255u32))
-                                    | ((pixel & 255u32) << 16);
-                        }
-                        i += 1;
-                    }
-                }
-                _InterlockedExchange(&raw mut (*j).published, (*j).sample + 1);
-                ReleaseSRWLockExclusive(&raw mut (*j).lock);
-            }
-            (*j).sample += 1;
+/// The part of a live preview that the interface reads while its worker runs.
+struct PreviewImage {
+    control: Arc<Control>,
+    front: RwLock<Vec<u32>>,
+    width: i32,
+    height: i32,
+    limit: i32,
+    view: i32,
+    level: i32,
+    forward: V3,
+}
+impl PreviewImage {
+    fn published(&self) -> i32 {
+        self.control.published.load(Ordering::Acquire)
+    }
+
+    /// Replace the visible image and count the sample as published.
+    fn publish(&self, pixels: &[u32], samples: i32) {
+        let mut front = self.front.write().unwrap_or_else(PoisonError::into_inner);
+        for (shown, &pixel) in front.iter_mut().zip(pixels) {
+            *shown = 0xff000000 | swap_channels(pixel);
         }
+        // Still under the lock, so a reader never sees the count without its image.
+        self.control.published.store(samples, Ordering::SeqCst);
     }
-    return 0u32;
 }
 
-unsafe fn end_preview(j: *mut Job) {
-    if j.is_null() {
-        return;
+fn swap_channels(p: u32) -> u32 {
+    (p & 0xff00) | ((p >> 16) & 255) | ((p & 255) << 16)
+}
+
+/// A running preview. Dropping it cancels the worker, waits for it, and then
+/// frees the job on this thread.
+struct LivePreview {
+    image: Arc<PreviewImage>,
+    worker: Option<JoinHandle<Box<Job>>>,
+}
+impl LivePreview {
+    /// Wait for the worker to reach its sample limit.
+    fn finish(&mut self) -> Option<Box<Job>> {
+        self.worker.take()?.join().ok()
     }
-    if !(*j).worker.is_null() {
-        _InterlockedExchange(&raw mut (*j).cancel, 1);
-        WaitForSingleObject((*j).worker, 4294967295u32);
-        CloseHandle((*j).worker);
+}
+impl Drop for LivePreview {
+    fn drop(&mut self) {
+        self.image.control.stop();
+        core::mem::drop(self.finish());
     }
-    trace_free(j);
-    drop((*j).camera);
-    terrain_free((*j).ground);
-    drop((*j).model);
-    free(j as *mut c_void);
+}
+
+struct LiveState {
+    preview: Option<LivePreview>,
+    signature: u64,
+    moved: u64,
+    sample: i32,
+}
+// Only held for short reads and updates, never across Windows or editor calls.
+static LIVE: Mutex<LiveState> = Mutex::new(LiveState {
+    preview: None,
+    signature: 0,
+    moved: 0,
+    sample: 0,
+});
+
+fn live_image() -> Option<Arc<PreviewImage>> {
+    lock(&LIVE).preview.as_ref().map(|p| Arc::clone(&p.image))
+}
+
+/// # Safety
+/// The scene must be collected, so that the job's material images are final.
+unsafe fn progressive(job: &mut Job, image: &PreviewImage) {
+    meter_scene(job);
+    for sample in 0..job.limit {
+        if job.control.canceled() {
+            return;
+        }
+        job.data.set.sample = sample;
+        job.control.completed.store(0, Ordering::SeqCst);
+        render_frame(job);
+        if job.control.canceled() {
+            return;
+        }
+        denoise(job);
+        if job.control.canceled() {
+            return;
+        }
+        image.publish(&job.frame.pixels, sample + 1);
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn preview_stop() {
-    if last_signature == 0 && live.is_null() {
-        return;
-    }
+    let preview = {
+        let mut state = lock(&LIVE);
+        if state.signature == 0 && state.preview.is_none() {
+            return;
+        }
+        state.signature = 0;
+        state.moved = 0;
+        state.sample = 0;
+        state.preview.take()
+    };
     if !app.main.is_null() {
-        KillTimer(app.main, 7u64);
+        KillTimer(app.main, 7);
     }
-    end_preview(live);
-    live = null_mut::<Job>();
-    last_sample = 0;
-    last_move = 0u64;
-    last_signature = 0u64;
+    core::mem::drop(preview);
 }
 
-unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> *mut Job {
-    let j: *mut Job = (calloc(1usize, size_of::<Job>()) as *mut Job);
-    if j.is_null() {
-        return null_mut::<Job>();
-    }
-    let scale: f64 = fmin(
-        1.0f64,
-        sqrt(
-            (if (single as i32) != 0 {
-                4194304.0f64
-            } else {
-                1600000.0f64
-            }) / ((app.width as f64) * (app.height as f64)),
-        ),
+unsafe fn begin_preview(o: *mut Json, camera: *mut Json, single: bool) -> Option<LivePreview> {
+    let scale = fmin(
+        1.0,
+        ((if single { 4194304.0 } else { 1600000.0 }) / ((app.width as f64) * (app.height as f64)))
+            .sqrt(),
     );
-    (*j).width = fmax(1.0f64, round((app.width as f64) * scale)) as i32;
-    (*j).height = fmax(1.0f64, round((app.height as f64) * scale)) as i32;
-    (*j).command = R_PBR;
-    (*j).view = app.view;
-    (*j).level = app.level;
-    (*j).samples = 1;
-    (*j).bounces = clamp(num(o, c"ptBounces".as_ptr().cast_mut()), 1.0f64, 20.0f64) as i32;
-    (*j).limit = clamp(
+    let width = fmax(1.0, ((app.width as f64) * scale).round()) as i32;
+    let height = fmax(1.0, ((app.height as f64) * scale).round()) as i32;
+    let bounces = clamp(num(o, c"ptBounces".as_ptr().cast_mut()), 1.0, 20.0) as i32;
+    // Every early return below drops the job, which frees whatever it has so far.
+    let mut job = Job::new(
+        TraceSettings::new(R_PBR, width, height, 1, bounces),
+        copy(plan()),
+        copy(camera),
+    );
+    job.limit = clamp(
         num(o, c"ptMaxSamples".as_ptr().cast_mut()),
-        1.0f64,
-        (if (single as i32) != 0 { 4 } else { 100000 }) as f64,
+        1.0,
+        if single { 4.0 } else { 100000.0 },
     ) as i32;
-    (*j).model = copy(plan());
-    (*j).ground = terrain_field(plan());
-    (*j).camera = copy(camera);
-    (*j).exposure = 1.0f64;
+    job.ground = terrain_field(plan());
     let eye: V3 = vector3(get(camera, c"position".as_ptr().cast_mut()));
     let target: V3 = vector3(get(camera, c"target".as_ptr().cast_mut()));
-    trace_settings(j, o);
-    let mut scene: Scene = zeroed::<Scene>();
-    if !trace_scene(j, &raw mut scene, eye, false, false) {
-        end_preview(j);
-        return null_mut::<Job>();
-    }
-    aim(
-        j,
+    trace_settings(&mut job, o);
+    let scene = trace_scene(&mut job, eye, false, false)?;
+    job.data.set.lens = aim(
+        false,
         eye,
         target,
         num(camera, c"fov".as_ptr().cast_mut()),
         false,
     );
-    auto_focus(j);
-    if !scene.framing && (interior_lights(plan(), app.view) as i32) != 0 {
+    auto_focus(&mut job.data);
+    if !scene.framing && interior_lights(plan(), app.view) {
         collect_lamps(
-            (*j).model,
+            job.model,
             eye,
-            &raw mut (*j).lights,
-            light_limit((*j).model),
+            &raw mut job.data.lights,
+            light_limit(job.model),
         );
     }
-    let n: usize = ((*j).width as usize) * ((*j).height as usize);
-    (*j).front = (resize(null_mut::<c_void>(), n * size_of::<u32>()) as *mut u32);
-    (*j).radiance = (calloc(n * 3usize, size_of::<f32>()) as *mut f32);
-    if (*j).radiance.is_null() {
-        end_preview(j);
-        return null_mut::<Job>();
-    }
-    InitializeSRWLock(&raw mut (*j).lock);
-    (*j).worker = (_beginthreadex(
-        null_mut::<c_void>(),
-        0u32,
-        progressive as *mut c_void,
-        j as *mut c_void,
-        0u32,
-        null_mut::<u32>(),
-    ) as *mut c_void);
-    if (*j).worker.is_null() {
-        end_preview(j);
-        return null_mut::<Job>();
-    }
-    return j;
+    let n = (width as usize) * (height as usize);
+    job.frame.radiance = Some(zero_buffer(n * 3)?);
+    let image = Arc::new(PreviewImage {
+        control: Arc::clone(&job.control),
+        front: RwLock::new(vec![0; n]),
+        width,
+        height,
+        limit: job.limit,
+        view: job.view,
+        level: job.level,
+        forward: job.data.set.lens.forward,
+    });
+    let shared = Arc::clone(&image);
+    let worker = thread::Builder::new()
+        .spawn(move || {
+            // SAFETY: trace_scene finished above, and this thread now owns the job.
+            unsafe { progressive(&mut job, &shared) };
+            job
+        })
+        .ok()?;
+    Some(LivePreview {
+        image,
+        worker: Some(worker),
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn preview_timer() {
-    if (app.printing as i32) != 0 || last_signature == 0 {
+    let (signature, seen) = {
+        let state = lock(&LIVE);
+        (state.signature, state.sample)
+    };
+    if app.printing || signature == 0 {
         return;
     }
     if app.view == PLAN_VIEW && !app.tiled {
         preview_stop();
         return;
     }
-    if live.is_null() || load_shared(&raw mut (*live).published) != last_sample {
-        if !live.is_null() {
-            last_sample = load_shared(&raw mut (*live).published);
+    let image = live_image();
+    let published = image.as_ref().map(|p| p.published());
+    if published.is_none_or(|n| n != seen) {
+        if let Some(n) = published {
+            lock(&LIVE).sample = n;
         }
         if !app.gl.is_null() {
             InvalidateRect(app.gl, null_mut::<tagRECT>(), 0);
         }
-        if !live.is_null() && app.view != PLAN_VIEW {
+        if image.is_some() && app.view != PLAN_VIEW {
             status();
         }
     }
-    if !live.is_null() && last_sample >= (*live).limit && !app.main.is_null() {
-        KillTimer(app.main, 7u64);
+    if image.is_some_and(|p| published >= Some(p.limit)) && !app.main.is_null() {
+        KillTimer(app.main, 7);
     }
 }
 
-unsafe fn show_preview(j: *mut Job) -> bool {
-    if j.is_null() || load_shared(&raw mut (*j).published) == 0 {
+unsafe fn show_preview(image: &PreviewImage) -> bool {
+    if image.published() == 0 {
         return false;
     }
-    AcquireSRWLockShared(&raw mut (*j).lock);
+    let front = image.front.read().unwrap_or_else(PoisonError::into_inner);
+    // SAFETY: the image holds width * height pixels, and OpenGL only reads them.
     show_pixels(
-        (*j).front,
-        (*j).width,
-        (*j).height,
-        (app.width as f64) / ((*j).width as f64),
-        (-(app.height as f64)) / ((*j).height as f64),
+        front.as_ptr().cast_mut(),
+        image.width,
+        image.height,
+        (app.width as f64) / (image.width as f64),
+        (-(app.height as f64)) / (image.height as f64),
     );
-    ReleaseSRWLockShared(&raw mut (*j).lock);
-    return true;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn tracing_view() -> bool {
-    return (live != (null_mut::<c_void>() as *mut Job));
+    lock(&LIVE).preview.is_some()
 }
 
 unsafe fn preview_key(o: *mut Json, camera: *mut Json) -> u64 {
     let mut key: u64 = json_stamp(json_stamp(drawing_revision(&raw mut app.doc), camera), o);
     key = json_stamp(key, get(app.prefs, c"lighting".as_ptr().cast_mut()));
-    let mut fields: [i32; 5] = [app.width, app.height, app.view, app.level, app.lights_mode];
-    key = (key ^ (app.doc.instance as u64)) * 1099511628211u64;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[i32; 5]>() / size_of::<i32>()) as i32)) {
-            key = (key ^ ((*(&raw mut fields as *mut i32).offset(i as isize) as u32) as u64))
-                * 1099511628211u64;
-            i += 1;
-        }
+    key = (key ^ (app.doc.instance as u64)).wrapping_mul(1099511628211);
+    for field in [app.width, app.height, app.view, app.level, app.lights_mode] {
+        key = (key ^ ((field as u32) as u64)).wrapping_mul(1099511628211);
     }
-    return if key != 0 { key } else { 1u64 };
+    if key != 0 {
+        key
+    } else {
+        1
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn trace_progress() -> i32 {
-    return if !live.is_null() && app.view == (*live).view && app.level == (*live).level {
-        load_shared(&raw mut (*live).published)
-    } else {
-        0
-    };
+    match live_image() {
+        Some(image) if app.view == image.view && app.level == image.level => image.published(),
+        _ => 0,
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn trace_samples() -> i32 {
-    if live.is_null()
-        || load_shared(&raw mut (*live).published) == 0
-        || app.view != (*live).view
-        || app.level != (*live).level
-    {
+    let Some(image) = live_image() else {
+        return 0;
+    };
+    if image.published() == 0 || app.view != image.view || app.level != image.level {
         return 0;
     }
     let camera: *mut Json = node(OBJECT);
     let o: *mut Json = render_options(plan(), app.lens);
     capture_camera(camera);
     display_slices(o, camera);
-    let mut sun: V3 = zeroed::<V3>();
-    let mut tint0: V3 = zeroed::<V3>();
-    render_sun(
-        o,
-        plan(),
-        (*live).lens.forward,
-        &raw mut sun,
-        &raw mut tint0,
-    );
-    let current: bool = preview_key(o, camera) == last_signature;
+    let mut sun = ZERO;
+    let mut tint0 = ZERO;
+    render_sun(o, plan(), image.forward, &raw mut sun, &raw mut tint0);
+    let current = preview_key(o, camera) == lock(&LIVE).signature;
     drop(camera);
     drop(o);
-    return if (current as i32) != 0 {
-        load_shared(&raw mut (*live).published)
+    if current {
+        image.published()
     } else {
         0
-    };
+    }
+}
+
+/// Resize with the nearest pixel, swapping red and blue. Sizes are width, height.
+fn resample(source: &[u32], from: (usize, usize), out: &mut [u32], to: (usize, usize)) {
+    for (y, line) in out.chunks_exact_mut(to.0).enumerate() {
+        let start = ((2 * y + 1) * from.1) / (2 * to.1) * from.0;
+        let row = &source[start..start + from.0];
+        for (x, pixel) in line.iter_mut().enumerate() {
+            *pixel = swap_channels(row[((2 * x + 1) * from.0) / (2 * to.0)]);
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn save_live_preview(path: *mut u16, options: *mut Json) -> bool {
-    let w: i32 = app.width;
-    let h: i32 = app.height;
-    if (trace_samples() == 0
+    let w = app.width;
+    let h = app.height;
+    if trace_samples() == 0
         || w < 1
         || w > 8192
         || h < 1
         || h > 8192
-        || (w as usize) * (h as usize) > 16777216usize)
+        || (w as usize) * (h as usize) > 16777216
     {
         return false;
     }
-    let pixels: *mut u32 = (malloc(((w as usize) * (h as usize) * size_of::<u32>())) as *mut u32);
-    if pixels.is_null() {
+    let size = (w as usize, h as usize);
+    let (Some(image), Some(mut pixels)) = (live_image(), zero_buffer::<u32>(size.0 * size.1))
+    else {
         return false;
-    }
-    AcquireSRWLockShared(&raw mut (*live).lock);
+    };
     {
-        let mut y: i32 = 0;
-        while y < h {
-            {
-                let row: *mut u32 = (*live)
-                    .front
-                    .offset(((((2 * y + 1) * (*live).height) / (2 * h)) * (*live).width) as isize);
-                {
-                    let mut x: i32 = 0;
-                    while x < w {
-                        {
-                            let v0: u32 =
-                                *row.offset((((2 * x + 1) * (*live).width) / (2 * w)) as isize);
-                            (*pixels.offset((y * w + x) as isize)) =
-                                ((v0 & 65280u32) | ((v0 >> 16) & 255u32)) | ((v0 & 255u32) << 16);
-                        }
-                        x += 1;
-                    }
-                }
-            }
-            y += 1;
-        }
+        let front = image.front.read().unwrap_or_else(PoisonError::into_inner);
+        let from = (image.width as usize, image.height as usize);
+        resample(&front, from, &mut pixels, size);
     }
-    ReleaseSRWLockShared(&raw mut (*live).lock);
-    let ok: bool = save_picture(path, pixels as *mut u8, w, h, options);
-    free(pixels as *mut c_void);
-    return ok;
+    save_picture(path, pixels.as_mut_ptr().cast(), w, h, options)
 }
 
 #[no_mangle]
@@ -2554,110 +2510,135 @@ pub unsafe extern "C" fn preview_trace(o: *mut Json, camera: *mut Json, now: u64
     if app.width <= 0 || app.height <= 0 || camera.is_null() || o.is_null() {
         return false;
     }
-    if (app.printing as i32) != 0 || app.main.is_null() {
-        let single: *mut Job = begin_preview(o, camera, true);
-        if single.is_null() {
+    if app.printing || app.main.is_null() {
+        let Some(mut single) = begin_preview(o, camera, true) else {
             return false;
-        }
-        WaitForSingleObject((*single).worker, 4294967295u32);
-        let displayed: bool = show_preview(single);
-        end_preview(single);
-        return displayed;
+        };
+        // Free the job only after the picture is shown.
+        let _job = single.finish();
+        return show_preview(&single.image);
     }
-    let signature: u64 = preview_key(o, camera);
-    if signature != last_signature {
+    let signature = preview_key(o, camera);
+    if signature != lock(&LIVE).signature {
         preview_stop();
-        last_signature = signature;
-        last_move = now;
-        if SetTimer(app.main, 7u64, 90u32, null_mut::<c_void>()) == 0 {
+        {
+            let mut state = lock(&LIVE);
+            state.signature = signature;
+            state.moved = now;
+        }
+        if SetTimer(app.main, 7, 90, null_mut()) == 0 {
             preview_stop();
         }
         return false;
     }
-    if live.is_null() && now - last_move >= 160u64 && app.drag == 0 && app.spin == 0.0 {
-        live = begin_preview(o, camera, false);
-        if live.is_null() {
-            KillTimer(app.main, 7u64);
+    let (idle, moved) = {
+        let state = lock(&LIVE);
+        (state.preview.is_none(), state.moved)
+    };
+    if idle && now.wrapping_sub(moved) >= 160 && app.drag == 0 && app.spin == 0.0 {
+        let preview = begin_preview(o, camera, false);
+        if preview.is_none() {
+            KillTimer(app.main, 7);
         }
+        lock(&LIVE).preview = preview;
     }
-    return show_preview(live);
+    live_image().is_some_and(|image| show_preview(&image))
 }
 
-unsafe extern "C" fn run_job(data: *mut c_void) -> u32 {
-    let j: *mut Job = data as *mut Job;
+/// # Safety
+/// The job's path, options and walk must stay valid until this returns.
+unsafe fn run_job(job: &mut Job) -> bool {
     let mut r: Route = zeroed::<Route>();
-    (*j).success = draw_sequence(j, &raw mut r);
+    let ok = draw_sequence(job, &raw mut r);
     release_route(&raw mut r);
-    trace_free(j);
-    return 0u32;
+    ok
+}
+
+/// State for the progress window. The window only ever borrows it, because
+/// setting its text can call the window procedure again.
+struct MediaTask {
+    control: Arc<Control>,
+    width: i32,
+    height: i32,
+    job: Cell<Option<Box<Job>>>,
+    worker: OnceCell<JoinHandle<(Box<Job>, bool)>>,
+}
+impl MediaTask {
+    /// # Safety
+    /// The job's path, options and walk must stay valid until the worker ends.
+    unsafe fn start(&self) {
+        let Some(mut job) = self.job.take() else {
+            return;
+        };
+        let worker = thread::Builder::new().spawn(move || {
+            // SAFETY: the caller keeps the borrowed values alive, and the job has
+            // moved to this thread.
+            let ok = unsafe { run_job(&mut job) };
+            (job, ok)
+        });
+        if let Ok(worker) = worker {
+            // The job was still here, so no worker has been stored yet.
+            let _ = self.worker.set(worker);
+        }
+    }
 }
 
 unsafe extern "C" fn progress(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut j: *mut Job = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut Job);
-    if msg == 272u32 {
-        j = lp as *mut Job;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        if SetTimer(h, 1u64, 100u32, null_mut::<c_void>()) != 0 {
-            (*j).worker = (_beginthreadex(
-                null_mut::<c_void>(),
-                0u32,
-                run_job as *mut c_void,
-                j as *mut c_void,
-                0u32,
-                null_mut::<u32>(),
-            ) as *mut c_void);
-        }
-        if (*j).worker.is_null() {
-            EndDialog(h, 0i64);
-        }
-        return 1i64;
+    // DWLP_USER, just past the message result and dialog procedure slots.
+    const USER: i32 = (size_of::<i64>() + size_of::<*mut c_void>()) as i32;
+    if msg == 272 {
+        SetWindowLongPtrW(h, USER, lp);
     }
-    if j.is_null() {
-        return 0i64;
+    // SAFETY: render_media passes a MediaTask that outlives the window, and this
+    // procedure only takes shared borrows of it.
+    let Some(task) = (GetWindowLongPtrW(h, USER) as *const MediaTask).as_ref() else {
+        return 0;
+    };
+    if msg == 272 {
+        if SetTimer(h, 1, 100, null_mut()) != 0 {
+            task.start();
+        }
+        if task.worker.get().is_none() {
+            EndDialog(h, 0);
+        }
+        return 1;
     }
-    if msg == 275u32 {
-        if WaitForSingleObject((*j).worker, 0u32) == 0u32 + 0u32 {
-            KillTimer(h, 1u64);
-            EndDialog(h, 1i64);
+    if msg == 275 {
+        if task.worker.get().is_some_and(JoinHandle::is_finished) {
+            KillTimer(h, 1);
+            EndDialog(h, 1);
         } else {
-            let completed = load_shared(&raw mut (*j).completed);
-            if completed == 0 || load_shared(&raw mut (*j).cancel) != 0 {
+            let completed = task.control.completed.load(Ordering::Acquire);
+            if completed == 0 || task.control.canceled() {
                 return 1;
             }
             let mut caption: [u16; 128] = [0; 128];
-            let total: i32 = load_shared(&raw mut (*j).frames) * (*j).height;
-            let percent: i32 = (((completed as i64) * 100i64) / (total as i64)) as i32;
+            let total = task.control.frames.load(Ordering::Acquire) * task.height;
+            let percent = (((completed as i64) * 100) / (total.max(1) as i64)) as i32;
             swprintf(
-                &raw mut caption as *mut u16,
-                (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
+                caption.as_mut_ptr(),
+                caption.len(),
                 wide_ptr!("%d x %d pixels, %d%% complete"),
-                (*j).width,
-                (*j).height,
+                task.width,
+                task.height,
                 percent,
             );
-            SetDlgItemTextW(h, 10, &raw mut caption as *mut u16);
-            SendDlgItemMessageW(h, 11, (1024 + 2) as u32, percent as u64, 0i64);
+            SetDlgItemTextW(h, 10, caption.as_mut_ptr());
+            SendDlgItemMessageW(h, 11, 1024 + 2, percent as u64, 0);
         }
-        return 1i64;
+        return 1;
     }
-    if msg == 16u32 || (msg == 273u32 && (((wp & 65535u64) as u16) as i32) == 2) {
-        _InterlockedExchange(&raw mut (*j).cancel, 1);
+    if msg == 16 || (msg == 273 && (wp & 65535) == 2) {
+        task.control.stop();
         EnableWindow(GetDlgItem(h, 2), 0);
         SetDlgItemTextW(h, 10, wide_ptr!("Stopping..."));
-        return 1i64;
+        return 1;
     }
-    return 0i64;
+    return 0;
 }
 
-unsafe fn whole(n: f64, lo: i32, hi: i32) -> bool {
-    return (n >= (lo as f64) && n <= (hi as f64) && n == floor(n));
+fn whole(n: f64, lo: i32, hi: i32) -> bool {
+    n >= (lo as f64) && n <= (hi as f64) && n == n.floor()
 }
 
 #[no_mangle]
@@ -2667,63 +2648,51 @@ pub unsafe extern "C" fn render_media(
     opt: *mut Json,
     walk: *mut Json,
 ) -> bool {
-    let movie: bool = command == ORBIT_FILE || command == WALK_FILE;
-    let pan: bool = command == PANORAMA_FILE;
-    let w: f64 = num(opt, c"width".as_ptr().cast_mut());
-    let h: f64 = if (pan as i32) != 0 {
-        (w / 2.0f64)
+    let movie = command == ORBIT_FILE || command == WALK_FILE;
+    let pan = command == PANORAMA_FILE;
+    let w = num(opt, c"width".as_ptr().cast_mut());
+    let h = if pan {
+        w / 2.0
     } else {
         num(opt, c"height".as_ptr().cast_mut())
     };
-    let samples: f64 = number(opt, c"samples".as_ptr().cast_mut(), 1.0f64);
-    let bounces: f64 = number(opt, c"bounces".as_ptr().cast_mut(), 0.0f64);
-    let fps: f64 = number(opt, c"fps".as_ptr().cast_mut(), 24.0f64);
-    let ev: f64 = num(opt, c"exposure".as_ptr().cast_mut());
-    let minimum: i32 = if command == R_EXPORT { 16 } else { 64 };
-    if !whole(w, minimum, if (movie as i32) != 0 { 4096 } else { 8192 })
-        || !whole(h, minimum, if (movie as i32) != 0 { 4096 } else { 8192 })
-        || w * h
-            > ((if (movie as i32) != 0 {
-                (4096 * 2304)
-            } else {
-                (if (pan as i32) != 0 {
-                    (8192 * 4096)
-                } else {
-                    16777216
-                })
-            }) as f64)
+    let samples = number(opt, c"samples".as_ptr().cast_mut(), 1.0);
+    let bounces = number(opt, c"bounces".as_ptr().cast_mut(), 0.0);
+    let fps = number(opt, c"fps".as_ptr().cast_mut(), 24.0);
+    let ev = num(opt, c"exposure".as_ptr().cast_mut());
+    let minimum = if command == R_EXPORT { 16 } else { 64 };
+    let (side, area) = if movie {
+        (4096, 4096 * 2304)
+    } else if pan {
+        (8192, 8192 * 4096)
+    } else {
+        (8192, 16777216)
+    };
+    if !whole(w, minimum, side)
+        || !whole(h, minimum, side)
+        || w * h > (area as f64)
         || !whole(samples, 1, if command == R_EXPORT { 100000 } else { 256 })
         || !whole(bounces, 0, 20)
         || !whole(fps, 1, 60)
-        || fabs(ev) > 10.0f64
-        || ((movie as i32) != 0 && (((w as i32) | (h as i32)) & 1) != 0)
+        || fabs(ev) > 10.0
+        || (movie && (((w as i32) | (h as i32)) & 1) != 0)
     {
         return false;
     }
-    let mut job: Job = Job {
-        command: command,
-        width: w as i32,
-        height: h as i32,
-        samples: samples as i32,
-        bounces: bounces as i32,
-        fps: fps as i32,
-        path: path,
-        options: opt,
-        walk: walk,
-        model: copy(plan()),
-        camera: node(OBJECT),
-        view: app.view,
-        level: app.level,
-        exposure: exp2(ev),
-        ..zeroed()
-    };
-    let recent: *mut Json = (if (pan as i32) != 0 && app.view == PLAN_VIEW {
+    let mut set = TraceSettings::new(command, w as i32, h as i32, samples as i32, bounces as i32);
+    set.exposure = ev.exp2();
+    let mut job = Job::new(set, copy(plan()), node(OBJECT));
+    job.fps = fps as i32;
+    job.path = path;
+    job.options = opt;
+    job.walk = walk;
+    let recent: *mut Json = if pan && app.view == PLAN_VIEW {
         recent_camera_pose()
     } else {
-        null_mut::<Json>()
-    });
+        null_mut()
+    };
     if !recent.is_null()
-        && (camera_usable(recent) as i32) != 0
+        && camera_usable(recent)
         && !is(
             recent,
             c"kind".as_ptr().cast_mut(),
@@ -2733,13 +2702,9 @@ pub unsafe extern "C" fn render_media(
         merge_fields(job.camera, recent);
         job.view = camera_view_kind(recent);
         let levels: *mut Json = get(job.model, c"levels".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(levels) {
-                if is(recent, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                    job.level = i;
-                }
-                i += 1;
+        for i in 0..count(levels) {
+            if is(recent, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
+                job.level = i;
             }
         }
     } else {
@@ -2754,29 +2719,34 @@ pub unsafe extern "C" fn render_media(
             app.lens
         },
     );
-    trace_settings(&raw mut job, options);
+    trace_settings(&mut job, options);
     drop(options);
-    if app.main.is_null() {
-        run_job(&raw mut job as *mut c_void);
+    let control = Arc::clone(&job.control);
+    let success = if app.main.is_null() {
+        run_job(&mut job)
     } else {
+        let task = MediaTask {
+            control: Arc::clone(&control),
+            width: w as i32,
+            height: h as i32,
+            job: Cell::new(Some(job)),
+            worker: OnceCell::new(),
+        };
         native_dialog(
             app.instance,
             (204u16 as u64) as *mut u16,
             app.main,
             progress as *mut c_void,
-            &raw mut job as i64,
+            &raw const task as i64,
         );
-        if !job.worker.is_null() {
-            WaitForSingleObject(job.worker, 4294967295u32);
-            CloseHandle(job.worker);
-        } else {
-            trace_free(&raw mut job);
-        }
-    }
-    drop(job.camera);
-    terrain_free(job.ground);
-    drop(job.model);
-    return (job.success as i32) != 0 || job.cancel != 0;
+        // Wait for the worker before the path, options and walk go away. The job
+        // comes back with the result and is freed on this thread.
+        task.worker
+            .into_inner()
+            .and_then(|worker| worker.join().ok())
+            .is_some_and(|(_job, ok)| ok)
+    };
+    success || control.canceled()
 }
 
 unsafe fn new_route() -> *mut Json {
@@ -2785,39 +2755,19 @@ unsafe fn new_route() -> *mut Json {
     let mut name: [i8; 64] = [0; 64];
     let paths: *mut Json = get(plan(), c"walkPaths".as_ptr().cast_mut());
     let n: i32 = count(paths);
-    let used: *mut bool = (calloc((n as usize) + 1usize, size_of::<bool>()) as *mut bool);
-    let mut next: i32 = 1;
-    if !used.is_null() {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(paths) {
-                {
-                    let s: *mut i8 = text(at(paths, i), c"name".as_ptr().cast_mut());
-                    if (strncmp(s, c"Path ".as_ptr().cast_mut(), 5usize) != 0
-                        || (*s.offset(5isize) as i32) < 49
-                        || (*s.offset(5isize) as i32) > 57)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mut end: *mut i8 = null_mut::<i8>();
-                    let v0: i32 = strtol(s.offset(5isize), &raw mut end, 10);
-                    if (*end) == 0 && v0 > 0 && v0 <= n {
-                        (*used.offset(v0 as isize)) = true;
-                    }
-                }
-                i += 1;
-            }
+    let mut used = vec![false; n.max(0) as usize + 1];
+    for i in 0..n {
+        let s: *mut i8 = text(at(paths, i), c"name".as_ptr().cast_mut());
+        if strncmp(s, c"Path ".as_ptr().cast_mut(), 5) != 0 || !(49..=57).contains(&*s.offset(5)) {
+            continue;
         }
-        while (next <= n && (*used.offset(next as isize) as i32) != 0) {
-            next += 1;
+        let mut end: *mut i8 = null_mut::<i8>();
+        let taken: i32 = strtol(s.offset(5), &raw mut end, 10);
+        if *end == 0 && taken > 0 && taken <= n {
+            used[taken as usize] = true;
         }
-        free(used as *mut c_void);
-    } else {
-        next = n + 1;
     }
+    let next = (1..=n).find(|&i| !used[i as usize]).unwrap_or(n + 1);
     snprintf(
         &raw mut name as *mut i8,
         size_of::<[i8; 64]>(),
@@ -2903,7 +2853,7 @@ pub unsafe extern "C" fn selected_path() -> *mut Json {
     if n == 0 || n > 4095 {
         return null_mut::<Json>();
     }
-    let chain: *mut V = (resize(null_mut::<c_void>(), 8192usize * size_of::<V>()) as *mut V);
+    let mut chain = vec![v(0.0, 0.0); 8192];
     let mut used: [bool; 4096] = [false; 4096];
     let mut a: i32 = 4096;
     let mut b: i32 = a;
@@ -2918,7 +2868,7 @@ pub unsafe extern "C" fn selected_path() -> *mut Json {
                         let mut i: i32 = 0;
                         'cycle2: while i < n {
                             {
-                                if *(&raw mut used as *mut bool).offset(i as isize) {
+                                if used[i as usize] {
                                     {
                                         i += 1;
                                         continue 'cycle2;
@@ -2949,14 +2899,13 @@ pub unsafe extern "C" fn selected_path() -> *mut Json {
                                 let mut prepend: bool = false;
                                 let mut reverse: bool = false;
                                 if k != 0 {
-                                    if (dist(*chain.offset((b - 1) as isize), start) <= 0.5f64) {
+                                    if (dist(chain[(b - 1) as usize], start) <= 0.5f64) {
                                         reverse = false;
-                                    } else if (dist(*chain.offset((b - 1) as isize), end) <= 0.5f64)
-                                    {
+                                    } else if (dist(chain[(b - 1) as usize], end) <= 0.5f64) {
                                         reverse = true;
-                                    } else if (dist(*chain.offset(a as isize), end) <= 0.5f64) {
+                                    } else if (dist(chain[a as usize], end) <= 0.5f64) {
                                         prepend = true;
-                                    } else if (dist(*chain.offset(a as isize), start) <= 0.5f64) {
+                                    } else if (dist(chain[a as usize], start) <= 0.5f64) {
                                         prepend = {
                                             let value = true;
                                             reverse = value;
@@ -2982,31 +2931,19 @@ pub unsafe extern "C" fn selected_path() -> *mut Json {
                                                 },
                                             ));
                                             if prepend {
-                                                (*chain.offset({
-                                                    let place = &raw mut a;
-                                                    *place -= 1;
-                                                    *place
-                                                }
-                                                    as isize)) = pt0;
+                                                a -= 1;
+                                                chain[a as usize] = pt0;
                                             } else {
-                                                (*chain.offset({
-                                                    let place = &raw mut b;
-                                                    let old = *place;
-                                                    *place += 1;
-                                                    old
-                                                }
-                                                    as isize)) = pt0;
+                                                chain[b as usize] = pt0;
+                                                b += 1;
                                             }
                                         }
                                         z += 1;
                                     }
                                 }
                                 closed = flag(o, c"closed".as_ptr().cast_mut());
-                                (*(&raw mut used as *mut bool).offset(i as isize)) = {
-                                    let value = true;
-                                    found = value;
-                                    value
-                                };
+                                used[i as usize] = true;
+                                found = true;
                                 break 'cycle2;
                             }
                             i += 1;
@@ -3019,8 +2956,7 @@ pub unsafe extern "C" fn selected_path() -> *mut Json {
                 k += 1;
             }
         }
-        if (b - a > 2 && dist(*chain.offset(a as isize), *chain.offset((b - 1) as isize)) <= 0.5f64)
-        {
+        if (b - a > 2 && dist(chain[a as usize], chain[(b - 1) as usize]) <= 0.5f64) {
             closed = true;
             b -= 1;
         }
@@ -3029,15 +2965,13 @@ pub unsafe extern "C" fn selected_path() -> *mut Json {
         {
             let mut i: i32 = a;
             while i < b {
-                push(points, point(*chain.offset(i as isize)));
+                push(points, point(chain[i as usize]));
                 i += 1;
             }
         }
-        free(chain as *mut c_void);
         setbool(walk, c"closed".as_ptr().cast_mut(), closed);
         return walk;
     }
-    free(chain as *mut c_void);
     return null_mut::<Json>();
 }
 
@@ -4005,4 +3939,276 @@ pub unsafe extern "C" fn media_command(mut cmd: i32) {
     free(path as *mut c_void);
     drop(opt);
     drop(walk);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec3(x: f64, y: f64, z: f64) -> V3 {
+        V3 { x, y, z }
+    }
+
+    fn close(a: V3, b: V3) -> bool {
+        let d = diff(a, b);
+        dot3(d, d) < 1e-20
+    }
+
+    fn random_mesh(n: usize) -> Vec<Facet> {
+        let mut seed = 12345;
+        (0..n)
+            .map(|i| Facet {
+                p: times(random_direction(&mut seed), 40.0),
+                ab: times(random_direction(&mut seed), 6.0),
+                ac: times(random_direction(&mut seed), 6.0),
+                color: if i % 3 == 0 { GLASS_BIT } else { i as u32 },
+                map: -1,
+                image: 0,
+            })
+            .collect()
+    }
+
+    fn settings_for(width: i32, height: i32) -> TraceSettings {
+        let mut set = TraceSettings::new(R_EXPORT, width, height, 1, 0);
+        set.lens = aim(false, ZERO, vec3(0.0, 0.0, -1.0), 60.0, false);
+        set.saturation = 1.0;
+        set.hue_cos = 1.0;
+        set.brightness = 1.0;
+        set.environment = 1.0;
+        set.lighting = 1.0;
+        set
+    }
+
+    fn buffers(width: usize, rows: usize) -> FrameBuffers {
+        FrameBuffers {
+            first_row: 0,
+            rows: rows as i32,
+            capacity_rows: rows as i32,
+            output_first: 0,
+            output_end: rows as i32,
+            pixels: vec![7; width * rows],
+            filtered: Vec::new(),
+            surfaces: Some(vec![7; width * rows]),
+            radiance: Some(vec![0.0; width * rows * 3]),
+        }
+    }
+
+    #[test]
+    fn tree_finds_the_same_faces_as_a_full_search() {
+        let mut faces = random_mesh(3000);
+        let mut tree = Vec::new();
+        build_tree(&mut faces, 0, 0, &mut tree, &Control::default());
+        assert!(tree.len() < 2 * faces.len());
+        let mut covered = vec![0; faces.len()];
+        for b in tree.iter().filter(|b| b.count > 0) {
+            for n in &mut covered[b.first as usize..(b.first + b.count) as usize] {
+                *n += 1;
+            }
+        }
+        assert!(covered.iter().all(|&n| n == 1));
+        // A one-leaf tree with unlimited bounds tests every face.
+        let far = 1e+30;
+        let flat = [Branch {
+            lo: vec3(-far, -far, -far),
+            hi: vec3(far, far, far),
+            first: 0,
+            count: faces.len() as i32,
+            second: 0,
+            axis: 0,
+        }];
+        let fast = Mesh3 {
+            faces: &faces,
+            tree: &tree,
+        };
+        let slow = Mesh3 {
+            faces: &faces,
+            tree: &flat,
+        };
+        let mut seed = 99;
+        let mut hits = 0;
+        for _ in 0..2000 {
+            let ray = Ray {
+                origin: times(random_direction(&mut seed), 60.0),
+                dir: random_direction(&mut seed),
+            };
+            let a = fast.hit(ray, 1e+12, false).map(|(_, d)| d);
+            let b = slow.hit(ray, 1e+12, false).map(|(_, d)| d);
+            assert_eq!(a, b);
+            hits += a.is_some() as i32;
+            let a = fast.hit(ray, 1e+12, true);
+            assert_eq!(a.is_some(), slow.hit(ray, 1e+12, true).is_some());
+            assert!(a.is_none_or(|(f, _)| f.color & GLASS_BIT == 0));
+        }
+        assert!(hits > 100);
+    }
+
+    #[test]
+    fn tree_handles_coincident_faces_and_empty_meshes() {
+        let mut faces = vec![random_mesh(1)[0]; 500];
+        let mut tree = Vec::new();
+        build_tree(&mut faces, 0, 0, &mut tree, &Control::default());
+        assert!(tree.iter().all(|b| b.count <= 8));
+        let empty = Mesh3 {
+            faces: &[],
+            tree: &[],
+        };
+        let ray = Ray {
+            origin: ZERO,
+            dir: WHITE,
+        };
+        assert!(empty.hit(ray, 1e+12, false).is_none());
+    }
+
+    #[test]
+    fn row_queue_gives_out_matching_disjoint_rows() {
+        let mut frame = buffers(5, 4);
+        frame.rows = 3;
+        for row in RowQueue::new(&mut frame, 5) {
+            assert_eq!(row.surfaces.unwrap(), [0; 5]);
+            row.pixels.fill(row.index as u32);
+            row.radiance.unwrap().fill(row.index as f32);
+        }
+        // The unused fourth row is left alone.
+        assert_eq!(frame.pixels[4..6], [0, 1]);
+        assert_eq!(frame.pixels[14..], [2, 7, 7, 7, 7, 7]);
+        assert_eq!(frame.radiance.unwrap()[29..31], [1.0, 2.0]);
+        assert_eq!(frame.surfaces.unwrap()[14..], [0, 7, 7, 7, 7, 7]);
+    }
+
+    #[test]
+    fn workers_match_a_single_thread() {
+        let (width, height) = (37, 23);
+        // SAFETY: zero is the empty state of these C structs, so the tracer gets
+        // no picture and no materials to read.
+        let mut data = TraceData {
+            set: settings_for(width, height),
+            sky: unsafe { zeroed() },
+            lights: unsafe { zeroed() },
+            book: unsafe { zeroed() },
+            faces: random_mesh(800),
+            tree: Vec::new(),
+        };
+        data.sky.background = 0x406080;
+        data.set.bounces = 2;
+        data.set.samples = 2;
+        let control = Control::default();
+        build_tree(&mut data.faces, 0, 0, &mut data.tree, &control);
+        let strip = Strip {
+            first_row: 0,
+            output_first: 1,
+            output_end: 5,
+        };
+        // SAFETY: as above.
+        let tracer = unsafe { data.tracer(true, &control) };
+        let run = |helpers| {
+            let mut frame = buffers(width as usize, height as usize);
+            let rows = Mutex::new(RowQueue::new(&mut frame, width));
+            thread::scope(|scope| {
+                for _ in 0..helpers {
+                    scope.spawn(|| tracer.scanlines(&rows, &strip));
+                }
+                tracer.scanlines(&rows, &strip);
+            });
+            core::mem::drop(rows);
+            (frame.pixels, frame.surfaces, frame.radiance)
+        };
+        let one = run(0);
+        assert_eq!(control.completed.load(Ordering::SeqCst), 4);
+        assert!(one == run(6));
+        assert!(one.1.unwrap().iter().any(|&id| id != 0));
+        // A canceled job leaves the image alone.
+        control.stop();
+        assert!(run(2).0.iter().all(|&p| p == 7));
+    }
+
+    #[test]
+    fn camera_rays_point_where_the_lens_does() {
+        let set = settings_for(200, 100);
+        let ray = set.primary(100.0, 50.0);
+        assert!(close(ray.dir, vec3(0.0, 0.0, -1.0)));
+        assert!(set.primary(200.0, 50.0).dir.x > 0.0);
+        assert!(set.primary(100.0, 0.0).dir.y > 0.0);
+        // A panorama's edges look backward and its top looks up.
+        let lens = &set.lens;
+        let ray = primary(lens, 200, 100, true, 200.0, 50.0);
+        assert!(close(ray.dir, vec3(0.0, 0.0, 1.0)));
+        let ray = primary(lens, 200, 100, true, 100.0, 0.0);
+        assert!(close(ray.dir, vec3(0.0, 1.0, 0.0)));
+        // Looking straight down still gives a usable frame.
+        let down = aim(false, ZERO, vec3(0.0, -5.0, 0.0), 60.0, true);
+        assert_eq!(down.scale, 30.0);
+        assert_eq!(dot3(down.right, down.forward), 0.0);
+        assert_eq!(dot3(down.up, down.up), 1.0);
+    }
+
+    #[test]
+    fn exposure_skips_bad_values_and_handles_empty_input() {
+        assert_eq!(exposure_gain(&mut []), (1.0, 8.0));
+        assert_eq!(exposure_gain(&mut [f64::NAN, f64::INFINITY]), (1.0, 8.0));
+        let (gain, peak) = exposure_gain(&mut [f64::NAN, 0.2, 0.2]);
+        assert!((gain - 1.0).abs() < 1e-12 && (peak - 2.4).abs() < 1e-12);
+        let mut limit = 0.0;
+        // SAFETY: a zero count reads no values.
+        let gain = unsafe { trace_exposure(null_mut(), 0, &raw mut limit) };
+        assert_eq!((gain, limit), (1.0, 8.0));
+    }
+
+    #[test]
+    fn smoothing_stays_on_one_surface() {
+        let control = Control::default();
+        let keys = [1, 1, 2, 2, 0, 1];
+        let pixels = [0x101010, 0x202020, 0xff0000, 0xff0000, 0x123456, 0x101010];
+        let mut out = [0; 6];
+        smooth_surfaces(6, false, &pixels, &keys, &mut out, &control);
+        assert_eq!(out[2..5], [0xff0000, 0xff0000, 0x123456]);
+        assert!(out[0] > 0x101010 && out[0] < 0x202020);
+        assert_eq!(out[5], 0x101010);
+        // A panorama also smooths across its left and right edges.
+        smooth_surfaces(6, true, &pixels, &keys, &mut out, &control);
+        assert!(out[5] > 0x101010);
+    }
+
+    #[test]
+    fn resampling_covers_both_sizes() {
+        let source = [0x010203, 0x040506, 0x070809, 0x0a0b0c];
+        let mut out = [0; 8];
+        resample(&source, (2, 2), &mut out, (4, 2));
+        assert_eq!(out[..4], [0x030201, 0x030201, 0x060504, 0x060504]);
+        let mut out = [0];
+        resample(&source, (2, 2), &mut out, (1, 1));
+        assert_eq!(out, [0x0c0b0a]);
+    }
+
+    #[test]
+    fn published_images_swap_channels_and_count_samples() {
+        let image = PreviewImage {
+            control: Arc::default(),
+            front: RwLock::new(vec![0; 2]),
+            width: 2,
+            height: 1,
+            limit: 4,
+            view: 0,
+            level: 0,
+            forward: ZERO,
+        };
+        image.publish(&[0x112233, 0xff0000], 3);
+        assert_eq!(image.published(), 3);
+        assert_eq!(*image.front.read().unwrap(), [0xff332211, 0xff0000ff]);
+    }
+
+    #[test]
+    fn pictures_turn_about_their_plant() {
+        let mut f = Facet {
+            p: vec3(3.0, 5.0, 2.0),
+            ab: vec3(1.0, 0.0, 0.0),
+            ac: vec3(0.0, 1.0, 0.0),
+            color: 0,
+            map: -1,
+            image: 1,
+        };
+        turn_facet(&mut f, v(2.0, 2.0), 3.141592653589793 / 2.0);
+        assert!(close(f.p, vec3(2.0, 5.0, 3.0)));
+        assert!(close(f.ab, vec3(0.0, 0.0, 1.0)));
+        assert!(close(f.ac, vec3(0.0, 1.0, 0.0)));
+    }
 }

@@ -1,19 +1,15 @@
 use crate::*;
-unsafe fn body_depth(o: *mut Json) -> f64 {
-    let d: f64 = num(o, c"depth".as_ptr().cast_mut());
+fn body_depth(o: PlanRef<'_>) -> f64 {
+    let d: f64 = o.num(c"depth");
     return d - clamp(
-        number(
-            get(o, c"props".as_ptr().cast_mut()),
-            c"hearthDepth".as_ptr().cast_mut(),
-            18.0f64,
-        ),
+        o.field(c"props").number(c"hearthDepth", 18.0f64),
         0.0f64,
         fmax(0.0f64, d - 14.0f64),
     );
 }
 
-unsafe fn face_dir(o: *mut Json) -> V {
-    return rotate(v(0.0f64, 1.0f64), num(o, c"rotation".as_ptr().cast_mut()));
+fn face_dir(o: PlanRef<'_>) -> V {
+    return rotate(v(0.0f64, 1.0f64), o.num(c"rotation"));
 }
 
 unsafe fn wall_contact(w: *mut Json, o: *mut Json, through: bool) -> bool {
@@ -36,7 +32,7 @@ unsafe fn wall_contact(w: *mut Json, o: *mut Json, through: bool) -> bool {
         return false;
     }
     let u: V = unit(vec(w));
-    let forward: V = face_dir(o);
+    let forward: V = face_dir(PlanRef::from_raw(o));
     let d: V = sub(xy(o), pt(w, c"a".as_ptr().cast_mut()));
     let t: f64 = dot(u, d);
     if t < 0.0f64 || t > length(vec(w)) || fabs(cross(u, forward)) < 0.995f64 {
@@ -44,7 +40,7 @@ unsafe fn wall_contact(w: *mut Json, o: *mut Json, through: bool) -> bool {
     }
     let side: f64 = cross(u, forward);
     let a: f64 = cross(u, d) - side * num(o, c"depth".as_ptr().cast_mut()) * 0.5f64;
-    let b: f64 = a + side * body_depth(o);
+    let b: f64 = a + side * body_depth(PlanRef::from_raw(o));
     let half: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
     if !through {
         return fabs(fabs(a) - half) <= 1.5f64;
@@ -85,7 +81,7 @@ pub unsafe extern "C" fn masonry_wall(p: *mut Json, o: *mut Json, inset: bool) -
                     }
                 }
                 let u: V = unit(vec(w));
-                let forward: V = face_dir(o);
+                let forward: V = face_dir(PlanRef::from_raw(o));
                 let side: f64 = (if cross(u, forward) > 0.0f64 {
                     1
                 } else {
@@ -130,11 +126,7 @@ unsafe fn roof_distance(c: *mut Chimney, q: V) -> f64 {
                 d,
                 dist(
                     q,
-                    closest(
-                        q,
-                        *(&raw mut (*c).q as *mut V).offset(j as isize),
-                        *(&raw mut (*c).q as *mut V).offset(((j + 1) % (*c).n) as isize),
-                    ),
+                    closest(q, (*c).q[j as usize], (*c).q[((j + 1) % (*c).n) as usize]),
                 ),
             );
             j += 1;
@@ -174,18 +166,12 @@ unsafe fn high_roof(p: *mut Json, c: *mut Chimney) -> f64 {
                     let mut j: i32 = 0;
                     while j < (*c).n {
                         {
-                            let q: V = add(
-                                *(&raw mut (*c).q as *mut V).offset(j as isize),
-                                mul(uphill, radius),
-                            );
+                            let q: V = add((*c).q[j as usize], mul(uphill, radius));
                             if in_outline(poly, q) {
                                 top = fmax(top, roof_z(r, q));
                             }
-                            if in_outline(poly, *(&raw mut (*c).q as *mut V).offset(j as isize)) {
-                                top = fmax(
-                                    top,
-                                    roof_z(r, *(&raw mut (*c).q as *mut V).offset(j as isize)),
-                                );
+                            if in_outline(poly, (*c).q[j as usize]) {
+                                top = fmax(top, roof_z(r, (*c).q[j as usize]));
                             }
                         }
                         j += 1;
@@ -222,9 +208,8 @@ unsafe fn high_roof(p: *mut Json, c: *mut Chimney) -> f64 {
                                 let mut k: i32 = 0;
                                 'cycle4: while k < (*c).n {
                                     {
-                                        let x: V = *(&raw mut (*c).q as *mut V).offset(k as isize);
-                                        let y: V = *(&raw mut (*c).q as *mut V)
-                                            .offset(((k + 1) % (*c).n) as isize);
+                                        let x: V = (*c).q[k as usize];
+                                        let y: V = (*c).q[((k + 1) % (*c).n) as usize];
                                         let axis: V = unit(sub(y, x));
                                         let diff: V = sub(x, a);
                                         let across: f64 = cross(dir, diff);
@@ -335,7 +320,7 @@ pub unsafe extern "C" fn chimney_info(p: *mut Json, o: *mut Json, out: *mut Chim
         roof: -(1e+300f64 as f32) as f64,
         ceiling: elev + num(l, c"height".as_ptr().cast_mut()),
         pipe: pipe,
-        ..zeroed()
+        ..Default::default()
     };
     if pipe {
         r.center = cabinet_xy(
@@ -348,7 +333,7 @@ pub unsafe extern "C" fn chimney_info(p: *mut Json, o: *mut Json, out: *mut Chim
         {
             let mut i: i32 = 0;
             while i < r.n {
-                (*(&raw mut r.q as *mut V).offset(i as isize)) = add(
+                r.q[i as usize] = add(
                     r.center,
                     rotate(
                         v(4.5f64, 0.0f64),
@@ -405,7 +390,7 @@ pub unsafe extern "C" fn chimney_info(p: *mut Json, o: *mut Json, out: *mut Chim
                 (if (r.exterior as i32) != 0 {
                     48.0f64
                 } else {
-                    body_depth(o)
+                    body_depth(PlanRef::from_raw(o))
                 })
             },
         );
@@ -419,17 +404,11 @@ pub unsafe extern "C" fn chimney_info(p: *mut Json, o: *mut Json, out: *mut Chim
         };
         let y: f64 = (-c.depth) * 0.5f64 - (if (r.exterior as i32) != 0 { d } else { 0.0f64 });
         r.n = 4;
-        (*(&raw mut r.q as *mut V).offset(0isize)) = cabinet_xy(c, x, y);
-        (*(&raw mut r.q as *mut V).offset(1isize)) = cabinet_xy(c, x + w, y);
-        (*(&raw mut r.q as *mut V).offset(2isize)) = cabinet_xy(c, x + w, y + d);
-        (*(&raw mut r.q as *mut V).offset(3isize)) = cabinet_xy(c, x, y + d);
-        r.center = mul(
-            add(
-                *(&raw mut r.q as *mut V).offset(0isize),
-                *(&raw mut r.q as *mut V).offset(2isize),
-            ),
-            0.5f64,
-        );
+        r.q[0] = cabinet_xy(c, x, y);
+        r.q[1] = cabinet_xy(c, x + w, y);
+        r.q[2] = cabinet_xy(c, x + w, y + d);
+        r.q[3] = cabinet_xy(c, x, y + d);
+        r.center = mul(add(r.q[0], r.q[2]), 0.5f64);
     }
     let mut highest: f64 = -(1e+300f64 as f32) as f64;
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
@@ -485,7 +464,7 @@ pub unsafe extern "C" fn chimney_list(s: *mut Scene) {
         'cycle1: while i < count(a) {
             {
                 let o: *mut Json = at(a, i);
-                let mut c: Chimney = zeroed::<Chimney>();
+                let mut c: Chimney = Chimney::default();
                 if get(
                     get(definition((*s).lib, o), c"fx".as_ptr().cast_mut()),
                     c"chimney".as_ptr().cast_mut(),
@@ -506,9 +485,8 @@ pub unsafe extern "C" fn chimney_list(s: *mut Scene) {
                     ) as *mut Chimney);
                 }
                 (*(*s).stacks.offset({
-                    let place = &raw mut (*s).nstacks;
-                    let old = *place;
-                    *place += 1;
+                    let old = (*s).nstacks;
+                    (*s).nstacks += 1;
                     old
                 } as isize)) = c;
                 if (*s).nstacks == 1024 {
@@ -528,7 +506,7 @@ unsafe fn add_cut(cuts: *mut *mut Json, c: *mut Chimney) {
     {
         let mut i: i32 = 0;
         while i < (*c).n {
-            push(q, point(*(&raw mut (*c).q as *mut V).offset(i as isize)));
+            push(q, point((*c).q[i as usize]));
             i += 1;
         }
     }
@@ -669,12 +647,12 @@ pub unsafe extern "C" fn masonry_cuts(s: *mut Scene, wall: *mut Json) -> *mut Js
                         continue 'cycle2;
                     }
                 }
-                let mut box_: Bounds = zeroed::<Bounds>();
+                let mut box_: Bounds = Bounds::default();
                 {
                     let mut j: i32 = 0;
                     while j < c.n {
                         {
-                            let p: V = sub(*(&raw mut c.q as *mut V).offset(j as isize), start);
+                            let p: V = sub(c.q[j as usize], start);
                             include(&raw mut box_, v(dot(u, p), cross(u, p)));
                         }
                         j += 1;
@@ -703,7 +681,7 @@ unsafe fn part(s: *mut Scene, o: *mut Json, slot: *mut i8, color0: u32) -> u32 {
     );
 }
 
-unsafe fn raise_point(p: V, z: f64) -> V3 {
+fn raise_point(p: V, z: f64) -> V3 {
     return V3 {
         x: p.x,
         y: z,
@@ -803,7 +781,7 @@ pub unsafe extern "C" fn chimney_model(s: *mut Scene) {
                     let stone: u32 = part(s, o, c"masonry".as_ptr().cast_mut(), 10249552u32);
                     model_block(s, &raw mut c.q as *mut V, bottom, top, stone);
                     if top == c.top {
-                        let mut q: [V; 4] = [zeroed::<V>(); 4];
+                        let mut q: [V; 4] = [V::default(); 4];
                         if offset_ring(&raw mut c.q as *mut V, 4, -1.5f64, &raw mut q as *mut V) {
                             model_block(
                                 s,
@@ -815,17 +793,7 @@ pub unsafe extern "C" fn chimney_model(s: *mut Scene) {
                         }
                         let radius: f64 = fmin(
                             5.0f64,
-                            0.36f64
-                                * fmin(
-                                    dist(
-                                        *(&raw mut c.q as *mut V).offset(0isize),
-                                        *(&raw mut c.q as *mut V).offset(1isize),
-                                    ),
-                                    dist(
-                                        *(&raw mut c.q as *mut V).offset(1isize),
-                                        *(&raw mut c.q as *mut V).offset(2isize),
-                                    ),
-                                ),
+                            0.36f64 * fmin(dist(c.q[0], c.q[1]), dist(c.q[1], c.q[2])),
                         );
                         pipe_segment(
                             s,
@@ -1066,7 +1034,7 @@ pub unsafe extern "C" fn hearth_mesh(s: *mut Scene, o: *mut Json, base: f64) -> 
         return false;
     }
     let face: f64 = if (masonry as i32) != 0 {
-        (body_depth(o) - d)
+        (body_depth(PlanRef::from_raw(o)) - d)
     } else {
         (d - fmin(12.0f64, d * 0.6f64))
     };

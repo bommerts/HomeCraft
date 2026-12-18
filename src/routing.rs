@@ -2,23 +2,23 @@ use crate::*;
 /* Ports use object-local coordinates. A double vanity has two distinct drain
 keys, so changing its size or rotation keeps both connections attached. */
 
-unsafe fn quarter(x: f64) -> f64 {
+fn quarter(x: f64) -> f64 {
     return floor(x * 4.0f64 + 0.5f64) * 0.25f64;
 }
 
-unsafe fn local_point(o: *mut Json, x: f64, y: f64) -> V {
+fn local_point(o: PlanRef<'_>, x: f64, y: f64) -> V {
     let p: V = add(
-        xy(o),
+        o.xy(),
         rotate(
             v(
-                if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
+                if (o.flag(c"mirrored") as i32) != 0 {
                     (-x)
                 } else {
                     x
                 },
                 y,
             ),
-            num(o, c"rotation".as_ptr().cast_mut()),
+            o.num(c"rotation"),
         ),
     );
     return v(quarter(p.x), quarter(p.y));
@@ -109,10 +109,10 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
     let mut ventY: f64 = (-d) - 2.0f64;
     if !cabinet_type(o).is_null() {
         let c: Cabinet = cabinet(p, o);
-        let mut b: [Basin; 2] = [zeroed::<Basin>(); 2];
+        let mut b: [Basin; 2] = [Basin::default(); 2];
         let n: i32 = cabinet_basins(c, &raw mut b as *mut Basin);
         units0 = 0;
-        if n != 0 && !(*(&raw mut b as *mut Basin).offset(0isize)).cooktop {
+        if n != 0 && !b[0].cooktop {
             prof = property(
                 app.lib.data,
                 if (c.vanity as i32) != 0 {
@@ -122,23 +122,17 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
                 },
             );
             units0 = if (c.vanity as i32) != 0 { n } else { 1 };
-            let mut rear: f64 = (*(&raw mut b as *mut Basin).offset(0isize)).center.y
-                - (*(&raw mut b as *mut Basin).offset(0isize)).d * 0.5f64;
+            let mut rear: f64 = b[0].center.y - b[0].d * 0.5f64;
             {
                 let mut i: i32 = 0;
                 while i < n {
                     {
-                        rear = fmin(
-                            rear,
-                            (*(&raw mut b as *mut Basin).offset(i as isize)).center.y
-                                - (*(&raw mut b as *mut Basin).offset(i as isize)).d * 0.5f64,
-                        );
-                        (*(&raw mut center as *mut f64).offset(i as isize)) =
-                            if (c.vanity as i32) != 0 {
-                                (*(&raw mut b as *mut Basin).offset(i as isize)).center.x
-                            } else {
-                                (*(&raw mut b as *mut Basin).offset(0isize)).faucet.x
-                            };
+                        rear = fmin(rear, b[i as usize].center.y - b[i as usize].d * 0.5f64);
+                        center[i as usize] = if (c.vanity as i32) != 0 {
+                            b[i as usize].center.x
+                        } else {
+                            b[0].faucet.x
+                        };
                     }
                     i += 1;
                 }
@@ -169,7 +163,7 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
                         id(o)
                     );
                 }
-                let x: f64 = *(&raw mut center as *mut f64).offset(k as isize);
+                let x: f64 = center[k as usize];
                 let rise: f64 = num(prof, c"supplyHeight".as_ptr().cast_mut());
                 let size: f64 = num(prof, c"supplySize".as_ptr().cast_mut());
                 if flag(prof, c"hot".as_ptr().cast_mut()) {
@@ -179,7 +173,7 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
                         c"hot".as_ptr().cast_mut(),
                         c"hot".as_ptr().cast_mut(),
                         local_point(
-                            o,
+                            PlanRef::from_raw(o),
                             x - (if (flag(prof, c"cold".as_ptr().cast_mut()) as i32) != 0 {
                                 off
                             } else {
@@ -198,7 +192,7 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
                         c"cold".as_ptr().cast_mut(),
                         c"cold".as_ptr().cast_mut(),
                         local_point(
-                            o,
+                            PlanRef::from_raw(o),
                             x + (if (flag(prof, c"hot".as_ptr().cast_mut()) as i32) != 0 {
                                 off
                             } else {
@@ -211,13 +205,13 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
                     );
                 }
                 if flag(prof, c"drain".as_ptr().cast_mut()) {
-                    let vent: V = local_point(o, x, ventY);
+                    let vent: V = local_point(PlanRef::from_raw(o), x, ventY);
                     let drain: *mut Json = add_port(
                         ports,
                         &raw mut key as *mut i8,
                         c"drain".as_ptr().cast_mut(),
                         c"dwv".as_ptr().cast_mut(),
-                        local_point(o, x, drainY),
+                        local_point(PlanRef::from_raw(o), x, drainY),
                         num(prof, c"drainSize".as_ptr().cast_mut()),
                         num(prof, c"drainHeight".as_ptr().cast_mut()),
                     );
@@ -272,7 +266,11 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
             id(o),
             c"gas".as_ptr().cast_mut(),
             c"gas".as_ptr().cast_mut(),
-            local_point(o, fmin(w * 0.25f64, 6.0f64), (-d) + fmin(2.0f64, d)),
+            local_point(
+                PlanRef::from_raw(o),
+                fmin(w * 0.25f64, 6.0f64),
+                (-d) + fmin(2.0f64, d),
+            ),
             0.5f64,
             fmax(h, z),
         );
@@ -292,7 +290,7 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
             id(o),
             c"wh-hot".as_ptr().cast_mut(),
             c"hot".as_ptr().cast_mut(),
-            local_point(o, r * 0.62f64, (-r) * 0.2f64),
+            local_point(PlanRef::from_raw(o), r * 0.62f64, (-r) * 0.2f64),
             0.75f64,
             top,
         );
@@ -301,7 +299,7 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
             id(o),
             c"wh-cold".as_ptr().cast_mut(),
             c"cold".as_ptr().cast_mut(),
-            local_point(o, (-r) * 0.62f64, (-r) * 0.2f64),
+            local_point(PlanRef::from_raw(o), (-r) * 0.62f64, (-r) * 0.2f64),
             0.75f64,
             top,
         );
@@ -385,7 +383,7 @@ pub unsafe extern "C" fn mep_ports(p: *mut Json, o: *mut Json) -> *mut Json {
             },
             c"air".as_ptr().cast_mut(),
             if (wall as i32) != 0 {
-                local_point(o, 0.0f64, -d)
+                local_point(PlanRef::from_raw(o), 0.0f64, -d)
             } else {
                 xy(o)
             },
@@ -536,7 +534,7 @@ struct RouteWall {
     pub exterior: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct WallLine {
     pub base: f64,
     pub half: f64,
@@ -547,7 +545,7 @@ struct WallLine {
     pub segments: *mut Range1,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Trunk {
     pub vertical: bool,
     pub side: i32,
@@ -555,7 +553,7 @@ struct Trunk {
     pub half: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Network {
     pub walls: *mut RouteWall,
     pub n: i32,
@@ -569,11 +567,11 @@ struct Network {
     pub budget: u64,
     pub limit: bool,
 }
-unsafe fn axis(a: V, vertical: bool) -> f64 {
+fn axis(a: V, vertical: bool) -> f64 {
     return if (vertical as i32) != 0 { a.y } else { a.x };
 }
 
-unsafe fn coord(s: f64, c: f64, vertical: bool) -> V {
+fn coord(s: f64, c: f64, vertical: bool) -> V {
     return if (vertical as i32) != 0 {
         v(c, s)
     } else {
@@ -618,13 +616,12 @@ unsafe fn group_lines(net: *mut Network, vertical: bool) {
                 }
                 if i == n {
                     (*groups.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = WallLine {
                         base: base,
-                        ..zeroed()
+                        ..Default::default()
                     };
                 }
                 let g: *mut WallLine = groups.offset(i as isize);
@@ -645,9 +642,8 @@ unsafe fn group_lines(net: *mut Network, vertical: bool) {
                     ((((*g).n as usize) + 1usize) * size_of::<Range1>()),
                 ) as *mut Range1);
                 (*(*g).segments.offset({
-                    let place = &raw mut (*g).n;
-                    let old = *place;
-                    *place += 1;
+                    let old = (*g).n;
+                    (*g).n += 1;
                     old
                 } as isize)) = Range1 {
                     lo: fmin(a, b),
@@ -669,8 +665,8 @@ unsafe fn group_lines(net: *mut Network, vertical: bool) {
             i += 1;
         }
     }
-    (*(&raw mut (*net).groups as *mut *mut WallLine).offset(vertical as isize)) = groups;
-    (*(&raw mut (*net).ng as *mut i32).offset(vertical as isize)) = n;
+    (*net).groups[vertical as usize] = groups;
+    (*net).ng[vertical as usize] = n;
 }
 
 unsafe fn read_walls(net: *mut Network) {
@@ -723,9 +719,8 @@ unsafe fn read_walls(net: *mut Network) {
                 let n: V = perp(unit(sub(e.b, e.a)));
                 let ext: bool = ((e.left >= 0) as i32) != ((e.right >= 0) as i32);
                 (*(*net).walls.offset({
-                    let place = &raw mut (*net).n;
-                    let old = *place;
-                    *place += 1;
+                    let old = (*net).n;
+                    (*net).n += 1;
                     old
                 } as isize)) = RouteWall {
                     a: e.a,
@@ -750,19 +745,14 @@ unsafe fn free_network(net: *mut Network) {
             {
                 {
                     let mut i: i32 = 0;
-                    while (i < (*(&raw mut (*net).ng as *mut i32).offset(k as isize))) {
+                    while (i < (*net).ng[k as usize]) {
                         free(
-                            (*(*(&raw mut (*net).groups as *mut *mut WallLine).offset(k as isize))
-                                .offset(i as isize))
-                            .segments as *mut c_void,
+                            (*(*net).groups[k as usize].offset(i as isize)).segments as *mut c_void,
                         );
                         i += 1;
                     }
                 }
-                free(
-                    *(&raw mut (*net).groups as *mut *mut WallLine).offset(k as isize)
-                        as *mut c_void,
-                );
+                free((*net).groups[k as usize] as *mut c_void);
             }
             k += 1;
         }
@@ -832,7 +822,7 @@ unsafe fn crossings(net: *mut Network, a: V, b: V) -> i32 {
     return n;
 }
 
-unsafe fn trunk_at(t: Trunk, gap: f64, shift: f64) -> f64 {
+fn trunk_at(t: Trunk, gap: f64, shift: f64) -> f64 {
     return t.base
         + (if t.side != 0 {
             ((t.side as f64) * (t.half + gap))
@@ -849,7 +839,7 @@ unsafe fn choose_trunk(
     gap: f64,
 ) -> Trunk {
     let mut best: f64 = f64::INFINITY;
-    let mut line: Trunk = zeroed::<Trunk>();
+    let mut line: Trunk = Trunk::default();
     let values: *mut f64 = (resize(
         null_mut::<c_void>(),
         (((n as usize) + 1usize) * size_of::<f64>()),
@@ -885,15 +875,12 @@ unsafe fn choose_trunk(
                     * 0.5f64;
                 {
                     let mut i: i32 = -1i32;
-                    'cycle3: while (i < (*(&raw mut (*net).ng as *mut i32).offset(k as isize))
-                        && !(*net).limit)
-                    {
+                    'cycle3: while (i < (*net).ng[k as usize] && !(*net).limit) {
                         {
                             let g: *mut WallLine = (if i < 0 {
                                 null_mut::<WallLine>()
                             } else {
-                                (*(&raw mut (*net).groups as *mut *mut WallLine).offset(k as isize))
-                                    .offset(i as isize)
+                                (*net).groups[k as usize].offset(i as isize)
                             });
                             let covered: f64 = if !g.is_null() {
                                 coverage(g, lo, hi)
@@ -979,7 +966,7 @@ unsafe fn choose_trunk(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct LegSet {
     pub leg: *mut f64,
     pub avoid: *mut f64,
@@ -1025,13 +1012,9 @@ unsafe fn wall_leg(net: *mut Network, a: V, b: V, vert: bool, gap: f64, used: Le
     let mut best: f64 = 0.6f64 * span + ((24 * crossings(net, a, b)) as f64);
     {
         let mut j: i32 = 0;
-        'cycle1: while (j < (*(&raw mut (*net).ng as *mut i32).offset(vert as isize))
-            && !(*net).limit)
-        {
+        'cycle1: while (j < (*net).ng[vert as usize] && !(*net).limit) {
             {
-                let g: *mut WallLine = (*(&raw mut (*net).groups as *mut *mut WallLine)
-                    .offset(vert as isize))
-                .offset(j as isize);
+                let g: *mut WallLine = (*net).groups[vert as usize].offset(j as isize);
                 let covered: f64 = coverage(g, lo, hi);
                 if covered < span * 0.5f64 {
                     {
@@ -1101,7 +1084,7 @@ unsafe fn wall_leg(net: *mut Network, a: V, b: V, vert: bool, gap: f64, used: Le
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Service {
     pub kind: *mut i8,
     pub route: *mut i8,
@@ -1267,7 +1250,7 @@ unsafe fn route_lines(
     let mut entry: f64 = 0.0f64;
     let mut lo: f64 = 0.0f64;
     let mut hi: f64 = 0.0f64;
-    let mut main_path: [V; 5] = [zeroed::<V>(); 5];
+    let mut main_path: [V; 5] = [V::default(); 5];
     let mut m: i32 = 0;
     {
         let mut attempt: i32 = 0;
@@ -1279,44 +1262,39 @@ unsafe fn route_lines(
                     coord(axis(start, vert), c, vert),
                     !vert,
                     spec.gap,
-                    zeroed::<LegSet>(),
+                    LegSet::default(),
                 );
                 hi = fmax(high, entry);
                 lo = fmin(low, entry);
                 let to_high: bool = hi - entry >= entry - lo;
                 m = 0;
                 if attempt != 0 {
-                    (*(&raw mut main_path as *mut V).offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
+                    main_path[{
+                        let old = m;
+                        m += 1;
                         old
-                    } as isize)) = source;
+                    } as usize] = source;
                 }
-                (*(&raw mut main_path as *mut V).offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
+                main_path[{
+                    let old = m;
+                    m += 1;
                     old
-                } as isize)) = start;
-                (*(&raw mut main_path as *mut V).offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
+                } as usize] = start;
+                main_path[{
+                    let old = m;
+                    m += 1;
                     old
-                } as isize)) = coord(entry, axis(start, !vert), vert);
-                (*(&raw mut main_path as *mut V).offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
+                } as usize] = coord(entry, axis(start, !vert), vert);
+                main_path[{
+                    let old = m;
+                    m += 1;
                     old
-                } as isize)) = coord(entry, c, vert);
-                (*(&raw mut main_path as *mut V).offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
+                } as usize] = coord(entry, c, vert);
+                main_path[{
+                    let old = m;
+                    m += 1;
                     old
-                } as isize)) = coord(if (to_high as i32) != 0 { hi } else { lo }, c, vert);
+                } as usize] = coord(if (to_high as i32) != 0 { hi } else { lo }, c, vert);
                 if !spec.avoid_inlet || !crosses_inlet(&raw mut main_path as *mut V, m, spec.inlet)
                 {
                     break 'cycle3;
@@ -1374,13 +1352,8 @@ unsafe fn route_lines(
                     {
                         let mut j: i32 = 0;
                         'cycle5: while (j < ((size_of::<[f64; 4]>() / size_of::<f64>()) as i32)) {
-                            if !occupied(
-                                used,
-                                s + (*(&raw mut offsets as *mut f64).offset(j as isize)),
-                                1.5f64,
-                                false,
-                            ) {
-                                k = s + (*(&raw mut offsets as *mut f64).offset(j as isize));
+                            if !occupied(used, s + offsets[j as usize], 1.5f64, false) {
+                                k = s + offsets[j as usize];
                                 break 'cycle5;
                             }
                             j += 1;
@@ -1486,9 +1459,8 @@ unsafe fn select_ports(net: *mut Network, kind: *mut i8, out: *mut *mut Json) ->
         while i < count((*net).ports) {
             if is(at((*net).ports, i), c"type".as_ptr().cast_mut(), kind) {
                 (*out.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = at((*net).ports, i);
             }
@@ -1514,8 +1486,16 @@ unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json)
         num(heater, c"width".as_ptr().cast_mut()),
         num(heater, c"depth".as_ptr().cast_mut()),
     ) * 0.5f64;
-    let hot: V = local_point(heater, radius * 0.62f64, (-radius) * 0.2f64);
-    let cold: V = local_point(heater, (-radius) * 0.62f64, (-radius) * 0.2f64);
+    let hot: V = local_point(
+        PlanRef::from_raw(heater),
+        radius * 0.62f64,
+        (-radius) * 0.2f64,
+    );
+    let cold: V = local_point(
+        PlanRef::from_raw(heater),
+        (-radius) * 0.62f64,
+        (-radius) * 0.2f64,
+    );
     let top: f64 = height_at(
         net,
         heater,
@@ -1528,9 +1508,8 @@ unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json)
         setnum(inlet, c"size".as_ptr().cast_mut(), 0.75f64);
         (*ports.offset(
             (nh + {
-                let place = &raw mut nc;
-                let old = *place;
-                *place += 1;
+                let old = nc;
+                nc += 1;
                 old
             }) as isize,
         )) = inlet;
@@ -1577,7 +1556,7 @@ unsafe fn water_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json)
             shift: 3.0f64,
             size: 0.75f64,
             rise: h,
-            ..zeroed()
+            ..Default::default()
         };
         route_lines(
             net,
@@ -1601,7 +1580,7 @@ unsafe fn drainage(net: *mut Network, ports: *mut *mut Json) {
         return;
     }
     let mut main_size: f64 = 2.0f64;
-    let mut center: V = zeroed::<V>();
+    let mut center: V = V::default();
     {
         let mut i: i32 = 0;
         while i < n {
@@ -1653,7 +1632,7 @@ unsafe fn drainage(net: *mut Network, ports: *mut *mut Json) {
         rise: (-num((*net).level, c"floorThickness".as_ptr().cast_mut())) - 12.0f64,
         width: 0.0f64,
         drain: true,
-        ..zeroed()
+        ..Default::default()
     };
     route_lines(
         net,
@@ -1688,9 +1667,8 @@ unsafe fn drainage(net: *mut Network, ports: *mut *mut Json) {
                 }
                 if j == n {
                     (*ports.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = *ports.offset(i as isize);
                 }
@@ -1726,7 +1704,7 @@ unsafe fn drainage(net: *mut Network, ports: *mut *mut Json) {
         shift: -14i32 as f64,
         size: 2.0f64,
         rise: h,
-        ..zeroed()
+        ..Default::default()
     };
     t = choose_trunk(net, stack, ports, n, 17.0f64);
     route_lines(
@@ -1805,7 +1783,7 @@ unsafe fn gas_supply(net: *mut Network, route: *mut i8, ports: *mut *mut Json) {
         shift: 8.0f64,
         size: if n > 4 { 1.0f64 } else { 0.75f64 },
         rise: rise,
-        ..zeroed()
+        ..Default::default()
     };
     route_lines(
         net,
@@ -1891,7 +1869,7 @@ unsafe fn ventilation(net: *mut Network, ports: *mut *mut Json) {
                 );
                 let h: f64 = num(unit0, c"height".as_ptr().cast_mut());
                 let source: V = local_point(
-                    unit0,
+                    PlanRef::from_raw(unit0),
                     0.0f64,
                     (side as f64) * num(unit0, c"depth".as_ptr().cast_mut()) * 0.25f64,
                 );
@@ -1916,7 +1894,7 @@ unsafe fn ventilation(net: *mut Network, ports: *mut *mut Json) {
                     size: 8.0f64,
                     rise: rise,
                     width: w,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let t: Trunk = choose_trunk(net, source, all, n, spec.gap);
                 route_lines(
@@ -1953,13 +1931,7 @@ unsafe fn signature(p: *mut Json, level: *mut i8, hvac: bool, out: *mut i8) {
             {
                 let mut j: i32 = 0;
                 while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                    h = json_stamp(
-                        h,
-                        get(
-                            at(levels, i),
-                            *(&raw mut dims as *mut *mut i8).offset(j as isize),
-                        ),
-                    );
+                    h = json_stamp(h, get(at(levels, i), dims[j as usize]));
                     j += 1;
                 }
             }
@@ -1980,13 +1952,7 @@ unsafe fn signature(p: *mut Json, level: *mut i8, hvac: bool, out: *mut i8) {
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                        h = json_stamp(
-                            h,
-                            get(
-                                at(walls, i),
-                                *(&raw mut wall_fields as *mut *mut i8).offset(j as isize),
-                            ),
-                        );
+                        h = json_stamp(h, get(at(walls, i), wall_fields[j as usize]));
                         j += 1;
                     }
                 }
@@ -2076,10 +2042,7 @@ unsafe fn signature(p: *mut Json, level: *mut i8, hvac: bool, out: *mut i8) {
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 12]>() / size_of::<*mut i8>()) as i32)) {
-                        h = json_stamp(
-                            h,
-                            get(o, *(&raw mut fields as *mut *mut i8).offset(j as isize)),
-                        );
+                        h = json_stamp(h, get(o, fields[j as usize]));
                         j += 1;
                     }
                 }
@@ -2102,7 +2065,7 @@ unsafe fn generate(p: *mut Json, level: *mut i8, hvac: bool, opts: *mut Json) ->
         ports: level_ports(p, level),
         opts: opts,
         budget: 30000000u64,
-        ..zeroed()
+        ..Default::default()
     };
     if count(net.ports) > 4096 {
         free_network(&raw mut net);
@@ -2370,7 +2333,7 @@ pub unsafe extern "C" fn follow_systems(p: *mut Json, migration: bool) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct RouteDialog {
     pub options: *mut Json,
     pub runs: *mut Json,
@@ -2400,10 +2363,7 @@ unsafe fn update_route(d: *mut RouteDialog, opts: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            stamp = json_stamp(
-                stamp,
-                get(opts, *(&raw mut keys as *mut *mut i8).offset(i as isize)),
-            );
+            stamp = json_stamp(stamp, get(opts, keys[i as usize]));
             i += 1;
         }
     }
@@ -2528,12 +2488,8 @@ unsafe extern "C" fn route_diagram(
                         'cycle2: while (j
                             < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32))
                         {
-                            if is(
-                                run,
-                                c"kind".as_ptr().cast_mut(),
-                                *(&raw mut kinds as *mut *mut i8).offset(j as isize),
-                            ) {
-                                *(&raw mut length0 as *mut f64).offset(j as isize) +=
+                            if is(run, c"kind".as_ptr().cast_mut(), kinds[j as usize]) {
+                                length0[j as usize] +=
                                     site_path_length(get(run, c"pts".as_ptr().cast_mut()), false);
                                 break 'cycle2;
                             }
@@ -2568,14 +2524,10 @@ unsafe extern "C" fn route_diagram(
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                if (*(&raw mut length0 as *mut f64).offset(i as isize)) > 0.0f64 {
+                if length0[i as usize] > 0.0f64 {
                     let mut size: [i8; 64] = [0; 64];
                     let mut text0: [u16; 64] = [0; 64];
-                    plan_length(
-                        &raw mut size as *mut i8,
-                        *(&raw mut length0 as *mut f64).offset(i as isize),
-                        plan(),
-                    );
+                    plan_length(&raw mut size as *mut i8, length0[i as usize], plan());
                     wide(
                         &raw mut text0 as *mut u16,
                         ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
@@ -2586,7 +2538,7 @@ unsafe extern "C" fn route_diagram(
                         (&raw mut lines as *mut u16).offset(n as isize),
                         ((((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize) - n),
                         wide_ptr!("\n%ls   %ls"),
-                        *(&raw mut labels as *mut *mut u16).offset(i as isize),
+                        labels[i as usize],
                         &raw mut text0 as *mut u16,
                     );
                 }
@@ -2806,7 +2758,7 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
     let mut d: RouteDialog = RouteDialog {
         options: opts,
         hvac: hvac,
-        ..zeroed()
+        ..Default::default()
     };
     route_port_info(&raw mut d, stacks);
     if d.supply == 0 && d.returns == 0 && d.drains == 0 && d.gas == 0 {
@@ -2833,7 +2785,7 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
     let mut net: Network = Network {
         p: p,
         level: floor_data(),
-        ..zeroed()
+        ..Default::default()
     };
     let unit: *mut Json = near_unit(
         &raw mut net,
@@ -2913,14 +2865,13 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
     if d.existing == 0 {
         setbool(opts, c"replace".as_ptr().cast_mut(), true);
     }
-    let mut f: [Setting; 9] = [zeroed::<Setting>(); 9];
+    let mut f: [Setting; 9] = [Setting::default(); 9];
     let mut n: i32 = 0;
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Connections"),
         path: c"_devices".as_ptr().cast_mut(),
         label: if (hvac as i32) != 0 {
@@ -2933,14 +2884,13 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut devices as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Connections"),
         path: c"_equipment".as_ptr().cast_mut(),
         label: if (hvac as i32) != 0 {
@@ -2953,14 +2903,13 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut equipment as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Connections"),
         path: c"supply".as_ptr().cast_mut(),
         label: if (hvac as i32) != 0 {
@@ -2970,55 +2919,51 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
         },
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if hvac {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"returns".as_ptr().cast_mut(),
             label: wide_ptr!("Return ducts"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     } else {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"drains".as_ptr().cast_mut(),
             label: wide_ptr!("Drain and waste lines"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"vents".as_ptr().cast_mut(),
             label: wide_ptr!("Vents to main stack"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"stack".as_ptr().cast_mut(),
             label: wide_ptr!("Main stack"),
@@ -3029,12 +2974,11 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
             options: null_mut::<i8>(),
             items: stacks,
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"gas".as_ptr().cast_mut(),
             label: if (d.meter as i32) != 0 {
@@ -3044,15 +2988,14 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
             },
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Connections"),
         path: c"route".as_ptr().cast_mut(),
         label: if (hvac as i32) != 0 {
@@ -3071,20 +3014,19 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
         } else {
             c"joists=Floor joists|ceiling=Ceiling".as_ptr().cast_mut()
         },
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Connections"),
         path: c"replace".as_ptr().cast_mut(),
         label: wide_ptr!("Replace automatic runs"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     let mut title: [u16; 384] = [0; 384];
     let mut floor_name: [u16; 256] = [0; 256];
@@ -3112,7 +3054,7 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
         diagram: route_diagram as *mut c_void,
         context: &raw mut d as *mut c_void,
         on_edit: route_fields as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         update_route(&raw mut d, opts);

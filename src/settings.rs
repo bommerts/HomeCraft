@@ -3,7 +3,7 @@ use crate::*;
 never contains recent paths, custom hotkeys or machine preferences. */
 
 unsafe fn read_local(path: *mut u16, limit: u32) -> *mut Json {
-    let mut info: _WIN32_FILE_ATTRIBUTE_DATA = zeroed::<_WIN32_FILE_ATTRIBUTE_DATA>();
+    let mut info: _WIN32_FILE_ATTRIBUTE_DATA = _WIN32_FILE_ATTRIBUTE_DATA::default();
     if ((*path as i32) != 0
         && GetFileAttributesExW(path, GetFileExInfoStandard, &raw mut info as *mut c_void) != 0
         && info.nFileSizeHigh == 0
@@ -37,7 +37,7 @@ pub unsafe extern "C" fn catalog_save() -> bool {
     );
 }
 
-static mut in_preferences: bool = unsafe { false };
+static mut in_preferences: bool = false;
 #[no_mangle]
 pub unsafe extern "C" fn preferences_save() -> bool {
     if in_preferences {
@@ -52,13 +52,13 @@ pub unsafe extern "C" fn preferences_save() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn preferences_init(dir: *mut u16) {
-    (*(&raw mut app.preferences_path as *mut u16).offset(0isize)) = {
+    app.preferences_path[0] = {
         let value = {
             let value = 0u16;
-            (*(&raw mut app.catalog_path as *mut u16).offset(0isize)) = value;
+            app.catalog_path[0] = value;
             value
         };
-        (*(&raw mut app.templates_path as *mut u16).offset(0isize)) = value;
+        app.templates_path[0] = value;
         value
     };
     if (!dir.is_null()
@@ -218,11 +218,9 @@ unsafe fn ceiling(f: *mut Faces, room: i32) -> *mut Json {
     });
 }
 
-unsafe fn ceiling_height(c: *mut Json) -> f64 {
-    return if (option(c, c"adjustWalls".as_ptr().cast_mut(), true) as i32) != 0
-        && !is(c, c"type".as_ptr().cast_mut(), c"none".as_ptr().cast_mut())
-    {
-        num(c, c"height".as_ptr().cast_mut())
+fn ceiling_height(c: PlanRef<'_>) -> f64 {
+    return if (c.option(c"adjustWalls", true) as i32) != 0 && !c.is(c"type", c"none") {
+        c.num(c"height")
     } else {
         0.0f64
     };
@@ -251,7 +249,7 @@ pub unsafe extern "C" fn reset_defaults(
                         continue 'cycle1;
                     }
                 }
-                let mut faces: Faces = zeroed::<Faces>();
+                let mut faces: Faces = Faces::default();
                 if (heights as i32) != 0 || (wall_heights as i32) != 0 {
                     faces = detect(p, id(l));
                 }
@@ -326,7 +324,10 @@ pub unsafe extern "C" fn reset_defaults(
                                         } else {
                                             target = fmax(
                                                 target,
-                                                fmax(ceiling_height(left), ceiling_height(right)),
+                                                fmax(
+                                                    ceiling_height(PlanRef::from_raw(left)),
+                                                    ceiling_height(PlanRef::from_raw(right)),
+                                                ),
                                             );
                                         }
                                     }
@@ -413,35 +414,35 @@ unsafe fn reset_objects() {
             path: c"all".as_ptr().cast_mut(),
             label: wide_ptr!("All floors"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset"),
             path: c"heights".as_ptr().cast_mut(),
             label: wide_ptr!("Room ceiling heights"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset"),
             path: c"roof".as_ptr().cast_mut(),
             label: wide_ptr!("Roof directives in walls"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset"),
             path: c"walls".as_ptr().cast_mut(),
             label: wide_ptr!("Wall heights at both ends"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset"),
             path: c"dims".as_ptr().cast_mut(),
             label: wide_ptr!("Dimension text (all floors)"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset"),
@@ -452,19 +453,15 @@ unsafe fn reset_objects() {
             min: 0.0f64,
             max: 0.0f64,
             options: text(floor_data(), c"name".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         },
     ];
-    static mut previous: [bool; 5] = unsafe { [false; 5] };
+    static mut previous: [bool; 5] = [false; 5];
     let values: *mut Json = node(OBJECT);
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[bool; 5]>() / size_of::<bool>()) as i32)) {
-            setbool(
-                values,
-                (*(&raw mut options as *mut Setting).offset(i as isize)).path,
-                *(&raw mut previous as *mut bool).offset(i as isize),
-            );
+            setbool(values, options[i as usize].path, previous[i as usize]);
             i += 1;
         }
     }
@@ -473,7 +470,7 @@ unsafe fn reset_objects() {
         target: values,
         fields: &raw mut options as *mut Setting,
         count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let mut any: bool = false;
@@ -481,12 +478,8 @@ unsafe fn reset_objects() {
             let mut i: i32 = 0;
             while (i < ((size_of::<[bool; 5]>() / size_of::<bool>()) as i32)) {
                 {
-                    (*(&raw mut previous as *mut bool).offset(i as isize)) = flag(
-                        values,
-                        (*(&raw mut options as *mut Setting).offset(i as isize)).path,
-                    );
-                    if i != 0 && (*(&raw mut previous as *mut bool).offset(i as isize) as i32) != 0
-                    {
+                    previous[i as usize] = flag(values, options[i as usize].path);
+                    if i != 0 && (previous[i as usize] as i32) != 0 {
                         any = true;
                     }
                 }
@@ -585,7 +578,7 @@ unsafe fn history() {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PreferenceDraft {
     pub templates: [*mut Json; 2],
     pub footprint: u64,
@@ -639,7 +632,7 @@ unsafe extern "C" fn preview_preferences(h: *mut c_void, changes: *mut Json, dat
                         &raw mut path as *mut i8,
                         size_of::<[i8; 80]>(),
                         c"viewColors.%s".as_ptr().cast_mut(),
-                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
+                        fields[i as usize],
                     );
                     refresh_inspector_field(h, &raw mut path as *mut i8);
                 }
@@ -761,14 +754,9 @@ unsafe fn preferences() {
         while (i < ((size_of::<[*mut Json; 2]>() / size_of::<*mut Json>()) as i32)) {
             {
                 let mut j: i32 = 0;
-                'cycle2: while (j < count(
-                    *(&raw mut templates as *mut *mut Json).offset(i as isize),
-                )) {
+                'cycle2: while (j < count(templates[i as usize])) {
                     {
-                        let entry: *mut Json = at(
-                            *(&raw mut templates as *mut *mut Json).offset(i as isize),
-                            j,
-                        );
+                        let entry: *mut Json = at(templates[i as usize], j);
                         let p: *mut Json = get(entry, c"plan".as_ptr().cast_mut());
                         if p.is_null()
                             || (flag(entry, c"defaultsOnly".as_ptr().cast_mut()) as i32) != 0
@@ -811,7 +799,7 @@ unsafe fn preferences() {
             options: c"show=Show Contextual Menus|twice=Click Twice to Display|off=Do Not Show"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Appearance"),
@@ -824,14 +812,14 @@ unsafe fn preferences() {
             options: c"none=Layer lines only|solid=Solid fill"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Appearance"),
             path: c"monochrome".as_ptr().cast_mut(),
             label: wide_ptr!("Grayscale plan"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Appearance"),
@@ -839,7 +827,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Show line weights"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Appearance"),
@@ -847,7 +835,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Show toolbars"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Appearance"),
@@ -855,7 +843,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Show icons in menus"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Appearance"),
@@ -863,7 +851,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Show status bar"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Appearance"),
@@ -871,7 +859,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Show side windows"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Toolbars"),
@@ -884,7 +872,7 @@ unsafe fn preferences() {
             options: c"palette=Child Tool Palette|dropdown=Drop Down"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Toolbars"),
@@ -903,7 +891,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Show temporary dimensions"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dimensions"),
@@ -911,7 +899,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Dimension line separation snaps"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -924,7 +912,7 @@ unsafe fn preferences() {
             options: c"system=Use System|light=Force Light|dark=Force Dark"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -935,7 +923,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Use dark plan colors".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -946,7 +934,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Reset view colors".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -957,7 +945,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#ffffff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -968,7 +956,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#0a64ff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -978,7 +966,7 @@ unsafe fn preferences() {
             initial: 100.0f64,
             min: 0.0f64,
             max: 100.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -989,7 +977,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#0a64ff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -999,7 +987,7 @@ unsafe fn preferences() {
             initial: 12.0f64,
             min: 0.0f64,
             max: 100.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1010,7 +998,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#ffffff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1021,7 +1009,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#00b050".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1032,7 +1020,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#ff8c00".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1043,7 +1031,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#e6e6e6".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1054,7 +1042,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#d0d0d0".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1065,7 +1053,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#e05050".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1076,7 +1064,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#ff00ff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1087,7 +1075,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#1e78ff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Colors"),
@@ -1098,7 +1086,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#3c78ff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dialogs/Side Windows"),
@@ -1111,14 +1099,14 @@ unsafe fn preferences() {
             options: c"always=Always|session=Per Session|never=Never"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dialogs/Side Windows"),
             path: c"dialogLastPanel".as_ptr().cast_mut(),
             label: wide_ptr!("Reopen last panel visited"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dialogs/Side Windows"),
@@ -1129,7 +1117,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"standard=Standard|vector=Vector View".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Library Browser"),
@@ -1137,7 +1125,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Group matching doors and windows"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("New Plans"),
@@ -1148,7 +1136,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"imperial=U.S. units|metric=Metric".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("New Plans"),
@@ -1178,7 +1166,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Apply My Defaults"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("New Plans"),
@@ -1189,7 +1177,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Browse...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("New Plans"),
@@ -1200,14 +1188,14 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Browse...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("My Defaults"),
             path: c"_savedDefaults".as_ptr().cast_mut(),
             label: wide_ptr!("Saved defaults"),
             type_: READ_FIELD,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("My Defaults"),
@@ -1218,7 +1206,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Import...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("My Defaults"),
@@ -1229,7 +1217,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Export...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("My Defaults"),
@@ -1240,7 +1228,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Forget...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -1251,7 +1239,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"new=Open New Plan|last=Open Last Plan".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -1259,7 +1247,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Enable Undo"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -1269,7 +1257,7 @@ unsafe fn preferences() {
             initial: 50.0f64,
             min: 1.0f64,
             max: 100.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -1282,7 +1270,7 @@ unsafe fn preferences() {
             options: c"Turning Undo off clears all saved steps."
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("File Management"),
@@ -1290,7 +1278,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Save recovery copy"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("File Management"),
@@ -1300,7 +1288,7 @@ unsafe fn preferences() {
             initial: 10.0f64,
             min: 1.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("File Management"),
@@ -1313,7 +1301,7 @@ unsafe fn preferences() {
             options: c"previous=Previous Save|daily=Daily|hourly=Hourly|off=Off"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("File Management"),
@@ -1321,7 +1309,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Auto Archive Warning"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("File Management"),
@@ -1331,7 +1319,7 @@ unsafe fn preferences() {
             initial: 30.0f64,
             min: 1.0f64,
             max: 999.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("File Management"),
@@ -1342,7 +1330,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"512 files or 512 MB".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("File Management"),
@@ -1353,7 +1341,7 @@ unsafe fn preferences() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"30 plans or 256 MB".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Coordinate System"),
@@ -1361,7 +1349,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Show grid"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Coordinate System"),
@@ -1375,14 +1363,14 @@ unsafe fn preferences() {
             },
             min: 0.01f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Coordinate System"),
             path: c"axesFixed".as_ptr().cast_mut(),
             label: wide_ptr!("Fixed axes"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Coordinate System"),
@@ -1390,28 +1378,28 @@ unsafe fn preferences() {
             label: wide_ptr!("Floating axes"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Coordinate System"),
             path: c"axesOrigin".as_ptr().cast_mut(),
             label: wide_ptr!("Origin"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Coordinate System"),
             path: c"showBelow".as_ptr().cast_mut(),
             label: wide_ptr!("Show reference floor"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Coordinate System"),
             path: c"showAbove".as_ptr().cast_mut(),
             label: wide_ptr!("Also show floor above in plan"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Edit"),
@@ -1419,7 +1407,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Crosshairs"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Edit"),
@@ -1432,7 +1420,7 @@ unsafe fn preferences() {
             options: c"default=Default|classic=Classic Open Architect keys"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Edit"),
@@ -1442,7 +1430,7 @@ unsafe fn preferences() {
             initial: 100.0f64,
             min: 1.0f64,
             max: 100.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Edit"),
@@ -1452,7 +1440,7 @@ unsafe fn preferences() {
             initial: 4.0f64,
             min: 1.0f64,
             max: 12.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Edit"),
@@ -1460,7 +1448,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Start and end indicators"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Edit"),
@@ -1474,7 +1462,7 @@ unsafe fn preferences() {
                 c"contained=Select Contained|intersected=Select Intersected|center=Select Center"
                     .as_ptr()
                     .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Snap Properties"),
@@ -1482,7 +1470,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Grid snaps"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Snap Properties"),
@@ -1496,7 +1484,7 @@ unsafe fn preferences() {
             },
             min: 0.001f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Snap Properties"),
@@ -1504,7 +1492,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Angle snaps"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Snap Properties"),
@@ -1514,7 +1502,7 @@ unsafe fn preferences() {
             initial: 15.0f64,
             min: 0.01f64,
             max: 180.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Snap Properties"),
@@ -1522,7 +1510,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Object snaps"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Snap Properties"),
@@ -1530,7 +1518,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Stop when connected"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Snap Properties"),
@@ -1540,7 +1528,7 @@ unsafe fn preferences() {
             initial: 12.0f64,
             min: 1.0f64,
             max: 80.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Snap Properties"),
@@ -1554,7 +1542,7 @@ unsafe fn preferences() {
             },
             min: 0.001f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Object snaps"),
@@ -1562,7 +1550,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Endpoints"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Object snaps"),
@@ -1570,7 +1558,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Midpoints"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Object snaps"),
@@ -1578,7 +1566,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Nearest on line"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Object snaps"),
@@ -1586,7 +1574,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Intersections"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Object snaps"),
@@ -1594,7 +1582,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Centers"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Object snaps"),
@@ -1602,7 +1590,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Perpendicular"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Object snaps"),
@@ -1610,7 +1598,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Circle quadrants"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Object snaps"),
@@ -1618,7 +1606,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Show snap marker"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Render"),
@@ -1626,7 +1614,7 @@ unsafe fn preferences() {
             label: wide_ptr!("Interior lights in walk and night views"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Render"),
@@ -1636,7 +1624,7 @@ unsafe fn preferences() {
             initial: 1.0f64,
             min: 0.0f64,
             max: 10.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Render"),
@@ -1646,21 +1634,21 @@ unsafe fn preferences() {
             initial: 12.0f64,
             min: 0.0f64,
             max: 64.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset Options"),
             path: c"_resetDialogs".as_ptr().cast_mut(),
             label: wide_ptr!("Reset dialog positions"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset Options"),
             path: c"_resetPrefs".as_ptr().cast_mut(),
             label: wide_ptr!("Reset preferences"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset Options"),
@@ -1673,7 +1661,7 @@ unsafe fn preferences() {
             options: c"Recent files, favorites, master prices, templates and catalogs"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let autosave: bool = option(app.prefs, c"autosave".as_ptr().cast_mut(), true);
@@ -1697,9 +1685,9 @@ unsafe fn preferences() {
     );
     let mut draft: PreferenceDraft = PreferenceDraft {
         templates: [imperial, metric],
-        ..zeroed()
+        ..Default::default()
     };
-    let mut ui: Inspector = Inspector { title: wide_ptr!("Preferences"), target:  app .prefs, fields:   &raw mut f  as *mut Setting , count: ((size_of::<[Setting; 89]>() / size_of::<Setting>()) as i32), help: wide_ptr!("Preferences apply to the program across plans. You can preview changes such as the interface colors and toolbar layout while this dialog is open."), ..zeroed() };
+    let mut ui: Inspector = Inspector { title: wide_ptr!("Preferences"), target:  app .prefs, fields:   &raw mut f  as *mut Setting , count: ((size_of::<[Setting; 89]>() / size_of::<Setting>()) as i32), help: wide_ptr!("Preferences apply to the program across plans. You can preview changes such as the interface colors and toolbar layout while this dialog is open."), ..Default::default() };
     ui.on_edit = preview_preferences as *mut c_void;
     ui.context = &raw mut draft as *mut c_void;
     template_preferences_begin();
@@ -1750,14 +1738,12 @@ reset_preferences();
     drop(metric);
 }
 
-static mut units_options: [i8; 71] = unsafe {
-    [
-        102i8, 116, 45, 105, 110, 61, 70, 101, 101, 116, 32, 97, 110, 100, 32, 105, 110, 99, 104,
-        101, 115, 124, 105, 110, 61, 73, 110, 99, 104, 101, 115, 124, 109, 109, 61, 77, 105, 108,
-        108, 105, 109, 101, 116, 101, 114, 115, 124, 99, 109, 61, 67, 101, 110, 116, 105, 109, 101,
-        116, 101, 114, 115, 124, 109, 61, 77, 101, 116, 101, 114, 115, 0,
-    ]
-};
+static mut units_options: [i8; 71] = [
+    102i8, 116, 45, 105, 110, 61, 70, 101, 101, 116, 32, 97, 110, 100, 32, 105, 110, 99, 104, 101,
+    115, 124, 105, 110, 61, 73, 110, 99, 104, 101, 115, 124, 109, 109, 61, 77, 105, 108, 108, 105,
+    109, 101, 116, 101, 114, 115, 124, 99, 109, 61, 67, 101, 110, 116, 105, 109, 101, 116, 101,
+    114, 115, 124, 109, 61, 77, 101, 116, 101, 114, 115, 0,
+];
 const ELECTRICAL_SLOTS: i32 = 16;
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1767,6 +1753,17 @@ struct DeviceChoices {
     pub lists: [*mut Json; 16],
     pub working: *mut Json,
 }
+impl Default for DeviceChoices {
+    fn default() -> Self {
+        Self {
+            paths: [[0; 96]; 16],
+            labels: [[0; 128]; 16],
+            lists: [null_mut(); 16],
+            working: null_mut(),
+        }
+    }
+}
+
 unsafe fn device_fields(out: *mut Setting, choices: *mut DeviceChoices, cfg: *mut Json) -> i32 {
     let slots: *mut Json = property(app.lib.data, c"electrical.slots".as_ptr().cast_mut());
     let items: *mut Json = get(app.lib.data, c"items".as_ptr().cast_mut());
@@ -1790,7 +1787,7 @@ unsafe fn device_fields(out: *mut Setting, choices: *mut DeviceChoices, cfg: *mu
                 let name: *mut i8 = str(at(at(slots, i), 1));
                 let list: *mut Json = {
                     let value = node(ARRAY);
-                    (*(&raw mut (*choices).lists as *mut *mut Json).offset(i as isize)) = value;
+                    (*choices).lists[i as usize] = value;
                     value
                 };
                 {
@@ -1825,9 +1822,8 @@ unsafe fn device_fields(out: *mut Setting, choices: *mut DeviceChoices, cfg: *mu
                     name,
                 );
                 (*out.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = Setting {
                     page: if strncmp(slot, c"light".as_ptr().cast_mut(), 5usize) == 0 {
@@ -1851,16 +1847,15 @@ unsafe fn device_fields(out: *mut Setting, choices: *mut DeviceChoices, cfg: *mu
         }
     }
     (*out.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = Setting {
         page: wide_ptr!("Light fixtures"),
         path: c"_resetElectrical".as_ptr().cast_mut(),
         label: wide_ptr!("Reset all device defaults"),
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
     return n;
 }
@@ -1870,20 +1865,15 @@ unsafe fn free_device_choices(choices: *mut DeviceChoices) {
     {
         let mut i: i32 = 0;
         while i < ELECTRICAL_SLOTS {
-            drop(*(&raw mut (*choices).lists as *mut *mut Json).offset(i as isize));
+            drop((*choices).lists[i as usize]);
             i += 1;
         }
     }
 }
 
-unsafe fn editable_device(it: *mut Json) -> bool {
-    return (is(
-        get(it, c"electrical".as_ptr().cast_mut()),
-        c"kind".as_ptr().cast_mut(),
-        c"switch".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || count(get(it, c"lights".as_ptr().cast_mut())) > 0;
+fn editable_device(it: PlanRef<'_>) -> bool {
+    return (it.field(c"electrical").is(c"kind", c"switch") as i32) != 0
+        || it.field(c"lights").count() > 0;
 }
 
 unsafe fn edit_device_default(owner: *mut c_void, cfg: *mut Json, slot: *mut i8) {
@@ -1891,7 +1881,7 @@ unsafe fn edit_device_default(owner: *mut c_void, cfg: *mut Json, slot: *mut i8)
         get(app.lib.data, c"items".as_ptr().cast_mut()),
         text(get(cfg, c"library".as_ptr().cast_mut()), slot),
     );
-    if !device_fits_slot(it, slot) || !editable_device(it) {
+    if !device_fits_slot(it, slot) || !editable_device(PlanRef::from_raw(it)) {
         return;
     }
     let draft: *mut Json = node(OBJECT);
@@ -1905,11 +1895,7 @@ unsafe fn edit_device_default(owner: *mut c_void, cfg: *mut Json, slot: *mut i8)
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            setnum(
-                draft,
-                *(&raw mut dims as *mut *mut i8).offset(i as isize),
-                num(it, *(&raw mut dims as *mut *mut i8).offset(i as isize)),
-            );
+            setnum(draft, dims[i as usize], num(it, dims[i as usize]));
             i += 1;
         }
     }
@@ -1929,7 +1915,7 @@ unsafe fn edit_device_default(owner: *mut c_void, cfg: *mut Json, slot: *mut i8)
             min: 0.0f64,
             max: 0.0f64,
             options: text(it, c"name".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Default device"),
@@ -1937,7 +1923,7 @@ unsafe fn edit_device_default(owner: *mut c_void, cfg: *mut Json, slot: *mut i8)
             label: wide_ptr!("Automatic switch type"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1946,7 +1932,7 @@ unsafe fn edit_device_default(owner: *mut c_void, cfg: *mut Json, slot: *mut i8)
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     let sw: bool = is(
         get(it, c"electrical".as_ptr().cast_mut()),
@@ -1965,7 +1951,7 @@ unsafe fn edit_device_default(owner: *mut c_void, cfg: *mut Json, slot: *mut i8)
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct DeviceTable {
     pub h: *mut c_void,
     pub grid: *mut c_void,
@@ -2027,7 +2013,10 @@ unsafe fn device_selection(d: *mut DeviceTable) {
         value
     };
     EnableWindow(GetDlgItem((*d).h, 12), (i >= 0) as i32);
-    EnableWindow(GetDlgItem((*d).h, 13), editable_device(it) as i32);
+    EnableWindow(
+        GetDlgItem((*d).h, 13),
+        editable_device(PlanRef::from_raw(it)) as i32,
+    );
     EnableWindow(GetDlgItem((*d).h, 14), (i >= 0) as i32);
     EnableWindow(
         GetDlgItem((*d).h, 1),
@@ -2146,9 +2135,8 @@ unsafe fn device_fill(d: *mut DeviceTable, mut focus: i32) {
                                 != 0)
                     {
                         (*(*d).rows.offset({
-                            let place = &raw mut (*d).n;
-                            let old = *place;
-                            *place += 1;
+                            let old = (*d).n;
+                            (*d).n += 1;
                             old
                         } as isize)) = it;
                     }
@@ -2170,9 +2158,8 @@ unsafe fn device_fill(d: *mut DeviceTable, mut focus: i32) {
             let mut i: i32 = 0;
             while i < count(slots) {
                 (*(*d).rows.offset({
-                    let place = &raw mut (*d).n;
-                    let old = *place;
-                    *place += 1;
+                    let old = (*d).n;
+                    (*d).n += 1;
                     old
                 } as isize)) = at(slots, i);
                 i += 1;
@@ -2223,7 +2210,7 @@ unsafe fn device_fill(d: *mut DeviceTable, mut focus: i32) {
             focus = 0;
         }
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = (2 | 1) as u32;
             _macro_lvi.state = (2 | 1) as u32;
             SendMessageW(
@@ -2287,54 +2274,52 @@ unsafe extern "C" fn device_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut DeviceTable);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 11] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 11,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 11] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 11,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         d = lp as *mut DeviceTable;
         SetWindowLongPtrW(
             h,
@@ -2473,7 +2458,7 @@ unsafe fn choose_device(owner: *mut c_void, cfg: *mut Json, slot: *mut i8) -> bo
     let mut d: DeviceTable = DeviceTable {
         cfg: cfg,
         slot: slot,
-        ..zeroed()
+        ..Default::default()
     };
     if !slot.is_null() {
         d.selected = get(items, text(get(cfg, c"library".as_ptr().cast_mut()), slot));
@@ -2582,11 +2567,8 @@ unsafe fn save_device_choices(s: *mut Json, choices: *mut DeviceChoices) {
             while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
                 put(
                     cfg,
-                    *(&raw mut names as *mut *mut i8).offset(i as isize),
-                    copy(get(
-                        defaults,
-                        *(&raw mut names as *mut *mut i8).offset(i as isize),
-                    )),
+                    names[i as usize],
+                    copy(get(defaults, names[i as usize])),
                 );
                 i += 1;
             }
@@ -2705,7 +2687,7 @@ unsafe extern "C" fn plan_format_edit(h: *mut c_void, changes: *mut Json, ctx: *
             if is(
                 changes,
                 c"unitDisplay.units".as_ptr().cast_mut(),
-                *(&raw mut unit_names as *mut *mut i8).offset(i as isize),
+                unit_names[i as usize],
             ) {
                 u = i;
             }
@@ -2797,10 +2779,7 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
         c"exteriorWallType".as_ptr().cast_mut(),
         c"interiorWallType".as_ptr().cast_mut(),
     ];
-    let mut before: [f64; 2] = [
-        num(s, *(&raw mut thicknesses as *mut *mut i8).offset(0isize)),
-        num(s, *(&raw mut thicknesses as *mut *mut i8).offset(1isize)),
-    ];
+    let mut before: [f64; 2] = [num(s, thicknesses[0]), num(s, thicknesses[1])];
     let terrain_materials: *mut Json = material_list();
     let paving: *mut Json = property(app.lib.data, c"site.materials".as_ptr().cast_mut());
     let site: *mut Json = site_prefs(plan());
@@ -2808,15 +2787,12 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
         property(app.lib.data, c"site.styles".as_ptr().cast_mut()),
         text(site, c"fenceStyle".as_ptr().cast_mut()),
     );
-    let mut f: [Setting; 120] = [Setting { page: wide_ptr!("Plan"), path: c"_system".as_ptr().cast_mut(), label: wide_ptr!("Plan units"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (metric_plan(plan()) as i32) != 0  { c"Metric".as_ptr().cast_mut() } else { c"U.S. units".as_ptr().cast_mut() } , ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"unitDisplay.units".as_ptr().cast_mut(), label: wide_ptr!("Display units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut units_options  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"_fraction".as_ptr().cast_mut(), label: wide_ptr!("Smallest fraction"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"2=1/2 inch|4=1/4 inch|8=1/8 inch|16=1/16 inch|32=1/32 inch".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"_decimalPlaces".as_ptr().cast_mut(), label: wide_ptr!("Decimal places"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|0=0|1=1|2=2|3=3|4=4".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"_example".as_ptr().cast_mut(), label: wide_ptr!("Example"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"_defaultDisplay".as_ptr().cast_mut(), label: wide_ptr!("Display format"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Use plan units".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"ceilingHeight".as_ptr().cast_mut(), label: wide_ptr!("Ceiling height"), type_: POSITIVE, initial: 109.125f64, min: 1.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"floorThickness".as_ptr().cast_mut(), label: wide_ptr!("Floor structure"), type_: POSITIVE, initial: 12.625f64, min: 0.01f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Walls"), path: c"exteriorWallType".as_ptr().cast_mut(), label: wide_ptr!("Exterior wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Walls"), path: c"interiorWallType".as_ptr().cast_mut(), label: wide_ptr!("Interior wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Walls"), path: c"exteriorWallThickness".as_ptr().cast_mut(), label: wide_ptr!("Exterior wall thickness"), type_: POSITIVE, initial: 7.1875f64, min: 0.01f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Walls"), path: c"interiorWallThickness".as_ptr().cast_mut(), label: wide_ptr!("Interior wall thickness"), type_: POSITIVE, initial: 4.5f64, min: 0.01f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Walls"), path: c"autoMergeCollinearWalls".as_ptr().cast_mut(), label: wide_ptr!("Merge straight walls"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.lowerTypeId".as_ptr().cast_mut(), label: wide_ptr!("Lower wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"stone-8".as_ptr().cast_mut(), items: types }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.height".as_ptr().cast_mut(), label: wide_ptr!("Split above floor"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 10000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.align".as_ptr().cast_mut(), label: wide_ptr!("Alignment"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"main-inside=Main layer inside|main-outside=Main layer outside|interior=Interior|exterior=Exterior|center=Center".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.cap".as_ptr().cast_mut(), label: wide_ptr!("Cap lower section"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-interior.width".as_ptr().cast_mut(), label: wide_ptr!("Interior door width"), type_: POSITIVE, initial: 32.0f64, min: 0.1f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-interior.height".as_ptr().cast_mut(), label: wide_ptr!("Interior door height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-exterior.width".as_ptr().cast_mut(), label: wide_ptr!("Exterior door width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-exterior.height".as_ptr().cast_mut(), label: wide_ptr!("Exterior door height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.width".as_ptr().cast_mut(), label: wide_ptr!("Window width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.height".as_ptr().cast_mut(), label: wide_ptr!("Window height"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.sill".as_ptr().cast_mut(), label: wide_ptr!("Window sill"), type_: DISTANCE, initial: 32.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.format".as_ptr().cast_mut(), label: wide_ptr!("Door labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Callout and label|label=Label only|callout=Callout only".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.prefix".as_ptr().cast_mut(), label: wide_ptr!("Door prefix"), type_: LABEL, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"D".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.start".as_ptr().cast_mut(), label: wide_ptr!("First door number"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 999999.0f64, ..zeroed() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.format".as_ptr().cast_mut(), label: wide_ptr!("Window labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Callout and label|label=Label only|callout=Callout only".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.prefix".as_ptr().cast_mut(), label: wide_ptr!("Window prefix"), type_: LABEL, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"W".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.start".as_ptr().cast_mut(), label: wide_ptr!("First window number"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 999999.0f64, ..zeroed() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.name".as_ptr().cast_mut(), label: wide_ptr!("Name"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.dims".as_ptr().cast_mut(), label: wide_ptr!("Dimensions"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.areaKind".as_ptr().cast_mut(), label: wide_ptr!("Measure to"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|standard=Standard".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.size".as_ptr().cast_mut(), label: wide_ptr!("Text height"), type_: POSITIVE, initial: 9.0f64, min: 0.1f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.uppercase".as_ptr().cast_mut(), label: wide_ptr!("Uppercase names"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.unspecified".as_ptr().cast_mut(), label: wide_ptr!("Unnamed rooms"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=Hide|size=Show size only".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitchDegrees".as_ptr().cast_mut(), label: wide_ptr!("Pitch in degrees"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"autoRoof".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild roofs"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"eaveOverhang".as_ptr().cast_mut(), label: wide_ptr!("Eave overhang"), type_: DISTANCE, initial: 18.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"gableOverhang".as_ptr().cast_mut(), label: wide_ptr!("Gable overhang"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roofThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 8.75f64, min: 0.01f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"rafterDepth".as_ptr().cast_mut(), label: wide_ptr!("Rafter depth"), type_: POSITIVE, initial: 7.25f64, min: 0.01f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roofFraming".as_ptr().cast_mut(), label: wide_ptr!("Framing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"fasciaHeight".as_ptr().cast_mut(), label: wide_ptr!("Fascia height"), type_: DISTANCE, initial: 7.25f64, min: 0.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"soffit".as_ptr().cast_mut(), label: wide_ptr!("Soffit"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"boxed=Boxed|sloped=Sloped|open=Open".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"gutters".as_ptr().cast_mut(), label: wide_ptr!("Gutters"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.type".as_ptr().cast_mut(), label: wide_ptr!("Roof style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"gable=Gable|hip=Hip|shed=Shed|gambrel=Gambrel|mansard=Mansard|barrel=Barrel".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 66.0f64, min: 24.0f64, max: 360.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.wallHeight".as_ptr().cast_mut(), label: wide_ptr!("Wall height"), type_: POSITIVE, initial: 48.0f64, min: 18.0f64, max: 144.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: dp, min: 0.5f64, max: 24.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.upperPitch".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch"), type_: ROOF_PITCH, initial:  (if  (is(dm, c"type".as_ptr().cast_mut(), c"mansard".as_ptr().cast_mut()) as i32) != 0  { 4 } else { 5 }) as f64 , min: 0.5f64, max: 24.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.inFromEave".as_ptr().cast_mut(), label: wide_ptr!("In from eave"), type_: POSITIVE, initial:  (if  (is(dm, c"type".as_ptr().cast_mut(), c"mansard".as_ptr().cast_mut()) as i32) != 0  { 14 } else { 18 }) as f64 , min: 2.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.overhang".as_ptr().cast_mut(), label: wide_ptr!("Overhang"), type_: DISTANCE, initial: 6.0f64, min: 0.0f64, max: 36.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.windowWidth".as_ptr().cast_mut(), label: wide_ptr!("Window width"), type_: DISTANCE, initial: 36.0f64, min: 0.0f64, max: 240.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.windowHeight".as_ptr().cast_mut(), label: wide_ptr!("Window height"), type_: DISTANCE, initial: 30.0f64, min: 0.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.textSize".as_ptr().cast_mut(), label: wide_ptr!("Text height"), type_: POSITIVE, initial: 6.0f64, min: 0.1f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.arrow".as_ptr().cast_mut(), label: wide_ptr!("End marks"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"tick=Tick|arrow=Arrow|dot=Dot|none=None".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.arrowSize".as_ptr().cast_mut(), label: wide_ptr!("End mark size (0 = auto)"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.extGap".as_ptr().cast_mut(), label: wide_ptr!("Extension gap"), type_: DISTANCE, initial: 3.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.extOver".as_ptr().cast_mut(), label: wide_ptr!("Extension beyond line"), type_: DISTANCE, initial: 3.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.firstOffset".as_ptr().cast_mut(), label: wide_ptr!("First line offset"), type_: POSITIVE, initial: 40.0f64, min: 1.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.separation".as_ptr().cast_mut(), label: wide_ptr!("Line separation"), type_: POSITIVE, initial: 20.0f64, min: 1.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.color".as_ptr().cast_mut(), label: wide_ptr!("Line color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#22211e".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.weight".as_ptr().cast_mut(), label: wide_ptr!("Weight"), type_: REAL_VALUE, initial: 0.75f64, min: 0.01f64, max: 20.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.useDefaultHeights".as_ptr().cast_mut(), label: wide_ptr!("Use default heights"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.outletHeight".as_ptr().cast_mut(), label: wide_ptr!("Outlet height"), type_: DISTANCE, initial: 14.0f64, min: 2.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.switchHeight".as_ptr().cast_mut(), label: wide_ptr!("Switch height"), type_: DISTANCE, initial: 48.0f64, min: 2.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.aboveCabinet".as_ptr().cast_mut(), label: wide_ptr!("Above cabinet"), type_: DISTANCE, initial: 6.0f64, min: 0.0f64, max: 60.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.cabinetSide".as_ptr().cast_mut(), label: wide_ptr!("Cabinet side"), type_: DISTANCE, initial: 32.0f64, min: 2.0f64, max: 96.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.garageHeight".as_ptr().cast_mut(), label: wide_ptr!("Garage outlet"), type_: DISTANCE, initial: 48.0f64, min: 2.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.autoSwitches".as_ptr().cast_mut(), label: wide_ptr!("Automatic switches"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.showLabels".as_ptr().cast_mut(), label: wide_ptr!("Show labels"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Electrical"), path: c"_devices".as_ptr().cast_mut(), label: wide_ptr!("Default library objects"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Choose and Edit...".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.curvature".as_ptr().cast_mut(), label: wide_ptr!("Curvature"), type_: REAL_VALUE, initial: 0.2f64, min: 0.0f64, max: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.lineStyle".as_ptr().cast_mut(), label: wide_ptr!("Line style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"dashed=Dashed|dotted=Dotted|solid=Solid".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.lineColor".as_ptr().cast_mut(), label: wide_ptr!("Wire color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#3a3732".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"studSpacing".as_ptr().cast_mut(), label: wide_ptr!("Stud spacing"), type_: POSITIVE, initial: 16.0f64, min: 8.0f64, max: 48.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"joistSpacing".as_ptr().cast_mut(), label: wide_ptr!("Joist spacing"), type_: POSITIVE, initial: 16.0f64, min: 8.0f64, max: 48.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"rafterSpacing".as_ptr().cast_mut(), label: wide_ptr!("Rafter spacing"), type_: POSITIVE, initial: 24.0f64, min: 8.0f64, max: 48.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"topPlates".as_ptr().cast_mut(), label: wide_ptr!("Top plates"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 3.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"bottomPlates".as_ptr().cast_mut(), label: wide_ptr!("Bottom plates"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max: 2.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"headerPlies".as_ptr().cast_mut(), label: wide_ptr!("Header plies"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 4.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"rimJoists".as_ptr().cast_mut(), label: wide_ptr!("Rim joists"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"midspanBlocking".as_ptr().cast_mut(), label: wide_ptr!("Midspan blocking"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"collarTies".as_ptr().cast_mut(), label: wide_ptr!("Collar ties"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"latitude".as_ptr().cast_mut(), label: wide_ptr!("Latitude"), type_: REAL_VALUE, initial: 39.1f64, min:   -90i32  as f64 , max: 90.0f64, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"longitude".as_ptr().cast_mut(), label: wide_ptr!("Longitude"), type_: REAL_VALUE, initial:  -94.6f64 , min:   -180i32  as f64 , max: 180.0f64, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"northAngle".as_ptr().cast_mut(), label: wide_ptr!("North angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"site.terrainMaterial".as_ptr().cast_mut(), label: wide_ptr!("Surface material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: terrain_materials }, Setting { page: wide_ptr!("Terrain"), path: c"site.skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: terrain_materials }, Setting { page: wide_ptr!("Terrain"), path: c"site.skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt thickness"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 360.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"site.pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten building pad"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"site.padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"site.terrainWallHeight".as_ptr().cast_mut(), label: wide_ptr!("Terrain wall height"), type_: POSITIVE, initial: 60.0f64, min: 1.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"site.curbHeight".as_ptr().cast_mut(), label: wide_ptr!("Terrain curb height"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"_resetSite".as_ptr().cast_mut(), label: wide_ptr!("Terrain and site defaults"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Reset all".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.hillHeight".as_ptr().cast_mut(), label: wide_ptr!("Hill height"), type_: POSITIVE, initial: 48.0f64, min: 1.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.valleyDepth".as_ptr().cast_mut(), label: wide_ptr!("Valley depth"), type_: POSITIVE, initial: 48.0f64, min: 1.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.raisedHeight".as_ptr().cast_mut(), label: wide_ptr!("Raised region height"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.loweredDepth".as_ptr().cast_mut(), label: wide_ptr!("Lowered region depth"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayWidth".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 144.0f64, min: 24.0f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: paving }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 24.0f64, ..zeroed() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayCurb".as_ptr().cast_mut(), label: wide_ptr!("Curbs"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkWidth".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..zeroed() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: paving }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 12.0f64, ..zeroed() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.pathWidth".as_ptr().cast_mut(), label: wide_ptr!("Garden path width"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 240.0f64, ..zeroed() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.pavingThickness".as_ptr().cast_mut(), label: wide_ptr!("Garden path thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 12.0f64, ..zeroed() }, Setting { page: wide_ptr!("Fencing"), path: c"site.fenceStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut fence_styles  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Fencing"), path: c"site.fenceHeight".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: number(fence, c"height".as_ptr().cast_mut(), 72.0f64), min: 12.0f64, max: 144.0f64, ..zeroed() }, Setting { page: wide_ptr!("Fencing"), path: c"site.postSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum post spacing"), type_: POSITIVE, initial: 96.0f64, min: 24.0f64, max: 192.0f64, ..zeroed() }, Setting { page: wide_ptr!("Plants"), path: c"plantGrowthYears".as_ptr().cast_mut(), label: wide_ptr!("Age of new plants"), type_: INTEGER, initial: 5.0f64, min: 0.0f64, max: 20.0f64, ..zeroed() }, Setting { page: wide_ptr!("Plants"), path: c"plantSeason".as_ptr().cast_mut(), label: wide_ptr!("Season shown"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"growing=Growing season|spring=Spring|summer=Summer|fall=Fall|winter=Winter".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Plants"), path: c"plantRender".as_ptr().cast_mut(), label: wide_ptr!("Place new plants as"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"3d=3D plant|image=Plant image".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Plants"), path: c"plantZone".as_ptr().cast_mut(), label: wide_ptr!("Hardiness zone (0 for none)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 13.0f64, ..zeroed() }, Setting { page: wide_ptr!("Reset Settings"), path: c"_restore".as_ptr().cast_mut(), label: wide_ptr!("Apply when I click OK"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if ! get( app .templates,  if  (metric_plan(plan()) as i32) != 0  { c"metric".as_ptr().cast_mut() } else { c"imperial".as_ptr().cast_mut() } ) .is_null() { c"keep=Keep my edits|mine=Reset to My Defaults|factory=Reset to factory defaults".as_ptr().cast_mut() } else { c"keep=Keep my edits|factory=Reset to factory defaults".as_ptr().cast_mut() } , ..zeroed() }, Setting { page: wide_ptr!("Reset Settings"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Reset applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"This plan's default settings.".as_ptr().cast_mut(), ..zeroed() }];
-    let mut devices0: DeviceChoices = zeroed::<DeviceChoices>();
-    let mut combined: [Setting; 150] = [zeroed::<Setting>(); 150];
+    let mut f: [Setting; 120] = [Setting { page: wide_ptr!("Plan"), path: c"_system".as_ptr().cast_mut(), label: wide_ptr!("Plan units"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (metric_plan(plan()) as i32) != 0  { c"Metric".as_ptr().cast_mut() } else { c"U.S. units".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"unitDisplay.units".as_ptr().cast_mut(), label: wide_ptr!("Display units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut units_options  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_fraction".as_ptr().cast_mut(), label: wide_ptr!("Smallest fraction"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"2=1/2 inch|4=1/4 inch|8=1/8 inch|16=1/16 inch|32=1/32 inch".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_decimalPlaces".as_ptr().cast_mut(), label: wide_ptr!("Decimal places"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|0=0|1=1|2=2|3=3|4=4".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_example".as_ptr().cast_mut(), label: wide_ptr!("Example"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"_defaultDisplay".as_ptr().cast_mut(), label: wide_ptr!("Display format"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Use plan units".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"ceilingHeight".as_ptr().cast_mut(), label: wide_ptr!("Ceiling height"), type_: POSITIVE, initial: 109.125f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"floorThickness".as_ptr().cast_mut(), label: wide_ptr!("Floor structure"), type_: POSITIVE, initial: 12.625f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"exteriorWallType".as_ptr().cast_mut(), label: wide_ptr!("Exterior wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Walls"), path: c"interiorWallType".as_ptr().cast_mut(), label: wide_ptr!("Interior wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Walls"), path: c"exteriorWallThickness".as_ptr().cast_mut(), label: wide_ptr!("Exterior wall thickness"), type_: POSITIVE, initial: 7.1875f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"interiorWallThickness".as_ptr().cast_mut(), label: wide_ptr!("Interior wall thickness"), type_: POSITIVE, initial: 4.5f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Walls"), path: c"autoMergeCollinearWalls".as_ptr().cast_mut(), label: wide_ptr!("Merge straight walls"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.lowerTypeId".as_ptr().cast_mut(), label: wide_ptr!("Lower wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"stone-8".as_ptr().cast_mut(), items: types }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.height".as_ptr().cast_mut(), label: wide_ptr!("Split above floor"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.align".as_ptr().cast_mut(), label: wide_ptr!("Alignment"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"main-inside=Main layer inside|main-outside=Main layer outside|interior=Interior|exterior=Exterior|center=Center".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pony walls"), path: c"ponyDefaults.cap".as_ptr().cast_mut(), label: wide_ptr!("Cap lower section"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-interior.width".as_ptr().cast_mut(), label: wide_ptr!("Interior door width"), type_: POSITIVE, initial: 32.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-interior.height".as_ptr().cast_mut(), label: wide_ptr!("Interior door height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-exterior.width".as_ptr().cast_mut(), label: wide_ptr!("Exterior door width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.door-exterior.height".as_ptr().cast_mut(), label: wide_ptr!("Exterior door height"), type_: POSITIVE, initial: 80.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.width".as_ptr().cast_mut(), label: wide_ptr!("Window width"), type_: POSITIVE, initial: 36.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.height".as_ptr().cast_mut(), label: wide_ptr!("Window height"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Doors and windows"), path: c"openingDefaults.window.sill".as_ptr().cast_mut(), label: wide_ptr!("Window sill"), type_: DISTANCE, initial: 32.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.format".as_ptr().cast_mut(), label: wide_ptr!("Door labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Callout and label|label=Label only|callout=Callout only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.prefix".as_ptr().cast_mut(), label: wide_ptr!("Door prefix"), type_: LABEL, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"D".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.door.start".as_ptr().cast_mut(), label: wide_ptr!("First door number"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 999999.0f64, ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.format".as_ptr().cast_mut(), label: wide_ptr!("Window labels"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"both=Callout and label|label=Label only|callout=Callout only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.prefix".as_ptr().cast_mut(), label: wide_ptr!("Window prefix"), type_: LABEL, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"W".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Schedule labels"), path: c"scheduleLabels.window.start".as_ptr().cast_mut(), label: wide_ptr!("First window number"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 999999.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.name".as_ptr().cast_mut(), label: wide_ptr!("Name"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.dims".as_ptr().cast_mut(), label: wide_ptr!("Dimensions"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.areaKind".as_ptr().cast_mut(), label: wide_ptr!("Measure to"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|standard=Standard".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.size".as_ptr().cast_mut(), label: wide_ptr!("Text height"), type_: POSITIVE, initial: 9.0f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.uppercase".as_ptr().cast_mut(), label: wide_ptr!("Uppercase names"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Room labels"), path: c"roomLabels.unspecified".as_ptr().cast_mut(), label: wide_ptr!("Unnamed rooms"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=Hide|size=Show size only".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitchDegrees".as_ptr().cast_mut(), label: wide_ptr!("Pitch in degrees"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"autoRoof".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild roofs"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"eaveOverhang".as_ptr().cast_mut(), label: wide_ptr!("Eave overhang"), type_: DISTANCE, initial: 18.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"gableOverhang".as_ptr().cast_mut(), label: wide_ptr!("Gable overhang"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 8.75f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"rafterDepth".as_ptr().cast_mut(), label: wide_ptr!("Rafter depth"), type_: POSITIVE, initial: 7.25f64, min: 0.01f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofFraming".as_ptr().cast_mut(), label: wide_ptr!("Framing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"fasciaHeight".as_ptr().cast_mut(), label: wide_ptr!("Fascia height"), type_: DISTANCE, initial: 7.25f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"soffit".as_ptr().cast_mut(), label: wide_ptr!("Soffit"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"boxed=Boxed|sloped=Sloped|open=Open".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"gutters".as_ptr().cast_mut(), label: wide_ptr!("Gutters"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.type".as_ptr().cast_mut(), label: wide_ptr!("Roof style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"gable=Gable|hip=Hip|shed=Shed|gambrel=Gambrel|mansard=Mansard|barrel=Barrel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 66.0f64, min: 24.0f64, max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.wallHeight".as_ptr().cast_mut(), label: wide_ptr!("Wall height"), type_: POSITIVE, initial: 48.0f64, min: 18.0f64, max: 144.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: dp, min: 0.5f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.upperPitch".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch"), type_: ROOF_PITCH, initial:  (if  (is(dm, c"type".as_ptr().cast_mut(), c"mansard".as_ptr().cast_mut()) as i32) != 0  { 4 } else { 5 }) as f64 , min: 0.5f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.inFromEave".as_ptr().cast_mut(), label: wide_ptr!("In from eave"), type_: POSITIVE, initial:  (if  (is(dm, c"type".as_ptr().cast_mut(), c"mansard".as_ptr().cast_mut()) as i32) != 0  { 14 } else { 18 }) as f64 , min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.overhang".as_ptr().cast_mut(), label: wide_ptr!("Overhang"), type_: DISTANCE, initial: 6.0f64, min: 0.0f64, max: 36.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.windowWidth".as_ptr().cast_mut(), label: wide_ptr!("Window width"), type_: DISTANCE, initial: 36.0f64, min: 0.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dormer"), path: c"roofDormerDefaults.windowHeight".as_ptr().cast_mut(), label: wide_ptr!("Window height"), type_: DISTANCE, initial: 30.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.textSize".as_ptr().cast_mut(), label: wide_ptr!("Text height"), type_: POSITIVE, initial: 6.0f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.arrow".as_ptr().cast_mut(), label: wide_ptr!("End marks"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"tick=Tick|arrow=Arrow|dot=Dot|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.arrowSize".as_ptr().cast_mut(), label: wide_ptr!("End mark size (0 = auto)"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.extGap".as_ptr().cast_mut(), label: wide_ptr!("Extension gap"), type_: DISTANCE, initial: 3.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.extOver".as_ptr().cast_mut(), label: wide_ptr!("Extension beyond line"), type_: DISTANCE, initial: 3.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.firstOffset".as_ptr().cast_mut(), label: wide_ptr!("First line offset"), type_: POSITIVE, initial: 40.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.separation".as_ptr().cast_mut(), label: wide_ptr!("Line separation"), type_: POSITIVE, initial: 20.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.color".as_ptr().cast_mut(), label: wide_ptr!("Line color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#22211e".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Dimensions"), path: c"dimStyle.weight".as_ptr().cast_mut(), label: wide_ptr!("Weight"), type_: REAL_VALUE, initial: 0.75f64, min: 0.01f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.useDefaultHeights".as_ptr().cast_mut(), label: wide_ptr!("Use default heights"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.outletHeight".as_ptr().cast_mut(), label: wide_ptr!("Outlet height"), type_: DISTANCE, initial: 14.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.switchHeight".as_ptr().cast_mut(), label: wide_ptr!("Switch height"), type_: DISTANCE, initial: 48.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.aboveCabinet".as_ptr().cast_mut(), label: wide_ptr!("Above cabinet"), type_: DISTANCE, initial: 6.0f64, min: 0.0f64, max: 60.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.cabinetSide".as_ptr().cast_mut(), label: wide_ptr!("Cabinet side"), type_: DISTANCE, initial: 32.0f64, min: 2.0f64, max: 96.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.garageHeight".as_ptr().cast_mut(), label: wide_ptr!("Garage outlet"), type_: DISTANCE, initial: 48.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.autoSwitches".as_ptr().cast_mut(), label: wide_ptr!("Automatic switches"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"electrical.showLabels".as_ptr().cast_mut(), label: wide_ptr!("Show labels"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Electrical"), path: c"_devices".as_ptr().cast_mut(), label: wide_ptr!("Default library objects"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Choose and Edit...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.curvature".as_ptr().cast_mut(), label: wide_ptr!("Curvature"), type_: REAL_VALUE, initial: 0.2f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.lineStyle".as_ptr().cast_mut(), label: wide_ptr!("Line style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"dashed=Dashed|dotted=Dotted|solid=Solid".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wiring"), path: c"electrical.lineColor".as_ptr().cast_mut(), label: wide_ptr!("Wire color (#RRGGBB)"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#3a3732".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"studSpacing".as_ptr().cast_mut(), label: wide_ptr!("Stud spacing"), type_: POSITIVE, initial: 16.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"joistSpacing".as_ptr().cast_mut(), label: wide_ptr!("Joist spacing"), type_: POSITIVE, initial: 16.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"rafterSpacing".as_ptr().cast_mut(), label: wide_ptr!("Rafter spacing"), type_: POSITIVE, initial: 24.0f64, min: 8.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"topPlates".as_ptr().cast_mut(), label: wide_ptr!("Top plates"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 3.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"bottomPlates".as_ptr().cast_mut(), label: wide_ptr!("Bottom plates"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"headerPlies".as_ptr().cast_mut(), label: wide_ptr!("Header plies"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"rimJoists".as_ptr().cast_mut(), label: wide_ptr!("Rim joists"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"midspanBlocking".as_ptr().cast_mut(), label: wide_ptr!("Midspan blocking"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"collarTies".as_ptr().cast_mut(), label: wide_ptr!("Collar ties"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"latitude".as_ptr().cast_mut(), label: wide_ptr!("Latitude"), type_: REAL_VALUE, initial: 39.1f64, min:   -90i32  as f64 , max: 90.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"longitude".as_ptr().cast_mut(), label: wide_ptr!("Longitude"), type_: REAL_VALUE, initial:  -94.6f64 , min:   -180i32  as f64 , max: 180.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"northAngle".as_ptr().cast_mut(), label: wide_ptr!("North angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.terrainMaterial".as_ptr().cast_mut(), label: wide_ptr!("Surface material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: terrain_materials }, Setting { page: wide_ptr!("Terrain"), path: c"site.skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: terrain_materials }, Setting { page: wide_ptr!("Terrain"), path: c"site.skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt thickness"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten building pad"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.terrainWallHeight".as_ptr().cast_mut(), label: wide_ptr!("Terrain wall height"), type_: POSITIVE, initial: 60.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"site.curbHeight".as_ptr().cast_mut(), label: wide_ptr!("Terrain curb height"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"_resetSite".as_ptr().cast_mut(), label: wide_ptr!("Terrain and site defaults"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Reset all".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.hillHeight".as_ptr().cast_mut(), label: wide_ptr!("Hill height"), type_: POSITIVE, initial: 48.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.valleyDepth".as_ptr().cast_mut(), label: wide_ptr!("Valley depth"), type_: POSITIVE, initial: 48.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.raisedHeight".as_ptr().cast_mut(), label: wide_ptr!("Raised region height"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain modifiers"), path: c"site.loweredDepth".as_ptr().cast_mut(), label: wide_ptr!("Lowered region depth"), type_: POSITIVE, initial: 24.0f64, min: 1.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayWidth".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 144.0f64, min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: paving }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Driveways"), path: c"site.drivewayCurb".as_ptr().cast_mut(), label: wide_ptr!("Curbs"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkWidth".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: paving }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.sidewalkThickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.pathWidth".as_ptr().cast_mut(), label: wide_ptr!("Garden path width"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sidewalks"), path: c"site.pavingThickness".as_ptr().cast_mut(), label: wide_ptr!("Garden path thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.fenceStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut fence_styles  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.fenceHeight".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: number(fence, c"height".as_ptr().cast_mut(), 72.0f64), min: 12.0f64, max: 144.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fencing"), path: c"site.postSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum post spacing"), type_: POSITIVE, initial: 96.0f64, min: 24.0f64, max: 192.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantGrowthYears".as_ptr().cast_mut(), label: wide_ptr!("Age of new plants"), type_: INTEGER, initial: 5.0f64, min: 0.0f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantSeason".as_ptr().cast_mut(), label: wide_ptr!("Season shown"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"growing=Growing season|spring=Spring|summer=Summer|fall=Fall|winter=Winter".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantRender".as_ptr().cast_mut(), label: wide_ptr!("Place new plants as"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"3d=3D plant|image=Plant image".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plants"), path: c"plantZone".as_ptr().cast_mut(), label: wide_ptr!("Hardiness zone (0 for none)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 13.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reset Settings"), path: c"_restore".as_ptr().cast_mut(), label: wide_ptr!("Apply when I click OK"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if ! get( app .templates,  if  (metric_plan(plan()) as i32) != 0  { c"metric".as_ptr().cast_mut() } else { c"imperial".as_ptr().cast_mut() } ) .is_null() { c"keep=Keep my edits|mine=Reset to My Defaults|factory=Reset to factory defaults".as_ptr().cast_mut() } else { c"keep=Keep my edits|factory=Reset to factory defaults".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("Reset Settings"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Reset applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"This plan's default settings.".as_ptr().cast_mut(), ..Default::default() }];
+    let mut devices0: DeviceChoices = DeviceChoices::default();
+    let mut combined: [Setting; 150] = [Setting::default(); 150];
     let mut prefix: i32 = 0;
     while (prefix < ((size_of::<[Setting; 120]>() / size_of::<Setting>()) as i32)
-        && wcscmp(
-            (*(&raw mut f as *mut Setting).offset(prefix as isize)).page,
-            wide_ptr!("Wiring"),
-        ) != 0)
+        && wcscmp(f[prefix as usize].page, wide_ptr!("Wiring")) != 0)
     {
         prefix += 1;
     }
@@ -2860,16 +2836,9 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let v0: *mut Json = get(
-                    plan(),
-                    *(&raw mut plant_keys as *mut *mut i8).offset(i as isize),
-                );
+                let v0: *mut Json = get(plan(), plant_keys[i as usize]);
                 if !v0.is_null() {
-                    put(
-                        plant_values,
-                        *(&raw mut plant_keys as *mut *mut i8).offset(i as isize),
-                        copy(v0),
-                    );
+                    put(plant_values, plant_keys[i as usize], copy(v0));
                 }
             }
             i += 1;
@@ -2910,7 +2879,7 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
         owner: null_mut::<c_void>(),
         initial_page: page,
         defaults: plant_values,
-        ..zeroed()
+        ..Default::default()
     };
     let mut state: PlanDefaultsEdit = PlanDefaultsEdit {
         fence: fence,
@@ -2926,7 +2895,7 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
         let mut i: i32 = 0;
         while i < ui.count {
             if strcmp(
-                (*(&raw mut combined as *mut Setting).offset(i as isize)).path,
+                combined[i as usize].path,
                 c"site.fenceHeight".as_ptr().cast_mut(),
             ) == 0
             {
@@ -2942,7 +2911,7 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
             let mut i: i32 = 0;
             'cycle4: while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let key: *mut i8 = *(&raw mut plant_keys as *mut *mut i8).offset(i as isize);
+                    let key: *mut i8 = plant_keys[i as usize];
                     let value: *mut Json = get(s, key);
                     if value.is_null() {
                         {
@@ -2980,13 +2949,8 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
             let mut i: i32 = 0;
             'cycle5: while i < 2 {
                 {
-                    let width: f64 = num(
-                        s,
-                        *(&raw mut thicknesses as *mut *mut i8).offset(i as isize),
-                    );
-                    if (fabs(width - (*(&raw mut before as *mut f64).offset(i as isize)))
-                        <= 0.001f64)
-                    {
+                    let width: f64 = num(s, thicknesses[i as usize]);
+                    if (fabs(width - before[i as usize]) <= 0.001f64) {
                         {
                             i += 1;
                             continue 'cycle5;
@@ -2994,25 +2958,14 @@ pub unsafe extern "C" fn plan_defaults(page: *mut u16) {
                     }
                     let type_: *mut Json = sized_wall_type(
                         plan(),
-                        find_id(
-                            types,
-                            text(s, *(&raw mut defaults as *mut *mut i8).offset(i as isize)),
-                        ),
+                        find_id(types, text(s, defaults[i as usize])),
                         width,
                     );
                     if !type_.is_null() {
-                        setstr(
-                            s,
-                            *(&raw mut defaults as *mut *mut i8).offset(i as isize),
-                            id(type_),
-                        );
+                        setstr(s, defaults[i as usize], id(type_));
                     } else {
                         notice(wide_ptr!("Choose an existing wall type. The plan has reached the limit for automatically sized types."));
-                        setnum(
-                            s,
-                            *(&raw mut thicknesses as *mut *mut i8).offset(i as isize),
-                            *(&raw mut before as *mut f64).offset(i as isize),
-                        );
+                        setnum(s, thicknesses[i as usize], before[i as usize]);
                     }
                 }
                 i += 1;
@@ -3060,12 +3013,10 @@ unsafe fn information_row(rows: *mut Json, label: *mut i8, value: *mut i8) {
 }
 
 unsafe fn file_information() {
-    static mut fields: [*mut i8; 2] = unsafe {
-        [
-            c"Property".as_ptr().cast_mut(),
-            c"Value".as_ptr().cast_mut(),
-        ]
-    };
+    static mut fields: [*mut i8; 2] = [
+        c"Property".as_ptr().cast_mut(),
+        c"Value".as_ptr().cast_mut(),
+    ];
     let table: *mut Json = report_table(
         c"File Information".as_ptr().cast_mut(),
         &raw mut fields as *mut *mut i8,
@@ -3073,8 +3024,7 @@ unsafe fn file_information() {
         2,
     );
     let rows: *mut Json = get(table, c"rows".as_ptr().cast_mut());
-    let bytes: *mut i8 =
-        (*(&raw mut app.doc.history as *mut Snapshot).offset(app.doc.current as isize)).json;
+    let bytes: *mut i8 = app.doc.history[app.doc.current as usize].json;
     let size: usize = if !bytes.is_null() {
         strlen(bytes)
     } else {
@@ -3161,13 +3111,11 @@ unsafe fn file_information() {
                         {
                             let mut c: i8 = *s;
                             if (at0 != 0 && (c as i32) >= 65 && (c as i32) <= 90) {
-                                (*(&raw mut label as *mut i8).offset({
-                                    let place = &raw mut at0;
-                                    let old = *place;
-                                    *place += 1;
+                                label[{
+                                    let old = at0;
+                                    at0 += 1;
                                     old
-                                }
-                                    as isize)) = 32 as i8;
+                                } as usize] = 32 as i8;
                             }
                             if (at0 == 0 && (c as i32) >= 97 && (c as i32) <= 122) {
                                 {
@@ -3176,18 +3124,16 @@ unsafe fn file_information() {
                                     *place
                                 };
                             }
-                            (*(&raw mut label as *mut i8).offset({
-                                let place = &raw mut at0;
-                                let old = *place;
-                                *place += 1;
+                            label[{
+                                let old = at0;
+                                at0 += 1;
                                 old
-                            }
-                                as isize)) = c;
+                            } as usize] = c;
                         }
                         s = s.add(1);
                     }
                 }
-                (*(&raw mut label as *mut i8).offset(at0 as isize)) = 0 as i8;
+                label[at0 as usize] = 0 as i8;
                 snprintf(
                     &raw mut value as *mut i8,
                     size_of::<[i8; 96]>(),
@@ -3227,7 +3173,7 @@ unsafe fn plan_info() {
 #[no_mangle]
 pub unsafe extern "C" fn settings_action(cmd: i32) -> bool {
     #[repr(C)]
-    #[derive(Copy, Clone)]
+    #[derive(Copy, Clone, Default)]
     struct SettingsRecord1165 {
         pub cmd: i32,
         pub key: *mut i8,
@@ -3242,7 +3188,7 @@ pub unsafe extern "C" fn settings_action(cmd: i32) -> bool {
         SettingsRecord1165 {
             cmd: SHOW_GHOST,
             key: c"showBelow".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         SettingsRecord1165 {
             cmd: TOGGLE_SIDE,
@@ -3287,7 +3233,7 @@ pub unsafe extern "C" fn settings_action(cmd: i32) -> bool {
         SettingsRecord1165 {
             cmd: COLOR_MODE,
             key: c"monochrome".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     {
@@ -3295,17 +3241,12 @@ pub unsafe extern "C" fn settings_action(cmd: i32) -> bool {
         while (i
             < ((size_of::<[SettingsRecord1165; 11]>() / size_of::<SettingsRecord1165>()) as i32))
         {
-            if (*(&raw mut toggles as *mut SettingsRecord1165).offset(i as isize)).cmd == cmd {
-                let key: *mut i8 =
-                    (*(&raw mut toggles as *mut SettingsRecord1165).offset(i as isize)).key;
+            if toggles[i as usize].cmd == cmd {
+                let key: *mut i8 = toggles[i as usize].key;
                 setbool(
                     app.prefs,
                     key,
-                    !option(
-                        app.prefs,
-                        key,
-                        (*(&raw mut toggles as *mut SettingsRecord1165).offset(i as isize)).initial,
-                    ),
+                    !option(app.prefs, key, toggles[i as usize].initial),
                 );
                 preferences_apply();
                 preferences_save();

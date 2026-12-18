@@ -1,100 +1,153 @@
 use crate::*;
-static mut collections: [*mut i8; 40] = unsafe {
-    [
-        c"levels".as_ptr().cast_mut(),
-        c"walls".as_ptr().cast_mut(),
-        c"openings".as_ptr().cast_mut(),
-        c"roomTags".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-        c"cadShapes".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"cameras".as_ptr().cast_mut(),
-        c"paved".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"wires".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"walkPaths".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-        c"piers".as_ptr().cast_mut(),
-        c"ceilingPlanes".as_ptr().cast_mut(),
-        c"framingLines".as_ptr().cast_mut(),
-        c"framingMembers".as_ptr().cast_mut(),
-        c"moldingPolylines".as_ptr().cast_mut(),
-        c"cornerTrims".as_ptr().cast_mut(),
-        c"propertyLines".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-        c"terrainWalls".as_ptr().cast_mut(),
-        c"wallRegions".as_ptr().cast_mut(),
-        c"gableLines".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-        c"skylights".as_ptr().cast_mut(),
-        c"countertops".as_ptr().cast_mut(),
-        c"backsplashes".as_ptr().cast_mut(),
-        c"cadBlocks".as_ptr().cast_mut(),
-        c"cadBlockDefs".as_ptr().cast_mut(),
-        c"sunAngles".as_ptr().cast_mut(),
-        c"planSchedules".as_ptr().cast_mut(),
-        c"cadImports".as_ptr().cast_mut(),
-        c"layerSets".as_ptr().cast_mut(),
-        c"textures".as_ptr().cast_mut(),
-    ]
+use std::{
+    ffi::{CStr, CString},
+    mem::MaybeUninit,
+    sync::atomic::{AtomicU32, Ordering},
 };
+
+/// Every plan array that holds entities, in search order.
+static COLLECTIONS: [&CStr; 40] = [
+    c"levels",
+    c"walls",
+    c"openings",
+    c"roomTags",
+    c"objects",
+    c"cadShapes",
+    c"dimensions",
+    c"annotations",
+    c"stairs",
+    c"roofPlanes",
+    c"cameras",
+    c"paved",
+    c"decks",
+    c"wires",
+    c"beams",
+    c"mepRuns",
+    c"walkPaths",
+    c"slabs",
+    c"piers",
+    c"ceilingPlanes",
+    c"framingLines",
+    c"framingMembers",
+    c"moldingPolylines",
+    c"cornerTrims",
+    c"propertyLines",
+    c"fences",
+    c"terrainWalls",
+    c"wallRegions",
+    c"gableLines",
+    c"dormers",
+    c"skylights",
+    c"countertops",
+    c"backsplashes",
+    c"cadBlocks",
+    c"cadBlockDefs",
+    c"sunAngles",
+    c"planSchedules",
+    c"cadImports",
+    c"layerSets",
+    c"textures",
+];
+
+/// Finish keys longer than this are skipped, as the C editor did.
+const KEY_BYTES: usize = 768;
+
+/// View a C string without copying it. A null pointer reads as empty.
+///
+/// # Safety
+/// `s` must be null or a valid string that stays alive and unchanged while the
+/// returned slice is in use.
+unsafe fn c_bytes<'a>(s: *const i8) -> &'a [u8] {
+    if s.is_null() {
+        &[]
+    } else {
+        CStr::from_ptr(s).to_bytes()
+    }
+}
+
+/// Build a temporary C string. Callers never pass embedded NULs.
+fn c_text(text: impl Into<Vec<u8>>) -> CString {
+    CString::new(text).unwrap_or_default()
+}
+
+/// Fill a fixed text field, cutting long text to leave room for the final NUL.
+fn fixed_text<const N: usize>(text: &[u8]) -> [i8; N] {
+    let mut out = [0; N];
+    for (slot, &byte) in out.iter_mut().take(N.saturating_sub(1)).zip(text) {
+        *slot = byte as i8;
+    }
+    out
+}
+
+/// Join a finish key, rejecting one that the C editor could not have stored.
+fn binding_key(parts: &[&[u8]]) -> Option<CString> {
+    let key = parts.concat();
+    (!key.is_empty() && key.len() < KEY_BYTES).then(|| c_text(key))
+}
+
+/// Borrow a node's children. Null and empty nodes have none.
+///
+/// # Safety
+/// `j` must be null or a valid node. Nothing may add, remove or reorder its
+/// children while the slice is in use.
+unsafe fn child_slice<'a>(j: *mut Json) -> &'a [*mut Json] {
+    if count(j) <= 0 || (*j).child.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts((*j).child, (*j).n as usize)
+    }
+}
+
+/// Borrow a node's children for reordering.
+///
+/// # Safety
+/// As `child_slice`, and nothing else may read the child array meanwhile.
+unsafe fn child_slice_mut<'a>(j: *mut Json) -> &'a mut [*mut Json] {
+    if count(j) <= 0 || (*j).child.is_null() {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut((*j).child, (*j).n as usize)
+    }
+}
+
+/// Copy a finished scratch list into a CRT block that the caller frees.
+fn own_slice<T: Copy>(items: &[T]) -> *mut T {
+    const { assert!(align_of::<T>() <= 16) };
+    // SAFETY: `resize` returns a fresh block of at least this many bytes or
+    // ends the process. CRT blocks are aligned to 16 bytes.
+    unsafe {
+        let out = resize(null_mut(), size_of_val(items)).cast::<T>();
+        std::ptr::copy_nonoverlapping(items.as_ptr(), out, items.len());
+        out
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn isolate_entities(p: *mut Json, ids: *mut Json) {
-    {
-        let mut k: i32 = 0;
-        'cycle1: while (k < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let group: *mut i8 = *(&raw mut collections as *mut *mut i8).offset(k as isize);
-                if strcmp(group, c"levels".as_ptr().cast_mut()) == 0
-                    || strcmp(group, c"cadBlockDefs".as_ptr().cast_mut()) == 0
-                    || strcmp(group, c"layerSets".as_ptr().cast_mut()) == 0
-                    || strcmp(group, c"textures".as_ptr().cast_mut()) == 0
-                {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let list: *mut Json = get(p, group);
-                let mut n: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    while i < count(list) {
-                        {
-                            let o: *mut Json = at(list, i);
-                            if !get(ids, id(o)).is_null()
-                                || (strcmp(group, c"openings".as_ptr().cast_mut()) == 0
-                                    && (flag(ids, text(o, c"wallId".as_ptr().cast_mut())) as i32)
-                                        != 0)
-                                || (strcmp(group, c"roofPlanes".as_ptr().cast_mut()) == 0
-                                    && !get(ids, text(o, c"dormerId".as_ptr().cast_mut()))
-                                        .is_null())
-                            {
-                                (*(*list).child.offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                }
-                                    as isize)) = o;
-                            } else {
-                                drop(o);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if !list.is_null() {
-                    (*list).n = n;
-                }
-            }
-            k += 1;
+    for &group in &COLLECTIONS {
+        if [c"levels", c"cadBlockDefs", c"layerSets", c"textures"].contains(&group) {
+            continue;
         }
+        let list: *mut Json = get(p, group.as_ptr().cast_mut());
+        if list.is_null() {
+            continue;
+        }
+        let entities = child_slice_mut(list);
+        let mut kept = 0;
+        for i in 0..entities.len() {
+            let o = entities[i];
+            if !get(ids, id(o)).is_null()
+                || (group == c"openings" && flag(ids, text(o, c"wallId".as_ptr().cast_mut())))
+                || (group == c"roofPlanes"
+                    && !get(ids, text(o, c"dormerId".as_ptr().cast_mut())).is_null())
+            {
+                entities[kept] = o;
+                kept += 1;
+            } else {
+                drop(o);
+            }
+        }
+        (*list).n = kept as i32;
     }
 }
 
@@ -189,22 +242,13 @@ pub unsafe extern "C" fn restack(p: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn assign_entity_id(obj: *mut Json, collection: *mut i8) {
-    static mut serial: u32 = unsafe { 0 };
-    let mut name: [i8; 64] = [0; 64];
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 64]>(),
-        c"%c%llx-%x-%x".as_ptr().cast_mut(),
-        *collection as i32,
-        (time(null_mut::<i64>()) as u64),
-        clock() as u32,
-        {
-            let place = &raw mut serial;
-            *place += 1;
-            *place
-        },
-    );
-    setstr(obj, c"id".as_ptr().cast_mut(), &raw mut name as *mut i8);
+    static SERIAL: AtomicU32 = AtomicU32::new(1);
+    let prefix = char::from(*collection as u8);
+    let seconds = time(null_mut::<i64>()) as u64;
+    let ticks = clock() as u32;
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let name = c_text(format!("{prefix}{seconds:x}-{ticks:x}-{serial:x}"));
+    setstr(obj, c"id".as_ptr().cast_mut(), name.as_ptr().cast_mut());
 }
 
 #[no_mangle]
@@ -386,7 +430,7 @@ unsafe fn prune_roof_links(p: *mut Json) {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let list: *mut Json = get(p, *(&raw mut sets as *mut *mut i8).offset(k as isize));
+                let list: *mut Json = get(p, sets[k as usize]);
                 {
                     let mut i: i32 = count(list) - 1;
                     while i >= 0 {
@@ -425,17 +469,10 @@ unsafe fn migrate(p: *mut Json) -> bool {
     }
     {
         let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
+        while (i < (COLLECTIONS.len() as i32)) {
             {
-                fill(
-                    p,
-                    *(&raw mut collections as *mut *mut i8).offset(i as isize),
-                    ARRAY,
-                );
-                let a: *mut Json = get(
-                    p,
-                    *(&raw mut collections as *mut *mut i8).offset(i as isize),
-                );
+                fill(p, COLLECTIONS[i as usize].as_ptr().cast_mut(), ARRAY);
+                let a: *mut Json = get(p, COLLECTIONS[i as usize].as_ptr().cast_mut());
                 if (*a).kind != ARRAY {
                     return false;
                 }
@@ -546,27 +583,16 @@ unsafe fn migrate(p: *mut Json) -> bool {
         while i < count(levels) {
             {
                 let l: *mut Json = at(levels, i);
-                let mut buf: [i8; 48] = [0; 48];
                 if (*id(l)) == 0 {
-                    snprintf(
-                        &raw mut buf as *mut i8,
-                        size_of::<[i8; 48]>(),
-                        c"L%d".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    setstr(l, c"id".as_ptr().cast_mut(), &raw mut buf as *mut i8);
+                    let name = c_text(format!("L{}", i + 1));
+                    setstr(l, c"id".as_ptr().cast_mut(), name.as_ptr().cast_mut());
                 }
                 if find_id(levels, id(l)) != l {
                     return false;
                 }
                 if (*text(l, c"name".as_ptr().cast_mut())) == 0 {
-                    snprintf(
-                        &raw mut buf as *mut i8,
-                        size_of::<[i8; 48]>(),
-                        c"Floor %d".as_ptr().cast_mut(),
-                        i + 1,
-                    );
-                    setstr(l, c"name".as_ptr().cast_mut(), &raw mut buf as *mut i8);
+                    let name = c_text(format!("Floor {}", i + 1));
+                    setstr(l, c"name".as_ptr().cast_mut(), name.as_ptr().cast_mut());
                 }
                 defaults(
                     l,
@@ -647,10 +673,7 @@ unsafe fn migrate(p: *mut Json) -> bool {
         let mut i: i32 = 1;
         while i <= 4 {
             if i != 2 {
-                let a: *mut Json = get(
-                    p,
-                    *(&raw mut collections as *mut *mut i8).offset(i as isize),
-                );
+                let a: *mut Json = get(p, COLLECTIONS[i as usize].as_ptr().cast_mut());
                 {
                     let mut j: i32 = 0;
                     while j < count(a) {
@@ -770,20 +793,8 @@ unsafe fn migrate(p: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn entity_collection(group: *mut i8) -> bool {
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(
-                *(&raw mut collections as *mut *mut i8).offset(i as isize),
-                group,
-            ) == 0
-            {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    let group = c_bytes(group);
+    COLLECTIONS.iter().any(|name| name.to_bytes() == group)
 }
 
 #[no_mangle]
@@ -802,252 +813,90 @@ pub unsafe extern "C" fn entity_position(
     if item.is_null() {
         return c"".as_ptr().cast_mut();
     }
-    if item == get(p, c"foundation".as_ptr().cast_mut())
-        && (flag(item, c"built".as_ptr().cast_mut()) as i32) != 0
+    if item == get(p, c"foundation".as_ptr().cast_mut()) && flag(item, c"built".as_ptr().cast_mut())
     {
         return c"foundation".as_ptr().cast_mut();
     }
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let a: *mut Json = get(
-                    p,
-                    *(&raw mut collections as *mut *mut i8).offset(i as isize),
-                );
-                {
-                    let mut j: i32 = 0;
-                    while j < count(a) {
-                        if at(a, j) == item {
-                            (*index) = j;
-                            return *(&raw mut collections as *mut *mut i8).offset(i as isize);
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
+    let find = |owner: *mut Json, groups: &[&'static CStr]| {
+        groups.iter().find_map(|group| {
+            let list = child_slice(get(owner, group.as_ptr().cast_mut()));
+            let found = list.iter().position(|&o| o == item)?;
+            Some((group.as_ptr().cast_mut(), found as i32))
+        })
+    };
+    if let Some((group, found)) = find(p, &COLLECTIONS) {
+        (*index) = found;
+        return group;
     }
     let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
     if t == item {
         return c"terrain".as_ptr().cast_mut();
     }
-    let labels: *mut Json = get(p, c"livingAreaLabels".as_ptr().cast_mut());
+    if let Some((group, found)) = find(p, &[c"livingAreaLabels", c"sunShadows"])
+        .or_else(|| find(t, &[c"points", c"lines", c"modifiers", c"breaks"]))
     {
-        let mut i: i32 = 0;
-        while i < count(labels) {
-            if at(labels, i) == item {
-                (*index) = i;
-                return c"livingAreaLabels".as_ptr().cast_mut();
-            }
-            i += 1;
-        }
+        (*index) = found;
+        return group;
     }
-    let shadows: *mut Json = get(p, c"sunShadows".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(shadows) {
-            if at(shadows, i) == item {
-                (*index) = i;
-                return c"sunShadows".as_ptr().cast_mut();
-            }
-            i += 1;
-        }
-    }
-    let mut groups: [*mut i8; 4] = [
-        c"points".as_ptr().cast_mut(),
-        c"lines".as_ptr().cast_mut(),
-        c"modifiers".as_ptr().cast_mut(),
-        c"breaks".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let a: *mut Json = get(t, *(&raw mut groups as *mut *mut i8).offset(i as isize));
-                {
-                    let mut j: i32 = 0;
-                    while j < count(a) {
-                        if at(a, j) == item {
-                            (*index) = j;
-                            return *(&raw mut groups as *mut *mut i8).offset(i as isize);
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return if (automatic_room(item) as i32) != 0 {
+    if automatic_room(item) {
         c"roomTags".as_ptr().cast_mut()
     } else {
         c"".as_ptr().cast_mut()
-    };
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn entity_type(group: *mut i8) -> *mut i8 {
-    static mut names: [[*mut i8; 2]; 43] = unsafe {
-        [
-            [c"walls".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut()],
-            [
-                c"livingAreaLabels".as_ptr().cast_mut(),
-                c"living-area".as_ptr().cast_mut(),
-            ],
-            [
-                c"openings".as_ptr().cast_mut(),
-                c"opening".as_ptr().cast_mut(),
-            ],
-            [c"roomTags".as_ptr().cast_mut(), c"room".as_ptr().cast_mut()],
-            [
-                c"objects".as_ptr().cast_mut(),
-                c"object".as_ptr().cast_mut(),
-            ],
-            [c"cadShapes".as_ptr().cast_mut(), c"cad".as_ptr().cast_mut()],
-            [
-                c"cadBlocks".as_ptr().cast_mut(),
-                c"cad-block".as_ptr().cast_mut(),
-            ],
-            [
-                c"cadImports".as_ptr().cast_mut(),
-                c"cad-import".as_ptr().cast_mut(),
-            ],
-            [
-                c"dimensions".as_ptr().cast_mut(),
-                c"dimension".as_ptr().cast_mut(),
-            ],
-            [
-                c"planSchedules".as_ptr().cast_mut(),
-                c"plan-schedule".as_ptr().cast_mut(),
-            ],
-            [
-                c"annotations".as_ptr().cast_mut(),
-                c"annotation".as_ptr().cast_mut(),
-            ],
-            [c"stairs".as_ptr().cast_mut(), c"stair".as_ptr().cast_mut()],
-            [
-                c"roofPlanes".as_ptr().cast_mut(),
-                c"roofPlane".as_ptr().cast_mut(),
-            ],
-            [
-                c"skylights".as_ptr().cast_mut(),
-                c"skylight".as_ptr().cast_mut(),
-            ],
-            [
-                c"dormers".as_ptr().cast_mut(),
-                c"dormer".as_ptr().cast_mut(),
-            ],
-            [
-                c"gableLines".as_ptr().cast_mut(),
-                c"gableLine".as_ptr().cast_mut(),
-            ],
-            [
-                c"cameras".as_ptr().cast_mut(),
-                c"camera".as_ptr().cast_mut(),
-            ],
-            [c"decks".as_ptr().cast_mut(), c"deck".as_ptr().cast_mut()],
-            [
-                c"countertops".as_ptr().cast_mut(),
-                c"countertop".as_ptr().cast_mut(),
-            ],
-            [
-                c"backsplashes".as_ptr().cast_mut(),
-                c"backsplash".as_ptr().cast_mut(),
-            ],
-            [c"wires".as_ptr().cast_mut(), c"wire".as_ptr().cast_mut()],
-            [c"beams".as_ptr().cast_mut(), c"beam".as_ptr().cast_mut()],
-            [c"mepRuns".as_ptr().cast_mut(), c"run".as_ptr().cast_mut()],
-            [
-                c"walkPaths".as_ptr().cast_mut(),
-                c"walkpath".as_ptr().cast_mut(),
-            ],
-            [
-                c"wallRegions".as_ptr().cast_mut(),
-                c"wall-region".as_ptr().cast_mut(),
-            ],
-            [
-                c"framingLines".as_ptr().cast_mut(),
-                c"framing-line".as_ptr().cast_mut(),
-            ],
-            [
-                c"framingMembers".as_ptr().cast_mut(),
-                c"framing-member".as_ptr().cast_mut(),
-            ],
-            [
-                c"moldingPolylines".as_ptr().cast_mut(),
-                c"molding-polyline".as_ptr().cast_mut(),
-            ],
-            [
-                c"cornerTrims".as_ptr().cast_mut(),
-                c"corner-trim".as_ptr().cast_mut(),
-            ],
-            [
-                c"propertyLines".as_ptr().cast_mut(),
-                c"property-line".as_ptr().cast_mut(),
-            ],
-            [
-                c"terrainWalls".as_ptr().cast_mut(),
-                c"terrain-wall".as_ptr().cast_mut(),
-            ],
-            [c"fences".as_ptr().cast_mut(), c"fence".as_ptr().cast_mut()],
-            [
-                c"points".as_ptr().cast_mut(),
-                c"elev-point".as_ptr().cast_mut(),
-            ],
-            [
-                c"lines".as_ptr().cast_mut(),
-                c"elev-line".as_ptr().cast_mut(),
-            ],
-            [
-                c"modifiers".as_ptr().cast_mut(),
-                c"terrain-mod".as_ptr().cast_mut(),
-            ],
-            [
-                c"breaks".as_ptr().cast_mut(),
-                c"terrain-break".as_ptr().cast_mut(),
-            ],
-            [
-                c"sunAngles".as_ptr().cast_mut(),
-                c"sunangle".as_ptr().cast_mut(),
-            ],
-            [
-                c"sunShadows".as_ptr().cast_mut(),
-                c"sunshadow".as_ptr().cast_mut(),
-            ],
-            [c"slabs".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()],
-            [c"piers".as_ptr().cast_mut(), c"pier".as_ptr().cast_mut()],
-            [
-                c"ceilingPlanes".as_ptr().cast_mut(),
-                c"ceilingPlane".as_ptr().cast_mut(),
-            ],
-            [
-                c"siteFeatures".as_ptr().cast_mut(),
-                c"siteFeature".as_ptr().cast_mut(),
-            ],
-            [
-                c"moldings".as_ptr().cast_mut(),
-                c"molding".as_ptr().cast_mut(),
-            ],
-        ]
-    };
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[*mut i8; 2]; 43]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if strcmp(
-                group,
-                *((&raw mut names as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(0isize),
-            ) == 0
-            {
-                return *((&raw mut names as *mut [*mut i8; 2]).offset(i as isize) as *mut *mut i8)
-                    .offset(1isize);
-            }
-            i += 1;
-        }
-    }
-    return group;
+    static NAMES: [(&CStr, &CStr); 43] = [
+        (c"walls", c"wall"),
+        (c"livingAreaLabels", c"living-area"),
+        (c"openings", c"opening"),
+        (c"roomTags", c"room"),
+        (c"objects", c"object"),
+        (c"cadShapes", c"cad"),
+        (c"cadBlocks", c"cad-block"),
+        (c"cadImports", c"cad-import"),
+        (c"dimensions", c"dimension"),
+        (c"planSchedules", c"plan-schedule"),
+        (c"annotations", c"annotation"),
+        (c"stairs", c"stair"),
+        (c"roofPlanes", c"roofPlane"),
+        (c"skylights", c"skylight"),
+        (c"dormers", c"dormer"),
+        (c"gableLines", c"gableLine"),
+        (c"cameras", c"camera"),
+        (c"decks", c"deck"),
+        (c"countertops", c"countertop"),
+        (c"backsplashes", c"backsplash"),
+        (c"wires", c"wire"),
+        (c"beams", c"beam"),
+        (c"mepRuns", c"run"),
+        (c"walkPaths", c"walkpath"),
+        (c"wallRegions", c"wall-region"),
+        (c"framingLines", c"framing-line"),
+        (c"framingMembers", c"framing-member"),
+        (c"moldingPolylines", c"molding-polyline"),
+        (c"cornerTrims", c"corner-trim"),
+        (c"propertyLines", c"property-line"),
+        (c"terrainWalls", c"terrain-wall"),
+        (c"fences", c"fence"),
+        (c"points", c"elev-point"),
+        (c"lines", c"elev-line"),
+        (c"modifiers", c"terrain-mod"),
+        (c"breaks", c"terrain-break"),
+        (c"sunAngles", c"sunangle"),
+        (c"sunShadows", c"sunshadow"),
+        (c"slabs", c"slab"),
+        (c"piers", c"pier"),
+        (c"ceilingPlanes", c"ceilingPlane"),
+        (c"siteFeatures", c"siteFeature"),
+        (c"moldings", c"molding"),
+    ];
+    let wanted = c_bytes(group);
+    NAMES
+        .iter()
+        .find(|(name, _)| name.to_bytes() == wanted)
+        .map_or(group, |(_, kind)| kind.as_ptr().cast_mut())
 }
 
 #[no_mangle]
@@ -1070,8 +919,9 @@ pub unsafe extern "C" fn entity_kind(group: *mut i8, o: *mut Json) -> *mut i8 {
 identifier can still have separate layers. The identifier may contain ':'. */
 
 unsafe fn type_prefix(key: *mut i8, type_: *mut i8) -> bool {
-    let n: usize = strlen(type_);
-    return strncmp(key, type_, n) == 0 && (*key.offset(n as isize) as i32) == 58;
+    c_bytes(key)
+        .strip_prefix(c_bytes(type_))
+        .is_some_and(|rest| rest.starts_with(b":"))
 }
 
 unsafe fn layer_ref(p: *mut Json, entry: *mut Json, o: *mut Json, fallback: *mut i8) -> bool {
@@ -1137,35 +987,30 @@ pub unsafe extern "C" fn set_object_layer(p: *mut Json, o: *mut Json, layer: *mu
         return;
     }
     let group: *mut i8 = entity_group(p, o);
-    let kind: *mut i8 = entity_kind(group, o);
-    let identifier: *mut i8 = if strcmp(group, c"livingAreaLabels".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"sunShadows".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"terrain".as_ptr().cast_mut()) == 0
-    {
-        (*o).key
-    } else {
-        id(o)
-    };
-    if (*kind) == 0 || identifier.is_null() || (*identifier) == 0 {
+    let kind = c_bytes(entity_kind(group, o));
+    let identifier = c_bytes(
+        if matches!(
+            c_bytes(group),
+            b"livingAreaLabels" | b"sunShadows" | b"terrain"
+        ) {
+            (*o).key
+        } else {
+            id(o)
+        },
+    );
+    if kind.is_empty() || identifier.is_empty() {
         return;
     }
-    let value: *mut i8 = (if !layer.is_null() && (*layer as i32) != 0 {
-        _strdup(layer)
-    } else {
-        null_mut::<i8>()
-    });
+    // Clearing the old layer can free the text that `layer` points to.
+    let key = c_text([kind, b":", identifier].concat());
+    let value = c_text(c_bytes(layer));
     clear_layer(p, o);
-    if !value.is_null() {
-        let n: usize = strlen(kind) + strlen(identifier) + 2usize;
-        let key: *mut i8 = (resize(null_mut::<c_void>(), n) as *mut i8);
-        snprintf(key, n, c"%s:%s".as_ptr().cast_mut(), kind, identifier);
+    if !value.is_empty() {
         setstr(
             ensure(p, c"objectLayers".as_ptr().cast_mut(), OBJECT),
-            key,
-            value,
+            key.as_ptr().cast_mut(),
+            value.as_ptr().cast_mut(),
         );
-        free(key as *mut c_void);
-        free(value as *mut c_void);
     }
 }
 
@@ -1321,6 +1166,8 @@ pub unsafe extern "C" fn visible(p: *mut Json, layer: *mut i8, three: bool) -> b
     return true;
 }
 
+/// One top-level plan field, shared by every undo step that left it alone. It
+/// is a single CRT block: this header, then `len` bytes of encoded text.
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct HistoryField {
@@ -1329,50 +1176,278 @@ pub struct HistoryField {
     pub data: *mut i8,
     pub drawing_stamp: u64,
 }
-/* A sheet edit changes the document revision, but it leaves the drawing
-intact. Hash each retained model field once, then combine those stamps
-to identify the same model across sheet edits, undo, and redo. */
 
-unsafe fn drawing_fields(d: *mut Document, display: bool) -> u64 {
-    let mut hash: u64 = 14695981039346656037u64;
-    let mut sets: [*mut HistoryFields; 2] = [
-        &raw mut (*(&raw mut (*d).history as *mut Snapshot).offset((*d).current as isize)).data,
-        &raw mut (*d).display,
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k
-            < (if (display as i32) != 0 {
-                ((size_of::<[*mut HistoryFields; 2]>() / size_of::<*mut HistoryFields>()) as i32)
-            } else {
-                1
-            }))
-        {
-            {
-                let mut i: i32 = 0;
-                while (i < (*(*(&raw mut sets as *mut *mut HistoryFields).offset(k as isize))).n) {
-                    {
-                        let h: u64 = (*(*(*(*(&raw mut sets as *mut *mut HistoryFields)
-                            .offset(k as isize)))
-                        .fields
-                        .offset(i as isize)))
-                        .drawing_stamp;
-                        if h != 0 {
-                            hash = (hash ^ h) * 1099511628211u64;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            k += 1;
+const HISTORY_SLOTS: usize = 101;
+const MAX_UNDOS: i32 = HISTORY_SLOTS as i32 - 1;
+const HISTORY_BYTES: usize = 64 * 1024 * 1024;
+const PLAN_BYTES: usize = 32 * 1024 * 1024;
+
+const NO_FIELDS: HistoryFields = HistoryFields {
+    fields: null_mut(),
+    n: 0,
+};
+const EMPTY_STEP: Snapshot = Snapshot {
+    json: null_mut(),
+    revision: 0,
+    label: [0; 128],
+    time_label: [0; 12],
+    data: NO_FIELDS,
+};
+
+/// Encoded text in a CRT block, freed unless it is handed to the document.
+struct PlanText {
+    text: *mut i8,
+    len: usize,
+}
+
+impl PlanText {
+    fn as_bytes(&self) -> &[u8] {
+        if self.text.is_null() {
+            return &[];
+        }
+        // SAFETY: both constructors store a block holding `len` written bytes,
+        // and only this value can free it.
+        unsafe { std::slice::from_raw_parts(self.text.cast(), self.len) }
+    }
+
+    /// Hand the block to the caller, who must free it through the CRT.
+    fn into_raw(mut self) -> *mut i8 {
+        std::mem::replace(&mut self.text, null_mut())
+    }
+}
+
+impl Drop for PlanText {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the CRT block. `into_raw` leaves null.
+        unsafe { free(self.text.cast()) };
+    }
+}
+
+/// A plan encoded once, along with where each top-level field starts.
+struct EncodedPlan {
+    text: PlanText,
+    starts: Vec<usize>,
+}
+
+impl EncodedPlan {
+    /// # Safety
+    /// `p` must be a valid plan tree.
+    unsafe fn new(p: *mut Json) -> Option<Self> {
+        let mut starts = vec![0; count(p).max(0) as usize + 1];
+        let text = encode_fields(p, starts.as_mut_ptr());
+        // The last offset is the length of the whole plan.
+        let len = starts.last().copied().unwrap_or(0);
+        (!text.is_null()).then_some(Self {
+            text: PlanText { text, len },
+            starts,
+        })
+    }
+
+    /// The `"key":value` text of each field, without its separator.
+    fn fields(&self) -> impl Iterator<Item = &[u8]> {
+        split_fields(self.text.as_bytes(), &self.starts)
+    }
+}
+
+/// Each offset is one past the separator that ends the field before it.
+fn split_fields<'a>(text: &'a [u8], starts: &'a [usize]) -> impl Iterator<Item = &'a [u8]> {
+    starts.windows(2).map(move |w| &text[w[0]..w[1] - 1])
+}
+
+/// Size of an object made from fields of these lengths, or `None` over the
+/// limit for one plan.
+fn object_size(fields: impl Iterator<Item = usize>) -> Option<usize> {
+    let mut size = 2usize;
+    for (i, len) in fields.enumerate() {
+        size = size.checked_add(len)?.checked_add(usize::from(i > 0))?;
+        if size > PLAN_BYTES {
+            return None;
         }
     }
-    return hash;
+    Some(size)
+}
+
+/// Write a NUL-terminated object and return the number of bytes written.
+fn write_object<'a>(out: &mut [MaybeUninit<u8>], fields: impl Iterator<Item = &'a [u8]>) -> usize {
+    let mut pos = 0;
+    let mut put = |bytes: &[u8]| {
+        out[pos..pos + bytes.len()].write_copy_of_slice(bytes);
+        pos += bytes.len();
+    };
+    put(b"{");
+    for (i, field) in fields.enumerate() {
+        if i > 0 {
+            put(b",");
+        }
+        put(field);
+    }
+    put(b"}\0");
+    pos
+}
+
+/// The positions worth checking for an unchanged field. Edits rarely add or
+/// remove more than two fields before it.
+fn nearby(index: usize, len: usize) -> impl Iterator<Item = usize> {
+    [0, 1, -1, 2, -2]
+        .into_iter()
+        .filter_map(move |offset| index.checked_add_signed(offset))
+        .filter(move |&k| k < len)
+}
+
+/// A sheet edit changes the document revision, but it leaves the drawing
+/// intact. Hash each retained model field once, then combine those stamps
+/// to identify the same model across sheet edits, undo, and redo.
+fn combine_stamps(stamps: impl Iterator<Item = u64>) -> u64 {
+    stamps
+        .filter(|&stamp| stamp != 0)
+        .fold(14695981039346656037, |hash, stamp| {
+            (hash ^ stamp).wrapping_mul(1099511628211)
+        })
+}
+
+/// Fields that change how the plan is shown. They are saved but not undone.
+fn display_field(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"layerSets"
+            | b"activeLayerSet"
+            | b"layers3d"
+            | b"layerLocks"
+            | b"framingOverview"
+            | b"rendering"
+            | b"renderBackdrops"
+            | b"renderViews"
+    )
+}
+
+/// Fields that only affect sheets, so they carry no drawing stamp.
+fn sheet_field(key: &[u8]) -> bool {
+    matches!(key, b"layout" | b"layoutImages" | b"drawingSheet")
+}
+
+/// The step that `delta` leads to, if the history holds it.
+fn travel_target(current: i32, last: i32, delta: i32) -> Option<usize> {
+    let next = current.checked_add(delta)?;
+    (0..=last)
+        .contains(&next)
+        .then(|| usize::try_from(next).ok())?
+}
+
+fn step_label(label: &[u8]) -> [i8; 128] {
+    fixed_text(if label.is_empty() {
+        b"Edit plan"
+    } else {
+        label
+    })
+}
+
+fn time_label(hour: i32, minute: i32, second: i32) -> [i8; 12] {
+    fixed_text(format!("{hour:02}:{minute:02}:{second:02}").as_bytes())
+}
+
+/// The local time of day, or blank when Windows cannot convert it.
+fn current_time_label() -> [i8; 12] {
+    // SAFETY: `localtime` returns null or a per-thread value, which is read
+    // before this thread can call it again.
+    unsafe {
+        let mut now: i64 = time(null_mut());
+        localtime(&raw mut now)
+            .as_ref()
+            .map_or([0; 12], |t| time_label(t.tm_hour, t.tm_min, t.tm_sec))
+    }
+}
+
+/// Borrow the field pointers of one step.
+///
+/// # Safety
+/// The list must be empty or built by `FieldCapture::finish`, and not yet freed.
+unsafe fn field_list(list: &HistoryFields) -> &[*mut HistoryField] {
+    if list.n <= 0 || list.fields.is_null() {
+        &[]
+    } else {
+        std::slice::from_raw_parts(list.fields, list.n as usize)
+    }
+}
+
+/// Borrow the text of a retained field. Only its header ever changes, so the
+/// slice stays valid while the reference count is edited.
+///
+/// # Safety
+/// `f` must stay retained while the slice is in use.
+unsafe fn field_text<'a>(f: *mut HistoryField) -> &'a [u8] {
+    std::slice::from_raw_parts((*f).data.cast(), (*f).len)
+}
+
+unsafe fn new_field(text: &[u8]) -> *mut HistoryField {
+    let f = resize(null_mut(), size_of::<HistoryField>() + text.len()).cast::<HistoryField>();
+    let data = f.add(1).cast::<u8>();
+    std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
+    f.write(HistoryField {
+        len: text.len(),
+        refs: 1,
+        data: data.cast(),
+        drawing_stamp: 0,
+    });
+    f
+}
+
+/// Collects the fields of a new step, sharing those that match the old one.
+struct FieldCapture<'a> {
+    old: &'a [*mut HistoryField],
+    new: Vec<*mut HistoryField>,
+}
+
+impl<'a> FieldCapture<'a> {
+    /// # Safety
+    /// Every field in `old` must stay retained while this value is in use.
+    unsafe fn new(old: &'a [*mut HistoryField]) -> Self {
+        Self {
+            old,
+            new: Vec::with_capacity(old.len() + 1),
+        }
+    }
+
+    /// Returns the field only when it had to be stored.
+    unsafe fn retain(&mut self, text: &[u8]) -> Option<*mut HistoryField> {
+        let shared = nearby(self.new.len(), self.old.len())
+            .map(|k| self.old[k])
+            .find(|&f| field_text(f) == text);
+        if let Some(f) = shared {
+            (*f).refs += 1;
+            self.new.push(f);
+            return None;
+        }
+        let f = new_field(text);
+        self.new.push(f);
+        Some(f)
+    }
+
+    /// Move the references into a CRT list, which `free_fields` releases.
+    fn finish(self) -> HistoryFields {
+        if self.new.is_empty() {
+            return NO_FIELDS;
+        }
+        HistoryFields {
+            fields: own_slice(&self.new),
+            n: self.new.len() as i32,
+        }
+    }
+}
+
+unsafe fn drawing_fields(d: *mut Document, display: bool) -> u64 {
+    let doc = &*d;
+    let model = field_list(&doc.history[doc.current as usize].data);
+    let view = if display {
+        field_list(&doc.display)
+    } else {
+        &[]
+    };
+    combine_stamps(model.iter().chain(view).map(|&f| (*f).drawing_stamp))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn drawing_revision(d: *mut Document) -> u64 {
-    return drawing_fields(d, true);
+    drawing_fields(d, true)
 }
 
 /* The inventory deliberately measures every layer. A checkbox change
@@ -1380,289 +1455,99 @@ alone should not regenerate and measure all floors of the building. */
 
 #[no_mangle]
 pub unsafe extern "C" fn layer_style_revision(d: *mut Document) -> u64 {
-    return drawing_fields(d, false);
+    drawing_fields(d, false)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn saved_walls(d: *mut Document) -> *mut Json {
-    let data: *mut HistoryFields =
-        &raw mut (*(&raw mut (*d).history as *mut Snapshot).offset((*d).current as isize)).data;
-    let mut name: [i8; 9] = [34i8, 119, 97, 108, 108, 115, 34, 58, 0];
-    let n: usize = size_of::<[i8; 9]>() - 1usize;
-    {
-        let mut i: i32 = 0;
-        while i < (*data).n {
-            {
-                let f: *mut HistoryField = *(*data).fields.offset(i as isize);
-                if (*f).len > n
-                    && memcmp(
-                        (*f).data as *mut c_void,
-                        (&raw mut name as *mut i8) as *mut c_void,
-                        n,
-                    ) == 0
-                {
-                    return parse((*f).data.offset(n as isize), (*f).len - n);
-                }
-            }
-            i += 1;
-        }
-    }
-    return null_mut::<Json>();
+    let doc = &*d;
+    field_list(&doc.history[doc.current as usize].data)
+        .iter()
+        .find_map(|&f| {
+            field_text(f)
+                .strip_prefix(b"\"walls\":")
+                .filter(|value| !value.is_empty())
+        })
+        .map_or(null_mut(), |value| {
+            parse(value.as_ptr().cast_mut().cast(), value.len())
+        })
 }
 
-unsafe fn display_field(key: *mut i8) -> bool {
-    static mut names: [*mut i8; 8] = unsafe {
-        [
-            c"layerSets".as_ptr().cast_mut(),
-            c"activeLayerSet".as_ptr().cast_mut(),
-            c"layers3d".as_ptr().cast_mut(),
-            c"layerLocks".as_ptr().cast_mut(),
-            c"framingOverview".as_ptr().cast_mut(),
-            c"rendering".as_ptr().cast_mut(),
-            c"renderBackdrops".as_ptr().cast_mut(),
-            c"renderViews".as_ptr().cast_mut(),
-        ]
+/// Release one reference to each field and leave the list empty.
+///
+/// # Safety
+/// The list must own its references, and `bytes` must include their storage.
+unsafe fn free_fields(bytes: &mut usize, list: &mut HistoryFields) {
+    let list = std::mem::replace(list, NO_FIELDS);
+    let fields = field_list(&list);
+    for &f in fields {
+        (*f).refs -= 1;
+        if (*f).refs == 0 {
+            *bytes -= size_of::<HistoryField>() + (*f).len;
+            free(f.cast());
+        }
+    }
+    *bytes -= size_of_val(fields);
+    free(list.fields.cast());
+}
+
+/// Release a step and leave its slot empty.
+///
+/// # Safety
+/// As `free_fields`, and the step must own its text.
+unsafe fn free_step(bytes: &mut usize, step: &mut Snapshot) {
+    let mut step = std::mem::replace(step, EMPTY_STEP);
+    free_fields(bytes, &mut step.data);
+    free(step.json.cast());
+}
+
+/// Split an encoded plan into an undo step and the display fields beside it.
+/// The caller owns both results.
+///
+/// # Safety
+/// `plan` must be the encoded form of `doc.plan`.
+unsafe fn capture_fields(doc: &mut Document, plan: EncodedPlan) -> (Snapshot, HistoryFields) {
+    let p = doc.plan;
+    let mut model = FieldCapture::new(field_list(&doc.history[doc.current as usize].data));
+    let mut view = FieldCapture::new(field_list(&doc.display));
+    for (&field, text) in child_slice(p).iter().zip(plan.fields()) {
+        let key = c_bytes((*field).key);
+        let list = if display_field(key) {
+            &mut view
+        } else {
+            &mut model
+        };
+        doc.bytes += size_of::<*mut HistoryField>();
+        if let Some(stored) = list.retain(text) {
+            doc.bytes += size_of::<HistoryField>() + text.len();
+            if !sheet_field(key) {
+                (*stored).drawing_stamp = json_stamp(0, field);
+            }
+        }
+    }
+    let step = Snapshot {
+        data: model.finish(),
+        json: plan.text.into_raw(),
+        ..EMPTY_STEP
     };
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(key, *(&raw mut names as *mut *mut i8).offset(i as isize)) == 0 {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    (step, view.finish())
 }
 
-unsafe fn free_fields(d: *mut Document, a: *mut HistoryFields) {
-    {
-        let mut i: i32 = 0;
-        while i < (*a).n {
-            {
-                let f: *mut HistoryField = *(*a).fields.offset(i as isize);
-                if {
-                    let place = &raw mut (*f).refs;
-                    *place -= 1;
-                    *place
-                } == 0
-                {
-                    (*d).bytes -= size_of::<HistoryField>() + (*f).len;
-                    free(f as *mut c_void);
-                }
-            }
-            i += 1;
-        }
-    }
-    (*d).bytes -= (size_of::<*mut HistoryField>() * ((*a).n as usize));
-    free((*a).fields as *mut c_void);
-    (*a) = zeroed::<HistoryFields>();
-}
-
-unsafe fn free_step(d: *mut Document, s: *mut Snapshot) {
-    free_fields(d, &raw mut (*s).data);
-    free((*s).json as *mut c_void);
-    (*s) = zeroed::<Snapshot>();
-}
-
-unsafe fn same_fields(a: HistoryFields, b: HistoryFields) -> bool {
-    if a.n != b.n {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < a.n {
-            if (*a.fields.offset(i as isize)) != (*b.fields.offset(i as isize)) {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn retain_field(
-    d: *mut Document,
-    s: *mut i8,
-    n: usize,
-    old: HistoryFields,
-    index: i32,
-) -> *mut HistoryField {
-    let mut offsets: [i32; 5] = [0, 1, -1i32, 2, -2i32];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[i32; 5]>() / size_of::<i32>()) as i32)) {
-            {
-                let k: i32 = index + (*(&raw mut offsets as *mut i32).offset(i as isize));
-                if k < 0 || k >= old.n {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let f: *mut HistoryField = *old.fields.offset(k as isize);
-                if (*f).len == n && memcmp((*f).data as *mut c_void, s as *mut c_void, n) == 0 {
-                    (*f).refs += 1;
-                    return f;
-                }
-            }
-            i += 1;
-        }
-    }
-    let f: *mut HistoryField =
-        (resize(null_mut::<c_void>(), size_of::<HistoryField>() + n) as *mut HistoryField);
-    (*f).data = f.offset(1isize) as *mut i8;
-    (*d).bytes += size_of::<HistoryField>() + n;
-    (*f).refs = 1;
-    (*f).drawing_stamp = 0u64;
-    (*f).len = n;
-    memcpy((*f).data as *mut c_void, s as *mut c_void, n);
-    return f;
-}
-
-unsafe fn capture_fields(
-    d: *mut Document,
-    s: *mut Snapshot,
-    display: *mut HistoryFields,
-    starts: *mut usize,
-) {
-    let p: *mut Json = (*d).plan;
-    let before: HistoryFields =
-        (*(&raw mut (*d).history as *mut Snapshot).offset((*d).current as isize)).data;
-    let mut count_view: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(p) {
-            if display_field((*at(p, i)).key) {
-                count_view += 1;
-            }
-            i += 1;
-        }
-    }
-    (*d).bytes += ((count(p) as usize) * size_of::<*mut HistoryField>());
-    if count_view != 0 {
-        (*display).fields = (resize(
-            null_mut::<c_void>(),
-            (size_of::<*mut HistoryField>() * (count_view as usize)),
-        ) as *mut *mut HistoryField);
-    }
-    if count_view < count(p) {
-        (*s).data.fields = (resize(
-            null_mut::<c_void>(),
-            (size_of::<*mut HistoryField>() * ((count(p) - count_view) as usize)),
-        ) as *mut *mut HistoryField);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(p) {
-            {
-                let view: bool = display_field((*at(p, i)).key);
-                let dst: *mut HistoryFields = if (view as i32) != 0 {
-                    display
-                } else {
-                    (&raw mut (*s).data)
-                };
-                let len: usize =
-                    (*starts.offset((i + 1) as isize)) - (*starts.offset(i as isize)) - 1usize;
-                (*(*dst).fields.offset((*dst).n as isize)) = retain_field(
-                    d,
-                    (*s).json.offset(*starts.offset(i as isize) as isize),
-                    len,
-                    if (view as i32) != 0 {
-                        (*d).display
-                    } else {
-                        before
-                    },
-                    (*dst).n,
-                );
-                let item: *mut HistoryField = *(*dst).fields.offset((*dst).n as isize);
-                let field0: *mut Json = at(p, i);
-                if (*item).refs == 1
-                    && !(strcmp((*field0).key, c"layout".as_ptr().cast_mut()) == 0)
-                    && !(strcmp((*field0).key, c"layoutImages".as_ptr().cast_mut()) == 0)
-                    && !(strcmp((*field0).key, c"drawingSheet".as_ptr().cast_mut()) == 0)
-                {
-                    (*item).drawing_stamp = json_stamp(0u64, field0);
-                }
-                (*dst).n += 1;
-            }
-            i += 1;
-        }
-    }
-}
-
-unsafe fn assemble_fields(data: HistoryFields, display: HistoryFields) -> *mut i8 {
-    let mut groups: [HistoryFields; 2] = [data, display];
-    let mut size: usize = 2usize;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[HistoryFields; 2]>() / size_of::<HistoryFields>()) as i32)) {
-            {
-                let mut j: i32 = 0;
-                while (j < (*(&raw mut groups as *mut HistoryFields).offset(i as isize)).n) {
-                    {
-                        size += (*(*(*(&raw mut groups as *mut HistoryFields).offset(i as isize))
-                            .fields
-                            .offset(j as isize)))
-                        .len + ((if size > 2usize { 1 } else { 0 }) as usize);
-                        if size > ((32u32 * 1024u32 * 1024u32) as usize) {
-                            return null_mut::<i8>();
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    let s: *mut i8 = (resize(null_mut::<c_void>(), size + 1usize) as *mut i8);
-    let mut pos: usize = 0usize;
-    (*s.offset({
-        let place = &raw mut pos;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = 123 as i8;
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[HistoryFields; 2]>() / size_of::<HistoryFields>()) as i32)) {
-            {
-                let mut j: i32 = 0;
-                while (j < (*(&raw mut groups as *mut HistoryFields).offset(i as isize)).n) {
-                    {
-                        let f: *mut HistoryField = *(*(&raw mut groups as *mut HistoryFields)
-                            .offset(i as isize))
-                        .fields
-                        .offset(j as isize);
-                        if pos > 1usize {
-                            (*s.offset({
-                                let place = &raw mut pos;
-                                let old = *place;
-                                *place += 1;
-                                old
-                            } as isize)) = 44 as i8;
-                        }
-                        memcpy(
-                            s.offset(pos as isize) as *mut c_void,
-                            (*f).data as *mut c_void,
-                            (*f).len,
-                        );
-                        pos += (*f).len;
-                    }
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    (*s.offset({
-        let place = &raw mut pos;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = 125 as i8;
-    (*s.offset(pos as isize)) = 0 as i8;
-    return s;
+/// Join retained fields into one plan, unless it would exceed the size limit.
+///
+/// # Safety
+/// Every field must stay retained during the call.
+unsafe fn assemble_fields(
+    model: &[*mut HistoryField],
+    display: &[*mut HistoryField],
+) -> Option<PlanText> {
+    let fields = || model.iter().chain(display).map(|&f| field_text(f));
+    let len = object_size(fields().map(<[u8]>::len))?;
+    let text = resize(null_mut(), len + 1).cast::<i8>();
+    let out = std::slice::from_raw_parts_mut(text.cast::<MaybeUninit<u8>>(), len + 1);
+    let written = write_object(out, fields());
+    debug_assert_eq!(written, len + 1);
+    Some(PlanText { text, len })
 }
 
 #[no_mangle]
@@ -1670,39 +1555,26 @@ pub unsafe extern "C" fn release_doc(d: *mut Document) {
     terrain_forget(d);
     drop((*d).schedule_cache);
     drop((*d).plan);
-    {
-        let mut i: i32 = 0;
-        while i <= (*d).last {
-            free_step(
-                d,
-                (&raw mut (*d).history as *mut Snapshot).offset(i as isize),
-            );
-            i += 1;
-        }
+    let doc = &mut *d;
+    for i in 0..=doc.last {
+        free_step(&mut doc.bytes, &mut doc.history[i as usize]);
     }
-    free_fields(d, &raw mut (*d).display);
-    memset(d as *mut c_void, 0, size_of::<Document>());
+    free_fields(&mut doc.bytes, &mut doc.display);
+    // Zero is the empty document. Clear it in place: it is too big to move.
+    std::ptr::write_bytes(d, 0, 1);
 }
 
 unsafe fn room_stamp(p: *mut Json) -> u64 {
-    let tags: *mut Json = get(p, c"roomTags".as_ptr().cast_mut());
-    if count(tags) == 0 {
-        return 0u64;
+    let tags = child_slice(get(p, c"roomTags".as_ptr().cast_mut()));
+    if tags.is_empty() {
+        return 0;
     }
-    let mut stamp: u64 = json_stamp(0u64, get(p, c"walls".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while i < count(tags) {
-            {
-                let t: *mut Json = at(tags, i);
-                stamp = json_stamp(stamp, get(t, c"id".as_ptr().cast_mut()));
-                stamp = json_stamp(stamp, get(t, c"levelId".as_ptr().cast_mut()));
-                stamp = json_stamp(stamp, get(t, c"at".as_ptr().cast_mut()));
-            }
-            i += 1;
-        }
-    }
-    return stamp;
+    let walls = json_stamp(0, get(p, c"walls".as_ptr().cast_mut()));
+    tags.iter().fold(walls, |stamp, &tag| {
+        [c"id", c"levelId", c"at"].iter().fold(stamp, |stamp, key| {
+            json_stamp(stamp, get(tag, key.as_ptr().cast_mut()))
+        })
+    })
 }
 
 unsafe fn center_room_tags(p: *mut Json) {
@@ -1711,344 +1583,234 @@ unsafe fn center_room_tags(p: *mut Json) {
     if count(tags) == 0 {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let level: *mut i8 = id(at(levels, i));
-                let mut k: i32 = 0;
-                while k < count(tags) && !is(at(tags, k), c"levelId".as_ptr().cast_mut(), level) {
-                    k += 1;
-                }
-                if k == count(tags) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut rooms: Faces = detect(p, level);
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < rooms.n {
-                        {
-                            let r: *mut Room = rooms.room.offset(j as isize);
-                            if (*r).tag.is_null() {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let pos: V = v(
-                                round((*r).label.x * 100.0f64) / 100.0f64,
-                                round((*r).label.y * 100.0f64) / 100.0f64,
-                            );
-                            if dist(pt((*r).tag, c"at".as_ptr().cast_mut()), pos) > 1e-05f64
-                                && room_at(&raw mut rooms, pos) == j
-                            {
-                                setpt((*r).tag, c"at".as_ptr().cast_mut(), pos);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut rooms);
-            }
-            i += 1;
+    for i in 0..count(levels) {
+        let level: *mut i8 = id(at(levels, i));
+        if !(0..count(tags)).any(|k| is(at(tags, k), c"levelId".as_ptr().cast_mut(), level)) {
+            continue;
         }
+        let mut rooms: Faces = detect(p, level);
+        for j in 0..rooms.n {
+            let Room { label, tag, .. } = *rooms.room.add(j as usize);
+            if tag.is_null() {
+                continue;
+            }
+            let pos: V = v(
+                (label.x * 100.0).round() / 100.0,
+                (label.y * 100.0).round() / 100.0,
+            );
+            if dist(pt(tag, c"at".as_ptr().cast_mut()), pos) > 1e-05f64
+                && room_at(&raw mut rooms, pos) == j
+            {
+                setpt(tag, c"at".as_ptr().cast_mut(), pos);
+            }
+        }
+        free_faces(&raw mut rooms);
     }
 }
 
+/// Settings that shape the roof, other than the automatic roof switch.
+fn roof_setting(key: &[u8]) -> bool {
+    key.starts_with(b"roof")
+        || matches!(
+            key,
+            b"eaveOverhang" | b"gableOverhang" | b"rafterDepth" | b"fasciaHeight"
+        )
+}
+
 unsafe fn roof_stamp(p: *mut Json) -> u64 {
-    let s: *mut Json = settings(p);
-    let auto0: bool = flag(s, c"autoRoof".as_ptr().cast_mut());
-    let mut sets: [*mut i8; 8] = [
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-        c"skylights".as_ptr().cast_mut(),
-        c"levels".as_ptr().cast_mut(),
-        c"gableLines".as_ptr().cast_mut(),
-        c"walls".as_ptr().cast_mut(),
-        c"roomTags".as_ptr().cast_mut(),
-        c"roomTypeEdits".as_ptr().cast_mut(),
+    // An automatic roof also depends on the rooms and walls below it.
+    const SETS: [&CStr; 8] = [
+        c"roofPlanes",
+        c"dormers",
+        c"skylights",
+        c"levels",
+        c"gableLines",
+        c"walls",
+        c"roomTags",
+        c"roomTypeEdits",
     ];
-    let mut h: u64 = json_stamp(0u64, get(s, c"autoRoof".as_ptr().cast_mut()));
-    {
-        let mut i: i32 = 0;
-        while (i
-            < (if (auto0 as i32) != 0 {
-                ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)
-            } else {
-                3
-            }))
-        {
-            h = json_stamp(
-                h,
-                get(p, *(&raw mut sets as *mut *mut i8).offset(i as isize)),
-            );
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(s) {
-            {
-                let field: *mut Json = at(s, i);
-                let k: *mut i8 = (*field).key;
-                if strncmp(k, c"roof".as_ptr().cast_mut(), 4usize) == 0
-                    || strcmp(k, c"eaveOverhang".as_ptr().cast_mut()) == 0
-                    || strcmp(k, c"gableOverhang".as_ptr().cast_mut()) == 0
-                    || strcmp(k, c"rafterDepth".as_ptr().cast_mut()) == 0
-                    || strcmp(k, c"fasciaHeight".as_ptr().cast_mut()) == 0
-                {
-                    h = json_stamp(h, field);
-                }
-            }
-            i += 1;
-        }
-    }
-    return h;
+    let s: *mut Json = settings(p);
+    let automatic = flag(s, c"autoRoof".as_ptr().cast_mut());
+    let sets = &SETS[..if automatic { SETS.len() } else { 3 }];
+    let stamp = sets.iter().fold(
+        json_stamp(0, get(s, c"autoRoof".as_ptr().cast_mut())),
+        |stamp, set| json_stamp(stamp, get(p, set.as_ptr().cast_mut())),
+    );
+    child_slice(s)
+        .iter()
+        .filter(|&&field| roof_setting(c_bytes((*field).key)))
+        .fold(stamp, |stamp, &field| json_stamp(stamp, field))
+}
+
+/// Give the document a plan, which it then owns, and refresh what depends on it.
+///
+/// # Safety
+/// The caller must already have dropped or handed over the previous plan. The
+/// terrain code reads the document through `d`, so hold no reference to it.
+unsafe fn install_plan(d: *mut Document, p: *mut Json) {
+    (*d).plan = p;
+    terrain_reset(d);
+    (*d).room_stamp = room_stamp(p);
+    (*d).roof_stamp = roof_stamp(p);
+    (*d).shadow_stamp = shadow_revision(p);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn load_doc(d: *mut Document, p: *mut Json) -> bool {
+    static NEXT_INSTANCE: AtomicU32 = AtomicU32::new(1);
     if !migrate(p) {
         drop(p);
         return false;
     }
     center_room_tags(p);
-    let starts: *mut usize = (resize(
-        null_mut::<c_void>(),
-        (size_of::<usize>() * ((count(p) as usize) + 1usize)),
-    ) as *mut usize);
-    let mut initial: Snapshot = Snapshot {
-        json: encode_fields(p, starts),
-        ..zeroed()
-    };
-    if initial.json.is_null() {
-        free(starts as *mut c_void);
+    let Some(plan) = EncodedPlan::new(p) else {
         drop(p);
         return false;
-    }
-    release_doc(d);
-    static mut next_instance: u32 = unsafe { 0 };
-    (*d).instance = {
-        let place = &raw mut next_instance;
-        *place += 1;
-        *place
     };
-    (*d).plan = p;
-    terrain_reset(d);
-    (*d).room_stamp = room_stamp(p);
-    (*d).roof_stamp = roof_stamp(p);
-    (*d).shadow_stamp = shadow_revision(p);
-    let mut display: HistoryFields = zeroed::<HistoryFields>();
-    capture_fields(d, &raw mut initial, &raw mut display, starts);
-    free(starts as *mut c_void);
-    (*d).display = display;
-    strcpy(
-        &raw mut initial.label as *mut i8,
-        c"Initial plan".as_ptr().cast_mut(),
-    );
-    (*(&raw mut (*d).history as *mut Snapshot).offset(0isize)) = initial;
-    (*d).max_undos = 50;
-    return true;
+    release_doc(d);
+    (*d).instance = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+    install_plan(d, p);
+    let doc = &mut *d;
+    let (mut initial, display) = capture_fields(doc, plan);
+    initial.label = fixed_text(b"Initial plan");
+    doc.display = display;
+    doc.history[0] = initial;
+    doc.max_undos = 50;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn travel(d: *mut Document, delta: i32) -> bool {
-    if delta < (-(*d).current) || delta > (*d).last - (*d).current {
+    let doc = &mut *d;
+    let Some(next) = travel_target(doc.current, doc.last, delta) else {
         return false;
-    }
-    let next: i32 = (*d).current + delta;
-    let step: *mut Snapshot = (&raw mut (*d).history as *mut Snapshot).offset(next as isize);
-    let s: *mut i8 = if delta != 0 {
-        assemble_fields((*step).data, (*d).display)
-    } else {
-        (*step).json
     };
-    if s.is_null() {
-        return false;
-    }
-    let p: *mut Json = parse(s, strlen(s));
-    if p.is_null() {
-        if delta != 0 {
-            free(s as *mut c_void);
+    // Parse before changing anything, so a failure leaves the document intact.
+    let p = if delta == 0 {
+        let saved = c_bytes(doc.history[next].json);
+        parse(saved.as_ptr().cast_mut().cast(), saved.len())
+    } else {
+        let Some(plan) = assemble_fields(
+            field_list(&doc.history[next].data),
+            field_list(&doc.display),
+        ) else {
+            return false;
+        };
+        let p = parse(plan.text, plan.len);
+        if !p.is_null() {
+            // Only the current step keeps its whole text.
+            let before = &mut doc.history[doc.current as usize].json;
+            free(std::mem::replace(before, null_mut()).cast());
+            doc.history[next].json = plan.into_raw();
         }
+        p
+    };
+    if p.is_null() {
         return false;
     }
-    if delta != 0 {
-        free(
-            (*(&raw mut (*d).history as *mut Snapshot).offset((*d).current as isize)).json
-                as *mut c_void,
-        );
-        (*(&raw mut (*d).history as *mut Snapshot).offset((*d).current as isize)).json =
-            null_mut::<i8>();
-        (*step).json = s;
-    }
-    drop((*d).schedule_cache);
-    (*d).schedule_cache = null_mut::<Json>();
-    drop((*d).plan);
-    (*d).plan = p;
-    terrain_reset(d);
-    (*d).room_stamp = room_stamp(p);
-    (*d).roof_stamp = roof_stamp(p);
-    (*d).shadow_stamp = shadow_revision(p);
-    (*d).current = next;
-    return true;
+    drop(std::mem::replace(&mut doc.schedule_cache, null_mut()));
+    drop(std::mem::replace(&mut doc.plan, null_mut()));
+    install_plan(d, p);
+    (*d).current = next as i32;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dirty(d: *mut Document) -> bool {
-    return (*(&raw mut (*d).history as *mut Snapshot).offset((*d).current as isize)).revision
-        != (*d).saved;
+    let doc = &*d;
+    doc.history[doc.current as usize].revision != doc.saved
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn mark_saved(d: *mut Document) {
-    (*d).saved = (*(&raw mut (*d).history as *mut Snapshot).offset((*d).current as isize)).revision;
+    let doc = &mut *d;
+    doc.saved = doc.history[doc.current as usize].revision;
 }
 
-unsafe fn discard_oldest(d: *mut Document) {
-    free_step(d, &raw mut (*d).history as *mut Snapshot);
-    memmove(
-        (&raw mut (*d).history as *mut Snapshot) as *mut c_void,
-        (&raw mut (*d).history as *mut Snapshot).offset(1isize) as *mut c_void,
-        (((*d).last as usize) * size_of::<Snapshot>()),
-    );
-    (*(&raw mut (*d).history as *mut Snapshot).offset({
-        let place = &raw mut (*d).last;
-        let old = *place;
-        *place -= 1;
-        old
-    } as isize)) = zeroed::<Snapshot>();
-    (*d).current -= 1;
+unsafe fn discard_oldest(doc: &mut Document) {
+    free_step(&mut doc.bytes, &mut doc.history[0]);
+    // The slot just emptied moves to the end.
+    doc.history[..=doc.last as usize].rotate_left(1);
+    doc.last -= 1;
+    doc.current -= 1;
+}
+
+unsafe fn discard_newest(doc: &mut Document) {
+    free_step(&mut doc.bytes, &mut doc.history[doc.last as usize]);
+    doc.last -= 1;
+}
+
+/// Drop old steps, then redo steps, until the history fits both limits. The
+/// current step always stays.
+unsafe fn trim_history(doc: &mut Document) {
+    while doc.last > 0 && (doc.last > doc.max_undos || doc.bytes > HISTORY_BYTES) {
+        if doc.current > 0 {
+            discard_oldest(doc);
+        } else {
+            discard_newest(doc);
+        }
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn history_limit(d: *mut Document, steps: i32) {
-    (*d).max_undos = clamp(steps as f64, 0.0f64, 100.0f64) as i32;
-    while (*d).last > 0
-        && ((*d).last > (*d).max_undos || (*d).bytes > ((64u32 * 1024u32 * 1024u32) as usize))
-    {
-        if (*d).current > 0 {
-            discard_oldest(d);
-        } else {
-            free_step(
-                d,
-                (&raw mut (*d).history as *mut Snapshot).offset({
-                    let place = &raw mut (*d).last;
-                    let old = *place;
-                    *place -= 1;
-                    old
-                } as isize),
-            );
-        }
-    }
+    let doc = &mut *d;
+    doc.max_undos = steps.clamp(0, MAX_UNDOS);
+    trim_history(doc);
 }
 
 unsafe fn save_step(d: *mut Document, label: *mut i8) -> bool {
-    if ((*d).current < 0
-        || (*d).last < (*d).current
-        || (*d).last >= ((size_of::<[Snapshot; 101]>() / size_of::<Snapshot>()) as i32))
-    {
+    // Read the label first, in case it points into the history.
+    let label = step_label(c_bytes(label));
+    let doc = &mut *d;
+    if doc.current < 0 || doc.last < doc.current || doc.last > MAX_UNDOS {
         return false;
     }
-    let starts: *mut usize = (resize(
-        null_mut::<c_void>(),
-        (size_of::<usize>() * ((count((*d).plan) as usize) + 1usize)),
-    ) as *mut usize);
-    let mut step: Snapshot = Snapshot {
-        json: encode_fields((*d).plan, starts),
-        ..zeroed()
-    };
-    if step.json.is_null() {
-        free(starts as *mut c_void);
+    let Some(plan) = EncodedPlan::new(doc.plan) else {
         travel(d, 0);
         return false;
-    }
-    let mut display: HistoryFields = zeroed::<HistoryFields>();
-    capture_fields(d, &raw mut step, &raw mut display, starts);
-    free(starts as *mut c_void);
-    let current: *mut Snapshot =
-        (&raw mut (*d).history as *mut Snapshot).offset((*d).current as isize);
-    let edit: bool = !same_fields(step.data, (*current).data);
-    let view: bool = !same_fields(display, (*d).display);
+    };
+    let (mut step, mut display) = capture_fields(doc, plan);
+    let current = doc.current as usize;
+    // Unchanged fields are shared, so equal pointers mean equal steps.
+    let edit = field_list(&step.data) != field_list(&doc.history[current].data);
+    let view = field_list(&display) != field_list(&doc.display);
     if !edit && !view {
-        free_step(d, &raw mut step);
-        free_fields(d, &raw mut display);
+        free_step(&mut doc.bytes, &mut step);
+        free_fields(&mut doc.bytes, &mut display);
         return true;
     }
-    free_fields(d, &raw mut (*d).display);
-    (*d).display = display;
+    free_fields(&mut doc.bytes, &mut doc.display);
+    doc.display = display;
     if view {
-        {
-            let mut i: i32 = 0;
-            while i <= (*d).last {
-                (*(&raw mut (*d).history as *mut Snapshot).offset(i as isize)).revision = {
-                    let place = &raw mut (*d).revision;
-                    *place += 1;
-                    *place
-                };
-                i += 1;
-            }
+        // Every step is saved with the new display settings.
+        for saved in &mut doc.history[..=doc.last as usize] {
+            doc.revision += 1;
+            saved.revision = doc.revision;
         }
     }
-    free((*current).json as *mut c_void);
-    (*current).json = null_mut::<i8>();
-    if !edit {
-        free_fields(d, &raw mut step.data);
-        (*current).json = step.json;
+    let json = &mut doc.history[current].json;
+    free(std::mem::replace(json, null_mut()).cast());
+    if edit {
+        while doc.last > doc.current {
+            discard_newest(doc);
+        }
+        if doc.current == MAX_UNDOS {
+            discard_oldest(doc);
+        }
+        doc.revision += 1;
+        step.revision = doc.revision;
+        step.label = label;
+        step.time_label = current_time_label();
+        doc.current += 1;
+        doc.last = doc.current;
+        doc.history[doc.current as usize] = step;
     } else {
-        while (*d).last > (*d).current {
-            free_step(
-                d,
-                (&raw mut (*d).history as *mut Snapshot).offset({
-                    let place = &raw mut (*d).last;
-                    let old = *place;
-                    *place -= 1;
-                    old
-                } as isize),
-            );
-        }
-        let mut next: i32 = (*d).current + 1;
-        if (next == ((size_of::<[Snapshot; 101]>() / size_of::<Snapshot>()) as i32)) {
-            discard_oldest(d);
-            next = (((size_of::<[Snapshot; 101]>() / size_of::<Snapshot>()) as i32) - 1);
-        }
-        step.revision = {
-            let place = &raw mut (*d).revision;
-            *place += 1;
-            *place
-        };
-        snprintf(
-            &raw mut step.label as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"%s".as_ptr().cast_mut(),
-            if !label.is_null() && (*label as i32) != 0 {
-                label
-            } else {
-                c"Edit plan".as_ptr().cast_mut()
-            },
-        );
-        let mut now: i64 = time(null_mut::<i64>());
-        let local: *mut tm = localtime(&raw mut now);
-        if !local.is_null() {
-            strftime(
-                &raw mut step.time_label as *mut i8,
-                size_of::<[i8; 12]>(),
-                c"%H:%M:%S".as_ptr().cast_mut(),
-                local,
-            );
-        }
-        (*(&raw mut (*d).history as *mut Snapshot).offset(next as isize)) = step;
-        (*d).current = {
-            let value = next;
-            (*d).last = value;
-            value
-        };
+        free_fields(&mut doc.bytes, &mut step.data);
+        doc.history[current].json = step.json;
     }
-    history_limit(d, (*d).max_undos);
-    return true;
+    trim_history(doc);
+    true
 }
 
 #[no_mangle]
@@ -2133,24 +1895,26 @@ unsafe fn remove_from(a: *mut Json, obj: *mut Json) {
     }
 }
 
+/// The slot of a finish key such as `wall-id:left@room-id`, or null when the
+/// key belongs to another object or to a numbered part of this one.
 unsafe fn owner_slot(binding: *mut Json, o: *mut Json) -> *mut i8 {
     let key: *mut i8 = (*binding).key;
-    let n: usize = strlen(id(o));
-    if key.is_null()
-        || n == 0
-        || strncmp(key, id(o), n) != 0
-        || (*key.offset(n as isize) as i32) != 58
-    {
-        return null_mut::<i8>();
-    }
-    let slot: *mut i8 = key.offset(n as isize).offset(1isize);
-    return if !strchr(slot, 58).is_null()
-        && (strchr(slot, 64).is_null() || strchr(slot, 58) < strchr(slot, 64))
-    {
-        null_mut::<i8>()
+    let owner = c_bytes(id(o));
+    if slot_of(c_bytes(key), owner).is_some() {
+        key.add(owner.len() + 1)
     } else {
-        slot
-    };
+        null_mut()
+    }
+}
+
+fn slot_of<'a>(key: &'a [u8], owner: &[u8]) -> Option<&'a [u8]> {
+    if owner.is_empty() {
+        return None;
+    }
+    let slot = key.strip_prefix(owner)?.strip_prefix(b":")?;
+    // A room identifier after '@' may contain ':'.
+    let name = slot.split(|&b| b == b'@').next()?;
+    (!name.contains(&b':')).then_some(slot)
 }
 
 #[no_mangle]
@@ -2181,31 +1945,14 @@ pub unsafe extern "C" fn has_paint(p: *mut Json, w: *mut Json) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn copy_finishes(p: *mut Json, o: *mut Json, to: *mut Json) {
     let list: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(list) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let entry: *mut Json = at(list, i);
-                let slot: *mut i8 = owner_slot(entry, o);
-                if slot.is_null() {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut key: [i8; 768] = [0; 768];
-                let n: i32 = snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 768]>(),
-                    c"%s:%s".as_ptr().cast_mut(),
-                    id(to),
-                    slot,
-                );
-                if (n > 0 && n < ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
-                    setstr(list, &raw mut key as *mut i8, str(entry));
-                }
-            }
-            i -= 1;
+    for i in (0..count(list)).rev() {
+        let entry: *mut Json = at(list, i);
+        let slot: *mut i8 = owner_slot(entry, o);
+        if slot.is_null() {
+            continue;
+        }
+        if let Some(key) = binding_key(&[c_bytes(id(to)), b":", c_bytes(slot)]) {
+            setstr(list, key.as_ptr().cast_mut(), str(entry));
         }
     }
 }
@@ -2275,7 +2022,7 @@ unsafe fn split_finishes(p: *mut Json, w: *mut Json, r: *mut Json, at0: f64, len
             let mut k: i32 = 0;
             while k < 2 {
                 {
-                    let wall0: *mut Json = *(&raw mut sides as *mut *mut Json).offset(k as isize);
+                    let wall0: *mut Json = sides[k as usize];
                     {
                         let mut i: i32 = count(list) - 1;
                         'cycle3: while i >= 0 {
@@ -2333,19 +2080,10 @@ unsafe fn split_finishes(p: *mut Json, w: *mut Json, r: *mut Json, at0: f64, len
                                     }
                                 }
                                 if present {
-                                    let mut key: [i8; 768] = [0; 768];
-                                    snprintf(
-                                        &raw mut key as *mut i8,
-                                        size_of::<[i8; 768]>(),
-                                        c"%s:%s".as_ptr().cast_mut(),
-                                        id(wall0),
-                                        if (left as i32) != 0 {
-                                            c"left".as_ptr().cast_mut()
-                                        } else {
-                                            c"right".as_ptr().cast_mut()
-                                        },
-                                    );
-                                    setstr(list, &raw mut key as *mut i8, str(entry));
+                                    let side: &[u8] = if left { b"left" } else { b"right" };
+                                    let mut key = [c_bytes(id(wall0)), b":", side].concat();
+                                    key.truncate(KEY_BYTES - 1);
+                                    setstr(list, c_text(key).as_ptr().cast_mut(), str(entry));
                                 }
                                 remove_at(list, i);
                             }
@@ -2360,69 +2098,43 @@ unsafe fn split_finishes(p: *mut Json, w: *mut Json, r: *mut Json, at0: f64, len
     free_faces(&raw mut f);
 }
 
+/// The finish slot on the other side of a wall, keeping any room suffix.
+fn opposite_slot(slot: &[u8]) -> Option<[&[u8]; 2]> {
+    let side: &[u8] = if slot.starts_with(b"left") {
+        b"right"
+    } else if slot.starts_with(b"right") {
+        b"left"
+    } else if slot == b"lower-left" {
+        b"lower-right"
+    } else if slot == b"lower-right" {
+        b"lower-left"
+    } else {
+        return None;
+    };
+    let suffix = slot
+        .iter()
+        .position(|&b| b == b'@')
+        .map_or(&b""[..], |i| &slot[i..]);
+    Some([side, suffix])
+}
+
 unsafe fn turn_finish_keys(p: *mut Json, w: *mut Json) {
     let mats: *mut Json = get(p, c"materials".as_ptr().cast_mut());
     let writes: *mut Json = node(OBJECT);
-    {
-        let mut i: i32 = count(mats) - 1;
-        'cycle1: while i >= 0 {
-            {
-                let entry: *mut Json = at(mats, i);
-                let slot: *mut i8 = owner_slot(entry, w);
-                if slot.is_null() {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let other: *mut i8 = if strncmp(slot, c"left".as_ptr().cast_mut(), 4usize) == 0 {
-                    c"right".as_ptr().cast_mut()
-                } else {
-                    (if strncmp(slot, c"right".as_ptr().cast_mut(), 5usize) == 0 {
-                        c"left".as_ptr().cast_mut()
-                    } else {
-                        (if strcmp(slot, c"lower-left".as_ptr().cast_mut()) == 0 {
-                            c"lower-right".as_ptr().cast_mut()
-                        } else {
-                            (if strcmp(slot, c"lower-right".as_ptr().cast_mut()) == 0 {
-                                c"lower-left".as_ptr().cast_mut()
-                            } else {
-                                null_mut::<i8>()
-                            })
-                        })
-                    })
-                };
-                if other.is_null() {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                let suffix: *mut i8 = strchr(slot, 64);
-                let mut key: [i8; 768] = [0; 768];
-                let n: i32 = snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 768]>(),
-                    c"%s:%s%s".as_ptr().cast_mut(),
-                    id(w),
-                    other,
-                    if !suffix.is_null() {
-                        suffix
-                    } else {
-                        c"".as_ptr().cast_mut()
-                    },
-                );
-                if (n < 0 || n >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
-                    {
-                        i -= 1;
-                        continue 'cycle1;
-                    }
-                }
-                setstr(writes, &raw mut key as *mut i8, str(entry));
-                remove_at(mats, i);
-            }
-            i -= 1;
+    for i in (0..count(mats)).rev() {
+        let entry: *mut Json = at(mats, i);
+        let slot = owner_slot(entry, w);
+        if slot.is_null() {
+            continue;
         }
+        let Some([side, suffix]) = opposite_slot(c_bytes(slot)) else {
+            continue;
+        };
+        let Some(key) = binding_key(&[c_bytes(id(w)), b":", side, suffix]) else {
+            continue;
+        };
+        setstr(writes, key.as_ptr().cast_mut(), str(entry));
+        remove_at(mats, i);
     }
     merge_fields(mats, writes);
     drop(writes);
@@ -2563,10 +2275,7 @@ pub unsafe extern "C" fn erase(p: *mut Json, item: *mut Json) {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json = get(
-                    get(p, c"terrain".as_ptr().cast_mut()),
-                    *(&raw mut site as *mut *mut i8).offset(j as isize),
-                );
+                let a: *mut Json = get(get(p, c"terrain".as_ptr().cast_mut()), site[j as usize]);
                 {
                     let mut i: i32 = 0;
                     while i < count(a) {
@@ -2583,12 +2292,9 @@ pub unsafe extern "C" fn erase(p: *mut Json, item: *mut Json) {
     }
     {
         let mut j: i32 = 1;
-        while (j < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32) - 2) {
+        while (j < (COLLECTIONS.len() as i32) - 2) {
             {
-                let a: *mut Json = get(
-                    p,
-                    *(&raw mut collections as *mut *mut i8).offset(j as isize),
-                );
+                let a: *mut Json = get(p, COLLECTIONS[j as usize].as_ptr().cast_mut());
                 {
                     let mut k: i32 = 0;
                     while k < count(a) {
@@ -2739,18 +2445,7 @@ pub unsafe extern "C" fn turn_opening(p: *mut Json, o: *mut Json) {
     if count(parts) == 0 {
         return;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(parts) / 2 {
-            {
-                let j: i32 = count(parts) - i - 1;
-                let tmp: *mut Json = at(parts, i);
-                (*(*parts).child.offset(i as isize)) = *(*parts).child.offset(j as isize);
-                (*(*parts).child.offset(j as isize)) = tmp;
-            }
-            i += 1;
-        }
-    }
+    child_slice_mut(parts).reverse();
     let mat: *mut Json = get(p, c"materials".as_ptr().cast_mut());
     let writes: *mut Json = node(OBJECT);
     let n: usize = strlen(id(o));
@@ -2781,17 +2476,9 @@ pub unsafe extern "C" fn turn_opening(p: *mut Json, o: *mut Json) {
                         continue 'cycle3;
                     }
                 }
-                let mut name: [i8; 768] = [0; 768];
-                let size: i32 = snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 768]>(),
-                    c"%s:c%ld%s".as_ptr().cast_mut(),
-                    id(o),
-                    count(parts) - 1 - k,
-                    end,
-                );
-                if (size > 0 && size < ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
-                    setstr(writes, &raw mut name as *mut i8, str(m));
+                let part = format!(":c{}", count(parts) - 1 - k);
+                if let Some(name) = binding_key(&[c_bytes(id(o)), part.as_bytes(), c_bytes(end)]) {
+                    setstr(writes, name.as_ptr().cast_mut(), str(m));
                     remove_at(mat, i);
                 }
             }
@@ -3051,35 +2738,23 @@ unsafe fn same_data(a: *mut Json, b: *mut Json) -> bool {
     if a == b {
         return true;
     }
-    if a.is_null() || b.is_null() || (*a).kind != (*b).kind || count(a) != count(b) {
+    let (Some(x), Some(y)) = (a.as_ref(), b.as_ref()) else {
+        return false;
+    };
+    if x.kind != y.kind || x.n != y.n {
         return false;
     }
-    if (*a).kind == STRING {
-        return strcmp(str(a), str(b)) == 0;
+    match x.kind {
+        STRING => c_bytes(x.value) == c_bytes(y.value),
+        NUMBER | J_BOOL => x.number == y.number,
+        OBJECT => child_slice(a)
+            .iter()
+            .all(|&field| same_data(field, get(b, (*field).key))),
+        _ => child_slice(a)
+            .iter()
+            .zip(child_slice(b))
+            .all(|(&x, &y)| same_data(x, y)),
     }
-    if (*a).kind == NUMBER || (*a).kind == J_BOOL {
-        return (*a).number == (*b).number;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                let x: *mut Json = at(a, i);
-                if !same_data(
-                    x,
-                    if (*a).kind == OBJECT {
-                        get(b, (*x).key)
-                    } else {
-                        at(b, i)
-                    },
-                ) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
 }
 
 #[no_mangle]
@@ -3135,194 +2810,152 @@ pub unsafe extern "C" fn reverse_wall(p: *mut Json, w: *mut Json) {
 /* Coincident walls in imported plans and copies pasted in place must share
 one host. The midpoint index works for either endpoint order. */
 
-unsafe fn cell_key(x: i32, y: i32, mask: usize) -> usize {
-    return ((((x as u32) * 73856093u32) ^ ((y as u32) * 19349663u32)) as usize) & mask;
+/// Wall numbers grouped by the rounded sum of their endpoints.
+struct WallGrid {
+    heads: Vec<Option<usize>>,
+    next: Vec<Option<usize>>,
+}
+
+impl WallGrid {
+    fn new(walls: usize) -> Self {
+        Self {
+            heads: vec![None; (walls * 2).next_power_of_two().max(16)],
+            next: vec![None; walls],
+        }
+    }
+
+    fn cell(a: V, b: V) -> (i32, i32) {
+        let whole = |x: f64| clamp(x, -100000000.0, 100000000.0).floor() as i32;
+        (whole(a.x + b.x), whole(a.y + b.y))
+    }
+
+    fn bucket(&self, (x, y): (i32, i32)) -> usize {
+        let hash = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663);
+        hash as usize & (self.heads.len() - 1)
+    }
+
+    fn insert(&mut self, wall: usize, cell: (i32, i32)) {
+        let bucket = self.bucket(cell);
+        self.next[wall] = self.heads[bucket].replace(wall);
+    }
+
+    /// Walls in this cell and the eight around it, newest first in each. Cells
+    /// can share a bucket, so the caller must compare the walls themselves.
+    fn nearby(&self, (x, y): (i32, i32)) -> impl Iterator<Item = usize> + '_ {
+        (-1..=1)
+            .flat_map(move |dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
+            .flat_map(move |cell| {
+                std::iter::successors(self.heads[self.bucket(cell)], |&wall| self.next[wall])
+            })
+    }
+}
+
+/// Whether two runs share both endpoints, in either order.
+fn same_run(a: V, b: V, c: V, d: V) -> bool {
+    (dist(a, c) < 0.5 && dist(b, d) < 0.5) || (dist(a, d) < 0.5 && dist(b, c) < 0.5)
 }
 
 unsafe fn remove_duplicate_walls(p: *mut Json) {
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let n: i32 = count(walls);
+    let n = count(walls);
     if n < 2 {
         return;
     }
-    let mut cap: usize = 16usize;
-    while (cap < (n as usize) * 2usize) {
-        cap *= 2usize;
-    }
-    let slot: *mut i32 = (resize(null_mut::<c_void>(), cap * size_of::<i32>()) as *mut i32);
-    let next: *mut i32 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>())) as *mut i32);
-    memset(slot as *mut c_void, 0, cap * size_of::<i32>());
-    let mut any: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                let mut same: *mut Json = null_mut::<Json>();
-                let a: V = pt(w, c"a".as_ptr().cast_mut());
-                let b: V = pt(w, c"b".as_ptr().cast_mut());
-                let x: i32 = floor(clamp(a.x + b.x, -100000000.0f64, 100000000.0f64)) as i32;
-                let y: i32 = floor(clamp(a.y + b.y, -100000000.0f64, 100000000.0f64)) as i32;
-                {
-                    let mut dx: i32 = -1i32;
-                    while dx <= 1 && same.is_null() {
-                        {
-                            let mut dy: i32 = -1i32;
-                            while dy <= 1 && same.is_null() {
-                                {
-                                    let mut index: i32 = *slot.offset(cell_key(
-                                        x + dx,
-                                        y + dy,
-                                        cap - 1usize,
-                                    )
-                                        as isize);
-                                    'cycle5: while index != 0 {
-                                        {
-                                            let t: *mut Json = at(walls, index - 1);
-                                            if !is(
-                                                t,
-                                                c"levelId".as_ptr().cast_mut(),
-                                                text(w, c"levelId".as_ptr().cast_mut()),
-                                            ) {
-                                                {
-                                                    index = *next.offset((index - 1) as isize);
-                                                    continue 'cycle5;
-                                                }
-                                            }
-                                            let u: V = pt(t, c"a".as_ptr().cast_mut());
-                                            let v0: V = pt(t, c"b".as_ptr().cast_mut());
-                                            if (dist(a, u) < 0.5f64 && dist(b, v0) < 0.5f64)
-                                                || (dist(a, v0) < 0.5f64 && dist(b, u) < 0.5f64)
-                                            {
-                                                same = t;
-                                                break 'cycle5;
-                                            }
-                                        }
-                                        index = *next.offset((index - 1) as isize);
-                                    }
-                                }
-                                dy += 1;
-                            }
-                        }
-                        dx += 1;
-                    }
-                }
-                if same.is_null() {
-                    let bucket: usize = cell_key(x, y, cap - 1usize);
-                    (*next.offset(i as isize)) = *slot.offset(bucket as isize);
-                    (*slot.offset(bucket as isize)) = i + 1;
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                any = true;
-                if !(strcmp(id(w), id(same)) == 0) {
-                    let origin: V = pt(same, c"a".as_ptr().cast_mut());
-                    let axis: V = unit(vec(same));
-                    if dot(axis, vec(w)) < 0.0f64 {
-                        turn_finish_keys(p, w);
-                    }
-                    shift_regions(p, w, same, origin, axis, length(vec(same)), false);
-                    transfer(p, w, same, origin, axis);
-                    let layer: *mut i8 = object_layer(p, w, null_mut::<i8>());
-                    if !layer.is_null() && object_layer(p, same, null_mut::<i8>()).is_null() {
-                        set_object_layer(p, same, layer);
-                    }
-                    clear_layer(p, w);
-                    let mats: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-                    {
-                        let mut j: i32 = count(mats) - 1;
-                        'cycle6: while j >= 0 {
-                            {
-                                let entry: *mut Json = at(mats, j);
-                                let k: *mut i8 = owner_slot(entry, w);
-                                if k.is_null() {
-                                    {
-                                        j -= 1;
-                                        continue 'cycle6;
-                                    }
-                                }
-                                let mut key: [i8; 768] = [0; 768];
-                                let len: i32 = snprintf(
-                                    &raw mut key as *mut i8,
-                                    size_of::<[i8; 768]>(),
-                                    c"%s:%s".as_ptr().cast_mut(),
-                                    id(same),
-                                    k,
-                                );
-                                if (len > 0
-                                    && len < ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)
-                                    && get(mats, &raw mut key as *mut i8).is_null())
-                                {
-                                    setstr(mats, &raw mut key as *mut i8, str(entry));
-                                }
-                                remove_at(mats, j);
-                            }
-                            j -= 1;
-                        }
-                    }
-                }
-                (*next.offset(i as isize)) = -1i32;
-            }
-            i += 1;
+    let mut grid = WallGrid::new(n as usize);
+    let mut duplicate = vec![false; n as usize];
+    for i in 0..n {
+        let w: *mut Json = at(walls, i);
+        let a: V = pt(w, c"a".as_ptr().cast_mut());
+        let b: V = pt(w, c"b".as_ptr().cast_mut());
+        let cell = WallGrid::cell(a, b);
+        let same = grid
+            .nearby(cell)
+            .map(|index| at(walls, index as i32))
+            .find(|&t| {
+                is(
+                    t,
+                    c"levelId".as_ptr().cast_mut(),
+                    text(w, c"levelId".as_ptr().cast_mut()),
+                ) && same_run(
+                    a,
+                    b,
+                    pt(t, c"a".as_ptr().cast_mut()),
+                    pt(t, c"b".as_ptr().cast_mut()),
+                )
+            });
+        let Some(same) = same else {
+            grid.insert(i as usize, cell);
+            continue;
+        };
+        duplicate[i as usize] = true;
+        if c_bytes(id(w)) != c_bytes(id(same)) {
+            absorb_duplicate(p, w, same);
         }
     }
-    if any {
-        let mut k: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    if ((*next.offset(i as isize)) < 0) {
-                        drop(at(walls, i));
-                    } else {
-                        (*(*walls).child.offset({
-                            let place = &raw mut k;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        } as isize)) = at(walls, i);
-                    }
-                }
-                i += 1;
+    if duplicate.contains(&true) {
+        let list = child_slice_mut(walls);
+        let mut kept = 0;
+        for (i, &gone) in duplicate.iter().enumerate() {
+            if gone {
+                drop(list[i]);
+            } else {
+                list[kept] = list[i];
+                kept += 1;
             }
         }
-        (*walls).n = k;
+        (*walls).n = kept as i32;
     }
-    free(next as *mut c_void);
-    free(slot as *mut c_void);
 }
 
-unsafe fn merge_field(key: *mut i8) -> bool {
-    static mut skip: [*mut i8; 13] = unsafe {
-        [
-            c"id".as_ptr().cast_mut(),
-            c"a".as_ptr().cast_mut(),
-            c"b".as_ptr().cast_mut(),
-            c"height".as_ptr().cast_mut(),
-            c"heightB".as_ptr().cast_mut(),
-            c"kind".as_ptr().cast_mut(),
-            c"lock".as_ptr().cast_mut(),
-            c"ifcGuid".as_ptr().cast_mut(),
-            c"extSide".as_ptr().cast_mut(),
-            c"reverseLayers".as_ptr().cast_mut(),
-            c"typeAuto".as_ptr().cast_mut(),
-            c"thickness".as_ptr().cast_mut(),
-            c"typeId".as_ptr().cast_mut(),
-        ]
-    };
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(key, *(&raw mut skip as *mut *mut i8).offset(k as isize)) == 0 {
-                return false;
-            }
-            k += 1;
-        }
+/// Move everything attached to `w` onto the wall that coincides with it.
+unsafe fn absorb_duplicate(p: *mut Json, w: *mut Json, same: *mut Json) {
+    let origin: V = pt(same, c"a".as_ptr().cast_mut());
+    let axis: V = unit(vec(same));
+    if dot(axis, vec(w)) < 0.0f64 {
+        turn_finish_keys(p, w);
     }
-    return true;
+    shift_regions(p, w, same, origin, axis, length(vec(same)), false);
+    transfer(p, w, same, origin, axis);
+    let layer: *mut i8 = object_layer(p, w, null_mut::<i8>());
+    if !layer.is_null() && object_layer(p, same, null_mut::<i8>()).is_null() {
+        set_object_layer(p, same, layer);
+    }
+    clear_layer(p, w);
+    let mats: *mut Json = get(p, c"materials".as_ptr().cast_mut());
+    for j in (0..count(mats)).rev() {
+        let entry: *mut Json = at(mats, j);
+        let slot: *mut i8 = owner_slot(entry, w);
+        if slot.is_null() {
+            continue;
+        }
+        if let Some(key) = binding_key(&[c_bytes(id(same)), b":", c_bytes(slot)]) {
+            if get(mats, key.as_ptr().cast_mut()).is_null() {
+                setstr(mats, key.as_ptr().cast_mut(), str(entry));
+            }
+        }
+        remove_at(mats, j);
+    }
+}
+
+/// Fields that must match before two walls can join. The others are measured,
+/// turned or compared separately.
+fn merge_field(key: &[u8]) -> bool {
+    !matches!(
+        key,
+        b"id"
+            | b"a"
+            | b"b"
+            | b"height"
+            | b"heightB"
+            | b"kind"
+            | b"lock"
+            | b"ifcGuid"
+            | b"extSide"
+            | b"reverseLayers"
+            | b"typeAuto"
+            | b"thickness"
+            | b"typeId"
+    )
 }
 
 unsafe fn wall_compatible(p: *mut Json, a: *mut Json, b: *mut Json) -> bool {
@@ -3396,19 +3029,7 @@ unsafe fn wall_compatible(p: *mut Json, a: *mut Json, b: *mut Json) -> bool {
     }
     let la: *mut i8 = object_layer(p, a, null_mut::<i8>());
     let lb: *mut i8 = object_layer(p, b, null_mut::<i8>());
-    if !(strcmp(
-        if !la.is_null() {
-            la
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        if !lb.is_null() {
-            lb
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-    ) == 0)
-    {
+    if c_bytes(la) != c_bytes(lb) {
         return false;
     }
     {
@@ -3416,9 +3037,7 @@ unsafe fn wall_compatible(p: *mut Json, a: *mut Json, b: *mut Json) -> bool {
         while i < count(a) {
             {
                 let entry: *mut Json = at(a, i);
-                if (merge_field((*entry).key) as i32) != 0
-                    && !same_data(entry, get(b, (*entry).key))
-                {
+                if merge_field(c_bytes((*entry).key)) && !same_data(entry, get(b, (*entry).key)) {
                     return false;
                 }
             }
@@ -3430,7 +3049,7 @@ unsafe fn wall_compatible(p: *mut Json, a: *mut Json, b: *mut Json) -> bool {
         while i < count(b) {
             {
                 let key: *mut i8 = (*at(b, i)).key;
-                if (merge_field(key) as i32) != 0 && get(a, key).is_null() {
+                if merge_field(c_bytes(key)) && get(a, key).is_null() {
                     return false;
                 }
             }
@@ -3440,12 +3059,8 @@ unsafe fn wall_compatible(p: *mut Json, a: *mut Json, b: *mut Json) -> bool {
     return true;
 }
 
-unsafe fn wall_paint_slot(key: *mut i8) -> bool {
-    return !key.is_null()
-        && (strcmp(key, c"left".as_ptr().cast_mut()) == 0
-            || strcmp(key, c"right".as_ptr().cast_mut()) == 0
-            || strncmp(key, c"left@".as_ptr().cast_mut(), 5usize) == 0
-            || strncmp(key, c"right@".as_ptr().cast_mut(), 6usize) == 0);
+fn wall_paint_slot(slot: &[u8]) -> bool {
+    matches!(slot, b"left" | b"right") || slot.starts_with(b"left@") || slot.starts_with(b"right@")
 }
 
 /* A room-specific finish can survive a merge. Two different finishes facing
@@ -3471,7 +3086,7 @@ unsafe fn merge_finishes(p: *mut Json, a: *mut Json, b: *mut Json, turn: bool) -
                         continue 'cycle1;
                     }
                 }
-                if wall_paint_slot(slot) {
+                if wall_paint_slot(c_bytes(slot)) {
                     painted = true;
                     {
                         i += 1;
@@ -3543,16 +3158,10 @@ unsafe fn merge_finishes(p: *mut Json, a: *mut Json, b: *mut Json, turn: bool) -
                                             ok = false;
                                             break 'cycle4;
                                         }
-                                        let mut slot: [i8; 128] = [0; 128];
-                                        snprintf(
-                                            &raw mut slot as *mut i8,
-                                            size_of::<[i8; 128]>(),
-                                            c"%s@%s".as_ptr().cast_mut(),
-                                            own,
-                                            tag,
-                                        );
+                                        let slot =
+                                            c_text([c_bytes(own), b"@", c_bytes(tag)].concat());
                                         let mat: *mut i8 =
-                                            surface_override(p, w, &raw mut slot as *mut i8);
+                                            surface_override(p, w, slot.as_ptr().cast_mut());
                                         if !get(rooms, tag).is_null() && !is(rooms, tag, mat) {
                                             ok = false;
                                             break 'cycle4;
@@ -3576,7 +3185,6 @@ unsafe fn merge_finishes(p: *mut Json, a: *mut Json, b: *mut Json, turn: bool) -
                         k += 1;
                     }
                 }
-                let mut key: [i8; 768] = [0; 768];
                 let mut base: *mut i8 = str(at(rooms, 0));
                 {
                     let mut j: i32 = 0;
@@ -3591,17 +3199,10 @@ unsafe fn merge_finishes(p: *mut Json, a: *mut Json, b: *mut Json, turn: bool) -
                     base = text(rooms, c"".as_ptr().cast_mut());
                 }
                 if (*base) != 0 {
-                    let n: i32 = snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 768]>(),
-                        c"%s:%s".as_ptr().cast_mut(),
-                        id(a),
-                        name,
-                    );
-                    if (n < 0 || n >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
-                        ok = false;
+                    if let Some(key) = binding_key(&[c_bytes(id(a)), b":", c_bytes(name)]) {
+                        setstr(out, key.as_ptr().cast_mut(), base);
                     } else {
-                        setstr(out, &raw mut key as *mut i8, base);
+                        ok = false;
                     }
                 }
                 {
@@ -3619,19 +3220,17 @@ unsafe fn merge_finishes(p: *mut Json, a: *mut Json, b: *mut Json, turn: bool) -
                                 ok = false;
                                 break 'cycle6;
                             }
-                            let n: i32 = snprintf(
-                                &raw mut key as *mut i8,
-                                size_of::<[i8; 768]>(),
-                                c"%s:%s@%s".as_ptr().cast_mut(),
-                                id(a),
-                                name,
-                                (*e).key,
-                            );
-                            if (n < 0 || n >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
+                            let Some(key) = binding_key(&[
+                                c_bytes(id(a)),
+                                b":",
+                                c_bytes(name),
+                                b"@",
+                                c_bytes((*e).key),
+                            ]) else {
                                 ok = false;
                                 break 'cycle6;
-                            }
-                            setstr(out, &raw mut key as *mut i8, str(e));
+                            };
+                            setstr(out, key.as_ptr().cast_mut(), str(e));
                         }
                         j += 1;
                     }
@@ -3645,7 +3244,7 @@ unsafe fn merge_finishes(p: *mut Json, a: *mut Json, b: *mut Json, turn: bool) -
         {
             let mut i: i32 = count(mats) - 1;
             while i >= 0 {
-                if wall_paint_slot(owner_slot(at(mats, i), a)) {
+                if wall_paint_slot(c_bytes(owner_slot(at(mats, i), a))) {
                     remove_at(mats, i);
                 }
                 i -= 1;
@@ -4021,16 +3620,52 @@ pub unsafe extern "C" fn wall_add(
     return wall_with(p, level, a, b, thickness, kind, null_mut::<Json>());
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// A point along a new wall where an existing wall starts, ends or meets it.
+#[derive(Copy, Clone, Default)]
 struct WallCut {
-    pub pos: f64,
-    pub change: i32,
-    pub side: i32,
+    pos: f64,
+    change: i32,
+    side: i32,
 }
-unsafe extern "C" fn by_position(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut WallCut)).pos - (*(b as *mut WallCut)).pos;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+
+impl WallCut {
+    fn new(pos: f64, change: i32) -> Self {
+        Self {
+            pos,
+            change,
+            side: 0,
+        }
+    }
+}
+
+/// The stretches between cuts that no existing wall covers. A wall that only
+/// touches one side does not break the run unless another meets it opposite.
+fn open_stretches(mut cuts: Vec<WallCut>) -> Vec<FreeWallInterval> {
+    cuts.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+    let kept: Vec<WallCut> = cuts
+        .iter()
+        .enumerate()
+        .filter(|&(i, cut)| {
+            cut.side == 0
+                || cuts[i + 1..]
+                    .iter()
+                    .take_while(|next| next.pos - cut.pos < 0.05)
+                    .any(|next| next.side == -cut.side)
+        })
+        .map(|(_, &cut)| cut)
+        .collect();
+    let mut depth = 0;
+    let mut spans = Vec::new();
+    for pair in kept.windows(2) {
+        depth += pair[0].change;
+        if depth == 0 && pair[1].pos - pair[0].pos >= 1.0 - 1e-07 {
+            spans.push(FreeWallInterval {
+                start: pair[0].pos,
+                end: pair[1].pos,
+            });
+        }
+    }
+    spans
 }
 
 unsafe fn replace_dividers(p: *mut Json, level: *mut i8, a: V, b: V, axis: V) {
@@ -4106,6 +3741,68 @@ unsafe fn replace_dividers(p: *mut Json, level: *mut i8, a: V, b: V, axis: V) {
     }
 }
 
+/// Find where a new wall is needed, splitting existing walls that it crosses.
+/// Also returns a wall that already covers it, or null.
+unsafe fn uncovered_spans(
+    p: *mut Json,
+    level: *mut i8,
+    a: V,
+    b: V,
+    skip_auto: bool,
+) -> (Vec<FreeWallInterval>, *mut Json) {
+    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
+    let len: f64 = dist(a, b);
+    let axis: V = unit(sub(b, a));
+    let mut cuts = vec![WallCut::default(), WallCut::new(len, 0)];
+    let mut covered: *mut Json = null_mut::<Json>();
+    // Splitting appends walls. They need no visit of their own.
+    for i in 0..count(walls) {
+        let w: *mut Json = at(walls, i);
+        if !is(w, c"levelId".as_ptr().cast_mut(), level)
+            || (skip_auto && flag(w, c"foundationAuto".as_ptr().cast_mut()))
+        {
+            continue;
+        }
+        let x: V = sub(pt(w, c"a".as_ptr().cast_mut()), a);
+        let y: V = sub(pt(w, c"b".as_ptr().cast_mut()), a);
+        let dx: f64 = cross(axis, x);
+        let dy: f64 = cross(axis, y);
+        if fabs(dx) < 0.5f64 && fabs(dy) < 0.5f64 {
+            let s: f64 = dot(x, axis);
+            let t: f64 = dot(y, axis);
+            let lo: f64 = fmax(0.0f64, fmin(s, t));
+            let hi: f64 = fmin(len, fmax(s, t));
+            if hi - lo >= 0.5f64 {
+                if covered.is_null() || (lo <= len * 0.5f64 && hi >= len * 0.5f64) {
+                    covered = w;
+                }
+                cuts.push(WallCut::new(lo, 1));
+                cuts.push(WallCut::new(hi, -1));
+            }
+        } else if (dx > 0.5f64 && dy < (-0.5f64)) || (dx < (-0.5f64) && dy > 0.5f64) {
+            let t: f64 = dot(axis, add(x, mul(sub(y, x), dx / (dx - dy))));
+            if t >= 1.0f64 && t <= len - 1.0f64 && split_wall(p, w, add(a, mul(axis, t))) {
+                cuts.push(WallCut::new(t, 0));
+            }
+        } else if skip_auto && (fabs(dx) < 0.05f64 || fabs(dy) < 0.05f64) {
+            let first: bool = fabs(dx) < 0.05f64;
+            let t: f64 = dot(axis, if first { x } else { y });
+            if t >= 1.0f64 && t <= len - 1.0f64 {
+                cuts.push(WallCut {
+                    side: if (if first { dy } else { dx }) > 0.0f64 {
+                        1
+                    } else {
+                        -1
+                    },
+                    ..WallCut::new(t, 0)
+                });
+            }
+        }
+    }
+    (open_stretches(cuts), covered)
+}
+
+/// The caller frees the returned block through the CRT.
 #[no_mangle]
 pub unsafe extern "C" fn wall_spans(
     p: *mut Json,
@@ -4116,196 +3813,12 @@ pub unsafe extern "C" fn wall_spans(
     cover: *mut *mut Json,
     size: *mut i32,
 ) -> *mut FreeWallInterval {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let len: f64 = dist(a, b);
-    let axis: V = unit(sub(b, a));
-    let existing: i32 = count(walls);
-    let cuts: *mut WallCut = (resize(
-        null_mut::<c_void>(),
-        (((existing as usize) * 2usize + 2usize) * size_of::<WallCut>()),
-    ) as *mut WallCut);
-    let mut n: i32 = 0;
-    (*cuts.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = zeroed::<WallCut>();
-    (*cuts.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = WallCut {
-        pos: len,
-        change: 0,
-        ..zeroed()
-    };
-    let mut covered: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < existing {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), level)
-                    || ((skip_auto as i32) != 0
-                        && (flag(w, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: V = sub(pt(w, c"a".as_ptr().cast_mut()), a);
-                let y: V = sub(pt(w, c"b".as_ptr().cast_mut()), a);
-                let dx: f64 = cross(axis, x);
-                let dy: f64 = cross(axis, y);
-                if fabs(dx) < 0.5f64 && fabs(dy) < 0.5f64 {
-                    let s: f64 = dot(x, axis);
-                    let t: f64 = dot(y, axis);
-                    let lo: f64 = fmax(0.0f64, fmin(s, t));
-                    let hi: f64 = fmin(len, fmax(s, t));
-                    if hi - lo >= 0.5f64 {
-                        if covered.is_null() || (lo <= len * 0.5f64 && hi >= len * 0.5f64) {
-                            covered = w;
-                        }
-                        (*cuts.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        } as isize)) = WallCut {
-                            pos: lo,
-                            change: 1,
-                            ..zeroed()
-                        };
-                        (*cuts.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        } as isize)) = WallCut {
-                            pos: hi,
-                            change: -1i32,
-                            ..zeroed()
-                        };
-                    }
-                } else if (dx > 0.5f64 && dy < (-0.5f64)) || (dx < (-0.5f64) && dy > 0.5f64) {
-                    let t: f64 = dot(axis, add(x, mul(sub(y, x), dx / (dx - dy))));
-                    if (t >= 1.0f64
-                        && t <= len - 1.0f64
-                        && (split_wall(p, w, add(a, mul(axis, t))) as i32) != 0)
-                    {
-                        (*cuts.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        } as isize)) = WallCut {
-                            pos: t,
-                            change: 0,
-                            ..zeroed()
-                        };
-                    }
-                } else if ((skip_auto as i32) != 0 && (fabs(dx) < 0.05f64 || fabs(dy) < 0.05f64)) {
-                    let first: bool = fabs(dx) < 0.05f64;
-                    let t: f64 = dot(axis, if (first as i32) != 0 { x } else { y });
-                    if t >= 1.0f64 && t <= len - 1.0f64 {
-                        (*cuts.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        } as isize)) = WallCut {
-                            pos: t,
-                            change: 0,
-                            side: if (if (first as i32) != 0 { dy } else { dx }) > 0.0f64 {
-                                1
-                            } else {
-                                (-1i32)
-                            },
-                        };
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        cuts as *mut c_void,
-        n as usize,
-        size_of::<WallCut>(),
-        by_position as *mut c_void,
-    );
-    let mut depth: i32 = 0;
-    let mut kept: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                if (*cuts.offset(i as isize)).side != 0 {
-                    let mut j: i32 = i + 1;
-                    let mut opposite: bool = false;
-                    while (j < n
-                        && (*cuts.offset(j as isize)).pos - (*cuts.offset(i as isize)).pos
-                            < 0.05f64)
-                    {
-                        if (*cuts.offset(j as isize)).side == (-(*cuts.offset(i as isize)).side) {
-                            opposite = true;
-                        }
-                        j += 1;
-                    }
-                    if !opposite {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                }
-                (*cuts.offset({
-                    let place = &raw mut kept;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = *cuts.offset(i as isize);
-            }
-            i += 1;
-        }
-    }
-    let spans: *mut FreeWallInterval = (resize(
-        null_mut::<c_void>(),
-        ((kept as usize) * size_of::<FreeWallInterval>()),
-    ) as *mut FreeWallInterval);
-    let mut count0: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i + 1 < kept {
-            {
-                depth += (*cuts.offset(i as isize)).change;
-                if depth == 0
-                    && (*cuts.offset((i + 1) as isize)).pos - (*cuts.offset(i as isize)).pos
-                        >= 1.0f64 - 1e-07f64
-                {
-                    (*spans.offset({
-                        let place = &raw mut count0;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = FreeWallInterval {
-                        start: (*cuts.offset(i as isize)).pos,
-                        end: (*cuts.offset((i + 1) as isize)).pos,
-                    };
-                }
-            }
-            i += 1;
-        }
-    }
-    free(cuts as *mut c_void);
+    let (spans, covered) = uncovered_spans(p, level, a, b, skip_auto);
     if !cover.is_null() {
         (*cover) = covered;
     }
-    (*size) = count0;
-    return spans;
+    (*size) = spans.len() as i32;
+    own_slice(&spans)
 }
 
 #[no_mangle]
@@ -4360,11 +3873,8 @@ pub unsafe extern "C" fn wall_insert(
     if !(strcmp(kind, c"divider".as_ptr().cast_mut()) == 0) {
         replace_dividers(p, level, a, b, axis);
     }
-    let mut covered: *mut Json = null_mut::<Json>();
     let mut first: *mut Json = null_mut::<Json>();
-    let mut n: i32 = 0;
-    let spans: *mut FreeWallInterval =
-        wall_spans(p, level, a, b, false, &raw mut covered, &raw mut n);
+    let (spans, covered) = uncovered_spans(p, level, a, b, false);
     let merge: bool = (interactive as i32) != 0
         && (option(
             settings(p),
@@ -4373,51 +3883,42 @@ pub unsafe extern "C" fn wall_insert(
         ) as i32)
             != 0
         && get(attributes, c"curve".as_ptr().cast_mut()).is_null();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let x: f64 = (*spans.offset(i as isize)).start;
-                let y: f64 = (*spans.offset(i as isize)).end;
-                let start: V = if x <= 0.0f64 { a } else { add(a, mul(axis, x)) };
-                let end: V = if y >= len { b } else { add(a, mul(axis, y)) };
-                let mut w: *mut Json = create(p, c"walls".as_ptr().cast_mut(), level);
-                if !attributes.is_null() {
-                    copy_fields(w, attributes);
-                }
-                setpt(w, c"a".as_ptr().cast_mut(), start);
-                setpt(w, c"b".as_ptr().cast_mut(), end);
-                setnum(
-                    w,
-                    c"height".as_ptr().cast_mut(),
-                    height + ((finish - height) * x) / len,
-                );
-                setnum(w, c"thickness".as_ptr().cast_mut(), thickness);
-                if fabs(((finish - height) * (y - x)) / len) > 0.01f64 {
-                    setnum(
-                        w,
-                        c"heightB".as_ptr().cast_mut(),
-                        height + ((finish - height) * y) / len,
-                    );
-                } else {
-                    unset(w, c"heightB".as_ptr().cast_mut());
-                }
-                if !(strcmp(kind, c"wall".as_ptr().cast_mut()) == 0) {
-                    setstr(w, c"kind".as_ptr().cast_mut(), kind);
-                }
-                if merge {
-                    let mut joined: bool = false;
-                    w = join_end(p, w, start, false, &raw mut joined);
-                    w = join_end(p, w, end, joined, null_mut::<bool>());
-                }
-                if first.is_null() {
-                    first = w;
-                }
-            }
-            i += 1;
+    for FreeWallInterval { start: x, end: y } in spans {
+        let start: V = if x <= 0.0f64 { a } else { add(a, mul(axis, x)) };
+        let end: V = if y >= len { b } else { add(a, mul(axis, y)) };
+        let mut w: *mut Json = create(p, c"walls".as_ptr().cast_mut(), level);
+        if !attributes.is_null() {
+            copy_fields(w, attributes);
+        }
+        setpt(w, c"a".as_ptr().cast_mut(), start);
+        setpt(w, c"b".as_ptr().cast_mut(), end);
+        setnum(
+            w,
+            c"height".as_ptr().cast_mut(),
+            height + ((finish - height) * x) / len,
+        );
+        setnum(w, c"thickness".as_ptr().cast_mut(), thickness);
+        if fabs(((finish - height) * (y - x)) / len) > 0.01f64 {
+            setnum(
+                w,
+                c"heightB".as_ptr().cast_mut(),
+                height + ((finish - height) * y) / len,
+            );
+        } else {
+            unset(w, c"heightB".as_ptr().cast_mut());
+        }
+        if !(strcmp(kind, c"wall".as_ptr().cast_mut()) == 0) {
+            setstr(w, c"kind".as_ptr().cast_mut(), kind);
+        }
+        if merge {
+            let mut joined: bool = false;
+            w = join_end(p, w, start, false, &raw mut joined);
+            w = join_end(p, w, end, joined, null_mut::<bool>());
+        }
+        if first.is_null() {
+            first = w;
         }
     }
-    free(spans as *mut c_void);
     return if !first.is_null() || !interactive {
         first
     } else {
@@ -4425,15 +3926,32 @@ pub unsafe extern "C" fn wall_insert(
     };
 }
 
-#[repr(C)]
+/// Positions along a wall that another opening's center rules out.
 #[derive(Copy, Clone)]
 struct Interval {
-    pub lo: f64,
-    pub hi: f64,
+    lo: f64,
+    hi: f64,
 }
-unsafe extern "C" fn cmp_interval(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut Interval)).lo - (*(b as *mut Interval)).lo;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+
+/// The free position nearest `want` between `start` and `end`.
+fn nearest_gap(want: f64, mut start: f64, end: f64, mut blocked: Vec<Interval>) -> Option<f64> {
+    blocked.sort_by(|a, b| a.lo.total_cmp(&b.lo));
+    blocked.push(Interval { lo: end, hi: end });
+    let mut best = f64::INFINITY;
+    for gap in blocked {
+        if start > end + 1e-06 {
+            break;
+        }
+        let hi = end.min(gap.lo);
+        if hi >= start - 1e-06 {
+            let candidate = clamp(want, start, hi);
+            if (candidate - want).abs() < (best - want).abs() {
+                best = candidate;
+            }
+        }
+        start = start.max(gap.hi);
+    }
+    best.is_finite().then_some(best)
 }
 
 #[no_mangle]
@@ -4581,7 +4099,6 @@ pub unsafe extern "C" fn place_opening(
     let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
     let mut start: f64 = 0.0;
     let mut end: f64 = 0.0;
-    let mut best: f64 = f64::INFINITY;
     opening_span(p, w, want, &raw mut start, &raw mut end);
     start += width / 2.0f64;
     end -= width / 2.0f64;
@@ -4598,11 +4115,7 @@ pub unsafe extern "C" fn place_opening(
     if start > end + 1e-06f64 {
         return false;
     }
-    let blocked: *mut Interval = (resize(
-        null_mut::<c_void>(),
-        (((count(ops) as usize) + 1usize) * size_of::<Interval>()),
-    ) as *mut Interval);
-    let mut n: i32 = 0;
+    let mut blocked = Vec::new();
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(ops) {
@@ -4620,46 +4133,17 @@ pub unsafe extern "C" fn place_opening(
                 }
                 let center: f64 = num(t, c"offset".as_ptr().cast_mut());
                 let r: f64 = (num(t, c"width".as_ptr().cast_mut()) + width) / 2.0f64 + 2.0f64;
-                (*blocked.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = Interval {
+                blocked.push(Interval {
                     lo: center - r,
                     hi: center + r,
-                };
+                });
             }
             i += 1;
         }
     }
-    qsort(
-        blocked as *mut c_void,
-        n as usize,
-        size_of::<Interval>(),
-        cmp_interval as *mut c_void,
-    );
-    (*blocked.offset(n as isize)) = Interval { lo: end, hi: end };
-    {
-        let mut i: i32 = 0;
-        while i <= n && start <= end + 1e-06f64 {
-            {
-                let hi: f64 = fmin(end, (*blocked.offset(i as isize)).lo);
-                if hi >= start - 1e-06f64 {
-                    let candidate: f64 = clamp(want, start, hi);
-                    if fabs(candidate - want) < fabs(best - want) {
-                        best = candidate;
-                    }
-                }
-                start = fmax(start, (*blocked.offset(i as isize)).hi);
-            }
-            i += 1;
-        }
-    }
-    free(blocked as *mut c_void);
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, best as f64) <= 0) {
+    let Some(best) = nearest_gap(want, start, end, blocked) else {
         return false;
-    }
+    };
     setstr(o, c"wallId".as_ptr().cast_mut(), id(w));
     setnum(o, c"offset".as_ptr().cast_mut(), best);
     return true;
@@ -4672,11 +4156,8 @@ pub unsafe extern "C" fn add_level(p: *mut Json, from: *mut Json, basement: bool
         return null_mut::<Json>();
     }
     let l: *mut Json = create(p, c"levels".as_ptr().cast_mut(), null_mut::<i8>());
-    let mut name: [i8; 48] = [0; 48];
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 48]>(),
-        c"Floor %d".as_ptr().cast_mut(),
+    let name = c_text(format!(
+        "Floor {}",
         count(levels)
             - (if (is(
                 at(levels, 0),
@@ -4688,15 +4169,15 @@ pub unsafe extern "C" fn add_level(p: *mut Json, from: *mut Json, basement: bool
                 1
             } else {
                 0
-            }),
-    );
+            })
+    ));
     setstr(
         l,
         c"name".as_ptr().cast_mut(),
         if (basement as i32) != 0 {
             c"Basement".as_ptr().cast_mut()
         } else {
-            (&raw mut name as *mut i8)
+            name.as_ptr().cast_mut()
         },
     );
     setstr(
@@ -4719,12 +4200,8 @@ pub unsafe extern "C" fn add_level(p: *mut Json, from: *mut Json, basement: bool
         num(settings(p), c"floorThickness".as_ptr().cast_mut()),
     );
     if basement {
-        memmove(
-            (*levels).child.offset(1isize) as *mut c_void,
-            (*levels).child as *mut c_void,
-            (((count(levels) - 1) as usize) * size_of::<*mut Json>()),
-        );
-        (*(*levels).child.offset(0isize)) = l;
+        // The new level was added last. Basements go first.
+        child_slice_mut(levels).rotate_right(1);
         let foundation: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
         setstr(
             foundation,
@@ -4747,193 +4224,123 @@ pub unsafe extern "C" fn add_level(p: *mut Json, from: *mut Json, basement: bool
     return l;
 }
 
+fn outline_area(q: &[V]) -> f64 {
+    let next = q.iter().cycle().skip(1);
+    0.5 * q
+        .iter()
+        .zip(next)
+        .fold(0.0, |area, (&a, &b)| area + cross(a, b))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn ring_area(q: *mut V, n: i32) -> f64 {
-    let mut a: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            a += cross(*q.offset(i as isize), *q.offset(((i + 1) % n) as isize));
-            i += 1;
-        }
+    if n <= 0 {
+        return 0.0;
     }
-    return a * 0.5f64;
+    outline_area(std::slice::from_raw_parts(q, n as usize))
 }
 
 /* One flag per outline edge. Ignore duplicate, fractional and stale indices. */
 
+fn mark_edges(flags: &mut [bool], indices: impl Iterator<Item = f64>) {
+    for index in indices {
+        if index >= 0.0 && index < flags.len() as f64 && index.floor() == index {
+            flags[index as usize] = true;
+        }
+    }
+}
+
+/// The caller frees the returned block through the CRT.
 #[no_mangle]
 pub unsafe extern "C" fn edge_flags(indices: *mut Json, n: i32) -> *mut bool {
     if n <= 0 {
         return null_mut::<bool>();
     }
-    let flags: *mut bool =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<bool>())) as *mut bool);
-    memset(flags as *mut c_void, 0, ((n as usize) * size_of::<bool>()));
+    let mut flags = vec![false; n as usize];
     if !indices.is_null() && (*indices).kind == ARRAY {
-        {
-            let mut i: i32 = 0;
-            while i < count(indices) {
-                {
-                    let value: *mut Json = at(indices, i);
-                    if ((*value).kind == NUMBER
-                        && (*value).number >= 0.0f64
-                        && (*value).number < (n as f64)
-                        && floor((*value).number) == (*value).number)
-                    {
-                        (*flags.offset(((*value).number as i32) as isize)) = true;
-                    }
-                }
-                i += 1;
-            }
-        }
+        let numbers = child_slice(indices)
+            .iter()
+            .filter(|&&value| (*value).kind == NUMBER)
+            .map(|&value| (*value).number);
+        mark_edges(&mut flags, numbers);
     }
-    return flags;
+    own_slice(&flags)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn normalize_outline(pts: *mut Json) -> bool {
-    let n: i32 = count(pts);
-    if pts.is_null() || (*pts).kind != ARRAY || n < 3 || n > 2048 {
+    if pts.is_null() || (*pts).kind != ARRAY || !(3..=2048).contains(&count(pts)) {
         return false;
     }
-    let q: *mut V = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*q.offset(i as isize)) = xy(at(pts, i));
-            i += 1;
-        }
-    }
-    let reverse: bool = ring_area(q, n) < 0.0f64;
+    let mut q: Vec<V> = child_slice(pts).iter().map(|&point| xy(point)).collect();
+    let reverse = outline_area(&q) < 0.0;
     if reverse {
-        {
-            let mut i: i32 = 0;
-            while i < n / 2 {
-                {
-                    let t: V = *q.offset(i as isize);
-                    (*q.offset(i as isize)) = *q.offset((n - i - 1) as isize);
-                    (*q.offset((n - i - 1) as isize)) = t;
-                }
-                i += 1;
-            }
-        }
+        q.reverse();
     }
-    let ok: bool = simple_outline(q, n);
-    if (reverse as i32) != 0 && (ok as i32) != 0 {
-        {
-            let mut i: i32 = 0;
-            while i < n / 2 {
-                {
-                    let t: *mut Json = *(*pts).child.offset(i as isize);
-                    (*(*pts).child.offset(i as isize)) = *(*pts).child.offset((n - i - 1) as isize);
-                    (*(*pts).child.offset((n - i - 1) as isize)) = t;
-                }
-                i += 1;
-            }
-        }
+    let ok = simple_outline(&q);
+    if reverse && ok {
+        child_slice_mut(pts).reverse();
     }
-    free(q as *mut c_void);
-    return ok;
+    ok
 }
 
-unsafe fn simple_outline(q: *mut V, n: i32) -> bool {
-    if n < 3 || ring_area(q, n) < 1.0f64 {
+fn simple_outline(q: &[V]) -> bool {
+    let n = q.len();
+    if n < 3 || outline_area(q) < 1.0 {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: V = *q.offset(i as isize);
-                let b: V = *q.offset(((i + 1) % n) as isize);
-                let u: V = sub(b, a);
-                if length(u) < 0.01f64 {
-                    return false;
-                }
-                {
-                    let mut j: i32 = i + 2;
-                    'cycle2: while j < n {
-                        {
-                            if i == 0 && j == n - 1 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let c: V = *q.offset(j as isize);
-                            let d: V = *q.offset(((j + 1) % n) as isize);
-                            let v0: V = sub(d, c);
-                            let den: f64 = cross(u, v0);
-                            if fabs(den) < 1e-08f64 {
-                                if dist(c, closest(c, a, b)) < 0.001f64
-                                    || dist(d, closest(d, a, b)) < 0.001f64
-                                    || dist(a, closest(a, c, d)) < 0.001f64
-                                    || dist(b, closest(b, c, d)) < 0.001f64
-                                {
-                                    return false;
-                                }
-                            } else {
-                                let s: f64 = cross(sub(c, a), v0) / den;
-                                let t: f64 = cross(sub(c, a), u) / den;
-                                if s >= 0.0f64 && s <= 1.0f64 && t >= 0.0f64 && t <= 1.0f64 {
-                                    return false;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
+    let edge = |i: usize| (q[i], q[(i + 1) % n]);
+    // SAFETY: `closest` only does arithmetic on the values passed to it.
+    let touches = |p: V, a: V, b: V| dist(p, unsafe { closest(p, a, b) }) < 0.001;
+    for i in 0..n {
+        let (a, b) = edge(i);
+        let u = sub(b, a);
+        if length(u) < 0.01 {
+            return false;
+        }
+        // The first and last edges meet at a corner.
+        let last = if i == 0 { n - 1 } else { n };
+        for j in i + 2..last {
+            let (c, d) = edge(j);
+            let v0 = sub(d, c);
+            let den = cross(u, v0);
+            let crosses = if den.abs() < 1e-08 {
+                touches(c, a, b) || touches(d, a, b) || touches(a, c, d) || touches(b, c, d)
+            } else {
+                let s = cross(sub(c, a), v0) / den;
+                let t = cross(sub(c, a), u) / den;
+                (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&t)
+            };
+            if crosses {
+                return false;
             }
-            i += 1;
         }
     }
-    return true;
+    true
+}
+
+/// Whether a level still has the name that the editor gave it.
+fn numbered_floor(name: &[u8]) -> bool {
+    name.strip_prefix(b"Floor ")
+        .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit))
 }
 
 unsafe fn renumber(p: *mut Json) {
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let mut value: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let level: *mut Json = at(levels, i);
-                if !is(
-                    level,
-                    c"kind".as_ptr().cast_mut(),
-                    c"floor".as_ptr().cast_mut(),
-                ) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                value += 1;
-                let name: *mut i8 = text(level, c"name".as_ptr().cast_mut());
-                if strncmp(name, c"Floor ".as_ptr().cast_mut(), 6usize) != 0
-                    || (*name.offset(6isize)) == 0
-                    || (*name.offset(
-                        (6usize + strspn(name.offset(6isize), c"0123456789".as_ptr().cast_mut()))
-                            as isize,
-                    ) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut buf: [i8; 40] = [0; 40];
-                snprintf(
-                    &raw mut buf as *mut i8,
-                    size_of::<[i8; 40]>(),
-                    c"Floor %d".as_ptr().cast_mut(),
-                    value,
-                );
-                setstr(level, c"name".as_ptr().cast_mut(), &raw mut buf as *mut i8);
-            }
-            i += 1;
+    for i in 0..count(levels) {
+        let level: *mut Json = at(levels, i);
+        if !is(
+            level,
+            c"kind".as_ptr().cast_mut(),
+            c"floor".as_ptr().cast_mut(),
+        ) {
+            continue;
+        }
+        value += 1;
+        if numbered_floor(c_bytes(text(level, c"name".as_ptr().cast_mut()))) {
+            let name = c_text(format!("Floor {value}"));
+            setstr(level, c"name".as_ptr().cast_mut(), name.as_ptr().cast_mut());
         }
     }
     restack(p);
@@ -4962,13 +4369,9 @@ pub unsafe extern "C" fn exchange_levels(p: *mut Json, first: i32, second: i32) 
     if !can_exchange_levels(p, first, second) {
         return false;
     }
-    let a: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let l: *mut Json = at(a, first);
-    let r: *mut Json = at(a, second);
-    (*(*a).child.offset(first as isize)) = r;
-    (*(*a).child.offset(second as isize)) = l;
+    child_slice_mut(get(p, c"levels".as_ptr().cast_mut())).swap(first as usize, second as usize);
     renumber(p);
-    return true;
+    true
 }
 
 #[no_mangle]
@@ -4996,12 +4399,8 @@ pub unsafe extern "C" fn new_floor(
         return null_mut::<Json>();
     }
     if !current.is_null() {
-        memmove(
-            (*a).child.offset(index as isize).offset(1isize) as *mut c_void,
-            (*a).child.offset(index as isize) as *mut c_void,
-            ((((*a).n - index - 1) as usize) * size_of::<*mut Json>()),
-        );
-        (*(*a).child.offset(index as isize)) = l;
+        // The new level was added last. Move it into place.
+        child_slice_mut(a)[index as usize..].rotate_right(1);
     }
     if (*text(options, c"name".as_ptr().cast_mut())) != 0 {
         setstr(
@@ -5039,34 +4438,18 @@ pub unsafe extern "C" fn insert_level(p: *mut Json, index: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn can_delete_level(p: *mut Json, l: *mut Json) -> bool {
-    let a: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    if l.is_null() || count(a) < 2 {
+    let levels = child_slice(get(p, c"levels".as_ptr().cast_mut()));
+    if l.is_null() || levels.len() < 2 || !levels.contains(&l) {
         return false;
     }
-    let mut floors: i32 = 0;
-    let mut present: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            {
-                {
-                    let place = &raw mut present;
-                    *place = ((*place as i32) | ((at(a, i) == l) as i32)) != 0;
-                    *place
-                };
-                if is(
-                    at(a, i),
-                    c"kind".as_ptr().cast_mut(),
-                    c"floor".as_ptr().cast_mut(),
-                ) {
-                    floors += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    return (present as i32) != 0
-        && (!is(l, c"kind".as_ptr().cast_mut(), c"floor".as_ptr().cast_mut()) || floors > 1);
+    let floor = |level: *mut Json| {
+        is(
+            level,
+            c"kind".as_ptr().cast_mut(),
+            c"floor".as_ptr().cast_mut(),
+        )
+    };
+    !floor(l) || levels.iter().filter(|&&level| floor(level)).count() > 1
 }
 
 #[no_mangle]
@@ -5142,17 +4525,22 @@ unsafe fn main_layer(type_: *mut Json) -> *mut Json {
     );
 }
 
-unsafe fn wall_type_named(types: *mut Json, want: *mut i8) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(types) {
-            if _stricmp(text(at(types, i), c"name".as_ptr().cast_mut()), want) == 0 {
-                return true;
-            }
-            i += 1;
-        }
+/// A wall type name without the width that an earlier resize added to it.
+fn wall_type_root(name: &[u8]) -> &[u8] {
+    let name = &name[..name.len().min(255)];
+    match name.iter().rposition(|&b| b == b'(') {
+        Some(i) if i > 0 && name[i - 1] == b' ' && name.ends_with(b")") => &name[..i - 1],
+        _ => name,
     }
-    return false;
+}
+
+unsafe fn wall_type_named(types: *mut Json, want: &CStr) -> bool {
+    child_slice(types).iter().any(|&t| {
+        _stricmp(
+            text(t, c"name".as_ptr().cast_mut()),
+            want.as_ptr().cast_mut(),
+        ) == 0
+    })
 }
 
 #[no_mangle]
@@ -5215,50 +4603,19 @@ pub unsafe extern "C" fn sized_wall_type(p: *mut Json, type_: *mut Json, width: 
         drop(candidate);
         return null_mut::<Json>();
     }
-    let mut root: [i8; 256] = [0; 256];
     let mut measure: [i8; 64] = [0; 64];
-    let mut title: [i8; 384] = [0; 384];
-    snprintf(
-        &raw mut root as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"%s".as_ptr().cast_mut(),
-        text(type_, c"name".as_ptr().cast_mut()),
-    );
-    let size: *mut i8 = strrchr(&raw mut root as *mut i8, 40);
-    if !size.is_null()
-        && size > (&raw mut root as *mut i8)
-        && (*size.offset(-1i32 as isize) as i32) == 32
-        && (*(&raw mut root as *mut i8).offset((strlen(&raw mut root as *mut i8) - 1usize) as isize)
-            as i32)
-            == 41
-    {
-        (*size.offset(-1i32 as isize)) = 0 as i8;
-    }
     plan_length(&raw mut measure as *mut i8, type_width(candidate), p);
-    snprintf(
-        &raw mut title as *mut i8,
-        size_of::<[i8; 384]>(),
-        c"%s (%s)".as_ptr().cast_mut(),
-        &raw mut root as *mut i8,
-        &raw mut measure as *mut i8,
-    );
-    {
-        let mut k: i32 = 2;
-        while wall_type_named(types, &raw mut title as *mut i8) {
-            snprintf(
-                &raw mut title as *mut i8,
-                size_of::<[i8; 384]>(),
-                c"%s (%s) %d".as_ptr().cast_mut(),
-                &raw mut root as *mut i8,
-                &raw mut measure as *mut i8,
-                k,
-            );
-            k += 1;
-        }
+    let root = wall_type_root(c_bytes(text(type_, c"name".as_ptr().cast_mut())));
+    let base_title = [root, b" (", c_bytes(measure.as_ptr()), b")"].concat();
+    let mut title = c_text(base_title.as_slice());
+    let mut k = 2;
+    while wall_type_named(types, &title) {
+        title = c_text([base_title.as_slice(), format!(" {k}").as_bytes()].concat());
+        k += 1;
     }
     let out: *mut Json = create(p, c"wallTypes".as_ptr().cast_mut(), null_mut::<i8>());
     copy_fields(out, candidate);
-    setstr(out, c"name".as_ptr().cast_mut(), &raw mut title as *mut i8);
+    setstr(out, c"name".as_ptr().cast_mut(), title.as_ptr().cast_mut());
     drop(candidate);
     return out;
 }
@@ -5306,4 +4663,334 @@ pub unsafe extern "C" fn apply_wall_type(p: *mut Json, w: *mut Json, type_: *mut
     orient_wall_layers(p, w, &raw mut faces);
     free_faces(&raw mut faces);
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A document that skips plan migration, so each test controls its fields.
+    struct TestDoc(Box<Document>);
+
+    impl TestDoc {
+        fn new(plan: &str) -> Self {
+            // SAFETY: A zeroed document is the empty document.
+            let mut doc = Self(Box::new(unsafe { zeroed() }));
+            doc.0.max_undos = 50;
+            doc.set(plan);
+            unsafe {
+                let plan = EncodedPlan::new(doc.0.plan).unwrap();
+                let (step, display) = capture_fields(&mut doc.0, plan);
+                doc.0.history[0] = step;
+                doc.0.display = display;
+            }
+            doc
+        }
+
+        fn set(&mut self, plan: &str) {
+            unsafe {
+                drop(self.0.plan);
+                self.0.plan = parse(plan.as_ptr().cast_mut().cast(), plan.len());
+            }
+            assert!(!self.0.plan.is_null(), "{plan}");
+        }
+
+        fn save(&mut self, plan: &str) {
+            self.set(plan);
+            unsafe { assert!(save_step(&raw mut *self.0, c"Edit".as_ptr().cast_mut())) };
+            self.check();
+        }
+
+        fn travel(&mut self, delta: i32) -> bool {
+            let moved = unsafe { travel(&raw mut *self.0, delta) };
+            self.check();
+            moved
+        }
+
+        fn plan(&self) -> String {
+            let plan = unsafe { EncodedPlan::new(self.0.plan) }.unwrap();
+            String::from_utf8(plan.text.as_bytes().to_vec()).unwrap()
+        }
+
+        fn model(&self, step: usize) -> &[*mut HistoryField] {
+            unsafe { field_list(&self.0.history[step].data) }
+        }
+
+        /// Recount every reference and byte, and check which steps keep text.
+        fn check(&self) {
+            let doc = &self.0;
+            let mut held: std::collections::HashMap<_, i32> = Default::default();
+            let mut bytes = 0;
+            let display = unsafe { field_list(&doc.display) };
+            for list in (0..=doc.last as usize)
+                .map(|i| self.model(i))
+                .chain([display])
+            {
+                bytes += size_of_val(list);
+                for &f in list {
+                    *held.entry(f).or_default() += 1;
+                }
+            }
+            for (&f, &refs) in &held {
+                assert_eq!(unsafe { (*f).refs }, refs);
+                bytes += size_of::<HistoryField>() + unsafe { (*f).len };
+            }
+            assert_eq!(doc.bytes, bytes);
+            for (i, step) in doc.history.iter().enumerate() {
+                assert_eq!(!step.json.is_null(), i == doc.current as usize);
+                assert!(i <= doc.last as usize || step.data.n == 0);
+            }
+        }
+    }
+
+    impl Drop for TestDoc {
+        fn drop(&mut self) {
+            unsafe { release_doc(&raw mut *self.0) };
+            assert_eq!(self.0.bytes, 0);
+        }
+    }
+
+    fn label(text: &[i8]) -> &[u8] {
+        unsafe { c_bytes(text.as_ptr()) }
+    }
+
+    #[test]
+    fn unchanged_fields_are_shared_between_steps() {
+        let mut doc = TestDoc::new(r#"{"walls":[1],"objects":[2]}"#);
+        doc.save(r#"{"walls":[1],"dimensions":[4],"objects":[2]}"#);
+        doc.save(r#"{"walls":[3],"dimensions":[4],"objects":[2]}"#);
+        assert_eq!(doc.model(0)[0], doc.model(1)[0]);
+        assert_eq!(doc.model(0)[1], doc.model(2)[2]);
+        assert_ne!(doc.model(1)[0], doc.model(2)[0]);
+        // Saving the same plan again adds nothing.
+        let revision = doc.0.revision;
+        doc.save(r#"{"walls":[3],"dimensions":[4],"objects":[2]}"#);
+        assert_eq!((doc.0.last, doc.0.revision), (2, revision));
+    }
+
+    #[test]
+    fn undo_and_redo_restore_the_model_but_keep_the_display() {
+        let mut doc = TestDoc::new(r#"{"walls":[1],"layers3d":{"a":true}}"#);
+        unsafe { mark_saved(&raw mut *doc.0) };
+        doc.save(r#"{"walls":[2],"layers3d":{"a":true}}"#);
+        assert!(unsafe { dirty(&raw mut *doc.0) });
+        assert!(doc.travel(-1));
+        assert!(!unsafe { dirty(&raw mut *doc.0) });
+        // A display change is not a step, but it still needs saving.
+        doc.save(r#"{"walls":[1],"layers3d":{"a":false}}"#);
+        assert_eq!((doc.0.current, doc.0.last), (0, 1));
+        assert!(unsafe { dirty(&raw mut *doc.0) });
+        assert!(doc.travel(1));
+        assert_eq!(doc.plan(), r#"{"walls":[2],"layers3d":{"a":false}}"#);
+        assert!(!doc.travel(1) && !doc.travel(-2) && !doc.travel(i32::MIN));
+        // Travelling nowhere discards unsaved edits.
+        doc.set(r#"{"walls":[9]}"#);
+        assert!(doc.travel(0));
+        assert_eq!(doc.plan(), r#"{"walls":[2],"layers3d":{"a":false}}"#);
+    }
+
+    #[test]
+    fn an_edit_after_undo_replaces_the_redo_steps() {
+        let mut doc = TestDoc::new(r#"{"walls":[0]}"#);
+        for i in 1..4 {
+            doc.save(&format!(r#"{{"walls":[{i}]}}"#));
+        }
+        assert!(doc.travel(-2));
+        doc.save(r#"{"walls":[7]}"#);
+        assert_eq!((doc.0.current, doc.0.last), (2, 2));
+        assert!(doc.travel(-1));
+        assert_eq!(doc.plan(), r#"{"walls":[1]}"#);
+    }
+
+    #[test]
+    fn history_keeps_the_newest_steps_within_its_limits() {
+        let mut doc = TestDoc::new(r#"{"walls":[0]}"#);
+        unsafe { history_limit(&raw mut *doc.0, i32::MAX) };
+        for i in 1..=120 {
+            doc.save(&format!(r#"{{"walls":[{i}]}}"#));
+        }
+        assert_eq!((doc.0.current, doc.0.last), (100, 100));
+        assert!(doc.travel(-100));
+        assert_eq!(doc.plan(), r#"{"walls":[20]}"#);
+        // With nothing left to undo, redo steps go first.
+        unsafe { history_limit(&raw mut *doc.0, 3) };
+        doc.check();
+        assert_eq!((doc.0.current, doc.0.last), (0, 3));
+        unsafe { history_limit(&raw mut *doc.0, -5) };
+        doc.check();
+        assert_eq!((doc.0.last, doc.0.max_undos), (0, 0));
+    }
+
+    #[test]
+    fn history_drops_old_steps_over_the_byte_limit() {
+        let plan = |c: &str| format!(r#"{{"notes":"{}"}}"#, c.repeat(20 * 1024 * 1024));
+        let mut doc = TestDoc::new(&plan("a"));
+        for c in ["b", "c", "d"] {
+            doc.save(&plan(c));
+        }
+        assert_eq!((doc.0.current, doc.0.last), (2, 2));
+        assert!(doc.0.bytes <= HISTORY_BYTES);
+        assert!(doc.travel(-2));
+        assert!(doc.plan() == plan("b"));
+    }
+
+    #[test]
+    fn drawing_revision_ignores_sheets_and_survives_undo() {
+        let revision = |doc: &mut TestDoc| unsafe { drawing_revision(&raw mut *doc.0) };
+        let style = |doc: &mut TestDoc| unsafe { layer_style_revision(&raw mut *doc.0) };
+        let mut doc = TestDoc::new(r#"{"walls":[1],"layout":{"n":1},"layers3d":{}}"#);
+        let (first, first_style) = (revision(&mut doc), style(&mut doc));
+        doc.save(r#"{"walls":[1],"layout":{"n":2},"layers3d":{}}"#);
+        assert_eq!(revision(&mut doc), first);
+        doc.save(r#"{"walls":[2],"layout":{"n":2},"layers3d":{}}"#);
+        assert_ne!(revision(&mut doc), first);
+        assert!(doc.travel(-1));
+        assert_eq!(revision(&mut doc), first);
+        doc.save(r#"{"walls":[1],"layout":{"n":2},"layers3d":{"a":true}}"#);
+        assert_ne!(revision(&mut doc), first);
+        assert_eq!(style(&mut doc), first_style);
+    }
+
+    #[test]
+    fn saved_walls_come_from_the_current_step() {
+        let mut doc = TestDoc::new(r#"{"wallTypes":[8],"walls":[1,2]}"#);
+        doc.set(r#"{"walls":[]}"#);
+        unsafe {
+            let walls = saved_walls(&raw mut *doc.0);
+            assert_eq!((count(walls), (*at(walls, 1)).number), (2, 2.0));
+            drop(walls);
+        }
+        let mut bare = TestDoc::new(r#"{"wallTypes":[8]}"#);
+        assert!(unsafe { saved_walls(&raw mut *bare.0) }.is_null());
+    }
+
+    #[test]
+    fn step_labels_have_a_default_and_fit_their_storage() {
+        assert_eq!(label(&step_label(b"")), b"Edit plan");
+        assert_eq!(label(&step_label(b"Move wall")), b"Move wall");
+        assert_eq!(label(&step_label(&[b'x'; 300])), [b'x'; 127]);
+        assert_eq!(label(&time_label(7, 5, 9)), b"07:05:09");
+        assert_eq!(label(&current_time_label()).len(), 8);
+    }
+
+    #[test]
+    fn nearby_fields_are_checked_closest_first() {
+        assert_eq!(nearby(5, 9).collect::<Vec<_>>(), [5, 6, 4, 7, 3]);
+        assert_eq!(nearby(0, 2).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(nearby(3, 2).collect::<Vec<_>>(), [1]);
+        assert_eq!(nearby(0, 0).count(), 0);
+    }
+
+    #[test]
+    fn objects_join_fields_up_to_the_plan_limit() {
+        assert_eq!(object_size([].into_iter()), Some(2));
+        assert_eq!(object_size([5, 7].into_iter()), Some(15));
+        assert_eq!(object_size([PLAN_BYTES - 2].into_iter()), Some(PLAN_BYTES));
+        assert_eq!(object_size([PLAN_BYTES - 2, 0].into_iter()), None);
+        assert_eq!(object_size([usize::MAX].into_iter()), None);
+        let empty = unsafe { assemble_fields(&[], &[]) }.unwrap();
+        assert_eq!(empty.as_bytes(), b"{}");
+    }
+
+    #[test]
+    fn new_walls_fill_only_the_uncovered_stretches() {
+        let spans = |cuts: &[WallCut]| {
+            let mut all = vec![WallCut::default(), WallCut::new(100.0, 0)];
+            all.extend(cuts);
+            open_stretches(all)
+                .iter()
+                .map(|s| (s.start, s.end))
+                .collect::<Vec<_>>()
+        };
+        let touch = |pos, side| WallCut {
+            side,
+            ..WallCut::new(pos, 0)
+        };
+        assert_eq!(spans(&[]), [(0.0, 100.0)]);
+        assert_eq!(
+            spans(&[
+                WallCut::new(60.0, -1),
+                WallCut::new(20.0, 1),
+                WallCut::new(30.0, 1),
+                WallCut::new(40.0, -1),
+            ]),
+            [(0.0, 20.0), (60.0, 100.0)]
+        );
+        assert_eq!(spans(&[touch(50.0, 1)]), [(0.0, 100.0)]);
+        assert_eq!(
+            spans(&[touch(50.0, 1), touch(50.0, -1)]),
+            [(0.0, 50.0), (50.0, 100.0)]
+        );
+    }
+
+    #[test]
+    fn openings_take_the_nearest_gap() {
+        let blocked = || {
+            vec![
+                Interval { lo: 60.0, hi: 80.0 },
+                Interval { lo: 20.0, hi: 40.0 },
+            ]
+        };
+        assert_eq!(nearest_gap(50.0, 0.0, 100.0, blocked()), Some(50.0));
+        assert_eq!(nearest_gap(25.0, 0.0, 100.0, blocked()), Some(20.0));
+        assert_eq!(nearest_gap(75.0, 0.0, 100.0, blocked()), Some(80.0));
+        assert_eq!(nearest_gap(75.0, 65.0, 75.0, blocked()), None);
+    }
+
+    #[test]
+    fn finish_keys_belong_to_one_owner() {
+        assert_eq!(slot_of(b"w1:left@room:2", b"w1"), Some(&b"left@room:2"[..]));
+        assert_eq!(slot_of(b"w1:c0:glass", b"w1"), None);
+        assert_eq!(slot_of(b"w12:left", b"w1"), None);
+        assert_eq!(slot_of(b":left", b""), None);
+        assert_eq!(opposite_slot(b"left@a").unwrap().concat(), b"right@a");
+        assert_eq!(
+            opposite_slot(b"lower-right").unwrap().concat(),
+            b"lower-left"
+        );
+        assert!(opposite_slot(b"cap").is_none());
+        assert!(binding_key(&[&[b'x'; KEY_BYTES - 1]]).is_some());
+        assert!(binding_key(&[&[b'x'; KEY_BYTES]]).is_none());
+    }
+
+    #[test]
+    fn outlines_reject_crossed_edges_and_short_sides() {
+        let ring =
+            |points: &[(f64, f64)]| -> Vec<V> { points.iter().map(|&(x, y)| v(x, y)).collect() };
+        let square = ring(&[(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)]);
+        assert_eq!(outline_area(&square), 16.0);
+        assert!(simple_outline(&square));
+        assert!(!simple_outline(&square[..2]));
+        assert!(!simple_outline(&ring(&[
+            (0.0, 0.0),
+            (9.0, 0.0),
+            (9.0, 9.0),
+            (4.0, -3.0),
+            (0.0, 9.0),
+        ])));
+        let mut flags = [false; 3];
+        mark_edges(&mut flags, [1.0, 1.0, 0.5, -1.0, 3.0, f64::NAN].into_iter());
+        assert_eq!(flags, [false, true, false]);
+    }
+
+    #[test]
+    fn level_and_wall_type_names_keep_custom_text() {
+        assert!(numbered_floor(b"Floor 12"));
+        assert!(!numbered_floor(b"Floor ") && !numbered_floor(b"Floor 2 plan"));
+        assert_eq!(wall_type_root(b"Brick (8\")"), b"Brick");
+        assert_eq!(wall_type_root(b"(8\")"), b"(8\")");
+        assert_eq!(wall_type_root(b"Brick (old) veneer"), b"Brick (old) veneer");
+    }
+
+    #[test]
+    fn the_wall_grid_finds_rounded_neighbors_in_either_direction() {
+        let mut grid = WallGrid::new(3);
+        let (a, b) = (v(0.0, 0.0), v(10.0, 0.0));
+        grid.insert(0, WallGrid::cell(a, b));
+        grid.insert(2, WallGrid::cell(a, b));
+        let near = WallGrid::cell(v(10.0, -0.1), v(-0.1, 0.0));
+        assert_eq!(grid.nearby(near).collect::<Vec<_>>(), [2, 0]);
+        assert!(same_run(a, b, v(10.0, -0.1), v(-0.1, 0.0)));
+        assert!(!same_run(a, b, a, v(11.0, 0.0)));
+    }
 }

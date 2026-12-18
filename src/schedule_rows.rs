@@ -119,9 +119,8 @@ unsafe fn room_rows(p: *mut Json, l: *mut Json, f: *mut Faces, floor: i32, rows:
         while i < (*f).n {
             if (*(*f).room.offset(i as isize)).area >= 144.0f64 {
                 (*ordered.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = (*f).room.offset(i as isize);
             }
@@ -312,14 +311,8 @@ unsafe fn room_rows(p: *mut Json, l: *mut Json, f: *mut Faces, floor: i32, rows:
                 {
                     let mut k: i32 = 0;
                     while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                        if get(r, *(&raw mut fallbacks as *mut *mut i8).offset(k as isize))
-                            .is_null()
-                        {
-                            setstr(
-                                r,
-                                *(&raw mut fallbacks as *mut *mut i8).offset(k as isize),
-                                c"-".as_ptr().cast_mut(),
-                            );
+                        if get(r, fallbacks[k as usize]).is_null() {
+                            setstr(r, fallbacks[k as usize], c"-".as_ptr().cast_mut());
                         }
                         k += 1;
                     }
@@ -720,17 +713,15 @@ pub unsafe extern "C" fn bay_components(o: *mut Json) -> *mut Json {
         drop(r);
         return null_mut::<Json>();
     }
-    let mut points: [V; 13] = [zeroed::<V>(); 13];
+    let mut points: [V; 13] = [V::default(); 13];
     let n: i32 = bay_profile(o, r, &raw mut points as *mut V);
     let parts: *mut Json = node(ARRAY);
     {
         let mut i: i32 = 0;
         'cycle1: while i < n {
             {
-                let width: f64 = dist(
-                    *(&raw mut points as *mut V).offset(i as isize),
-                    *(&raw mut points as *mut V).offset((i + 1) as isize),
-                ) - (if i != 0 { 1.75f64 } else { 0.5f64 })
+                let width: f64 = dist(points[i as usize], points[(i + 1) as usize])
+                    - (if i != 0 { 1.75f64 } else { 0.5f64 })
                     - (if i + 1 == n { 0.5f64 } else { 1.75f64 });
                 if width < 6.0f64 {
                     {
@@ -799,16 +790,8 @@ pub unsafe extern "C" fn bay_components(o: *mut Json) -> *mut Json {
                         text(r, c"lites".as_ptr().cast_mut()),
                     ),
                 );
-                setpt(
-                    part,
-                    c"a".as_ptr().cast_mut(),
-                    *(&raw mut points as *mut V).offset(i as isize),
-                );
-                setpt(
-                    part,
-                    c"b".as_ptr().cast_mut(),
-                    *(&raw mut points as *mut V).offset((i + 1) as isize),
-                );
+                setpt(part, c"a".as_ptr().cast_mut(), points[i as usize]);
+                setpt(part, c"b".as_ptr().cast_mut(), points[(i + 1) as usize]);
             }
             i += 1;
         }
@@ -817,51 +800,28 @@ pub unsafe extern "C" fn bay_components(o: *mut Json) -> *mut Json {
     return parts;
 }
 
-unsafe fn handing(o: *mut Json, r: *mut Json, spec: *mut Json) -> *mut i8 {
-    let right: bool = flag(o, c"hingeAtB".as_ptr().cast_mut());
-    let pair: bool = flag(r, c"pair".as_ptr().cast_mut());
-    let n: i32 = number(spec, c"panels".as_ptr().cast_mut(), 1.0f64) as i32;
-    if (is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"hinged".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            r,
-            c"family".as_ptr().cast_mut(),
-            c"entry".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            r,
-            c"family".as_ptr().cast_mut(),
-            c"shower".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+fn handing(o: PlanRef<'_>, r: PlanRef<'_>, spec: PlanRef<'_>) -> *mut i8 {
+    let right: bool = o.flag(c"hingeAtB");
+    let pair: bool = r.flag(c"pair");
+    let n: i32 = spec.number(c"panels", 1.0f64) as i32;
+    if (r.is(c"family", c"hinged") as i32) != 0
+        || (r.is(c"family", c"entry") as i32) != 0
+        || (r.is(c"family", c"shower") as i32) != 0
     {
         return if (pair as i32) != 0 {
             c"Pair".as_ptr().cast_mut()
         } else {
-            (if (right as i32) == (flag(o, c"swingRight".as_ptr().cast_mut()) as i32) {
+            (if (right as i32) == (o.flag(c"swingRight") as i32) {
                 c"RH".as_ptr().cast_mut()
             } else {
                 c"LH".as_ptr().cast_mut()
             })
         };
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"double".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"double") {
         return c"Pair".as_ptr().cast_mut();
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"sliding".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"sliding") {
         return if n == 3 {
             c"OXO".as_ptr().cast_mut()
         } else {
@@ -872,18 +832,10 @@ unsafe fn handing(o: *mut Json, r: *mut Json, spec: *mut Json) -> *mut i8 {
             })
         };
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"bypass".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"bypass") {
         return c"Bypass".as_ptr().cast_mut();
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"pocket".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"pocket") {
         return if (pair as i32) != 0 {
             c"Pair".as_ptr().cast_mut()
         } else {
@@ -894,12 +846,8 @@ unsafe fn handing(o: *mut Json, r: *mut Json, spec: *mut Json) -> *mut i8 {
             })
         };
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"bifold".as_ptr().cast_mut(),
-    ) {
-        return if num(r, c"bifoldPanels".as_ptr().cast_mut()) == 4.0f64 {
+    if r.is(c"family", c"bifold") {
+        return if r.num(c"bifoldPanels") == 4.0f64 {
             c"Pair".as_ptr().cast_mut()
         } else {
             (if (right as i32) != 0 {
@@ -909,29 +857,17 @@ unsafe fn handing(o: *mut Json, r: *mut Json, spec: *mut Json) -> *mut i8 {
             })
         };
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"barn".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"barn") {
         return if (right as i32) != 0 {
             c"Slides right".as_ptr().cast_mut()
         } else {
             c"Slides left".as_ptr().cast_mut()
         };
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"garage".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"garage") {
         return c"Overhead".as_ptr().cast_mut();
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"casement".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"casement") {
         return if n == 1 {
             (if (right as i32) != 0 {
                 c"RH".as_ptr().cast_mut()
@@ -946,43 +882,21 @@ unsafe fn handing(o: *mut Json, r: *mut Json, spec: *mut Json) -> *mut i8 {
             })
         };
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"win-sliding".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"win-sliding") {
         return if n == 3 {
             c"XOX".as_ptr().cast_mut()
         } else {
             c"XO".as_ptr().cast_mut()
         };
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"awning".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"awning") {
         return c"Top hinged".as_ptr().cast_mut();
     }
-    if is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"hopper".as_ptr().cast_mut(),
-    ) {
+    if r.is(c"family", c"hopper") {
         return c"Bottom hinged".as_ptr().cast_mut();
     }
-    if (is(
-        r,
-        c"family".as_ptr().cast_mut(),
-        c"single-hung".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            r,
-            c"family".as_ptr().cast_mut(),
-            c"double-hung".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+    if (r.is(c"family", c"single-hung") as i32) != 0
+        || (r.is(c"family", c"double-hung") as i32) != 0
     {
         return c"Hung".as_ptr().cast_mut();
     }
@@ -1140,7 +1054,15 @@ unsafe fn opening_row(
         num(o, c"height".as_ptr().cast_mut()),
     );
     opening_name(a, o, r, spec);
-    setstr(a, c"swing".as_ptr().cast_mut(), handing(o, r, spec));
+    setstr(
+        a,
+        c"swing".as_ptr().cast_mut(),
+        handing(
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(r),
+            PlanRef::from_raw(spec),
+        ),
+    );
     let glazed: bool = (flag(spec, c"glazed".as_ptr().cast_mut()) as i32) != 0
         || ((is(
             r,
@@ -1340,17 +1262,14 @@ unsafe fn opening_row(
     {
         let mut k: i32 = 0;
         while k < 2 {
-            if (*(&raw mut sides as *mut i32).offset(k as isize)) >= 0 {
+            if sides[k as usize] >= 0 {
                 append_unique(
                     a,
                     c"room".as_ptr().cast_mut(),
                     room_name(
                         app.lib,
                         p,
-                        (*(*faces)
-                            .room
-                            .offset(*(&raw mut sides as *mut i32).offset(k as isize) as isize))
-                        .tag,
+                        (*(*faces).room.offset(sides[k as usize] as isize)).tag,
                     ),
                     c" / ".as_ptr().cast_mut(),
                 );
@@ -1400,7 +1319,7 @@ unsafe fn opening_rows(p: *mut Json, window: bool, limited: *mut bool) -> *mut J
         while k < count(levels) {
             {
                 let l: *mut Json = at(levels, k);
-                let mut f: Faces = zeroed::<Faces>();
+                let mut f: Faces = Faces::default();
                 let mut ready: bool = false;
                 {
                     let mut i: i32 = 0;
@@ -1681,46 +1600,40 @@ unsafe fn frame_rows(p: *mut Json, limited: *mut bool) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn mep_capacity(r: *mut Json, o: *mut Json, it: *mut Json) {
-    static mut keys: [*mut i8; 10] = unsafe {
-        [
-            c"gallons".as_ptr().cast_mut(),
-            c"fuel".as_ptr().cast_mut(),
-            c"btu".as_ptr().cast_mut(),
-            c"afue".as_ptr().cast_mut(),
-            c"tons".as_ptr().cast_mut(),
-            c"seer".as_ptr().cast_mut(),
-            c"watts".as_ptr().cast_mut(),
-            c"cfm".as_ptr().cast_mut(),
-            c"face".as_ptr().cast_mut(),
-            c"pints".as_ptr().cast_mut(),
-        ]
-    };
-    static mut suffix: [*mut i8; 10] = unsafe {
-        [
-            c" gal".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-            c" BTU/h".as_ptr().cast_mut(),
-            c"% AFUE".as_ptr().cast_mut(),
-            c" ton".as_ptr().cast_mut(),
-            c" SEER2".as_ptr().cast_mut(),
-            c" W".as_ptr().cast_mut(),
-            c" CFM".as_ptr().cast_mut(),
-            c"".as_ptr().cast_mut(),
-            c" pints/day".as_ptr().cast_mut(),
-        ]
-    };
+    const KEYS: [*mut i8; 10] = [
+        c"gallons".as_ptr().cast_mut(),
+        c"fuel".as_ptr().cast_mut(),
+        c"btu".as_ptr().cast_mut(),
+        c"afue".as_ptr().cast_mut(),
+        c"tons".as_ptr().cast_mut(),
+        c"seer".as_ptr().cast_mut(),
+        c"watts".as_ptr().cast_mut(),
+        c"cfm".as_ptr().cast_mut(),
+        c"face".as_ptr().cast_mut(),
+        c"pints".as_ptr().cast_mut(),
+    ];
+    const SUFFIX: [*mut i8; 10] = [
+        c" gal".as_ptr().cast_mut(),
+        c"".as_ptr().cast_mut(),
+        c" BTU/h".as_ptr().cast_mut(),
+        c"% AFUE".as_ptr().cast_mut(),
+        c" ton".as_ptr().cast_mut(),
+        c" SEER2".as_ptr().cast_mut(),
+        c" W".as_ptr().cast_mut(),
+        c" CFM".as_ptr().cast_mut(),
+        c"".as_ptr().cast_mut(),
+        c" pints/day".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let mut field: *mut Json = get(
-                    get(o, c"props".as_ptr().cast_mut()),
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                );
+                let mut field: *mut Json =
+                    get(get(o, c"props".as_ptr().cast_mut()), KEYS[i as usize]);
                 if field.is_null() {
                     field = get(
                         get(it, c"defaultProps".as_ptr().cast_mut()),
-                        *(&raw mut keys as *mut *mut i8).offset(i as isize),
+                        KEYS[i as usize],
                     );
                 }
                 if field.is_null() {
@@ -1777,7 +1690,7 @@ pub unsafe extern "C" fn mep_capacity(r: *mut Json, o: *mut Json, it: *mut Json)
                         size_of::<[i8; 128]>(),
                         c"%.8g%s".as_ptr().cast_mut(),
                         (*field).number,
-                        *(&raw mut suffix as *mut *mut i8).offset(i as isize),
+                        SUFFIX[i as usize],
                     );
                 } else {
                     {
@@ -1858,11 +1771,7 @@ unsafe fn connection_text(r: *mut Json, ports: *mut Json) {
                 'cycle2: while i < count(ports) {
                     {
                         let port: *mut Json = at(ports, i);
-                        if !is(
-                            port,
-                            c"type".as_ptr().cast_mut(),
-                            *(&raw mut types as *mut *mut i8).offset(k as isize),
-                        ) {
+                        if !is(port, c"type".as_ptr().cast_mut(), types[k as usize]) {
                             {
                                 i += 1;
                                 continue 'cycle2;
@@ -1890,7 +1799,7 @@ unsafe fn connection_text(r: *mut Json, ports: *mut Json) {
                             &raw mut buf as *mut i8,
                             size_of::<[i8; 96]>(),
                             c"%s %s".as_ptr().cast_mut(),
-                            *(&raw mut labels as *mut *mut i8).offset(k as isize),
+                            labels[k as usize],
                             &raw mut size as *mut i8,
                         );
                         append_unique(
@@ -2255,7 +2164,7 @@ unsafe fn equipment_rows(p: *mut Json, hvac: bool, limited: *mut bool) -> *mut J
                 let mut label: [i8; 1024] = [0; 1024];
                 if !hvac && !cabinet_type(o).is_null() {
                     let c: Cabinet = cabinet(p, o);
-                    let mut b: [Basin; 2] = [zeroed::<Basin>(); 2];
+                    let mut b: [Basin; 2] = [Basin::default(); 2];
                     let n: i32 = cabinet_basins(c, &raw mut b as *mut Basin);
                     snprintf(
                         &raw mut label as *mut i8,
@@ -2291,11 +2200,7 @@ unsafe fn equipment_rows(p: *mut Json, hvac: bool, limited: *mut bool) -> *mut J
                         c"Supply".as_ptr().cast_mut(),
                         c"Return".as_ptr().cast_mut(),
                     ];
-                    setstr(
-                        r,
-                        c"type".as_ptr().cast_mut(),
-                        *(&raw mut types as *mut *mut i8).offset(rank as isize),
-                    );
+                    setstr(r, c"type".as_ptr().cast_mut(), types[rank as usize]);
                     let mut len: [i8; 64] = [0; 64];
                     let mut pos: [i8; 96] = [0; 96];
                     plan_length(
@@ -2758,9 +2663,8 @@ pub unsafe extern "C" fn schedule_data(
                         != 0
                     {
                         {
-                            let place = &raw mut floor;
-                            *place += 1;
-                            *place
+                            floor += 1;
+                            floor
                         }
                     } else {
                         0

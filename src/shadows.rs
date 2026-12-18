@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Raster {
     pub map: *mut SunMap,
     pub bounds: Bounds,
@@ -12,7 +12,7 @@ unsafe fn project_sun(m: *mut SunMap, q: V3) -> V {
     );
 }
 
-unsafe extern "C" fn ignore_glass(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
+extern "C" fn ignore_glass(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
     arg;
     a;
     b;
@@ -32,32 +32,11 @@ unsafe extern "C" fn shadow_triangle(data: *mut c_void, a: V3, b: V3, c: V3, rgb
     {
         let mut i: i32 = 0;
         while i < 3 {
-            if (!(fpclassify(
-                2,
-                1,
-                -1i32,
-                -2i32,
-                0,
-                (*(&raw mut p as *mut V).offset(i as isize)).x as f64,
-            ) <= 0)
-                || !(fpclassify(
-                    2,
-                    1,
-                    -1i32,
-                    -2i32,
-                    0,
-                    (*(&raw mut p as *mut V).offset(i as isize)).y as f64,
-                ) <= 0)
-                || fabs((*(&raw mut p as *mut V).offset(i as isize)).x) > 1000000000.0f64
-                || fabs((*(&raw mut p as *mut V).offset(i as isize)).y) > 1000000000.0f64
-                || !(fpclassify(
-                    2,
-                    1,
-                    -1i32,
-                    -2i32,
-                    0,
-                    *(&raw mut h as *mut f64).offset(i as isize) as f64,
-                ) <= 0))
+            if (!(fpclassify(2, 1, -1i32, -2i32, 0, p[i as usize].x as f64) <= 0)
+                || !(fpclassify(2, 1, -1i32, -2i32, 0, p[i as usize].y as f64) <= 0)
+                || fabs(p[i as usize].x) > 1000000000.0f64
+                || fabs(p[i as usize].y) > 1000000000.0f64
+                || !(fpclassify(2, 1, -1i32, -2i32, 0, h[i as usize] as f64) <= 0))
             {
                 return;
             }
@@ -68,10 +47,7 @@ unsafe extern "C" fn shadow_triangle(data: *mut c_void, a: V3, b: V3, c: V3, rgb
         {
             let mut i: i32 = 0;
             while i < 3 {
-                include(
-                    &raw mut (*r).bounds,
-                    *(&raw mut p as *mut V).offset(i as isize),
-                );
+                include(&raw mut (*r).bounds, p[i as usize]);
                 i += 1;
             }
         }
@@ -80,61 +56,28 @@ unsafe extern "C" fn shadow_triangle(data: *mut c_void, a: V3, b: V3, c: V3, rgb
     {
         let mut i: i32 = 0;
         while i < 3 {
-            (*(&raw mut p as *mut V).offset(i as isize)) = sub(
-                mul(
-                    sub(*(&raw mut p as *mut V).offset(i as isize), (*m).origin),
-                    1.0f64 / (*m).cell,
-                ),
+            p[i as usize] = sub(
+                mul(sub(p[i as usize], (*m).origin), 1.0f64 / (*m).cell),
                 v(0.5f64, 0.5f64),
             );
             i += 1;
         }
     }
-    let u: V = sub(
-        *(&raw mut p as *mut V).offset(1isize),
-        *(&raw mut p as *mut V).offset(0isize),
-    );
-    let w: V = sub(
-        *(&raw mut p as *mut V).offset(2isize),
-        *(&raw mut p as *mut V).offset(0isize),
-    );
+    let u: V = sub(p[1], p[0]);
+    let w: V = sub(p[2], p[0]);
     let det: f64 = cross(u, w);
     if fabs(det) < 1e-09f64 {
         return;
     }
-    let dx: f64 = (((*(&raw mut h as *mut f64).offset(1isize))
-        - (*(&raw mut h as *mut f64).offset(0isize)))
-        * w.y
-        - ((*(&raw mut h as *mut f64).offset(2isize))
-            - (*(&raw mut h as *mut f64).offset(0isize)))
-            * u.y)
-        / det;
-    let dy: f64 = (u.x
-        * ((*(&raw mut h as *mut f64).offset(2isize))
-            - (*(&raw mut h as *mut f64).offset(0isize)))
-        - w.x
-            * ((*(&raw mut h as *mut f64).offset(1isize))
-                - (*(&raw mut h as *mut f64).offset(0isize))))
-        / det;
+    let dx: f64 = ((h[1] - h[0]) * w.y - (h[2] - h[0]) * u.y) / det;
+    let dy: f64 = (u.x * (h[2] - h[0]) - w.x * (h[1] - h[0])) / det;
     let start: i32 = clamp(
-        ceil(fmin(
-            (*(&raw mut p as *mut V).offset(0isize)).y,
-            fmin(
-                (*(&raw mut p as *mut V).offset(1isize)).y,
-                (*(&raw mut p as *mut V).offset(2isize)).y,
-            ),
-        )),
+        ceil(fmin(p[0].y, fmin(p[1].y, p[2].y))),
         0.0f64,
         ((*m).height - 1) as f64,
     ) as i32;
     let end: i32 = clamp(
-        floor(fmax(
-            (*(&raw mut p as *mut V).offset(0isize)).y,
-            fmax(
-                (*(&raw mut p as *mut V).offset(1isize)).y,
-                (*(&raw mut p as *mut V).offset(2isize)).y,
-            ),
-        )),
+        floor(fmax(p[0].y, fmax(p[1].y, p[2].y))),
         0.0f64,
         ((*m).height - 1) as f64,
     ) as i32;
@@ -148,8 +91,8 @@ unsafe extern "C" fn shadow_triangle(data: *mut c_void, a: V3, b: V3, c: V3, rgb
                     let mut i: i32 = 0;
                     'cycle5: while i < 3 {
                         {
-                            let q: V = *(&raw mut p as *mut V).offset(i as isize);
-                            let z: V = *(&raw mut p as *mut V).offset(((i + 1) % 3) as isize);
+                            let q: V = p[i as usize];
+                            let z: V = p[((i + 1) % 3) as usize];
                             if ((q.y > (y as f64)) as i32) == ((z.y > (y as f64)) as i32) {
                                 {
                                     i += 1;
@@ -171,9 +114,7 @@ unsafe extern "C" fn shadow_triangle(data: *mut c_void, a: V3, b: V3, c: V3, rgb
                 }
                 let left: i32 = clamp(ceil(lo), 0.0f64, ((*m).width - 1) as f64) as i32;
                 let right: i32 = clamp(floor(hi), 0.0f64, ((*m).width - 1) as f64) as i32;
-                let mut h0: f64 = (*(&raw mut h as *mut f64).offset(0isize))
-                    + ((left as f64) - (*(&raw mut p as *mut V).offset(0isize)).x) * dx
-                    + ((y as f64) - (*(&raw mut p as *mut V).offset(0isize)).y) * dy;
+                let mut h0: f64 = h[0] + ((left as f64) - p[0].x) * dx + ((y as f64) - p[0].y) * dy;
                 let row: *mut f32 = (*m)
                     .height_map
                     .offset(((y as usize) * ((*m).width as usize)) as isize);
@@ -203,7 +144,7 @@ pub unsafe extern "C" fn sun_map(
     plan_only: bool,
     out: *mut SunMap,
 ) -> bool {
-    (*out) = zeroed::<SunMap>();
+    (*out) = SunMap::default();
     if (direction.y
         <= sin(
             (((if (plan_only as i32) != 0 { 3 } else { 1 }) as f64) * 3.141592653589793f64)
@@ -216,12 +157,12 @@ pub unsafe extern "C" fn sun_map(
     (*out).grade = grade_height(p);
     let mut raster: Raster = Raster {
         map: out,
-        ..zeroed()
+        ..Default::default()
     };
     let mut scene: Scene = Scene {
         lib: app.lib,
         plan: p,
-        triangle: shadow_triangle as *mut c_void,
+        triangle: Triangle::new(shadow_triangle),
         user: &raw mut raster as *mut c_void,
         ceilings: !plan_only
             && (is(
@@ -230,9 +171,9 @@ pub unsafe extern "C" fn sun_map(
                 c"camera".as_ptr().cast_mut(),
             ) as i32)
                 != 0,
-        glass: ignore_glass as *mut c_void,
+        glass: Triangle::new(ignore_glass),
         skip_terrain: true,
-        ..zeroed()
+        ..Default::default()
     };
     if !camera.is_null() && !get(camera, c"position".as_ptr().cast_mut()).is_null() {
         scene.camera = camera_xz(camera, c"position".as_ptr().cast_mut());
@@ -274,7 +215,7 @@ pub unsafe extern "C" fn sun_map(
 #[no_mangle]
 pub unsafe extern "C" fn sun_map_drop(m: *mut SunMap) {
     free((*m).height_map as *mut c_void);
-    (*m) = zeroed::<SunMap>();
+    (*m) = SunMap::default();
 }
 
 #[no_mangle]
@@ -412,22 +353,19 @@ unsafe fn simplify_loop(q: *mut V, n: i32, tolerance: f64) -> i32 {
     };
     let mut open: i32 = 0;
     (*work.offset({
-        let place = &raw mut open;
-        let old = *place;
-        *place += 1;
+        let old = open;
+        open += 1;
         old
     } as isize)) = Span { a: 0, b: farthest };
     (*work.offset({
-        let place = &raw mut open;
-        let old = *place;
-        *place += 1;
+        let old = open;
+        open += 1;
         old
     } as isize)) = Span { a: farthest, b: n };
     'cycle2: while open != 0 {
         let s: Span = *work.offset({
-            let place = &raw mut open;
-            *place -= 1;
-            *place
+            open -= 1;
+            open
         } as isize);
         let a: V = *q.offset(s.a as isize);
         let b: V = *q.offset((s.b % n) as isize);
@@ -454,15 +392,13 @@ unsafe fn simplify_loop(q: *mut V, n: i32, tolerance: f64) -> i32 {
         }
         (*keep.offset(best as isize)) = 1u8;
         (*work.offset({
-            let place = &raw mut open;
-            let old = *place;
-            *place += 1;
+            let old = open;
+            open += 1;
             old
         } as isize)) = Span { a: s.a, b: best };
         (*work.offset({
-            let place = &raw mut open;
-            let old = *place;
-            *place += 1;
+            let old = open;
+            open += 1;
             old
         } as isize)) = Span { a: best, b: s.b };
     }
@@ -472,9 +408,8 @@ unsafe fn simplify_loop(q: *mut V, n: i32, tolerance: f64) -> i32 {
         while i < n {
             if (*keep.offset(i as isize)) != 0 {
                 (*q.offset({
-                    let place = &raw mut count0;
-                    let old = *place;
-                    *place += 1;
+                    let old = count0;
+                    count0 += 1;
                     old
                 } as isize)) = *q.offset(i as isize);
             }
@@ -576,11 +511,10 @@ unsafe fn outlines(m: *mut SunMap) -> *mut Json {
                                 let mut k: i32 = 0;
                                 'cycle6: while k < 4 {
                                     if (((*edges.offset(pos as isize) as i32)
-                                        & (1 << (*(&raw mut order as *mut i32)
-                                            .offset(k as isize))))
+                                        & (1 << order[k as usize]))
                                         != 0)
                                     {
-                                        dir = *(&raw mut order as *mut i32).offset(k as isize);
+                                        dir = order[k as usize];
                                         break 'cycle6;
                                     }
                                     k += 1;
@@ -598,9 +532,8 @@ unsafe fn outlines(m: *mut SunMap) -> *mut Json {
                                         as *mut V);
                                 }
                                 (*q.offset({
-                                    let place = &raw mut count0;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = count0;
+                                    count0 += 1;
                                     old
                                 } as isize)) = add(
                                     (*m).origin,
@@ -608,7 +541,7 @@ unsafe fn outlines(m: *mut SunMap) -> *mut Json {
                                 );
                             }
                             prev = dir;
-                            pos += *(&raw mut offsets as *mut i32).offset(dir as isize);
+                            pos += offsets[dir as usize];
                         }
                         if !(pos != i) {
                             break;
@@ -674,7 +607,7 @@ pub unsafe extern "C" fn shadow_loops(p: *mut Json, angle: *mut Json) -> *mut Js
         solar_at(s, angle),
         num(s, c"northAngle".as_ptr().cast_mut()),
     );
-    let mut map: SunMap = zeroed::<SunMap>();
+    let mut map: SunMap = SunMap::default();
     if !sun_map(p, null_mut::<Json>(), direction, true, &raw mut map) {
         return node(ARRAY);
     }

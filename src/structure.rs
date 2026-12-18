@@ -1,21 +1,16 @@
 use crate::*;
-static mut beam_depths: [f64; 5] = unsafe { [3.5f64, 5.5f64, 7.25f64, 9.25f64, 11.25f64] };
+static BEAM_DEPTHS: [f64; 5] = [3.5f64, 5.5f64, 7.25f64, 9.25f64, 11.25f64];
 #[no_mangle]
 pub unsafe extern "C" fn beam_size(o: *mut Json) -> i32 {
-    if fabs(num(o, c"width".as_ptr().cast_mut()) - num(o, c"plies".as_ptr().cast_mut()) * 1.5f64)
-        > 0.059999f64
-        || num(o, c"plies".as_ptr().cast_mut()) < 1.0f64
-    {
+    let o = PlanRef::from_raw(o);
+
+    if fabs(o.num(c"width") - o.num(c"plies") * 1.5f64) > 0.059999f64 || o.num(c"plies") < 1.0f64 {
         return 0;
     }
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32)) {
-            if (fabs(
-                num(o, c"depth".as_ptr().cast_mut())
-                    - (*(&raw mut beam_depths as *mut f64).offset(i as isize)),
-            ) < 0.06f64)
-            {
+            if (fabs(o.num(c"depth") - BEAM_DEPTHS[i as usize]) < 0.06f64) {
                 return 4 + 2 * i;
             }
             i += 1;
@@ -45,9 +40,8 @@ pub unsafe extern "C" fn beam_label(o: *mut Json, custom: bool, name: *mut i8) {
             .is_null()
         {
             (*name.offset({
-                let place = &raw mut len;
-                *place -= 1;
-                *place
+                len -= 1;
+                len
             } as isize)) = 0 as i8;
         }
     } else if n != 0 {
@@ -77,10 +71,8 @@ pub unsafe extern "C" fn beam_label(o: *mut Json, custom: bool, name: *mut i8) {
             INCHES,
             8,
         );
-        (*(&raw mut w as *mut i8)
-            .offset(strcspn(&raw mut w as *mut i8, c"\"".as_ptr().cast_mut()) as isize)) = 0 as i8;
-        (*(&raw mut h as *mut i8)
-            .offset(strcspn(&raw mut h as *mut i8, c"\"".as_ptr().cast_mut()) as isize)) = 0 as i8;
+        w[strcspn(&raw mut w as *mut i8, c"\"".as_ptr().cast_mut()) as usize] = 0 as i8;
+        h[strcspn(&raw mut h as *mut i8, c"\"".as_ptr().cast_mut()) as usize] = 0 as i8;
         snprintf(
             name,
             256usize,
@@ -289,7 +281,7 @@ pub unsafe extern "C" fn normalize_structure(p: *mut Json, loading: bool) {
         while i < count(levels) {
             {
                 let level: *mut Json = at(levels, i);
-                let mut f: Faces = zeroed::<Faces>();
+                let mut f: Faces = Faces::default();
                 let mut have: bool = false;
                 {
                     let mut j: i32 = 0;
@@ -463,8 +455,8 @@ pub unsafe extern "C" fn rotate_placement(backwards: bool) -> bool {
         2.0f64 * 3.141592653589793f64,
     );
     if app.variant == STRUCT_COLUMN || app.variant == STRUCT_SOFFIT {
-        (*(&raw mut app.structure_angles as *mut f64)
-            .offset(((app.variant == STRUCT_SOFFIT) as i32) as isize)) = app.placement_angle;
+        app.structure_angles[((app.variant == STRUCT_SOFFIT) as i32) as usize] =
+            app.placement_angle;
     }
     redraw();
     return true;
@@ -472,7 +464,7 @@ pub unsafe extern "C" fn rotate_placement(backwards: bool) -> bool {
 
 unsafe fn structure_tool(cmd: i32) -> bool {
     let k: i32 = (cmd == STRUCT_SOFFIT) as i32;
-    let mut item: *mut Json = *(&raw mut app.structure_items as *mut *mut Json).offset(k as isize);
+    let mut item: *mut Json = app.structure_items[k as usize];
     if item.is_null() {
         item = get(
             get(app.lib.data, c"items".as_ptr().cast_mut()),
@@ -488,7 +480,7 @@ unsafe fn structure_tool(cmd: i32) -> bool {
     }
     app.item = item;
     start_variant(PLACE, cmd, null_mut::<Json>());
-    app.placement_angle = *(&raw mut app.structure_angles as *mut f64).offset(k as isize);
+    app.placement_angle = app.structure_angles[k as usize];
     return true;
 }
 
@@ -500,7 +492,7 @@ pub unsafe extern "C" fn beam_settings(o: *mut Json, a: V, b: V) {
             width: 4.5f64,
             depth: 9.25f64,
             plies: 3,
-            ..zeroed()
+            ..Default::default()
         };
     }
     setpt(o, c"a".as_ptr().cast_mut(), a);
@@ -534,11 +526,7 @@ pub unsafe extern "C" fn beam_stock(t: *mut Json, stock: *mut i8) {
                 c"width".as_ptr().cast_mut(),
                 num(t, c"plies".as_ptr().cast_mut()) * 1.5f64,
             );
-            setnum(
-                t,
-                c"depth".as_ptr().cast_mut(),
-                *(&raw mut beam_depths as *mut f64).offset(idx as isize),
-            );
+            setnum(t, c"depth".as_ptr().cast_mut(), BEAM_DEPTHS[idx as usize]);
         }
     } else {
         if beam_size(t) != 0 && num(t, c"plies".as_ptr().cast_mut()) == 1.0f64 {
@@ -552,7 +540,7 @@ pub unsafe extern "C" fn beam_stock(t: *mut Json, stock: *mut i8) {
 pub unsafe extern "C" fn structure_command(cmd: i32) -> bool {
     if cmd == NEW_BEAM_OPTIONS || cmd == RESET_BEAM_OPTIONS {
         if cmd == RESET_BEAM_OPTIONS {
-            app.beam_preset = zeroed::<BeamPreset>();
+            app.beam_preset = BeamPreset::default();
         } else {
             let o: *mut Json = node(OBJECT);
             beam_settings(o, app.mouse, app.mouse);
@@ -578,6 +566,18 @@ struct StructureEdit {
     pub name: [i8; 256],
     pub ceiling: [i8; 64],
 }
+impl Default for StructureEdit {
+    fn default() -> Self {
+        Self {
+            initial: null_mut(),
+            previous: null_mut(),
+            bottom: [0; 64],
+            name: [0; 256],
+            ceiling: [0; 64],
+        }
+    }
+}
+
 unsafe fn set_stock_name(o: *mut Json) {
     let size: i32 = beam_size(o);
     let mut shape: [i8; 24] = [0; 24];
@@ -678,13 +678,7 @@ unsafe extern "C" fn beam_edited(h: *mut c_void, changes: *mut Json, context: *m
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            sync_inspector_field(
-                h,
-                (*e).initial,
-                changes,
-                t,
-                *(&raw mut keys as *mut *mut i8).offset(i as isize),
-            );
+            sync_inspector_field(h, (*e).initial, changes, t, keys[i as usize]);
             i += 1;
         }
     }
@@ -751,7 +745,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
     let mut e: StructureEdit = StructureEdit {
         initial: t,
         previous: copy(t),
-        ..zeroed()
+        ..Default::default()
     };
     let mut fields: [Setting; 16] = [
         Setting {
@@ -765,7 +759,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             options: c"solid=Solid or custom size|2x4=2x4|2x6=2x6|2x8=2x8|2x10=2x10|2x12=2x12"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Beam"),
@@ -775,7 +769,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             initial: 3.0f64,
             min: 1.0f64,
             max: 8.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Beam"),
@@ -785,7 +779,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             initial: 4.5f64,
             min: 0.5f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Beam"),
@@ -795,7 +789,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             initial: 9.25f64,
             min: 0.5f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Beam"),
@@ -803,7 +797,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             label: wide_ptr!("Top at ceiling"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Beam"),
@@ -813,7 +807,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             initial: 96.0f64,
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Beam"),
@@ -826,7 +820,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             options: c"wood=Exposed wood|drywall=Drywall wrap"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Beam"),
@@ -837,7 +831,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.bottom as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Beam"),
@@ -848,7 +842,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.name as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Finish and label"),
@@ -866,14 +860,14 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             path: c"reset".as_ptr().cast_mut(),
             label: wide_ptr!("Restore standard finish"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Finish and label"),
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Label (blank for automatic)"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
@@ -883,7 +877,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
@@ -893,7 +887,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
@@ -903,7 +897,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             initial: 120.0f64,
             min: 1.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
@@ -913,7 +907,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -931,7 +925,7 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
         }),
         context: &raw mut e as *mut c_void,
         on_edit: beam_edited as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if (ok as i32) != 0 && (visiting_specs() as i32) != 0 {
@@ -987,12 +981,8 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                if !get(t, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
-                    put(
-                        o,
-                        *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                        copy(get(t, *(&raw mut keys as *mut *mut i8).offset(i as isize))),
-                    );
+                if !get(t, keys[i as usize]).is_null() {
+                    put(o, keys[i as usize], copy(get(t, keys[i as usize])));
                 }
                 i += 1;
             }
@@ -1029,12 +1019,9 @@ unsafe fn beam_dialog(o: *mut Json, preset: bool) {
     release_finish_choices(materials);
 }
 
-unsafe fn manually_sized(old: *mut Json, now: *mut Json) -> bool {
-    return fabs(num(old, c"height".as_ptr().cast_mut()) - num(now, c"height".as_ptr().cast_mut()))
-        > 0.01f64
-        || fabs(
-            num(old, c"elevation".as_ptr().cast_mut()) - num(now, c"elevation".as_ptr().cast_mut()),
-        ) > 0.01f64;
+fn manually_sized(old: PlanRef<'_>, now: PlanRef<'_>) -> bool {
+    return fabs(old.num(c"height") - now.num(c"height")) > 0.01f64
+        || fabs(old.num(c"elevation") - now.num(c"elevation")) > 0.01f64;
 }
 
 unsafe extern "C" fn structure_edited(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
@@ -1054,7 +1041,7 @@ unsafe extern "C" fn structure_edited(h: *mut c_void, changes: *mut Json, contex
     refresh_inspector_field(h, c"_ceiling".as_ptr().cast_mut());
     if flag(t, c"fit".as_ptr().cast_mut()) {
         if (flag((*e).previous, c"fit".as_ptr().cast_mut()) as i32) != 0
-            && (manually_sized((*e).previous, t) as i32) != 0
+            && (manually_sized(PlanRef::from_raw((*e).previous), PlanRef::from_raw(t)) as i32) != 0
         {
             setbool(t, c"fit".as_ptr().cast_mut(), false);
         } else {
@@ -1068,13 +1055,7 @@ unsafe extern "C" fn structure_edited(h: *mut c_void, changes: *mut Json, contex
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                sync_inspector_field(
-                    h,
-                    (*e).initial,
-                    changes,
-                    t,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                );
+                sync_inspector_field(h, (*e).initial, changes, t, keys[i as usize]);
                 i += 1;
             }
         }
@@ -1105,7 +1086,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
     let mut e: StructureEdit = StructureEdit {
         initial: t,
         previous: copy(t),
-        ..zeroed()
+        ..Default::default()
     };
     let mut f: [Setting; 10] = [
         Setting {
@@ -1116,7 +1097,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.1f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size"),
@@ -1126,7 +1107,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.1f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size"),
@@ -1136,7 +1117,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.1f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size"),
@@ -1146,7 +1127,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size"),
@@ -1157,7 +1138,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
                 wide_ptr!("Place under ceiling")
             },
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size"),
@@ -1167,7 +1148,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size"),
@@ -1177,7 +1158,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size"),
@@ -1187,7 +1168,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size"),
@@ -1198,14 +1179,14 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.ceiling as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Label"),
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Label"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1219,13 +1200,13 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
         count: ((size_of::<[Setting; 10]>() / size_of::<Setting>()) as i32),
         context: &raw mut e as *mut c_void,
         on_edit: structure_edited as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let mut fit: bool = flag(t, c"fit".as_ptr().cast_mut());
         if (visiting_specs() as i32) != 0
             && (flag(e.previous, c"fit".as_ptr().cast_mut()) as i32) != 0
-            && (manually_sized(e.previous, t) as i32) != 0
+            && (manually_sized(PlanRef::from_raw(e.previous), PlanRef::from_raw(t)) as i32) != 0
         {
             fit = false;
         }

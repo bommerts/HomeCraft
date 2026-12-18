@@ -1,21 +1,16 @@
 use crate::*;
-static mut root_ids: [*mut i8; 2] =
-    unsafe { [c"core".as_ptr().cast_mut(), c"user".as_ptr().cast_mut()] };
-static mut root_names: [*mut i8; 2] = unsafe {
-    [
-        c"Core Catalogs".as_ptr().cast_mut(),
-        c"User Catalog".as_ptr().cast_mut(),
-    ]
-};
-static mut source_prefix: [*mut i8; 5] = unsafe {
-    [
-        c"obj".as_ptr().cast_mut(),
-        c"open".as_ptr().cast_mut(),
-        c"mat".as_ptr().cast_mut(),
-        c"mat".as_ptr().cast_mut(),
-        c"mat".as_ptr().cast_mut(),
-    ]
-};
+const ROOT_IDS: [*mut i8; 2] = [c"core".as_ptr().cast_mut(), c"user".as_ptr().cast_mut()];
+static mut root_names: [*mut i8; 2] = [
+    c"Core Catalogs".as_ptr().cast_mut(),
+    c"User Catalog".as_ptr().cast_mut(),
+];
+const SOURCE_PREFIX: [*mut i8; 5] = [
+    c"obj".as_ptr().cast_mut(),
+    c"open".as_ptr().cast_mut(),
+    c"mat".as_ptr().cast_mut(),
+    c"mat".as_ptr().cast_mut(),
+    c"mat".as_ptr().cast_mut(),
+];
 unsafe fn asset_name(item: *mut Json, source: i32) -> *mut i8 {
     return text(
         item,
@@ -27,29 +22,17 @@ unsafe fn asset_name(item: *mut Json, source: i32) -> *mut i8 {
     );
 }
 
-unsafe fn asset_kind(item: *mut Json, source: i32) -> *mut i8 {
+fn asset_kind(item: PlanRef<'_>, source: i32) -> *mut i8 {
     if source == LIB_OBJECT {
         return c"object".as_ptr().cast_mut();
     }
     if source >= LIB_MATERIAL {
         return c"material".as_ptr().cast_mut();
     }
-    return if (is(
-        item,
-        c"kind".as_ptr().cast_mut(),
-        c"door".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
+    return if (item.is(c"kind", c"door") as i32) != 0 {
         c"door".as_ptr().cast_mut()
     } else {
-        (if (is(
-            item,
-            c"kind".as_ptr().cast_mut(),
-            c"window".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
+        (if (item.is(c"kind", c"window") as i32) != 0 {
             c"window".as_ptr().cast_mut()
         } else {
             c"doorway opening".as_ptr().cast_mut()
@@ -68,9 +51,8 @@ unsafe fn clean_category(mut raw: *mut i8, out: *mut i8) {
             }
             if n != 0 && (*out.offset((n - 1usize) as isize) as i32) != 47 {
                 (*out.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = 47 as i8;
             }
@@ -78,9 +60,8 @@ unsafe fn clean_category(mut raw: *mut i8, out: *mut i8) {
             || (n != 0 && (*out.offset((n - 1usize) as isize) as i32) != 47)
         {
             (*out.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = *raw;
         }
@@ -137,11 +118,7 @@ pub unsafe extern "C" fn library_path(item: *mut Json, mut source: i32, path: *m
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                if strcmp(
-                    &raw mut head as *mut i8,
-                    *(&raw mut architectural as *mut *mut i8).offset(i as isize),
-                ) == 0
-                {
+                if strcmp(&raw mut head as *mut i8, architectural[i as usize]) == 0 {
                     part = c"Architectural".as_ptr().cast_mut();
                 }
                 i += 1;
@@ -150,11 +127,7 @@ pub unsafe extern "C" fn library_path(item: *mut Json, mut source: i32, path: *m
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                if strcmp(
-                    &raw mut head as *mut i8,
-                    *(&raw mut interior as *mut *mut i8).offset(i as isize),
-                ) == 0
-                {
+                if strcmp(&raw mut head as *mut i8, interior[i as usize]) == 0 {
                     part = c"Interiors".as_ptr().cast_mut();
                 }
                 i += 1;
@@ -232,7 +205,7 @@ pub unsafe extern "C" fn library_path(item: *mut Json, mut source: i32, path: *m
         path,
         1024usize,
         c"%s/%s%s%s".as_ptr().cast_mut(),
-        *(&raw mut root_ids as *mut *mut i8).offset(((source >= LIB_CUSTOM) as i32) as isize),
+        ROOT_IDS[((source >= LIB_CUSTOM) as i32) as usize],
         part,
         if (*rest as i32) != 0 && (*rest as i32) != 47 {
             c"/".as_ptr().cast_mut()
@@ -272,18 +245,16 @@ unsafe fn clean_path_term(term: *mut u16) {
                         n -= 1;
                     }
                     (*term.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = 47u16;
                 } else if iswctype(*term.offset(i as isize), 8u16) == 0
                     || (n != 0 && (*term.offset((n - 1usize) as isize) as i32) != (47u16 as i32))
                 {
                     (*term.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = *term.offset(i as isize);
                 }
@@ -319,8 +290,7 @@ pub unsafe extern "C" fn library_match(
         &raw mut data as *mut i8,
         size_of::<[i8; 4096]>(),
         c"%s%s".as_ptr().cast_mut(),
-        *(&raw mut root_names as *mut *mut i8)
-            .offset(((strncmp(path, c"user".as_ptr().cast_mut(), 4usize) == 0) as i32) as isize),
+        root_names[((strncmp(path, c"user".as_ptr().cast_mut(), 4usize) == 0) as i32) as usize],
         if !sub.is_null() {
             sub
         } else {
@@ -354,7 +324,7 @@ pub unsafe extern "C" fn library_match(
         } else {
             path
         },
-        asset_kind(item, source),
+        asset_kind(PlanRef::from_raw(item), source),
         id(item),
         &raw mut code as *mut i8,
         text(item, c"collection".as_ptr().cast_mut()),
@@ -386,9 +356,9 @@ pub unsafe extern "C" fn library_match(
     );
     {
         let mut i: i32 = 0;
-        while (*(&raw mut hay as *mut u16).offset(i as isize)) != 0 {
-            if (*(&raw mut hay as *mut u16).offset(i as isize) as i32) == (47u16 as i32) {
-                (*(&raw mut hay as *mut u16).offset(i as isize)) = 32u16;
+        while hay[i as usize] != 0 {
+            if (hay[i as usize] as i32) == (47u16 as i32) {
+                hay[i as usize] = 32u16;
             }
             i += 1;
         }
@@ -431,12 +401,11 @@ pub unsafe extern "C" fn library_match(
             if (n >= ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) - 1) {
                 return false;
             }
-            (*(&raw mut term as *mut u16).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            term[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = *{
+            } as usize] = *{
                 let place = &raw mut query;
                 let old = *place;
                 *place = (*place).add(1);
@@ -446,7 +415,7 @@ pub unsafe extern "C" fn library_match(
         if (phrase as i32) != 0 && (*query as i32) == (34u16 as i32) {
             query = query.add(1);
         }
-        (*(&raw mut term as *mut u16).offset(n as isize)) = 0u16;
+        term[n as usize] = 0u16;
         if folder_term {
             clean_path_term(&raw mut term as *mut u16);
         }
@@ -1010,15 +979,15 @@ struct Browser {
     pub previous: tagPOINT,
 }
 static mut browsers: [Browser; 12] = unsafe { [zeroed::<Browser>(); 12] };
-unsafe fn asset_panel(p: i32) -> bool {
+fn asset_panel(p: i32) -> bool {
     return p == P_BROWSER || p == P_MATERIALS || p == P_LIBRARY || p == P_OPENINGS;
 }
 
-unsafe fn doc_panel(p: i32) -> bool {
+fn doc_panel(p: i32) -> bool {
     return p == P_PROJECT || p == P_WALK || p == P_CAMERAS;
 }
 
-unsafe fn has_preview(p: i32) -> bool {
+fn has_preview(p: i32) -> bool {
     return (asset_panel(p) as i32) != 0 || (doc_panel(p) as i32) != 0 || p == P_PROPERTIES;
 }
 
@@ -1072,9 +1041,8 @@ unsafe fn recent_finish(mut index: i32) -> *mut Json {
             {
                 let m: *mut Json = catalog_material(plan(), str(at(recent, i)));
                 if !m.is_null() && m != current && {
-                    let place = &raw mut index;
-                    let old = *place;
-                    *place -= 1;
+                    let old = index;
+                    index -= 1;
                     old
                 } == 0
                 {
@@ -1110,7 +1078,7 @@ unsafe fn clear_swatches(m: *mut FinishStrip) {
 }
 
 unsafe fn swatch_bitmap(m: *mut Json, size: i32) -> *mut c_void {
-    let mut map: MaterialMap = zeroed::<MaterialMap>();
+    let mut map: MaterialMap = MaterialMap::default();
     let p: *mut Json = if find_id(
         get(app.catalog, c"customMaterials".as_ptr().cast_mut()),
         id(m),
@@ -1130,9 +1098,9 @@ unsafe fn swatch_bitmap(m: *mut Json, size: i32) -> *mut c_void {
             biPlanes: 1u16,
             biBitCount: 32u16,
             biCompression: 0u32,
-            ..zeroed()
+            ..Default::default()
         },
-        ..zeroed()
+        ..Default::default()
     };
     let mut pixels: *mut c_void = null_mut::<c_void>();
     let bitmap: *mut c_void = CreateDIBSection(
@@ -1188,7 +1156,7 @@ unsafe fn swatch_index(f: *mut FinishStrip, m: *mut Json) -> i32 {
     {
         let mut i: i32 = 0;
         while i < n {
-            if (*(&raw mut (*f).hashes as *mut u64).offset(i as isize)) == stamp {
+            if (*f).hashes[i as usize] == stamp {
                 return i;
             }
             i += 1;
@@ -1201,9 +1169,8 @@ unsafe fn swatch_index(f: *mut FinishStrip, m: *mut Json) -> i32 {
             index = ImageList_Add((*f).icons, bitmap, null_mut::<c_void>());
         } else {
             let i: i32 = ({
-                let place = &raw mut (*f).next;
-                let old = *place;
-                *place += 1;
+                let old = (*f).next;
+                (*f).next += 1;
                 old
             } % (SWATCHES as u32)) as i32;
             if ImageList_Replace((*f).icons, i, bitmap, null_mut::<c_void>()) != 0 {
@@ -1211,7 +1178,7 @@ unsafe fn swatch_index(f: *mut FinishStrip, m: *mut Json) -> i32 {
             }
         }
         if index >= 0 {
-            (*(&raw mut (*f).hashes as *mut u64).offset(index as isize)) = stamp;
+            (*f).hashes[index as usize] = stamp;
         }
         DeleteObject(bitmap);
     }
@@ -1277,15 +1244,13 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
             wide_ptr!("Previous")
         },
     );
-    static mut scopes: [*mut i8; 5] = unsafe {
-        [
-            c"component".as_ptr().cast_mut(),
-            c"object".as_ptr().cast_mut(),
-            c"room".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-            c"plan".as_ptr().cast_mut(),
-        ]
-    };
+    const SCOPES: [*mut i8; 5] = [
+        c"component".as_ptr().cast_mut(),
+        c"object".as_ptr().cast_mut(),
+        c"room".as_ptr().cast_mut(),
+        c"floor".as_ptr().cast_mut(),
+        c"plan".as_ptr().cast_mut(),
+    ];
     let edit: bool = app.tool == PAINT_TOOL && app.variant == PAINT_EDIT;
     let scope: *mut i8 = text(
         prefs,
@@ -1299,7 +1264,7 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(scope, *(&raw mut scopes as *mut *mut i8).offset(i as isize)) == 0 {
+            if strcmp(scope, SCOPES[i as usize]) == 0 {
                 current = i;
             }
             i += 1;
@@ -1352,15 +1317,8 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
                     ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
                     text(item, c"name".as_ptr().cast_mut()),
                 );
-                SetWindowTextW(
-                    *(&raw mut (*f).recent as *mut *mut c_void).offset(i as isize),
-                    &raw mut name as *mut u16,
-                );
-                InvalidateRect(
-                    *(&raw mut (*f).recent as *mut *mut c_void).offset(i as isize),
-                    null_mut::<tagRECT>(),
-                    1,
-                );
+                SetWindowTextW((*f).recent[i as usize], &raw mut name as *mut u16);
+                InvalidateRect((*f).recent[i as usize], null_mut::<tagRECT>(), 1);
                 (*f).count += 1;
             }
             i += 1;
@@ -1378,7 +1336,7 @@ unsafe fn row_of(b: *mut Browser, h: *mut c_void) -> *mut Json {
     let mut tv: tagTVITEMW = tagTVITEMW {
         mask: 4u32,
         hItem: h,
-        ..zeroed()
+        ..Default::default()
     };
     return (if (SendMessageW((*b).tree, (4352 + 62) as u32, 0u64, &raw mut tv as i64) as i32) != 0 {
         at((*b).rows, (tv.lParam as i32) - 1)
@@ -1400,7 +1358,7 @@ unsafe fn current_row(b: *mut Browser) -> *mut Json {
         let mut item: tagLVITEMW = tagLVITEMW {
             mask: 4u32,
             iItem: index,
-            ..zeroed()
+            ..Default::default()
         };
         if index >= 0
             && (SendMessageW(list, (4096 + 75) as u32, 0u64, &raw mut item as i64) as i32) != 0
@@ -1465,10 +1423,7 @@ unsafe fn new_row(
     };
     t.hInsertAfter = (-65534i32 as u64) as *mut c_void;
     t.anon.item.mask = (1 | 4) as u32;
-    if !(*b).strip.is_null()
-        || ((*b).catalog.is_null()
-            && !(*(&raw mut (*b).pictures.images as *mut *mut c_void).offset(0isize)).is_null())
-    {
+    if !(*b).strip.is_null() || ((*b).catalog.is_null() && !(*b).pictures.images[0].is_null()) {
         t.anon.item.mask |= (2 | 32) as u32;
         t.anon.item.iImage = {
             let value = if type_ == NODE_ASSET {
@@ -1623,7 +1578,7 @@ unsafe fn asset_folder(b: *mut Browser, path: *mut i8) -> *mut Json {
                     path as *mut c_void,
                     i,
                 );
-                (*(&raw mut part as *mut i8).offset(i as isize)) = 0 as i8;
+                part[i as usize] = 0 as i8;
                 if ((*b).index == P_LIBRARY || (*b).index == P_OPENINGS)
                     && (offset == 0 || (offset == 5usize && (*path.offset(i as isize) as i32) != 0))
                 {
@@ -1636,10 +1591,8 @@ unsafe fn asset_folder(b: *mut Browser, path: *mut i8) -> *mut Json {
                 let name: *mut i8 = if offset != 0 {
                     (&raw mut part as *mut i8).offset(offset as isize)
                 } else {
-                    (*(&raw mut root_names as *mut *mut i8).offset(
-                        ((strcmp(&raw mut part as *mut i8, c"user".as_ptr().cast_mut()) == 0)
-                            as i32) as isize,
-                    ))
+                    root_names[((strcmp(&raw mut part as *mut i8, c"user".as_ptr().cast_mut()) == 0)
+                        as i32) as usize]
                 };
                 let doors: bool = (*b).index == P_OPENINGS
                     && (strcmp(name, c"Doors".as_ptr().cast_mut()) == 0
@@ -1689,7 +1642,7 @@ unsafe fn folder_order(key: *mut i8) -> i32 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(*(&raw mut order as *mut *mut i8).offset(i as isize), key) == 0 {
+            if strcmp(order[i as usize], key) == 0 {
                 return i;
             }
             i += 1;
@@ -1815,11 +1768,8 @@ unsafe fn catalog_rows(b: *mut Browser) {
                                     &raw mut (*b).filter_path as *mut i8,
                                     n,
                                 ) != 0
-                                    || ((*(&raw mut path as *mut i8).offset(n as isize) as i32)
-                                        != 0
-                                        && ((*(&raw mut path as *mut i8).offset(n as isize)
-                                            as i32)
-                                            != 47
+                                    || ((path[n as usize] as i32) != 0
+                                        && ((path[n as usize] as i32) != 47
                                             || (!(*b).deep
                                                 && (*(&raw mut (*b).query as *mut u16)) == 0)))
                                 {
@@ -1833,7 +1783,7 @@ unsafe fn catalog_rows(b: *mut Browser) {
                                 &raw mut key as *mut i8,
                                 size_of::<[i8; 1024]>(),
                                 c"%s:%s".as_ptr().cast_mut(),
-                                *(&raw mut source_prefix as *mut *mut i8).offset(source as isize),
+                                SOURCE_PREFIX[source as usize],
                                 id(item),
                             );
                             let starred: bool = member(fav, &raw mut key as *mut i8);
@@ -1960,7 +1910,7 @@ unsafe fn project_row(
 unsafe fn mark_open(b: *mut Browser, r: *mut Json, open: bool) {
     if !r.is_null() && (open as i32) != 0 {
         {
-            let mut _ms_TVi: tagTVITEMW = zeroed::<tagTVITEMW>();
+            let mut _ms_TVi: tagTVITEMW = tagTVITEMW::default();
             _ms_TVi.mask = 8u32;
             _ms_TVi.hItem = handle_of(b, r);
             _ms_TVi.stateMask = 16u32;
@@ -3069,7 +3019,7 @@ unsafe fn floor_property_rows(b: *mut Browser) {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Floor name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -3089,7 +3039,7 @@ unsafe fn floor_property_rows(b: *mut Browser) {
                 1
             }) as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -3099,7 +3049,7 @@ unsafe fn floor_property_rows(b: *mut Browser) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     (*b).fields = node(OBJECT);
@@ -3114,16 +3064,12 @@ unsafe fn floor_property_rows(b: *mut Browser) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32)) {
             {
-                let m: *mut Json = put(
-                    (*b).fields,
-                    (*(&raw mut f as *mut Setting).offset(i as isize)).path,
-                    node(OBJECT),
-                );
+                let m: *mut Json = put((*b).fields, f[i as usize].path, node(OBJECT));
                 let mut label: [i8; 128] = [0; 128];
                 WideCharToMultiByte(
                     65001u32,
                     0u32,
-                    (*(&raw mut f as *mut Setting).offset(i as isize)).label,
+                    f[i as usize].label,
                     -1i32,
                     &raw mut label as *mut i8,
                     (size_of::<[i8; 128]>() as i32),
@@ -3132,28 +3078,13 @@ unsafe fn floor_property_rows(b: *mut Browser) {
                 );
                 setstr(m, c"page".as_ptr().cast_mut(), c"Floor".as_ptr().cast_mut());
                 setstr(m, c"label".as_ptr().cast_mut(), &raw mut label as *mut i8);
-                setnum(
-                    m,
-                    c"type".as_ptr().cast_mut(),
-                    (*(&raw mut f as *mut Setting).offset(i as isize)).type_ as f64,
-                );
-                setnum(
-                    m,
-                    c"min".as_ptr().cast_mut(),
-                    (*(&raw mut f as *mut Setting).offset(i as isize)).min,
-                );
-                setnum(
-                    m,
-                    c"max".as_ptr().cast_mut(),
-                    (*(&raw mut f as *mut Setting).offset(i as isize)).max,
-                );
+                setnum(m, c"type".as_ptr().cast_mut(), f[i as usize].type_ as f64);
+                setnum(m, c"min".as_ptr().cast_mut(), f[i as usize].min);
+                setnum(m, c"max".as_ptr().cast_mut(), f[i as usize].max);
                 put(
                     m,
                     c"value".as_ptr().cast_mut(),
-                    copy(get(
-                        level,
-                        (*(&raw mut f as *mut Setting).offset(i as isize)).path,
-                    )),
+                    copy(get(level, f[i as usize].path)),
                 );
             }
             i += 1;
@@ -3798,12 +3729,8 @@ unsafe fn apply_tool_choice(key: *mut i8, value: *mut i8) -> bool {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[i32; 8]>() / size_of::<i32>()) as i32)) {
-                if strcmp(
-                    mep_tool_kind(*(&raw mut commands as *mut i32).offset(i as isize)),
-                    value,
-                ) == 0
-                {
-                    cmd = *(&raw mut commands as *mut i32).offset(i as isize);
+                if strcmp(mep_tool_kind(commands[i as usize]), value) == 0 {
+                    cmd = commands[i as usize];
                 }
                 i += 1;
             }
@@ -3904,7 +3831,7 @@ unsafe fn property_apply(b: *mut Browser) {
             type_: property_units(kind),
             min: num(m, c"min".as_ptr().cast_mut()),
             max: num(m, c"max".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         };
         if (WideCharToMultiByte(
             65001u32,
@@ -4353,7 +4280,7 @@ unsafe fn next_placement(b: *mut Browser) {
     property_field_rows(b);
 }
 
-unsafe fn terrain_tool_setting(cmd: i32) -> *mut i8 {
+fn terrain_tool_setting(cmd: i32) -> *mut i8 {
     'cases1: {
         match cmd {
             SITE_HILL => {
@@ -4396,7 +4323,7 @@ unsafe fn tool_defaults(buffer: *mut i8) -> *mut i8 {
             c"cameras.backClipped".as_ptr().cast_mut(),
             c"cameras.wallElevation".as_ptr().cast_mut(),
         ];
-        return *(&raw mut keys as *mut *mut i8).offset((v0 - CAM_PLACE) as isize);
+        return keys[(v0 - CAM_PLACE) as usize];
     }
     if app.tool == WALK_PATH {
         return c"cameras.walkPath".as_ptr().cast_mut();
@@ -4535,7 +4462,7 @@ unsafe fn device_field(key: *mut i8) -> bool {
 
 unsafe fn tool_property_rows(b: *mut Browser) {
     (*b).placement = placement_command();
-    (*(&raw mut (*b).defaults_key as *mut i8).offset(0isize)) = 0 as i8;
+    (*b).defaults_key[0] = 0 as i8;
     if (*b).placement != 0 {
         next_placement(b);
         return;
@@ -4703,7 +4630,7 @@ unsafe fn property_rows(b: *mut Browser) {
     drop((*b).fields);
     (*b).fields = null_mut::<Json>();
     (*b).placement = 0;
-    (*(&raw mut (*b).defaults_key as *mut i8).offset(0isize)) = 0 as i8;
+    (*b).defaults_key[0] = 0 as i8;
     let o: *mut Json = app.sel;
     if app.edit_mode == LAYER_PAINT {
         (*b).fields = node(OBJECT);
@@ -4928,20 +4855,14 @@ unsafe fn property_rows(b: *mut Browser) {
     {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(o, *(&raw mut keys as *mut *mut i8).offset(j as isize)).is_null()
-                && (*get(o, *(&raw mut keys as *mut *mut i8).offset(j as isize))).kind == NUMBER
-            {
+            if !get(o, keys[j as usize]).is_null() && (*get(o, keys[j as usize])).kind == NUMBER {
                 let mut value: [i8; 64] = [0; 64];
-                plan_length(
-                    &raw mut value as *mut i8,
-                    num(o, *(&raw mut keys as *mut *mut i8).offset(j as isize)),
-                    plan(),
-                );
+                plan_length(&raw mut value as *mut i8, num(o, keys[j as usize]), plan());
                 info_row(
                     b,
                     g,
-                    *(&raw mut keys as *mut *mut i8).offset(j as isize),
-                    *(&raw mut labels as *mut *mut i8).offset(j as isize),
+                    keys[j as usize],
+                    labels[j as usize],
                     &raw mut value as *mut i8,
                 );
             }
@@ -5081,9 +5002,8 @@ unsafe fn category_rows(b: *mut Browser, report: *mut Json) {
                     while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
                         setnum(
                             group,
-                            *(&raw mut money as *mut *mut i8).offset(k as isize),
-                            num(group, *(&raw mut money as *mut *mut i8).offset(k as isize))
-                                + num(row, *(&raw mut money as *mut *mut i8).offset(k as isize)),
+                            money[k as usize],
+                            num(group, money[k as usize]) + num(row, money[k as usize]),
                         );
                         k += 1;
                     }
@@ -5389,8 +5309,8 @@ unsafe fn draw_cost(b: *mut Browser, draw: *mut tagNMTVCUSTOMDRAW) -> i64 {
         return 16i64;
     }
     if (*d).dwDrawStage == ((65536 | 2) as u32) {
-        let mut line: tagRECT = zeroed::<tagRECT>();
-        let mut client: tagRECT = zeroed::<tagRECT>();
+        let mut line: tagRECT = tagRECT::default();
+        let mut client: tagRECT = tagRECT::default();
         GetClientRect((*b).tree, &raw mut client);
         if {
             (*(&raw mut line as *mut *mut c_void)) = (*d).dwItemSpec as *mut c_void;
@@ -5559,7 +5479,7 @@ unsafe fn palette_init(b: *mut Browser) {
         mask: (4 | 2) as u32,
         cx: 195,
         pszText: wide_ptr!("Tool"),
-        ..zeroed()
+        ..Default::default()
     };
     (SendMessageW(
         (*b).child_list,
@@ -5572,7 +5492,7 @@ unsafe fn palette_init(b: *mut Browser) {
 unsafe fn palette_width(b: *mut Browser) {
     let list: *mut c_void = (*b).child_list;
     if !palette_grid() {
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         GetClientRect(list, &raw mut r);
         (SendMessageW(
             list,
@@ -5697,7 +5617,7 @@ unsafe fn palette_update(b: *mut Browser) {
                                 (&raw mut label as *mut u16)
                             },
                             iImage: img,
-                            ..zeroed()
+                            ..Default::default()
                         };
                         (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32);
                     }
@@ -5748,7 +5668,7 @@ unsafe fn palette_update(b: *mut Browser) {
                 }
                 let state: u32 = (if cmd != 0 { 0 } else { 4 }) as u32;
                 if (SendMessageW(list, (4096 + 44) as u32, i as u64, 4i64) as u32) != state {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = 4u32;
                     _macro_lvi.state = state;
                     SendMessageW(
@@ -5775,7 +5695,7 @@ unsafe fn palette_update(b: *mut Browser) {
         ) as i32);
         if old != selected0 {
             {
-                let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                 _macro_lvi.stateMask = (2 | 1) as u32;
                 _macro_lvi.state = 0u32;
                 SendMessageW(
@@ -5787,7 +5707,7 @@ unsafe fn palette_update(b: *mut Browser) {
             }
             if selected0 >= 0 {
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = (2 | 1) as u32;
                     _macro_lvi.state = (2 | 1) as u32;
                     SendMessageW(
@@ -6272,7 +6192,7 @@ unsafe fn route_button(b: *mut Browser, cmd: i32) {
                 show_frame(b, (*(*r).keys.offset(i as isize)).arrival);
                 if cmd == B_EDIT_KEY && !item_locked(walk) {
                     let draft: *mut Json = copy(walk);
-                    let mut edit: Route = zeroed::<Route>();
+                    let mut edit: Route = Route::default();
                     if (path_curve(draft, &raw mut edit) as i32) != 0
                         && (walk_frame_editor(app.main, draft, &raw mut edit, i) as i32) != 0
                         && find_id(get(plan(), c"walkPaths".as_ptr().cast_mut()), id(draft)) == walk
@@ -6383,7 +6303,7 @@ unsafe fn catalog_save_view(b: *mut Browser) {
     {
         let mut i: i32 = 0;
         while i < 3 {
-            push_number(sizes, *(&raw mut (*c).size as *mut f64).offset(i as isize));
+            push_number(sizes, (*c).size[i as usize]);
             i += 1;
         }
     }
@@ -6465,7 +6385,7 @@ unsafe fn catalog_go(b: *mut Browser, delta: i32) {
     (*b).favorites = flag(state, c"favorites".as_ptr().cast_mut());
     drop((*c).terms_list);
     (*c).terms_list = copy(get(state, c"terms".as_ptr().cast_mut()));
-    (*(&raw mut (*b).selected as *mut i8).offset(0isize)) = 0 as i8;
+    (*b).selected[0] = 0 as i8;
     catalog_save_view(b);
     catalog_results(b);
 }
@@ -6546,7 +6466,7 @@ unsafe fn catalog_collect(b: *mut Browser) {
                                 &raw mut key as *mut i8,
                                 size_of::<[i8; 1024]>(),
                                 c"%s:%s".as_ptr().cast_mut(),
-                                *(&raw mut source_prefix as *mut *mut i8).offset(source as isize),
+                                SOURCE_PREFIX[source as usize],
                                 id(o),
                             ) >= (size_of::<[i8; 1024]>() as i32))
                             {
@@ -6648,7 +6568,7 @@ unsafe fn catalog_collect(b: *mut Browser) {
                     mask: 1u32,
                     hItem: *(*b).handles.offset(i as isize),
                     pszText: &raw mut line as *mut u16,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 (SendMessageW((*b).tree, (4352 + 63) as u32, 0u64, &raw mut item as i64) as i32);
             }
@@ -6658,7 +6578,7 @@ unsafe fn catalog_collect(b: *mut Browser) {
     if (*(&raw mut (*b).filter_path as *mut i8) as i32) != 0
         && find_id((*b).rows, &raw mut (*b).filter_path as *mut i8).is_null()
     {
-        (*(&raw mut (*b).filter_path as *mut i8).offset(0isize)) = 0 as i8;
+        (*b).filter_path[0] = 0 as i8;
         (*c).forced = false;
     }
     if count((*c).history) == 0 {
@@ -6666,23 +6586,17 @@ unsafe fn catalog_collect(b: *mut Browser) {
     }
 }
 
-unsafe fn asset_type_text(o: *mut Json, source: i32) -> *mut i8 {
+fn asset_type_text(o: PlanRef<'_>, source: i32) -> *mut i8 {
     return if source == LIB_OBJECT {
         c"Library Object".as_ptr().cast_mut()
     } else {
         (if source >= LIB_MATERIAL {
             c"Material".as_ptr().cast_mut()
         } else {
-            (if (is(o, c"kind".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0 {
+            (if (o.is(c"kind", c"door") as i32) != 0 {
                 c"Door".as_ptr().cast_mut()
             } else {
-                (if (is(
-                    o,
-                    c"kind".as_ptr().cast_mut(),
-                    c"window".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
+                (if (o.is(c"kind", c"window") as i32) != 0 {
                     c"Window".as_ptr().cast_mut()
                 } else {
                     c"Doorway".as_ptr().cast_mut()
@@ -6862,7 +6776,7 @@ unsafe fn catalog_result_details(out: *mut i8, r: *mut Json, item: *mut Json, so
         } else {
             c"".as_ptr().cast_mut()
         }),
-        asset_type_text(item, source),
+        asset_type_text(PlanRef::from_raw(item), source),
         ((&raw mut size) as *mut i8),
         (if (((*((&raw mut info) as *mut i8)) as i32) != 0) {
             c"    ".as_ptr().cast_mut()
@@ -6890,7 +6804,7 @@ unsafe fn catalog_width(b: *mut Browser) {
     if (*c).tiles {
         return;
     }
-    let mut box_: tagRECT = zeroed::<tagRECT>();
+    let mut box_: tagRECT = tagRECT::default();
     GetClientRect((*c).list, &raw mut box_);
     let each: i32 = if box_.right > ui_px(345) {
         ui_px(145)
@@ -7066,7 +6980,7 @@ unsafe fn catalog_results(b: *mut Browser) {
     }
     let folder: *mut Json = find_id((*b).rows, &raw mut (*b).filter_path as *mut i8);
     if folder.is_null() {
-        (*(&raw mut (*b).filter_path as *mut i8).offset(0isize)) = 0 as i8;
+        (*b).filter_path[0] = 0 as i8;
     }
     let node0: *mut c_void = handle_of(b, folder);
     (SendMessageW((*b).tree, (4352 + 11) as u32, 9u64, node0 as i64) as i32);
@@ -7159,7 +7073,7 @@ unsafe fn catalog_results(b: *mut Browser) {
                     pszText: &raw mut name as *mut u16,
                     iImage: -1i32,
                     lParam: (i + 1) as i64,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let index: i32 =
                     SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut entry as i64) as i32;
@@ -7176,7 +7090,7 @@ unsafe fn catalog_results(b: *mut Browser) {
                         &raw mut size as *mut i8,
                     );
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 1;
                         _macro_lvi.pszText = &raw mut label as *mut u16;
                         SendMessageW(
@@ -7201,7 +7115,7 @@ unsafe fn catalog_results(b: *mut Browser) {
     catalog_buttons(b, n);
     if chosen >= 0 {
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = (2 | 1) as u32;
             _macro_lvi.state = (2 | 1) as u32;
             SendMessageW(
@@ -7219,7 +7133,7 @@ unsafe fn catalog_results(b: *mut Browser) {
                 as i32) as u32) as i64),
         ) as i32);
     } else {
-        (*(&raw mut (*b).selected as *mut i8).offset(0isize)) = 0 as i8;
+        (*b).selected[0] = 0 as i8;
     }
     (*b).filling = false;
     SendMessageW(list, 11u32, 1u64, 0i64);
@@ -7245,9 +7159,9 @@ unsafe fn catalog_picture(
             biPlanes: 1u16,
             biBitCount: 32u16,
             biCompression: 0u32,
-            ..zeroed()
+            ..Default::default()
         },
-        ..zeroed()
+        ..Default::default()
     };
     let mut bits: *mut c_void = null_mut::<c_void>();
     let bmp: *mut c_void = CreateDIBSection(
@@ -7289,7 +7203,7 @@ unsafe fn catalog_picture(
         };
         SetStretchBltMode(dc, 4);
         SetBrushOrgEx(dc, 0, 0, null_mut::<tagPOINT>());
-        let mut image: tagBITMAP = zeroed::<tagBITMAP>();
+        let mut image: tagBITMAP = tagBITMAP::default();
         let drawn: bool = (!previous.is_null()
             && GetObjectW(
                 large,
@@ -7322,7 +7236,7 @@ unsafe fn catalog_picture(
             return null_mut::<c_void>();
         }
     } else {
-        let mut preview: SpecPreview = zeroed::<SpecPreview>();
+        let mut preview: SpecPreview = SpecPreview::default();
         if asset_model(&raw mut preview, item, source, source == LIB_STYLE, false) {
             preview_paint(&raw mut preview, dc, r);
         }
@@ -7345,7 +7259,7 @@ unsafe fn catalog_row(c: *mut CatalogPane, index: i32) -> *mut Json {
     let mut lvi: tagLVITEMW = tagLVITEMW {
         mask: 4u32,
         iItem: index,
-        ..zeroed()
+        ..Default::default()
     };
     if (index < 0
         || (SendMessageW((*c).list, (4096 + 75) as u32, 0u64, &raw mut lvi as i64) as i32) == 0)
@@ -7363,9 +7277,8 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
         at((*b).rows, index)
     };
     if row.is_null()
-        || (*(&raw mut (*c).images as *mut *mut c_void).offset(0isize)).is_null()
-        || (!(*b).catalog.is_null()
-            && (*(&raw mut (*c).images as *mut *mut c_void).offset(1isize)).is_null())
+        || (*c).images[0].is_null()
+        || (!(*b).catalog.is_null() && (*c).images[1].is_null())
         || ((*b).catalog.is_null() && num(row, c"type".as_ptr().cast_mut()) != (NODE_ASSET as f64))
     {
         return -2i32;
@@ -7378,7 +7291,7 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
     {
         let mut i: i32 = 0;
         while i < CATALOG_ICONS {
-            if (*(&raw mut (*c).hashes as *mut u64).offset(i as isize)) == stamp {
+            if (*c).hashes[i as usize] == stamp {
                 return i;
             }
             i += 1;
@@ -7388,19 +7301,18 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
         {
             let mut i: i32 = 0;
             while i < (*c).pending {
-                if (*(&raw mut (*c).queue as *mut i32).offset(i as isize)) == index {
+                if (*c).queue[i as usize] == index {
                     return -2i32;
                 }
                 i += 1;
             }
         }
         if (*c).pending < CATALOG_ICONS {
-            (*(&raw mut (*c).queue as *mut i32).offset({
-                let place = &raw mut (*c).pending;
-                let old = *place;
-                *place += 1;
+            (*c).queue[{
+                let old = (*c).pending;
+                (*c).pending += 1;
                 old
-            } as isize)) = index;
+            } as usize] = index;
             if (*c).pending == 1 {
                 SetTimer((*b).host, 3u64, 10u32, null_mut::<c_void>());
             }
@@ -7427,29 +7339,18 @@ unsafe fn catalog_image(b: *mut Browser, index: i32, render: bool) -> i32 {
         null_mut::<c_void>()
     };
     let mut slot: i32 = ({
-        let place = &raw mut (*c).next;
-        let old = *place;
-        *place += 1;
+        let old = (*c).next;
+        (*c).next += 1;
         old
     } % (CATALOG_ICONS as u32)) as i32;
-    (*(&raw mut (*c).hashes as *mut u64).offset(slot as isize)) = 0u64;
+    (*c).hashes[slot as usize] = 0u64;
     if (!big.is_null()
-        && ImageList_Replace(
-            *(&raw mut (*c).images as *mut *mut c_void).offset(0isize),
-            slot,
-            big,
-            null_mut::<c_void>(),
-        ) != 0
+        && ImageList_Replace((*c).images[0], slot, big, null_mut::<c_void>()) != 0
         && ((*b).catalog.is_null()
             || (!small.is_null()
-                && ImageList_Replace(
-                    *(&raw mut (*c).images as *mut *mut c_void).offset(1isize),
-                    slot,
-                    small,
-                    null_mut::<c_void>(),
-                ) != 0)))
+                && ImageList_Replace((*c).images[1], slot, small, null_mut::<c_void>()) != 0)))
     {
-        (*(&raw mut (*c).hashes as *mut u64).offset(slot as isize)) = stamp;
+        (*c).hashes[slot as usize] = stamp;
     } else {
         slot = -2i32;
     }
@@ -7472,22 +7373,21 @@ unsafe fn catalog_load_visible(b: *mut Browser) {
     } else {
         (*b).tree
     };
-    let mut client: tagRECT = zeroed::<tagRECT>();
+    let mut client: tagRECT = tagRECT::default();
     GetClientRect(control, &raw mut client);
     'cycle1: while (*c).pending > 0 {
-        let index: i32 = *(&raw mut (*c).queue as *mut i32).offset(0isize);
+        let index: i32 = (*c).queue[0];
         memmove(
             (&raw mut (*c).queue as *mut i32) as *mut c_void,
             (&raw mut (*c).queue as *mut i32).offset(1isize) as *mut c_void,
             (({
-                let place = &raw mut (*c).pending;
-                *place -= 1;
-                *place
+                (*c).pending -= 1;
+                (*c).pending
             } as usize)
                 * size_of::<i32>()),
         );
-        let mut item: tagRECT = zeroed::<tagRECT>();
-        let mut clip: tagRECT = zeroed::<tagRECT>();
+        let mut item: tagRECT = tagRECT::default();
+        let mut clip: tagRECT = tagRECT::default();
         if !(*b).visible {
             {
                 continue 'cycle1;
@@ -8344,7 +8244,7 @@ unsafe fn draw_browser_preview(b: *mut Browser, dc: *mut c_void, mut r: tagRECT)
                 SHOW_TEXTURE => {
                     let map: *mut MaterialMap = &raw mut (*b).map;
                     if !(*map).pixels.is_null() {
-                        let mut info: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+                        let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
                         info.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
                         info.bmiHeader.biWidth = (*map).width;
                         info.bmiHeader.biHeight = -(*map).height;
@@ -8677,14 +8577,14 @@ unsafe fn project_action(b: *mut Browser, r: *mut Json, cmd: i32) {
                 path: c"name".as_ptr().cast_mut(),
                 label: wide_ptr!("View name"),
                 type_: LABEL,
-                ..zeroed()
+                ..Default::default()
             }];
             let mut ui: Inspector = Inspector {
                 title: wide_ptr!("Rename View"),
                 target: draft,
                 fields: &raw mut f as *mut Setting,
                 count: ((size_of::<[Setting; 1]>() / size_of::<Setting>()) as i32),
-                ..zeroed()
+                ..Default::default()
             };
             if (inspect_settings(&raw mut ui) as i32) != 0
                 && (*text(draft, c"name".as_ptr().cast_mut()) as i32) != 0
@@ -9451,12 +9351,7 @@ unsafe fn init_strip(b: *mut Browser) {
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
-            SendMessageW(
-                (*f).scope,
-                323u32,
-                0u64,
-                *(&raw mut scopes as *mut *mut u16).offset(k as isize) as i64,
-            );
+            SendMessageW((*f).scope, 323u32, 0u64, scopes[k as usize] as i64);
             k += 1;
         }
     }
@@ -9484,7 +9379,7 @@ unsafe fn init_strip(b: *mut Browser) {
     {
         let mut i: i32 = 0;
         while i < RECENT_SWATCHES {
-            (*(&raw mut (*f).recent as *mut *mut c_void).offset(i as isize)) = part(
+            (*f).recent[i as usize] = part(
                 b,
                 wide_ptr!("BUTTON"),
                 wide_ptr!(""),
@@ -9554,14 +9449,7 @@ unsafe fn size_strip(f: *mut FinishStrip, w: i32, top: *mut i32, bottom: *mut i3
     {
         let mut i: i32 = 0;
         while i < RECENT_SWATCHES {
-            place_control(
-                *(&raw mut (*f).recent as *mut *mut c_void).offset(i as isize),
-                4 + 30 * i,
-                y,
-                29,
-                29,
-                i < n,
-            );
+            place_control((*f).recent[i as usize], 4 + 30 * i, y, 29, 29, i < n);
             i += 1;
         }
     }
@@ -9762,19 +9650,17 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     }
     let space: i32 = fmax(1.0f64, (bottom - top) as f64) as i32;
     let mut enabled: [bool; 3] = [(*c).folders, (*c).results, (*b).show_preview];
-    let mut n: i32 = (*(&raw mut enabled as *mut bool).offset(0isize) as i32)
-        + (*(&raw mut enabled as *mut bool).offset(1isize) as i32)
-        + (*(&raw mut enabled as *mut bool).offset(2isize) as i32);
-    if (space < n * 72 && (*(&raw mut enabled as *mut bool).offset(2isize) as i32) != 0 && n > 1) {
-        (*(&raw mut enabled as *mut bool).offset(2isize)) = false;
+    let mut n: i32 = (enabled[0] as i32) + (enabled[1] as i32) + (enabled[2] as i32);
+    if (space < n * 72 && (enabled[2] as i32) != 0 && n > 1) {
+        enabled[2] = false;
         n -= 1;
     }
-    if (space < n * 65 && (*(&raw mut enabled as *mut bool).offset(0isize) as i32) != 0 && n > 1) {
-        (*(&raw mut enabled as *mut bool).offset(0isize)) = false;
+    if (space < n * 65 && (enabled[0] as i32) != 0 && n > 1) {
+        enabled[0] = false;
         n -= 1;
     }
     if n == 0 {
-        (*(&raw mut enabled as *mut bool).offset(1isize)) = true;
+        enabled[1] = true;
         n = 1;
     }
     let gap: i32 = 5;
@@ -9783,8 +9669,8 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     {
         let mut i: i32 = 0;
         while i < 3 {
-            if *(&raw mut enabled as *mut bool).offset(i as isize) {
-                total += *(&raw mut (*c).size as *mut f64).offset(i as isize);
+            if enabled[i as usize] {
+                total += (*c).size[i as usize];
             }
             i += 1;
         }
@@ -9797,8 +9683,8 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
         let mut i: i32 = 0;
         'cycle2: while i < 3 {
             {
-                if !(*(&raw mut enabled as *mut bool).offset(i as isize)) {
-                    (*(&raw mut (*c).sizes as *mut i32).offset(i as isize)) = 0;
+                if !enabled[i as usize] {
+                    (*c).sizes[i as usize] = 0;
                     {
                         i += 1;
                         continue 'cycle2;
@@ -9806,13 +9692,11 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
                 }
                 if parts != n {
                     place_control(
-                        *(&raw mut (*c).split as *mut *mut c_void).offset({
-                            let place = &raw mut splits;
-                            let old = *place;
-                            *place += 1;
+                        (*c).split[{
+                            let old = splits;
+                            splits += 1;
                             old
-                        }
-                            as isize),
+                        } as usize],
                         4,
                         top,
                         w,
@@ -9821,24 +9705,20 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
                     );
                     top += gap;
                 }
-                (*(&raw mut offset as *mut i32).offset(i as isize)) = top;
+                offset[i as usize] = top;
                 let size: i32 = if parts == 1 {
                     remaining
                 } else {
                     (clamp(
-                        round(
-                            ((remaining as f64)
-                                * (*(&raw mut (*c).size as *mut f64).offset(i as isize)))
-                                / total,
-                        ),
+                        round(((remaining as f64) * (*c).size[i as usize]) / total),
                         60.0f64,
                         (remaining - 60 * (parts - 1)) as f64,
                     ) as i32)
                 };
-                (*(&raw mut (*c).sizes as *mut i32).offset(i as isize)) = size;
+                (*c).sizes[i as usize] = size;
                 remaining -= size;
                 parts -= 1;
-                total -= *(&raw mut (*c).size as *mut f64).offset(i as isize);
+                total -= (*c).size[i as usize];
                 top += size;
             }
             i += 1;
@@ -9847,44 +9727,26 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     {
         let mut i: i32 = splits;
         while i < 2 {
-            ShowWindow(
-                *(&raw mut (*c).split as *mut *mut c_void).offset(i as isize),
-                0,
-            );
+            ShowWindow((*c).split[i as usize], 0);
             i += 1;
         }
     }
-    let mut title: i32 = if (*(&raw mut (*c).sizes as *mut i32).offset(0isize)) >= 92 {
-        22
-    } else {
-        0
-    };
-    place_control(
-        (*c).folders_title,
-        4,
-        *(&raw mut offset as *mut i32).offset(0isize),
-        w,
-        title,
-        title > 0,
-    );
+    let mut title: i32 = if (*c).sizes[0] >= 92 { 22 } else { 0 };
+    place_control((*c).folders_title, 4, offset[0], w, title, title > 0);
     place_control(
         (*b).tree,
         4,
-        (*(&raw mut offset as *mut i32).offset(0isize)) + title,
+        offset[0] + title,
         w,
-        (*(&raw mut (*c).sizes as *mut i32).offset(0isize)) - title,
-        *(&raw mut enabled as *mut bool).offset(0isize),
+        (*c).sizes[0] - title,
+        enabled[0],
     );
-    title = if (*(&raw mut (*c).sizes as *mut i32).offset(1isize)) >= 75 {
-        27
-    } else {
-        0
-    };
+    title = if (*c).sizes[1] >= 75 { 27 } else { 0 };
     let buttons: i32 = if w > 256 { 140 } else { 54 };
     place_control(
         (*c).results_title,
         4,
-        *(&raw mut offset as *mut i32).offset(1isize),
+        offset[1],
         w - buttons,
         title,
         title > 0,
@@ -9892,31 +9754,24 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     place_control(
         (*c).subfolders,
         w - 134,
-        *(&raw mut offset as *mut i32).offset(1isize),
+        offset[1],
         83,
         24,
         title > 0 && w > 256,
     );
-    place_control(
-        (*c).mode,
-        w - 48,
-        *(&raw mut offset as *mut i32).offset(1isize),
-        52,
-        24,
-        title > 0,
-    );
+    place_control((*c).mode, w - 48, offset[1], 52, 24, title > 0);
     place_control(
         (*c).list,
         4,
-        (*(&raw mut offset as *mut i32).offset(1isize)) + title,
+        offset[1] + title,
         w,
-        (*(&raw mut (*c).sizes as *mut i32).offset(1isize)) - title,
-        *(&raw mut enabled as *mut bool).offset(1isize),
+        (*c).sizes[1] - title,
+        enabled[1],
     );
-    if *(&raw mut enabled as *mut bool).offset(1isize) {
+    if enabled[1] {
         catalog_width(b);
     }
-    let preview: i32 = *(&raw mut (*c).sizes as *mut i32).offset(2isize);
+    let preview: i32 = (*c).sizes[2];
     let side: bool = w >= 335 && preview >= 85;
     let info: i32 = if ((*b).show_details as i32) != 0 && preview >= 100 {
         (clamp((preview as f64) * 0.39f64, 45.0f64, 72.0f64) as i32)
@@ -9925,41 +9780,27 @@ unsafe fn catalog_position(b: *mut Browser, w: i32, h: i32) {
     };
     if (side as i32) != 0 && ((*b).show_details as i32) != 0 {
         let image: i32 = fmin(preview as f64, (w as f64) * 0.48f64) as i32;
-        place_control(
-            (*b).preview,
-            4,
-            *(&raw mut offset as *mut i32).offset(2isize),
-            image,
-            preview,
-            true,
-        );
+        place_control((*b).preview, 4, offset[2], image, preview, true);
         place_control(
             (*b).info,
             8 + image,
-            *(&raw mut offset as *mut i32).offset(2isize),
+            offset[2],
             w - image - 4,
             preview,
             true,
         );
     } else {
-        place_control(
-            (*b).preview,
-            4,
-            *(&raw mut offset as *mut i32).offset(2isize),
-            w,
-            preview - info,
-            *(&raw mut enabled as *mut bool).offset(2isize),
-        );
+        place_control((*b).preview, 4, offset[2], w, preview - info, enabled[2]);
         place_control(
             (*b).info,
             4,
-            (((*(&raw mut offset as *mut i32).offset(2isize)) + preview) - info) + 1,
+            ((offset[2] + preview) - info) + 1,
             w,
             info - 1,
             info > 0,
         );
     }
-    (*b).preview_shown = *(&raw mut enabled as *mut bool).offset(2isize);
+    (*b).preview_shown = enabled[2];
 }
 
 unsafe extern "C" fn catalog_sash(
@@ -9978,13 +9819,12 @@ unsafe extern "C" fn catalog_sash(
         {
             let mut i: i32 = 0;
             while i < 3 {
-                if (*(&raw mut (*c).sizes as *mut i32).offset(i as isize)) > 0 {
-                    (*(&raw mut visible as *mut i32).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                if (*c).sizes[i as usize] > 0 {
+                    visible[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize)) = i;
+                    } as usize] = i;
                 }
                 i += 1;
             }
@@ -9992,12 +9832,10 @@ unsafe extern "C" fn catalog_sash(
         if sid + 1u64 >= (n as u64) {
             return 0i64;
         }
-        (*c).first = *(&raw mut visible as *mut i32).offset(sid as isize);
-        (*c).second = *(&raw mut visible as *mut i32).offset((sid + 1u64) as isize);
-        (*(&raw mut (*c).drag_size as *mut i32).offset(0isize)) =
-            *(&raw mut (*c).sizes as *mut i32).offset((*c).first as isize);
-        (*(&raw mut (*c).drag_size as *mut i32).offset(1isize)) =
-            *(&raw mut (*c).sizes as *mut i32).offset((*c).second as isize);
+        (*c).first = visible[sid as usize];
+        (*c).second = visible[(sid + 1u64) as usize];
+        (*c).drag_size[0] = (*c).sizes[(*c).first as usize];
+        (*c).drag_size[1] = (*c).sizes[(*c).second as usize];
         memcpy(
             (&raw mut (*c).start_size as *mut f64) as *mut c_void,
             (&raw mut (*c).size as *mut f64) as *mut c_void,
@@ -10020,19 +9858,15 @@ unsafe extern "C" fn catalog_sash(
         MapWindowPoints(h, (*b).host, &raw mut p, 1u32);
         let first: i32 = (*c).first;
         let second: i32 = (*c).second;
-        let span: f64 = ((*(&raw mut (*c).drag_size as *mut i32).offset(0isize))
-            + (*(&raw mut (*c).drag_size as *mut i32).offset(1isize)))
-            as f64;
+        let span: f64 = ((*c).drag_size[0] + (*c).drag_size[1]) as f64;
         let share: f64 = clamp(
-            ((*(&raw mut (*c).drag_size as *mut i32).offset(0isize))
-                + ui_units(p.y - (*c).drag_start)) as f64,
+            ((*c).drag_size[0] + ui_units(p.y - (*c).drag_start)) as f64,
             60.0f64,
             span - 60.0f64,
         ) / span;
-        let total: f64 = (*(&raw mut (*c).start_size as *mut f64).offset(first as isize))
-            + (*(&raw mut (*c).start_size as *mut f64).offset(second as isize));
-        (*(&raw mut (*c).size as *mut f64).offset(first as isize)) = share * total;
-        (*(&raw mut (*c).size as *mut f64).offset(second as isize)) = (1.0f64 - share) * total;
+        let total: f64 = (*c).start_size[first as usize] + (*c).start_size[second as usize];
+        (*c).size[first as usize] = share * total;
+        (*c).size[second as usize] = (1.0f64 - share) * total;
         size_browser(b);
         return 0i64;
     }
@@ -10101,23 +9935,21 @@ unsafe fn browser_scale(b: *mut Browser) {
                     } else {
                         CATALOG_TREE
                     };
-                    let old: *mut c_void =
-                        *(&raw mut (*c).images as *mut *mut c_void).offset(i as isize);
-                    (*(&raw mut (*c).images as *mut *mut c_void).offset(i as isize)) =
-                        thumbnail_list(thumbnail_px(size));
+                    let old: *mut c_void = (*c).images[i as usize];
+                    (*c).images[i as usize] = thumbnail_list(thumbnail_px(size));
                     if !(*b).catalog.is_null() {
                         (SendMessageW(
                             (*(*b).catalog).list,
                             (4096 + 3) as u32,
                             (if i != 0 { 1 } else { 0 }) as u64,
-                            *(&raw mut (*c).images as *mut *mut c_void).offset(i as isize) as i64,
+                            (*c).images[i as usize] as i64,
                         ) as *mut c_void);
                     } else {
                         (SendMessageW(
                             (*b).tree,
                             (4352 + 9) as u32,
                             0u64,
-                            *(&raw mut (*c).images as *mut *mut c_void).offset(i as isize) as i64,
+                            (*c).images[i as usize] as i64,
                         ) as *mut c_void);
                     }
                     if !old.is_null() {
@@ -10173,14 +10005,14 @@ unsafe fn catalog_init(b: *mut Browser) {
         while i < 3 {
             {
                 let v0: *mut Json = at(sizes, i);
-                (*(&raw mut (*c).size as *mut f64).offset(i as isize)) = (if !v0.is_null()
+                (*c).size[i as usize] = (if !v0.is_null()
                     && (*v0).kind == NUMBER
                     && (*v0).number > 0.05f64
                     && (*v0).number < 100.0f64
                 {
                     (*v0).number
                 } else {
-                    (*(&raw mut defaults as *mut f64).offset(i as isize))
+                    defaults[i as usize]
                 });
             }
             i += 1;
@@ -10221,13 +10053,13 @@ unsafe fn catalog_init(b: *mut Browser) {
                     } else {
                         wide_ptr!("Name")
                     },
-                    ..zeroed()
+                    ..Default::default()
                 };
                 (SendMessageW((*c).list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
-                (*(&raw mut (*c).split as *mut *mut c_void).offset(i as isize)) =
+                (*c).split[i as usize] =
                     part(b, wide_ptr!("STATIC"), wide_ptr!(""), 256u32, B_SPLIT0 + i);
                 SetWindowSubclass(
-                    *(&raw mut (*c).split as *mut *mut c_void).offset(i as isize),
+                    (*c).split[i as usize],
                     catalog_sash as *mut c_void,
                     i as u64,
                     b as u64,
@@ -10367,7 +10199,7 @@ unsafe fn size_browser(b: *mut Browser) {
     if (*b).tree.is_null() {
         return;
     }
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetClientRect((*b).host, &raw mut r);
     let w: i32 = fmax(1.0f64, (ui_units(r.right) - 8) as f64) as i32;
     let h: i32 = ui_units(r.bottom);
@@ -10390,10 +10222,7 @@ unsafe fn size_browser(b: *mut Browser) {
             {
                 let mut i: i32 = 0;
                 while (i < ((size_of::<[*mut c_void; 6]>() / size_of::<*mut c_void>()) as i32)) {
-                    ShowWindow(
-                        *(&raw mut controls as *mut *mut c_void).offset(i as isize),
-                        0,
-                    );
+                    ShowWindow(controls[i as usize], 0);
                     i += 1;
                 }
             }
@@ -10619,7 +10448,7 @@ unsafe fn catalog_pop(b: *mut Browser, index: i32) {
     if index >= 0 {
         remove_at((*c).terms_list, index);
     } else {
-        (*(&raw mut (*b).filter_path as *mut i8).offset(0isize)) = 0 as i8;
+        (*b).filter_path[0] = 0 as i8;
         (*c).forced = false;
     }
     catalog_navigate(b);
@@ -10658,7 +10487,7 @@ unsafe fn catalog_filters(b: *mut Browser) {
     }
     AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
     AppendMenuW(m, 0u32, 52u64, wide_ptr!("Clear All Filters"));
-    let mut rect: tagRECT = zeroed::<tagRECT>();
+    let mut rect: tagRECT = tagRECT::default();
     GetWindowRect((*c).terms, &raw mut rect);
     let cmd: i32 = native_popup(m, (256 | 2) as u32, rect.left, rect.bottom, app.main);
     DestroyMenu(m);
@@ -10676,7 +10505,7 @@ unsafe fn catalog_filters(b: *mut Browser) {
 
 unsafe fn catalog_widen(b: *mut Browser) {
     if (*(*b).catalog).forced {
-        (*(&raw mut (*b).filter_path as *mut i8).offset(0isize)) = 0 as i8;
+        (*b).filter_path[0] = 0 as i8;
         (*(*b).catalog).forced = false;
     }
 }
@@ -10696,9 +10525,8 @@ unsafe fn catalog_commit(b: *mut Browser) {
     let mut n: i32 = wcslen(begin) as i32;
     while n > 0 && iswctype(*begin.offset((n - 1) as isize), 8u16) != 0 {
         (*begin.offset({
-            let place = &raw mut n;
-            *place -= 1;
-            *place
+            n -= 1;
+            n
         } as isize)) = 0u16;
     }
     if n == 0 {
@@ -10765,7 +10593,7 @@ unsafe fn catalog_key(b: *mut Browser, m: *mut tagMSG, ctrl: bool, shift: bool) 
             ) as i32)
                 < 0)
             {
-                let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                 _macro_lvi.stateMask = (2 | 1) as u32;
                 _macro_lvi.state = (2 | 1) as u32;
                 SendMessageW(
@@ -10816,7 +10644,7 @@ unsafe fn catalog_popup(b: *mut Browser, mut p: tagPOINT) {
             (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
                 as i32) as u32) as i64),
         ) as i32);
-        let mut box_: tagRECT = zeroed::<tagRECT>();
+        let mut box_: tagRECT = tagRECT::default();
         p = (if (index >= 0
             && (SendMessageW(
                 list,
@@ -10842,12 +10670,15 @@ unsafe fn catalog_popup(b: *mut Browser, mut p: tagPOINT) {
         });
         ClientToScreen(list, &raw mut p);
     } else {
-        let mut hit: tagLVHITTESTINFO = tagLVHITTESTINFO { pt: p, ..zeroed() };
+        let mut hit: tagLVHITTESTINFO = tagLVHITTESTINFO {
+            pt: p,
+            ..Default::default()
+        };
         ScreenToClient(list, &raw mut hit.pt);
         let index: i32 = SendMessageW(list, (4096 + 18) as u32, 0u64, &raw mut hit as i64) as i32;
         if index >= 0 {
             {
-                let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                 _macro_lvi.stateMask = (2 | 1) as u32;
                 _macro_lvi.state = (2 | 1) as u32;
                 SendMessageW(
@@ -10859,7 +10690,7 @@ unsafe fn catalog_popup(b: *mut Browser, mut p: tagPOINT) {
             }
         } else {
             {
-                let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                 _macro_lvi.stateMask = 2u32;
                 _macro_lvi.state = 0u32;
                 SendMessageW(
@@ -10918,7 +10749,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
             return true;
         }
         if (wp as *mut c_void) == (*b).tree {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = 2u32;
             _macro_lvi.state = 0u32;
             SendMessageW(
@@ -11008,7 +10839,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
                     c"%s".as_ptr().cast_mut(),
                     id(folder),
                 );
-                (*(&raw mut (*b).selected as *mut i8).offset(0isize)) = 0 as i8;
+                (*b).selected[0] = 0 as i8;
                 catalog_navigate(b);
             }
             return true;
@@ -11053,7 +10884,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
         let lv: *mut tagNMLISTVIEW = lp as *mut tagNMLISTVIEW;
         if ((*lv).uChanged & 8u32) != 0 && (((*lv).uNewState ^ (*lv).uOldState) & 2u32) != 0 {
             if (SendMessageW((*c).list, (4096 + 50) as u32, 0u64, 0i64) as u32) == 0 {
-                (*(&raw mut (*b).selected as *mut i8).offset(0isize)) = 0 as i8;
+                (*b).selected[0] = 0 as i8;
             }
             preview_selection(b);
         }
@@ -11074,7 +10905,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
         });
         if i >= 0 {
             {
-                let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                 _macro_lvi.stateMask = (2 | 1) as u32;
                 _macro_lvi.state = (2 | 1) as u32;
                 SendMessageW(
@@ -11098,7 +10929,7 @@ unsafe fn catalog_message(b: *mut Browser, msg: u32, wp: u64, lp: i64, reply: *m
 
 unsafe fn tree_menu(b: *mut Browser, mut point0: tagPOINT) {
     if point0.x == (-1i32) && point0.y == (-1i32) {
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         let h: *mut c_void = (SendMessageW(
             (*b).tree,
             (4352 + 10) as u32,
@@ -11121,7 +10952,7 @@ unsafe fn tree_menu(b: *mut Browser, mut point0: tagPOINT) {
     } else {
         let mut hit: tagTVHITTESTINFO = tagTVHITTESTINFO {
             pt: point0,
-            ..zeroed()
+            ..Default::default()
         };
         ScreenToClient((*b).tree, &raw mut hit.pt);
         let item: *mut c_void =
@@ -11312,7 +11143,7 @@ unsafe extern "C" fn browser_proc(
                     return 0i64;
                 }
                 B_MORE => {
-                    let mut r: tagRECT = zeroed::<tagRECT>();
+                    let mut r: tagRECT = tagRECT::default();
                     GetWindowRect((*b).more, &raw mut r);
                     menu(
                         b,
@@ -11363,10 +11194,7 @@ unsafe extern "C" fn browser_proc(
             }
             return 0i64;
         }
-        if (!(*b).strip.is_null()
-            || ((*b).catalog.is_null()
-                && !(*(&raw mut (*b).pictures.images as *mut *mut c_void).offset(0isize))
-                    .is_null()))
+        if (!(*b).strip.is_null() || ((*b).catalog.is_null() && !(*b).pictures.images[0].is_null()))
             && (*n).code == (-452i32 as u32)
         {
             let item: *mut tagTVITEMW = &raw mut (*(lp as *mut tagTVDISPINFOW)).item;
@@ -11393,7 +11221,7 @@ unsafe extern "C" fn browser_proc(
             return 0i64;
         }
         if (*n).code == (-2i32 as u32) || (*n).code == (-3i32 as u32) {
-            let mut hit: tagTVHITTESTINFO = zeroed::<tagTVHITTESTINFO>();
+            let mut hit: tagTVHITTESTINFO = tagTVHITTESTINFO::default();
             GetCursorPos(&raw mut hit.pt);
             ScreenToClient((*b).tree, &raw mut hit.pt);
             let item: *mut c_void =
@@ -11446,12 +11274,7 @@ unsafe fn part(
 
 #[no_mangle]
 pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
-    if (index < 0
-        || index >= PANEL_COUNT
-        || !(*(&raw mut browsers as *mut Browser).offset(index as isize))
-            .host
-            .is_null())
-    {
+    if (index < 0 || index >= PANEL_COUNT || !browsers[index as usize].host.is_null()) {
         return;
     }
     let b: *mut Browser = (&raw mut browsers as *mut Browser).offset(index as isize);
@@ -11575,34 +11398,30 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
         );
     }
     if index == P_WALK {
-        static mut labels: [*mut u16; 10] = unsafe {
-            [
-                wide_ptr!("|<"),
-                wide_ptr!("<"),
-                wide_ptr!(">"),
-                wide_ptr!(">|"),
-                wide_ptr!("|▶"),
-                wide_ptr!("Play"),
-                wide_ptr!("Define..."),
-                wide_ptr!("Camera"),
-                wide_ptr!("Record..."),
-                wide_ptr!("Edit key..."),
-            ]
-        };
-        static mut hints: [*mut u16; 10] = unsafe {
-            [
-                wide_ptr!("Previous key frame"),
-                wide_ptr!("Previous frame"),
-                wide_ptr!("Next frame"),
-                wide_ptr!("Next key frame"),
-                wide_ptr!("Play from the beginning"),
-                wide_ptr!("Play or pause the preview"),
-                wide_ptr!("Walkthrough Path Specification"),
-                wide_ptr!("Create Camera View from this frame"),
-                wide_ptr!("Record a walkthrough along this path"),
-                wide_ptr!("Edit or clear this key frame"),
-            ]
-        };
+        const LABELS: [*mut u16; 10] = [
+            wide_ptr!("|<"),
+            wide_ptr!("<"),
+            wide_ptr!(">"),
+            wide_ptr!(">|"),
+            wide_ptr!("|▶"),
+            wide_ptr!("Play"),
+            wide_ptr!("Define..."),
+            wide_ptr!("Camera"),
+            wide_ptr!("Record..."),
+            wide_ptr!("Edit key..."),
+        ];
+        const HINTS: [*mut u16; 10] = [
+            wide_ptr!("Previous key frame"),
+            wide_ptr!("Previous frame"),
+            wide_ptr!("Next frame"),
+            wide_ptr!("Next key frame"),
+            wide_ptr!("Play from the beginning"),
+            wide_ptr!("Play or pause the preview"),
+            wide_ptr!("Walkthrough Path Specification"),
+            wide_ptr!("Create Camera View from this frame"),
+            wide_ptr!("Record a walkthrough along this path"),
+            wide_ptr!("Edit or clear this key frame"),
+        ];
         let tips: *mut c_void = CreateWindowExW(
             0u32,
             wide_ptr!("tooltips_class32"),
@@ -11624,16 +11443,11 @@ pub unsafe extern "C" fn browser_init(index: i32, parent: *mut c_void) {
                     let button: *mut c_void = part(
                         b,
                         wide_ptr!("BUTTON"),
-                        *(&raw mut labels as *mut *mut u16).offset(k as isize),
+                        LABELS[k as usize],
                         (0 | 65536) as u32,
                         B_PREV_KEY + k,
                     );
-                    control_tip(
-                        tips,
-                        (*b).host,
-                        button,
-                        *(&raw mut hints as *mut *mut u16).offset(k as isize),
-                    );
+                    control_tip(tips, (*b).host, button, HINTS[k as usize]);
                 }
                 k += 1;
             }
@@ -11776,8 +11590,7 @@ pub unsafe extern "C" fn browser_refresh(index: i32, model: bool) {
     if !(*b).visible || (*b).host.is_null() || ((*b).filling as i32) != 0 {
         return;
     }
-    let rev: u64 =
-        (*(&raw mut app.doc.history as *mut Snapshot).offset(app.doc.current as isize)).revision;
+    let rev: u64 = app.doc.history[app.doc.current as usize].revision;
     let view: i32 = view_active();
     let mut changed0: bool = (*b).revision != rev || (*b).level != app.level || (*b).view != view;
     if index == P_PROJECT || index == P_CAMERAS {
@@ -11969,7 +11782,7 @@ pub unsafe extern "C" fn browser_reveal(index: i32, key: *mut i8) {
         (*c).terms_list = node(ARRAY);
         (*c).forced = (*(&raw mut path as *mut i8) as i32) != 0;
         (*c).results = true;
-        (*(&raw mut (*b).selected as *mut i8).offset(0isize)) = 0 as i8;
+        (*b).selected[0] = 0 as i8;
         (*b).filling = false;
         if (*c).items.is_null() {
             populate(b);
@@ -12203,14 +12016,8 @@ pub unsafe extern "C" fn browser_dispose() {
                 {
                     let mut j: i32 = 0;
                     while j < 2 {
-                        if !(*(&raw mut (*b).pictures.images as *mut *mut c_void)
-                            .offset(j as isize))
-                        .is_null()
-                        {
-                            ImageList_Destroy(
-                                *(&raw mut (*b).pictures.images as *mut *mut c_void)
-                                    .offset(j as isize),
-                            );
+                        if !(*b).pictures.images[j as usize].is_null() {
+                            ImageList_Destroy((*b).pictures.images[j as usize]);
                         }
                         j += 1;
                     }

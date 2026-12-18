@@ -19,100 +19,95 @@ pub unsafe extern "C" fn copy_text(owner: *mut c_void, s: *mut i8) -> bool {
     return native_clipboard(owner, 13u32, mem);
 }
 
-static mut light_ui: InterfacePalette = unsafe {
-    InterfacePalette {
-        chrome: (((((((15790320 >> 16) & 255) as u8) as i32)
-            | ((((((15790320 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((15790320 & 255) as u8) as u32) << 16)),
-        raised: (((((((16777215 >> 16) & 255) as u8) as i32)
-            | ((((((16777215 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((16777215 & 255) as u8) as u32) << 16)),
-        border: (((((((13158600 >> 16) & 255) as u8) as i32)
-            | ((((((13158600 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((13158600 & 255) as u8) as u32) << 16)),
-        text: (((((((1710618 >> 16) & 255) as u8) as i32)
-            | ((((((1710618 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((1710618 & 255) as u8) as u32) << 16)),
-        muted: (((((((7039851 >> 16) & 255) as u8) as i32)
-            | ((((((7039851 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((7039851 & 255) as u8) as u32) << 16)),
-        hover: (((((((15069691 >> 16) & 255) as u8) as i32)
-            | ((((((15069691 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((15069691 & 255) as u8) as u32) << 16)),
-        pressed: (((((((13427959 >> 16) & 255) as u8) as i32)
-            | ((((((13427959 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((13427959 & 255) as u8) as u32) << 16)),
-        accent: (((((((681215 >> 16) & 255) as u8) as i32)
-            | ((((((681215 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((681215 & 255) as u8) as u32) << 16)),
-        active: (((((((16777215 >> 16) & 255) as u8) as i32)
-            | ((((((16777215 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((16777215 & 255) as u8) as u32) << 16)),
-        inactive: (((((((14803425 >> 16) & 255) as u8) as i32)
-            | ((((((14803425 >> 8) & 255) as u8) as u16) as i32) << 8))
-            as u32)
-            | ((((14803425 & 255) as u8) as u32) << 16)),
-        field: (((((((16777215 >> 16) & 255) as u8) as i32)
-            | ((((((16777215 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((16777215 & 255) as u8) as u32) << 16)),
-        menu: (((((((16382457 >> 16) & 255) as u8) as i32)
-            | ((((((16382457 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((16382457 & 255) as u8) as u32) << 16)),
-        dark: false,
-    }
+static mut light_ui: InterfacePalette = InterfacePalette {
+    chrome: (((((((15790320 >> 16) & 255) as u8) as i32)
+        | ((((((15790320 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((15790320 & 255) as u8) as u32) << 16)),
+    raised: (((((((16777215 >> 16) & 255) as u8) as i32)
+        | ((((((16777215 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((16777215 & 255) as u8) as u32) << 16)),
+    border: (((((((13158600 >> 16) & 255) as u8) as i32)
+        | ((((((13158600 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((13158600 & 255) as u8) as u32) << 16)),
+    text: (((((((1710618 >> 16) & 255) as u8) as i32)
+        | ((((((1710618 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((1710618 & 255) as u8) as u32) << 16)),
+    muted: (((((((7039851 >> 16) & 255) as u8) as i32)
+        | ((((((7039851 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((7039851 & 255) as u8) as u32) << 16)),
+    hover: (((((((15069691 >> 16) & 255) as u8) as i32)
+        | ((((((15069691 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((15069691 & 255) as u8) as u32) << 16)),
+    pressed: (((((((13427959 >> 16) & 255) as u8) as i32)
+        | ((((((13427959 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((13427959 & 255) as u8) as u32) << 16)),
+    accent: (((((((681215 >> 16) & 255) as u8) as i32)
+        | ((((((681215 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((681215 & 255) as u8) as u32) << 16)),
+    active: (((((((16777215 >> 16) & 255) as u8) as i32)
+        | ((((((16777215 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((16777215 & 255) as u8) as u32) << 16)),
+    inactive: (((((((14803425 >> 16) & 255) as u8) as i32)
+        | ((((((14803425 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((14803425 & 255) as u8) as u32) << 16)),
+    field: (((((((16777215 >> 16) & 255) as u8) as i32)
+        | ((((((16777215 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((16777215 & 255) as u8) as u32) << 16)),
+    menu: (((((((16382457 >> 16) & 255) as u8) as i32)
+        | ((((((16382457 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((16382457 & 255) as u8) as u32) << 16)),
+    dark: false,
 };
-static mut dark_ui: InterfacePalette = unsafe {
-    InterfacePalette {
-        chrome: (((((((2829099 >> 16) & 255) as u8) as i32)
-            | ((((((2829099 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((2829099 & 255) as u8) as u32) << 16)),
-        raised: (((((((3355443 >> 16) & 255) as u8) as i32)
-            | ((((((3355443 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((3355443 & 255) as u8) as u32) << 16)),
-        border: (((((((4144959 >> 16) & 255) as u8) as i32)
-            | ((((((4144959 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((4144959 & 255) as u8) as u32) << 16)),
-        text: (((((((15132390 >> 16) & 255) as u8) as i32)
-            | ((((((15132390 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((15132390 & 255) as u8) as u32) << 16)),
-        muted: (((((((10526880 >> 16) & 255) as u8) as i32)
-            | ((((((10526880 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((10526880 & 255) as u8) as u32) << 16)),
-        hover: (((((((3820122 >> 16) & 255) as u8) as i32)
-            | ((((((3820122 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((3820122 & 255) as u8) as u32) << 16)),
-        pressed: (((((((3100527 >> 16) & 255) as u8) as i32)
-            | ((((((3100527 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((3100527 & 255) as u8) as u32) << 16)),
-        accent: (((((((5020671 >> 16) & 255) as u8) as i32)
-            | ((((((5020671 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((5020671 & 255) as u8) as u32) << 16)),
-        active: (((((((1973790 >> 16) & 255) as u8) as i32)
-            | ((((((1973790 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((1973790 & 255) as u8) as u32) << 16)),
-        inactive: (((((((2829099 >> 16) & 255) as u8) as i32)
-            | ((((((2829099 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((2829099 & 255) as u8) as u32) << 16)),
-        field: (((((((2500134 >> 16) & 255) as u8) as i32)
-            | ((((((2500134 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((2500134 & 255) as u8) as u32) << 16)),
-        menu: (((((((2829099 >> 16) & 255) as u8) as i32)
-            | ((((((2829099 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
-            | ((((2829099 & 255) as u8) as u32) << 16)),
-        dark: true,
-    }
+static mut dark_ui: InterfacePalette = InterfacePalette {
+    chrome: (((((((2829099 >> 16) & 255) as u8) as i32)
+        | ((((((2829099 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((2829099 & 255) as u8) as u32) << 16)),
+    raised: (((((((3355443 >> 16) & 255) as u8) as i32)
+        | ((((((3355443 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((3355443 & 255) as u8) as u32) << 16)),
+    border: (((((((4144959 >> 16) & 255) as u8) as i32)
+        | ((((((4144959 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((4144959 & 255) as u8) as u32) << 16)),
+    text: (((((((15132390 >> 16) & 255) as u8) as i32)
+        | ((((((15132390 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((15132390 & 255) as u8) as u32) << 16)),
+    muted: (((((((10526880 >> 16) & 255) as u8) as i32)
+        | ((((((10526880 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((10526880 & 255) as u8) as u32) << 16)),
+    hover: (((((((3820122 >> 16) & 255) as u8) as i32)
+        | ((((((3820122 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((3820122 & 255) as u8) as u32) << 16)),
+    pressed: (((((((3100527 >> 16) & 255) as u8) as i32)
+        | ((((((3100527 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((3100527 & 255) as u8) as u32) << 16)),
+    accent: (((((((5020671 >> 16) & 255) as u8) as i32)
+        | ((((((5020671 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((5020671 & 255) as u8) as u32) << 16)),
+    active: (((((((1973790 >> 16) & 255) as u8) as i32)
+        | ((((((1973790 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((1973790 & 255) as u8) as u32) << 16)),
+    inactive: (((((((2829099 >> 16) & 255) as u8) as i32)
+        | ((((((2829099 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((2829099 & 255) as u8) as u32) << 16)),
+    field: (((((((2500134 >> 16) & 255) as u8) as i32)
+        | ((((((2500134 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((2500134 & 255) as u8) as u32) << 16)),
+    menu: (((((((2829099 >> 16) & 255) as u8) as i32)
+        | ((((((2829099 >> 8) & 255) as u8) as u16) as i32) << 8)) as u32)
+        | ((((2829099 & 255) as u8) as u32) << 16)),
+    dark: true,
 };
 #[no_mangle]
 pub static mut ui_palette: InterfacePalette = unsafe { zeroed::<InterfacePalette>() };
-static mut session: *mut Json = unsafe { null_mut::<Json>() };
-static mut high_contrast: bool = unsafe { false };
+static mut session: *mut Json = null_mut::<Json>();
+static mut high_contrast: bool = false;
 #[no_mangle]
 pub unsafe extern "C" fn dark_theme(mode: *mut i8, system_dark: bool) -> bool {
     return strcmp(mode, c"dark".as_ptr().cast_mut()) == 0
         || (!(strcmp(mode, c"light".as_ptr().cast_mut()) == 0) && (system_dark as i32) != 0);
 }
 
-unsafe fn linear_byte(value: u8) -> f64 {
+fn linear_byte(value: u8) -> f64 {
     let c: f64 = ((value as i32) as f64) / 255.0f64;
     return if c <= 0.03928f64 {
         (c / 12.92f64)
@@ -129,7 +124,7 @@ unsafe fn color_field(o: *mut Json, key: *mut i8, fallback: u32) -> u32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn blend_color(a: u32, b: u32, opacity: f64) -> u32 {
+pub extern "C" fn blend_color(a: u32, b: u32, opacity: f64) -> u32 {
     let u: f64 = clamp(opacity, 0.0f64, 1.0f64);
     return (((((round(
         (((((a as u64) & 255u64) as u8) as i32) as f64) * (1.0f64 - u)
@@ -148,7 +143,7 @@ pub unsafe extern "C" fn blend_color(a: u32, b: u32, opacity: f64) -> u32 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn grayscale(c: u32) -> u32 {
+pub extern "C" fn grayscale(c: u32) -> u32 {
     if c == 4294967295u32 {
         return c;
     }
@@ -343,7 +338,7 @@ unsafe extern "C" fn bar_background(
     id0;
     user;
     if msg == 20u32 && (ui_palette.dark as i32) != 0 {
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
         theme_fill(wp as *mut c_void, &raw mut r, ui_palette.chrome);
         return 1i64;
@@ -395,9 +390,8 @@ pub unsafe extern "C" fn wide_label(out: *mut u16, size: i32, s: *mut i8) {
     };
     if size > 1 {
         (*out.offset({
-            let place = &raw mut k;
-            let old = *place;
-            *place += 1;
+            let old = k;
+            k += 1;
             old
         } as isize)) = 8230u16;
     }
@@ -420,7 +414,7 @@ pub unsafe extern "C" fn control_tip(
         hwnd: parent,
         uId: h as u64,
         lpszText: label,
-        ..zeroed()
+        ..Default::default()
     };
     SendMessageW(tips, (1024 + 50) as u32, 0u64, &raw mut t as i64);
 }
@@ -539,7 +533,7 @@ unsafe extern "C" fn palette_proc(
         return GetStockObject(18) as i64;
     }
     if msg == 20u32 {
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
         theme_fill(wp as *mut c_void, &raw mut r, ui_palette.chrome);
         return 1i64;
@@ -584,7 +578,7 @@ unsafe extern "C" fn palette_proc(
                 mask: 1u32,
                 pszText: &raw mut title as *mut u16,
                 cchTextMax: ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                ..zeroed()
+                ..Default::default()
             };
             SendMessageW(
                 (*d).hwndItem,
@@ -660,7 +654,7 @@ pub unsafe extern "C" fn theme_update() {
     );
     let mut contrast: tagHIGHCONTRASTW = tagHIGHCONTRASTW {
         cbSize: (size_of::<tagHIGHCONTRASTW>() as u32),
-        ..zeroed()
+        ..Default::default()
     };
     high_contrast = (SystemParametersInfoW(
         66u32,
@@ -709,7 +703,7 @@ pub unsafe extern "C" fn sash_default(
         return 1i64;
     }
     if msg == 15u32 {
-        let mut ps: tagPAINTSTRUCT = zeroed::<tagPAINTSTRUCT>();
+        let mut ps: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
         let dc: *mut c_void = BeginPaint(h, &raw mut ps);
         theme_fill(dc, &raw mut ps.rcPaint, ui_palette.border);
         EndPaint(h, &raw mut ps);
@@ -840,7 +834,7 @@ unsafe fn dialog_position(h: *mut c_void, store: bool, chooser: bool) {
     if entry.is_null() {
         return;
     }
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetWindowRect(h, &raw mut r);
     if store {
         setnum(entry, c"x".as_ptr().cast_mut(), r.left as f64);
@@ -902,7 +896,7 @@ unsafe fn dialog_position(h: *mut c_void, store: bool, chooser: bool) {
     };
     let mut info: tagMONITORINFO = tagMONITORINFO {
         cbSize: (size_of::<tagMONITORINFO>() as u32),
-        ..zeroed()
+        ..Default::default()
     };
     if GetMonitorInfoW(MonitorFromRect(&raw mut saved, 0u32), &raw mut info) == 0 {
         return;
@@ -1007,7 +1001,7 @@ pub unsafe extern "C" fn fit_report_columns(
     weights: *mut i32,
     n: i32,
 ) {
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetClientRect(grid, &raw mut r);
     let width: i32 = r.right - GetSystemMetricsForDpi(2, window_dpi(grid) as u32) - 2;
     let mut total: i32 = 0;
@@ -1039,7 +1033,7 @@ pub unsafe extern "C" fn fit_report_columns(
                     mask: (4 | 2) as u32,
                     cx: right - last,
                     pszText: *titles.offset(i as isize),
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if i >= existing {
                     (SendMessageW(grid, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
@@ -1066,7 +1060,7 @@ pub unsafe extern "C" fn report_row(grid: *mut c_void, cells: *mut *mut u16, n: 
         mask: 1u32,
         iItem: SendMessageW(grid, (4096 + 4) as u32, 0u64, 0i64) as i32,
         pszText: *cells.offset(0isize),
-        ..zeroed()
+        ..Default::default()
     };
     let row: i32 = SendMessageW(grid, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
     if row >= 0 {
@@ -1074,7 +1068,7 @@ pub unsafe extern "C" fn report_row(grid: *mut c_void, cells: *mut *mut u16, n: 
             let mut i: i32 = 1;
             while i < n {
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = i;
                     _macro_lvi.pszText = *cells.offset(i as isize);
                     SendMessageW(
@@ -1107,9 +1101,9 @@ pub unsafe extern "C" fn report_editor(
         (((((((0u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
             as i32) as u32) as i64),
     ) as i32);
-    let mut bounds: tagRECT = zeroed::<tagRECT>();
-    let mut sub: tagRECT = zeroed::<tagRECT>();
-    let mut visible0: tagRECT = zeroed::<tagRECT>();
+    let mut bounds: tagRECT = tagRECT::default();
+    let mut sub: tagRECT = tagRECT::default();
+    let mut visible0: tagRECT = tagRECT::default();
     if (GetClientRect(list, &raw mut visible0) == 0
         || (SendMessageW(header, (4608 + 7) as u32, col as u64, &raw mut sub as i64) as i32) == 0
         || (SendMessageW(
@@ -1202,7 +1196,7 @@ pub unsafe extern "C" fn init_dialog_layout(
     anchors: *mut DialogAnchor,
     count0: i32,
 ) {
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetClientRect(h, &raw mut r);
     (*layout).size = tagSIZE {
         cx: r.right,
@@ -1267,7 +1261,7 @@ pub unsafe extern "C" fn size_dialog(
     if wp == 1u64 {
         return false;
     }
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetClientRect(h, &raw mut r);
     let dx: i32 = r.right - width;
     let dy: i32 = r.bottom - height;
@@ -1277,8 +1271,7 @@ pub unsafe extern "C" fn size_dialog(
             {
                 let control: *mut c_void =
                     GetDlgItem(h, (*(*layout).anchors.offset(i as isize)).id);
-                let mut box_: tagRECT =
-                    *(&raw mut (*layout).base as *mut tagRECT).offset(i as isize);
+                let mut box_: tagRECT = (*layout).base[i as usize];
                 if (*layout).dpi != dpi {
                     box_.left = MulDiv(box_.left, dpi, (*layout).dpi);
                     box_.right = MulDiv(box_.right, dpi, (*layout).dpi);

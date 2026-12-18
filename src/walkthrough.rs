@@ -1,9 +1,9 @@
 use crate::*;
-unsafe fn blend(a: V, b: V, ta: f64, tb: f64, t: f64) -> V {
+fn blend(a: V, b: V, ta: f64, tb: f64, t: f64) -> V {
     return add(a, mul(sub(b, a), (t - ta) / (tb - ta)));
 }
 
-unsafe fn spline(a: V, b: V, c: V, d: V, frac: f64) -> V {
+fn spline(a: V, b: V, c: V, d: V, frac: f64) -> V {
     let t1: f64 = sqrt(dist(a, b));
     let t2: f64 = t1 + sqrt(dist(b, c));
     let t3: f64 = t2 + sqrt(dist(c, d));
@@ -26,7 +26,7 @@ pub unsafe extern "C" fn release_route(r: *mut Route) {
     free((*r).cum as *mut c_void);
     free((*r).feet as *mut c_void);
     free((*r).keys as *mut c_void);
-    (*r) = zeroed::<Route>();
+    (*r) = Route::default();
 }
 
 unsafe fn set_timing(walk: *mut Json, r: *mut Route) -> bool {
@@ -66,11 +66,7 @@ unsafe fn set_timing(walk: *mut Json, r: *mut Route) -> bool {
                     let mut h: i32 = 0;
                     while h < 3 {
                         {
-                            let mut val: f64 = number(
-                                key,
-                                *(&raw mut names as *mut *mut i8).offset(h as isize),
-                                f32::NAN as f64,
-                            );
+                            let mut val: f64 = number(key, names[h as usize], f32::NAN as f64);
                             if (fpclassify(2, 1, -1i32, -2i32, 0, val as f64) <= 0 && h == HEADING)
                             {
                                 let d: f64 = fmod(val - angle, 360.0f64);
@@ -86,19 +82,18 @@ unsafe fn set_timing(walk: *mut Json, r: *mut Route) -> bool {
                                 val = angle;
                             }
                             if (!(fpclassify(2, 1, -1i32, -2i32, 0, val as f64) <= 0) && i == 0) {
-                                val = *(&raw mut defaults as *mut f64).offset(h as isize);
+                                val = defaults[h as usize];
                             }
                             if (!(fpclassify(2, 1, -1i32, -2i32, 0, val as f64) <= 0)
                                 && i == (*r).controls - 1)
                             {
                                 val = if ((*r).closed as i32) != 0 {
-                                    (*(&raw mut (*(*r).keys.offset(0isize)).value as *mut f64)
-                                        .offset(h as isize))
+                                    (*(*r).keys.offset(0isize)).value[h as usize]
                                 } else {
-                                    (*(&raw mut defaults as *mut f64).offset(h as isize))
+                                    defaults[h as usize]
                                 };
                             }
-                            (*(&raw mut (*k).value as *mut f64).offset(h as isize)) = val;
+                            (*k).value[h as usize] = val;
                         }
                         h += 1;
                     }
@@ -118,14 +113,8 @@ unsafe fn set_timing(walk: *mut Json, r: *mut Route) -> bool {
                         {
                             let a: *mut Key = (*r).keys.offset(prev as isize);
                             let b: *mut Key = (*r).keys.offset(i as isize);
-                            if !(fpclassify(
-                                2,
-                                1,
-                                -1i32,
-                                -2i32,
-                                0,
-                                *(&raw mut (*b).value as *mut f64).offset(h as isize) as f64,
-                            ) <= 0)
+                            if !(fpclassify(2, 1, -1i32, -2i32, 0, (*b).value[h as usize] as f64)
+                                <= 0)
                             {
                                 {
                                     i += 1;
@@ -139,14 +128,9 @@ unsafe fn set_timing(walk: *mut Json, r: *mut Route) -> bool {
                                         let t: f64 = ((*(*r).keys.offset(k as isize)).distance
                                             - (*a).distance)
                                             / ((*b).distance - (*a).distance);
-                                        (*(&raw mut (*(*r).keys.offset(k as isize)).value
-                                            as *mut f64)
-                                            .offset(h as isize)) =
-                                            (*(&raw mut (*a).value as *mut f64).offset(h as isize))
-                                                + t * ((*(&raw mut (*b).value as *mut f64)
-                                                    .offset(h as isize))
-                                                    - (*(&raw mut (*a).value as *mut f64)
-                                                        .offset(h as isize)));
+                                        (*(*r).keys.offset(k as isize)).value[h as usize] = (*a)
+                                            .value[h as usize]
+                                            + t * ((*b).value[h as usize] - (*a).value[h as usize]);
                                     }
                                     k += 1;
                                 }
@@ -187,9 +171,7 @@ unsafe fn sample_key(r: *mut Route, t: f64) -> Key {
     {
         let mut i: i32 = 0;
         while i < 3 {
-            *(&raw mut k.value as *mut f64).offset(i as isize) += f
-                * ((*(&raw mut next.value as *mut f64).offset(i as isize))
-                    - (*(&raw mut k.value as *mut f64).offset(i as isize)));
+            k.value[i as usize] += f * (next.value[i as usize] - k.value[i as usize]);
             i += 1;
         }
     }
@@ -224,9 +206,8 @@ pub unsafe extern "C" fn path_curve(walk: *mut Json, r: *mut Route) -> bool {
                 if n == 0 || dist(pt0, *q.offset((n - 1) as isize)) > 0.5f64 {
                     (*(*r).keys.offset(n as isize)).point = at(list, i);
                     (*q.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = pt0;
                 }
@@ -324,9 +305,8 @@ pub unsafe extern "C" fn path_curve(walk: *mut Json, r: *mut Route) -> bool {
                             (*r).length += len;
                             (*(*r).cum.offset((*r).n as isize)) = (*r).length;
                             (*(*r).pts.offset({
-                                let place = &raw mut (*r).n;
-                                let old = *place;
-                                *place += 1;
+                                let old = (*r).n;
+                                (*r).n += 1;
                                 old
                             } as isize)) = p;
                         }
@@ -344,7 +324,7 @@ pub unsafe extern "C" fn path_curve(walk: *mut Json, r: *mut Route) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_curve(walk: *mut Json, points: *mut *mut V, n: *mut i32) -> f64 {
-    let mut r: Route = zeroed::<Route>();
+    let mut r: Route = Route::default();
     let duration: f64 = if (path_curve(walk, &raw mut r) as i32) != 0 {
         r.duration
     } else {
@@ -466,9 +446,8 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
                                         as *mut Deck);
                                 }
                                 (*platforms.offset({
-                                    let place = &raw mut used;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = used;
+                                    used += 1;
                                     old
                                 } as isize)) = deck;
                             } else {
@@ -619,14 +598,14 @@ pub unsafe extern "C" fn route_pose(
 ) {
     let mut key: Key = sample_key(r, clamp(time, 0.0f64, (*r).duration));
     let s: f64 = key.distance;
-    let mut tangent: V = zeroed::<V>();
+    let mut tangent: V = V::default();
     let here0: V = route_position(r, s, &raw mut tangent);
     let l: *mut Json = find_id(
         get(p, c"levels".as_ptr().cast_mut()),
         text(walk, c"levelId".as_ptr().cast_mut()),
     );
     let mut feet: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let eye: f64 = *(&raw mut key.value as *mut f64).offset(EYE as isize);
+    let eye: f64 = key.value[EYE as usize];
     if !(*r).feet.is_null() {
         let mut a: i32 = 0;
         let mut b: i32 = (*r).n - 1;
@@ -690,19 +669,14 @@ pub unsafe extern "C" fn route_pose(
         (*r).yaw += delta * (1.0f64 - exp((-7i32 as f64) * dt));
     }
     (*r).started = true;
-    let angle: f64 = (*r).yaw
-        - ((*(&raw mut key.value as *mut f64).offset(HEADING as isize)) * 3.141592653589793f64)
-            / 180.0f64;
+    let angle: f64 = (*r).yaw - (key.value[HEADING as usize] * 3.141592653589793f64) / 180.0f64;
     (*target) = plus(
         *position,
         V3 {
             x: 100.0f64 * cos(angle),
             y: 100.0f64
-                * tan((clamp(
-                    *(&raw mut key.value as *mut f64).offset(PITCH as isize),
-                    -80i32 as f64,
-                    80.0f64,
-                ) * 3.141592653589793f64)
+                * tan((clamp(key.value[PITCH as usize], -80i32 as f64, 80.0f64)
+                    * 3.141592653589793f64)
                     / 180.0f64),
             z: 100.0f64 * sin(angle),
         },
@@ -765,22 +739,15 @@ unsafe fn fill_frame(key: *mut Json, r: *mut Route, at0: f64) {
         let mut j: i32 = 0;
         'cycle2: while j < 3 {
             {
-                if !get(key, *(&raw mut names as *mut *mut i8).offset(j as isize)).is_null() {
+                if !get(key, names[j as usize]).is_null() {
                     {
                         j += 1;
                         continue 'cycle2;
                     }
                 }
-                let v0: f64 = (*(&raw mut a.value as *mut f64).offset(j as isize))
-                    + ((*(&raw mut b.value as *mut f64).offset(j as isize))
-                        - (*(&raw mut a.value as *mut f64).offset(j as isize)))
-                        * t;
+                let v0: f64 = a.value[j as usize] + (b.value[j as usize] - a.value[j as usize]) * t;
                 let unit0: f64 = (if j == EYE { 100 } else { 10 }) as f64;
-                setnum(
-                    key,
-                    *(&raw mut names as *mut *mut i8).offset(j as isize),
-                    floor(v0 * unit0 + 0.5f64) / unit0,
-                );
+                setnum(key, names[j as usize], floor(v0 * unit0 + 0.5f64) / unit0);
             }
             j += 1;
         }
@@ -839,7 +806,7 @@ pub unsafe extern "C" fn walk_key_at(
     values: *mut Json,
     tolerance: f64,
 ) -> i32 {
-    let mut r: Route = zeroed::<Route>();
+    let mut r: Route = Route::default();
     let mut s: f64 = 0.0f64;
     let mut best: f64 = 0.0;
     let mut hit: V = pos;
@@ -947,7 +914,7 @@ pub unsafe extern "C" fn walk_key_at(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Playback {
     pub path: *mut Json,
     pub route: Route,
@@ -972,7 +939,7 @@ pub unsafe extern "C" fn walk_stop() {
     }
     release_route(&raw mut current.route);
     drop(current.path);
-    current = zeroed::<Playback>();
+    current = Playback::default();
     if !app.printing && !app.lens.is_null() {
         unset(app.lens, c"playback".as_ptr().cast_mut());
     }
@@ -999,8 +966,8 @@ pub unsafe extern "C" fn walk_tick(now: u64) {
     if (end as i32) != 0 && (current.loop_ as i32) != 0 {
         current.elapsed = fmod(current.elapsed, current.route.duration);
     }
-    let mut eye: V3 = zeroed::<V3>();
-    let mut target: V3 = zeroed::<V3>();
+    let mut eye: V3 = V3::default();
+    let mut target: V3 = V3::default();
     route_pose(
         plan(),
         current.path,
@@ -1028,7 +995,7 @@ pub unsafe extern "C" fn walk_play(walk: *mut Json, loop_: bool, speed: f64) -> 
         path: copy(walk),
         speed: clamp(speed, 0.1f64, 16.0f64),
         loop_: loop_,
-        ..zeroed()
+        ..Default::default()
     };
     if !path_curve(play.path, &raw mut play.route) {
         release_route(&raw mut play.route);
@@ -1093,65 +1060,58 @@ unsafe fn edit_key_values(
     } else {
         node(OBJECT)
     };
-    let mut fields: [Setting; 7] = [zeroed::<Setting>(); 7];
+    let mut fields: [Setting; 7] = [Setting::default(); 7];
     let mut n: i32 = 0;
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Frame"),
         path: c"eyeHeight".as_ptr().cast_mut(),
         label: wide_ptr!("Eye height"),
         type_: DISTANCE,
-        initial: *(&raw mut k.value as *mut f64).offset(EYE as isize),
+        initial: k.value[EYE as usize],
         min: -12000i32 as f64,
         max: 12000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if !fixed {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Frame"),
             path: c"angle".as_ptr().cast_mut(),
             label: wide_ptr!("Turn (degrees)"),
             type_: ANGLE_VALUE,
-            initial: remainder(
-                *(&raw mut k.value as *mut f64).offset(HEADING as isize),
-                360.0f64,
-            ),
+            initial: remainder(k.value[HEADING as usize], 360.0f64),
             min: -3600i32 as f64,
             max: 3600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Frame"),
             path: c"pitch".as_ptr().cast_mut(),
             label: wide_ptr!("Tilt (degrees)"),
             type_: ANGLE_VALUE,
-            initial: *(&raw mut k.value as *mut f64).offset(PITCH as isize),
+            initial: k.value[PITCH as usize],
             min: -80i32 as f64,
             max: 80.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !last {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Frame"),
             path: c"speed".as_ptr().cast_mut(),
             label: wide_ptr!("Speed after (in/s, 0 to inherit)"),
@@ -1159,15 +1119,14 @@ unsafe fn edit_key_values(
             initial: k.speed,
             min: 0.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Frame"),
         path: c"pause".as_ptr().cast_mut(),
         label: wide_ptr!("Pause (seconds)"),
@@ -1175,20 +1134,19 @@ unsafe fn edit_key_values(
         initial: 0.0f64,
         min: 0.0f64,
         max: 600.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if (can_clear as i32) != 0 && count(key) != 0 {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Frame"),
             path: c"_clear".as_ptr().cast_mut(),
             label: wide_ptr!("Clear key frame"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut ui: Inspector = Inspector {
@@ -1197,7 +1155,7 @@ unsafe fn edit_key_values(
         fields: &raw mut fields as *mut Setting,
         count: n,
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -1315,7 +1273,7 @@ pub unsafe extern "C" fn walk_frame_editor(
 pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
     let draft: *mut Json = copy(o);
     let list: *mut Json = node(ARRAY);
-    let mut r: Route = zeroed::<Route>();
+    let mut r: Route = Route::default();
     let frames: bool = !visiting_specs() && (path_curve(draft, &raw mut r) as i32) != 0;
     let mut info: [i8; 128] = [
         0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1391,7 +1349,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Path"),
@@ -1401,7 +1359,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             initial: 60.0f64,
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Path"),
@@ -1411,7 +1369,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             initial: 36.0f64,
             min: 1.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Path"),
@@ -1421,7 +1379,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             initial: number(camera_defaults(plan()), c"fov".as_ptr().cast_mut(), 55.0f64),
             min: 10.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Path"),
@@ -1431,14 +1389,14 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -80i32 as f64,
             max: 80.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Path"),
             path: c"closed".as_ptr().cast_mut(),
             label: wide_ptr!("Close path"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Focus"),
@@ -1447,7 +1405,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             type_: CHECK_BOX,
             initial: (((get(o, c"focus".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json))
                 as i32) as f64),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Focus"),
@@ -1457,7 +1415,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Focus"),
@@ -1467,7 +1425,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Focus"),
@@ -1477,7 +1435,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             initial: number(o, c"eyeHeight".as_ptr().cast_mut(), 60.0f64),
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Key Frames"),
@@ -1488,7 +1446,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut info as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Key Frames"),
@@ -1506,7 +1464,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
             path: c"_edit".as_ptr().cast_mut(),
             label: wide_ptr!("Edit this frame after OK"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1516,7 +1474,7 @@ pub unsafe extern "C" fn path_spec(owner: *mut c_void, o: *mut Json) -> bool {
         count: (((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32)
             - (if (frames as i32) != 0 { 0 } else { 3 })),
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ok: bool = inspect_settings(&raw mut ui);
     if ok {

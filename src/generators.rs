@@ -16,19 +16,19 @@ unsafe fn texel(t: *mut Tile, index: i32) -> V {
     );
 }
 
-unsafe fn sat(x: f64) -> f64 {
+fn sat(x: f64) -> f64 {
     return clamp(x, 0.0f64, 1.0f64);
 }
 
-unsafe fn fract(x: f64) -> f64 {
+fn fract(x: f64) -> f64 {
     return x - floor(x);
 }
 
-unsafe fn mod_(x: f64, d: f64) -> f64 {
+fn mod_(x: f64, d: f64) -> f64 {
     return fmod(fmod(x, d) + d, d);
 }
 
-unsafe fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     let t: f64 = sat((x - a) / (b - a));
     return t * t * (3.0f64 - 2.0f64 * t);
 }
@@ -41,9 +41,9 @@ unsafe fn units0(p: *mut Json, key: *mut i8, fallback: i32) -> i32 {
     ) as i32;
 }
 
-unsafe fn tile_seed(p: *mut Json, fallback: i32) -> u32 {
+fn tile_seed(p: PlanRef<'_>, fallback: i32) -> u32 {
     return clamp(
-        floor(number(p, c"seed".as_ptr().cast_mut(), fallback as f64) + 0.5f64),
+        floor(p.number(c"seed", fallback as f64) + 0.5f64),
         1.0f64,
         2147483647.0f64,
     ) as u32;
@@ -53,7 +53,7 @@ unsafe fn param(p: *mut Json, key: *mut i8, fallback: f64) -> f64 {
     return clamp(number(p, key, fallback), -4096i32 as f64, 4096.0f64);
 }
 
-unsafe fn tone(c: u32) -> V3 {
+fn tone(c: u32) -> V3 {
     return V3 {
         x: (((c >> 16) & 255u32) as f64) / 255.0f64,
         y: (((c >> 8) & 255u32) as f64) / 255.0f64,
@@ -73,11 +73,11 @@ unsafe fn accent(p: *mut Json, base: V3, f: f64) -> V3 {
     };
 }
 
-unsafe fn mix(a: V3, b: V3, w: f64) -> V3 {
+fn mix(a: V3, b: V3, w: f64) -> V3 {
     return plus(a, times(plus(b, times(a, -1i32 as f64)), w));
 }
 
-unsafe fn channel(a: f64) -> u32 {
+fn channel(a: f64) -> u32 {
     return nearbyint(sat(a) * 255.0f64) as u32;
 }
 
@@ -87,7 +87,7 @@ unsafe fn ink(t: *mut Tile, i: i32, c: V3, f: f64, h: f64) {
     (*(*(*t).map).relief.offset(i as isize)) = channel(h) as u8;
 }
 
-unsafe fn rng_state(seed: u32) -> u32 {
+fn rng_state(seed: u32) -> u32 {
     let r: u32 = fmod((seed as f64) * 2654435761.0f64, 4294967296.0f64) as u32;
     return if r != 0 { r } else { 1u32 };
 }
@@ -95,7 +95,7 @@ unsafe fn rng_state(seed: u32) -> u32 {
 // Evaluate the four wrapped lattice entries directly. This bounds working
 // storage even for the highest octaves of a fine fabric.
 
-unsafe fn lattice(u: f64, y: f64, cols: i32, rows: i32, seed: u32) -> f64 {
+fn lattice(u: f64, y: f64, cols: i32, rows: i32, seed: u32) -> f64 {
     let x: f64 = fract(u / 512.0f64) * (cols as f64);
     let t: f64 = fract(y / 512.0f64) * (rows as f64);
     let i: i32 = x as i32;
@@ -113,7 +113,7 @@ unsafe fn lattice(u: f64, y: f64, cols: i32, rows: i32, seed: u32) -> f64 {
     return a + (b - a) * fx + (c - a) * fy + ((a - b - c) + d) * fx * fy;
 }
 
-unsafe fn fbm_gain(
+fn fbm_gain(
     x: f64,
     y: f64,
     mut cols: i32,
@@ -142,19 +142,19 @@ unsafe fn fbm_gain(
     return sum / norm;
 }
 
-unsafe fn fbm(x: f64, y: f64, cols: i32, rows: i32, oct: i32, seed: u32) -> f64 {
+fn fbm(x: f64, y: f64, cols: i32, rows: i32, oct: i32, seed: u32) -> f64 {
     return fbm_gain(x, y, cols, rows, oct, seed, 0.5f64);
 }
 
-unsafe fn contrast(x: f64) -> f64 {
+fn contrast(x: f64) -> f64 {
     return sat(0.5f64 + (x - 0.5f64) * 2.2f64);
 }
 
-unsafe fn white(x: f64, y: f64, seed: u32) -> f64 {
+fn white(x: f64, y: f64, seed: u32) -> f64 {
     return hash3(floor(x * 1.7f64) as i32, floor(y * 1.7f64) as i32, seed);
 }
 
-unsafe fn wood(x: f64, y: f64, seed: u32, rings: i32, figure: f64, cathedral: f64) -> f64 {
+fn wood(x: f64, y: f64, seed: u32, rings: i32, figure: f64, cathedral: f64) -> f64 {
     let mut t: f64 = (y / 512.0f64) * (rings as f64)
         + (fbm(x, y, 1, 2, 2, seed) - 0.5f64) * figure * 3.0f64
         + (lattice(x, y, 2, 8, seed + 5u32) - 0.5f64) * 0.25f64;
@@ -207,7 +207,7 @@ unsafe extern "C" fn grain_tile(t: *mut Tile) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Board {
     pub tone: f64,
     pub warm: f64,
@@ -263,7 +263,7 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
     let arch: f64 = param(p, c"cathedral".as_ptr().cast_mut(), 0.3f64);
     let ph: f64 = 512.0f64 / (rows as f64);
     let mut joints: [f64; 1024] = [0.0; 1024];
-    let mut data: [Board; 1024] = [zeroed::<Board>(); 1024];
+    let mut data: [Board; 1024] = [Board::default(); 1024];
     let mut last: i32 = -1i32;
     let mut n: i32 = 0;
     {
@@ -288,7 +288,7 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
                     {
                         let mut i: i32 = 0;
                         while i < n {
-                            (*(&raw mut joints as *mut f64).offset(i as isize)) = mod_(
+                            joints[i as usize] = mod_(
                                 start
                                     + (512.0f64 / (n as f64))
                                         * ((i as f64)
@@ -308,14 +308,12 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
                         let mut i: i32 = 0;
                         while i < n || i == 0 {
                             {
-                                (*(&raw mut data as *mut Board).offset(i as isize)).tone = 1.0f64
+                                data[i as usize].tone = 1.0f64
                                     + (mulberry_next(&raw mut rng) * 2.0f64 - 1.0f64) * variation;
-                                (*(&raw mut data as *mut Board).offset(i as isize)).warm =
+                                data[i as usize].warm =
                                     (mulberry_next(&raw mut rng) - 0.5f64) * variation * 0.4f64;
-                                (*(&raw mut data as *mut Board).offset(i as isize)).x =
-                                    mulberry_next(&raw mut rng) * 512.0f64;
-                                (*(&raw mut data as *mut Board).offset(i as isize)).y =
-                                    mulberry_next(&raw mut rng) * 512.0f64;
+                                data[i as usize].x = mulberry_next(&raw mut rng) * 512.0f64;
+                                data[i as usize].y = mulberry_next(&raw mut rng) * 512.0f64;
                             }
                             i += 1;
                         }
@@ -326,21 +324,15 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
                 let mut bi: i32 = 0;
                 if n > 0 {
                     let mut k: i32 = 0;
-                    while (k < n && q.x >= (*(&raw mut joints as *mut f64).offset(k as isize))) {
+                    while (k < n && q.x >= joints[k as usize]) {
                         k += 1;
                     }
                     bi = if k != 0 { (k - 1) } else { (n - 1) };
                     edge = fmin(
                         edge,
                         fmin(
-                            mod_(
-                                q.x - (*(&raw mut joints as *mut f64).offset(bi as isize)),
-                                512.0f64,
-                            ),
-                            mod_(
-                                (*(&raw mut joints as *mut f64).offset((k % n) as isize)) - q.x,
-                                512.0f64,
-                            ),
+                            mod_(q.x - joints[bi as usize], 512.0f64),
+                            mod_(joints[(k % n) as usize] - q.x, 512.0f64),
                         ),
                     );
                 }
@@ -351,7 +343,7 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
                         continue 'cycle1;
                     }
                 }
-                let b: Board = *(&raw mut data as *mut Board).offset(bi as isize);
+                let b: Board = data[bi as usize];
                 let grain: f64 = wood(q.x + b.x, y + b.y, seed, rings, figure, arch);
                 let f: f64 = sat((edge - jw / 2.0f64) / fmax(bevel, 0.01f64));
                 let mut rgb: V3 = mix(dark, c, grain);
@@ -370,7 +362,7 @@ unsafe extern "C" fn planks_tile(t: *mut Tile) {
     }
 }
 
-unsafe fn plank_at(q: V, rows: i32, ratio: i32, cols: i32, chevron: bool) -> Plank {
+fn plank_at(q: V, rows: i32, ratio: i32, cols: i32, chevron: bool) -> Plank {
     if chevron {
         let cw: f64 = 512.0f64 / ((2 * cols) as f64);
         let h: f64 = 512.0f64 / (rows as f64);
@@ -457,7 +449,7 @@ struct UnitHit {
     pub top: f64,
     pub bottom: f64,
 }
-unsafe fn grid_hit(q: V, cols: i32, rows: i32, offset: f64) -> UnitHit {
+fn grid_hit(q: V, cols: i32, rows: i32, offset: f64) -> UnitHit {
     let w: f64 = 512.0f64 / (cols as f64);
     let h: f64 = 512.0f64 / (rows as f64);
     let j: i32 = floor(q.y / h) as i32;
@@ -476,7 +468,7 @@ unsafe fn grid_hit(q: V, cols: i32, rows: i32, offset: f64) -> UnitHit {
     };
 }
 
-unsafe fn unit_edge(u: UnitHit) -> f64 {
+fn unit_edge(u: UnitHit) -> f64 {
     return fmin(fmin(u.left, u.right), fmin(u.top, u.bottom));
 }
 
@@ -589,8 +581,17 @@ struct Palette {
     pub colors: [V3; 64],
     pub n: i32,
 }
+impl Default for Palette {
+    fn default() -> Self {
+        Self {
+            colors: [Default::default(); 64],
+            n: 0,
+        }
+    }
+}
+
 unsafe fn palette_for(p: *mut Json, key: *mut i8, fallback: *mut i8) -> Palette {
-    let mut pal: Palette = zeroed::<Palette>();
+    let mut pal: Palette = Palette::default();
     let a: *mut Json = get(p, key);
     {
         let mut i: i32 = 0;
@@ -599,12 +600,11 @@ unsafe fn palette_for(p: *mut Json, key: *mut i8, fallback: *mut i8) -> Palette 
                 if (pal.n >= ((size_of::<[V3; 64]>() / size_of::<V3>()) as i32)) {
                     break 'cycle1;
                 }
-                (*(&raw mut pal.colors as *mut V3).offset({
-                    let place = &raw mut pal.n;
-                    let old = *place;
-                    *place += 1;
+                pal.colors[{
+                    let old = pal.n;
+                    pal.n += 1;
                     old
-                } as isize)) = tone(color(str(at(a, i)), 8421504u32));
+                } as usize] = tone(color(str(at(a, i)), 8421504u32));
             }
             i += 1;
         }
@@ -629,12 +629,11 @@ unsafe fn palette_for(p: *mut Json, key: *mut i8, fallback: *mut i8) -> Palette 
             if end == src {
                 break 'cycle2;
             }
-            (*(&raw mut pal.colors as *mut V3).offset({
-                let place = &raw mut pal.n;
-                let old = *place;
-                *place += 1;
+            pal.colors[{
+                let old = pal.n;
+                pal.n += 1;
                 old
-            } as isize)) = tone(c);
+            } as usize] = tone(c);
             src = end;
         }
     }
@@ -643,8 +642,7 @@ unsafe fn palette_for(p: *mut Json, key: *mut i8, fallback: *mut i8) -> Palette 
 
 unsafe fn pick_color(p: *mut Palette, index: f64) -> V3 {
     return if (*p).n != 0 {
-        (*(&raw mut (*p).colors as *mut V3)
-            .offset(((floor(fract(index) * ((*p).n as f64)) as i32) % (*p).n) as isize))
+        (*p).colors[((floor(fract(index) * ((*p).n as f64)) as i32) % (*p).n) as usize]
     } else {
         V3 {
             x: 0.5f64,
@@ -654,15 +652,7 @@ unsafe fn pick_color(p: *mut Palette, index: f64) -> V3 {
     };
 }
 
-unsafe fn veins(
-    x: f64,
-    y: f64,
-    seed: u32,
-    count0: i32,
-    warp: f64,
-    sharp: f64,
-    secondary: f64,
-) -> f64 {
+fn veins(x: f64, y: f64, seed: u32, count0: i32, warp: f64, sharp: f64, secondary: f64) -> f64 {
     let t: f64 = x / 512.0f64
         + (y / 512.0f64) * (count0 as f64)
         + (fbm(x, y, 3, 3, 5, seed) - 0.5f64) * warp;
@@ -934,7 +924,7 @@ unsafe extern "C" fn round_tile(t: *mut Tile) {
         'cycle1: while pixel < (*t).size * (*t).size {
             {
                 let q: V = texel(t, pixel);
-                let mut hit: V = zeroed::<V>();
+                let mut hit: V = V::default();
                 let y: f64 = (q.y / 512.0f64) * (rows as f64) * rowH;
                 let mut best: f64 = f64::INFINITY;
                 let mut key: i32 = 0;
@@ -1034,7 +1024,7 @@ unsafe extern "C" fn round_tile(t: *mut Tile) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Feature {
     pub id: i32,
     pub point: V,
@@ -1042,16 +1032,16 @@ struct Feature {
     pub r: f64,
     pub edge: f64,
 }
-unsafe fn feature(q: V, n: i32, m: i32, seed: u32, jitter: f64, stretch: f64) -> Feature {
+fn feature(q: V, n: i32, m: i32, seed: u32, jitter: f64, stretch: f64) -> Feature {
     let cw: f64 = 512.0f64 / (n as f64);
     let ch: f64 = 512.0f64 / (m as f64);
     let mut best: f64 = f64::INFINITY;
     let ci: i32 = floor(q.x / cw) as i32;
     let cj: i32 = floor(q.y / ch) as i32;
-    let mut delta: [V; 9] = [zeroed::<V>(); 9];
+    let mut delta: [V; 9] = [V::default(); 9];
     let mut count0: i32 = 0;
     let mut b: i32 = 0;
-    let mut hit: Feature = zeroed::<Feature>();
+    let mut hit: Feature = Feature::default();
     {
         let mut j: i32 = cj - 1;
         while j <= cj + 1 {
@@ -1069,12 +1059,8 @@ unsafe fn feature(q: V, n: i32, m: i32, seed: u32, jitter: f64, stretch: f64) ->
                                     as f32) as f64,
                             );
                             let d: V = sub(q, add(v((i as f64) * cw, (j as f64) * ch), offset));
-                            (*(&raw mut delta as *mut V).offset(count0 as isize)) =
-                                v(d.x, d.y * stretch);
-                            let dd: f64 = dot(
-                                *(&raw mut delta as *mut V).offset(count0 as isize),
-                                *(&raw mut delta as *mut V).offset(count0 as isize),
-                            );
+                            delta[count0 as usize] = v(d.x, d.y * stretch);
+                            let dd: f64 = dot(delta[count0 as usize], delta[count0 as usize]);
                             if dd < best {
                                 best = dd;
                                 b = count0;
@@ -1097,18 +1083,11 @@ unsafe fn feature(q: V, n: i32, m: i32, seed: u32, jitter: f64, stretch: f64) ->
         let mut i: i32 = 0;
         while i < 9 {
             if i != b {
-                let d: f64 = dist(
-                    *(&raw mut delta as *mut V).offset(i as isize),
-                    *(&raw mut delta as *mut V).offset(b as isize),
-                );
+                let d: f64 = dist(delta[i as usize], delta[b as usize]);
                 if d > 1e-06f64 {
                     hit.edge = fmin(
                         hit.edge,
-                        (dot(
-                            *(&raw mut delta as *mut V).offset(i as isize),
-                            *(&raw mut delta as *mut V).offset(i as isize),
-                        ) - best)
-                            / (2.0f64 * d),
+                        (dot(delta[i as usize], delta[i as usize]) - best) / (2.0f64 * d),
                     );
                 }
             }
@@ -1168,10 +1147,10 @@ unsafe fn courses(seed: u32, n: i32, height_var: f64, aspect: f64, width_var: f6
                     let mut k: i32 = 0;
                     while k < (*r).n {
                         {
-                            (*(&raw mut (*r).cuts as *mut f64).offset(k as isize)) = 1.0f64
+                            (*r).cuts[k as usize] = 1.0f64
                                 + (mulberry_next(&raw mut rng) * 2.0f64 - 1.0f64)
                                     * clamp(width_var, 0.0f64, 0.99f64);
-                            sum += *(&raw mut (*r).cuts as *mut f64).offset(k as isize);
+                            sum += (*r).cuts[k as usize];
                         }
                         k += 1;
                     }
@@ -1180,10 +1159,9 @@ unsafe fn courses(seed: u32, n: i32, height_var: f64, aspect: f64, width_var: f6
                     let mut k: i32 = 0;
                     while k < (*r).n {
                         {
-                            let w: f64 = *(&raw mut (*r).cuts as *mut f64).offset(k as isize);
-                            (*(&raw mut (*r).cuts as *mut f64).offset(k as isize)) = x;
-                            (*(&raw mut (*r).values as *mut f64).offset(k as isize)) =
-                                mulberry_next(&raw mut rng);
+                            let w: f64 = (*r).cuts[k as usize];
+                            (*r).cuts[k as usize] = x;
+                            (*r).values[k as usize] = mulberry_next(&raw mut rng);
                             x += (w / sum) * 512.0f64;
                         }
                         k += 1;
@@ -1212,17 +1190,16 @@ unsafe fn course_hit(rows: *mut Course, n: i32, q: V, r: *mut f64) -> UnitHit {
     let row: *mut Course = rows.offset(a as isize);
     let x: f64 = mod_(q.x - (*row).offset, 512.0f64);
     let mut i: i32 = 0;
-    while (i + 1 < (*row).n && x >= (*(&raw mut (*row).cuts as *mut f64).offset((i + 1) as isize)))
-    {
+    while (i + 1 < (*row).n && x >= (*row).cuts[(i + 1) as usize]) {
         i += 1;
     }
-    (*r) = *(&raw mut (*row).values as *mut f64).offset(i as isize);
+    (*r) = (*row).values[i as usize];
     return UnitHit {
         id: a * 64 + i,
         course: a,
-        left: x - (*(&raw mut (*row).cuts as *mut f64).offset(i as isize)),
+        left: x - (*row).cuts[i as usize],
         right: ((if i + 1 < (*row).n {
-            (*(&raw mut (*row).cuts as *mut f64).offset((i + 1) as isize))
+            (*row).cuts[(i + 1) as usize]
         } else {
             512.0f64
         }) - x),
@@ -2506,8 +2483,7 @@ unsafe extern "C" fn solid_tile(t: *mut Tile) {
                 } else if terrazzo {
                     let w: f64 = white(q.x, q.y, seed);
                     let base: V3 = if w > 0.97f64 && pal.n != 0 {
-                        (*(&raw mut pal.colors as *mut V3)
-                            .offset((((w * 1000.0f64) as i32) % pal.n) as isize))
+                        pal.colors[(((w * 1000.0f64) as i32) % pal.n) as usize]
                     } else {
                         c
                     };
@@ -2979,7 +2955,7 @@ unsafe extern "C" fn fiber_tile(t: *mut Tile) {
 // Blend subpixel scan lines before applying the material tint so relief stays
 // independent of the chosen tint.
 
-unsafe fn path_color(c: V3, f: f64) -> u32 {
+fn path_color(c: V3, f: f64) -> u32 {
     return ((((round(sat(c.x * f) * 255.0f64) as u32) << 16)
         | ((round(sat(c.y * f) * 255.0f64) as u32) << 8))
         | (round(sat(c.z * f) * 255.0f64) as u32));
@@ -3038,23 +3014,15 @@ unsafe fn path_fill(t: *mut Tile, points: *mut V, count0: i32, col: u32) {
                                             let x: f64 =
                                                 a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y);
                                             let mut loc: i32 = {
-                                                let place = &raw mut nc;
-                                                let old = *place;
-                                                *place += 1;
+                                                let old = nc;
+                                                nc += 1;
                                                 old
                                             };
-                                            while loc != 0
-                                                && (*(&raw mut cuts as *mut f64)
-                                                    .offset((loc - 1) as isize))
-                                                    > x
-                                            {
-                                                (*(&raw mut cuts as *mut f64)
-                                                    .offset(loc as isize)) = *(&raw mut cuts
-                                                    as *mut f64)
-                                                    .offset((loc - 1) as isize);
+                                            while loc != 0 && cuts[(loc - 1) as usize] > x {
+                                                cuts[loc as usize] = cuts[(loc - 1) as usize];
                                                 loc -= 1;
                                             }
-                                            (*(&raw mut cuts as *mut f64).offset(loc as isize)) = x;
+                                            cuts[loc as usize] = x;
                                         }
                                         a = b;
                                     }
@@ -3065,21 +3033,14 @@ unsafe fn path_fill(t: *mut Tile, points: *mut V, count0: i32, col: u32) {
                                 let mut i: i32 = 0;
                                 while i + 1 < nc {
                                     {
-                                        let x0: f64 = fmax(
-                                            left as f64,
-                                            *(&raw mut cuts as *mut f64).offset(i as isize),
-                                        );
-                                        let x1: f64 = fmin(
-                                            right as f64,
-                                            *(&raw mut cuts as *mut f64).offset((i + 1) as isize),
-                                        );
+                                        let x0: f64 = fmax(left as f64, cuts[i as usize]);
+                                        let x1: f64 = fmin(right as f64, cuts[(i + 1) as usize]);
                                         {
                                             let mut x: i32 = x0 as i32;
                                             while ((x as f64) < x1) {
-                                                *(&raw mut coverage as *mut f64)
-                                                    .offset(x as isize) +=
-                                                    (fmin(x1, (x + 1) as f64) - fmax(x0, x as f64))
-                                                        * 0.25f64;
+                                                coverage[x as usize] += (fmin(x1, (x + 1) as f64)
+                                                    - fmax(x0, x as f64))
+                                                    * 0.25f64;
                                                 x += 1;
                                             }
                                         }
@@ -3095,18 +3056,15 @@ unsafe fn path_fill(t: *mut Tile, points: *mut V, count0: i32, col: u32) {
                 {
                     let mut x: i32 = left;
                     while x < right {
-                        if (*(&raw mut coverage as *mut f64).offset(x as isize)) > 0.0f64 {
-                            (*row.offset(x as isize)) = if (*(&raw mut coverage as *mut f64)
-                                .offset(x as isize))
-                                >= 1.0f64
-                            {
+                        if coverage[x as usize] > 0.0f64 {
+                            (*row.offset(x as isize)) = if coverage[x as usize] >= 1.0f64 {
                                 col
                             } else {
                                 path_color(
                                     mix(
                                         tone(*row.offset(x as isize)),
                                         tone(col),
-                                        *(&raw mut coverage as *mut f64).offset(x as isize),
+                                        coverage[x as usize],
                                     ),
                                     1.0f64,
                                 )
@@ -3206,7 +3164,7 @@ unsafe extern "C" fn osb_tile(t: *mut Tile) {
 }
 
 unsafe fn oval_path(t: *mut Tile, center: V, w: f64, h: f64, angle: f64, col: u32) {
-    let mut outline: [V; 64] = [zeroed::<V>(); 64];
+    let mut outline: [V; 64] = [V::default(); 64];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[V; 64]>() / size_of::<V>()) as i32)) {
@@ -3214,8 +3172,7 @@ unsafe fn oval_path(t: *mut Tile, center: V, w: f64, h: f64, angle: f64, col: u3
                 let a: f64 = ((i as f64)
                     * ((2.0f64 * 3.141592653589793f64)
                         / (((size_of::<[V; 64]>() / size_of::<V>()) as i32) as f64)));
-                (*(&raw mut outline as *mut V).offset(i as isize)) =
-                    add(center, rotate(v(w * cos(a), h * sin(a)), angle));
+                outline[i as usize] = add(center, rotate(v(w * cos(a), h * sin(a)), angle));
             }
             i += 1;
         }
@@ -3229,14 +3186,13 @@ unsafe fn oval_path(t: *mut Tile, center: V, w: f64, h: f64, angle: f64, col: u3
 }
 
 unsafe fn damask_path(t: *mut Tile, center: V, sign: i32, source: *mut V, n: i32, col: u32) {
-    let mut outline: [V; 97] = [zeroed::<V>(); 97];
+    let mut outline: [V; 97] = [V::default(); 97];
     let mut len: i32 = 0;
-    (*(&raw mut outline as *mut V).offset({
-        let place = &raw mut len;
-        let old = *place;
-        *place += 1;
+    outline[{
+        let old = len;
+        len += 1;
         old
-    } as isize)) = *source.offset(0isize);
+    } as usize] = *source.offset(0isize);
     {
         let mut i: i32 = 0;
         while i + 3 < n {
@@ -3255,13 +3211,11 @@ unsafe fn damask_path(t: *mut Tile, center: V, sign: i32, source: *mut V, n: i32
                                 mul(*source.offset((i + 2) as isize), 3.0f64 * r * f * f),
                                 mul(*source.offset((i + 3) as isize), f * f * f),
                             );
-                            (*(&raw mut outline as *mut V).offset({
-                                let place = &raw mut len;
-                                let old = *place;
-                                *place += 1;
+                            outline[{
+                                let old = len;
+                                len += 1;
                                 old
-                            }
-                                as isize)) = add(a, b);
+                            } as usize] = add(a, b);
                         }
                         k += 1;
                     }
@@ -3273,12 +3227,9 @@ unsafe fn damask_path(t: *mut Tile, center: V, sign: i32, source: *mut V, n: i32
     {
         let mut i: i32 = 0;
         while i < len {
-            (*(&raw mut outline as *mut V).offset(i as isize)) = add(
+            outline[i as usize] = add(
                 center,
-                v(
-                    (sign as f64) * (*(&raw mut outline as *mut V).offset(i as isize)).x,
-                    (*(&raw mut outline as *mut V).offset(i as isize)).y,
-                ),
+                v((sign as f64) * outline[i as usize].x, outline[i as usize].y),
             );
             i += 1;
         }
@@ -3287,126 +3238,120 @@ unsafe fn damask_path(t: *mut Tile, center: V, sign: i32, source: *mut V, n: i32
 }
 
 unsafe extern "C" fn damask_tile(t: *mut Tile) {
-    static mut center_leaf: [V; 7] = unsafe {
-        [
-            V {
-                x: 0.0f64,
-                y: -120i32 as f64,
-            },
-            V {
-                x: 30.0f64,
-                y: -80i32 as f64,
-            },
-            V {
-                x: 62.0f64,
-                y: -30i32 as f64,
-            },
-            V {
-                x: 46.0f64,
-                y: 30.0f64,
-            },
-            V {
-                x: 36.0f64,
-                y: 70.0f64,
-            },
-            V {
-                x: 14.0f64,
-                y: 96.0f64,
-            },
-            V {
-                x: 0.0f64,
-                y: 120.0f64,
-            },
-        ]
-    };
-    static mut scroll: [V; 13] = unsafe {
-        [
-            V {
-                x: 40.0f64,
-                y: -20i32 as f64,
-            },
-            V {
-                x: 90.0f64,
-                y: -70i32 as f64,
-            },
-            V {
-                x: 130.0f64,
-                y: -20i32 as f64,
-            },
-            V {
-                x: 110.0f64,
-                y: 30.0f64,
-            },
-            V {
-                x: 98.0f64,
-                y: 60.0f64,
-            },
-            V {
-                x: 70.0f64,
-                y: 56.0f64,
-            },
-            V {
-                x: 72.0f64,
-                y: 30.0f64,
-            },
-            V {
-                x: 74.0f64,
-                y: 10.0f64,
-            },
-            V {
-                x: 96.0f64,
-                y: 12.0f64,
-            },
-            V {
-                x: 92.0f64,
-                y: 26.0f64,
-            },
-            V {
-                x: 100.0f64,
-                y: -4i32 as f64,
-            },
-            V {
-                x: 70.0f64,
-                y: -20i32 as f64,
-            },
-            V {
-                x: 52.0f64,
-                y: 4.0f64,
-            },
-        ]
-    };
-    static mut bottom: [V; 7] = unsafe {
-        [
-            V {
-                x: 20.0f64,
-                y: 96.0f64,
-            },
-            V {
-                x: 60.0f64,
-                y: 110.0f64,
-            },
-            V {
-                x: 92.0f64,
-                y: 96.0f64,
-            },
-            V {
-                x: 100.0f64,
-                y: 70.0f64,
-            },
-            V {
-                x: 80.0f64,
-                y: 88.0f64,
-            },
-            V {
-                x: 50.0f64,
-                y: 92.0f64,
-            },
-            V {
-                x: 20.0f64,
-                y: 84.0f64,
-            },
-        ]
-    };
+    static mut center_leaf: [V; 7] = [
+        V {
+            x: 0.0f64,
+            y: -120i32 as f64,
+        },
+        V {
+            x: 30.0f64,
+            y: -80i32 as f64,
+        },
+        V {
+            x: 62.0f64,
+            y: -30i32 as f64,
+        },
+        V {
+            x: 46.0f64,
+            y: 30.0f64,
+        },
+        V {
+            x: 36.0f64,
+            y: 70.0f64,
+        },
+        V {
+            x: 14.0f64,
+            y: 96.0f64,
+        },
+        V {
+            x: 0.0f64,
+            y: 120.0f64,
+        },
+    ];
+    static mut scroll: [V; 13] = [
+        V {
+            x: 40.0f64,
+            y: -20i32 as f64,
+        },
+        V {
+            x: 90.0f64,
+            y: -70i32 as f64,
+        },
+        V {
+            x: 130.0f64,
+            y: -20i32 as f64,
+        },
+        V {
+            x: 110.0f64,
+            y: 30.0f64,
+        },
+        V {
+            x: 98.0f64,
+            y: 60.0f64,
+        },
+        V {
+            x: 70.0f64,
+            y: 56.0f64,
+        },
+        V {
+            x: 72.0f64,
+            y: 30.0f64,
+        },
+        V {
+            x: 74.0f64,
+            y: 10.0f64,
+        },
+        V {
+            x: 96.0f64,
+            y: 12.0f64,
+        },
+        V {
+            x: 92.0f64,
+            y: 26.0f64,
+        },
+        V {
+            x: 100.0f64,
+            y: -4i32 as f64,
+        },
+        V {
+            x: 70.0f64,
+            y: -20i32 as f64,
+        },
+        V {
+            x: 52.0f64,
+            y: 4.0f64,
+        },
+    ];
+    static mut bottom: [V; 7] = [
+        V {
+            x: 20.0f64,
+            y: 96.0f64,
+        },
+        V {
+            x: 60.0f64,
+            y: 110.0f64,
+        },
+        V {
+            x: 92.0f64,
+            y: 96.0f64,
+        },
+        V {
+            x: 100.0f64,
+            y: 70.0f64,
+        },
+        V {
+            x: 80.0f64,
+            y: 88.0f64,
+        },
+        V {
+            x: 50.0f64,
+            y: 92.0f64,
+        },
+        V {
+            x: 20.0f64,
+            y: 84.0f64,
+        },
+    ];
     let bg: u32 = color(text((*t).params, c"color".as_ptr().cast_mut()), 15262160u32);
     let fg: u32 = color(
         text((*t).params, c"color2".as_ptr().cast_mut()),
@@ -3524,245 +3469,243 @@ struct GeneratorsRecord1416 {
     pub draw: *mut c_void,
     pub seed: i32,
 }
-static mut generators: [GeneratorsRecord1416; 47] = unsafe {
-    [
-        GeneratorsRecord1416 {
-            id: c"wood-grain".as_ptr().cast_mut(),
-            draw: grain_tile as *mut c_void,
-            seed: 3,
-        },
-        GeneratorsRecord1416 {
-            id: c"wood-planks".as_ptr().cast_mut(),
-            draw: planks_tile as *mut c_void,
-            seed: 7,
-        },
-        GeneratorsRecord1416 {
-            id: c"herringbone".as_ptr().cast_mut(),
-            draw: pattern_wood as *mut c_void,
-            seed: 5,
-        },
-        GeneratorsRecord1416 {
-            id: c"osb".as_ptr().cast_mut(),
-            draw: osb_tile as *mut c_void,
-            seed: 191,
-        },
-        GeneratorsRecord1416 {
-            id: c"damask".as_ptr().cast_mut(),
-            draw: damask_tile as *mut c_void,
-            seed: 0,
-        },
-        GeneratorsRecord1416 {
-            id: c"brushed".as_ptr().cast_mut(),
-            draw: brushed_tile as *mut c_void,
-            seed: 167,
-        },
-        GeneratorsRecord1416 {
-            id: c"spangle".as_ptr().cast_mut(),
-            draw: spangle_tile as *mut c_void,
-            seed: 173,
-        },
-        GeneratorsRecord1416 {
-            id: c"foliage".as_ptr().cast_mut(),
-            draw: foliage_tile as *mut c_void,
-            seed: 179,
-        },
-        GeneratorsRecord1416 {
-            id: c"bark".as_ptr().cast_mut(),
-            draw: bark_tile as *mut c_void,
-            seed: 181,
-        },
-        GeneratorsRecord1416 {
-            id: c"fiber".as_ptr().cast_mut(),
-            draw: fiber_tile as *mut c_void,
-            seed: 193,
-        },
-        GeneratorsRecord1416 {
-            id: c"terrazzo".as_ptr().cast_mut(),
-            draw: solid_tile as *mut c_void,
-            seed: 127,
-        },
-        GeneratorsRecord1416 {
-            id: c"speckle".as_ptr().cast_mut(),
-            draw: solid_tile as *mut c_void,
-            seed: 131,
-        },
-        GeneratorsRecord1416 {
-            id: c"carpet".as_ptr().cast_mut(),
-            draw: carpet_tile as *mut c_void,
-            seed: 137,
-        },
-        GeneratorsRecord1416 {
-            id: c"fabric".as_ptr().cast_mut(),
-            draw: woven_tile as *mut c_void,
-            seed: 139,
-        },
-        GeneratorsRecord1416 {
-            id: c"velvet".as_ptr().cast_mut(),
-            draw: velvet_tile as *mut c_void,
-            seed: 149,
-        },
-        GeneratorsRecord1416 {
-            id: c"leather".as_ptr().cast_mut(),
-            draw: leather_tile as *mut c_void,
-            seed: 151,
-        },
-        GeneratorsRecord1416 {
-            id: c"wallpaper-stripes".as_ptr().cast_mut(),
-            draw: paper_tile as *mut c_void,
-            seed: 157,
-        },
-        GeneratorsRecord1416 {
-            id: c"grasscloth".as_ptr().cast_mut(),
-            draw: grasscloth_tile as *mut c_void,
-            seed: 163,
-        },
-        GeneratorsRecord1416 {
-            id: c"mulch".as_ptr().cast_mut(),
-            draw: mulch_tile as *mut c_void,
-            seed: 97,
-        },
-        GeneratorsRecord1416 {
-            id: c"grass".as_ptr().cast_mut(),
-            draw: grass_tile as *mut c_void,
-            seed: 101,
-        },
-        GeneratorsRecord1416 {
-            id: c"soil".as_ptr().cast_mut(),
-            draw: soil_tile as *mut c_void,
-            seed: 103,
-        },
-        GeneratorsRecord1416 {
-            id: c"water".as_ptr().cast_mut(),
-            draw: water_tile as *mut c_void,
-            seed: 107,
-        },
-        GeneratorsRecord1416 {
-            id: c"granite".as_ptr().cast_mut(),
-            draw: granite_tile as *mut c_void,
-            seed: 109,
-        },
-        GeneratorsRecord1416 {
-            id: c"marble".as_ptr().cast_mut(),
-            draw: marble_tile as *mut c_void,
-            seed: 113,
-        },
-        GeneratorsRecord1416 {
-            id: c"concrete".as_ptr().cast_mut(),
-            draw: concrete_tile as *mut c_void,
-            seed: 73,
-        },
-        GeneratorsRecord1416 {
-            id: c"broom".as_ptr().cast_mut(),
-            draw: concrete_tile as *mut c_void,
-            seed: 73,
-        },
-        GeneratorsRecord1416 {
-            id: c"asphalt".as_ptr().cast_mut(),
-            draw: asphalt_tile as *mut c_void,
-            seed: 79,
-        },
-        GeneratorsRecord1416 {
-            id: c"pavers".as_ptr().cast_mut(),
-            draw: pavers_tile as *mut c_void,
-            seed: 83,
-        },
-        GeneratorsRecord1416 {
-            id: c"gravel".as_ptr().cast_mut(),
-            draw: gravel_tile as *mut c_void,
-            seed: 89,
-        },
-        GeneratorsRecord1416 {
-            id: c"lap-siding".as_ptr().cast_mut(),
-            draw: lap_tile as *mut c_void,
-            seed: 59,
-        },
-        GeneratorsRecord1416 {
-            id: c"board-batten".as_ptr().cast_mut(),
-            draw: batten_tile as *mut c_void,
-            seed: 61,
-        },
-        GeneratorsRecord1416 {
-            id: c"stucco".as_ptr().cast_mut(),
-            draw: stucco_tile as *mut c_void,
-            seed: 67,
-        },
-        GeneratorsRecord1416 {
-            id: c"log".as_ptr().cast_mut(),
-            draw: logs_tile as *mut c_void,
-            seed: 71,
-        },
-        GeneratorsRecord1416 {
-            id: c"shingles".as_ptr().cast_mut(),
-            draw: shingles_tile as *mut c_void,
-            seed: 37,
-        },
-        GeneratorsRecord1416 {
-            id: c"standing-seam".as_ptr().cast_mut(),
-            draw: seam_tile as *mut c_void,
-            seed: 41,
-        },
-        GeneratorsRecord1416 {
-            id: c"barrel-tile".as_ptr().cast_mut(),
-            draw: barrel_tile as *mut c_void,
-            seed: 43,
-        },
-        GeneratorsRecord1416 {
-            id: c"slate".as_ptr().cast_mut(),
-            draw: slate_tile as *mut c_void,
-            seed: 47,
-        },
-        GeneratorsRecord1416 {
-            id: c"cedar-shake".as_ptr().cast_mut(),
-            draw: shake_tile as *mut c_void,
-            seed: 53,
-        },
-        GeneratorsRecord1416 {
-            id: c"ashlar".as_ptr().cast_mut(),
-            draw: cut_stone as *mut c_void,
-            seed: 23,
-        },
-        GeneratorsRecord1416 {
-            id: c"ledgestone".as_ptr().cast_mut(),
-            draw: cut_stone as *mut c_void,
-            seed: 31,
-        },
-        GeneratorsRecord1416 {
-            id: c"fieldstone".as_ptr().cast_mut(),
-            draw: field_stone as *mut c_void,
-            seed: 29,
-        },
-        GeneratorsRecord1416 {
-            id: c"tile-grid".as_ptr().cast_mut(),
-            draw: tiled as *mut c_void,
-            seed: 11,
-        },
-        GeneratorsRecord1416 {
-            id: c"checker".as_ptr().cast_mut(),
-            draw: tiled as *mut c_void,
-            seed: 11,
-        },
-        GeneratorsRecord1416 {
-            id: c"subway".as_ptr().cast_mut(),
-            draw: tiled as *mut c_void,
-            seed: 11,
-        },
-        GeneratorsRecord1416 {
-            id: c"hex-tile".as_ptr().cast_mut(),
-            draw: round_tile as *mut c_void,
-            seed: 13,
-        },
-        GeneratorsRecord1416 {
-            id: c"penny-tile".as_ptr().cast_mut(),
-            draw: round_tile as *mut c_void,
-            seed: 17,
-        },
-        GeneratorsRecord1416 {
-            id: c"brick".as_ptr().cast_mut(),
-            draw: brick_tile as *mut c_void,
-            seed: 19,
-        },
-    ]
-};
+const GENERATORS: [GeneratorsRecord1416; 47] = [
+    GeneratorsRecord1416 {
+        id: c"wood-grain".as_ptr().cast_mut(),
+        draw: grain_tile as *mut c_void,
+        seed: 3,
+    },
+    GeneratorsRecord1416 {
+        id: c"wood-planks".as_ptr().cast_mut(),
+        draw: planks_tile as *mut c_void,
+        seed: 7,
+    },
+    GeneratorsRecord1416 {
+        id: c"herringbone".as_ptr().cast_mut(),
+        draw: pattern_wood as *mut c_void,
+        seed: 5,
+    },
+    GeneratorsRecord1416 {
+        id: c"osb".as_ptr().cast_mut(),
+        draw: osb_tile as *mut c_void,
+        seed: 191,
+    },
+    GeneratorsRecord1416 {
+        id: c"damask".as_ptr().cast_mut(),
+        draw: damask_tile as *mut c_void,
+        seed: 0,
+    },
+    GeneratorsRecord1416 {
+        id: c"brushed".as_ptr().cast_mut(),
+        draw: brushed_tile as *mut c_void,
+        seed: 167,
+    },
+    GeneratorsRecord1416 {
+        id: c"spangle".as_ptr().cast_mut(),
+        draw: spangle_tile as *mut c_void,
+        seed: 173,
+    },
+    GeneratorsRecord1416 {
+        id: c"foliage".as_ptr().cast_mut(),
+        draw: foliage_tile as *mut c_void,
+        seed: 179,
+    },
+    GeneratorsRecord1416 {
+        id: c"bark".as_ptr().cast_mut(),
+        draw: bark_tile as *mut c_void,
+        seed: 181,
+    },
+    GeneratorsRecord1416 {
+        id: c"fiber".as_ptr().cast_mut(),
+        draw: fiber_tile as *mut c_void,
+        seed: 193,
+    },
+    GeneratorsRecord1416 {
+        id: c"terrazzo".as_ptr().cast_mut(),
+        draw: solid_tile as *mut c_void,
+        seed: 127,
+    },
+    GeneratorsRecord1416 {
+        id: c"speckle".as_ptr().cast_mut(),
+        draw: solid_tile as *mut c_void,
+        seed: 131,
+    },
+    GeneratorsRecord1416 {
+        id: c"carpet".as_ptr().cast_mut(),
+        draw: carpet_tile as *mut c_void,
+        seed: 137,
+    },
+    GeneratorsRecord1416 {
+        id: c"fabric".as_ptr().cast_mut(),
+        draw: woven_tile as *mut c_void,
+        seed: 139,
+    },
+    GeneratorsRecord1416 {
+        id: c"velvet".as_ptr().cast_mut(),
+        draw: velvet_tile as *mut c_void,
+        seed: 149,
+    },
+    GeneratorsRecord1416 {
+        id: c"leather".as_ptr().cast_mut(),
+        draw: leather_tile as *mut c_void,
+        seed: 151,
+    },
+    GeneratorsRecord1416 {
+        id: c"wallpaper-stripes".as_ptr().cast_mut(),
+        draw: paper_tile as *mut c_void,
+        seed: 157,
+    },
+    GeneratorsRecord1416 {
+        id: c"grasscloth".as_ptr().cast_mut(),
+        draw: grasscloth_tile as *mut c_void,
+        seed: 163,
+    },
+    GeneratorsRecord1416 {
+        id: c"mulch".as_ptr().cast_mut(),
+        draw: mulch_tile as *mut c_void,
+        seed: 97,
+    },
+    GeneratorsRecord1416 {
+        id: c"grass".as_ptr().cast_mut(),
+        draw: grass_tile as *mut c_void,
+        seed: 101,
+    },
+    GeneratorsRecord1416 {
+        id: c"soil".as_ptr().cast_mut(),
+        draw: soil_tile as *mut c_void,
+        seed: 103,
+    },
+    GeneratorsRecord1416 {
+        id: c"water".as_ptr().cast_mut(),
+        draw: water_tile as *mut c_void,
+        seed: 107,
+    },
+    GeneratorsRecord1416 {
+        id: c"granite".as_ptr().cast_mut(),
+        draw: granite_tile as *mut c_void,
+        seed: 109,
+    },
+    GeneratorsRecord1416 {
+        id: c"marble".as_ptr().cast_mut(),
+        draw: marble_tile as *mut c_void,
+        seed: 113,
+    },
+    GeneratorsRecord1416 {
+        id: c"concrete".as_ptr().cast_mut(),
+        draw: concrete_tile as *mut c_void,
+        seed: 73,
+    },
+    GeneratorsRecord1416 {
+        id: c"broom".as_ptr().cast_mut(),
+        draw: concrete_tile as *mut c_void,
+        seed: 73,
+    },
+    GeneratorsRecord1416 {
+        id: c"asphalt".as_ptr().cast_mut(),
+        draw: asphalt_tile as *mut c_void,
+        seed: 79,
+    },
+    GeneratorsRecord1416 {
+        id: c"pavers".as_ptr().cast_mut(),
+        draw: pavers_tile as *mut c_void,
+        seed: 83,
+    },
+    GeneratorsRecord1416 {
+        id: c"gravel".as_ptr().cast_mut(),
+        draw: gravel_tile as *mut c_void,
+        seed: 89,
+    },
+    GeneratorsRecord1416 {
+        id: c"lap-siding".as_ptr().cast_mut(),
+        draw: lap_tile as *mut c_void,
+        seed: 59,
+    },
+    GeneratorsRecord1416 {
+        id: c"board-batten".as_ptr().cast_mut(),
+        draw: batten_tile as *mut c_void,
+        seed: 61,
+    },
+    GeneratorsRecord1416 {
+        id: c"stucco".as_ptr().cast_mut(),
+        draw: stucco_tile as *mut c_void,
+        seed: 67,
+    },
+    GeneratorsRecord1416 {
+        id: c"log".as_ptr().cast_mut(),
+        draw: logs_tile as *mut c_void,
+        seed: 71,
+    },
+    GeneratorsRecord1416 {
+        id: c"shingles".as_ptr().cast_mut(),
+        draw: shingles_tile as *mut c_void,
+        seed: 37,
+    },
+    GeneratorsRecord1416 {
+        id: c"standing-seam".as_ptr().cast_mut(),
+        draw: seam_tile as *mut c_void,
+        seed: 41,
+    },
+    GeneratorsRecord1416 {
+        id: c"barrel-tile".as_ptr().cast_mut(),
+        draw: barrel_tile as *mut c_void,
+        seed: 43,
+    },
+    GeneratorsRecord1416 {
+        id: c"slate".as_ptr().cast_mut(),
+        draw: slate_tile as *mut c_void,
+        seed: 47,
+    },
+    GeneratorsRecord1416 {
+        id: c"cedar-shake".as_ptr().cast_mut(),
+        draw: shake_tile as *mut c_void,
+        seed: 53,
+    },
+    GeneratorsRecord1416 {
+        id: c"ashlar".as_ptr().cast_mut(),
+        draw: cut_stone as *mut c_void,
+        seed: 23,
+    },
+    GeneratorsRecord1416 {
+        id: c"ledgestone".as_ptr().cast_mut(),
+        draw: cut_stone as *mut c_void,
+        seed: 31,
+    },
+    GeneratorsRecord1416 {
+        id: c"fieldstone".as_ptr().cast_mut(),
+        draw: field_stone as *mut c_void,
+        seed: 29,
+    },
+    GeneratorsRecord1416 {
+        id: c"tile-grid".as_ptr().cast_mut(),
+        draw: tiled as *mut c_void,
+        seed: 11,
+    },
+    GeneratorsRecord1416 {
+        id: c"checker".as_ptr().cast_mut(),
+        draw: tiled as *mut c_void,
+        seed: 11,
+    },
+    GeneratorsRecord1416 {
+        id: c"subway".as_ptr().cast_mut(),
+        draw: tiled as *mut c_void,
+        seed: 11,
+    },
+    GeneratorsRecord1416 {
+        id: c"hex-tile".as_ptr().cast_mut(),
+        draw: round_tile as *mut c_void,
+        seed: 13,
+    },
+    GeneratorsRecord1416 {
+        id: c"penny-tile".as_ptr().cast_mut(),
+        draw: round_tile as *mut c_void,
+        seed: 17,
+    },
+    GeneratorsRecord1416 {
+        id: c"brick".as_ptr().cast_mut(),
+        draw: brick_tile as *mut c_void,
+        seed: 19,
+    },
+];
 #[no_mangle]
 pub unsafe extern "C" fn generator_seed(key: *mut i8) -> i32 {
     {
@@ -3771,13 +3714,8 @@ pub unsafe extern "C" fn generator_seed(key: *mut i8) -> i32 {
             < ((size_of::<[GeneratorsRecord1416; 47]>() / size_of::<GeneratorsRecord1416>())
                 as i32))
         {
-            if strcmp(
-                key,
-                (*(&raw mut generators as *mut GeneratorsRecord1416).offset(i as isize)).id,
-            ) == 0
-            {
-                return (*(&raw mut generators as *mut GeneratorsRecord1416).offset(i as isize))
-                    .seed;
+            if strcmp(key, GENERATORS[i as usize].id) == 0 {
+                return GENERATORS[i as usize].seed;
             }
             i += 1;
         }
@@ -3803,11 +3741,7 @@ pub unsafe extern "C" fn generate_texture(map: *mut MaterialMap, pixels: i32) ->
                 as i32))
         {
             {
-                if !(strcmp(
-                    key,
-                    (*(&raw mut generators as *mut GeneratorsRecord1416).offset(i as isize)).id,
-                ) == 0)
-                {
+                if !(strcmp(key, GENERATORS[i as usize].id) == 0) {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -3852,11 +3786,7 @@ pub unsafe extern "C" fn generate_texture(map: *mut MaterialMap, pixels: i32) ->
                     kind: key,
                     size: pixels,
                     step: 512.0f64 / (pixels as f64),
-                    seed: tile_seed(
-                        p,
-                        (*(&raw mut generators as *mut GeneratorsRecord1416).offset(i as isize))
-                            .seed,
-                    ),
+                    seed: tile_seed(PlanRef::from_raw(p), GENERATORS[i as usize].seed),
                 };
                 (*map).width = {
                     let value = pixels;
@@ -3870,7 +3800,7 @@ pub unsafe extern "C" fn generate_texture(map: *mut MaterialMap, pixels: i32) ->
                 (*map).relief = (resize(null_mut::<c_void>(), (pixels as usize) * (pixels as usize))
                     as *mut u8);
                 transmute::<*mut c_void, unsafe extern "C" fn(*mut Tile)>(
-                    (*(&raw mut generators as *mut GeneratorsRecord1416).offset(i as isize)).draw,
+                    GENERATORS[i as usize].draw,
                 )(&raw mut t);
                 drop(p);
                 return true;

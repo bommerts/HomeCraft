@@ -2,7 +2,7 @@ use crate::*;
 #[no_mangle]
 pub unsafe extern "C" fn init_gl(dc: *mut c_void, bitmap: bool) -> bool {
     app.dc = dc;
-    let mut desc: tagPIXELFORMATDESCRIPTOR = zeroed::<tagPIXELFORMATDESCRIPTOR>();
+    let mut desc: tagPIXELFORMATDESCRIPTOR = tagPIXELFORMATDESCRIPTOR::default();
     desc.nSize = (size_of::<tagPIXELFORMATDESCRIPTOR>() as u16);
     desc.nVersion = 1u16;
     desc.dwFlags = (32 | (if (bitmap as i32) != 0 { 8 } else { (4 | 1) })) as u32;
@@ -188,9 +188,8 @@ unsafe fn new_texture() -> u32 {
             (((app.texture_count as usize) + 1usize) * size_of::<u32>()),
         ) as *mut u32);
         (*app.texture_names.offset({
-            let place = &raw mut app.texture_count;
-            let old = *place;
-            *place += 1;
+            let old = app.texture_count;
+            app.texture_count += 1;
             old
         } as isize)) = name;
     }
@@ -225,9 +224,9 @@ unsafe fn bind_surface(d: *mut Display, index: i32, map: *mut MaterialMap) {
         {
             let mut i: i32 = 0;
             while i < 3 {
-                (*(&raw mut emission as *mut f32).offset(i as isize)) =
-                    (((*map).glow * ((((*map).light >> (16 - 8 * i)) & 255u32) as f64)) / 255.0f64)
-                        as f32;
+                emission[i as usize] = (((*map).glow
+                    * ((((*map).light >> (16 - 8 * i)) & 255u32) as f64))
+                    / 255.0f64) as f32;
                 i += 1;
             }
         }
@@ -320,7 +319,7 @@ unsafe fn collect_edges(d: *mut Display, a: V3, b: V3, c: V3) {
         let mut i: i32 = 0;
         while i < 3 {
             {
-                let x: V3 = *(&raw mut q as *mut V3).offset(i as isize);
+                let x: V3 = q[i as usize];
                 if !(*d).bounds.valid {
                     (*d).low = {
                         let value = x.y;
@@ -415,47 +414,45 @@ pub unsafe extern "C" fn drawing_edges(mode: i32, o: *mut Json) -> DrawingEdges 
 }
 
 unsafe fn shell_layer(layer: *mut i8) -> bool {
-    static mut names: [*mut i8; 33] = unsafe {
-        [
-            c"walls".as_ptr().cast_mut(),
-            c"floors".as_ptr().cast_mut(),
-            c"ceilings".as_ptr().cast_mut(),
-            c"roof".as_ptr().cast_mut(),
-            c"roofs".as_ptr().cast_mut(),
-            c"foundation".as_ptr().cast_mut(),
-            c"foundations".as_ptr().cast_mut(),
-            c"framing".as_ptr().cast_mut(),
-            c"doors".as_ptr().cast_mut(),
-            c"windows".as_ptr().cast_mut(),
-            c"stairs".as_ptr().cast_mut(),
-            c"railings".as_ptr().cast_mut(),
-            c"decks".as_ptr().cast_mut(),
-            c"porches".as_ptr().cast_mut(),
-            c"columns".as_ptr().cast_mut(),
-            c"beams".as_ptr().cast_mut(),
-            c"structure".as_ptr().cast_mut(),
-            c"soffits".as_ptr().cast_mut(),
-            c"moldings".as_ptr().cast_mut(),
-            c"trim".as_ptr().cast_mut(),
-            c"gutters".as_ptr().cast_mut(),
-            c"fascia".as_ptr().cast_mut(),
-            c"skylights".as_ptr().cast_mut(),
-            c"dormers".as_ptr().cast_mut(),
-            c"chimneys".as_ptr().cast_mut(),
-            c"ceiling-framing".as_ptr().cast_mut(),
-            c"roof-framing".as_ptr().cast_mut(),
-            c"wall-framing".as_ptr().cast_mut(),
-            c"floor-framing".as_ptr().cast_mut(),
-            c"corner-trim".as_ptr().cast_mut(),
-            c"ceiling-planes".as_ptr().cast_mut(),
-            c"slabs".as_ptr().cast_mut(),
-            c"wall-regions".as_ptr().cast_mut(),
-        ]
-    };
+    const NAMES: [*mut i8; 33] = [
+        c"walls".as_ptr().cast_mut(),
+        c"floors".as_ptr().cast_mut(),
+        c"ceilings".as_ptr().cast_mut(),
+        c"roof".as_ptr().cast_mut(),
+        c"roofs".as_ptr().cast_mut(),
+        c"foundation".as_ptr().cast_mut(),
+        c"foundations".as_ptr().cast_mut(),
+        c"framing".as_ptr().cast_mut(),
+        c"doors".as_ptr().cast_mut(),
+        c"windows".as_ptr().cast_mut(),
+        c"stairs".as_ptr().cast_mut(),
+        c"railings".as_ptr().cast_mut(),
+        c"decks".as_ptr().cast_mut(),
+        c"porches".as_ptr().cast_mut(),
+        c"columns".as_ptr().cast_mut(),
+        c"beams".as_ptr().cast_mut(),
+        c"structure".as_ptr().cast_mut(),
+        c"soffits".as_ptr().cast_mut(),
+        c"moldings".as_ptr().cast_mut(),
+        c"trim".as_ptr().cast_mut(),
+        c"gutters".as_ptr().cast_mut(),
+        c"fascia".as_ptr().cast_mut(),
+        c"skylights".as_ptr().cast_mut(),
+        c"dormers".as_ptr().cast_mut(),
+        c"chimneys".as_ptr().cast_mut(),
+        c"ceiling-framing".as_ptr().cast_mut(),
+        c"roof-framing".as_ptr().cast_mut(),
+        c"wall-framing".as_ptr().cast_mut(),
+        c"floor-framing".as_ptr().cast_mut(),
+        c"corner-trim".as_ptr().cast_mut(),
+        c"ceiling-planes".as_ptr().cast_mut(),
+        c"slabs".as_ptr().cast_mut(),
+        c"wall-regions".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 33]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(layer, *(&raw mut names as *mut *mut i8).offset(i as isize)) == 0 {
+            if strcmp(layer, NAMES[i as usize]) == 0 {
                 return true;
             }
             i += 1;
@@ -671,12 +668,12 @@ unsafe fn record_outline(d: *mut Display) {
             (((ink >> 16) as u64) & 255u64) as u8,
             140u8,
         );
-        let mut box_: [V3; 8] = [zeroed::<V3>(); 8];
+        let mut box_: [V3; 8] = [V3::default(); 8];
         {
             let mut i: i32 = 0;
             while i < 8 {
                 {
-                    (*(&raw mut box_ as *mut V3).offset(i as isize)) = V3 {
+                    box_[i as usize] = V3 {
                         x: if (i & 1) != 0 {
                             ((*d).bounds.hi.x + 0.5f64)
                         } else {
@@ -697,11 +694,11 @@ unsafe fn record_outline(d: *mut Display) {
                         let mut bit: i32 = 1;
                         while bit <= 4 {
                             if (i & bit) != 0 {
-                                let j: V3 = *(&raw mut box_ as *mut V3).offset((i ^ bit) as isize);
+                                let j: V3 = box_[(i ^ bit) as usize];
                                 glVertex3d(
-                                    (*(&raw mut box_ as *mut V3).offset(i as isize)).x,
-                                    (*(&raw mut box_ as *mut V3).offset(i as isize)).y,
-                                    (*(&raw mut box_ as *mut V3).offset(i as isize)).z,
+                                    box_[i as usize].x,
+                                    box_[i as usize].y,
+                                    box_[i as usize].z,
                                 );
                                 glVertex3d(j.x, j.y, j.z);
                             }
@@ -835,9 +832,8 @@ unsafe fn save_pane(
         alpha = (*map).opacity * (1.0f64 - (*map).transmission * 0.7f64);
     }
     (*(*d).panes.offset({
-        let place = &raw mut (*d).n_panes;
-        let old = *place;
-        *place += 1;
+        let old = (*d).n_panes;
+        (*d).n_panes += 1;
         old
     } as isize)) = Pane {
         a: a,
@@ -1096,7 +1092,7 @@ pub unsafe extern "C" fn clear_camera() {
     app.camera_moved = false;
     app.focus_length = 0.0f64;
     app.fit_aspect = 0.0f64;
-    app.fit_box = zeroed::<ViewBox>();
+    app.fit_box = ViewBox::default();
 }
 
 #[no_mangle]
@@ -1123,7 +1119,7 @@ pub unsafe extern "C" fn current_camera() -> *mut Json {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct MeasureView {
     pub house: ViewBox,
     pub contents: ViewBox,
@@ -1207,13 +1203,13 @@ unsafe extern "C" fn measure_vertex_range(ctx: *mut c_void, a: V3, b: V3, c: V3,
 }
 
 unsafe fn overview_box(view: i32) -> ViewBox {
-    let mut m: MeasureView = zeroed::<MeasureView>();
+    let mut m: MeasureView = MeasureView::default();
     m.current = &raw mut m.house;
     let floor0: bool = view == FLOOR_VIEW;
     let mut s: Scene = Scene {
         lib: app.lib,
         plan: plan(),
-        triangle: measure_vertex_range as *mut c_void,
+        triangle: Triangle::new(measure_vertex_range),
         user: &raw mut m as *mut c_void,
         framing: view == FRAME_VIEW,
         only_level: (if (floor0 as i32) != 0 {
@@ -1222,10 +1218,10 @@ unsafe fn overview_box(view: i32) -> ViewBox {
             null_mut::<i8>()
         }),
         omit_roofs: floor0,
-        glass: measure_vertex_range as *mut c_void,
+        glass: Triangle::new(measure_vertex_range),
         skip_terrain: true,
         part: measure_part as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     scene_build(&raw mut s);
     if m.house.valid {
@@ -1288,7 +1284,7 @@ unsafe fn frame_box_view(
                 z: 1100.0f64,
             };
             return Overview {
-                target: zeroed::<V3>(),
+                target: V3::default(),
                 distance: sqrt(dot3(home, home)),
                 yaw: atan2(home.x, home.z),
                 pitch: atan2(home.y, hypot(home.x, home.z)),
@@ -1306,7 +1302,7 @@ unsafe fn frame_box_view(
                 z: 120.0f64,
             },
             valid: true,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let back: V3 = normalized(direction);
@@ -1330,11 +1326,11 @@ unsafe fn frame_box_view(
         pose.distance = (0.98f64 * r) / sin(fmin(half, atan(tan(half) * aspect)));
         return pose;
     }
-    let mut points: [V3; 8] = [zeroed::<V3>(); 8];
+    let mut points: [V3; 8] = [V3::default(); 8];
     {
         let mut i: i32 = 0;
         while i < 8 {
-            (*(&raw mut points as *mut V3).offset(i as isize)) = V3 {
+            points[i as usize] = V3 {
                 x: if (i & 1) != 0 { box_.hi.x } else { box_.lo.x },
                 y: if (i & 2) != 0 { box_.hi.y } else { box_.lo.y },
                 z: if (i & 4) != 0 { box_.hi.z } else { box_.lo.z },
@@ -1347,34 +1343,26 @@ unsafe fn frame_box_view(
         let mut pass: i32 = 0;
         'cycle2: while pass < 4 {
             {
-                let mut p: [V3; 8] = [zeroed::<V3>(); 8];
+                let mut p: [V3; 8] = [V3::default(); 8];
                 pose.distance = 1.0f64;
                 {
                     let mut i: i32 = 0;
                     while i < 8 {
                         {
-                            let d: V3 = plus(
-                                *(&raw mut points as *mut V3).offset(i as isize),
-                                times(pose.target, -1i32 as f64),
-                            );
-                            (*(&raw mut p as *mut V3).offset(i as isize)) = V3 {
+                            let d: V3 = plus(points[i as usize], times(pose.target, -1i32 as f64));
+                            p[i as usize] = V3 {
                                 x: dot3(d, right),
                                 y: dot3(d, up),
                                 z: dot3(d, back),
                             };
-                            let extent: f64 = fmax(
-                                fabs((*(&raw mut p as *mut V3).offset(i as isize)).x) / aspect,
-                                fabs((*(&raw mut p as *mut V3).offset(i as isize)).y),
-                            );
+                            let extent: f64 =
+                                fmax(fabs(p[i as usize].x) / aspect, fabs(p[i as usize].y));
                             let range: f64 = if (ortho as i32) != 0 {
                                 ((extent * 1.08f64) / 0.52f64)
                             } else {
                                 fmax(
-                                    extent / span + (*(&raw mut p as *mut V3).offset(i as isize)).z,
-                                    fmax(
-                                        1.0f64 + (*(&raw mut p as *mut V3).offset(i as isize)).z,
-                                        (*(&raw mut p as *mut V3).offset(i as isize)).z / 0.92f64,
-                                    ),
+                                    extent / span + p[i as usize].z,
+                                    fmax(1.0f64 + p[i as usize].z, p[i as usize].z / 0.92f64),
                                 )
                             };
                             pose.distance = fmax(pose.distance, range);
@@ -1385,20 +1373,16 @@ unsafe fn frame_box_view(
                 if (ortho as i32) != 0 || pass == 3 {
                     break 'cycle2;
                 }
-                let mut projected: Bounds = zeroed::<Bounds>();
+                let mut projected: Bounds = Bounds::default();
                 {
                     let mut i: i32 = 0;
                     while i < 8 {
                         {
-                            let depth: f64 =
-                                pose.distance - (*(&raw mut p as *mut V3).offset(i as isize)).z;
+                            let depth: f64 = pose.distance - p[i as usize].z;
                             if depth > 1e-06f64 {
                                 include(
                                     &raw mut projected,
-                                    v(
-                                        (*(&raw mut p as *mut V3).offset(i as isize)).x / depth,
-                                        (*(&raw mut p as *mut V3).offset(i as isize)).y / depth,
-                                    ),
+                                    v(p[i as usize].x / depth, p[i as usize].y / depth),
                                 );
                             }
                         }
@@ -1440,30 +1424,28 @@ unsafe fn overview_pose(view: i32, lens: *mut Json, fov: f64, box_: ViewBox) -> 
                 c"orthographic".as_ptr().cast_mut(),
             ) as i32)
                 != 0);
-    static mut corners: [V3; 4] = unsafe {
-        [
-            V3 {
-                x: -1i32 as f64,
-                y: 1.0f64,
-                z: 1.0f64,
-            },
-            V3 {
-                x: 1.0f64,
-                y: 1.0f64,
-                z: 1.0f64,
-            },
-            V3 {
-                x: 1.0f64,
-                y: 1.0f64,
-                z: -1i32 as f64,
-            },
-            V3 {
-                x: -1i32 as f64,
-                y: 1.0f64,
-                z: -1i32 as f64,
-            },
-        ]
-    };
+    const CORNERS: [V3; 4] = [
+        V3 {
+            x: -1i32 as f64,
+            y: 1.0f64,
+            z: 1.0f64,
+        },
+        V3 {
+            x: 1.0f64,
+            y: 1.0f64,
+            z: 1.0f64,
+        },
+        V3 {
+            x: 1.0f64,
+            y: 1.0f64,
+            z: -1i32 as f64,
+        },
+        V3 {
+            x: -1i32 as f64,
+            y: 1.0f64,
+            z: -1i32 as f64,
+        },
+    ];
     let direction: V3 = if (floor0 as i32) != 0 {
         V3 {
             x: -0.45f64,
@@ -1492,7 +1474,7 @@ unsafe fn overview_pose(view: i32, lens: *mut Json, fov: f64, box_: ViewBox) -> 
                         c"ortho-overview".as_ptr().cast_mut(),
                     )
                 {
-                    (*(&raw mut corners as *mut V3).offset(isometric_corner(lens) as isize))
+                    CORNERS[isometric_corner(lens) as usize]
                 } else {
                     (if (ortho as i32) != 0 {
                         V3 {
@@ -1685,7 +1667,7 @@ const MAP_WIDTH: i32 = 300;
 const MAP_HEIGHT: i32 = 220;
 const MAP_INSET: i32 = 14;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct WalkMap {
     pub width: i32,
     pub height: i32,
@@ -1699,7 +1681,7 @@ static mut floor_map: WalkMap = unsafe { zeroed::<WalkMap>() };
 #[no_mangle]
 pub unsafe extern "C" fn invalidate_walk_map() {
     free(floor_map.pixels as *mut c_void);
-    floor_map = zeroed::<WalkMap>();
+    floor_map = WalkMap::default();
 }
 
 /* Use the regular plan renderer and keep just one small bitmap. Panning
@@ -1717,9 +1699,9 @@ unsafe fn map_image(w: i32, h: i32) -> bool {
             biHeight: h,
             biPlanes: 1u16,
             biBitCount: 32u16,
-            ..zeroed()
+            ..Default::default()
         },
-        ..zeroed()
+        ..Default::default()
     };
     let mut bits: *mut c_void = null_mut::<c_void>();
     let bitmap: *mut c_void = CreateDIBSection(
@@ -1931,7 +1913,7 @@ pub unsafe extern "C" fn paint_gl() {
     {
         release_gl();
         let dc: *mut c_void = GetDC(app.gl);
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         GetClientRect(app.gl, &raw mut r);
         DrawTextW(
             dc,
@@ -1953,7 +1935,7 @@ pub unsafe extern "C" fn render_gl() {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct RoomCard {
     pub center: V3,
     pub half: V,
@@ -1989,9 +1971,9 @@ unsafe fn room_texture(
                 wide(
                     &raw mut text0 as *mut u16,
                     ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    *(&raw mut (*lines).lines as *mut *mut i8).offset(i as isize),
+                    (*lines).lines[i as usize],
                 );
-                let mut size: tagSIZE = zeroed::<tagSIZE>();
+                let mut size: tagSIZE = tagSIZE::default();
                 GetTextExtentPoint32W(
                     dc,
                     &raw mut text0 as *mut u16,
@@ -2019,7 +2001,7 @@ unsafe fn room_texture(
     if cost > (*budget) {
         return 0u32;
     }
-    let mut bi: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
     bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
     bi.bmiHeader.biWidth = w;
     bi.bmiHeader.biHeight = -h;
@@ -2066,7 +2048,7 @@ unsafe fn room_texture(
                 wide(
                     &raw mut text0 as *mut u16,
                     ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    *(&raw mut (*lines).lines as *mut *mut i8).offset(i as isize),
+                    (*lines).lines[i as usize],
                 );
                 let top: i32 = if i != 0 { (83 + (i - 1) * 48) } else { 17 };
                 let mut bounds: tagRECT = tagRECT {
@@ -2117,7 +2099,7 @@ unsafe fn room_texture(
             width: w,
             height: h,
             texture: texture,
-            ..zeroed()
+            ..Default::default()
         };
         upload_texture(&raw mut image);
         *budget -= cost;
@@ -2172,7 +2154,7 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
         wide_ptr!("Segoe UI"),
     );
     let mut budget: i32 = 24 * 1024 * 1024;
-    let mut planes: [CutPlane; 9] = [zeroed::<CutPlane>(); 9];
+    let mut planes: [CutPlane; 9] = [CutPlane::default(); 9];
     let n: i32 = camera_cuts(plan(), lens, &raw mut planes as *mut CutPlane);
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     {
@@ -2204,7 +2186,7 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
                     'cycle2: while j < f.n && budget > 0 && app.card_count < 512 {
                         {
                             let r: *mut Room = f.room.offset(j as isize);
-                            let mut lines: RoomCaption = zeroed::<RoomCaption>();
+                            let mut lines: RoomCaption = RoomCaption::default();
                             room_caption_lines(r, true, &raw mut lines);
                             if lines.names == 0 {
                                 {
@@ -2223,12 +2205,8 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
                             {
                                 let mut m: i32 = 0;
                                 while m < n {
-                                    if (dot3(
-                                        (*(&raw mut planes as *mut CutPlane).offset(m as isize)).n,
-                                        pos,
-                                    ) + (*(&raw mut planes as *mut CutPlane)
-                                        .offset(m as isize))
-                                    .k < 0.0f64)
+                                    if (dot3(planes[m as usize].n, pos) + planes[m as usize].k
+                                        < 0.0f64)
                                     {
                                         cut = true;
                                     }
@@ -2245,7 +2223,7 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
                                 center: pos,
                                 tag: (*r).tag,
                                 floor: i,
-                                ..zeroed()
+                                ..Default::default()
                             };
                             card.texture = room_texture(
                                 dc,
@@ -2266,9 +2244,8 @@ unsafe fn build_room_cards(lens: *mut Json, headset: bool) {
                                 (((app.card_count as usize) + 1usize) * size_of::<RoomCard>()),
                             ) as *mut RoomCard);
                             (*app.room_cards.offset({
-                                let place = &raw mut app.card_count;
-                                let old = *place;
-                                *place += 1;
+                                let old = app.card_count;
+                                app.card_count += 1;
                                 old
                             } as isize)) = card;
                         }
@@ -2299,14 +2276,14 @@ unsafe fn draw_room_cards(walk: bool) {
     glGetDoublev(2983u32, &raw mut p as *mut f64);
     glGetIntegerv(2978u32, &raw mut viewport as *mut i32);
     let u: V3 = V3 {
-        x: *(&raw mut m as *mut f64).offset(0isize),
-        y: *(&raw mut m as *mut f64).offset(4isize),
-        z: *(&raw mut m as *mut f64).offset(8isize),
+        x: m[0],
+        y: m[4],
+        z: m[8],
     };
     let v0: V3 = V3 {
-        x: *(&raw mut m as *mut f64).offset(1isize),
-        y: *(&raw mut m as *mut f64).offset(5isize),
-        z: *(&raw mut m as *mut f64).offset(9isize),
+        x: m[1],
+        y: m[5],
+        z: m[9],
     };
     glPushAttrib(1048575u32);
     glDisable(2896u32);
@@ -2321,7 +2298,7 @@ unsafe fn draw_room_cards(walk: bool) {
         while i >= 0 {
             {
                 let card: *mut RoomCard = app.room_cards.offset(i as isize);
-                (*card).screen = zeroed::<Bounds>();
+                (*card).screen = Bounds::default();
                 (*card).through = !walk && app.level == (*card).floor;
                 if (*card).through {
                     glDisable(2929u32);
@@ -2346,11 +2323,7 @@ unsafe fn draw_room_cards(walk: bool) {
                     while k < 4 {
                         {
                             glTexCoord2i((k == 1 || k == 2) as i32, (k >= 2) as i32);
-                            glVertex3d(
-                                (*(&raw mut q as *mut V3).offset(k as isize)).x,
-                                (*(&raw mut q as *mut V3).offset(k as isize)).y,
-                                (*(&raw mut q as *mut V3).offset(k as isize)).z,
-                            );
+                            glVertex3d(q[k as usize].x, q[k as usize].y, q[k as usize].z);
                         }
                         k += 1;
                     }
@@ -2364,9 +2337,9 @@ unsafe fn draw_room_cards(walk: bool) {
                             let mut y: f64 = 0.0;
                             let mut z: f64 = 0.0;
                             if (gluProject(
-                                (*(&raw mut q as *mut V3).offset(k as isize)).x,
-                                (*(&raw mut q as *mut V3).offset(k as isize)).y,
-                                (*(&raw mut q as *mut V3).offset(k as isize)).z,
+                                q[k as usize].x,
+                                q[k as usize].y,
+                                q[k as usize].z,
                                 &raw mut m as *mut f64,
                                 &raw mut p as *mut f64,
                                 &raw mut viewport as *mut i32,
@@ -2378,14 +2351,7 @@ unsafe fn draw_room_cards(walk: bool) {
                                 && z <= 1.0f64)
                             {
                                 (*card).depth = z;
-                                include(
-                                    &raw mut (*card).screen,
-                                    v(
-                                        x,
-                                        (*(&raw mut viewport as *mut i32).offset(3isize) as f64)
-                                            - y,
-                                    ),
-                                );
+                                include(&raw mut (*card).screen, v(x, (viewport[3] as f64) - y));
                             }
                         }
                         k += 2;
@@ -2495,30 +2461,27 @@ pub unsafe extern "C" fn overlay_pixels(pixels: *mut u32, w: i32, h: i32, left: 
 }
 
 unsafe fn compass_heading(degrees: f64) -> *mut u16 {
-    static mut names: [*mut u16; 16] = unsafe {
-        [
-            wide_ptr!("N"),
-            wide_ptr!("NNE"),
-            wide_ptr!("NE"),
-            wide_ptr!("ENE"),
-            wide_ptr!("E"),
-            wide_ptr!("ESE"),
-            wide_ptr!("SE"),
-            wide_ptr!("SSE"),
-            wide_ptr!("S"),
-            wide_ptr!("SSW"),
-            wide_ptr!("SW"),
-            wide_ptr!("WSW"),
-            wide_ptr!("W"),
-            wide_ptr!("WNW"),
-            wide_ptr!("NW"),
-            wide_ptr!("NNW"),
-        ]
-    };
-    return (*(&raw mut names as *mut *mut u16).offset(
-        ((round(degrees360(degrees) / 22.5f64) as i32)
-            % ((size_of::<[*mut u16; 16]>() / size_of::<*mut u16>()) as i32)) as isize,
-    ));
+    const NAMES: [*mut u16; 16] = [
+        wide_ptr!("N"),
+        wide_ptr!("NNE"),
+        wide_ptr!("NE"),
+        wide_ptr!("ENE"),
+        wide_ptr!("E"),
+        wide_ptr!("ESE"),
+        wide_ptr!("SE"),
+        wide_ptr!("SSE"),
+        wide_ptr!("S"),
+        wide_ptr!("SSW"),
+        wide_ptr!("SW"),
+        wide_ptr!("WSW"),
+        wide_ptr!("W"),
+        wide_ptr!("WNW"),
+        wide_ptr!("NW"),
+        wide_ptr!("NNW"),
+    ];
+    return NAMES[((round(degrees360(degrees) / 22.5f64) as i32)
+        % ((size_of::<[*mut u16; 16]>() / size_of::<*mut u16>()) as i32))
+        as usize];
 }
 
 unsafe fn sky_indicator(options: *mut Json) {
@@ -2544,9 +2507,9 @@ unsafe fn sky_indicator(options: *mut Json) {
             biHeight: H,
             biPlanes: 1u16,
             biBitCount: 32u16,
-            ..zeroed()
+            ..Default::default()
         },
-        ..zeroed()
+        ..Default::default()
     };
     let mut bits: *mut c_void = null_mut::<c_void>();
     let bmp: *mut c_void = CreateDIBSection(
@@ -2706,26 +2669,15 @@ unsafe fn coordinate_axes() {
     glPushMatrix();
     glLoadIdentity();
     let mut axes: [V; 3] = [
-        V {
-            x: *(&raw mut m as *mut f64).offset(0isize),
-            y: *(&raw mut m as *mut f64).offset(1isize),
-        },
-        V {
-            x: -(*(&raw mut m as *mut f64).offset(8isize)),
-            y: -(*(&raw mut m as *mut f64).offset(9isize)),
-        },
-        V {
-            x: *(&raw mut m as *mut f64).offset(4isize),
-            y: *(&raw mut m as *mut f64).offset(5isize),
-        },
+        V { x: m[0], y: m[1] },
+        V { x: -m[8], y: -m[9] },
+        V { x: m[4], y: m[5] },
     ];
-    static mut colors: [[u8; 3]; 3] = unsafe {
-        [
-            [224u8, 60u8, 49u8],
-            [46u8, 157u8, 58u8],
-            [47u8, 111u8, 224u8],
-        ]
-    };
+    static mut colors: [[u8; 3]; 3] = [
+        [224u8, 60u8, 49u8],
+        [46u8, 157u8, 58u8],
+        [47u8, 111u8, 224u8],
+    ];
     static mut glyphs: [[V; 6]; 3] = unsafe {
         [
             {
@@ -2797,7 +2749,7 @@ unsafe fn coordinate_axes() {
         let mut k: i32 = 0;
         while k < 3 {
             {
-                let u: V = *(&raw mut axes as *mut V).offset(k as isize);
+                let u: V = axes[k as usize];
                 let tip: V = mul(u, 27.0f64);
                 let wing: V = mul(perp(unit(u)), 2.5f64);
                 let a: V = add(mul(u, 21.0f64), wing);
@@ -2880,7 +2832,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
     if width < 1 || height < 1 {
         return;
     }
-    static mut last_head: bool = unsafe { false };
+    static mut last_head: bool = false;
     if ((last_head as i32) != ((head != (null_mut::<c_void>() as *mut HeadView)) as i32)) {
         last_head = (head != (null_mut::<c_void>() as *mut HeadView));
         app.rebuild = true;
@@ -2912,7 +2864,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         app.rebuild = true;
         app.mode = mode;
     }
-    let mut sky: Sky = zeroed::<Sky>();
+    let mut sky: Sky = Sky::default();
     let forward: V3 = if !head.is_null() {
         (*head).forward
     } else {
@@ -3100,7 +3052,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         let mut s: Scene = Scene {
             lib: app.lib,
             plan: plan(),
-            triangle: triangle as *mut c_void,
+            triangle: Triangle::new(triangle),
             user: &raw mut display as *mut c_void,
             framing: head.is_null() && app.view == FRAME_VIEW,
             ceilings: walk,
@@ -3110,9 +3062,9 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
                 null_mut::<i8>()
             },
             omit_roofs: head.is_null() && app.view == FLOOR_VIEW,
-            glass: triangle as *mut c_void,
+            glass: Triangle::new(triangle),
             book: &raw mut display.book,
-            ..zeroed()
+            ..Default::default()
         };
         s.xray = xray;
         s.camera = camera_xz;
@@ -3609,7 +3561,7 @@ pub unsafe extern "C" fn camera_bitmap(
     if dc.is_null() {
         return null_mut::<c_void>();
     }
-    let mut bi: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
     bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
     bi.bmiHeader.biWidth = w;
     bi.bmiHeader.biHeight = h;
@@ -3644,7 +3596,7 @@ pub unsafe extern "C" fn camera_bitmap(
     app.card_count = 0;
     app.texture_names = null_mut::<u32>();
     app.texture_count = 0;
-    app.mirrors = null_mut::<MirrorBook>();
+    app.mirrors = null_mut();
     app.lens = copy((*saved).lens);
     app.list = 0u32;
     app.outline_list = 0u32;
@@ -3679,8 +3631,7 @@ pub unsafe extern "C" fn camera_bitmap(
     if (ok as i32) != 0 && (init_gl(dc, true) as i32) != 0 {
         let mut maximum: [i32; 2] = [0; 2];
         glGetIntegerv(3386u32, &raw mut maximum as *mut i32);
-        ok = (w <= (*(&raw mut maximum as *mut i32).offset(0isize))
-            && h <= (*(&raw mut maximum as *mut i32).offset(1isize)));
+        ok = (w <= maximum[0] && h <= maximum[1]);
     } else {
         ok = false;
     }
@@ -3751,10 +3702,8 @@ pub unsafe extern "C" fn draw_camera(dest: *mut c_void, r: tagRECT, camera: *mut
     if LPtoDP(dest, &raw mut corners as *mut tagPOINT, 2) == 0 {
         return false;
     }
-    let width: i32 = (*(&raw mut corners as *mut tagPOINT).offset(1isize)).x
-        - (*(&raw mut corners as *mut tagPOINT).offset(0isize)).x;
-    let height: i32 = (*(&raw mut corners as *mut tagPOINT).offset(1isize)).y
-        - (*(&raw mut corners as *mut tagPOINT).offset(0isize)).y;
+    let width: i32 = corners[1].x - corners[0].x;
+    let height: i32 = corners[1].y - corners[0].y;
     if width < 1 || height < 1 {
         return false;
     }
@@ -3783,9 +3732,9 @@ pub unsafe extern "C" fn draw_camera(dest: *mut c_void, r: tagRECT, camera: *mut
             biHeight: h,
             biPlanes: 1u16,
             biBitCount: 32u16,
-            ..zeroed()
+            ..Default::default()
         },
-        ..zeroed()
+        ..Default::default()
     };
     let mode: i32 = SetStretchBltMode(dest, 4);
     let result: i32 = StretchDIBits(

@@ -343,11 +343,11 @@ unsafe extern "C" fn note_surface(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
 
 #[no_mangle]
 pub unsafe extern "C" fn surface_index(p: *mut Json, only_level: *mut Json) -> MaterialBook {
-    let mut book: MaterialBook = zeroed::<MaterialBook>();
+    let mut book: MaterialBook = MaterialBook::default();
     let mut s: Scene = Scene {
         lib: app.lib,
         plan: p,
-        triangle: note_surface as *mut c_void,
+        triangle: Triangle::new(note_surface),
         user: &raw mut book as *mut c_void,
         ceilings: true,
         only_level: if !only_level.is_null() {
@@ -355,9 +355,9 @@ pub unsafe extern "C" fn surface_index(p: *mut Json, only_level: *mut Json) -> M
         } else {
             null_mut::<i8>()
         },
-        glass: note_surface as *mut c_void,
+        glass: Triangle::new(note_surface),
         book: &raw mut book,
-        ..zeroed()
+        ..Default::default()
     };
     scene_build(&raw mut s);
     return book;
@@ -451,11 +451,11 @@ unsafe fn write_target(p: *mut Json, f: *mut Faces, mut hit: PaintHit, value: *m
     return true;
 }
 
-unsafe fn connected(w: *mut Json, wall: *mut Json) -> bool {
-    let a: V = pt(w, c"a".as_ptr().cast_mut());
-    let b: V = pt(w, c"b".as_ptr().cast_mut());
-    let x: V = pt(wall, c"a".as_ptr().cast_mut());
-    let y: V = pt(wall, c"b".as_ptr().cast_mut());
+fn connected(w: PlanRef<'_>, wall: PlanRef<'_>) -> bool {
+    let a: V = w.point(c"a");
+    let b: V = w.point(c"b");
+    let x: V = wall.point(c"a");
+    let y: V = wall.point(c"b");
     return dist(a, x) < 0.01f64
         || dist(a, y) < 0.01f64
         || dist(b, x) < 0.01f64
@@ -584,9 +584,8 @@ unsafe fn add_paint(p: *mut Json, set: *mut PaintSet, mut hit: PaintHit) {
         hit.source = shown_material(p, hit);
     }
     (*(*set).items.offset({
-        let place = &raw mut (*set).n;
-        let old = *place;
-        *place += 1;
+        let old = (*set).n;
+        (*set).n += 1;
         old
     } as isize)) = hit;
 }
@@ -610,9 +609,8 @@ unsafe fn distinct_paint(set: *mut PaintSet) {
                 let item: *mut PaintHit = (*set).items.offset(i as isize);
                 if compare_paint(last as *mut c_void, item as *mut c_void) != 0 {
                     (*(*set).items.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = *item;
                 } else if (*last).source.is_null() && !(*item).source.is_null() {
@@ -657,7 +655,10 @@ unsafe fn continued(
                     {
                         let t: *mut Json = at(walls, i);
                         if (*state.offset(i as isize)) == 0
-                            || !connected(t, *list.offset(k as isize))
+                            || !connected(
+                                PlanRef::from_raw(t),
+                                PlanRef::from_raw(*list.offset(k as isize)),
+                            )
                         {
                             {
                                 i += 1;
@@ -666,9 +667,8 @@ unsafe fn continued(
                         }
                         (*state.offset(i as isize)) = 0u8;
                         (*list.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         } as isize)) = t;
                         let left: bool = ((dot(vec(w), vec(t)) >= 0.0f64) as i32)
@@ -767,7 +767,7 @@ unsafe fn collect_paint(
     before: *mut i8,
     mut index: *mut MaterialBook,
 ) -> PaintSet {
-    let mut out: PaintSet = zeroed::<PaintSet>();
+    let mut out: PaintSet = PaintSet::default();
     let whole: bool = strcmp(scope, c"plan".as_ptr().cast_mut()) == 0;
     let floor0: bool = strcmp(scope, c"floor".as_ptr().cast_mut()) == 0;
     let room0: bool = strcmp(scope, c"room".as_ptr().cast_mut()) == 0;
@@ -788,7 +788,7 @@ unsafe fn collect_paint(
         || (floor0 as i32) != 0
         || (object as i32) != 0
         || ((room0 as i32) != 0 && hit.room >= 0);
-    let mut own: MaterialBook = zeroed::<MaterialBook>();
+    let mut own: MaterialBook = MaterialBook::default();
     if (need as i32) != 0 && index.is_null() {
         own = surface_index(
             p,
@@ -1048,7 +1048,7 @@ unsafe fn apply_paint(
     }
     let mut total: i32 = 0;
     let mut level: *mut Json = null_mut::<Json>();
-    let mut faces: Faces = zeroed::<Faces>();
+    let mut faces: Faces = Faces::default();
     {
         let mut i: i32 = 0;
         while i < (*set).n {
@@ -1186,7 +1186,7 @@ pub unsafe extern "C" fn merge_finishes(p: *mut Json, sources: *mut Json, keep: 
     let mut book: MaterialBook = surface_index(p, null_mut::<Json>());
     let mut all: PaintSet = PaintSet {
         limited: book.limited,
-        ..zeroed()
+        ..Default::default()
     };
     let move_: *mut bool = (resize(
         null_mut::<c_void>(),
@@ -1331,9 +1331,8 @@ pub unsafe extern "C" fn paint_outside(p: *mut Json, hit: PaintHit, scope: *mut 
         let mut i: i32 = 0;
         while i < count(overrides) {
             if strcmp(str(at(overrides, i)), before) == 0 && {
-                let place = &raw mut shown_overrides;
-                *place -= 1;
-                *place
+                shown_overrides -= 1;
+                shown_overrides
             } < 0
             {
                 outside += 1;
@@ -1358,13 +1357,12 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
         text(material, c"name".as_ptr().cast_mut()),
     );
     let mut n: i32 = wcslen(&raw mut base as *mut u16) as i32;
-    (*(&raw mut base as *mut u16).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    base[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = 32u16;
-    (*(&raw mut base as *mut u16).offset(n as isize)) = 0u16;
+    } as usize] = 32u16;
+    base[n as usize] = 0u16;
     let mut sources: [*mut Json; 3] = [
         get(p, c"customMaterials".as_ptr().cast_mut()),
         get(app.catalog, c"customMaterials".as_ptr().cast_mut()),
@@ -1374,7 +1372,7 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
-            limit += count(*(&raw mut sources as *mut *mut Json).offset(i as isize));
+            limit += count(sources[i as usize]);
             i += 1;
         }
     }
@@ -1386,17 +1384,13 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
         {
             {
                 let mut j: i32 = 0;
-                'cycle3: while (j < count(*(&raw mut sources as *mut *mut Json).offset(i as isize)))
-                {
+                'cycle3: while (j < count(sources[i as usize])) {
                     {
                         let mut value: [u16; 1024] = [0; 1024];
                         wide(
                             &raw mut value as *mut u16,
                             ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                            text(
-                                at(*(&raw mut sources as *mut *mut Json).offset(i as isize), j),
-                                c"name".as_ptr().cast_mut(),
-                            ),
+                            text(at(sources[i as usize], j), c"name".as_ptr().cast_mut()),
                         );
                         if ((wcslen(&raw mut value as *mut u16) as i32) <= n
                             || CompareStringOrdinal(
@@ -1406,10 +1400,8 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
                                 n,
                                 1,
                             ) != 2
-                            || (*(&raw mut value as *mut u16).offset(n as isize) as i32)
-                                < (49u16 as i32)
-                            || (*(&raw mut value as *mut u16).offset(n as isize) as i32)
-                                > (57u16 as i32))
+                            || (value[n as usize] as i32) < (49u16 as i32)
+                            || (value[n as usize] as i32) > (57u16 as i32))
                         {
                             {
                                 j += 1;
@@ -1513,7 +1505,7 @@ unsafe fn adjusted_copy(
             min: 0.0f64,
             max: 0.0f64,
             options: text(material, c"name".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Material"),
@@ -1524,7 +1516,7 @@ unsafe fn adjusted_copy(
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut count0 as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Material"),
@@ -1537,14 +1529,14 @@ unsafe fn adjusted_copy(
             options: c"copy=Copy for these surfaces|source=Original throughout plan"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Material"),
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Copy name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1552,7 +1544,7 @@ unsafe fn adjusted_copy(
         target: opts,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     ui.on_edit = copy_fields as *mut c_void;
     let mut draft: *mut Json = null_mut::<Json>();
@@ -1792,7 +1784,7 @@ unsafe extern "C" fn paint_readout(h: *mut c_void, message: u32, timer: u64, tim
         return;
     }
     let mut hit: PaintHit = zeroed::<PaintHit>();
-    (*(&raw mut paint_hover.label as *mut i8).offset(0isize)) = 0 as i8;
+    paint_hover.label[0] = 0 as i8;
     if view_surface(
         paint_hover.pixel.x as i32,
         paint_hover.pixel.y as i32,
@@ -1910,7 +1902,7 @@ pub unsafe extern "C" fn paint_motion(pos: V, pixel: V) {
             paint_hover.indexed = true;
         }
         free(paint_hover.set.items as *mut c_void);
-        paint_hover.set = zeroed::<PaintSet>();
+        paint_hover.set = PaintSet::default();
         if pick0 {
             add_paint(p, &raw mut paint_hover.set, hit);
         } else {
@@ -1992,18 +1984,14 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
         return true;
     }
     if cmd >= MAT_COMPONENT && cmd <= MAT_WHOLE {
-        static mut scope: [*mut i8; 5] = unsafe {
-            [
-                c"component".as_ptr().cast_mut(),
-                c"object".as_ptr().cast_mut(),
-                c"room".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-                c"plan".as_ptr().cast_mut(),
-            ]
-        };
-        material_set_scope(
-            *(&raw mut scope as *mut *mut i8).offset((cmd - MAT_COMPONENT) as isize),
-        );
+        const SCOPE: [*mut i8; 5] = [
+            c"component".as_ptr().cast_mut(),
+            c"object".as_ptr().cast_mut(),
+            c"room".as_ptr().cast_mut(),
+            c"floor".as_ptr().cast_mut(),
+            c"plan".as_ptr().cast_mut(),
+        ];
+        material_set_scope(SCOPE[(cmd - MAT_COMPONENT) as usize]);
         return true;
     }
     if cmd == MAT_MATCH || cmd == MAT_BLEND {
@@ -2031,7 +2019,7 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
                 options: c"component=Component|object=Object|room=Room|floor=Floor|plan=Plan"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Painter"),
@@ -2039,7 +2027,7 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
                 label: wide_ptr!("Match the clicked material"),
                 type_: CHECK_BOX,
                 initial: 1.0f64,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Painter"),
@@ -2050,14 +2038,14 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: c"floor=Floor|ceiling=Ceiling".as_ptr().cast_mut(),
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Painter"),
                 path: c"blend".as_ptr().cast_mut(),
                 label: wide_ptr!("Blend colors with textures"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Painter"),
@@ -2070,7 +2058,7 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
                 options: c"plan=Plan|floor=Floor|room=Room|object=Object|component=Component"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             },
         ];
         let mut ui: Inspector = Inspector {
@@ -2078,7 +2066,7 @@ pub unsafe extern "C" fn painter_command(cmd: i32) -> bool {
             target: state,
             fields: &raw mut fields as *mut Setting,
             count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
-            ..zeroed()
+            ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
             refresh_painter();

@@ -1,38 +1,34 @@
 use crate::*;
-static mut points: [*mut i8; 14] = unsafe {
-    [
-        c"a".as_ptr().cast_mut(),
-        c"b".as_ptr().cast_mut(),
-        c"at".as_ptr().cast_mut(),
-        c"tip".as_ptr().cast_mut(),
-        c"baseA".as_ptr().cast_mut(),
-        c"baseB".as_ptr().cast_mut(),
-        c"start".as_ptr().cast_mut(),
-        c"end".as_ptr().cast_mut(),
-        c"center".as_ptr().cast_mut(),
-        c"origin".as_ptr().cast_mut(),
-        c"labelAt".as_ptr().cast_mut(),
-        c"refPoint".as_ptr().cast_mut(),
-        c"p".as_ptr().cast_mut(),
-        c"c".as_ptr().cast_mut(),
-    ]
-};
-static mut paths: [*mut i8; 9] = unsafe {
-    [
-        c"pts".as_ptr().cast_mut(),
-        c"mid".as_ptr().cast_mut(),
-        c"outline".as_ptr().cast_mut(),
-        c"points".as_ptr().cast_mut(),
-        c"polygon".as_ptr().cast_mut(),
-        c"vertices".as_ptr().cast_mut(),
-        c"path".as_ptr().cast_mut(),
-        c"breaks".as_ptr().cast_mut(),
-        c"perimeter".as_ptr().cast_mut(),
-    ]
-};
+const POINTS: [*mut i8; 14] = [
+    c"a".as_ptr().cast_mut(),
+    c"b".as_ptr().cast_mut(),
+    c"at".as_ptr().cast_mut(),
+    c"tip".as_ptr().cast_mut(),
+    c"baseA".as_ptr().cast_mut(),
+    c"baseB".as_ptr().cast_mut(),
+    c"start".as_ptr().cast_mut(),
+    c"end".as_ptr().cast_mut(),
+    c"center".as_ptr().cast_mut(),
+    c"origin".as_ptr().cast_mut(),
+    c"labelAt".as_ptr().cast_mut(),
+    c"refPoint".as_ptr().cast_mut(),
+    c"p".as_ptr().cast_mut(),
+    c"c".as_ptr().cast_mut(),
+];
+const PATHS: [*mut i8; 9] = [
+    c"pts".as_ptr().cast_mut(),
+    c"mid".as_ptr().cast_mut(),
+    c"outline".as_ptr().cast_mut(),
+    c"points".as_ptr().cast_mut(),
+    c"polygon".as_ptr().cast_mut(),
+    c"vertices".as_ptr().cast_mut(),
+    c"path".as_ptr().cast_mut(),
+    c"breaks".as_ptr().cast_mut(),
+    c"perimeter".as_ptr().cast_mut(),
+];
 #[no_mangle]
 pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     if o.is_null() {
         return b;
     }
@@ -115,12 +111,12 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         && !get(o, c"x".as_ptr().cast_mut()).is_null()
         && find_id(get(plan(), c"piers".as_ptr().cast_mut()), id(o)) == o
     {
-        let mut q: [V; 32] = [zeroed::<V>(); 32];
+        let mut q: [V; 32] = [V::default(); 32];
         let n: i32 = pier_outline(o, &raw mut q as *mut V);
         {
             let mut k: i32 = 0;
             while k < n {
-                include(&raw mut b, *(&raw mut q as *mut V).offset(k as isize));
+                include(&raw mut b, q[k as usize]);
                 k += 1;
             }
         }
@@ -151,12 +147,12 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
             text(o, c"planeId".as_ptr().cast_mut()),
         );
         if !r.is_null() {
-            let mut q: [V; 24] = [zeroed::<V>(); 24];
+            let mut q: [V; 24] = [V::default(); 24];
             let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
             {
                 let mut i: i32 = 0;
                 while i < n {
-                    include(&raw mut b, *(&raw mut q as *mut V).offset(i as isize));
+                    include(&raw mut b, q[i as usize]);
                     i += 1;
                 }
             }
@@ -164,7 +160,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         }
     }
     if o == living_label() {
-        let mut at0: V = zeroed::<V>();
+        let mut at0: V = V::default();
         let mut area: f64 = 0.0;
         if living_area(&raw mut at0, &raw mut area) {
             include(&raw mut b, sub(at0, v(31.0f64, 11.0f64)));
@@ -234,8 +230,8 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         free_note_box(&raw mut box_);
         return b;
     }
-    let mut a0: V = zeroed::<V>();
-    let mut b0: V = zeroed::<V>();
+    let mut a0: V = V::default();
+    let mut b0: V = V::default();
     if frame_endpoints(o, &raw mut a0, &raw mut b0) {
         include(&raw mut b, a0);
         include(&raw mut b, b0);
@@ -246,7 +242,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         && !get(o, c"s0".as_ptr().cast_mut()).is_null()
         && !get(o, c"s1".as_ptr().cast_mut()).is_null()
     {
-        let mut q: [V; 4] = [zeroed::<V>(); 4];
+        let mut q: [V; 4] = [V::default(); 4];
         let off: V = mul(
             perp(unit(vec(w))),
             ((if (is(o, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()) as i32) != 0 {
@@ -296,12 +292,12 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         && !get(o, c"depth".as_ptr().cast_mut()).is_null()
         && !get(o, c"a".as_ptr().cast_mut()).is_null()
     {
-        let mut q: [V; 4] = [zeroed::<V>(); 4];
+        let mut q: [V; 4] = [V::default(); 4];
         ceiling_corners(o, &raw mut q as *mut V);
         {
             let mut k: i32 = 0;
             while k < 4 {
-                include(&raw mut b, *(&raw mut q as *mut V).offset(k as isize));
+                include(&raw mut b, q[k as usize]);
                 k += 1;
             }
         }
@@ -332,7 +328,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         return b;
     }
     if !get(o, c"x".as_ptr().cast_mut()).is_null() && !get(o, c"y".as_ptr().cast_mut()).is_null() {
-        let mut corners: [V; 4] = [zeroed::<V>(); 4];
+        let mut corners: [V; 4] = [V::default(); 4];
         footprint(
             xy(o),
             num(o, c"rotation".as_ptr().cast_mut()),
@@ -343,7 +339,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         {
             let mut k: i32 = 0;
             while k < 4 {
-                include(&raw mut b, *(&raw mut corners as *mut V).offset(k as isize));
+                include(&raw mut b, corners[k as usize]);
                 k += 1;
             }
         }
@@ -352,8 +348,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 14]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let value: *mut Json =
-                    get(o, *(&raw mut points as *mut *mut i8).offset(j as isize));
+                let value: *mut Json = get(o, POINTS[j as usize]);
                 if !get(value, c"x".as_ptr().cast_mut()).is_null() {
                     include(&raw mut b, xy(value));
                 }
@@ -365,7 +360,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json = get(o, *(&raw mut paths as *mut *mut i8).offset(j as isize));
+                let a: *mut Json = get(o, PATHS[j as usize]);
                 {
                     let mut i: i32 = 0;
                     while i < count(a) {
@@ -397,7 +392,7 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
 
 #[no_mangle]
 pub unsafe extern "C" fn selection_bounds() -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < selection_count() {
@@ -414,11 +409,11 @@ pub unsafe extern "C" fn selection_bounds() -> Bounds {
     return b;
 }
 
-unsafe fn middle(b: Bounds) -> V {
+fn middle(b: Bounds) -> V {
     return mul(add(b.lo, b.hi), 0.5f64);
 }
 
-unsafe fn direction(mut p: V, t: Transform) -> V {
+fn direction(mut p: V, t: Transform) -> V {
     if t.reflect {
         p.y = -p.y;
     }
@@ -433,7 +428,7 @@ unsafe fn direction(mut p: V, t: Transform) -> V {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn mapped(p: V, t: Transform) -> V {
+pub extern "C" fn mapped(p: V, t: Transform) -> V {
     return add(add(t.center, t.delta), direction(sub(p, t.center), t));
 }
 
@@ -561,8 +556,8 @@ pub unsafe extern "C" fn transform_item(o: *mut Json, t: Transform) {
             }
         }
     }
-    let mut start: V = zeroed::<V>();
-    let mut end: V = zeroed::<V>();
+    let mut start: V = V::default();
+    let mut end: V = V::default();
     if frame_endpoints(o, &raw mut start, &raw mut end) {
         frame_set_ends(o, mapped(start, t), mapped(end, t));
         let g: *mut Json = get(o, c"g".as_ptr().cast_mut());
@@ -597,10 +592,7 @@ pub unsafe extern "C" fn transform_item(o: *mut Json, t: Transform) {
     {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 14]>() / size_of::<*mut i8>()) as i32)) {
-            transform_point(
-                get(o, *(&raw mut points as *mut *mut i8).offset(j as isize)),
-                t,
-            );
+            transform_point(get(o, POINTS[j as usize]), t);
             j += 1;
         }
     }
@@ -625,7 +617,7 @@ pub unsafe extern "C" fn transform_item(o: *mut Json, t: Transform) {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json = get(o, *(&raw mut paths as *mut *mut i8).offset(j as isize));
+                let a: *mut Json = get(o, PATHS[j as usize]);
                 {
                     let mut k: i32 = 0;
                     while k < count(a) {
@@ -642,7 +634,7 @@ pub unsafe extern "C" fn transform_item(o: *mut Json, t: Transform) {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let holes: *mut Json = get(o, *(&raw mut cut as *mut *mut i8).offset(j as isize));
+                let holes: *mut Json = get(o, cut[j as usize]);
                 {
                     let mut k: i32 = 0;
                     while k < count(holes) {
@@ -880,7 +872,7 @@ pub unsafe extern "C" fn translate_body(o: *mut Json, delta: V) {
         o,
         Transform {
             delta: delta,
-            ..zeroed()
+            ..Default::default()
         },
     );
 }
@@ -899,7 +891,7 @@ pub unsafe extern "C" fn transform_roof_children(plane: *mut Json, t: Transform)
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let list: *mut Json = get(p, *(&raw mut sets as *mut *mut i8).offset(k as isize));
+                let list: *mut Json = get(p, sets[k as usize]);
                 {
                     let mut i: i32 = 0;
                     while i < count(list) {
@@ -950,7 +942,7 @@ pub unsafe extern "C" fn transform_selection(
         reflect: reflect,
     };
     let mut with_walls: bool = false;
-    let mut living: V = zeroed::<V>();
+    let mut living: V = V::default();
     let mut area: f64 = 0.0;
     let move_label: bool = (selected(living_label()) as i32) != 0
         && (living_area(&raw mut living, &raw mut area) as i32) != 0;
@@ -1119,10 +1111,7 @@ pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> b
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            unset(
-                app.clipboard,
-                *(&raw mut resources as *mut *mut i8).offset(i as isize),
-            );
+            unset(app.clipboard, resources[i as usize]);
             i += 1;
         }
     }
@@ -1190,9 +1179,8 @@ pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> b
                                 ok = false;
                             } else {
                                 (*created.offset({
-                                    let place = &raw mut total;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = total;
+                                    total += 1;
                                     old
                                 } as isize)) = selected_at(k);
                             }
@@ -1211,12 +1199,11 @@ pub unsafe extern "C" fn apply_transform(delta: V, angle: f64, copies: i32) -> b
         {
             let mut i: i32 = 1;
             while i < total {
-                (*(&raw mut app.others as *mut *mut Json).offset({
-                    let place = &raw mut app.others_count;
-                    let old = *place;
-                    *place += 1;
+                app.others[{
+                    let old = app.others_count;
+                    app.others_count += 1;
                     old
-                } as isize)) = *created.offset(i as isize);
+                } as usize] = *created.offset(i as isize);
                 i += 1;
             }
         }
@@ -1262,7 +1249,7 @@ pub unsafe extern "C" fn align_items(how: i32) -> bool {
                 let mut values: [f64; 8] = [r.lo.x, r.hi.x, r.lo.y, r.hi.y, c.x, c.y, c.x, c.y];
                 (*positions.offset(i as isize)) = Position {
                     o: o,
-                    coordinate: *(&raw mut values as *mut f64).offset(how as isize),
+                    coordinate: values[how as usize],
                 };
             }
             i += 1;
@@ -1284,7 +1271,7 @@ pub unsafe extern "C" fn align_items(how: i32) -> bool {
         while (i < n && (ok as i32) != 0) {
             {
                 let goal: f64 = (if how < 6 {
-                    (*(&raw mut target as *mut f64).offset(how as isize))
+                    target[how as usize]
                 } else {
                     ((*positions.offset(0isize)).coordinate
                         + (((*positions.offset((n - 1) as isize)).coordinate
@@ -1322,7 +1309,7 @@ pub unsafe extern "C" fn edit_hint() -> *mut u16 {
                 return wide_ptr!("Pick the source layer from an object");
             }
             LAYER_PAINT => {
-                static mut hint: [u16; 384] = unsafe { [0; 384] };
+                static mut hint: [u16; 384] = [0; 384];
                 let mut name: [u16; 256] = [0; 256];
                 wide(
                     &raw mut name as *mut u16,
@@ -1460,8 +1447,7 @@ unsafe fn center_on_wall(w: *mut Json, p: V) {
                     }
                 } else {
                     if others != 0 {
-                        (*(&raw mut app.others as *mut *mut Json).offset((others - 1) as isize)) =
-                            o;
+                        app.others[(others - 1) as usize] = o;
                     } else {
                         app.sel = o;
                     }
@@ -1582,7 +1568,7 @@ pub unsafe extern "C" fn edit_click(p: V) -> bool {
             }
             let mut index: i32 = -1i32;
             let mut best: f64 = 1000000000000.0f64;
-            let mut at0: V = zeroed::<V>();
+            let mut at0: V = V::default();
             {
                 let mut i: i32 = 1;
                 while (i < count(pts)
@@ -1734,17 +1720,8 @@ unsafe extern "C" fn transform_changes(h: *mut c_void, changes: *mut Json, conte
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                enable_inspector_field(
-                    h,
-                    *(&raw mut steps as *mut *mut i8).offset(i as isize),
-                    (*allowed).rotate,
-                );
-                if ((*allowed).rotate as i32) != 0
-                    && (flag(
-                        changes,
-                        *(&raw mut steps as *mut *mut i8).offset(i as isize),
-                    ) as i32)
-                        != 0
+                enable_inspector_field(h, steps[i as usize], (*allowed).rotate);
+                if ((*allowed).rotate as i32) != 0 && (flag(changes, steps[i as usize]) as i32) != 0
                 {
                     setnum(
                         changes,
@@ -1766,14 +1743,14 @@ unsafe fn transform_dialog() {
             path: c"dx".as_ptr().cast_mut(),
             label: wide_ptr!("Move horizontally"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Transform"),
             path: c"dy".as_ptr().cast_mut(),
             label: wide_ptr!("Move vertically"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Transform"),
@@ -1783,7 +1760,7 @@ unsafe fn transform_dialog() {
             initial: 0.0f64,
             min: -36000i32 as f64,
             max: 36000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Transform"),
@@ -1793,7 +1770,7 @@ unsafe fn transform_dialog() {
             initial: 0.0f64,
             min: 0.0f64,
             max: 200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Transform"),
@@ -1804,7 +1781,7 @@ unsafe fn transform_dialog() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"90\xc2\xb0".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Transform"),
@@ -1815,7 +1792,7 @@ unsafe fn transform_dialog() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"180\xc2\xb0".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Transform"),
@@ -1826,7 +1803,7 @@ unsafe fn transform_dialog() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"270\xc2\xb0".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Transform"),
@@ -1839,7 +1816,7 @@ unsafe fn transform_dialog() {
             options: c"The previous copy's position and angle"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let data: *mut Json = node(OBJECT);
@@ -1852,7 +1829,7 @@ unsafe fn transform_dialog() {
         target: data,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     ui.context = &raw mut allowed as *mut c_void;
     ui.on_edit = transform_changes as *mut c_void;
@@ -1926,11 +1903,7 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                 {
                     let mut i: i32 = 0;
                     while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                        list_row(
-                            rows,
-                            *(&raw mut names as *mut *mut i8).offset(i as isize),
-                            c"".as_ptr().cast_mut(),
-                        );
+                        list_row(rows, names[i as usize], c"".as_ptr().cast_mut());
                         i += 1;
                     }
                 }
@@ -2246,7 +2219,7 @@ pub unsafe extern "C" fn edit_ring_vertex(o: *mut Json, handle: i32, dest: V) ->
             return false;
         }
         if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-            let mut c: V = zeroed::<V>();
+            let mut c: V = V::default();
             let mut sweep: f64 = 0.0;
             if !arc_geometry(
                 xy(at(edited, 0)),
@@ -2495,15 +2468,13 @@ unsafe fn paint_action(a: *mut EditAction) -> bool {
     let opts: *mut Json = get(app.prefs, c"materials".as_ptr().cast_mut());
     let adjust: bool = app.variant == PAINT_EDIT;
     if cmd >= MAT_COMPONENT && cmd <= MAT_WHOLE {
-        static mut scopes: [*mut i8; 5] = unsafe {
-            [
-                c"component".as_ptr().cast_mut(),
-                c"object".as_ptr().cast_mut(),
-                c"room".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-                c"plan".as_ptr().cast_mut(),
-            ]
-        };
+        const SCOPES: [*mut i8; 5] = [
+            c"component".as_ptr().cast_mut(),
+            c"object".as_ptr().cast_mut(),
+            c"room".as_ptr().cast_mut(),
+            c"floor".as_ptr().cast_mut(),
+            c"plan".as_ptr().cast_mut(),
+        ];
         let mut scope: *mut i8 = text(
             opts,
             if (adjust as i32) != 0 {
@@ -2519,10 +2490,7 @@ unsafe fn paint_action(a: *mut EditAction) -> bool {
                 c"component".as_ptr().cast_mut()
             };
         }
-        (*a).checked = strcmp(
-            *(&raw mut scopes as *mut *mut i8).offset((cmd - MAT_COMPONENT) as isize),
-            scope,
-        ) == 0;
+        (*a).checked = strcmp(SCOPES[(cmd - MAT_COMPONENT) as usize], scope) == 0;
         return true;
     }
     if cmd == MAT_MATCH {
@@ -3192,9 +3160,8 @@ pub unsafe extern "C" fn edit_actions(out: *mut EditAction, capacity: i32) -> i3
                         };
                     }
                     (*out.offset({
-                        let place = &raw mut total;
-                        let old = *place;
-                        *place += 1;
+                        let old = total;
+                        total += 1;
                         old
                     } as isize)) = item;
                     if total >= capacity {
@@ -3218,22 +3185,20 @@ unsafe fn add_grip(g: *mut PlanGrips, code: i32, q: V) {
     {
         let mut i: i32 = 0;
         while i < (*g).n {
-            if ((*(&raw mut (*g).code as *mut i32).offset(i as isize)) != GRIP_ROTATE
-                && dist(*(&raw mut (*g).at as *mut V).offset(i as isize), q) * tool_zoom()
-                    < ((handle_radius() * 2 + 1) as f64))
+            if ((*g).code[i as usize] != GRIP_ROTATE
+                && dist((*g).at[i as usize], q) * tool_zoom() < ((handle_radius() * 2 + 1) as f64))
             {
                 return;
             }
             i += 1;
         }
     }
-    (*(&raw mut (*g).at as *mut V).offset((*g).n as isize)) = q;
-    (*(&raw mut (*g).code as *mut i32).offset({
-        let place = &raw mut (*g).n;
-        let old = *place;
-        *place += 1;
+    (*g).at[(*g).n as usize] = q;
+    (*g).code[{
+        let old = (*g).n;
+        (*g).n += 1;
         old
-    } as isize)) = code;
+    } as usize] = code;
 }
 
 unsafe fn rotate_grip(w: *mut Json, mid: V) -> V {
@@ -3246,7 +3211,7 @@ unsafe fn rotate_grip(w: *mut Json, mid: V) -> V {
     if !option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) {
         return home;
     }
-    let mut dims: [Clearance; 8] = [zeroed::<Clearance>(); 8];
+    let mut dims: [Clearance; 8] = [Clearance::default(); 8];
     let n: i32 = clearances(plan(), w, tool_zoom(), &raw mut dims as *mut Clearance);
     let tolerance: f64 = (handle_radius() + 5) as f64;
     let mut best: f64 = f64::INFINITY;
@@ -3271,8 +3236,7 @@ unsafe fn rotate_grip(w: *mut Json, mid: V) -> V {
                                 (-reach)
                             };
                             if j >= 2 {
-                                let mut d: Clearance = *(&raw mut dims as *mut Clearance)
-                                    .offset(((j - 2) / 2) as isize);
+                                let mut d: Clearance = dims[((j - 2) / 2) as usize];
                                 let a: V = add(d.a, d.shift);
                                 let b: V = add(d.b, d.shift);
                                 let mut out: f64 = dot(sub(mul(add(a, b), 0.5f64), mid), normal);
@@ -3303,8 +3267,7 @@ unsafe fn rotate_grip(w: *mut Json, mid: V) -> V {
                                 let mut i: i32 = 0;
                                 while (i < n && (clear as i32) != 0) {
                                     {
-                                        let mut d: Clearance =
-                                            *(&raw mut dims as *mut Clearance).offset(i as isize);
+                                        let mut d: Clearance = dims[i as usize];
                                         let a: V = add(d.a, d.shift);
                                         let b: V = add(d.b, d.shift);
                                         let diff: V = mul(sub(q, mul(add(a, b), 0.5f64)), zoom);
@@ -3371,10 +3334,8 @@ unsafe fn stair_grips(g: *mut PlanGrips, o: *mut Json) {
             rotate(
                 v(
                     0.0f64,
-                    -(if (*(&raw mut h.flights as *mut i32).offset(0isize)) != 0 {
-                        ((*(&raw mut h.flights as *mut i32).offset(0isize) as f64)
-                            * h.tread
-                            * 0.5f64)
+                    -(if h.flights[0] != 0 {
+                        ((h.flights[0] as f64) * h.tread * 0.5f64)
                     } else {
                         (width * 0.5f64)
                     }),
@@ -3415,7 +3376,7 @@ unsafe fn stair_grips(g: *mut PlanGrips, o: *mut Json) {
         add_grip(
             g,
             GRIP_EDGE + 1,
-            (*(&raw mut h.bottom as *mut V).offset((if sign < 0.0f64 { 1 } else { 0 }) as isize)),
+            h.bottom[(if sign < 0.0f64 { 1 } else { 0 }) as usize],
         );
         return;
     }
@@ -3428,40 +3389,20 @@ unsafe fn stair_grips(g: *mut PlanGrips, o: *mut Json) {
         || (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0
     {
         sign = 1.0f64;
-        add_grip(
-            g,
-            GRIP_EDGE,
-            mul(
-                add(
-                    *(&raw mut h.top as *mut V).offset(0isize),
-                    *(&raw mut h.top as *mut V).offset(1isize),
-                ),
-                0.5f64,
-            ),
-        );
+        add_grip(g, GRIP_EDGE, mul(add(h.top[0], h.top[1]), 0.5f64));
     } else if is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut()) {
-        if (*(&raw mut h.flights as *mut i32).offset(0isize)) != 0 {
+        if h.flights[0] != 0 {
             add_grip(
                 g,
                 GRIP_EDGE,
                 add(origin, rotate(v(0.0f64, h.local.lo.y), angle)),
             );
         }
-    } else if (*(&raw mut h.flights as *mut i32).offset(1isize)) != 0 {
-        add_grip(
-            g,
-            GRIP_EDGE,
-            mul(
-                add(
-                    *(&raw mut h.top as *mut V).offset(0isize),
-                    *(&raw mut h.top as *mut V).offset(1isize),
-                ),
-                0.5f64,
-            ),
-        );
+    } else if h.flights[1] != 0 {
+        add_grip(g, GRIP_EDGE, mul(add(h.top[0], h.top[1]), 0.5f64));
     }
-    let offset: f64 = if (*(&raw mut h.flights as *mut i32).offset(0isize)) != 0 {
-        (((*(&raw mut h.flights as *mut i32).offset(0isize) as f64) * h.tread) / 4.0f64)
+    let offset: f64 = if h.flights[0] != 0 {
+        (((h.flights[0] as f64) * h.tread) / 4.0f64)
     } else {
         12.0f64
     };
@@ -3586,8 +3527,7 @@ unsafe fn drag_stair(o: *mut Json, grip: i32, dest: V, ctrl: bool, shift: bool) 
             fit_stair_run(plan(), o, run, false);
         } else {
             let u: bool = is(o, c"type".as_ptr().cast_mut(), c"u".as_ptr().cast_mut());
-            let m: i32 = *(&raw mut h.flights as *mut i32)
-                .offset((if (u as i32) != 0 { 0 } else { 1 }) as isize);
+            let m: i32 = h.flights[(if (u as i32) != 0 { 0 } else { 1 }) as usize];
             if m < 1 {
                 return false;
             }
@@ -3610,7 +3550,7 @@ unsafe fn drag_stair(o: *mut Json, grip: i32, dest: V, ctrl: bool, shift: bool) 
 
 #[no_mangle]
 pub unsafe extern "C" fn plan_grips() -> PlanGrips {
-    let mut g: PlanGrips = zeroed::<PlanGrips>();
+    let mut g: PlanGrips = PlanGrips::default();
     let o: *mut Json = app.sel;
     if o.is_null()
         || (app.printing as i32) != 0
@@ -3651,29 +3591,21 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
         }
         add_grip(&raw mut g, GRIP_MOVE, g.center);
         if !get(o, c"curve".as_ptr().cast_mut()).is_null() {
-            let mut curve: CurveChain = zeroed::<CurveChain>();
+            let mut curve: CurveChain = CurveChain::default();
             if (curve_chain(plan(), o, &raw mut curve) as i32) != 0 && curve.count == n {
                 let mut whole: bool = true;
                 {
                     let mut i: i32 = 0;
                     while i < n {
-                        if !selected(*(&raw mut curve.parts as *mut *mut Json).offset(i as isize)) {
+                        if !selected(curve.parts[i as usize]) {
                             whole = false;
                         }
                         i += 1;
                     }
                 }
                 if whole {
-                    add_grip(
-                        &raw mut g,
-                        GRIP_CURVE_A,
-                        *(&raw mut curve.points as *mut V).offset(0isize),
-                    );
-                    add_grip(
-                        &raw mut g,
-                        GRIP_CURVE_B,
-                        *(&raw mut curve.points as *mut V).offset(n as isize),
-                    );
+                    add_grip(&raw mut g, GRIP_CURVE_A, curve.points[0]);
+                    add_grip(&raw mut g, GRIP_CURVE_B, curve.points[n as usize]);
                 }
             }
         }
@@ -3821,23 +3753,11 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
         }
     } else if !get(o, c"src".as_ptr().cast_mut()).is_null() && !cad_source_data(plan(), o).is_null()
     {
-        let mut q: [V; 4] = [zeroed::<V>(); 4];
+        let mut q: [V; 4] = [V::default(); 4];
         if import_outline(plan(), o, &raw mut q as *mut V) {
-            g.center = mul(
-                add(
-                    *(&raw mut q as *mut V).offset(0isize),
-                    *(&raw mut q as *mut V).offset(2isize),
-                ),
-                0.5f64,
-            );
+            g.center = mul(add(q[0], q[2]), 0.5f64);
             add_grip(&raw mut g, GRIP_MOVE, g.center);
-            let edge: V = mul(
-                add(
-                    *(&raw mut q as *mut V).offset(0isize),
-                    *(&raw mut q as *mut V).offset(1isize),
-                ),
-                0.5f64,
-            );
+            let edge: V = mul(add(q[0], q[1]), 0.5f64);
             let out: V = rotate(
                 v(
                     0.0f64,
@@ -3851,16 +3771,8 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
                 num(o, c"rotation".as_ptr().cast_mut()),
             );
             add_grip(&raw mut g, GRIP_ROTATE, add(edge, out));
-            if dist(
-                *(&raw mut q as *mut V).offset(2isize),
-                *(&raw mut q as *mut V).offset(0isize),
-            ) > 0.001f64
-            {
-                add_grip(
-                    &raw mut g,
-                    GRIP_EDGE,
-                    *(&raw mut q as *mut V).offset(2isize),
-                );
+            if dist(q[2], q[0]) > 0.001f64 {
+                add_grip(&raw mut g, GRIP_EDGE, q[2]);
             }
         }
     } else if !get(o, c"def".as_ptr().cast_mut()).is_null()
@@ -3869,15 +3781,9 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
     {
         g.center = pt(o, c"at".as_ptr().cast_mut());
         add_grip(&raw mut g, GRIP_MOVE, g.center);
-        let mut q: [V; 4] = [zeroed::<V>(); 4];
+        let mut q: [V; 4] = [V::default(); 4];
         if cad_block_outline(o, &raw mut q as *mut V) {
-            let edge: V = mul(
-                add(
-                    *(&raw mut q as *mut V).offset(0isize),
-                    *(&raw mut q as *mut V).offset(1isize),
-                ),
-                0.5f64,
-            );
+            let edge: V = mul(add(q[0], q[1]), 0.5f64);
             let outward: V = rotate(
                 v(
                     0.0f64,
@@ -3919,9 +3825,9 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
         && !get(o, c"to".as_ptr().cast_mut()).is_null()
         && strcmp(entity_group(plan(), o), c"wires".as_ptr().cast_mut()) == 0
     {
-        let mut q: [V; 25] = [zeroed::<V>(); 25];
+        let mut q: [V; 25] = [V::default(); 25];
         if !item_locked(o) && wire_curve(plan(), o, &raw mut q as *mut V, false) == 25 {
-            g.center = *(&raw mut q as *mut V).offset(12isize);
+            g.center = q[12];
             add_grip(&raw mut g, GRIP_MOVE, g.center);
         }
     } else if !get(o, c"type".as_ptr().cast_mut()).is_null()
@@ -3931,7 +3837,7 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
     } else if !get(o, c"catalogId".as_ptr().cast_mut()).is_null()
         && !get(o, c"x".as_ptr().cast_mut()).is_null()
     {
-        let mut corners: [V; 4] = [zeroed::<V>(); 4];
+        let mut corners: [V; 4] = [V::default(); 4];
         let u: V = rotate(v(1.0f64, 0.0f64), num(o, c"rotation".as_ptr().cast_mut()));
         let d: V = perp(u);
         let w: f64 = num(o, c"width".as_ptr().cast_mut());
@@ -3984,11 +3890,7 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
         {
             let mut i: i32 = 0;
             while i < 4 {
-                add_grip(
-                    &raw mut g,
-                    GRIP_CORNER + i,
-                    *(&raw mut corners as *mut V).offset(i as isize),
-                );
+                add_grip(&raw mut g, GRIP_CORNER + i, corners[i as usize]);
                 i += 1;
             }
         }
@@ -3999,10 +3901,7 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
                     &raw mut g,
                     GRIP_EDGE + i,
                     mul(
-                        add(
-                            *(&raw mut corners as *mut V).offset(i as isize),
-                            *(&raw mut corners as *mut V).offset(((i + 1) % 4) as isize),
-                        ),
+                        add(corners[i as usize], corners[((i + 1) % 4) as usize]),
                         0.5f64,
                     ),
                 );
@@ -4019,7 +3918,7 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
             return g;
         }
         let u: V = unit(vec(w));
-        let mut swing: V = zeroed::<V>();
+        let mut swing: V = V::default();
         let width: f64 = num(o, c"width".as_ptr().cast_mut());
         g.center = along(w, num(o, c"offset".as_ptr().cast_mut()));
         add_grip(&raw mut g, GRIP_MOVE, g.center);
@@ -4094,11 +3993,11 @@ pub unsafe extern "C" fn grip_hit(g: *mut PlanGrips, q: V) -> i32 {
         let mut i: i32 = 0;
         while i < (*g).n {
             {
-                let diff: V = sub(*(&raw mut (*g).at as *mut V).offset(i as isize), q);
+                let diff: V = sub((*g).at[i as usize], q);
                 let distance: f64 = fmax(fabs(diff.x), fabs(diff.y)) * tool_zoom();
                 if distance <= best {
                     best = distance;
-                    code = *(&raw mut (*g).code as *mut i32).offset(i as isize);
+                    code = (*g).code[i as usize];
                 }
             }
             i += 1;
@@ -4162,11 +4061,8 @@ pub unsafe extern "C" fn grip_cursor(g: *mut PlanGrips, code: i32) -> *mut u16 {
     {
         let mut i: i32 = 0;
         while i < (*g).n {
-            if (*(&raw mut (*g).code as *mut i32).offset(i as isize)) == code {
-                let d: V = sub(
-                    *(&raw mut (*g).at as *mut V).offset(i as isize),
-                    (*g).center,
-                );
+            if (*g).code[i as usize] == code {
+                let d: V = sub((*g).at[i as usize], (*g).center);
                 let sector: i32 =
                     (floor((atan2(d.y, d.x) * 4.0f64) / 3.141592653589793f64 + 0.5f64 + 4.0f64)
                         as i32)

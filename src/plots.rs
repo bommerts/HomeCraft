@@ -3,7 +3,7 @@ const MAX_PLOT_EDGES: i32 = 1800000;
 const MAX_PLOT_SEGMENTS: i32 = 240000;
 const MAX_PLOT_CACHE: i32 = 8;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Projected {
     pub x: f32,
     pub y: f32,
@@ -29,7 +29,7 @@ struct Segment {
     pub style: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PlotCamera {
     pub forward: V3,
     pub right: V3,
@@ -42,7 +42,7 @@ struct PlotCamera {
     pub grade: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Projection {
     pub camera: PlotCamera,
     pub box_: Bounds,
@@ -59,7 +59,7 @@ struct Projection {
     pub limited: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Plot {
     pub plan0: *mut Json,
     pub stamp: u64,
@@ -75,11 +75,11 @@ struct Plot {
     pub h: i32,
 }
 static mut plots: [Plot; 8] = unsafe { [zeroed::<Plot>(); 8] };
-static mut next_slot: i32 = unsafe { 0 };
+static mut next_slot: i32 = 0;
 unsafe fn release_plot(p: *mut Plot) {
     free((*p).lines as *mut c_void);
     free((*p).pixels as *mut c_void);
-    (*p) = zeroed::<Plot>();
+    (*p) = Plot::default();
 }
 
 #[no_mangle]
@@ -87,10 +87,7 @@ pub unsafe extern "C" fn clear_plots(cmd: i32) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[Plot; 8]>() / size_of::<Plot>()) as i32)) {
-            if cmd == LY_UPDATE
-                || ((*(&raw mut plots as *mut Plot).offset(i as isize)).live as i32)
-                    == ((cmd == LY_LIVE) as i32)
-            {
+            if cmd == LY_UPDATE || (plots[i as usize].live as i32) == ((cmd == LY_LIVE) as i32) {
                 release_plot((&raw mut plots as *mut Plot).offset(i as isize));
             }
             i += 1;
@@ -129,7 +126,7 @@ unsafe fn vector_at(camera: *mut Json, key: *mut i8) -> V3 {
     };
 }
 
-unsafe fn minus3(a: V3, b: V3) -> V3 {
+fn minus3(a: V3, b: V3) -> V3 {
     return plus(a, times(b, -1i32 as f64));
 }
 
@@ -260,17 +257,15 @@ unsafe fn near_clip(c: *mut PlotCamera, q: *mut V3, out: *mut V3) -> i32 {
                 let db: f64 = dot3(minus3(b, (*c).eye), (*c).forward) - 2.0f64;
                 if da >= 0.0f64 {
                     (*out.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = a;
                 }
                 if ((da >= 0.0f64) as i32) != ((db >= 0.0f64) as i32) {
                     (*out.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = plus(a, times(minus3(b, a), da / (da - db)));
                 }
@@ -376,7 +371,7 @@ unsafe fn depth_triangle(
     }
 }
 
-unsafe fn position_order(p: Projected, q: Projected) -> i32 {
+fn position_order(p: Projected, q: Projected) -> i32 {
     if p.x != q.x {
         return if p.x < q.x { (-1i32) } else { 1 };
     }
@@ -427,9 +422,8 @@ unsafe fn add_edge(p: *mut Projection, mut a: Projected, mut b: Projected, norma
         b = tmp;
     }
     (*(*p).edges.offset({
-        let place = &raw mut (*p).n;
-        let old = *place;
-        *place += 1;
+        let old = (*p).n;
+        (*p).n += 1;
         old
     } as isize)) = Edge {
         a: a,
@@ -447,7 +441,7 @@ unsafe extern "C" fn project_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
         return;
     }
     let mut src: [V3; 3] = [a, b, c];
-    let mut q: [V3; 4] = [zeroed::<V3>(); 4];
+    let mut q: [V3; 4] = [V3::default(); 4];
     let n: i32 = near_clip(
         &raw mut (*p).camera,
         &raw mut src as *mut V3,
@@ -456,49 +450,22 @@ unsafe extern "C" fn project_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
     if n < 3 {
         return;
     }
-    let mut pts: [Projected; 4] = [zeroed::<Projected>(); 4];
+    let mut pts: [Projected; 4] = [Projected::default(); 4];
     {
         let mut i: i32 = 0;
         while i < n {
             {
-                (*(&raw mut pts as *mut Projected).offset(i as isize)) = project(
-                    &raw mut (*p).camera,
-                    *(&raw mut q as *mut V3).offset(i as isize),
-                );
-                if (!(fpclassify(
-                    2,
-                    1,
-                    -1i32,
-                    -2i32,
-                    0,
-                    (*(&raw mut pts as *mut Projected).offset(i as isize)).x as f64,
-                ) <= 0)
-                    || !(fpclassify(
-                        2,
-                        1,
-                        -1i32,
-                        -2i32,
-                        0,
-                        (*(&raw mut pts as *mut Projected).offset(i as isize)).y as f64,
-                    ) <= 0)
-                    || !(fpclassify(
-                        2,
-                        1,
-                        -1i32,
-                        -2i32,
-                        0,
-                        (*(&raw mut pts as *mut Projected).offset(i as isize)).d as f64,
-                    ) <= 0))
+                pts[i as usize] = project(&raw mut (*p).camera, q[i as usize]);
+                if (!(fpclassify(2, 1, -1i32, -2i32, 0, pts[i as usize].x as f64) <= 0)
+                    || !(fpclassify(2, 1, -1i32, -2i32, 0, pts[i as usize].y as f64) <= 0)
+                    || !(fpclassify(2, 1, -1i32, -2i32, 0, pts[i as usize].d as f64) <= 0))
                 {
                     return;
                 }
                 if (*p).bounds_only {
                     include(
                         &raw mut (*p).box_,
-                        v(
-                            (*(&raw mut pts as *mut Projected).offset(i as isize)).x as f64,
-                            (*(&raw mut pts as *mut Projected).offset(i as isize)).y as f64,
-                        ),
+                        v(pts[i as usize].x as f64, pts[i as usize].y as f64),
                     );
                 }
             }
@@ -530,11 +497,8 @@ unsafe extern "C" fn project_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
         let mut i: i32 = 0;
         while (i < ((size_of::<[f64; 4]>() / size_of::<f64>()) as i32)) {
             surface = (surface
-                ^ ((clamp(
-                    round(*(&raw mut values as *mut f64).offset(i as isize)),
-                    -2000000000.0f64,
-                    2000000000.0f64,
-                ) as i32) as u32))
+                ^ ((clamp(round(values[i as usize]), -2000000000.0f64, 2000000000.0f64) as i32)
+                    as u32))
                 * 16777619u32;
             i += 1;
         }
@@ -545,13 +509,7 @@ unsafe extern "C" fn project_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
     {
         let mut i: i32 = 1;
         while i + 1 < n {
-            depth_triangle(
-                p,
-                *(&raw mut pts as *mut Projected).offset(0isize),
-                *(&raw mut pts as *mut Projected).offset(i as isize),
-                *(&raw mut pts as *mut Projected).offset((i + 1) as isize),
-                surface,
-            );
+            depth_triangle(p, pts[0], pts[i as usize], pts[(i + 1) as usize], surface);
             i += 1;
         }
     }
@@ -560,8 +518,8 @@ unsafe extern "C" fn project_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u3
         while i < n {
             add_edge(
                 p,
-                *(&raw mut pts as *mut Projected).offset(i as isize),
-                *(&raw mut pts as *mut Projected).offset(((i + 1) % n) as isize),
+                pts[i as usize],
+                pts[((i + 1) % n) as usize],
                 normal,
                 (rgb & 536870912u32) != 0u32,
             );
@@ -575,7 +533,7 @@ unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
     let mut s: Scene = Scene {
         lib: app.lib,
         plan: plan(),
-        triangle: project_face as *mut c_void,
+        triangle: Triangle::new(project_face),
         user: p as *mut c_void,
         framing: is(
             cam,
@@ -583,15 +541,15 @@ unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
             c"framing".as_ptr().cast_mut(),
         ),
         ceilings: flag(cam, c"showCeilings".as_ptr().cast_mut()),
-        glass: project_face as *mut c_void,
+        glass: Triangle::new(project_face),
         skip_terrain: true,
-        ..zeroed()
+        ..Default::default()
     };
     if !cam.is_null() {
         s.camera = camera_xz(cam, c"position".as_ptr().cast_mut());
         s.camera_known = true;
     }
-    let mut book: MaterialBook = zeroed::<MaterialBook>();
+    let mut book: MaterialBook = MaterialBook::default();
     if !(*p).bounds_only && !get(cam, c"section".as_ptr().cast_mut()).is_null() {
         s.book = &raw mut book;
     }
@@ -614,7 +572,7 @@ unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
 pub unsafe extern "C" fn plot_extent(o: *mut Json) -> Bounds {
     let mut p: Projection = Projection {
         bounds_only: true,
-        ..zeroed()
+        ..Default::default()
     };
     if orientation(o, &raw mut p.camera) {
         project_scene(&raw mut p, o);
@@ -725,9 +683,8 @@ unsafe fn append_segment(plot: *mut Plot, a: V, b: V, style: i32) {
         ) as *mut Segment);
     }
     (*(*plot).lines.offset({
-        let place = &raw mut (*plot).n;
-        let old = *place;
-        *place += 1;
+        let old = (*plot).n;
+        (*plot).n += 1;
         old
     } as isize)) = Segment {
         x: a.x as f32,
@@ -883,9 +840,8 @@ unsafe fn merge_plot(plot: *mut Plot, pixel: f64) {
                 let angle: i32 = round(atan2(u.y, u.x) / 0.0001f64) as i32;
                 let offset: f64 = round(cross(u, a) / eps);
                 (*runs.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = PlotRun {
                     style: s.style,
@@ -911,9 +867,8 @@ unsafe fn merge_plot(plot: *mut Plot, pixel: f64) {
         let mut i: i32 = 0;
         while i < n {
             let mut r: PlotRun = *runs.offset({
-                let place = &raw mut i;
-                let old = *place;
-                *place += 1;
+                let old = i;
+                i += 1;
                 old
             } as isize);
             while (i < n
@@ -960,7 +915,7 @@ unsafe fn edge_facing(point: *mut Projected, edge: *mut Edge, cam: *mut PlotCame
 }
 
 unsafe fn calculate_plot(plot: *mut Plot, o: *mut Json) -> bool {
-    let mut p: Projection = zeroed::<Projection>();
+    let mut p: Projection = Projection::default();
     if !orientation(o, &raw mut p.camera) {
         return false;
     }
@@ -985,8 +940,7 @@ unsafe fn calculate_plot(plot: *mut Plot, o: *mut Json) -> bool {
         c"kind".as_ptr().cast_mut(),
         c"elevation".as_ptr().cast_mut(),
     ) {
-        let s: f64 =
-            (*(&raw mut scales as *mut DrawingScale).offset(scale_index(o) as isize)).divisor;
+        let s: f64 = scales[scale_index(o) as usize].divisor;
         let center: V = v(
             num(o, c"cx".as_ptr().cast_mut()),
             num(o, c"cy".as_ptr().cast_mut()),
@@ -1118,14 +1072,14 @@ unsafe fn render_live(plot: *mut Plot, o: *mut Json) -> bool {
     if dc.is_null() {
         return false;
     }
-    let mut info: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+    let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
     info.bmiHeader = tagBITMAPINFOHEADER {
         biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
         biWidth: w,
         biHeight: -h,
         biPlanes: 1u16,
         biBitCount: 32u16,
-        ..zeroed()
+        ..Default::default()
     };
     let mut data: *mut c_void = null_mut::<c_void>();
     let bitmap: *mut c_void = CreateDIBSection(
@@ -1190,10 +1144,7 @@ unsafe fn plot_stamp(o: *mut Json) -> u64 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 11]>() / size_of::<*mut i8>()) as i32)) {
-            h = json_stamp(
-                h,
-                get(o, *(&raw mut keys as *mut *mut i8).offset(i as isize)),
-            );
+            h = json_stamp(h, get(o, keys[i as usize]));
             i += 1;
         }
     }
@@ -1270,7 +1221,7 @@ unsafe fn cached_plot(o: *mut Json, output: bool) -> *mut Plot {
         stamp: stamp,
         revision: rev,
         live: live,
-        ..zeroed()
+        ..Default::default()
     };
     next.valid = (if (live as i32) != 0 {
         (render_live(&raw mut next, o) as i32)
@@ -1351,14 +1302,14 @@ pub unsafe extern "C" fn draw_plot(
     IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
     let mut ok: bool = true;
     if (*plot).live {
-        let mut info: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+        let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
         info.bmiHeader = tagBITMAPINFOHEADER {
             biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
             biWidth: (*plot).w,
             biHeight: -(*plot).h,
             biPlanes: 1u16,
             biBitCount: 32u16,
-            ..zeroed()
+            ..Default::default()
         };
         SetStretchBltMode(dc, 4);
         ok = StretchDIBits(

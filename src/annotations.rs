@@ -1,55 +1,21 @@
 use crate::*;
-static mut shapes: [i8; 52] = unsafe {
-    [
-        99i8, 105, 114, 99, 108, 101, 61, 67, 105, 114, 99, 108, 101, 124, 98, 111, 120, 61, 66,
-        111, 120, 124, 98, 117, 98, 98, 108, 101, 61, 66, 117, 98, 98, 108, 101, 124, 104, 101,
-        120, 97, 103, 111, 110, 61, 72, 101, 120, 97, 103, 111, 110, 0,
-    ]
-};
-static mut arrows: [i8; 63] = unsafe {
-    [
-        97i8, 114, 114, 111, 119, 61, 70, 105, 108, 108, 101, 100, 32, 97, 114, 114, 111, 119, 124,
-        111, 112, 101, 110, 61, 79, 112, 101, 110, 32, 97, 114, 114, 111, 119, 124, 116, 105, 99,
-        107, 61, 84, 105, 99, 107, 124, 100, 111, 116, 61, 68, 111, 116, 124, 110, 111, 110, 101,
-        61, 78, 111, 110, 101, 0,
-    ]
-};
-static mut alignments: [i8; 36] = unsafe {
-    [
-        108i8, 101, 102, 116, 61, 76, 101, 102, 116, 124, 99, 101, 110, 116, 101, 114, 61, 67, 101,
-        110, 116, 101, 114, 124, 114, 105, 103, 104, 116, 61, 82, 105, 103, 104, 116, 0,
-    ]
-};
-static mut marker_styles: [i8; 52] = unsafe {
-    [
-        112i8, 111, 105, 110, 116, 61, 80, 111, 105, 110, 116, 124, 98, 111, 114, 105, 110, 103,
-        61, 66, 111, 114, 105, 110, 103, 124, 108, 101, 118, 101, 108, 61, 76, 101, 118, 101, 108,
-        124, 116, 97, 114, 103, 101, 116, 61, 84, 97, 114, 103, 101, 116, 0,
-    ]
-};
-static mut north_styles: [i8; 51] = unsafe {
-    [
-        99i8, 108, 97, 115, 115, 105, 99, 61, 67, 108, 97, 115, 115, 105, 99, 124, 99, 111, 109,
-        112, 97, 115, 115, 61, 67, 111, 109, 112, 97, 115, 115, 32, 114, 111, 115, 101, 124, 115,
-        105, 109, 112, 108, 101, 61, 83, 105, 109, 112, 108, 101, 0,
-    ]
-};
-static mut style_keys: [*mut i8; 3] = unsafe {
-    [
-        c"bold".as_ptr().cast_mut(),
-        c"italic".as_ptr().cast_mut(),
-        c"underline".as_ptr().cast_mut(),
-    ]
-};
-static mut align_keys: [*mut i8; 3] = unsafe {
-    [
-        c"left".as_ptr().cast_mut(),
-        c"center".as_ptr().cast_mut(),
-        c"right".as_ptr().cast_mut(),
-    ]
-};
+const SHAPES: &std::ffi::CStr = c"circle=Circle|box=Box|bubble=Bubble|hexagon=Hexagon";
+const ARROWS: &std::ffi::CStr = c"arrow=Filled arrow|open=Open arrow|tick=Tick|dot=Dot|none=None";
+const ALIGNMENTS: &std::ffi::CStr = c"left=Left|center=Center|right=Right";
+const MARKER_STYLES: &std::ffi::CStr = c"point=Point|boring=Boring|level=Level|target=Target";
+const NORTH_STYLES: &std::ffi::CStr = c"classic=Classic|compass=Compass rose|simple=Simple";
+const STYLE_KEYS: [*mut i8; 3] = [
+    c"bold".as_ptr().cast_mut(),
+    c"italic".as_ptr().cast_mut(),
+    c"underline".as_ptr().cast_mut(),
+];
+const ALIGN_KEYS: [*mut i8; 3] = [
+    c"left".as_ptr().cast_mut(),
+    c"center".as_ptr().cast_mut(),
+    c"right".as_ptr().cast_mut(),
+];
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct InlineEditor {
     pub o: *mut Json,
     pub styles: *mut Json,
@@ -126,54 +92,52 @@ struct AnnotationsRecord45 {
     pub name: *mut i8,
     pub description: *mut i8,
 }
-static mut global_macros: [AnnotationsRecord45; 11] = unsafe {
-    [
-        AnnotationsRecord45 {
-            name: c"date".as_ptr().cast_mut(),
-            description: c"Date".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"date.short".as_ptr().cast_mut(),
-            description: c"Short date".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"date.long".as_ptr().cast_mut(),
-            description: c"Long date".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"time".as_ptr().cast_mut(),
-            description: c"Time".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"file".as_ptr().cast_mut(),
-            description: c"Plan file name".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"floor_name".as_ptr().cast_mut(),
-            description: c"Floor name".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"degree".as_ptr().cast_mut(),
-            description: c"Degree symbol".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"plus_minus".as_ptr().cast_mut(),
-            description: c"Plus or minus symbol".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"diameter".as_ptr().cast_mut(),
-            description: c"Diameter symbol".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"centerline".as_ptr().cast_mut(),
-            description: c"Centerline symbol".as_ptr().cast_mut(),
-        },
-        AnnotationsRecord45 {
-            name: c"squared".as_ptr().cast_mut(),
-            description: c"Squared symbol".as_ptr().cast_mut(),
-        },
-    ]
-};
+const GLOBAL_MACROS: [AnnotationsRecord45; 11] = [
+    AnnotationsRecord45 {
+        name: c"date".as_ptr().cast_mut(),
+        description: c"Date".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"date.short".as_ptr().cast_mut(),
+        description: c"Short date".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"date.long".as_ptr().cast_mut(),
+        description: c"Long date".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"time".as_ptr().cast_mut(),
+        description: c"Time".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"file".as_ptr().cast_mut(),
+        description: c"Plan file name".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"floor_name".as_ptr().cast_mut(),
+        description: c"Floor name".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"degree".as_ptr().cast_mut(),
+        description: c"Degree symbol".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"plus_minus".as_ptr().cast_mut(),
+        description: c"Plus or minus symbol".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"diameter".as_ptr().cast_mut(),
+        description: c"Diameter symbol".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"centerline".as_ptr().cast_mut(),
+        description: c"Centerline symbol".as_ptr().cast_mut(),
+    },
+    AnnotationsRecord45 {
+        name: c"squared".as_ptr().cast_mut(),
+        description: c"Squared symbol".as_ptr().cast_mut(),
+    },
+];
 unsafe fn insert_macro(h: *mut c_void, o: *mut Json, custom: *mut Json, skip: *mut i8) {
     let rows: *mut Json = node(ARRAY);
     let on_sheet: bool = (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32)
@@ -207,7 +171,7 @@ unsafe fn insert_macro(h: *mut c_void, o: *mut Json, custom: *mut Json, skip: *m
                         &raw mut name as *mut i8,
                         size_of::<[i8; 64]>(),
                         c"%%%s%%".as_ptr().cast_mut(),
-                        *(&raw mut vars as *mut *mut i8).offset(i as isize),
+                        vars[i as usize],
                     );
                     list_row(
                         rows,
@@ -231,7 +195,7 @@ unsafe fn insert_macro(h: *mut c_void, o: *mut Json, custom: *mut Json, skip: *m
                     < ((size_of::<[AnnotationsRecord45; 11]>() / size_of::<AnnotationsRecord45>())
                         as i32))
                 {
-                    (*(&raw mut global_macros as *mut AnnotationsRecord45).offset(i as isize)).name
+                    GLOBAL_MACROS[i as usize].name
                 } else {
                     text(
                         at(
@@ -305,13 +269,13 @@ unsafe fn overlay_position(h: *mut c_void, o: *mut Json) {
         y: clamp(p.y, -1000000.0f64, 1000000.0f64) as i32,
     };
     ClientToScreen(app.canvas, &raw mut origin);
-    let mut rect: tagRECT = zeroed::<tagRECT>();
-    let mut edit: tagRECT = zeroed::<tagRECT>();
+    let mut rect: tagRECT = tagRECT::default();
+    let mut edit: tagRECT = tagRECT::default();
     GetWindowRect(h, &raw mut rect);
     GetWindowRect(GetDlgItem(h, 16), &raw mut edit);
     let mut m: tagMONITORINFO = tagMONITORINFO {
         cbSize: (size_of::<tagMONITORINFO>() as u32),
-        ..zeroed()
+        ..Default::default()
     };
     if GetMonitorInfoW(MonitorFromPoint(origin, 2u32), &raw mut m) != 0 {
         let x: i32 = clamp(
@@ -348,16 +312,14 @@ unsafe fn write_multiline(input: *mut c_void, src: *mut i8, limit: i32) -> bool 
                     && (i == 0 || (*w.offset((i - 1) as isize) as i32) != (13u16 as i32))
                 {
                     (*crlf.offset({
-                        let place = &raw mut j;
-                        let old = *place;
-                        *place += 1;
+                        let old = j;
+                        j += 1;
                         old
                     } as isize)) = 13u16;
                 }
                 (*crlf.offset({
-                    let place = &raw mut j;
-                    let old = *place;
-                    *place += 1;
+                    let old = j;
+                    j += 1;
                     old
                 } as isize)) = *w.offset(i as isize);
             }
@@ -393,9 +355,8 @@ unsafe fn read_text(h: *mut c_void, ed: *mut InlineEditor) -> bool {
                     }
                 }
                 (*w.offset({
-                    let place = &raw mut j;
-                    let old = *place;
-                    *place += 1;
+                    let old = j;
+                    j += 1;
                     old
                 } as isize)) = *w.offset(i as isize);
                 if iswctype(*w.offset(i as isize), 8u16) == 0 {
@@ -494,7 +455,7 @@ unsafe fn read_text(h: *mut c_void, ed: *mut InlineEditor) -> bool {
             setstr(
                 (*ed).o,
                 c"align".as_ptr().cast_mut(),
-                *(&raw mut align_keys as *mut *mut i8).offset(align as isize),
+                ALIGN_KEYS[align as usize],
             );
         }
         {
@@ -502,22 +463,10 @@ unsafe fn read_text(h: *mut c_void, ed: *mut InlineEditor) -> bool {
             while k < 3 {
                 {
                     let state: bool = IsDlgButtonChecked(h, 11 + k) != 0u32;
-                    if (state as i32)
-                        == (flag(
-                            style,
-                            *(&raw mut style_keys as *mut *mut i8).offset(k as isize),
-                        ) as i32)
-                    {
-                        unset(
-                            (*ed).o,
-                            *(&raw mut style_keys as *mut *mut i8).offset(k as isize),
-                        );
+                    if (state as i32) == (flag(style, STYLE_KEYS[k as usize]) as i32) {
+                        unset((*ed).o, STYLE_KEYS[k as usize]);
                     } else {
-                        setbool(
-                            (*ed).o,
-                            *(&raw mut style_keys as *mut *mut i8).offset(k as isize),
-                            state,
-                        );
+                        setbool((*ed).o, STYLE_KEYS[k as usize], state);
                     }
                 }
                 k += 1;
@@ -591,34 +540,17 @@ unsafe extern "C" fn inline_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             let mut i: i32 = 0;
             while i < 3 {
                 {
-                    SendDlgItemMessageW(
-                        h,
-                        14,
-                        323u32,
-                        0u64,
-                        *(&raw mut labels as *mut *mut u16).offset(i as isize) as i64,
-                    );
+                    SendDlgItemMessageW(h, 14, 323u32, 0u64, labels[i as usize] as i64);
                     if i == 0
-                        || (is(
-                            o,
-                            c"align".as_ptr().cast_mut(),
-                            *(&raw mut align_keys as *mut *mut i8).offset(i as isize),
-                        ) as i32)
-                            != 0
+                        || (is(o, c"align".as_ptr().cast_mut(), ALIGN_KEYS[i as usize]) as i32) != 0
                     {
                         SendDlgItemMessageW(h, 14, 334u32, i as u64, 0i64);
                     }
                     CheckDlgButton(
                         h,
                         11 + i,
-                        (if (option(
-                            o,
-                            *(&raw mut style_keys as *mut *mut i8).offset(i as isize),
-                            flag(
-                                st,
-                                *(&raw mut style_keys as *mut *mut i8).offset(i as isize),
-                            ),
-                        ) as i32)
+                        (if (option(o, STYLE_KEYS[i as usize], flag(st, STYLE_KEYS[i as usize]))
+                            as i32)
                             != 0
                         {
                             1
@@ -680,12 +612,7 @@ unsafe extern "C" fn inline_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                     CheckDlgButton(
                         h,
                         11 + i,
-                        (if (flag(
-                            style,
-                            *(&raw mut style_keys as *mut *mut i8).offset(i as isize),
-                        ) as i32)
-                            != 0
-                        {
+                        (if (flag(style, STYLE_KEYS[i as usize]) as i32) != 0 {
                             1
                         } else {
                             0
@@ -734,7 +661,7 @@ pub unsafe extern "C" fn edit_note_text(owner: *mut c_void, o: *mut Json, in_pla
                 c"text".as_ptr().cast_mut()
             })
         },
-        ..zeroed()
+        ..Default::default()
     };
     let result: i64 = native_dialog(
         app.instance,
@@ -841,7 +768,7 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             i += 1;
         }
     }
-    let mut f: [Setting; 40] = [zeroed::<Setting>(); 40];
+    let mut f: [Setting; 40] = [Setting::default(); 40];
     let mut n: i32 = 0;
     if !north && !arrow {
         let key: *mut i8 = if (cloud as i32) != 0 {
@@ -855,12 +782,11 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
         };
         let body: *mut i8 = text(o, key);
         if strlen(body) < 1024usize && strchr(body, 10).is_null() && strchr(body, 13).is_null() {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("General"),
                 path: key,
                 label: if (cloud as i32) != 0 {
@@ -877,29 +803,27 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
                     })
                 },
                 type_: LABEL,
-                ..zeroed()
+                ..Default::default()
             };
         }
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"_editBody".as_ptr().cast_mut(),
             label: wide_ptr!("Open text editor after OK"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !cloud {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"size".as_ptr().cast_mut(),
             label: if (arrow as i32) != 0 {
@@ -915,41 +839,38 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 6.0f64,
             min: 0.1f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !get(o, c"at".as_ptr().cast_mut()).is_null() {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"at.x".as_ptr().cast_mut(),
             label: wide_ptr!("Position X"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"at.y".as_ptr().cast_mut(),
             label: wide_ptr!("Position Y"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"color".as_ptr().cast_mut(),
         label: wide_ptr!("Color"),
@@ -963,14 +884,13 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
         } else {
             c"#22211e".as_ptr().cast_mut()
         },
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"layer".as_ptr().cast_mut(),
         label: wide_ptr!("Layer"),
@@ -979,27 +899,25 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
         min: 0.0f64,
         max: 0.0f64,
         options: note_layer(o),
-        ..zeroed()
+        ..Default::default()
     };
     if text0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"angle".as_ptr().cast_mut(),
             label: wide_ptr!("Angle (degrees)"),
             type_: DEGREES,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"style".as_ptr().cast_mut(),
             label: wide_ptr!("Text style"),
@@ -1010,12 +928,11 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             options: null_mut::<i8>(),
             items: note_styles(plan()),
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"align".as_ptr().cast_mut(),
             label: wide_ptr!("Alignment"),
@@ -1023,54 +940,50 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut alignments as *mut i8,
-            ..zeroed()
+            options: ALIGNMENTS.as_ptr().cast_mut(),
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"bold".as_ptr().cast_mut(),
             label: wide_ptr!("Bold"),
             type_: CHECK_BOX,
             initial: flag(style, c"bold".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"italic".as_ptr().cast_mut(),
             label: wide_ptr!("Italic"),
             type_: CHECK_BOX,
             initial: flag(style, c"italic".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"underline".as_ptr().cast_mut(),
             label: wide_ptr!("Underline"),
             type_: CHECK_BOX,
             initial: flag(style, c"underline".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"fill".as_ptr().cast_mut(),
             label: wide_ptr!("Background color"),
@@ -1079,38 +992,35 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: text(style, c"fill".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"border".as_ptr().cast_mut(),
             label: wide_ptr!("Border"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"rich".as_ptr().cast_mut(),
             label: wide_ptr!("Wrap in a box"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Formatting"),
             path: c"width".as_ptr().cast_mut(),
             label: wide_ptr!("Box width"),
@@ -1118,7 +1028,7 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 96.0f64,
             min: 1.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         let leaders: *mut Json = get(o, c"leaders".as_ptr().cast_mut());
         if count(leaders) != 0 {
@@ -1132,12 +1042,11 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
                 c"_curved".as_ptr().cast_mut(),
                 flag(at(leaders, 0), c"curved".as_ptr().cast_mut()),
             );
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Leaders"),
                 path: c"_head".as_ptr().cast_mut(),
                 label: wide_ptr!("Arrowhead"),
@@ -1145,20 +1054,19 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
                 initial: 0.0f64,
                 min: 0.0f64,
                 max: 0.0f64,
-                options: &raw mut arrows as *mut i8,
-                ..zeroed()
+                options: ARROWS.as_ptr().cast_mut(),
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Leaders"),
                 path: c"_curved".as_ptr().cast_mut(),
                 label: wide_ptr!("Curved leaders"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
@@ -1168,12 +1076,11 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             c"_north".as_ptr().cast_mut(),
             num(settings(plan()), c"northAngle".as_ptr().cast_mut()),
         );
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("North"),
             path: c"_north".as_ptr().cast_mut(),
             label: wide_ptr!("Clockwise from up (degrees)"),
@@ -1181,14 +1088,13 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("North"),
             path: c"style".as_ptr().cast_mut(),
             label: wide_ptr!("Style"),
@@ -1196,31 +1102,29 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut north_styles as *mut i8,
-            ..zeroed()
+            options: NORTH_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         };
     }
     if (callout as i32) != 0 || (mark as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Symbol"),
             path: c"lower".as_ptr().cast_mut(),
             label: wide_ptr!("Lower text"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if mark {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Symbol"),
             path: c"style".as_ptr().cast_mut(),
             label: wide_ptr!("Symbol"),
@@ -1228,15 +1132,14 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut marker_styles as *mut i8,
-            ..zeroed()
+            options: MARKER_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Symbol"),
             path: c"length".as_ptr().cast_mut(),
             label: wide_ptr!("Level line length"),
@@ -1244,16 +1147,15 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 48.0f64,
             min: 0.1f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if callout {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Symbol"),
             path: c"shape".as_ptr().cast_mut(),
             label: wide_ptr!("Shape"),
@@ -1261,53 +1163,49 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut shapes as *mut i8,
-            ..zeroed()
+            options: SHAPES.as_ptr().cast_mut(),
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Symbol"),
             path: c"bold".as_ptr().cast_mut(),
             label: wide_ptr!("Bold"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Symbol"),
             path: c"_showHat".as_ptr().cast_mut(),
             label: wide_ptr!("Show direction pointer"),
             type_: CHECK_BOX,
             initial: (((get(o, c"hat".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json))
                 as i32) as f64),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Symbol"),
             path: c"hat".as_ptr().cast_mut(),
             label: wide_ptr!("Pointer angle (degrees)"),
             type_: DEGREES,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Symbol"),
             path: c"linkPage".as_ptr().cast_mut(),
             label: wide_ptr!("Link lower text to sheet"),
@@ -1320,37 +1218,34 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
         };
     }
     if (callout as i32) != 0 || (label as i32) != 0 || (flag0 as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Leader"),
             path: c"tip.x".as_ptr().cast_mut(),
             label: wide_ptr!("Tip X"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Leader"),
             path: c"tip.y".as_ptr().cast_mut(),
             label: wide_ptr!("Tip Y"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
         if !flag0 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Leader"),
                 path: c"arrow".as_ptr().cast_mut(),
                 label: wide_ptr!("Arrowhead"),
@@ -1358,18 +1253,17 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
                 initial: 0.0f64,
                 min: 0.0f64,
                 max: 0.0f64,
-                options: &raw mut arrows as *mut i8,
-                ..zeroed()
+                options: ARROWS.as_ptr().cast_mut(),
+                ..Default::default()
             };
         }
     }
     if (flag0 as i32) != 0 || (schedule as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Notes"),
             path: c"type".as_ptr().cast_mut(),
             label: wide_ptr!("Note type"),
@@ -1382,12 +1276,11 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
         };
     }
     if flag0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Notes"),
             path: c"num".as_ptr().cast_mut(),
             label: wide_ptr!("Number (0 for automatic)"),
@@ -1395,30 +1288,28 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 999999.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if schedule {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Notes"),
             path: c"allFloors".as_ptr().cast_mut(),
             label: wide_ptr!("Include all floors"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if (cloud as i32) != 0 || (arrow as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"weight".as_ptr().cast_mut(),
             label: wide_ptr!("Line weight"),
@@ -1426,16 +1317,15 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 1.0f64,
             min: 0.1f64,
             max: 24.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if cloud {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"arc".as_ptr().cast_mut(),
             label: wide_ptr!("Scallop length"),
@@ -1443,16 +1333,15 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 15.0f64,
             min: 0.1f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if arrow {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"head".as_ptr().cast_mut(),
             label: wide_ptr!("Head"),
@@ -1460,15 +1349,14 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut arrows as *mut i8,
-            ..zeroed()
+            options: ARROWS.as_ptr().cast_mut(),
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"tail".as_ptr().cast_mut(),
             label: wide_ptr!("Tail"),
@@ -1476,20 +1364,19 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 4.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut arrows as *mut i8,
-            ..zeroed()
+            options: ARROWS.as_ptr().cast_mut(),
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"curved".as_ptr().cast_mut(),
             label: wide_ptr!("Curved path"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut ui: Inspector = Inspector {
@@ -1497,7 +1384,7 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ok: bool = inspect_settings(&raw mut ui);
     if (ok as i32) != 0
@@ -1582,7 +1469,7 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                unset(draft, *(&raw mut temp as *mut *mut i8).offset(i as isize));
+                unset(draft, temp[i as usize]);
                 i += 1;
             }
         }
@@ -1633,8 +1520,8 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut alignments as *mut i8,
-            ..zeroed()
+            options: ALIGNMENTS.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Text"),
@@ -1644,7 +1531,7 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
             initial: 96.0f64,
             min: 6.0f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Symbols"),
@@ -1654,8 +1541,8 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut arrows as *mut i8,
-            ..zeroed()
+            options: ARROWS.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Symbols"),
@@ -1665,8 +1552,8 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut shapes as *mut i8,
-            ..zeroed()
+            options: SHAPES.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Symbols"),
@@ -1676,8 +1563,8 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut marker_styles as *mut i8,
-            ..zeroed()
+            options: MARKER_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Symbols"),
@@ -1687,8 +1574,8 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut north_styles as *mut i8,
-            ..zeroed()
+            options: NORTH_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Symbols"),
@@ -1698,7 +1585,7 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
             initial: 48.0f64,
             min: 6.0f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Symbols"),
@@ -1708,7 +1595,7 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
             initial: 15.0f64,
             min: 0.1f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1718,7 +1605,7 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
         owner: null_mut::<c_void>(),
         initial_page: page,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         setnum(
@@ -1744,7 +1631,7 @@ pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct MacroManager {
     pub macros: *mut Json,
     pub annotations: *mut Json,
@@ -1766,11 +1653,7 @@ unsafe fn known_name(list: *mut Json, skip: i32, name: *mut i8) -> bool {
         while (k
             < ((size_of::<[AnnotationsRecord45; 11]>() / size_of::<AnnotationsRecord45>()) as i32))
         {
-            if strcmp(
-                name,
-                (*(&raw mut global_macros as *mut AnnotationsRecord45).offset(k as isize)).name,
-            ) == 0
-            {
+            if strcmp(name, GLOBAL_MACROS[k as usize].name) == 0 {
                 return true;
             }
             k += 1;
@@ -1870,9 +1753,8 @@ unsafe extern "C" fn macro_edit(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
                 let mut n: usize = wcslen(from);
                 while n != 0 && iswctype(*from.offset((n - 1usize) as isize), 8u16) != 0 {
                     (*from.offset({
-                        let place = &raw mut n;
-                        *place -= 1;
-                        *place
+                        n -= 1;
+                        n
                     } as isize)) = 0u16;
                 }
                 let mut key: [i8; 256] = [0; 256];
@@ -1902,7 +1784,7 @@ unsafe extern "C" fn macro_edit(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
                 let mut editor: InlineEditor = InlineEditor {
                     o: (*e).draft,
                     field: c"value".as_ptr().cast_mut(),
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if !read_text(h, &raw mut editor) {
                     return 1i64;
@@ -2002,12 +1884,12 @@ unsafe fn macro_preview(h: *mut c_void, m: *mut MacroManager) {
         return;
     }
     let name: *mut i8 = if (global as i32) != 0 {
-        (*(&raw mut global_macros as *mut AnnotationsRecord45).offset(i as isize)).name
+        GLOBAL_MACROS[i as usize].name
     } else {
         text(entry, c"name".as_ptr().cast_mut())
     };
     let value: *mut i8 = if (global as i32) != 0 {
-        (*(&raw mut global_macros as *mut AnnotationsRecord45).offset(i as isize)).description
+        GLOBAL_MACROS[i as usize].description
     } else {
         text(entry, c"value".as_ptr().cast_mut())
     };
@@ -2052,7 +1934,7 @@ unsafe fn macro_list(h: *mut c_void, m: *mut MacroManager, selected0: i32) {
         while i < n {
             {
                 let key: *mut i8 = if ((*m).global as i32) != 0 {
-                    (*(&raw mut global_macros as *mut AnnotationsRecord45).offset(i as isize)).name
+                    GLOBAL_MACROS[i as usize].name
                 } else {
                     text(at((*m).macros, i), c"name".as_ptr().cast_mut())
                 };
@@ -2240,7 +2122,7 @@ unsafe fn manage_macros() {
         } else {
             node(ARRAY)
         },
-        ..zeroed()
+        ..Default::default()
     };
     if native_dialog(
         app.instance,
@@ -2274,8 +2156,7 @@ unsafe fn manage_macros() {
                         let mut k: i32 = 0;
                         while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                             {
-                                let field: *mut i8 =
-                                    *(&raw mut keys as *mut *mut i8).offset(k as isize);
+                                let field: *mut i8 = keys[k as usize];
                                 if !get(src, field).is_null()
                                     && !(strcmp(text(src, field), text(dest, field)) == 0)
                                 {
@@ -2296,7 +2177,7 @@ unsafe fn manage_macros() {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct TextStyleEdit {
     pub ui: *mut Inspector,
     pub list: *mut Json,
@@ -2617,13 +2498,13 @@ unsafe fn note_manager(cmd: i32) {
         push(list, draft);
     }
     let mut f: [Setting; 10] = {
-        let mut values = [zeroed::<Setting>(); 10];
+        let mut values = [Setting::default(); 10];
         values[0] = Setting {
             page: wide_ptr!("General"),
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
@@ -2634,12 +2515,11 @@ unsafe fn note_manager(cmd: i32) {
             c"_fill".as_ptr().cast_mut(),
             (*text(draft, c"fill".as_ptr().cast_mut()) as i32) != 0,
         );
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"size".as_ptr().cast_mut(),
             label: wide_ptr!("Character height"),
@@ -2647,50 +2527,46 @@ unsafe fn note_manager(cmd: i32) {
             initial: 6.0f64,
             min: 0.5f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"bold".as_ptr().cast_mut(),
             label: wide_ptr!("Bold"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"italic".as_ptr().cast_mut(),
             label: wide_ptr!("Italic"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"underline".as_ptr().cast_mut(),
             label: wide_ptr!("Underline"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"color".as_ptr().cast_mut(),
             label: wide_ptr!("Text color"),
@@ -2699,26 +2575,24 @@ unsafe fn note_manager(cmd: i32) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#22211e".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"_fill".as_ptr().cast_mut(),
             label: wide_ptr!("Fill background"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"fill".as_ptr().cast_mut(),
             label: wide_ptr!("Fill color"),
@@ -2727,15 +2601,14 @@ unsafe fn note_manager(cmd: i32) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#ffffff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     } else {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"shape".as_ptr().cast_mut(),
             label: wide_ptr!("Shape"),
@@ -2743,8 +2616,8 @@ unsafe fn note_manager(cmd: i32) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut shapes as *mut i8,
-            ..zeroed()
+            options: SHAPES.as_ptr().cast_mut(),
+            ..Default::default()
         };
     }
     let removable: bool = choice != 0
@@ -2757,23 +2630,22 @@ unsafe fn note_manager(cmd: i32) {
             ) as i32)
                 != 0);
     if removable {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"_remove".as_ptr().cast_mut(),
             label: wide_ptr!("Remove this entry"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let objects: *mut Json = get(plan(), c"annotations".as_ptr().cast_mut());
     let mut state: TextStyleEdit = TextStyleEdit {
         list: list,
-        ..zeroed()
+        ..Default::default()
     };
     if !style && choice != 0 {
         {
@@ -2803,7 +2675,7 @@ unsafe fn note_manager(cmd: i32) {
         count: n,
         context: &raw mut state as *mut c_void,
         on_edit: style_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     state.ui = &raw mut ui;
     if inspect_settings(&raw mut ui) {
@@ -2879,7 +2751,7 @@ unsafe fn note_manager(cmd: i32) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FindPlanText {
     pub results: PlanTextResults,
     pub options: *mut Json,
@@ -3224,7 +3096,7 @@ unsafe extern "C" fn search_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
 unsafe fn find_dialog() {
     let mut s: FindPlanText = FindPlanText {
         options: node(OBJECT),
-        ..zeroed()
+        ..Default::default()
     };
     if native_dialog(
         app.instance,
@@ -3637,7 +3509,7 @@ pub unsafe extern "C" fn note_release(raw: V, keys: u64, moved: bool) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn note_body(cmd: i32) -> bool {
+pub extern "C" fn note_body(cmd: i32) -> bool {
     return cmd == NOTE_RICH
         || cmd == NOTE_CALLOUT
         || cmd == NOTE_FLAG

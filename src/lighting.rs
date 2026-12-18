@@ -162,23 +162,19 @@ pub unsafe extern "C" fn create_light_set(
     return set;
 }
 
-unsafe fn source_total(list: *mut Json) -> f64 {
+fn source_total(list: PlanRef<'_>) -> f64 {
     let mut sum: f64 = 0.0f64;
     {
         let mut i: i32 = 0;
-        while i < count(list) {
-            sum += clamp(
-                number(at(list, i), c"lumens".as_ptr().cast_mut(), 800.0f64),
-                0.0f64,
-                100000.0f64,
-            );
+        while i < list.count() {
+            sum += clamp(list.at(i).number(c"lumens", 800.0f64), 0.0f64, 100000.0f64);
             i += 1;
         }
     }
     return sum;
 }
 
-unsafe fn scaled(value: f64, now: f64, before: f64) -> f64 {
+fn scaled(value: f64, now: f64, before: f64) -> f64 {
     return if before > 1e-06f64 {
         ((value * now) / before)
     } else {
@@ -200,18 +196,17 @@ unsafe fn distribute_power(list: *mut Json, desired: f64) {
             {
                 let s: *mut Json = at(list, i);
                 if (*s).kind == OBJECT {
-                    (*(&raw mut lights as *mut *mut Json).offset(n as isize)) = s;
-                    (*(&raw mut weights as *mut f64).offset(n as isize)) = clamp(
+                    lights[n as usize] = s;
+                    weights[n as usize] = clamp(
                         number(s, c"lumens".as_ptr().cast_mut(), 800.0f64),
                         0.0f64,
                         100000.0f64,
                     );
-                    total += *(&raw mut weights as *mut f64).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                    total += weights[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize);
+                    } as usize];
                     if (n == ((size_of::<[*mut Json; 64]>() / size_of::<*mut Json>()) as i32)) {
                         break 'cycle1;
                     }
@@ -227,18 +222,17 @@ unsafe fn distribute_power(list: *mut Json, desired: f64) {
         {
             let mut i: i32 = 0;
             while i < n && total > 1e-08f64 {
-                if (*(&raw mut weights as *mut f64).offset(i as isize)) >= 0.0f64
-                    && remaining * (*(&raw mut weights as *mut f64).offset(i as isize))
-                        >= 100000.0f64 * total
+                if weights[i as usize] >= 0.0f64
+                    && remaining * weights[i as usize] >= 100000.0f64 * total
                 {
                     setnum(
-                        *(&raw mut lights as *mut *mut Json).offset(i as isize),
+                        lights[i as usize],
                         c"lumens".as_ptr().cast_mut(),
                         100000.0f64,
                     );
                     remaining -= 100000.0f64;
-                    total -= *(&raw mut weights as *mut f64).offset(i as isize);
-                    (*(&raw mut weights as *mut f64).offset(i as isize)) = -1i32 as f64;
+                    total -= weights[i as usize];
+                    weights[i as usize] = -1i32 as f64;
                     open -= 1;
                 }
                 i += 1;
@@ -252,14 +246,14 @@ unsafe fn distribute_power(list: *mut Json, desired: f64) {
         let mut i: i32 = 0;
         'cycle4: while i < n {
             {
-                if ((*(&raw mut weights as *mut f64).offset(i as isize)) < 0.0f64) {
+                if (weights[i as usize] < 0.0f64) {
                     {
                         i += 1;
                         continue 'cycle4;
                     }
                 }
                 let part: f64 = if total > 1e-08f64 {
-                    ((remaining * (*(&raw mut weights as *mut f64).offset(i as isize))) / total)
+                    ((remaining * weights[i as usize]) / total)
                 } else {
                     (remaining / (open as f64))
                 };
@@ -268,13 +262,9 @@ unsafe fn distribute_power(list: *mut Json, desired: f64) {
                     fmax(0.0f64, remaining - ((open - 1) as f64) * 100000.0f64),
                     fmin(100000.0f64, remaining),
                 );
-                setnum(
-                    *(&raw mut lights as *mut *mut Json).offset(i as isize),
-                    c"lumens".as_ptr().cast_mut(),
-                    value,
-                );
+                setnum(lights[i as usize], c"lumens".as_ptr().cast_mut(), value);
                 remaining -= value;
-                total -= *(&raw mut weights as *mut f64).offset(i as isize);
+                total -= weights[i as usize];
                 open -= 1;
             }
             i += 1;
@@ -448,12 +438,8 @@ pub unsafe extern "C" fn light_sources(o: *mut Json) -> *mut Json {
                     while j < 3 {
                         setnum(
                             q,
-                            *(&raw mut keys as *mut *mut i8).offset(j as isize),
-                            clamp(
-                                num(q, *(&raw mut keys as *mut *mut i8).offset(j as isize)),
-                                -240i32 as f64,
-                                240.0f64,
-                            ),
+                            keys[j as usize],
+                            clamp(num(q, keys[j as usize]), -240i32 as f64, 240.0f64),
                         );
                         j += 1;
                     }
@@ -479,7 +465,7 @@ pub unsafe extern "C" fn fixture_lumens(o: *mut Json) -> f64 {
         return 0.0f64;
     }
     let list: *mut Json = light_sources(o);
-    let amount: f64 = source_total(list);
+    let amount: f64 = source_total(PlanRef::from_raw(list));
     drop(list);
     return amount;
 }
@@ -530,7 +516,7 @@ pub unsafe extern "C" fn set_light_power(o: *mut Json, lumens: f64, kelvin: f64)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn kelvin_rgb(kelvin: f64) -> u32 {
+pub extern "C" fn kelvin_rgb(kelvin: f64) -> u32 {
     let t: f64 = clamp(kelvin, 1000.0f64, 40000.0f64) / 100.0f64;
     let r: f64 = if t <= 66.0f64 {
         255.0f64
@@ -556,7 +542,7 @@ pub unsafe extern "C" fn kelvin_rgb(kelvin: f64) -> u32 {
         | (round(clamp(b, 0.0f64, 255.0f64)) as u32));
 }
 
-unsafe fn linear_channel(code: u32, adapt: bool) -> f64 {
+fn linear_channel(code: u32, adapt: bool) -> f64 {
     let mut c: f64 = ((code & 255u32) as f64) / 255.0f64;
     if adapt {
         c += 0.45f64 * (1.0f64 - c);
@@ -595,7 +581,7 @@ unsafe fn light_tint(src: *mut Json) -> V3 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn light_gain(lumens: f64, spot: bool, half_angle: f64) -> f64 {
+pub extern "C" fn light_gain(lumens: f64, spot: bool, half_angle: f64) -> f64 {
     let cd: f64 = fmax(0.0f64, lumens)
         / (if (spot as i32) != 0 {
             (2.0f64
@@ -692,7 +678,7 @@ unsafe fn lamp_of(
     return l;
 }
 
-unsafe fn rank_lamp(l: Lamp, eye: V3) -> f64 {
+fn rank_lamp(l: Lamp, eye: V3) -> f64 {
     let v0: V3 = plus(l.point, times(eye, -1i32 as f64));
     return l.gain / (dot3(v0, v0) + 144.0f64);
 }
@@ -703,21 +689,14 @@ unsafe fn insert_lamp(out: *mut Lamps, lamp: Lamp, eye: V3, cap: i32) {
     }
     let score: f64 = rank_lamp(lamp, eye);
     let mut j: i32 = (*out).count;
-    while j > 0
-        && score
-            > rank_lamp(
-                *(&raw mut (*out).lamps as *mut Lamp).offset((j - 1) as isize),
-                eye,
-            )
-    {
+    while j > 0 && score > rank_lamp((*out).lamps[(j - 1) as usize], eye) {
         if j < cap {
-            (*(&raw mut (*out).lamps as *mut Lamp).offset(j as isize)) =
-                *(&raw mut (*out).lamps as *mut Lamp).offset((j - 1) as isize);
+            (*out).lamps[j as usize] = (*out).lamps[(j - 1) as usize];
         }
         j -= 1;
     }
     if j < cap {
-        (*(&raw mut (*out).lamps as *mut Lamp).offset(j as isize)) = lamp;
+        (*out).lamps[j as usize] = lamp;
         if (*out).count < cap {
             (*out).count += 1;
         }
@@ -750,24 +729,22 @@ unsafe fn choose_lamps(out: *mut Lamps, point: *mut Lamps, spot: *mut Lamps, cap
     {
         let mut i: i32 = 0;
         while i < a {
-            (*(&raw mut (*out).lamps as *mut Lamp).offset({
-                let place = &raw mut (*out).count;
-                let old = *place;
-                *place += 1;
+            (*out).lamps[{
+                let old = (*out).count;
+                (*out).count += 1;
                 old
-            } as isize)) = *(&raw mut (*point).lamps as *mut Lamp).offset(i as isize);
+            } as usize] = (*point).lamps[i as usize];
             i += 1;
         }
     }
     {
         let mut i: i32 = 0;
         while i < b {
-            (*(&raw mut (*out).lamps as *mut Lamp).offset({
-                let place = &raw mut (*out).count;
-                let old = *place;
-                *place += 1;
+            (*out).lamps[{
+                let old = (*out).count;
+                (*out).count += 1;
                 old
-            } as isize)) = *(&raw mut (*spot).lamps as *mut Lamp).offset(i as isize);
+            } as usize] = (*spot).lamps[i as usize];
             i += 1;
         }
     }
@@ -803,8 +780,8 @@ pub unsafe extern "C" fn interior_lights(p: *mut Json, view: i32) -> bool {
         return solar_angles(settings(p)).y <= 0.0f64;
     }
     let options: *mut Json = render_options(p, app.lens);
-    let mut dir: V3 = zeroed::<V3>();
-    let mut tint: V3 = zeroed::<V3>();
+    let mut dir: V3 = V3::default();
+    let mut tint: V3 = V3::default();
     let night: bool = render_sun(
         options,
         p,
@@ -843,8 +820,8 @@ unsafe fn collect_emission(
     max_marks: i32,
 ) -> i32 {
     let mut n: i32 = 0;
-    let mut point: Lamps = zeroed::<Lamps>();
-    let mut spot: Lamps = zeroed::<Lamps>();
+    let mut point: Lamps = Lamps::default();
+    let mut spot: Lamps = Lamps::default();
     cap = clamp(cap as f64, 0.0f64, 64.0f64) as i32;
     let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
@@ -858,7 +835,7 @@ unsafe fn collect_emission(
         while i < count(levels) {
             {
                 let level: *mut Json = at(levels, i);
-                let mut f: Faces = zeroed::<Faces>();
+                let mut f: Faces = Faces::default();
                 let mut ready: bool = false;
                 {
                     let mut j: i32 = 0;
@@ -940,9 +917,8 @@ unsafe fn collect_emission(
                                                 != 0)
                                         {
                                             (*marks.offset({
-                                                let place = &raw mut n;
-                                                let old = *place;
-                                                *place += 1;
+                                                let old = n;
+                                                n += 1;
                                                 old
                                             }
                                                 as isize)) = lamp.point;
@@ -989,11 +965,11 @@ pub unsafe extern "C" fn light_positions(p: *mut Json, out: *mut V3, size: i32) 
     if out.is_null() || size <= 0 || !visible(p, c"electrical".as_ptr().cast_mut(), true) {
         return 0;
     }
-    return collect_emission(p, zeroed::<V3>(), null_mut::<Lamps>(), 0, out, size);
+    return collect_emission(p, V3::default(), null_mut::<Lamps>(), 0, out, size);
 }
 
 static mut position_marks: [V3; 4096] = unsafe { [zeroed::<V3>(); 4096] };
-static mut marks_count: i32 = unsafe { 0 };
+static mut marks_count: i32 = 0;
 #[no_mangle]
 pub unsafe extern "C" fn draw_light_positions() {
     if marks_count == 0 {
@@ -1010,7 +986,7 @@ pub unsafe extern "C" fn draw_light_positions() {
         let mut i: i32 = 0;
         while i < marks_count {
             {
-                let q: V3 = *(&raw mut position_marks as *mut V3).offset(i as isize);
+                let q: V3 = position_marks[i as usize];
                 glVertex3d(q.x - 3.0f64, q.y, q.z);
                 glVertex3d(q.x + 3.0f64, q.y, q.z);
                 glVertex3d(q.x, q.y - 3.0f64, q.z);
@@ -1028,7 +1004,7 @@ pub unsafe extern "C" fn draw_light_positions() {
 #[no_mangle]
 pub unsafe extern "C" fn light_gl(eye: V3) {
     static mut pool: Lamps = unsafe { zeroed::<Lamps>() };
-    static mut last: bool = unsafe { false };
+    static mut last: bool = false;
     let enabled: bool = (interior_lights(plan(), app.view) as i32) != 0 && app.view != FRAME_VIEW;
     static mut last_eye: V3 = unsafe { zeroed::<V3>() };
     let delta: V3 = plus(last_eye, times(eye, -1i32 as f64));
@@ -1057,21 +1033,21 @@ pub unsafe extern "C" fn light_gl(eye: V3) {
         );
     }
     last = enabled;
-    let mut point: Lamps = zeroed::<Lamps>();
-    let mut spot: Lamps = zeroed::<Lamps>();
-    let mut out: Lamps = zeroed::<Lamps>();
+    let mut point: Lamps = Lamps::default();
+    let mut spot: Lamps = Lamps::default();
+    let mut out: Lamps = Lamps::default();
     let cap: i32 = clamp(light_limit(plan()) as f64, 0.0f64, 7.0f64) as i32;
     if enabled {
         {
             let mut i: i32 = 0;
             while i < pool.count {
                 insert_lamp(
-                    if ((*(&raw mut pool.lamps as *mut Lamp).offset(i as isize)).spot as i32) != 0 {
+                    if (pool.lamps[i as usize].spot as i32) != 0 {
                         (&raw mut spot)
                     } else {
                         (&raw mut point)
                     },
-                    *(&raw mut pool.lamps as *mut Lamp).offset(i as isize),
+                    pool.lamps[i as usize],
                     eye,
                     cap,
                 );
@@ -1092,7 +1068,7 @@ pub unsafe extern "C" fn light_gl(eye: V3) {
                         continue 'cycle2;
                     }
                 }
-                let l: Lamp = *(&raw mut out.lamps as *mut Lamp).offset(k as isize);
+                let l: Lamp = out.lamps[k as usize];
                 let mut pos: [f32; 4] =
                     [l.point.x as f32, l.point.y as f32, l.point.z as f32, 1.0f32];
                 let mut dir: [f32; 3] = [l.dir.x as f32, l.dir.y as f32, l.dir.z as f32];
@@ -1128,36 +1104,20 @@ struct SourceEdit {
     pub temp: f64,
     pub custom: bool,
 }
-static mut bulb_options: [i8; 224] = unsafe {
-    [
-        111i8, 116, 104, 101, 114, 61, 79, 116, 104, 101, 114, 124, 49, 48, 48, 61, 49, 48, 48, 32,
-        108, 109, 32, 40, 97, 99, 99, 101, 110, 116, 41, 124, 51, 48, 48, 61, 51, 48, 48, 32, 108,
-        109, 32, 40, 50, 53, 32, 87, 32, 101, 113, 46, 41, 124, 52, 53, 48, 61, 52, 53, 48, 32,
-        108, 109, 32, 40, 52, 48, 32, 87, 32, 101, 113, 46, 41, 124, 54, 53, 48, 61, 54, 53, 48,
-        32, 108, 109, 32, 40, 76, 69, 68, 32, 100, 111, 119, 110, 108, 105, 103, 104, 116, 41, 124,
-        56, 48, 48, 61, 56, 48, 48, 32, 108, 109, 32, 40, 54, 48, 32, 87, 32, 101, 113, 46, 41,
-        124, 49, 49, 48, 48, 61, 49, 49, 48, 48, 32, 108, 109, 32, 40, 55, 53, 32, 87, 32, 101,
-        113, 46, 41, 124, 49, 54, 48, 48, 61, 49, 54, 48, 48, 32, 108, 109, 32, 40, 49, 48, 48, 32,
-        87, 32, 101, 113, 46, 41, 124, 50, 54, 48, 48, 61, 50, 54, 48, 48, 32, 108, 109, 32, 40,
-        49, 53, 48, 32, 87, 32, 101, 113, 46, 41, 124, 51, 53, 48, 48, 61, 51, 53, 48, 48, 32, 108,
-        109, 32, 40, 76, 69, 68, 32, 112, 97, 110, 101, 108, 41, 0,
-    ]
-};
-static mut temperature_options: [i8; 207] = unsafe {
-    [
-        111i8, 116, 104, 101, 114, 61, 79, 116, 104, 101, 114, 124, 50, 50, 48, 48, 61, 50, 50, 48,
-        48, 32, 75, 32, 40, 99, 97, 110, 100, 108, 101, 41, 124, 50, 55, 48, 48, 61, 50, 55, 48,
-        48, 32, 75, 32, 40, 119, 97, 114, 109, 32, 119, 104, 105, 116, 101, 41, 124, 51, 48, 48,
-        48, 61, 51, 48, 48, 48, 32, 75, 32, 40, 115, 111, 102, 116, 32, 119, 104, 105, 116, 101,
-        41, 124, 51, 53, 48, 48, 61, 51, 53, 48, 48, 32, 75, 32, 40, 110, 101, 117, 116, 114, 97,
-        108, 32, 119, 104, 105, 116, 101, 41, 124, 52, 48, 48, 48, 61, 52, 48, 48, 48, 32, 75, 32,
-        40, 99, 111, 111, 108, 32, 119, 104, 105, 116, 101, 41, 124, 53, 48, 48, 48, 61, 53, 48,
-        48, 48, 32, 75, 32, 40, 100, 97, 121, 108, 105, 103, 104, 116, 41, 124, 54, 53, 48, 48, 61,
-        54, 53, 48, 48, 32, 75, 32, 40, 99, 111, 111, 108, 32, 100, 97, 121, 108, 105, 103, 104,
-        116, 41, 124, 99, 117, 115, 116, 111, 109, 61, 67, 117, 115, 116, 111, 109, 32, 67, 111,
-        108, 111, 114, 0,
-    ]
-};
+static mut bulb_options: [i8; 224] = [
+    111i8, 116, 104, 101, 114, 61, 79, 116, 104, 101, 114, 124, 49, 48, 48, 61, 49, 48, 48, 32,
+    108, 109, 32, 40, 97, 99, 99, 101, 110, 116, 41, 124, 51, 48, 48, 61, 51, 48, 48, 32, 108, 109,
+    32, 40, 50, 53, 32, 87, 32, 101, 113, 46, 41, 124, 52, 53, 48, 61, 52, 53, 48, 32, 108, 109,
+    32, 40, 52, 48, 32, 87, 32, 101, 113, 46, 41, 124, 54, 53, 48, 61, 54, 53, 48, 32, 108, 109,
+    32, 40, 76, 69, 68, 32, 100, 111, 119, 110, 108, 105, 103, 104, 116, 41, 124, 56, 48, 48, 61,
+    56, 48, 48, 32, 108, 109, 32, 40, 54, 48, 32, 87, 32, 101, 113, 46, 41, 124, 49, 49, 48, 48,
+    61, 49, 49, 48, 48, 32, 108, 109, 32, 40, 55, 53, 32, 87, 32, 101, 113, 46, 41, 124, 49, 54,
+    48, 48, 61, 49, 54, 48, 48, 32, 108, 109, 32, 40, 49, 48, 48, 32, 87, 32, 101, 113, 46, 41,
+    124, 50, 54, 48, 48, 61, 50, 54, 48, 48, 32, 108, 109, 32, 40, 49, 53, 48, 32, 87, 32, 101,
+    113, 46, 41, 124, 51, 53, 48, 48, 61, 51, 53, 48, 48, 32, 108, 109, 32, 40, 76, 69, 68, 32,
+    112, 97, 110, 101, 108, 41, 0,
+];
+const TEMPERATURE_OPTIONS: &std::ffi::CStr = c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)|custom=Custom Color";
 unsafe fn select_preset(values: *mut Json, path: *mut i8, choices: *mut i8, value: f64) {
     let mut key: [i8; 32] = [0; 32];
     let mut search: [i8; 36] = [0; 36];
@@ -1242,7 +1202,7 @@ unsafe extern "C" fn source_changed(h: *mut c_void, edits: *mut Json, context: *
         edits,
         c"_temperature".as_ptr().cast_mut(),
         c"kelvin".as_ptr().cast_mut(),
-        &raw mut temperature_options as *mut i8,
+        TEMPERATURE_OPTIONS.as_ptr().cast_mut(),
         &raw mut (*e).temp,
         custom,
     );
@@ -1273,11 +1233,7 @@ unsafe extern "C" fn source_changed(h: *mut c_void, edits: *mut Json, context: *
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            enable_inspector_field(
-                h,
-                *(&raw mut angles as *mut *mut i8).offset(i as isize),
-                spot,
-            );
+            enable_inspector_field(h, angles[i as usize], spot);
             i += 1;
         }
     }
@@ -1287,7 +1243,7 @@ unsafe extern "C" fn source_changed(h: *mut c_void, edits: *mut Json, context: *
 pub unsafe extern "C" fn light_device_defaults(owner: *mut c_void, device: *mut Json) -> bool {
     let it: *mut Json = definition(app.lib, device);
     let list: *mut Json = light_sources(device);
-    let output: f64 = source_total(list);
+    let output: f64 = source_total(PlanRef::from_raw(list));
     let temp: f64 = number(at(list, 0), c"kelvin".as_ptr().cast_mut(), 2700.0f64);
     let mut edit: SourceEdit = SourceEdit {
         item: device,
@@ -1305,11 +1261,11 @@ pub unsafe extern "C" fn light_device_defaults(owner: *mut c_void, device: *mut 
     select_preset(
         values,
         c"_temperature".as_ptr().cast_mut(),
-        &raw mut temperature_options as *mut i8,
+        TEMPERATURE_OPTIONS.as_ptr().cast_mut(),
         temp,
     );
     let props: *mut Json = ensure(device, c"props".as_ptr().cast_mut(), OBJECT);
-    let mut f: [Setting; 6] = [Setting { page: wide_ptr!("Default device"), path: c"_item".as_ptr().cast_mut(), label: wide_ptr!("Library object"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(it, c"name".as_ptr().cast_mut()), ..zeroed() }, Setting { page: wide_ptr!("Default device"), path: c"_bulb".as_ptr().cast_mut(), label: wide_ptr!("Max intensity"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut bulb_options  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Default device"), path: c"lumens".as_ptr().cast_mut(), label: wide_ptr!("Intensity (lm)"), type_: REAL_VALUE, initial: output, min: 0.0f64, max:  (count(list) as f64) * 100000.0f64 , ..zeroed() }, Setting { page: wide_ptr!("Default device"), path: c"_temperature".as_ptr().cast_mut(), label: wide_ptr!("Temperature"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Default device"), path: c"kelvin".as_ptr().cast_mut(), label: wide_ptr!("Color temperature (K)"), type_: REAL_VALUE, initial: temp, min: 1000.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Default device"), path: c"brightness".as_ptr().cast_mut(), label: wide_ptr!("Brightness (%)"), type_: REAL_VALUE, initial: number(props, c"brightness".as_ptr().cast_mut(), 100.0f64), min: 0.0f64, max: 1000.0f64, ..zeroed() }];
+    let mut f: [Setting; 6] = [Setting { page: wide_ptr!("Default device"), path: c"_item".as_ptr().cast_mut(), label: wide_ptr!("Library object"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(it, c"name".as_ptr().cast_mut()), ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"_bulb".as_ptr().cast_mut(), label: wide_ptr!("Max intensity"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut bulb_options  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"lumens".as_ptr().cast_mut(), label: wide_ptr!("Intensity (lm)"), type_: REAL_VALUE, initial: output, min: 0.0f64, max:  (count(list) as f64) * 100000.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"_temperature".as_ptr().cast_mut(), label: wide_ptr!("Temperature"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"kelvin".as_ptr().cast_mut(), label: wide_ptr!("Color temperature (K)"), type_: REAL_VALUE, initial: temp, min: 1000.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Default device"), path: c"brightness".as_ptr().cast_mut(), label: wide_ptr!("Brightness (%)"), type_: REAL_VALUE, initial: number(props, c"brightness".as_ptr().cast_mut(), 100.0f64), min: 0.0f64, max: 1000.0f64, ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Electrical Device Defaults"),
         target: values,
@@ -1318,7 +1274,7 @@ pub unsafe extern "C" fn light_device_defaults(owner: *mut c_void, device: *mut 
         owner: owner,
         context: &raw mut edit as *mut c_void,
         on_edit: source_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -1364,7 +1320,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
         select_preset(
             src,
             c"_temperature".as_ptr().cast_mut(),
-            &raw mut temperature_options as *mut i8,
+            TEMPERATURE_OPTIONS.as_ptr().cast_mut(),
             edit.temp,
         );
     }
@@ -1379,7 +1335,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1387,7 +1343,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             label: wide_ptr!("On (this light)"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1398,7 +1354,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"point=Point Light|spot=Spot Light".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1409,7 +1365,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut bulb_options as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1419,7 +1375,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 800.0f64,
             min: 0.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1429,8 +1385,8 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut temperature_options as *mut i8,
-            ..zeroed()
+            options: TEMPERATURE_OPTIONS.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1440,7 +1396,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 2700.0f64,
             min: 1000.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1451,14 +1407,14 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#FFF1DC".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
             path: c"shadows".as_ptr().cast_mut(),
             label: wide_ptr!("Cast shadows in renders"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position and aim"),
@@ -1468,7 +1424,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 2.0f64,
             min: -240i32 as f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position and aim"),
@@ -1478,7 +1434,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 0.0f64,
             min: -240i32 as f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position and aim"),
@@ -1488,7 +1444,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 0.0f64,
             min: -240i32 as f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position and aim"),
@@ -1498,7 +1454,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: -90i32 as f64,
             min: -90i32 as f64,
             max: 90.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position and aim"),
@@ -1508,7 +1464,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position and aim"),
@@ -1518,7 +1474,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 90.0f64,
             min: 1.0f64,
             max: 180.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position and aim"),
@@ -1528,14 +1484,14 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
             initial: 65.0f64,
             min: 0.0f64,
             max: 100.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position and aim"),
             path: c"showPosition".as_ptr().cast_mut(),
             label: wide_ptr!("Show position in camera view"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1546,7 +1502,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
         owner: owner,
         context: &raw mut edit as *mut c_void,
         on_edit: source_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if !inspect_settings(&raw mut ui) {
         return false;
@@ -1584,7 +1540,7 @@ unsafe fn edit_source(owner: *mut c_void, src: *mut Json) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Sources {
     pub h: *mut c_void,
     pub grid: *mut c_void,
@@ -1728,7 +1684,7 @@ unsafe fn source_fill(d: *mut Sources, mut focus: i32) {
         wide_ptr!("%d of 64 sources. %.0f lm enabled out of %.0f lm."),
         count((*d).list),
         lit,
-        source_total((*d).list),
+        source_total(PlanRef::from_raw((*d).list)),
     );
     SetDlgItemTextW((*d).h, 17, &raw mut info as *mut u16);
     if focus >= count((*d).list) {
@@ -1736,7 +1692,7 @@ unsafe fn source_fill(d: *mut Sources, mut focus: i32) {
     }
     if focus >= 0 {
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = (2 | 1) as u32;
             _macro_lvi.state = (2 | 1) as u32;
             SendMessageW(
@@ -1858,46 +1814,44 @@ unsafe extern "C" fn source_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut Sources);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 9] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 9] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         d = lp as *mut Sources;
         SetWindowLongPtrW(
             h,
@@ -1985,7 +1939,7 @@ unsafe extern "C" fn source_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
 }
 
 unsafe fn edit_sources(h: *mut c_void, o: *mut Json) -> *mut Json {
-    let mut d: Sources = zeroed::<Sources>();
+    let mut d: Sources = Sources::default();
     d.list = light_sources(o);
     let base: *mut Json = copy(o);
     unset(base, c"props".as_ptr().cast_mut());
@@ -2065,7 +2019,7 @@ pub unsafe extern "C" fn apply_light_fields(o: *mut Json, values: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            unset(values, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+            unset(values, keys[i as usize]);
             i += 1;
         }
     }
@@ -2086,14 +2040,11 @@ unsafe extern "C" fn light_panel_change(h: *mut c_void, edits: *mut Json, contex
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(edits, *(&raw mut paths as *mut *mut i8).offset(i as isize)).is_null() {
+            if !get(edits, paths[i as usize]).is_null() {
                 put(
                     preview,
-                    *(&raw mut paths as *mut *mut i8).offset(i as isize),
-                    copy(get(
-                        edits,
-                        *(&raw mut paths as *mut *mut i8).offset(i as isize),
-                    )),
+                    paths[i as usize],
+                    copy(get(edits, paths[i as usize])),
                 );
             }
             i += 1;
@@ -2108,7 +2059,7 @@ unsafe extern "C" fn light_panel_change(h: *mut c_void, edits: *mut Json, contex
             unset(edits, c"_fixtureTemp".as_ptr().cast_mut());
             apply_source_data(preview, edits);
             let list: *mut Json = light_sources(preview);
-            (*f.offset(2isize)).initial = source_total(list);
+            (*f.offset(2isize)).initial = source_total(PlanRef::from_raw(list));
             (*f.offset(2isize)).max = (count(list) as f64) * 100000.0f64;
             (*f.offset(3isize)).initial =
                 number(at(list, 0), c"kelvin".as_ptr().cast_mut(), 2700.0f64);
@@ -2169,14 +2120,14 @@ pub unsafe extern "C" fn append_light_fields(
     let on: bool = light_state(plan(), o, &raw mut power);
     let set: *mut Json = active_set(plan());
     let list: *mut Json = light_sources(o);
-    let lumens: f64 = source_total(list);
+    let lumens: f64 = source_total(PlanRef::from_raw(list));
     let temp: f64 = number(at(list, 0), c"kelvin".as_ptr().cast_mut(), 2700.0f64);
     let capacity: i32 = count(list) * 100000;
     drop(list);
     (*panel) = LightPanel {
         item: o,
         fields: fields.offset((*ui).count as isize),
-        ..zeroed()
+        ..Default::default()
     };
     let mut f: [Setting; 8] = [
         Setting {
@@ -2185,7 +2136,7 @@ pub unsafe extern "C" fn append_light_fields(
             label: wide_ptr!("Fixture on"),
             type_: CHECK_BOX,
             initial: on as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light Data"),
@@ -2195,7 +2146,7 @@ pub unsafe extern "C" fn append_light_fields(
             initial: round(power * 100.0f64),
             min: 0.0f64,
             max: 1000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light Data"),
@@ -2205,7 +2156,7 @@ pub unsafe extern "C" fn append_light_fields(
             initial: lumens,
             min: 0.0f64,
             max: capacity as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light Data"),
@@ -2215,7 +2166,7 @@ pub unsafe extern "C" fn append_light_fields(
             initial: temp,
             min: 1000.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light Data"),
@@ -2226,7 +2177,7 @@ pub unsafe extern "C" fn append_light_fields(
             min: 0.0f64,
             max: 0.0f64,
             options: c"Edit Light Sources...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light Data"),
@@ -2237,7 +2188,7 @@ pub unsafe extern "C" fn append_light_fields(
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut (*panel).output as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light Data"),
@@ -2252,7 +2203,7 @@ pub unsafe extern "C" fn append_light_fields(
             } else {
                 c"Default".as_ptr().cast_mut()
             },
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light Data"),
@@ -2271,7 +2222,7 @@ pub unsafe extern "C" fn append_light_fields(
                     c"Automatic".as_ptr().cast_mut()
                 })
             },
-            ..zeroed()
+            ..Default::default()
         },
     ];
     memcpy(
@@ -2289,16 +2240,16 @@ unsafe fn inspect_light(owner: *mut c_void, o: *mut Json) -> bool {
         return false;
     }
     let draft: *mut Json = node(OBJECT);
-    let mut fields: [Setting; 8] = [zeroed::<Setting>(); 8];
+    let mut fields: [Setting; 8] = [Setting::default(); 8];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Light Data"),
         target: draft,
         fields: &raw mut fields as *mut Setting,
         count: 0,
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
-    let mut panel: LightPanel = zeroed::<LightPanel>();
+    let mut panel: LightPanel = LightPanel::default();
     append_light_fields(
         &raw mut ui,
         &raw mut fields as *mut Setting,
@@ -2447,14 +2398,14 @@ unsafe fn set_from_selection() {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("New set name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Selection"),
             path: c"off".as_ptr().cast_mut(),
             label: wide_ptr!("Turn off in existing set"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -2463,7 +2414,7 @@ unsafe fn set_from_selection() {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
         on_edit: selection_set_fields as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let mut set: *mut Json = find_id(sets, text(draft, c"set".as_ptr().cast_mut()));
@@ -2661,7 +2612,7 @@ unsafe fn lighting_options(owner: *mut c_void) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"auto=Automatic|on=On|off=Off".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("3D lighting"),
@@ -2669,7 +2620,7 @@ unsafe fn lighting_options(owner: *mut c_void) -> bool {
             label: wide_ptr!("Turn on in walk view and at night"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("3D lighting"),
@@ -2679,7 +2630,7 @@ unsafe fn lighting_options(owner: *mut c_void) -> bool {
             initial: 1.0f64,
             min: 0.0f64,
             max: 10.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("3D lighting"),
@@ -2689,7 +2640,7 @@ unsafe fn lighting_options(owner: *mut c_void) -> bool {
             initial: 12.0f64,
             min: 0.0f64,
             max: 64.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -2698,7 +2649,7 @@ unsafe fn lighting_options(owner: *mut c_void) -> bool {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -2741,7 +2692,7 @@ struct LightRow {
     pub show: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct LightEdit {
     pub sets: *mut Json,
     pub active: *mut Json,
@@ -2819,9 +2770,8 @@ unsafe fn start_lights(e: *mut LightEdit) {
                     name = text(definition(app.lib, o), c"name".as_ptr().cast_mut());
                 }
                 (*(*e).rows.offset({
-                    let place = &raw mut k;
-                    let old = *place;
-                    *place += 1;
+                    let old = k;
+                    k += 1;
                     old
                 } as isize)) = LightRow {
                     o: o,
@@ -2845,7 +2795,7 @@ unsafe fn start_lights(e: *mut LightEdit) {
             {
                 let l: *mut Json = at(levels, i);
                 let mut ready: bool = false;
-                let mut f: Faces = zeroed::<Faces>();
+                let mut f: Faces = Faces::default();
                 {
                     let mut j: i32 = 0;
                     'cycle4: while j < (*e).n {
@@ -3020,16 +2970,13 @@ unsafe fn light_buttons(h: *mut c_void, e: *mut LightEdit) {
     );
 }
 
-static mut light_hint: [u16; 97] = unsafe {
-    [
-        67u16, 108, 105, 99, 107, 32, 105, 110, 116, 101, 110, 115, 105, 116, 121, 44, 32, 99, 111,
-        108, 111, 114, 44, 32, 98, 114, 105, 103, 104, 116, 110, 101, 115, 115, 32, 111, 114, 32,
-        112, 111, 115, 105, 116, 105, 111, 110, 32, 116, 111, 32, 101, 100, 105, 116, 46, 32, 68,
-        111, 117, 98, 108, 101, 45, 99, 108, 105, 99, 107, 32, 97, 32, 110, 97, 109, 101, 32, 116,
-        111, 32, 97, 100, 106, 117, 115, 116, 32, 105, 116, 115, 32, 108, 105, 103, 104, 116, 46,
-        0,
-    ]
-};
+static mut light_hint: [u16; 97] = [
+    67u16, 108, 105, 99, 107, 32, 105, 110, 116, 101, 110, 115, 105, 116, 121, 44, 32, 99, 111,
+    108, 111, 114, 44, 32, 98, 114, 105, 103, 104, 116, 110, 101, 115, 115, 32, 111, 114, 32, 112,
+    111, 115, 105, 116, 105, 111, 110, 32, 116, 111, 32, 101, 100, 105, 116, 46, 32, 68, 111, 117,
+    98, 108, 101, 45, 99, 108, 105, 99, 107, 32, 97, 32, 110, 97, 109, 101, 32, 116, 111, 32, 97,
+    100, 106, 117, 115, 116, 32, 105, 116, 115, 32, 108, 105, 103, 104, 116, 46, 0,
+];
 unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
     (*e).updating = true;
     let p: *mut Json = plan();
@@ -3135,7 +3082,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                         mask: 1u32,
                         iItem: i,
                         pszText: &raw mut value as *mut u16,
-                        ..zeroed()
+                        ..Default::default()
                     };
                     (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut entry as i64) as i32);
                     wide(
@@ -3144,7 +3091,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                         (*r).room,
                     );
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 2;
                         _macro_lvi.pszText = &raw mut value as *mut u16;
                         SendMessageW(
@@ -3160,7 +3107,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                         text(at(levels, (*r).level), c"name".as_ptr().cast_mut()),
                     );
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 3;
                         _macro_lvi.pszText = &raw mut value as *mut u16;
                         SendMessageW(
@@ -3171,7 +3118,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                         );
                     }
                     if selected(o) {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.stateMask = 2u32;
                         _macro_lvi.state = 2u32;
                         SendMessageW(
@@ -3183,7 +3130,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                     }
                 }
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = 61440u32;
                     _macro_lvi.state = (((if (on as i32) != 0 { 2 } else { 1 }) << 12) as u32);
                     SendMessageW(
@@ -3200,7 +3147,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                     count(src),
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 1;
                     _macro_lvi.pszText = &raw mut value as *mut u16;
                     SendMessageW(
@@ -3243,7 +3190,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                     (if pos == count(src) { 1 } else { 2 })
                 };
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 4;
                     _macro_lvi.pszText = if spot == 0 {
                         wide_ptr!("Point")
@@ -3265,10 +3212,10 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                     &raw mut value as *mut u16,
                     (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
                     wide_ptr!("%.0f lm"),
-                    source_total(src),
+                    source_total(PlanRef::from_raw(src)),
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 5;
                     _macro_lvi.pszText = &raw mut value as *mut u16;
                     SendMessageW(
@@ -3295,7 +3242,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                     );
                 }
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 6;
                     _macro_lvi.pszText = &raw mut value as *mut u16;
                     SendMessageW(
@@ -3312,7 +3259,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                     percent * 100.0f64,
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 7;
                     _macro_lvi.pszText = &raw mut value as *mut u16;
                     SendMessageW(
@@ -3323,7 +3270,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                     );
                 }
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 8;
                     _macro_lvi.pszText = if pos == 0 {
                         wide_ptr!("Off")
@@ -3433,7 +3380,7 @@ unsafe fn light_set_edit(h: *mut c_void, cmd: i32) -> bool {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Set name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         let mut ui: Inspector = Inspector {
             title: wide_ptr!("Rename Light Set"),
@@ -3441,7 +3388,7 @@ unsafe fn light_set_edit(h: *mut c_void, cmd: i32) -> bool {
             fields: &raw mut f,
             count: 1,
             owner: h,
-            ..zeroed()
+            ..Default::default()
         };
         let ok: bool = (inspect_settings(&raw mut ui) as i32) != 0
             && (*trim_field(draft, c"name".as_ptr().cast_mut()) as i32) != 0
@@ -3625,7 +3572,7 @@ unsafe fn edit_output(h: *mut c_void, e: *mut LightEdit, row: i32, col: i32) -> 
     let list: *mut c_void = GetDlgItem(h, 20);
     if (SendMessageW(list, (4096 + 44) as u32, row as u64, 2i64) as u32) == 0 {
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = 2u32;
             _macro_lvi.state = 0u32;
             SendMessageW(
@@ -3636,7 +3583,7 @@ unsafe fn edit_output(h: *mut c_void, e: *mut LightEdit, row: i32, col: i32) -> 
             );
         }
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = (2 | 1) as u32;
             _macro_lvi.state = (2 | 1) as u32;
             SendMessageW(
@@ -3653,7 +3600,7 @@ unsafe fn edit_output(h: *mut c_void, e: *mut LightEdit, row: i32, col: i32) -> 
     }
     let mut value: [u16; 256] = [0; 256];
     {
-        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
         _macro_lvi.iSubItem = col;
         _macro_lvi.cchTextMax = ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32);
         _macro_lvi.pszText = &raw mut value as *mut u16;
@@ -3664,10 +3611,9 @@ unsafe fn edit_output(h: *mut c_void, e: *mut LightEdit, row: i32, col: i32) -> 
             &raw mut _macro_lvi as i64,
         );
     }
-    (*(&raw mut value as *mut u16)
-        .offset((((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) - 1) as isize)) = 0u16;
+    value[(((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) - 1) as usize] = 0u16;
     if col == 6 {
-        let mut temps: Setting = Setting { options: c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)".as_ptr().cast_mut(), ..zeroed() };
+        let mut temps: Setting = Setting { options: c"other=Other|2200=2200 K (candle)|2700=2700 K (warm white)|3000=3000 K (soft white)|3500=3500 K (neutral white)|4000=4000 K (cool white)|5000=5000 K (daylight)|6500=6500 K (cool daylight)".as_ptr().cast_mut(), ..Default::default() };
         let mut title: [u16; 256] = [0; 256];
         let mut raw: [i8; 32] = [0; 32];
         let mut active: i32 = -1i32;
@@ -3884,58 +3830,56 @@ unsafe extern "C" fn adjust_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        static mut anchors: [DialogAnchor; 12] = unsafe {
-            [
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 21,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 22,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 23,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 24,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 25,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 9,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 26,
-                    flags: MOVE_Y | GROW_X,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 12] = [
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 21,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 22,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 23,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 24,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 25,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 9,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 26,
+                flags: MOVE_Y | GROW_X,
+            },
+        ];
         init_dialog_layout(
             h,
             &raw mut (*e).layout,
@@ -3955,46 +3899,44 @@ unsafe extern "C" fn adjust_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             pub title: *mut u16,
             pub width: i32,
         }
-        static mut cols: [LightingRecord1507; 9] = unsafe {
-            [
-                LightingRecord1507 {
-                    title: wide_ptr!("On / Name"),
-                    width: 130,
-                },
-                LightingRecord1507 {
-                    title: wide_ptr!("Count"),
-                    width: 40,
-                },
-                LightingRecord1507 {
-                    title: wide_ptr!("Room"),
-                    width: 84,
-                },
-                LightingRecord1507 {
-                    title: wide_ptr!("Floor"),
-                    width: 65,
-                },
-                LightingRecord1507 {
-                    title: wide_ptr!("Type"),
-                    width: 57,
-                },
-                LightingRecord1507 {
-                    title: wide_ptr!("Intensity"),
-                    width: 54,
-                },
-                LightingRecord1507 {
-                    title: wide_ptr!("Color"),
-                    width: 49,
-                },
-                LightingRecord1507 {
-                    title: wide_ptr!("Brightness"),
-                    width: 58,
-                },
-                LightingRecord1507 {
-                    title: wide_ptr!("Position"),
-                    width: 49,
-                },
-            ]
-        };
+        const COLS: [LightingRecord1507; 9] = [
+            LightingRecord1507 {
+                title: wide_ptr!("On / Name"),
+                width: 130,
+            },
+            LightingRecord1507 {
+                title: wide_ptr!("Count"),
+                width: 40,
+            },
+            LightingRecord1507 {
+                title: wide_ptr!("Room"),
+                width: 84,
+            },
+            LightingRecord1507 {
+                title: wide_ptr!("Floor"),
+                width: 65,
+            },
+            LightingRecord1507 {
+                title: wide_ptr!("Type"),
+                width: 57,
+            },
+            LightingRecord1507 {
+                title: wide_ptr!("Intensity"),
+                width: 54,
+            },
+            LightingRecord1507 {
+                title: wide_ptr!("Color"),
+                width: 49,
+            },
+            LightingRecord1507 {
+                title: wide_ptr!("Brightness"),
+                width: 58,
+            },
+            LightingRecord1507 {
+                title: wide_ptr!("Position"),
+                width: 49,
+            },
+        ];
         {
             let mut i: i32 = 0;
             while (i
@@ -4004,8 +3946,7 @@ unsafe extern "C" fn adjust_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                     let mut r: tagRECT = tagRECT {
                         left: 0,
                         top: 0,
-                        right: (*(&raw mut cols as *mut LightingRecord1507).offset(i as isize))
-                            .width,
+                        right: COLS[i as usize].width,
                         bottom: 0,
                     };
                     MapDialogRect(h, &raw mut r);
@@ -4013,9 +3954,8 @@ unsafe extern "C" fn adjust_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                         mask: ((4 | 2) | 1) as u32,
                         fmt: if i == 1 || i == 5 || i == 7 { 1 } else { 0 },
                         cx: r.right,
-                        pszText: (*(&raw mut cols as *mut LightingRecord1507).offset(i as isize))
-                            .title,
-                        ..zeroed()
+                        pszText: COLS[i as usize].title,
+                        ..Default::default()
                     };
                     (SendMessageW(list, (4096 + 97) as u32, i as u64, &raw mut c as i64) as i32);
                 }
@@ -4190,7 +4130,7 @@ unsafe extern "C" fn adjust_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
 }
 
 unsafe fn adjust() {
-    let mut e: LightEdit = zeroed::<LightEdit>();
+    let mut e: LightEdit = LightEdit::default();
     start_lights(&raw mut e);
     let result: i64 = native_dialog(
         app.instance,

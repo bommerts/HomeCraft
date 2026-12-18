@@ -6,28 +6,26 @@ const MAX_FILES: i32 = 2048;
 const LOG_BLOCK: i32 = 32768;
 const KEY_LIMIT: i32 = 1024;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Span {
     pub p: *mut u8,
     pub n: usize,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Value {
     pub sequence: u64,
     pub p: *mut u8,
     pub n: usize,
 }
-static mut local_keys: [*mut i8; 6] = unsafe {
-    [
-        c"prefs".as_ptr().cast_mut(),
-        c"user-materials".as_ptr().cast_mut(),
-        c"my-defaults".as_ptr().cast_mut(),
-        c"idb:templates".as_ptr().cast_mut(),
-        c"templates".as_ptr().cast_mut(),
-        c"toolbar-last-used".as_ptr().cast_mut(),
-    ]
-};
+const LOCAL_KEYS: [*mut i8; 6] = [
+    c"prefs".as_ptr().cast_mut(),
+    c"user-materials".as_ptr().cast_mut(),
+    c"my-defaults".as_ptr().cast_mut(),
+    c"idb:templates".as_ptr().cast_mut(),
+    c"templates".as_ptr().cast_mut(),
+    c"toolbar-last-used".as_ptr().cast_mut(),
+];
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct TemplateDB {
@@ -145,7 +143,7 @@ unsafe fn same_key(s: Span, name: *mut i8, wide_be: bool) -> bool {
 
 unsafe fn discard_value(v0: *mut Value) {
     free((*v0).p as *mut c_void);
-    (*v0) = zeroed::<Value>();
+    (*v0) = Value::default();
 }
 
 unsafe fn keep_value(r: *mut Reader, v0: *mut Value, seq: u64, value: Span) -> bool {
@@ -193,7 +191,7 @@ unsafe fn template_slot(r: *mut Reader, mut k: Span) -> *mut Value {
     take(&raw mut k, (1 + a + b + c) as usize, null_mut::<Span>());
     if db == 0 {
         let mut units: u64 = 0;
-        let mut origin: Span = zeroed::<Span>();
+        let mut origin: Span = Span::default();
         if (store != 0
             || index != 0
             || (*k.p as i32) != 201
@@ -232,9 +230,7 @@ unsafe fn template_slot(r: *mut Reader, mut k: Span) -> *mut Value {
         }
     }
     let mut i: i32 = 0;
-    while (i < (*r).databases
-        && (*(&raw mut (*r).db as *mut TemplateDB).offset(i as isize)).number != db)
-    {
+    while (i < (*r).databases && (*r).db[i as usize].number != db) {
         i += 1;
     }
     if (i == ((size_of::<[TemplateDB; 16]>() / size_of::<TemplateDB>()) as i32)) {
@@ -261,12 +257,10 @@ unsafe fn template_slot(r: *mut Reader, mut k: Span) -> *mut Value {
 }
 
 unsafe fn local_slot(r: *mut Reader, mut k: Span) -> *mut Value {
-    static mut origin: [i8; 9] = unsafe { [95i8, 102, 105, 108, 101, 58, 47, 47, 0] };
-    static mut prefix: [i8; 16] = unsafe {
-        [
-            104i8, 111, 117, 115, 101, 45, 100, 101, 115, 105, 103, 110, 101, 114, 58, 0,
-        ]
-    };
+    static mut origin: [i8; 9] = [95i8, 102, 105, 108, 101, 58, 47, 47, 0];
+    static mut prefix: [i8; 16] = [
+        104i8, 111, 117, 115, 101, 45, 100, 101, 115, 105, 103, 110, 101, 114, 58, 0,
+    ];
     if (k.n <= size_of::<[i8; 9]>()
         || memcmp(
             k.p as *mut c_void,
@@ -291,8 +285,7 @@ unsafe fn local_slot(r: *mut Reader, mut k: Span) -> *mut Value {
                     if (*k.p.offset((2usize * i + 1usize) as isize)) != 0 {
                         return null_mut::<Value>();
                     }
-                    (*(&raw mut ascii as *mut u8).offset(i as isize)) =
-                        *k.p.offset((2usize * i) as isize);
+                    ascii[i as usize] = *k.p.offset((2usize * i) as isize);
                 }
                 i += 1;
             }
@@ -321,11 +314,7 @@ unsafe fn local_slot(r: *mut Reader, mut k: Span) -> *mut Value {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if same_key(
-                k,
-                *(&raw mut local_keys as *mut *mut i8).offset(i as isize),
-                false,
-            ) {
+            if same_key(k, LOCAL_KEYS[i as usize], false) {
                 return (&raw mut (*r).local as *mut Value).offset(i as isize);
             }
             i += 1;
@@ -336,9 +325,8 @@ unsafe fn local_slot(r: *mut Reader, mut k: Span) -> *mut Value {
 
 unsafe fn entry(r: *mut Reader, seq: u64, put0: bool, key: Span, val: Span) -> bool {
     if {
-        let place = &raw mut (*r).entries;
-        *place += 1;
-        *place
+        (*r).entries += 1;
+        (*r).entries
     } > 2000000u32
         || seq > (18446744073709551615u64 >> 8)
     {
@@ -360,7 +348,7 @@ unsafe fn entry(r: *mut Reader, seq: u64, put0: bool, key: Span, val: Span) -> b
             (if (put0 as i32) != 0 {
                 val
             } else {
-                zeroed::<Span>()
+                Span::default()
             }),
         ) as i32)
             != 0);
@@ -384,7 +372,7 @@ unsafe fn profile_folder(out: *mut u16, base: *mut u16, name: *mut u16) -> bool 
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Source {
     pub h: *mut c_void,
     pub size: usize,
@@ -393,7 +381,7 @@ unsafe fn close_source(s: *mut Source, ok: bool) -> bool {
     if !(*s).h.is_null() && (*s).h != ((-1i32 as i64) as *mut c_void) {
         CloseHandle((*s).h);
     }
-    (*s) = zeroed::<Source>();
+    (*s) = Source::default();
     return ok;
 }
 
@@ -405,7 +393,7 @@ unsafe fn open_source(
     limit: usize,
 ) -> bool {
     let mut path: [u16; 1024] = [0; 1024];
-    (*s) = zeroed::<Source>();
+    (*s) = Source::default();
     if !path_part(&raw mut path as *mut u16, base, name) {
         return false;
     }
@@ -421,7 +409,7 @@ unsafe fn open_source(
     if (*s).h == ((-1i32 as i64) as *mut c_void) {
         return false;
     }
-    let mut info: _BY_HANDLE_FILE_INFORMATION = zeroed::<_BY_HANDLE_FILE_INFORMATION>();
+    let mut info: _BY_HANDLE_FILE_INFORMATION = _BY_HANDLE_FILE_INFORMATION::default();
     if GetFileInformationByHandle((*s).h, &raw mut info) == 0
         || (info.dwFileAttributes & ((16 | 1024) as u32)) != 0
         || info.nFileSizeHigh != 0
@@ -453,8 +441,7 @@ unsafe fn read_at(r: *mut Reader, s: *mut Source, offset: usize, p: *mut u8, n: 
 }
 
 unsafe fn crc_step(r: *mut Reader, crc: u32, b: u8) -> u32 {
-    return (crc >> 8)
-        ^ (*(&raw mut (*r).crc as *mut u32).offset(((crc ^ (b as u32)) & 255u32) as isize));
+    return (crc >> 8) ^ (*r).crc[((crc ^ (b as u32)) & 255u32) as usize];
 }
 
 unsafe fn checksum(r: *mut Reader, stored: u32, s: Span, leading_byte: i32) -> bool {
@@ -517,20 +504,16 @@ unsafe fn version_edit(r: *mut Reader, mut s: Span) -> bool {
                         return false;
                     }
                     let mut i: i32 = 0;
-                    while (i < (*r).count
-                        && (*(&raw mut (*r).tables as *mut u64).offset(i as isize)) != number0)
-                    {
+                    while (i < (*r).count && (*r).tables[i as usize] != number0) {
                         i += 1;
                     }
                     if tag == 6u64 {
                         if i < (*r).count {
-                            (*(&raw mut (*r).tables as *mut u64).offset(i as isize)) =
-                                *(&raw mut (*r).tables as *mut u64).offset({
-                                    let place = &raw mut (*r).count;
-                                    *place -= 1;
-                                    *place
-                                }
-                                    as isize);
+                            (*r).tables[i as usize] = (*r).tables[{
+                                (*r).count -= 1;
+                                (*r).count
+                            }
+                                as usize];
                         }
                     } else {
                         if i == MAX_FILES
@@ -541,13 +524,11 @@ unsafe fn version_edit(r: *mut Reader, mut s: Span) -> bool {
                             return false;
                         }
                         if i == (*r).count {
-                            (*(&raw mut (*r).tables as *mut u64).offset({
-                                let place = &raw mut (*r).count;
-                                let old = *place;
-                                *place += 1;
+                            (*r).tables[{
+                                let old = (*r).count;
+                                (*r).count += 1;
                                 old
-                            }
-                                as isize)) = number0;
+                            } as usize] = number0;
                         }
                     }
                     break 'cases2;
@@ -572,8 +553,8 @@ unsafe fn batch(r: *mut Reader, mut s: Span) -> bool {
         let mut i: u32 = 0u32;
         while i < n {
             {
-                let mut key: Span = zeroed::<Span>();
-                let mut val: Span = zeroed::<Span>();
+                let mut key: Span = Span::default();
+                let mut val: Span = Span::default();
                 if s.n == 0 {
                     return false;
                 }
@@ -585,9 +566,8 @@ unsafe fn batch(r: *mut Reader, mut s: Span) -> bool {
                     || !entry(
                         r,
                         {
-                            let place = &raw mut seq;
-                            let old = *place;
-                            *place += 1;
+                            let old = seq;
+                            seq += 1;
                             old
                         },
                         tag == 1u32,
@@ -605,7 +585,7 @@ unsafe fn batch(r: *mut Reader, mut s: Span) -> bool {
 }
 
 unsafe fn scan_log(r: *mut Reader, dir: *mut u16, name: *mut u16, manifest: bool) -> bool {
-    let mut f: Source = zeroed::<Source>();
+    let mut f: Source = Source::default();
     if !open_source(
         &raw mut f,
         dir,
@@ -643,7 +623,7 @@ unsafe fn scan_log(r: *mut Reader, dir: *mut u16, name: *mut u16, manifest: bool
                         break 'cycle2;
                     }
                     take(&raw mut s, 7usize, null_mut::<Span>());
-                    let mut piece: Span = zeroed::<Span>();
+                    let mut piece: Span = Span::default();
                     if (!take(&raw mut s, length, &raw mut piece)
                         || kind < 1
                         || kind > 4
@@ -750,7 +730,7 @@ unsafe fn uncompress(
                 len = literal as usize;
                 take(&raw mut input, extra as usize, null_mut::<Span>());
             }
-            let mut literal: Span = zeroed::<Span>();
+            let mut literal: Span = Span::default();
             if len > n - pos || !take(&raw mut input, len, &raw mut literal) {
                 break 'cycle1;
             }
@@ -794,7 +774,7 @@ unsafe fn uncompress(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Block {
     pub offset: usize,
     pub size: usize,
@@ -878,8 +858,8 @@ unsafe fn visit_block(r: *mut Reader, f: *mut Source, block: Block, index: bool)
         let mut common: u64 = 0;
         let mut tail: u64 = 0;
         let mut n: u64 = 0;
-        let mut suffix: Span = zeroed::<Span>();
-        let mut value: Span = zeroed::<Span>();
+        let mut suffix: Span = Span::default();
+        let mut value: Span = Span::default();
         if !varint(&raw mut s, &raw mut common)
             || common > (prefix as u64)
             || !varint(&raw mut s, &raw mut tail)
@@ -894,7 +874,7 @@ unsafe fn visit_block(r: *mut Reader, f: *mut Source, block: Block, index: bool)
         }
         prefix = (common as usize) + suffix.n;
         if index {
-            let mut b: Block = zeroed::<Block>();
+            let mut b: Block = Block::default();
             ok = (handle(&raw mut value, block.offset, &raw mut b) as i32) != 0
                 && value.n == 0
                 && (visit_block(r, f, b, false) as i32) != 0;
@@ -948,7 +928,7 @@ unsafe fn table(r: *mut Reader, dir: *mut u16, number0: u64) -> bool {
         wide_ptr!("%06llu.ldb"),
         number0,
     );
-    let mut f: Source = zeroed::<Source>();
+    let mut f: Source = Source::default();
     if !open_source(
         &raw mut f,
         dir,
@@ -973,8 +953,8 @@ unsafe fn table(r: *mut Reader, dir: *mut u16, number0: u64) -> bool {
         }
     }
     let mut footer: [u8; 48] = [0; 48];
-    let mut meta: Block = zeroed::<Block>();
-    let mut index: Block = zeroed::<Block>();
+    let mut meta: Block = Block::default();
+    let mut index: Block = Block::default();
     let mut s: Span = Span {
         p: &raw mut footer as *mut u8,
         n: 40usize,
@@ -996,7 +976,7 @@ unsafe fn table(r: *mut Reader, dir: *mut u16, number0: u64) -> bool {
 }
 
 unsafe fn current_version(r: *mut Reader, dir: *mut u16) -> bool {
-    let mut current: Source = zeroed::<Source>();
+    let mut current: Source = Source::default();
     if !open_source(&raw mut current, dir, wide_ptr!("CURRENT"), 1u32, 48usize) {
         return false;
     }
@@ -1012,7 +992,7 @@ unsafe fn current_version(r: *mut Reader, dir: *mut u16) -> bool {
             c"MANIFEST-".as_ptr().cast_mut() as *mut c_void,
             9usize,
         ) != 0
-        || (*(&raw mut data as *mut u8).offset((n - 1usize) as isize) as i32) != 10
+        || (data[(n - 1usize) as usize] as i32) != 10
     {
         return false;
     }
@@ -1021,29 +1001,23 @@ unsafe fn current_version(r: *mut Reader, dir: *mut u16) -> bool {
         while i < n - 1usize {
             {
                 if (i >= 9usize
-                    && ((*(&raw mut data as *mut u8).offset(i as isize) as i32) < 48
-                        || (*(&raw mut data as *mut u8).offset(i as isize) as i32) > 57))
+                    && ((data[i as usize] as i32) < 48 || (data[i as usize] as i32) > 57))
                 {
                     return false;
                 }
-                (*(&raw mut manifest as *mut u16).offset(i as isize)) =
-                    *(&raw mut data as *mut u8).offset(i as isize) as u16;
+                manifest[i as usize] = data[i as usize] as u16;
             }
             i += 1;
         }
     }
-    (*(&raw mut manifest as *mut u16).offset((n - 1usize) as isize)) = 0u16;
+    manifest[(n - 1usize) as usize] = 0u16;
     if !scan_log(r, dir, &raw mut manifest as *mut u16, true) {
         return false;
     }
     {
         let mut i: i32 = 0;
         while i < (*r).count {
-            if !table(
-                r,
-                dir,
-                *(&raw mut (*r).tables as *mut u64).offset(i as isize),
-            ) {
+            if !table(r, dir, (*r).tables[i as usize]) {
                 return false;
             }
             i += 1;
@@ -1077,9 +1051,8 @@ unsafe fn current_version(r: *mut Reader, dir: *mut u16) -> bool {
             let number0: u64 = _wcstoui64(name, null_mut::<*mut u16>(), 10);
             if number0 >= (*r).log || (number0 != 0 && number0 == (*r).previous) {
                 ok = ({
-                    let place = &raw mut files;
-                    *place += 1;
-                    *place
+                    files += 1;
+                    files
                 } <= MAX_FILES
                     && (scan_log(r, dir, name, false) as i32) != 0);
             }
@@ -1179,7 +1152,7 @@ unsafe fn clone_string(mut s: Span) -> *mut Json {
         return null_mut::<Json>();
     }
     if tag_is(&raw mut s, 254u8) {
-        let mut trailer: Span = zeroed::<Span>();
+        let mut trailer: Span = Span::default();
         if !take(&raw mut s, 12usize, &raw mut trailer)
             || little(trailer.p, 8) != 0
             || little(trailer.p.offset(8isize), 4) != 0
@@ -1196,7 +1169,7 @@ unsafe fn clone_string(mut s: Span) -> *mut Json {
     }
     let encoding: i32 = *s.p as i32;
     take(&raw mut s, 1usize, null_mut::<Span>());
-    let mut content: Span = zeroed::<Span>();
+    let mut content: Span = Span::default();
     if (encoding != 34 && encoding != 99 && encoding != 83)
         || !read_span(&raw mut s, &raw mut content)
         || (s.n != 0 && !tag_is(&raw mut s, 0u8))
@@ -1270,7 +1243,7 @@ unsafe fn template_blob(
         wide_ptr!("%llx"),
         number0,
     );
-    let mut f: Source = zeroed::<Source>();
+    let mut f: Source = Source::default();
     if !profile_folder(
         &raw mut blobs as *mut u16,
         base,
@@ -1474,7 +1447,7 @@ unsafe fn decode_profile(r: *mut Reader, base: *mut u16, result: *mut Json) -> b
                     } else {
                         null_mut::<Json>()
                     });
-                    let name: *mut i8 = *(&raw mut local_keys as *mut *mut i8).offset(i as isize);
+                    let name: *mut i8 = LOCAL_KEYS[i as usize];
                     let expected: i32 = if strcmp(name, c"user-materials".as_ptr().cast_mut()) == 0
                         || !strstr(name, c"templates".as_ptr().cast_mut()).is_null()
                     {
@@ -1518,7 +1491,7 @@ unsafe fn database(source: *mut u16, result: *mut Json, indexed: bool) -> bool {
     ) {
         return true;
     }
-    let mut lock: Source = zeroed::<Source>();
+    let mut lock: Source = Source::default();
     if !open_source(
         &raw mut lock,
         &raw mut dir as *mut u16,
@@ -1545,7 +1518,7 @@ unsafe fn database(source: *mut u16, result: *mut Json, indexed: bool) -> bool {
                         j += 1;
                     }
                 }
-                (*(&raw mut (*r).crc as *mut u32).offset(i as isize)) = c;
+                (*r).crc[i as usize] = c;
             }
             i += 1;
         }
@@ -1570,87 +1543,85 @@ pub unsafe extern "C" fn read_earlier_profile(source: *mut u16, partial: *mut bo
 // transfer startup requests, window handles or paths into the live session.
 
 unsafe fn portable_key(key: *mut i8) -> bool {
-    static mut keys: [*mut i8; 73] = unsafe {
-        [
-            c"angleSnaps".as_ptr().cast_mut(),
-            c"angleStep".as_ptr().cast_mut(),
-            c"arcCreationMode".as_ptr().cast_mut(),
-            c"axesFixed".as_ptr().cast_mut(),
-            c"axesFloating".as_ptr().cast_mut(),
-            c"axesOrigin".as_ptr().cast_mut(),
-            c"cameraBar".as_ptr().cast_mut(),
-            c"contextMenus".as_ptr().cast_mut(),
-            c"crosshairSize".as_ptr().cast_mut(),
-            c"crosshairs".as_ptr().cast_mut(),
-            c"defaultMetricTemplate".as_ptr().cast_mut(),
-            c"defaultTemplate".as_ptr().cast_mut(),
-            c"dialogLastPanel".as_ptr().cast_mut(),
-            c"dialogMemory".as_ptr().cast_mut(),
-            c"dialogPreview".as_ptr().cast_mut(),
-            c"dimSeparationSnaps".as_ptr().cast_mut(),
-            c"displayGrid".as_ptr().cast_mut(),
-            c"doorWindowLibrary".as_ptr().cast_mut(),
-            c"editDisplay".as_ptr().cast_mut(),
-            c"estimatingList".as_ptr().cast_mut(),
-            c"estimatingListSpec".as_ptr().cast_mut(),
-            c"estimatingMasterList".as_ptr().cast_mut(),
-            c"grid".as_ptr().cast_mut(),
-            c"gridSnaps".as_ptr().cast_mut(),
-            c"hotkeyPreset".as_ptr().cast_mut(),
-            c"hotkeys".as_ptr().cast_mut(),
-            c"ifc".as_ptr().cast_mut(),
-            c"interfaceTheme".as_ptr().cast_mut(),
-            c"layerColumns".as_ptr().cast_mut(),
-            c"layersSelectedOnly".as_ptr().cast_mut(),
-            c"layersTree".as_ptr().cast_mut(),
-            c"layersUsedOnly".as_ptr().cast_mut(),
-            c"layoutDrawingSheet".as_ptr().cast_mut(),
-            c"libraryBrowser".as_ptr().cast_mut(),
-            c"lighting".as_ptr().cast_mut(),
-            c"materials".as_ptr().cast_mut(),
-            c"menuShowIcons".as_ptr().cast_mut(),
-            c"monochrome".as_ptr().cast_mut(),
-            c"newPlanUnits".as_ptr().cast_mut(),
-            c"objectSnaps".as_ptr().cast_mut(),
-            c"paletteFamily".as_ptr().cast_mut(),
-            c"panelDisplay".as_ptr().cast_mut(),
-            c"panoSize".as_ptr().cast_mut(),
-            c"perpendicular".as_ptr().cast_mut(),
-            c"polygonRoom".as_ptr().cast_mut(),
-            c"recordPath".as_ptr().cast_mut(),
-            c"renderingBar".as_ptr().cast_mut(),
-            c"scrollDistance".as_ptr().cast_mut(),
-            c"showAbove".as_ptr().cast_mut(),
-            c"showBelow".as_ptr().cast_mut(),
-            c"showGrid".as_ptr().cast_mut(),
-            c"showLineWeights".as_ptr().cast_mut(),
-            c"showSidebar".as_ptr().cast_mut(),
-            c"showSnap".as_ptr().cast_mut(),
-            c"showStatusBar".as_ptr().cast_mut(),
-            c"showToolbars".as_ptr().cast_mut(),
-            c"sideWindows".as_ptr().cast_mut(),
-            c"stairs".as_ptr().cast_mut(),
-            c"startEndIndicators".as_ptr().cast_mut(),
-            c"statusFields".as_ptr().cast_mut(),
-            c"stopWhenConnected".as_ptr().cast_mut(),
-            c"templates".as_ptr().cast_mut(),
-            c"temporaryDimensions".as_ptr().cast_mut(),
-            c"toolPalette".as_ptr().cast_mut(),
-            c"toolbarArrangement".as_ptr().cast_mut(),
-            c"toolbarButtonSize".as_ptr().cast_mut(),
-            c"toolbarConfig".as_ptr().cast_mut(),
-            c"toolbarMode".as_ptr().cast_mut(),
-            c"toolbarsHidden".as_ptr().cast_mut(),
-            c"video".as_ptr().cast_mut(),
-            c"viewColors".as_ptr().cast_mut(),
-            c"wallFill".as_ptr().cast_mut(),
-            c"walls".as_ptr().cast_mut(),
-        ]
-    };
+    const KEYS: [*mut i8; 73] = [
+        c"angleSnaps".as_ptr().cast_mut(),
+        c"angleStep".as_ptr().cast_mut(),
+        c"arcCreationMode".as_ptr().cast_mut(),
+        c"axesFixed".as_ptr().cast_mut(),
+        c"axesFloating".as_ptr().cast_mut(),
+        c"axesOrigin".as_ptr().cast_mut(),
+        c"cameraBar".as_ptr().cast_mut(),
+        c"contextMenus".as_ptr().cast_mut(),
+        c"crosshairSize".as_ptr().cast_mut(),
+        c"crosshairs".as_ptr().cast_mut(),
+        c"defaultMetricTemplate".as_ptr().cast_mut(),
+        c"defaultTemplate".as_ptr().cast_mut(),
+        c"dialogLastPanel".as_ptr().cast_mut(),
+        c"dialogMemory".as_ptr().cast_mut(),
+        c"dialogPreview".as_ptr().cast_mut(),
+        c"dimSeparationSnaps".as_ptr().cast_mut(),
+        c"displayGrid".as_ptr().cast_mut(),
+        c"doorWindowLibrary".as_ptr().cast_mut(),
+        c"editDisplay".as_ptr().cast_mut(),
+        c"estimatingList".as_ptr().cast_mut(),
+        c"estimatingListSpec".as_ptr().cast_mut(),
+        c"estimatingMasterList".as_ptr().cast_mut(),
+        c"grid".as_ptr().cast_mut(),
+        c"gridSnaps".as_ptr().cast_mut(),
+        c"hotkeyPreset".as_ptr().cast_mut(),
+        c"hotkeys".as_ptr().cast_mut(),
+        c"ifc".as_ptr().cast_mut(),
+        c"interfaceTheme".as_ptr().cast_mut(),
+        c"layerColumns".as_ptr().cast_mut(),
+        c"layersSelectedOnly".as_ptr().cast_mut(),
+        c"layersTree".as_ptr().cast_mut(),
+        c"layersUsedOnly".as_ptr().cast_mut(),
+        c"layoutDrawingSheet".as_ptr().cast_mut(),
+        c"libraryBrowser".as_ptr().cast_mut(),
+        c"lighting".as_ptr().cast_mut(),
+        c"materials".as_ptr().cast_mut(),
+        c"menuShowIcons".as_ptr().cast_mut(),
+        c"monochrome".as_ptr().cast_mut(),
+        c"newPlanUnits".as_ptr().cast_mut(),
+        c"objectSnaps".as_ptr().cast_mut(),
+        c"paletteFamily".as_ptr().cast_mut(),
+        c"panelDisplay".as_ptr().cast_mut(),
+        c"panoSize".as_ptr().cast_mut(),
+        c"perpendicular".as_ptr().cast_mut(),
+        c"polygonRoom".as_ptr().cast_mut(),
+        c"recordPath".as_ptr().cast_mut(),
+        c"renderingBar".as_ptr().cast_mut(),
+        c"scrollDistance".as_ptr().cast_mut(),
+        c"showAbove".as_ptr().cast_mut(),
+        c"showBelow".as_ptr().cast_mut(),
+        c"showGrid".as_ptr().cast_mut(),
+        c"showLineWeights".as_ptr().cast_mut(),
+        c"showSidebar".as_ptr().cast_mut(),
+        c"showSnap".as_ptr().cast_mut(),
+        c"showStatusBar".as_ptr().cast_mut(),
+        c"showToolbars".as_ptr().cast_mut(),
+        c"sideWindows".as_ptr().cast_mut(),
+        c"stairs".as_ptr().cast_mut(),
+        c"startEndIndicators".as_ptr().cast_mut(),
+        c"statusFields".as_ptr().cast_mut(),
+        c"stopWhenConnected".as_ptr().cast_mut(),
+        c"templates".as_ptr().cast_mut(),
+        c"temporaryDimensions".as_ptr().cast_mut(),
+        c"toolPalette".as_ptr().cast_mut(),
+        c"toolbarArrangement".as_ptr().cast_mut(),
+        c"toolbarButtonSize".as_ptr().cast_mut(),
+        c"toolbarConfig".as_ptr().cast_mut(),
+        c"toolbarMode".as_ptr().cast_mut(),
+        c"toolbarsHidden".as_ptr().cast_mut(),
+        c"video".as_ptr().cast_mut(),
+        c"viewColors".as_ptr().cast_mut(),
+        c"wallFill".as_ptr().cast_mut(),
+        c"walls".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 73]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(key, *(&raw mut keys as *mut *mut i8).offset(i as isize)) == 0 {
+            if strcmp(key, KEYS[i as usize]) == 0 {
                 return true;
             }
             i += 1;
@@ -1716,21 +1687,12 @@ unsafe fn profile_preferences(data: *mut Json) -> *mut Json {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-            if get(
-                values,
-                *(&raw mut current as *mut *mut i8).offset(i as isize),
-            )
-            .is_null()
-                && !get(prefs, *(&raw mut old as *mut *mut i8).offset(i as isize)).is_null()
+            if get(values, current[i as usize]).is_null() && !get(prefs, old[i as usize]).is_null()
             {
                 setbool(
                     values,
-                    *(&raw mut current as *mut *mut i8).offset(i as isize),
-                    option(
-                        prefs,
-                        *(&raw mut old as *mut *mut i8).offset(i as isize),
-                        true,
-                    ),
+                    current[i as usize],
+                    option(prefs, old[i as usize], true),
                 );
             }
             i += 1;
@@ -1969,7 +1931,7 @@ unsafe fn add_material(catalog: *mut Json, item: *mut Json) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ImportData {
     pub settings: *mut Json,
     pub templates: *mut Json,
@@ -1984,7 +1946,7 @@ unsafe fn prepare_import(data: *mut Json) -> ImportData {
         settings: profile_preferences(data),
         templates: copy(app.templates),
         catalog: copy(app.catalog),
-        ..zeroed()
+        ..Default::default()
     };
     let items: *mut Json = ensure(result.templates, c"items".as_ptr().cast_mut(), ARRAY);
     {
@@ -2183,7 +2145,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: name,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -2194,7 +2156,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut summary as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -2209,7 +2171,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"None to add".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -2224,7 +2186,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"None to add".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -2239,7 +2201,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"None to add".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -2254,7 +2216,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"No".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -2265,7 +2227,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut skipped as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -2278,7 +2240,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
             options: c"Some data could not be read. Close the old editor before retrying."
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -2288,7 +2250,7 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
         count: (((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32)
             - (if (partial as i32) != 0 { 0 } else { 1 })),
         owner: app.main,
-        ..zeroed()
+        ..Default::default()
     };
     ui .help = wide_ptr!("Bring in data from an earlier version of Open Architect. Import adds missing entries. Replace existing preferences lets earlier values take precedence. File history, recovery and undo settings stay unchanged. The earlier profile is read only.");
     if (inspect_settings(&raw mut ui) as i32) != 0
@@ -2303,18 +2265,14 @@ unsafe fn review_import(data: *mut ImportData, name: *mut i8, partial: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn import_profile() {
-    static mut names: [*mut u16; 2] = unsafe {
-        [
-            wide_ptr!("Open 3D House Designer"),
-            wide_ptr!("Open Architect"),
-        ]
-    };
-    static mut labels: [*mut i8; 2] = unsafe {
-        [
-            c"Open 3D House Designer".as_ptr().cast_mut(),
-            c"Open Architect".as_ptr().cast_mut(),
-        ]
-    };
+    const NAMES: [*mut u16; 2] = [
+        wide_ptr!("Open 3D House Designer"),
+        wide_ptr!("Open Architect"),
+    ];
+    const LABELS: [*mut i8; 2] = [
+        c"Open 3D House Designer".as_ptr().cast_mut(),
+        c"Open Architect".as_ptr().cast_mut(),
+    ];
     let mut profile: [u16; 1024] = [0; 1024];
     let mut check: [u16; 1024] = [0; 1024];
     let mut found: [i32; 2] = [0; 2];
@@ -2325,7 +2283,7 @@ pub unsafe extern "C" fn import_profile() {
             if (profile_folder(
                 &raw mut profile as *mut u16,
                 &raw mut app.roaming as *mut u16,
-                *(&raw mut names as *mut *mut u16).offset(i as isize),
+                NAMES[i as usize],
             ) as i32)
                 != 0
                 && ((profile_folder(
@@ -2341,12 +2299,11 @@ pub unsafe extern "C" fn import_profile() {
                     ) as i32)
                         != 0)
             {
-                (*(&raw mut found as *mut i32).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                found[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = i;
+                } as usize] = i;
             }
             i += 1;
         }
@@ -2363,12 +2320,7 @@ pub unsafe extern "C" fn import_profile() {
         {
             let mut i: i32 = 0;
             while i < n {
-                list_row(
-                    rows,
-                    *(&raw mut labels as *mut *mut i8)
-                        .offset(*(&raw mut found as *mut i32).offset(i as isize) as isize),
-                    null_mut::<i8>(),
-                );
+                list_row(rows, LABELS[found[i as usize] as usize], null_mut::<i8>());
                 i += 1;
             }
         }
@@ -2386,8 +2338,7 @@ pub unsafe extern "C" fn import_profile() {
         || !profile_folder(
             &raw mut profile as *mut u16,
             &raw mut app.roaming as *mut u16,
-            *(&raw mut names as *mut *mut u16)
-                .offset(*(&raw mut found as *mut i32).offset(pick as isize) as isize),
+            NAMES[found[pick as usize] as usize],
         ))
     {
         return;
@@ -2414,8 +2365,7 @@ pub unsafe extern "C" fn import_profile() {
     } else {
         review_import(
             &raw mut data,
-            *(&raw mut labels as *mut *mut i8)
-                .offset(*(&raw mut found as *mut i32).offset(pick as isize) as isize),
+            LABELS[found[pick as usize] as usize],
             partial,
         );
     }

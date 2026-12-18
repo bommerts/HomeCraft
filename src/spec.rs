@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Visit {
     pub fields: *mut Json,
     pub changes: *mut Json,
@@ -10,7 +10,7 @@ struct Visit {
     pub applied: bool,
     pub failed: bool,
 }
-static mut active: *mut Visit = unsafe { null_mut::<Visit>() };
+static mut active: *mut Visit = null_mut::<Visit>();
 #[no_mangle]
 pub unsafe extern "C" fn visiting_specs() -> bool {
     return (active != (null_mut::<c_void>() as *mut Visit));
@@ -233,11 +233,7 @@ unsafe fn shareable(f: *mut Setting) -> bool {
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(
-                (*f).path,
-                *(&raw mut actions as *mut *mut i8).offset(k as isize),
-            ) == 0
-            {
+            if strcmp((*f).path, actions[k as usize]) == 0 {
                 return false;
             }
             k += 1;
@@ -394,9 +390,8 @@ unsafe fn common_choices(items: *mut Json, field0: *mut Setting) -> bool {
                 .is_null()
                 {
                     (*(*items).child.offset({
-                        let place = &raw mut kept;
-                        let old = *place;
-                        *place += 1;
+                        let old = kept;
+                        kept += 1;
                         old
                     } as isize)) = choice;
                 } else {
@@ -529,7 +524,7 @@ pub unsafe extern "C" fn visit_defaults(
         fields: fields,
         changes: changes,
         first: true,
-        ..zeroed()
+        ..Default::default()
     };
     active = &raw mut pass;
     default_editor(key);
@@ -562,7 +557,7 @@ pub unsafe extern "C" fn visit_placement(cmd: i32, fields: *mut Json, changes: *
         fields: fields,
         changes: changes,
         first: true,
-        ..zeroed()
+        ..Default::default()
     };
     active = &raw mut pass;
     'cases2: {
@@ -697,7 +692,7 @@ unsafe fn legal(m: *mut Json, change: *mut Json) -> bool {
         let mut result: *mut Json = null_mut::<Json>();
         let mut f: Setting = Setting {
             type_: type_,
-            ..zeroed()
+            ..Default::default()
         };
         let ok: bool = parse_setting(&raw mut f, str(change), FEET, &raw mut result);
         drop(result);
@@ -746,7 +741,7 @@ unsafe fn visit_selection(
         fields: fields,
         changes: changes,
         materials: node(OBJECT),
-        ..zeroed()
+        ..Default::default()
     };
     active = &raw mut pass;
     let has_edits: bool = count(changes)
@@ -765,7 +760,7 @@ unsafe fn visit_selection(
         'cycle1: while i < n && !pass.failed {
             {
                 let before: *mut Json = if i != 0 {
-                    (*(&raw mut (*saved).others as *mut *mut Json).offset((i - 1) as isize))
+                    (*saved).others[(i - 1) as usize]
                 } else {
                     (*saved).sel
                 };
@@ -957,14 +952,9 @@ pub unsafe extern "C" fn spec_model(fields: *mut Json, changes: *mut Json) -> *m
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let v0: *mut Json =
-                        get(changes, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                    let v0: *mut Json = get(changes, keys[i as usize]);
                     if !path.is_null() && !v0.is_null() && (*v0).kind == ARRAY {
-                        put(
-                            path,
-                            *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                            copy(v0),
-                        );
+                        put(path, keys[i as usize], copy(v0));
                     }
                 }
                 i += 1;
@@ -1183,7 +1173,7 @@ pub unsafe extern "C" fn inspect_selection() {
         defaults: defaults,
         mixed: mixed,
         preview_fields: fields,
-        ..zeroed()
+        ..Default::default()
     };
     if (inspect_settings(&raw mut ui) as i32) != 0 && !apply_edits(fields, changes) {
         notice(wide_ptr!(

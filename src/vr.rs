@@ -1,5 +1,5 @@
 use crate::*;
-unsafe fn turn(p: V3, yaw: f64) -> V3 {
+fn turn(p: V3, yaw: f64) -> V3 {
     let c: f64 = cos(yaw);
     let s: f64 = sin(yaw);
     return V3 {
@@ -9,66 +9,67 @@ unsafe fn turn(p: V3, yaw: f64) -> V3 {
     };
 }
 
-unsafe fn rotated_axis(v0: V3, q: *mut f32) -> V3 {
-    let u: V3 = V3 {
-        x: *q.offset(0isize) as f64,
-        y: *q.offset(1isize) as f64,
-        z: *q.offset(2isize) as f64,
+fn rotated_axis(axis: V3, [x, y, z, w]: [f32; 4]) -> V3 {
+    let u = V3 {
+        x: x.into(),
+        y: y.into(),
+        z: z.into(),
     };
-    let t: V3 = times(normal3(u, v0), 2.0f64);
-    return plus(v0, plus(times(t, *q.offset(3isize) as f64), normal3(u, t)));
+    let t = times(normal3(u, axis), 2.0);
+    plus(axis, plus(times(t, w.into()), normal3(u, t)))
+}
+
+const INCHES_PER_METRE: f64 = 1000.0 / 25.4;
+
+fn view_from_pose(origin: HeadOrigin, metres: V3, rotation: [f32; 4]) -> HeadView {
+    let axis = |y, z| {
+        normalized(turn(
+            rotated_axis(V3 { x: 0.0, y, z }, rotation),
+            origin.yaw,
+        ))
+    };
+    HeadView {
+        eye: plus(
+            origin.base,
+            turn(times(metres, INCHES_PER_METRE), origin.yaw),
+        ),
+        forward: axis(0.0, -1.0),
+        up: axis(1.0, 0.0),
+        ..HeadView::default()
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn head_pose(origin: HeadOrigin, metres: V3, rotation: *mut f32) -> HeadView {
-    let forward: V3 = rotated_axis(
-        V3 {
-            x: 0.0f64,
-            y: 0.0f64,
-            z: -1i32 as f64,
-        },
-        rotation,
-    );
-    let up: V3 = rotated_axis(
-        V3 {
-            x: 0.0f64,
-            y: 1.0f64,
-            z: 0.0f64,
-        },
-        rotation,
-    );
-    return HeadView {
-        eye: plus(
-            origin.base,
-            turn(times(metres, 1000.0f64 / 25.4f64), origin.yaw),
-        ),
-        forward: normalized(turn(forward, origin.yaw)),
-        up: normalized(turn(up, origin.yaw)),
-        ..zeroed()
-    };
+    // SAFETY: the caller supplies the four OpenXR quaternion components.
+    view_from_pose(origin, metres, unsafe {
+        rotation.cast::<[f32; 4]>().read()
+    })
+}
+
+fn translated_base(yaw: f64, mut metres: V3, floor: V3) -> V3 {
+    metres.y = 0.0;
+    plus(floor, turn(times(metres, -INCHES_PER_METRE), yaw))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn head_teleport(origin: *mut HeadOrigin, mut metres: V3, floor: V3) {
-    metres.y = 0.0f64;
-    (*origin).base = plus(
-        floor,
-        turn(times(metres, -(1000.0f64 / 25.4f64)), (*origin).yaw),
-    );
+pub unsafe extern "C" fn head_teleport(origin: *mut HeadOrigin, metres: V3, floor: V3) {
+    (*origin).base = translated_base((*origin).yaw, metres, floor);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn head_turn(origin: *mut HeadOrigin, mut metres: V3, angle: f64) {
-    metres.y = 0.0f64;
-    let floor: V3 = plus(
+    metres.y = 0.0;
+    let floor = plus(
         (*origin).base,
-        turn(times(metres, 1000.0f64 / 25.4f64), (*origin).yaw),
+        turn(times(metres, INCHES_PER_METRE), (*origin).yaw),
     );
-    (*origin).yaw = remainder((*origin).yaw + angle, 2.0f64 * 3.141592653589793f64);
-    head_teleport(origin, metres, floor);
+    let yaw = remainder((*origin).yaw + angle, std::f64::consts::TAU);
+    (*origin).yaw = yaw;
+    (*origin).base = translated_base(yaw, metres, floor);
 }
 
-unsafe fn location(p: XrVector3f) -> V3 {
+fn location(p: XrVector3f) -> V3 {
     return V3 {
         x: p.x as f64,
         y: p.y as f64,
@@ -84,7 +85,7 @@ const COMPLETE: i32 = 36053;
 const DEPTH24: i32 = 33190;
 const SRGB8_ALPHA8: i32 = 35907;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Graphics {
     pub GenFramebuffers: *mut c_void,
     pub DeleteFramebuffers: *mut c_void,
@@ -98,7 +99,7 @@ struct Graphics {
     pub CheckFramebufferStatus: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Eye {
     pub chain: *mut c_void,
     pub images: [XrSwapchainImageOpenGLKHR; 16],
@@ -109,7 +110,7 @@ struct Eye {
     pub height: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Hand {
     pub path: u64,
     pub space: *mut c_void,
@@ -120,7 +121,7 @@ struct Hand {
     pub target: V3,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Viewer {
     pub module: *mut c_void,
     pub get: *mut c_void,
@@ -175,13 +176,8 @@ struct Viewer {
 }
 static mut vr: Viewer = unsafe { zeroed::<Viewer>() };
 unsafe fn transform(pose: XrPosef) -> HeadView {
-    let mut temporary_0: [f32; 4];
-
-    let q: XrQuaternionf = pose.orientation;
-    return head_pose(vr.origin, location(pose.position), {
-        temporary_0 = [q.x, q.y, q.z, q.w];
-        &raw mut temporary_0
-    } as *mut f32);
+    let q = pose.orientation;
+    view_from_pose(vr.origin, location(pose.position), [q.x, q.y, q.z, q.w])
 }
 
 unsafe fn initial_pose() {
@@ -259,7 +255,7 @@ unsafe fn load_runtime() -> bool {
         (&raw mut manifest as *mut u16) as *mut c_void,
         &raw mut size,
     ) != 0
-        || (*(&raw mut manifest as *mut u16).offset(1isize) as i32) != (58u16 as i32))
+        || (manifest[1] as i32) != (58u16 as i32))
     {
         return false;
     }
@@ -281,8 +277,7 @@ unsafe fn load_runtime() -> bool {
     if !slash.is_null() {
         (*slash.offset(1isize)) = 0u16;
     }
-    if (valid as i32) != 0 && (*(&raw mut file as *mut u16).offset(1isize) as i32) == (58u16 as i32)
-    {
+    if (valid as i32) != 0 && (file[1] as i32) == (58u16 as i32) {
         wcscpy(&raw mut absolute as *mut u16, &raw mut file as *mut u16);
     } else if (valid as i32) != 0
         && !slash.is_null()
@@ -339,7 +334,7 @@ unsafe fn load_runtime() -> bool {
         structType: XR_LOADER_INTERFACE_STRUCT_RUNTIME_REQUEST,
         structVersion: 1u32,
         structSize: size_of::<XrNegotiateRuntimeRequest>(),
-        ..zeroed()
+        ..Default::default()
     };
     if transmute::<
         *mut c_void,
@@ -361,7 +356,7 @@ unsafe fn runtime_instance() -> bool {
         type_: XR_TYPE_INSTANCE_CREATE_INFO,
         enabledExtensionCount: 1u32,
         enabledExtensionNames: &raw mut extension,
-        ..zeroed()
+        ..Default::default()
     };
     strcpy(
         &raw mut info.applicationInfo.applicationName as *mut i8,
@@ -896,7 +891,7 @@ unsafe fn runtime_instance() -> bool {
 unsafe fn graphics(resolve: *mut c_void) -> bool {
     let mut req: XrGraphicsRequirementsOpenGLKHR = XrGraphicsRequirementsOpenGLKHR {
         type_: XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR,
-        ..zeroed()
+        ..Default::default()
     };
     if transmute::<
         *mut c_void,
@@ -1095,7 +1090,7 @@ unsafe fn graphics(resolve: *mut c_void) -> bool {
         type_: XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
         next: null_mut::<c_void>(),
         referenceSpaceType: XR_REFERENCE_SPACE_TYPE_STAGE,
-        ..zeroed()
+        ..Default::default()
     };
     ref_.poseInReferenceSpace.orientation.w = 1.0f32;
     if transmute::<
@@ -1131,11 +1126,11 @@ unsafe fn init_eyes() -> bool {
     let mut views: [XrViewConfigurationView; 2] = [
         XrViewConfigurationView {
             type_: XR_TYPE_VIEW_CONFIGURATION_VIEW,
-            ..zeroed()
+            ..Default::default()
         },
         XrViewConfigurationView {
             type_: XR_TYPE_VIEW_CONFIGURATION_VIEW,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut count: u32 = 0u32;
@@ -1178,10 +1173,10 @@ unsafe fn init_eyes() -> bool {
     {
         let mut i: u32 = 0u32;
         while i < count {
-            if (*(&raw mut formats as *mut i64).offset(i as isize)) == (SRGB8_ALPHA8 as i64)
-                || (format == 0 && (*(&raw mut formats as *mut i64).offset(i as isize)) == 32856i64)
+            if formats[i as usize] == (SRGB8_ALPHA8 as i64)
+                || (format == 0 && formats[i as usize] == 32856i64)
             {
-                format = *(&raw mut formats as *mut i64).offset(i as isize);
+                format = formats[i as usize];
             }
             i += 1;
         }
@@ -1195,14 +1190,12 @@ unsafe fn init_eyes() -> bool {
             {
                 let eye: *mut Eye = (&raw mut vr.eyes as *mut Eye).offset(i as isize);
                 (*eye).width = clamp(
-                    (*(&raw mut views as *mut XrViewConfigurationView).offset(i as isize))
-                        .recommendedImageRectWidth as f64,
+                    views[i as usize].recommendedImageRectWidth as f64,
                     1.0f64,
                     4096.0f64,
                 ) as i32;
                 (*eye).height = clamp(
-                    (*(&raw mut views as *mut XrViewConfigurationView).offset(i as isize))
-                        .recommendedImageRectHeight as f64,
+                    views[i as usize].recommendedImageRectHeight as f64,
                     1.0f64,
                     4096.0f64,
                 ) as i32;
@@ -1239,9 +1232,7 @@ unsafe fn init_eyes() -> bool {
                             / size_of::<XrSwapchainImageOpenGLKHR>())
                             as i32))
                     {
-                        (*(&raw mut (*eye).images as *mut XrSwapchainImageOpenGLKHR)
-                            .offset(j as isize))
-                        .type_ = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
+                        (*eye).images[j as usize].type_ = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
                         j += 1;
                     }
                 }
@@ -1306,23 +1297,18 @@ unsafe fn init_eyes() -> bool {
     return true;
 }
 
-static mut hand_path: [*mut i8; 2] = unsafe {
-    [
-        c"/user/hand/left".as_ptr().cast_mut(),
-        c"/user/hand/right".as_ptr().cast_mut(),
-    ]
-};
+const HAND_PATH: [*mut i8; 2] = [
+    c"/user/hand/left".as_ptr().cast_mut(),
+    c"/user/hand/right".as_ptr().cast_mut(),
+];
 unsafe fn action(dest: *mut *mut c_void, type_: i32, name: *mut i8, label: *mut i8) -> bool {
-    let mut paths: [u64; 2] = [
-        (*(&raw mut vr.hands as *mut Hand).offset(0isize)).path,
-        (*(&raw mut vr.hands as *mut Hand).offset(1isize)).path,
-    ];
+    let mut paths: [u64; 2] = [vr.hands[0].path, vr.hands[1].path];
     let mut info: XrActionCreateInfo = XrActionCreateInfo {
         type_: XR_TYPE_ACTION_CREATE_INFO,
         actionType: type_,
         countSubactionPaths: 2u32,
         subactionPaths: &raw mut paths as *mut u64,
-        ..zeroed()
+        ..Default::default()
     };
     strcpy(&raw mut info.actionName as *mut i8, name);
     strcpy(&raw mut info.localizedActionName as *mut i8, label);
@@ -1342,7 +1328,7 @@ unsafe fn suggest(profile: *mut i8, trigger: *mut i8, grip: *mut i8) -> bool {
     {
         return false;
     }
-    let mut list: [XrActionSuggestedBinding; 6] = [zeroed::<XrActionSuggestedBinding>(); 6];
+    let mut list: [XrActionSuggestedBinding; 6] = [XrActionSuggestedBinding::default(); 6];
     let mut n: u32 = 0u32;
     {
         let mut i: i32 = 0;
@@ -1353,27 +1339,23 @@ unsafe fn suggest(profile: *mut i8, trigger: *mut i8, grip: *mut i8) -> bool {
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        if !(*(&raw mut parts as *mut *mut i8).offset(j as isize)).is_null() {
+                        if !parts[j as usize].is_null() {
                             let mut name: [i8; 128] = [0; 128];
                             snprintf(
                                 &raw mut name as *mut i8,
                                 size_of::<[i8; 128]>(),
                                 c"%s/input/%s".as_ptr().cast_mut(),
-                                *(&raw mut hand_path as *mut *mut i8).offset(i as isize),
-                                *(&raw mut parts as *mut *mut i8).offset(j as isize),
+                                HAND_PATH[i as usize],
+                                parts[j as usize],
                             );
-                            (*(&raw mut list as *mut XrActionSuggestedBinding)
-                                .offset(n as isize))
-                            .action = *(&raw mut actions as *mut *mut c_void).offset(j as isize);
+                            list[n as usize].action = actions[j as usize];
                             if (transmute::<
                                 *mut c_void,
                                 unsafe extern "C" fn(*mut c_void, *mut i8, *mut u64) -> i32,
                             >(vr.StringToPath)(
                                 vr.instance,
                                 &raw mut name as *mut i8,
-                                &raw mut (*(&raw mut list as *mut XrActionSuggestedBinding)
-                                    .offset(n as isize))
-                                .binding,
+                                &raw mut list[n as usize].binding,
                             ) < 0)
                             {
                                 return false;
@@ -1417,7 +1399,7 @@ unsafe fn controllers() -> bool {
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ],
-        ..zeroed()
+        ..Default::default()
     };
     if transmute::<
         *mut c_void,
@@ -1434,8 +1416,8 @@ unsafe fn controllers() -> bool {
                 vr.StringToPath,
             )(
                 vr.instance,
-                *(&raw mut hand_path as *mut *mut i8).offset(i as isize),
-                &raw mut (*(&raw mut vr.hands as *mut Hand).offset(i as isize)).path,
+                HAND_PATH[i as usize],
+                &raw mut vr.hands[i as usize].path,
             ) < 0)
             {
                 return false;
@@ -1531,8 +1513,8 @@ unsafe fn controllers() -> bool {
                     type_: XR_TYPE_ACTION_SPACE_CREATE_INFO,
                     next: null_mut::<c_void>(),
                     action: vr.aim,
-                    subactionPath: (*(&raw mut vr.hands as *mut Hand).offset(i as isize)).path,
-                    ..zeroed()
+                    subactionPath: vr.hands[i as usize].path,
+                    ..Default::default()
                 };
                 space.poseInActionSpace.orientation.w = 1.0f32;
                 if (transmute::<
@@ -1545,7 +1527,7 @@ unsafe fn controllers() -> bool {
                 >(vr.CreateActionSpace)(
                     vr.session,
                     &raw mut space,
-                    &raw mut (*(&raw mut vr.hands as *mut Hand).offset(i as isize)).space,
+                    &raw mut vr.hands[i as usize].space,
                 ) < 0)
                 {
                     return false;
@@ -1576,7 +1558,7 @@ unsafe fn pressed(hand: *mut Hand, act: *mut c_void) -> i32 {
     };
     let mut button: XrActionStateBoolean = XrActionStateBoolean {
         type_: XR_TYPE_ACTION_STATE_BOOLEAN,
-        ..zeroed()
+        ..Default::default()
     };
     if transmute::<
         *mut c_void,
@@ -1646,7 +1628,7 @@ unsafe fn poll_hands(time: i64, head: V3) {
                 }
                 (*hand).selecting = select == 1;
                 (*hand).valid = false;
-                (*hand).ray = zeroed::<V3>();
+                (*hand).ray = V3::default();
                 if !(*hand).selecting {
                     {
                         i += 1;
@@ -1661,11 +1643,11 @@ unsafe fn poll_hands(time: i64, head: V3) {
                 };
                 let mut aim: XrActionStatePose = XrActionStatePose {
                     type_: XR_TYPE_ACTION_STATE_POSE,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let mut pos: XrSpaceLocation = XrSpaceLocation {
                     type_: XR_TYPE_SPACE_LOCATION,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if transmute::<
                     *mut c_void,
@@ -1763,7 +1745,7 @@ unsafe fn submit_eye(
     let mut image: u32 = 0;
     let mut acquire: XrSwapchainImageAcquireInfo = XrSwapchainImageAcquireInfo {
         type_: XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO,
-        ..zeroed()
+        ..Default::default()
     };
     let mut wait: XrSwapchainImageWaitInfo = XrSwapchainImageWaitInfo {
         type_: XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO,
@@ -1772,7 +1754,7 @@ unsafe fn submit_eye(
     };
     let mut release: XrSwapchainImageReleaseInfo = XrSwapchainImageReleaseInfo {
         type_: XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO,
-        ..zeroed()
+        ..Default::default()
     };
     if transmute::<
         *mut c_void,
@@ -1798,8 +1780,7 @@ unsafe fn submit_eye(
             FB as u32,
             COLOR0 as u32,
             3553u32,
-            (*(&raw mut (*eye).images as *mut XrSwapchainImageOpenGLKHR).offset(image as isize))
-                .image,
+            (*eye).images[image as usize].image,
             0,
         );
     }
@@ -1824,7 +1805,7 @@ unsafe fn submit_eye(
             next: null_mut::<c_void>(),
             pose: (*view).pose,
             fov: (*view).fov,
-            ..zeroed()
+            ..Default::default()
         };
         (*projection).subImage.swapchain = (*eye).chain;
         (*projection).subImage.imageRect.extent = XrExtent2Di {
@@ -1861,7 +1842,7 @@ unsafe fn cancel_gestures() {
                     (*hand).selecting = value;
                     value
                 };
-                (*hand).ray = zeroed::<V3>();
+                (*hand).ray = V3::default();
             }
             i += 1;
         }
@@ -1871,15 +1852,15 @@ unsafe fn cancel_gestures() {
 unsafe fn stereo_frame() -> bool {
     let mut state: XrFrameState = XrFrameState {
         type_: XR_TYPE_FRAME_STATE,
-        ..zeroed()
+        ..Default::default()
     };
     let mut wait: XrFrameWaitInfo = XrFrameWaitInfo {
         type_: XR_TYPE_FRAME_WAIT_INFO,
-        ..zeroed()
+        ..Default::default()
     };
     let mut begin: XrFrameBeginInfo = XrFrameBeginInfo {
         type_: XR_TYPE_FRAME_BEGIN_INFO,
-        ..zeroed()
+        ..Default::default()
     };
     if transmute::<
         *mut c_void,
@@ -1894,7 +1875,7 @@ unsafe fn stereo_frame() -> bool {
         return false;
     }
     let mut projection: [XrCompositionLayerProjectionView; 2] =
-        [zeroed::<XrCompositionLayerProjectionView>(); 2];
+        [XrCompositionLayerProjectionView::default(); 2];
     let mut layer: XrCompositionLayerProjection = XrCompositionLayerProjection {
         type_: XR_TYPE_COMPOSITION_LAYER_PROJECTION,
         next: null_mut::<c_void>(),
@@ -1918,17 +1899,17 @@ unsafe fn stereo_frame() -> bool {
         let mut views: [XrView; 2] = [
             XrView {
                 type_: XR_TYPE_VIEW,
-                ..zeroed()
+                ..Default::default()
             },
             XrView {
                 type_: XR_TYPE_VIEW,
-                ..zeroed()
+                ..Default::default()
             },
         ];
         let mut count: u32 = 0u32;
         let mut tracking: XrViewState = XrViewState {
             type_: XR_TYPE_VIEW_STATE,
-            ..zeroed()
+            ..Default::default()
         };
         let mut info: XrViewLocateInfo = XrViewLocateInfo {
             type_: XR_TYPE_VIEW_LOCATE_INFO,
@@ -1959,16 +1940,8 @@ unsafe fn stereo_frame() -> bool {
         if (ok as i32) != 0 && (tracking.viewStateFlags & 3u64) == 3u64 {
             let head: V3 = times(
                 plus(
-                    location(
-                        (*(&raw mut views as *mut XrView).offset(0isize))
-                            .pose
-                            .position,
-                    ),
-                    location(
-                        (*(&raw mut views as *mut XrView).offset(1isize))
-                            .pose
-                            .position,
-                    ),
+                    location(views[0].pose.position),
+                    location(views[1].pose.position),
                 ),
                 0.5f64,
             );
@@ -2052,7 +2025,7 @@ pub unsafe extern "C" fn vr_stop() -> bool {
     if !vr.module.is_null() {
         FreeLibrary(vr.module);
     }
-    vr = zeroed::<Viewer>();
+    vr = Viewer::default();
     app.rebuild = true;
     if !app.main.is_null() {
         redraw();
@@ -2106,7 +2079,7 @@ pub unsafe extern "C" fn vr_tick() {
     'cycle1: while ok {
         let mut data: XrEventDataBuffer = XrEventDataBuffer {
             type_: XR_TYPE_EVENT_DATA_BUFFER,
-            ..zeroed()
+            ..Default::default()
         };
         let r: i32 = transmute::<
             *mut c_void,
@@ -2124,7 +2097,7 @@ pub unsafe extern "C" fn vr_tick() {
                 continue 'cycle1;
             }
         }
-        let mut event: XrEventDataSessionStateChanged = zeroed::<XrEventDataSessionStateChanged>();
+        let mut event: XrEventDataSessionStateChanged = XrEventDataSessionStateChanged::default();
         memcpy(
             &raw mut event as *mut c_void,
             &raw mut data as *mut c_void,

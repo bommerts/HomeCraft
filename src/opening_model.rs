@@ -172,9 +172,8 @@ unsafe fn grid_line(g: *mut GridLines, mut a: V, mut b: V) {
         return;
     }
     (*(*g).lines.offset({
-        let place = &raw mut (*g).n;
-        let old = *place;
-        *place += 1;
+        let old = (*g).n;
+        (*g).n += 1;
         old
     } as isize)) = LiteLine { a: a, b: b };
 }
@@ -194,7 +193,7 @@ pub unsafe extern "C" fn opening_grid(
     {
         return 0;
     }
-    let mut bounds0: Bounds = zeroed::<Bounds>();
+    let mut bounds0: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < n {
@@ -339,7 +338,7 @@ pub unsafe extern "C" fn opening_grid(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct OpeningBuild {
     pub scene: *mut Scene,
     pub opening: *mut Json,
@@ -370,7 +369,7 @@ struct Elevation {
     pub y: V3,
     pub z: V3,
 }
-unsafe fn elevation(origin: V, axis: V, exterior: i32, sill: f64) -> Elevation {
+fn elevation(origin: V, axis: V, exterior: i32, sill: f64) -> Elevation {
     let u: V = unit(axis);
     let n: V = mul(perp(u), exterior as f64);
     return Elevation {
@@ -397,19 +396,19 @@ unsafe fn elevation(origin: V, axis: V, exterior: i32, sill: f64) -> Elevation {
     };
 }
 
-unsafe fn location(e: Elevation, x: f64, y: f64, z: f64) -> V3 {
+fn location(e: Elevation, x: f64, y: f64, z: f64) -> V3 {
     return plus(
         plus(e.at, times(e.x, x)),
         plus(times(e.y, y), times(e.z, z)),
     );
 }
 
-unsafe fn shift_plane(mut e: Elevation, x: f64, y: f64, z: f64) -> Elevation {
+fn shift_plane(mut e: Elevation, x: f64, y: f64, z: f64) -> Elevation {
     e.at = location(e, x, y, z);
     return e;
 }
 
-unsafe fn tilt_plane(mut e: Elevation, pivot: f64, z: f64, angle: f64) -> Elevation {
+fn tilt_plane(mut e: Elevation, pivot: f64, z: f64, angle: f64) -> Elevation {
     let at: V3 = location(e, 0.0f64, pivot, z);
     let up: V3 = e.y;
     let out: V3 = e.z;
@@ -546,33 +545,29 @@ unsafe fn profile_solid(
         z0 = z1;
         z1 = temp;
     }
-    let mut back: [V3; 64] = [zeroed::<V3>(); 64];
-    let mut front: [V3; 64] = [zeroed::<V3>(); 64];
+    let mut back: [V3; 64] = [V3::default(); 64];
+    let mut front: [V3; 64] = [V3::default(); 64];
     {
         let mut i: i32 = 0;
         while i < n {
             {
-                (*(&raw mut back as *mut V3).offset(i as isize)) =
+                back[i as usize] =
                     location(e, (*q.offset(i as isize)).x, (*q.offset(i as isize)).y, z0);
-                (*(&raw mut front as *mut V3).offset(i as isize)) =
+                front[i as usize] =
                     location(e, (*q.offset(i as isize)).x, (*q.offset(i as isize)).y, z1);
                 if i >= 2 {
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                        (*s).triangle,
-                    )(
+                    (*s).triangle.emit(
                         (*s).user,
-                        *(&raw mut front as *mut V3).offset(0isize),
-                        *(&raw mut front as *mut V3).offset((i - 1) as isize),
-                        *(&raw mut front as *mut V3).offset(i as isize),
+                        front[0],
+                        front[(i - 1) as usize],
+                        front[i as usize],
                         mat,
                     );
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                        (*s).triangle,
-                    )(
+                    (*s).triangle.emit(
                         (*s).user,
-                        *(&raw mut back as *mut V3).offset(0isize),
-                        *(&raw mut back as *mut V3).offset(i as isize),
-                        *(&raw mut back as *mut V3).offset((i - 1) as isize),
+                        back[0],
+                        back[i as usize],
+                        back[(i - 1) as usize],
                         mat,
                     );
                 }
@@ -587,10 +582,10 @@ unsafe fn profile_solid(
                 let j: i32 = (i + 1) % n;
                 model_quad(
                     s,
-                    *(&raw mut back as *mut V3).offset(i as isize),
-                    *(&raw mut back as *mut V3).offset(j as isize),
-                    *(&raw mut front as *mut V3).offset(j as isize),
-                    *(&raw mut front as *mut V3).offset(i as isize),
+                    back[i as usize],
+                    back[j as usize],
+                    front[j as usize],
+                    front[i as usize],
                     mat,
                 );
             }
@@ -673,7 +668,7 @@ unsafe fn inner_profile(outer: *mut V, n: i32, inset: f64, inner: *mut V) -> boo
     if offset_ring(outer, n, inset, inner) {
         return true;
     }
-    let mut box_: Bounds = zeroed::<Bounds>();
+    let mut box_: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < n {
@@ -726,7 +721,7 @@ unsafe fn glass_pane(
         thickness * 0.5f64,
         (*b).glass,
     );
-    let mut lines: [LiteLine; 192] = [zeroed::<LiteLine>(); 192];
+    let mut lines: [LiteLine; 192] = [LiteLine::default(); 192];
     let count0: i32 = opening_grid((*b).r, pane, n, sash, &raw mut lines as *mut LiteLine);
     let width: f64 = clamp(
         num((*b).r, c"muntinWidth".as_ptr().cast_mut()),
@@ -739,8 +734,8 @@ unsafe fn glass_pane(
             profile_bar(
                 b,
                 e,
-                (*(&raw mut lines as *mut LiteLine).offset(i as isize)).a,
-                (*(&raw mut lines as *mut LiteLine).offset(i as isize)).b,
+                lines[i as usize].a,
+                lines[i as usize].b,
                 width,
                 (-thickness) * 0.5f64 - 0.17f64,
                 thickness * 0.5f64 + 0.17f64,
@@ -761,8 +756,8 @@ unsafe fn glazed_panel(
     thickness: f64,
     mat: u32,
 ) {
-    let mut pane: [V; 64] = [zeroed::<V>(); 64];
-    let mut step: [V; 64] = [zeroed::<V>(); 64];
+    let mut pane: [V; 64] = [V::default(); 64];
+    let mut step: [V; 64] = [V::default(); 64];
     if (rail < 0.01f64 || !inner_profile(outline, n, rail, &raw mut pane as *mut V)) {
         glass_pane(b, e, outline, n, sash, 0.25f64);
         return;
@@ -895,24 +890,16 @@ unsafe fn corner_piece(
                 let v0: V3 = location(e, t.x, t.y, z);
                 if fabs(area0) > 1e-06f64 {
                     if area0 * (k as f64) * ((*b).exterior as f64) > 0.0f64 {
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                            (*s).triangle,
-                        )((*s).user, x, y, u, mat);
+                        (*s).triangle.emit((*s).user, x, y, u, mat);
                     } else {
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                            (*s).triangle,
-                        )((*s).user, u, y, x, mat);
+                        (*s).triangle.emit((*s).user, u, y, x, mat);
                     }
                 }
                 if fabs(area1) > 1e-06f64 {
                     if area1 * (k as f64) * ((*b).exterior as f64) > 0.0f64 {
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                            (*s).triangle,
-                        )((*s).user, x, u, v0, mat);
+                        (*s).triangle.emit((*s).user, x, u, v0, mat);
                     } else {
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                            (*s).triangle,
-                        )((*s).user, v0, u, x, mat);
+                        (*s).triangle.emit((*s).user, v0, u, x, mat);
                     }
                 }
             }
@@ -990,8 +977,8 @@ unsafe fn casing_band(
     end: f64,
     bottom: bool,
 ) {
-    let mut outer: [V; 64] = [zeroed::<V>(); 64];
-    let mut inner: [V; 64] = [zeroed::<V>(); 64];
+    let mut outer: [V; 64] = [V::default(); 64];
+    let mut inner: [V; 64] = [V::default(); 64];
     if (to - from < 0.001f64
         || !inner_profile(q, n, -to, &raw mut outer as *mut V)
         || !inner_profile(q, n, -from, &raw mut inner as *mut V))
@@ -1004,17 +991,17 @@ unsafe fn casing_band(
         c"shaped".as_ptr().cast_mut(),
     );
     if !shaped && !bottom {
-        (*(&raw mut outer as *mut V).offset(0isize)).y = {
+        outer[0].y = {
             let value = {
                 let value = {
                     let value = 0.0f64;
-                    (*(&raw mut inner as *mut V).offset(1isize)).y = value;
+                    inner[1].y = value;
                     value
                 };
-                (*(&raw mut inner as *mut V).offset(0isize)).y = value;
+                inner[0].y = value;
                 value
             };
-            (*(&raw mut outer as *mut V).offset(1isize)).y = value;
+            outer[1].y = value;
             value
         };
     }
@@ -1035,19 +1022,11 @@ unsafe fn casing_band(
                         {
                             let limit: f64 = (*b).width * 0.5f64 + 1.0f64;
                             if k != 0 {
-                                (*(&raw mut outer as *mut V).offset(i as isize)).x =
-                                    fmin((*(&raw mut outer as *mut V).offset(i as isize)).x, limit);
-                                (*(&raw mut inner as *mut V).offset(i as isize)).x =
-                                    fmin((*(&raw mut inner as *mut V).offset(i as isize)).x, limit);
+                                outer[i as usize].x = fmin(outer[i as usize].x, limit);
+                                inner[i as usize].x = fmin(inner[i as usize].x, limit);
                             } else {
-                                (*(&raw mut outer as *mut V).offset(i as isize)).x = fmax(
-                                    (*(&raw mut outer as *mut V).offset(i as isize)).x,
-                                    -limit,
-                                );
-                                (*(&raw mut inner as *mut V).offset(i as isize)).x = fmax(
-                                    (*(&raw mut inner as *mut V).offset(i as isize)).x,
-                                    -limit,
-                                );
+                                outer[i as usize].x = fmax(outer[i as usize].x, -limit);
+                                inner[i as usize].x = fmax(inner[i as usize].x, -limit);
                             }
                         }
                         i += 1;
@@ -1295,12 +1274,12 @@ unsafe fn surround_opening(
             && !shower
             && !(strcmp(f, c"garage".as_ptr().cast_mut()) == 0)
         {
-            let mut stop: [V; 64] = [zeroed::<V>(); 64];
+            let mut stop: [V; 64] = [V::default(); 64];
             if inner_profile(inner, n, 0.35f64, &raw mut stop as *mut V) {
                 if !(*b).window {
-                    (*(&raw mut stop as *mut V).offset(0isize)).y = {
+                    stop[0].y = {
                         let value = 0.0f64;
-                        (*(&raw mut stop as *mut V).offset(1isize)).y = value;
+                        stop[1].y = value;
                         value
                     };
                 }
@@ -1453,8 +1432,8 @@ unsafe fn raised_panel(
             {
                 let rim: f64 = core * (sign as f64);
                 let face: f64 = (half + 0.08f64) * (sign as f64);
-                let mut a: [V3; 4] = [zeroed::<V3>(); 4];
-                let mut c: [V3; 4] = [zeroed::<V3>(); 4];
+                let mut a: [V3; 4] = [V3::default(); 4];
+                let mut c: [V3; 4] = [V3::default(); 4];
                 {
                     let mut k: i32 = 0;
                     while k < 4 {
@@ -1463,8 +1442,8 @@ unsafe fn raised_panel(
                             let up: bool = k >= 2;
                             let x: f64 = if (east as i32) != 0 { right } else { left };
                             let y: f64 = if (up as i32) != 0 { top } else { floor };
-                            (*(&raw mut a as *mut V3).offset(k as isize)) = location(e, x, y, rim);
-                            (*(&raw mut c as *mut V3).offset(k as isize)) = location(
+                            a[k as usize] = location(e, x, y, rim);
+                            c[k as usize] = location(
                                 e,
                                 x + (if (east as i32) != 0 { (-bevel) } else { bevel }),
                                 y + (if (up as i32) != 0 { (-bevel) } else { bevel }),
@@ -1481,24 +1460,17 @@ unsafe fn raised_panel(
                             let next: i32 = (k + 1) % 4;
                             model_quad(
                                 (*b).scene,
-                                *(&raw mut a as *mut V3).offset(k as isize),
-                                *(&raw mut a as *mut V3).offset(next as isize),
-                                *(&raw mut c as *mut V3).offset(next as isize),
-                                *(&raw mut c as *mut V3).offset(k as isize),
+                                a[k as usize],
+                                a[next as usize],
+                                c[next as usize],
+                                c[k as usize],
                                 (*b).leaf,
                             );
                         }
                         k += 1;
                     }
                 }
-                model_quad(
-                    (*b).scene,
-                    *(&raw mut c as *mut V3).offset(0isize),
-                    *(&raw mut c as *mut V3).offset(1isize),
-                    *(&raw mut c as *mut V3).offset(2isize),
-                    *(&raw mut c as *mut V3).offset(3isize),
-                    (*b).leaf,
-                );
+                model_quad((*b).scene, c[0], c[1], c[2], c[3], (*b).leaf);
             }
             sign += 2;
         }
@@ -1588,7 +1560,7 @@ unsafe fn panel_design(b: *mut OpeningBuild, e: Elevation, w: f64, h: f64, t: f6
         || strcmp(design, c"flush-glass".as_ptr().cast_mut()) == 0
     {
         let mut q: [V; 4] = [
-            zeroed::<V>(),
+            V::default(),
             V { x: w, y: 0.0f64 },
             V { x: w, y: h },
             V { x: 0.0f64, y: h },
@@ -1656,18 +1628,17 @@ unsafe fn panel_design(b: *mut OpeningBuild, e: Elevation, w: f64, h: f64, t: f6
     let mut rail: [f64; 2] = [0.0; 2];
     let mut bands: i32 = 1;
     if (six as i32) != 0 && avail > 3.0f64 {
-        (*(&raw mut gaps as *mut f64).offset(0isize)) = bottom + avail * 0.36f64;
-        (*(&raw mut rail as *mut f64).offset(0isize)) = lock;
-        (*(&raw mut gaps as *mut f64).offset(1isize)) =
-            (*(&raw mut gaps as *mut f64).offset(0isize)) + lock + avail * 0.44f64;
-        (*(&raw mut rail as *mut f64).offset(1isize)) = 4.5f64;
+        gaps[0] = bottom + avail * 0.36f64;
+        rail[0] = lock;
+        gaps[1] = gaps[0] + lock + avail * 0.44f64;
+        rail[1] = 4.5f64;
         bands = 3;
     } else if (shaker as i32) != 0
         || (half as i32) != 0
         || (craft as i32) != 0
         || ((louver as i32) != 0 && h > 60.0f64)
     {
-        (*(&raw mut rail as *mut f64).offset(0isize)) = if (shaker as i32) != 0 {
+        rail[0] = if (shaker as i32) != 0 {
             lock
         } else {
             (if (half as i32) != 0 {
@@ -1676,7 +1647,7 @@ unsafe fn panel_design(b: *mut OpeningBuild, e: Elevation, w: f64, h: f64, t: f6
                 (if (craft as i32) != 0 { 5.0f64 } else { 4.5f64 })
             })
         };
-        (*(&raw mut gaps as *mut f64).offset(0isize)) = if (shaker as i32) != 0 {
+        gaps[0] = if (shaker as i32) != 0 {
             (h * 0.42f64 - lock * 0.5f64)
         } else {
             (if (half as i32) != 0 {
@@ -1689,15 +1660,8 @@ unsafe fn panel_design(b: *mut OpeningBuild, e: Elevation, w: f64, h: f64, t: f6
                 })
             })
         };
-        (*(&raw mut rail as *mut f64).offset(0isize)) = fmin(
-            *(&raw mut rail as *mut f64).offset(0isize),
-            top - bottom - 2.0f64,
-        );
-        (*(&raw mut gaps as *mut f64).offset(0isize)) = clamp(
-            *(&raw mut gaps as *mut f64).offset(0isize),
-            bottom + 1.0f64,
-            top - (*(&raw mut rail as *mut f64).offset(0isize)) - 1.0f64,
-        );
+        rail[0] = fmin(rail[0], top - bottom - 2.0f64);
+        gaps[0] = clamp(gaps[0], bottom + 1.0f64, top - rail[0] - 1.0f64);
         bands = 2;
     }
     elevation_box(b, e, 0.0f64, 0.0f64, left, h, -t, t, (*b).leaf);
@@ -1712,7 +1676,7 @@ unsafe fn panel_design(b: *mut OpeningBuild, e: Elevation, w: f64, h: f64, t: f6
                 let y1: f64 = if i + 1 == bands {
                     top
                 } else {
-                    (*(&raw mut gaps as *mut f64).offset(i as isize))
+                    gaps[i as usize]
                 };
                 if (full as i32) != 0 || (((half as i32) != 0 || (craft as i32) != 0) && i == 1) {
                     sash_panel(b, e, left, y0, right, y1, 0.6f64, 1.2f64 * t, 0, (*b).leaf);
@@ -1792,12 +1756,12 @@ unsafe fn panel_design(b: *mut OpeningBuild, e: Elevation, w: f64, h: f64, t: f6
                         left,
                         y1,
                         right,
-                        y1 + (*(&raw mut rail as *mut f64).offset(i as isize)),
+                        y1 + rail[i as usize],
                         -t,
                         t,
                         (*b).leaf,
                     );
-                    y0 = y1 + (*(&raw mut rail as *mut f64).offset(i as isize));
+                    y0 = y1 + rail[i as usize];
                 }
             }
             i += 1;
@@ -2098,7 +2062,7 @@ unsafe fn hardware(b: *mut OpeningBuild, e: Elevation, w: f64, h: f64, half: f64
 }
 
 unsafe fn transom(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32, top: f64) {
-    let mut pane: [V; 64] = [zeroed::<V>(); 64];
+    let mut pane: [V; 64] = [V::default(); 64];
     let count0: i32 = clip_polygon(
         inner,
         n,
@@ -2316,7 +2280,7 @@ unsafe fn doors(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32) {
         garage_panel(b, e);
         return;
     }
-    let mut leaves: [Leaf; 8] = [zeroed::<Leaf>(); 8];
+    let mut leaves: [Leaf; 8] = [Leaf::default(); 8];
     let count0: i32 = opening_panels(
         (*(*b).scene).plan,
         (*b).style,
@@ -2347,7 +2311,7 @@ unsafe fn doors(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32) {
         c"family".as_ptr().cast_mut(),
         c"bifold".as_ptr().cast_mut(),
     );
-    let mut head: f64 = (*(&raw mut leaves as *mut Leaf).offset(0isize)).high;
+    let mut head: f64 = leaves[0].high;
     let limit: f64 = if num(r, c"rise".as_ptr().cast_mut()) > 0.0f64 {
         num(r, c"spring".as_ptr().cast_mut())
     } else {
@@ -2504,7 +2468,7 @@ unsafe fn doors(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32) {
         let mut i: i32 = 0;
         'cycle4: while i < count0 {
             {
-                let d: Leaf = *(&raw mut leaves as *mut Leaf).offset(i as isize);
+                let d: Leaf = leaves[i as usize];
                 let axis: V = unit(sub(d.b, d.a));
                 let mut face: i32 = (*b).exterior;
                 if is(
@@ -2612,7 +2576,7 @@ unsafe fn window_panes(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32
         c"hopper".as_ptr().cast_mut(),
     );
     let arched: bool = num(r, c"rise".as_ptr().cast_mut()) > 0.0f64;
-    let mut leaves: [Leaf; 8] = [zeroed::<Leaf>(); 8];
+    let mut leaves: [Leaf; 8] = [Leaf::default(); 8];
     let cells: i32 = opening_panels(
         (*(*b).scene).plan,
         (*b).style,
@@ -2637,7 +2601,7 @@ unsafe fn window_panes(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32
         let mut i: i32 = 0;
         while i < cells {
             {
-                let l: Leaf = *(&raw mut leaves as *mut Leaf).offset(i as isize);
+                let l: Leaf = leaves[i as usize];
                 let span: f64 = dist(l.a, l.b);
                 let sash: i32 = if (hung as i32) != 0 {
                     (if (i % 2) != 0 { 1 } else { (-1i32) })
@@ -2779,7 +2743,7 @@ unsafe fn window_panes(b: *mut OpeningBuild, e: Elevation, inner: *mut V, n: i32
     }
 }
 
-unsafe fn turn_pane(mut e: Elevation, pivot: f64, angle: f64) -> Elevation {
+fn turn_pane(mut e: Elevation, pivot: f64, angle: f64) -> Elevation {
     let at: V3 = location(e, pivot, 0.0f64, 0.0f64);
     let u: V3 = e.x;
     let out: V3 = e.z;
@@ -2820,7 +2784,7 @@ unsafe fn projecting_section(
         V { x: c, y: h },
         V { x: a, y: h },
     ];
-    let mut inner: [V; 64] = [zeroed::<V>(); 64];
+    let mut inner: [V; 64] = [V::default(); 64];
     if !inner_profile(
         &raw mut outline as *mut V,
         4,
@@ -2851,10 +2815,10 @@ unsafe fn projecting_section(
     let style: *mut i8 = bay_style(r, index, count0);
     let hung: bool = strcmp(style, c"double-hung".as_ptr().cast_mut()) == 0
         || strcmp(style, c"window-single-hung".as_ptr().cast_mut()) == 0;
-    let left: f64 = (*(&raw mut inner as *mut V).offset(0isize)).x;
-    let low: f64 = (*(&raw mut inner as *mut V).offset(0isize)).y;
-    let end: f64 = (*(&raw mut inner as *mut V).offset(2isize)).x;
-    let high: f64 = (*(&raw mut inner as *mut V).offset(2isize)).y;
+    let left: f64 = inner[0].x;
+    let low: f64 = inner[0].y;
+    let end: f64 = inner[2].x;
+    let high: f64 = inner[2].y;
     let sw: f64 = clamp(num(r, c"sashWidth".as_ptr().cast_mut()), 0.5f64, 6.0f64);
     if hung {
         let mid: f64 = low
@@ -2967,23 +2931,21 @@ unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, points: *mut V, 
         y: e.z,
         z: e.y,
     };
-    let mut footprint0: [V; 16] = [zeroed::<V>(); 16];
-    let mut roof: [V; 16] = [zeroed::<V>(); 16];
+    let mut footprint0: [V; 16] = [V::default(); 16];
+    let mut roof: [V; 16] = [V::default(); 16];
     {
         let mut i: i32 = 0;
         while i <= n {
             {
                 max0 = fmax(max0, (*points.offset(i as isize)).y);
-                (*(&raw mut footprint0 as *mut V).offset(i as isize)) = v(
+                footprint0[i as usize] = v(
                     (*points.offset(i as isize)).x,
                     (*points.offset(i as isize)).y + depth,
                 );
                 if i == 0 {
-                    (*(&raw mut roof as *mut V).offset(i as isize)) =
-                        v((*points.offset(i as isize)).x - 3.0f64, depth);
+                    roof[i as usize] = v((*points.offset(i as isize)).x - 3.0f64, depth);
                 } else if i == n {
-                    (*(&raw mut roof as *mut V).offset(i as isize)) =
-                        v((*points.offset(i as isize)).x + 3.0f64, depth);
+                    roof[i as usize] = v((*points.offset(i as isize)).x + 3.0f64, depth);
                 } else {
                     let n0: V = perp(unit(sub(
                         *points.offset(i as isize),
@@ -2994,8 +2956,8 @@ unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, points: *mut V, 
                         *points.offset(i as isize),
                     )));
                     let u: V = unit(add(n0, n1));
-                    (*(&raw mut roof as *mut V).offset(i as isize)) = add(
-                        *(&raw mut footprint0 as *mut V).offset(i as isize),
+                    roof[i as usize] = add(
+                        footprint0[i as usize],
                         mul(u, 3.25f64 / fmax(0.4f64, dot(u, n0))),
                     );
                 }
@@ -3003,8 +2965,8 @@ unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, points: *mut V, 
             i += 1;
         }
     }
-    (*(&raw mut footprint0 as *mut V).offset((n + 1) as isize)) = v((*b).width * 0.5f64, -depth);
-    (*(&raw mut footprint0 as *mut V).offset((n + 2) as isize)) = v((-(*b).width) * 0.5f64, -depth);
+    footprint0[(n + 1) as usize] = v((*b).width * 0.5f64, -depth);
+    footprint0[(n + 2) as usize] = v((-(*b).width) * 0.5f64, -depth);
     profile_solid(
         (*b).scene,
         horizontal,
@@ -3029,11 +2991,8 @@ unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, points: *mut V, 
         let mut i: i32 = 0;
         'cycle2: while i < n {
             {
-                let at0: V = *(&raw mut footprint0 as *mut V).offset(i as isize);
-                let span: V = sub(
-                    *(&raw mut footprint0 as *mut V).offset((i + 1) as isize),
-                    at0,
-                );
+                let at0: V = footprint0[i as usize];
+                let span: V = sub(footprint0[(i + 1) as usize], at0);
                 if length(span) < 0.1f64 {
                     {
                         i += 1;
@@ -3096,18 +3055,14 @@ unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, points: *mut V, 
         let d: V3 = location(e, right, h - 2.0f64, depth + max0);
         let f: V3 = location(e, left, h - 2.0f64, depth + max0);
         model_quad(&raw mut glass, a, c, d, f, (*b).glass);
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-            glass.triangle,
-        )(
+        glass.triangle.emit(
             glass.user,
             a,
             f,
             location(e, left, h - 2.0f64, depth),
             (*b).glass,
         );
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-            glass.triangle,
-        )(
+        glass.triangle.emit(
             glass.user,
             c,
             location(e, right, h - 2.0f64, depth),
@@ -3161,38 +3116,19 @@ unsafe fn projecting_window(b: *mut OpeningBuild, e: Elevation, points: *mut V, 
             let mut i: i32 = 0;
             while i < n {
                 {
-                    let a: V3 = location(
-                        e,
-                        (*(&raw mut roof as *mut V).offset(i as isize)).x,
-                        at0,
-                        (*(&raw mut roof as *mut V).offset(i as isize)).y,
-                    );
-                    let c: V3 = location(
-                        e,
-                        (*(&raw mut roof as *mut V).offset((i + 1) as isize)).x,
-                        at0,
-                        (*(&raw mut roof as *mut V).offset((i + 1) as isize)).y,
-                    );
-                    let t0: V3 = location(
-                        e,
-                        (*(&raw mut roof as *mut V).offset(i as isize)).x,
-                        top,
-                        depth,
-                    );
-                    let t1: V3 = location(
-                        e,
-                        (*(&raw mut roof as *mut V).offset((i + 1) as isize)).x,
-                        top,
-                        depth,
-                    );
+                    let a: V3 = location(e, roof[i as usize].x, at0, roof[i as usize].y);
+                    let c: V3 =
+                        location(e, roof[(i + 1) as usize].x, at0, roof[(i + 1) as usize].y);
+                    let t0: V3 = location(e, roof[i as usize].x, top, depth);
+                    let t1: V3 = location(e, roof[(i + 1) as usize].x, top, depth);
                     if i == 0 {
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                            (*(*b).scene).triangle,
-                        )((*(*b).scene).user, a, c, t1, mat);
+                        (*(*b).scene)
+                            .triangle
+                            .emit((*(*b).scene).user, a, c, t1, mat);
                     } else if i + 1 == n {
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                            (*(*b).scene).triangle,
-                        )((*(*b).scene).user, a, c, t0, mat);
+                        (*(*b).scene)
+                            .triangle
+                            .emit((*(*b).scene).user, a, c, t0, mat);
                     } else {
                         model_quad((*b).scene, a, c, t1, t0, mat);
                     }
@@ -3488,10 +3424,10 @@ unsafe fn coverings(b: *mut OpeningBuild, e: Elevation) {
                                     },
                                 ];
                                 if (i % 2) != 0 {
-                                    (*(&raw mut slat as *mut V).offset(0isize)).y += 0.68f64;
-                                    (*(&raw mut slat as *mut V).offset(1isize)).y -= 0.68f64;
-                                    (*(&raw mut slat as *mut V).offset(2isize)).y -= 0.68f64;
-                                    (*(&raw mut slat as *mut V).offset(3isize)).y += 0.68f64;
+                                    slat[0].y += 0.68f64;
+                                    slat[1].y -= 0.68f64;
+                                    slat[2].y -= 0.68f64;
+                                    slat[3].y += 0.68f64;
                                 }
                                 let horizontal: Elevation = Elevation {
                                     at: e.at,
@@ -3620,7 +3556,7 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
             c"kind".as_ptr().cast_mut(),
             c"window".as_ptr().cast_mut(),
         ),
-        ..zeroed()
+        ..Default::default()
     };
     b.exterior = opening_side(
         (*s).lib,
@@ -3638,9 +3574,9 @@ pub unsafe extern "C" fn opening_model(s: *mut Scene, o: *mut Json, w: *mut Json
         b.exterior,
         sill,
     );
-    let mut outline: [V; 64] = [zeroed::<V>(); 64];
-    let mut inner: [V; 64] = [zeroed::<V>(); 64];
-    let mut profile: [V; 13] = [zeroed::<V>(); 13];
+    let mut outline: [V; 64] = [V::default(); 64];
+    let mut inner: [V; 64] = [V::default(); 64];
+    let mut profile: [V; 13] = [V::default(); 13];
     let n: i32 = opening_outline(
         text(def, c"shape".as_ptr().cast_mut()),
         text(r, c"arch".as_ptr().cast_mut()),

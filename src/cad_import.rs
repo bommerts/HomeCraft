@@ -1,22 +1,20 @@
 use crate::*;
-static mut palette: [u32; 256] = unsafe { [0; 256] };
+static mut palette: [u32; 256] = [0; 256];
 unsafe fn init_palette() {
-    static mut primary: [u32; 10] = unsafe {
-        [
-            0u32,
-            16711680u32,
-            16776960u32,
-            65280u32,
-            65535u32,
-            255u32,
-            16711935u32,
-            16777215u32,
-            8421504u32,
-            12632256u32,
-        ]
-    };
-    static mut levels: [i32; 5] = unsafe { [255, 204, 153, 127, 76] };
-    static mut grey: [i32; 6] = unsafe { [51, 91, 132, 173, 214, 255] };
+    static mut primary: [u32; 10] = [
+        0u32,
+        16711680u32,
+        16776960u32,
+        65280u32,
+        65535u32,
+        255u32,
+        16711935u32,
+        16777215u32,
+        8421504u32,
+        12632256u32,
+    ];
+    static LEVELS: [i32; 5] = [255, 204, 153, 127, 76];
+    static mut grey: [i32; 6] = [51, 91, 132, 173, 214, 255];
     memcpy(
         (&raw mut palette as *mut u32) as *mut c_void,
         (&raw mut primary as *mut u32) as *mut c_void,
@@ -27,7 +25,7 @@ unsafe fn init_palette() {
         while i < 250 {
             {
                 let hue: i32 = (i - 10) / 10;
-                let value: i32 = *(&raw mut levels as *mut i32).offset(((i % 10) / 2) as isize);
+                let value: i32 = LEVELS[((i % 10) / 2) as usize];
                 let ramp: i32 = if (hue % 8) <= 4 {
                     (hue % 8)
                 } else {
@@ -41,11 +39,9 @@ unsafe fn init_palette() {
                 let lo: i32 = if (i % 2) != 0 { (value / 2) } else { 0 };
                 let mut parts: [i32; 6] = [value, mid, lo, lo, mid, value];
                 let j: i32 = hue / 4;
-                (*(&raw mut palette as *mut u32).offset(i as isize)) =
-                    (((((*(&raw mut parts as *mut i32).offset(j as isize)) << 16)
-                        | ((*(&raw mut parts as *mut i32).offset(((j + 4) % 6) as isize)) << 8))
-                        | (*(&raw mut parts as *mut i32).offset(((j + 2) % 6) as isize)))
-                        as u32);
+                palette[i as usize] = ((((parts[j as usize] << 16)
+                    | (parts[((j + 4) % 6) as usize] << 8))
+                    | parts[((j + 2) % 6) as usize]) as u32);
             }
             i += 1;
         }
@@ -53,8 +49,7 @@ unsafe fn init_palette() {
     {
         let mut i: i32 = 0;
         while i < 6 {
-            (*(&raw mut palette as *mut u32).offset((250 + i) as isize)) =
-                (*(&raw mut grey as *mut i32).offset(i as isize) as u32) * 65793u32;
+            palette[(250 + i) as usize] = (grey[i as usize] as u32) * 65793u32;
             i += 1;
         }
     }
@@ -62,13 +57,13 @@ unsafe fn init_palette() {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_aci(index: i32) -> u32 {
-    if (*(&raw mut palette as *mut u32).offset(1isize)) == 0 {
+    if palette[1] == 0 {
         init_palette();
     }
     if index <= (-256i32) || index >= 256 || index == 0 || index == 7 || index == (-7i32) {
         return 2039583u32;
     }
-    return *(&raw mut palette as *mut u32).offset(abs(index) as isize);
+    return palette[abs(index) as usize];
 }
 
 unsafe fn spread(c: u32, lo: *mut i32, hi: *mut i32) -> i32 {
@@ -82,7 +77,7 @@ unsafe fn spread(c: u32, lo: *mut i32, hi: *mut i32) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_nearest(c: u32, fill: bool) -> i32 {
-    if (*(&raw mut palette as *mut u32).offset(1isize)) == 0 {
+    if palette[1] == 0 {
         init_palette();
     }
     let mut lo: i32 = 0;
@@ -106,7 +101,7 @@ pub unsafe extern "C" fn cad_nearest(c: u32, fill: bool) -> i32 {
                         continue 'cycle1;
                     }
                 }
-                let x: u32 = *(&raw mut palette as *mut u32).offset(i as isize);
+                let x: u32 = palette[i as usize];
                 let r: i32 = ((c >> 16) & 255u32) as i32;
                 let rx: i32 = ((x >> 16) & 255u32) as i32;
                 let rm: f64 = ((rx + r) as f64) * 0.5f64;
@@ -127,7 +122,7 @@ pub unsafe extern "C" fn cad_nearest(c: u32, fill: bool) -> i32 {
     return best;
 }
 
-unsafe fn intensity(mut c: f64) -> f64 {
+fn intensity(mut c: f64) -> f64 {
     c /= 255.0f64;
     return if c <= 0.03928f64 {
         (c / 12.92f64)
@@ -184,15 +179,15 @@ pub unsafe extern "C" fn cad_source_data(p: *mut Json, o: *mut Json) -> *mut Jso
     );
 }
 
-unsafe fn imported_point(imp: *mut Json, mut local: V) -> V {
-    if flag(imp, c"mirrorY".as_ptr().cast_mut()) {
+fn imported_point(imp: PlanRef<'_>, mut local: V) -> V {
+    if imp.flag(c"mirrorY") {
         local.y = -local.y;
     }
     return add(
-        xy(imp),
+        imp.xy(),
         rotate(
-            mul(local, number(imp, c"scale".as_ptr().cast_mut(), 1.0f64)),
-            num(imp, c"rotation".as_ptr().cast_mut()),
+            mul(local, imp.number(c"scale", 1.0f64)),
+            imp.num(c"rotation"),
         ),
     );
 }
@@ -208,21 +203,21 @@ pub unsafe extern "C" fn import_outline(p: *mut Json, o: *mut Json, q: *mut V) -
         num(d, c"h".as_ptr().cast_mut()),
     );
     (*q.offset(0isize)) = xy(o);
-    (*q.offset(1isize)) = imported_point(o, v(size.x, 0.0f64));
-    (*q.offset(2isize)) = imported_point(o, size);
-    (*q.offset(3isize)) = imported_point(o, v(0.0f64, size.y));
+    (*q.offset(1isize)) = imported_point(PlanRef::from_raw(o), v(size.x, 0.0f64));
+    (*q.offset(2isize)) = imported_point(PlanRef::from_raw(o), size);
+    (*q.offset(3isize)) = imported_point(PlanRef::from_raw(o), v(0.0f64, size.y));
     return true;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn imported_bounds(p: *mut Json, o: *mut Json) -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut b: Bounds = Bounds::default();
+    let mut q: [V; 4] = [V::default(); 4];
     if import_outline(p, o, &raw mut q as *mut V) {
         {
             let mut i: i32 = 0;
             while i < 4 {
-                include(&raw mut b, *(&raw mut q as *mut V).offset(i as isize));
+                include(&raw mut b, q[i as usize]);
                 i += 1;
             }
         }
@@ -238,18 +233,12 @@ pub unsafe extern "C" fn resize_import(
     dest: V,
     shift: bool,
 ) -> bool {
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut q: [V; 4] = [V::default(); 4];
     if !import_outline(plan(), o, &raw mut q as *mut V) {
         return false;
     }
     if grip == GRIP_ROTATE {
-        let center: V = mul(
-            add(
-                *(&raw mut q as *mut V).offset(0isize),
-                *(&raw mut q as *mut V).offset(2isize),
-            ),
-            0.5f64,
-        );
+        let center: V = mul(add(q[0], q[2]), 0.5f64);
         let a: V = sub(start, center);
         let b: V = sub(dest, center);
         if length(a) < 1e-08f64 || length(b) < 1e-08f64 {
@@ -262,16 +251,7 @@ pub unsafe extern "C" fn resize_import(
                 * 3.141592653589793f64)
                 / 12.0f64;
         }
-        setxy(
-            o,
-            add(
-                center,
-                rotate(
-                    sub(*(&raw mut q as *mut V).offset(0isize), center),
-                    angle - initial,
-                ),
-            ),
-        );
+        setxy(o, add(center, rotate(sub(q[0], center), angle - initial)));
         setnum(
             o,
             c"rotation".as_ptr().cast_mut(),
@@ -280,15 +260,11 @@ pub unsafe extern "C" fn resize_import(
         return true;
     }
     if grip == GRIP_EDGE {
-        let axis: V = sub(
-            *(&raw mut q as *mut V).offset(2isize),
-            *(&raw mut q as *mut V).offset(0isize),
-        );
+        let axis: V = sub(q[2], q[0]);
         if dot(axis, axis) < 1e-10f64 {
             return false;
         }
-        let ratio: f64 =
-            dot(sub(dest, *(&raw mut q as *mut V).offset(0isize)), axis) / dot(axis, axis);
+        let ratio: f64 = dot(sub(dest, q[0]), axis) / dot(axis, axis);
         setnum(
             o,
             c"scale".as_ptr().cast_mut(),
@@ -431,17 +407,12 @@ pub unsafe extern "C" fn normalize_imports(p: *mut Json, loading: bool) {
                     let mut k: i32 = 0;
                     while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
                         {
-                            let field: *mut Json =
-                                get(o, *(&raw mut keys as *mut *mut i8).offset(k as isize));
+                            let field: *mut Json = get(o, keys[k as usize]);
                             if field.is_null()
                                 || (*field).kind != NUMBER
                                 || fabs((*field).number) > 10000000000.0f64
                             {
-                                setnum(
-                                    o,
-                                    *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                                    0.0f64,
-                                );
+                                setnum(o, keys[k as usize], 0.0f64);
                             }
                         }
                         k += 1;
@@ -737,7 +708,7 @@ pub unsafe extern "C" fn visit_import(
                         || (flag(s, c"fill".as_ptr().cast_mut()) as i32) != 0,
                     closed: num(s, c"closed".as_ptr().cast_mut()) == 1.0f64
                         || (flag(s, c"closed".as_ptr().cast_mut()) as i32) != 0,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if is(s, c"t".as_ptr().cast_mut(), c"pl".as_ptr().cast_mut()) {
                     let a: *mut Json = get(s, c"p".as_ptr().cast_mut());
@@ -772,7 +743,7 @@ pub unsafe extern "C" fn visit_import(
                         e.spacing = fmax(0.01f64, scale * numeric(h, 1));
                     }
                 } else {
-                    e.anchor = imported_point(imp, xy(s));
+                    e.anchor = imported_point(PlanRef::from_raw(imp), xy(s));
                     if is(s, c"t".as_ptr().cast_mut(), c"pt".as_ptr().cast_mut()) {
                         e.kind = IMPORT_POINT;
                         e.radius = 1.25f64 * fmin(scale, 1.0f64) + 0.25f64;
@@ -851,7 +822,7 @@ pub unsafe extern "C" fn visit_import(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ImportLayers {
     pub layout: DialogLayout,
     pub layers: *mut Json,
@@ -1032,20 +1003,16 @@ pub unsafe extern "C" fn map_cad_layers(o: *mut Json, layers: *mut Json, key: *m
     drop(targets);
 }
 
-static mut convert_titles: [*mut u16; 3] = unsafe {
-    [
-        wide_ptr!("CAD objects"),
-        wide_ptr!("Terrain perimeter"),
-        wide_ptr!("Elevation data"),
-    ]
-};
-static mut convert_keys: [*mut i8; 3] = unsafe {
-    [
-        c"".as_ptr().cast_mut(),
-        c"perimeter".as_ptr().cast_mut(),
-        c"elevation".as_ptr().cast_mut(),
-    ]
-};
+static mut convert_titles: [*mut u16; 3] = [
+    wide_ptr!("CAD objects"),
+    wide_ptr!("Terrain perimeter"),
+    wide_ptr!("Elevation data"),
+];
+const CONVERT_KEYS: [*mut i8; 3] = [
+    c"".as_ptr().cast_mut(),
+    c"perimeter".as_ptr().cast_mut(),
+    c"elevation".as_ptr().cast_mut(),
+];
 unsafe fn conversion(opts: *mut Json, name: *mut i8) -> i32 {
     let m: *mut Json = get(opts, c"convert".as_ptr().cast_mut());
     return if (is(m, name, c"perimeter".as_ptr().cast_mut()) as i32) != 0 {
@@ -1060,7 +1027,7 @@ unsafe fn conversion(opts: *mut Json, name: *mut i8) -> i32 {
 }
 
 unsafe fn layer_columns(h: *mut c_void, state: *mut ImportLayers) {
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     let l: *mut c_void = GetDlgItem(h, 13);
     GetClientRect(l, &raw mut r);
     let width: i32 = fmax(320.0f64, (r.right - 4) as f64) as i32;
@@ -1203,16 +1170,15 @@ unsafe fn layer_cells(h: *mut c_void, s: *mut ImportLayers) {
                     },
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 3;
                     _macro_lvi.pszText = &raw mut value as *mut u16;
                     SendMessageW(l, (4096 + 116) as u32, i as u64, &raw mut _macro_lvi as i64);
                 }
                 if (*s).mode == CAD_MAP_NEW {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 4;
-                    _macro_lvi.pszText = *(&raw mut convert_titles as *mut *mut u16)
-                        .offset(conversion((*s).draft, name) as isize);
+                    _macro_lvi.pszText = convert_titles[conversion((*s).draft, name) as usize];
                     SendMessageW(l, (4096 + 116) as u32, i as u64, &raw mut _macro_lvi as i64);
                 }
             }
@@ -1252,8 +1218,8 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
                     mask: ((4 | 2) | 1) as u32,
                     fmt: if i == 1 { 1 } else { 0 },
                     cx: 75,
-                    pszText: *(&raw mut titles as *mut *mut u16).offset(i as isize),
-                    ..zeroed()
+                    pszText: titles[i as usize],
+                    ..Default::default()
                 };
                 (SendMessageW(list, (4096 + 97) as u32, i as u64, &raw mut col as i64) as i32);
             }
@@ -1324,11 +1290,11 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
                     mask: 1u32,
                     iItem: i,
                     pszText: &raw mut value as *mut u16,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut row as i64) as i32);
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = 61440u32;
                     _macro_lvi.state = (((if !cad_layer_hidden((*s).draft, name) {
                         2
@@ -1357,7 +1323,7 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
                     },
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 1;
                     _macro_lvi.pszText = &raw mut value as *mut u16;
                     SendMessageW(
@@ -1373,7 +1339,7 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
                     text(source, c"color".as_ptr().cast_mut()),
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 2;
                     _macro_lvi.pszText = &raw mut value as *mut u16;
                     SendMessageW(
@@ -1414,13 +1380,13 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
                 GetDlgItem(h, 20),
                 323u32,
                 0u64,
-                *(&raw mut convert_titles as *mut *mut u16).offset(i as isize) as i64,
+                convert_titles[i as usize] as i64,
             ) as u32) as i32);
             i += 1;
         }
     }
     {
-        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
         _macro_lvi.stateMask = (2 | 1) as u32;
         _macro_lvi.state = (2 | 1) as u32;
         SendMessageW(list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
@@ -1446,70 +1412,68 @@ unsafe extern "C" fn layer_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        static mut anchors: [DialogAnchor; 15] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 11,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 21,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 22,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 15] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 11,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 21,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 22,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         init_dialog_layout(
             h,
             &raw mut (*s).layout,
@@ -1576,7 +1540,7 @@ unsafe extern "C" fn layer_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             let mut i: i32 = 0;
             while i < count((*s).layers) {
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = 61440u32;
                     _macro_lvi.state = (((if cmd == 11 { 2 } else { 1 }) << 12) as u32);
                     SendMessageW(
@@ -1625,10 +1589,10 @@ unsafe extern "C" fn layer_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                                 setstr(
                                     ensure((*s).draft, c"convert".as_ptr().cast_mut(), OBJECT),
                                     name,
-                                    *(&raw mut convert_keys as *mut *mut i8).offset(cv as isize),
+                                    CONVERT_KEYS[cv as usize],
                                 );
                                 {
-                                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                                     _macro_lvi.stateMask = 61440u32;
                                     _macro_lvi.state = (((if true { 2 } else { 1 }) << 12) as u32);
                                     SendMessageW(
@@ -1683,7 +1647,7 @@ pub unsafe extern "C" fn edit_import_layers(
         draft: draft,
         targets: plan_targets(),
         mode: mode,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = native_dialog(
         app.instance,
@@ -1708,19 +1672,11 @@ pub unsafe extern "C" fn edit_import_layers(
                 })
             {
                 {
-                    let v0: *mut Json =
-                        get(draft, *(&raw mut fields as *mut *mut i8).offset(i as isize));
+                    let v0: *mut Json = get(draft, fields[i as usize]);
                     if count(v0) != 0 {
-                        put(
-                            options,
-                            *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                            copy(v0),
-                        );
+                        put(options, fields[i as usize], copy(v0));
                     } else {
-                        unset(
-                            options,
-                            *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                        );
+                        unset(options, fields[i as usize]);
                     }
                 }
                 i += 1;
@@ -1802,7 +1758,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawing"),
@@ -1823,7 +1779,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -100000000.0f64,
             max: 100000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawing"),
@@ -1833,7 +1789,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -100000000.0f64,
             max: 100000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawing"),
@@ -1843,7 +1799,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -36000i32 as f64,
             max: 36000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawing"),
@@ -1853,14 +1809,14 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             initial: 1.0f64,
             min: 0.0001f64,
             max: 10000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawing"),
             path: c"mono".as_ptr().cast_mut(),
             label: wide_ptr!("Monochrome"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawing"),
@@ -1871,14 +1827,14 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Layer Mapping...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawing"),
             path: c"_walls".as_ptr().cast_mut(),
             label: wide_ptr!("Convert to walls after OK"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1889,7 +1845,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut source as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1900,7 +1856,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut size as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Source"),
@@ -1911,7 +1867,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut details as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1920,7 +1876,7 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
         owner: app.main,
-        ..zeroed()
+        ..Default::default()
     };
     ui.on_edit = drawing_options as *mut c_void;
     ui.context = draft as *mut c_void;
@@ -1937,15 +1893,9 @@ pub unsafe extern "C" fn import_specification(o: *mut Json) -> bool {
         let angle: f64 =
             num(draft, c"rotation".as_ptr().cast_mut()) - num(o, c"rotation".as_ptr().cast_mut());
         if fabs(angle) > 1e-10f64 {
-            let mut q: [V; 4] = [zeroed::<V>(); 4];
+            let mut q: [V; 4] = [V::default(); 4];
             if import_outline(plan(), o, &raw mut q as *mut V) {
-                let arm: V = mul(
-                    sub(
-                        *(&raw mut q as *mut V).offset(2isize),
-                        *(&raw mut q as *mut V).offset(0isize),
-                    ),
-                    0.5f64,
-                );
+                let arm: V = mul(sub(q[2], q[0]), 0.5f64);
                 setxy(draft, add(xy(draft), sub(arm, rotate(arm, angle))));
             }
         }

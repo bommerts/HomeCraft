@@ -46,7 +46,7 @@ pub unsafe extern "C" fn list_row(rows: *mut Json, label0: *mut i8, hint: *mut i
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Chooser {
     pub rows: *mut Json,
     pub selected: i32,
@@ -177,30 +177,28 @@ unsafe extern "C" fn chooser_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         }
         SendDlgItemMessageW(h, 10, 197u32, 255u64, 0i64);
         SetWindowSubclass(GetDlgItem(h, 10), list_keys as *mut c_void, 1u64, 0u64);
-        static mut anchors: [DialogAnchor; 5] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 11,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 5] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 11,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         init_dialog_layout(
             h,
             &raw mut (*c).layout,
@@ -264,7 +262,7 @@ pub unsafe extern "C" fn choose_filtered(
         title: title,
         button: button,
         filter: filter,
-        ..zeroed()
+        ..Default::default()
     };
     let r: i64 = native_dialog(
         app.instance,
@@ -370,7 +368,7 @@ pub unsafe extern "C" fn read_field_number(
         s as *mut c_void,
         n as usize,
     );
-    (*(&raw mut buf as *mut i8).offset(n as isize)) = 0 as i8;
+    buf[n as usize] = 0 as i8;
     if field_literal(&raw mut buf as *mut i8, type_, u, out) {
         return true;
     }
@@ -378,14 +376,11 @@ pub unsafe extern "C" fn read_field_number(
         let mut i: i32 = n - 1;
         'cycle3: while i > 0 {
             {
-                let op: i8 = *(&raw mut buf as *mut i8).offset(i as isize);
+                let op: i8 = buf[i as usize];
                 if (op as i32) != 43
                     && (op as i32) != 45
                     && (op as i32) != 42
-                    && ((op as i32) != 47
-                        || isspace(
-                            (*(&raw mut buf as *mut i8).offset((i - 1) as isize) as u8) as i32,
-                        ) == 0)
+                    && ((op as i32) != 47 || isspace((buf[(i - 1) as usize] as u8) as i32) == 0)
                 {
                     {
                         i -= 1;
@@ -393,24 +388,17 @@ pub unsafe extern "C" fn read_field_number(
                     }
                 }
                 let mut last: i32 = i;
-                while last > 0
-                    && isspace(
-                        (*(&raw mut buf as *mut i8).offset((last - 1) as isize) as u8) as i32,
-                    ) != 0
-                {
+                while last > 0 && isspace((buf[(last - 1) as usize] as u8) as i32) != 0 {
                     last -= 1;
                 }
-                if last == 0
-                    || ((op as i32) == 45
-                        && (*(&raw mut buf as *mut i8).offset((last - 1) as isize) as i32) == 39)
-                {
+                if last == 0 || ((op as i32) == 45 && (buf[(last - 1) as usize] as i32) == 39) {
                     {
                         i -= 1;
                         continue 'cycle3;
                     }
                 }
-                let tail: i8 = *(&raw mut buf as *mut i8).offset(last as isize);
-                (*(&raw mut buf as *mut i8).offset(last as isize)) = 0 as i8;
+                let tail: i8 = buf[last as usize];
+                buf[last as usize] = 0 as i8;
                 let mut a: f64 = 0.0f64;
                 let mut b: f64 = 0.0f64;
                 let right: *mut i8 = (&raw mut buf as *mut i8).offset(i as isize).offset(1isize);
@@ -427,7 +415,7 @@ pub unsafe extern "C" fn read_field_number(
                         && (parse_scalar(right, &raw mut b, true) as i32) != 0
                         && b != 0.0f64;
                 }
-                (*(&raw mut buf as *mut i8).offset(last as isize)) = tail;
+                buf[last as usize] = tail;
                 if ok {
                     (*out) = if (op as i32) == 43 {
                         (a + b)
@@ -447,9 +435,9 @@ pub unsafe extern "C" fn read_field_number(
     return false;
 }
 
-static mut dialog_units: i32 = unsafe { (-1i32) };
-static mut dialog_fraction: i32 = unsafe { 0 };
-static mut dialog_dms: bool = unsafe { false };
+static mut dialog_units: i32 = (-1i32);
+static mut dialog_fraction: i32 = 0;
+static mut dialog_dms: bool = false;
 unsafe fn field_units() -> i32 {
     return if dialog_units < 0 {
         units(plan())
@@ -484,7 +472,7 @@ unsafe fn number_style(h: *mut c_void) {
         setstr(
             draft,
             c"units".as_ptr().cast_mut(),
-            *(&raw mut unit_names as *mut *mut i8).offset(dialog_units as isize),
+            unit_names[dialog_units as usize],
         );
     }
     if dialog_fraction != 0 {
@@ -510,14 +498,14 @@ unsafe fn number_style(h: *mut c_void) {
             c"decimal".as_ptr().cast_mut()
         },
     );
-    let mut options: [Setting; 4] = [Setting { page: wide_ptr!("Format"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Distances"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Use plan units|ft-in=Feet and inches|in=Inches|mm=Millimeters|cm=Centimeters|m=Meters".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"fraction".as_ptr().cast_mut(), label: wide_ptr!("Inch precision"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"0=Use plan precision|2=1/2|4=1/4|8=1/8|16=1/16|32=1/32|64=1/64".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"angle".as_ptr().cast_mut(), label: wide_ptr!("Angles"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"decimal=Decimal degrees|dms=Degrees, minutes, seconds".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"duration".as_ptr().cast_mut(), label: wide_ptr!("Applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Dialogs during this session".as_ptr().cast_mut(), ..zeroed() }];
+    let mut options: [Setting; 4] = [Setting { page: wide_ptr!("Format"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Distances"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Use plan units|ft-in=Feet and inches|in=Inches|mm=Millimeters|cm=Centimeters|m=Meters".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"fraction".as_ptr().cast_mut(), label: wide_ptr!("Inch precision"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"0=Use plan precision|2=1/2|4=1/4|8=1/8|16=1/16|32=1/32|64=1/64".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"angle".as_ptr().cast_mut(), label: wide_ptr!("Angles"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"decimal=Decimal degrees|dms=Degrees, minutes, seconds".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"duration".as_ptr().cast_mut(), label: wide_ptr!("Applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Dialogs during this session".as_ptr().cast_mut(), ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Dialog Number and Angle Style"),
         target: draft,
         fields: &raw mut options as *mut Setting,
         count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
         owner: h,
-        ..zeroed()
+        ..Default::default()
     };
     ui.on_edit = number_style_changed as *mut c_void;
     ui.context = draft as *mut c_void;
@@ -526,11 +514,7 @@ unsafe fn number_style(h: *mut c_void) {
         {
             let mut k: i32 = FEET;
             while k <= METERS {
-                if is(
-                    draft,
-                    c"units".as_ptr().cast_mut(),
-                    *(&raw mut unit_names as *mut *mut i8).offset(k as isize),
-                ) {
+                if is(draft, c"units".as_ptr().cast_mut(), unit_names[k as usize]) {
                     dialog_units = k;
                 }
                 k += 1;
@@ -673,7 +657,7 @@ unsafe fn focus_field(h: *mut c_void, s: *mut InspectorState) {
                 let field: *mut c_void = GetDlgItem(h, FIELD_ID + i);
                 let type_: i32 = (*(*(*s).options)
                     .fields
-                    .offset(*(&raw mut (*s).shown as *mut i32).offset(i as isize) as isize))
+                    .offset((*s).shown[i as usize] as isize))
                 .type_;
                 if field.is_null()
                     || IsWindowEnabled(field) == 0
@@ -837,7 +821,7 @@ pub unsafe extern "C" fn field_choice(
             eq.offset(1isize) as *mut c_void,
             size,
         );
-        (*(&raw mut label0 as *mut i8).offset(size as isize)) = 0 as i8;
+        label0[size as usize] = 0 as i8;
     } else {
         strcpy(&raw mut label0 as *mut i8, value);
     }
@@ -1071,7 +1055,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
         SendMessageW(input, 197u32, 1023u64, 0i64);
         SendMessageW(input, 185u32, 0u64, 0i64);
     }
-    (*(&raw mut (*state).original as *mut i32).offset(slot as isize)) = SendMessageW(
+    (*state).original[slot as usize] = SendMessageW(
         input,
         (if (select as i32) != 0 {
             327
@@ -1101,7 +1085,7 @@ pub unsafe extern "C" fn refresh_inspector_field(h: *mut c_void, path: *mut i8) 
             {
                 let field0: *mut Setting = (*(*s).options)
                     .fields
-                    .offset(*(&raw mut (*s).shown as *mut i32).offset(i as isize) as isize);
+                    .offset((*s).shown[i as usize] as isize);
                 if strcmp((*field0).path, path) == 0 {
                     let before: bool = (*s).updating;
                     (*s).updating = true;
@@ -1170,7 +1154,7 @@ pub unsafe extern "C" fn enable_inspector_field(h: *mut c_void, path: *mut i8, e
             if strcmp(
                 (*(*(*s).options)
                     .fields
-                    .offset(*(&raw mut (*s).shown as *mut i32).offset(i as isize) as isize))
+                    .offset((*s).shown[i as usize] as isize))
                 .path,
                 path,
             ) == 0
@@ -1255,9 +1239,9 @@ unsafe fn field_control(h: *mut c_void, state: *mut InspectorState, slot: i32, f
         caption = &raw mut pitch_label as *mut u16;
     }
     let batch: bool = ((*(*state).options).mixed != (null_mut::<c_void>() as *mut Json));
-    let mut l: tagRECT = zeroed::<tagRECT>();
-    let mut r: tagRECT = zeroed::<tagRECT>();
-    let mut button: tagRECT = zeroed::<tagRECT>();
+    let mut l: tagRECT = tagRECT::default();
+    let mut r: tagRECT = tagRECT::default();
+    let mut button: tagRECT = tagRECT::default();
     field_bounds(
         h,
         state,
@@ -1361,7 +1345,7 @@ unsafe fn refresh_finish(h: *mut c_void, s: *mut InspectorState) {
             {
                 let f: *mut Setting = (*(*s).options)
                     .fields
-                    .offset(*(&raw mut (*s).shown as *mut i32).offset(i as isize) as isize);
+                    .offset((*s).shown[i as usize] as isize);
                 let key: *mut i8 = (*f).path;
                 let input: *mut c_void = GetDlgItem(h, FIELD_ID + i);
                 let mut enabled: bool = true;
@@ -1526,7 +1510,7 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
             {
                 let f: *mut Setting = (*(*state).options)
                     .fields
-                    .offset(*(&raw mut (*state).shown as *mut i32).offset(i as isize) as isize);
+                    .offset((*state).shown[i as usize] as isize);
                 if (*f).type_ == READ_FIELD || (*f).type_ == ACTION_FIELD {
                     {
                         i += 1;
@@ -1537,8 +1521,7 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                 let mut data: [u16; 1024] = [0; 1024];
                 let mut buf: [i8; 4096] = [0; 4096];
                 if (*f).type_ == CHOICE || (*f).type_ == CHECK_BOX {
-                    let previous: i32 =
-                        *(&raw mut (*state).original as *mut i32).offset(i as isize);
+                    let previous: i32 = (*state).original[i as usize];
                     let value: i32 = SendMessageW(
                         input,
                         (if (*f).type_ == CHOICE { 327 } else { 240 }) as u32,
@@ -1560,7 +1543,7 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                         }) != 0
                     {
                         unset((*state).changes, (*f).path);
-                        (*(&raw mut (*state).original as *mut i32).offset(i as isize)) = value;
+                        (*state).original[i as usize] = value;
                         {
                             i += 1;
                             continue 'cycle1;
@@ -1587,7 +1570,7 @@ unsafe fn collect_fields(h: *mut c_void, state: *mut InspectorState) -> bool {
                             continue 'cycle1;
                         }
                     }
-                    (*(&raw mut (*state).original as *mut i32).offset(i as isize)) = value;
+                    (*state).original[i as usize] = value;
                 } else {
                     if SendMessageW(input, 184u32, 0u64, 0i64) == 0 {
                         {
@@ -1791,14 +1774,13 @@ unsafe fn show_page(h: *mut c_void, s: *mut InspectorState, start: i32) {
                 ) == 0)
             {
                 {
-                    (*(&raw mut (*s).shown as *mut i32).offset((*s).n as isize)) = i;
+                    (*s).shown[(*s).n as usize] = i;
                     field_control(
                         h,
                         s,
                         {
-                            let place = &raw mut (*s).n;
-                            let old = *place;
-                            *place += 1;
+                            let old = (*s).n;
+                            (*s).n += 1;
                             old
                         },
                         fields.offset(i as isize),
@@ -1909,7 +1891,7 @@ const PREVIEW_ORBIT: i32 = 33;
 const PREVIEW_COLOR: i32 = 34;
 const PREVIEW_WEIGHT: i32 = 35;
 const PREVIEW_TIMER: i32 = 36;
-static mut last_technique: i32 = unsafe { 0 };
+static mut last_technique: i32 = 0;
 unsafe fn flat_preview(s: *mut InspectorState) -> bool {
     if (*(*s).options).material {
         return (*s).preview.technique >= 4;
@@ -1979,7 +1961,7 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
             {
                 let f: *mut Setting = (*(*s).options)
                     .fields
-                    .offset(*(&raw mut (*s).shown as *mut i32).offset(i as isize) as isize);
+                    .offset((*s).shown[i as usize] as isize);
                 let key: *mut i8 = (*f).path;
                 let field0: *mut c_void = GetDlgItem(h, FIELD_ID + i);
                 if (*f).type_ == CHECK_BOX {
@@ -2009,14 +1991,8 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
                             continue 'cycle1;
                         }
                     }
-                    (*(&raw mut (*s).original as *mut i32).offset(i as isize)) =
-                        if (state as i32) != 0 { 1 } else { 0 };
-                    SendMessageW(
-                        field0,
-                        241u32,
-                        *(&raw mut (*s).original as *mut i32).offset(i as isize) as u64,
-                        0i64,
-                    );
+                    (*s).original[i as usize] = if (state as i32) != 0 { 1 } else { 0 };
+                    SendMessageW(field0, 241u32, (*s).original[i as usize] as u64, 0i64);
                 } else if strcmp(key, c"ceiling.type".as_ptr().cast_mut()) == 0 {
                     let mut option0: [i8; 32] = [0; 32];
                     let mut title: [u16; 256] = [0; 256];
@@ -2038,7 +2014,7 @@ unsafe fn refresh_room_fields(h: *mut c_void, s: *mut InspectorState) {
                                 },
                             ) == 0
                             {
-                                (*(&raw mut (*s).original as *mut i32).offset(i as isize)) = j;
+                                (*s).original[i as usize] = j;
                                 SendMessageW(field0, 334u32, j as u64, 0i64);
                                 break 'cycle2;
                             }
@@ -2128,13 +2104,13 @@ unsafe extern "C" fn pane_proc(
         return 1i64;
     }
     if msg == 15u32 || (msg == 792u32 && wp != 0 && !(*(*s).options).diagram.is_null()) {
-        let mut ps: tagPAINTSTRUCT = zeroed::<tagPAINTSTRUCT>();
+        let mut ps: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
         let dc: *mut c_void = if msg == 792u32 {
             (wp as *mut c_void)
         } else {
             BeginPaint(h, &raw mut ps)
         };
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
         let back: *mut c_void = CreateCompatibleDC(dc);
         let bmp: *mut c_void = CreateCompatibleBitmap(dc, r.right, r.bottom);
@@ -2236,7 +2212,7 @@ unsafe extern "C" fn pane_proc(
         return 0i64;
     }
     if (msg == 512u32 && GetCapture() == h) || msg == 256u32 {
-        let mut delta: V = zeroed::<V>();
+        let mut delta: V = V::default();
         if msg == 512u32 {
             let at0: V = v(
                 (((((lp as u64) & 65535u64) as u16) as i16) as i32) as f64,
@@ -2367,12 +2343,7 @@ unsafe fn preview_controls(
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut u16; 6]>() / size_of::<*mut u16>()) as i32)) {
-                SendMessageW(
-                    combo,
-                    323u32,
-                    0u64,
-                    *(&raw mut shapes as *mut *mut u16).offset(i as isize) as i64,
-                );
+                SendMessageW(combo, 323u32, 0u64, shapes[i as usize] as i64);
                 i += 1;
             }
         }
@@ -2393,12 +2364,7 @@ unsafe fn preview_controls(
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
-                SendMessageW(
-                    combo,
-                    323u32,
-                    0u64,
-                    *(&raw mut modes as *mut *mut u16).offset(i as isize) as i64,
-                );
+                SendMessageW(combo, 323u32, 0u64, modes[i as usize] as i64);
                 i += 1;
             }
         }
@@ -2500,7 +2466,7 @@ unsafe fn preview_controls(
 }
 
 unsafe fn setup_preview(h: *mut c_void, s: *mut InspectorState) {
-    let mut rect: tagRECT = zeroed::<tagRECT>();
+    let mut rect: tagRECT = tagRECT::default();
     let mut extra: tagRECT = tagRECT {
         left: 0,
         top: 0,
@@ -2511,7 +2477,7 @@ unsafe fn setup_preview(h: *mut c_void, s: *mut InspectorState) {
     MapDialogRect(h, &raw mut extra);
     let mut info: tagMONITORINFO = tagMONITORINFO {
         cbSize: (size_of::<tagMONITORINFO>() as u32),
-        ..zeroed()
+        ..Default::default()
     };
     GetMonitorInfoW(MonitorFromWindow(h, 2u32), &raw mut info);
     let w: i32 = (rect.right - rect.left) + extra.right;
@@ -2632,7 +2598,7 @@ unsafe fn dialog_width(h: *mut c_void, units0: i32) -> i32 {
 
 unsafe fn arrange_columns(h: *mut c_void, s: *mut InspectorState) {
     let c: *mut InspectorColumns = &raw mut (*s).columns;
-    let mut client: tagRECT = zeroed::<tagRECT>();
+    let mut client: tagRECT = tagRECT::default();
     GetClientRect(h, &raw mut client);
     let dpi: i32 = window_dpi(h);
     let dx: i32 = client.right - MulDiv((*c).frame.size.cx, dpi, (*c).frame.dpi);
@@ -2704,12 +2670,12 @@ unsafe fn arrange_columns(h: *mut c_void, s: *mut InspectorState) {
         let mut i: i32 = 0;
         while i < (*s).n {
             {
-                let mut l: tagRECT = zeroed::<tagRECT>();
-                let mut r: tagRECT = zeroed::<tagRECT>();
-                let mut b: tagRECT = zeroed::<tagRECT>();
+                let mut l: tagRECT = tagRECT::default();
+                let mut r: tagRECT = tagRECT::default();
+                let mut b: tagRECT = tagRECT::default();
                 let type_: i32 = (*(*(*s).options)
                     .fields
-                    .offset(*(&raw mut (*s).shown as *mut i32).offset(i as isize) as isize))
+                    .offset((*s).shown[i as usize] as isize))
                 .type_;
                 field_bounds(h, s, i, type_, &raw mut l, &raw mut r, &raw mut b);
                 position_control(h, LABEL_ID + i, l);
@@ -2753,7 +2719,7 @@ unsafe extern "C" fn column_sash(
         };
         MapWindowPoints(child, h, &raw mut pt, 1u32);
         if msg == 513u32 {
-            let mut r: tagRECT = zeroed::<tagRECT>();
+            let mut r: tagRECT = tagRECT::default();
             GetWindowRect(
                 GetDlgItem(h, if (list as i32) != 0 { 11 } else { PREVIEW_PANE }),
                 &raw mut r,
@@ -2773,7 +2739,7 @@ unsafe extern "C" fn column_sash(
     if (*c).dragging == (sid as i32) && (msg == 514u32 || msg == 533u32 || msg == 31u32) {
         (*c).dragging = 0;
         if msg == 514u32 {
-            let mut r: tagRECT = zeroed::<tagRECT>();
+            let mut r: tagRECT = tagRECT::default();
             GetWindowRect(
                 GetDlgItem(h, if (list as i32) != 0 { 11 } else { PREVIEW_PANE }),
                 &raw mut r,
@@ -2801,30 +2767,28 @@ unsafe extern "C" fn column_sash(
 }
 
 unsafe fn setup_columns(h: *mut c_void, s: *mut InspectorState) {
-    static mut anchors: [DialogAnchor; 5] = unsafe {
-        [
-            DialogAnchor {
-                id: 14,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 13,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 2,
-                flags: MOVE_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 9,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ]
-    };
+    static mut anchors: [DialogAnchor; 5] = [
+        DialogAnchor {
+            id: 14,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 13,
+            flags: GROW_X | MOVE_Y,
+        },
+        DialogAnchor {
+            id: 1,
+            flags: MOVE_X | MOVE_Y,
+        },
+        DialogAnchor {
+            id: 2,
+            flags: MOVE_X | MOVE_Y,
+        },
+        DialogAnchor {
+            id: 9,
+            flags: MOVE_X | MOVE_Y,
+        },
+    ];
     let c: *mut InspectorColumns = &raw mut (*s).columns;
     init_dialog_layout(
         h,
@@ -3121,7 +3085,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     if ctrl >= FIELD_ID && ctrl < FIELD_ID + (*s).n && event == 0 {
         let f: *mut Setting = (*(*s).options)
             .fields
-            .offset(*(&raw mut (*s).shown as *mut i32).offset((ctrl - FIELD_ID) as isize) as isize);
+            .offset((*s).shown[(ctrl - FIELD_ID) as usize] as isize);
         if (*f).type_ == ACTION_FIELD {
             setbool((*s).changes, (*f).path, true);
             let ok: bool = collect_fields(h, s);
@@ -3150,9 +3114,9 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         && ctrl < FIELD_ID + (*s).n
         && event == 0
         && strcmp(
-            (*(*(*s).options).fields.offset(
-                *(&raw mut (*s).shown as *mut i32).offset((ctrl - FIELD_ID) as isize) as isize,
-            ))
+            (*(*(*s).options)
+                .fields
+                .offset((*s).shown[(ctrl - FIELD_ID) as usize] as isize))
             .path,
             c"roofPitchDegrees".as_ptr().cast_mut(),
         ) == 0)
@@ -3172,8 +3136,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                     0
                 }) as u32,
             );
-            (*(&raw mut (*s).original as *mut i32).offset((ctrl - FIELD_ID) as isize)) =
-                (*s).pitch_degrees as i32;
+            (*s).original[(ctrl - FIELD_ID) as usize] = (*s).pitch_degrees as i32;
             setbool(
                 (*s).changes,
                 c"roofPitchDegrees".as_ptr().cast_mut(),
@@ -3183,7 +3146,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         return 1i64;
     }
     if ctrl >= SWATCH_ID && ctrl < SWATCH_ID + (*s).n && event == 0 {
-        static mut custom: [u32; 16] = unsafe { [0; 16] };
+        static mut custom: [u32; 16] = [0; 16];
         let index: i32 = (FIELD_ID + ctrl) - SWATCH_ID;
         let mut old: [u16; 32] = [0; 32];
         GetDlgItemTextW(
@@ -3192,17 +3155,16 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             &raw mut old as *mut u16,
             ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
         );
-        let rgb: u32 = (if (*(&raw mut old as *mut u16).offset(0isize) as i32) == (35u16 as i32)
-            && wcslen(&raw mut old as *mut u16) == 7usize
-        {
-            wcstoul(
-                (&raw mut old as *mut u16).offset(1isize),
-                null_mut::<*mut u16>(),
-                16,
-            )
-        } else {
-            0u32
-        });
+        let rgb: u32 =
+            (if (old[0] as i32) == (35u16 as i32) && wcslen(&raw mut old as *mut u16) == 7usize {
+                wcstoul(
+                    (&raw mut old as *mut u16).offset(1isize),
+                    null_mut::<*mut u16>(),
+                    16,
+                )
+            } else {
+                0u32
+            });
         let mut picker: tagCHOOSECOLORW = tagCHOOSECOLORW {
             lStructSize: (size_of::<tagCHOOSECOLORW>() as u32),
             hwndOwner: h,
@@ -3211,7 +3173,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 | (((rgb as u8) as u32) << 16)),
             lpCustColors: &raw mut custom as *mut u32,
             Flags: (2 | 1) as u32,
-            ..zeroed()
+            ..Default::default()
         };
         if ChooseColorW(&raw mut picker) != 0 {
             let c: u32 = picker.rgbResult;
@@ -3272,7 +3234,7 @@ unsafe extern "C" fn settings_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
     {
         let f: *mut Setting = (*(*s).options)
             .fields
-            .offset(*(&raw mut (*s).shown as *mut i32).offset((ctrl - FIELD_ID) as isize) as isize);
+            .offset((*s).shown[(ctrl - FIELD_ID) as usize] as isize);
         if (flag((*(*s).options).mixed, (*f).path) as i32) != 0
             && SendDlgItemMessageW(h, ctrl, 184u32, 0u64, 0i64) == 0
         {
@@ -3324,7 +3286,7 @@ pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
         page: -1i32,
         ..zeroed()
     };
-    let mut expanded: Inspector = zeroed::<Inspector>();
+    let mut expanded: Inspector = Inspector::default();
     if (*options).material {
         expanded = *options;
         options = {

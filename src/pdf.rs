@@ -24,7 +24,7 @@ struct Pdf {
     pub style: SheetStyle,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PdfPen {
     pub color: u32,
     pub width: f64,
@@ -33,13 +33,13 @@ struct PdfPen {
     pub dash: [u32; 8],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PdfBrush {
     pub color: u32,
     pub none: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PdfFont {
     pub size: i32,
     pub angle: i32,
@@ -61,7 +61,7 @@ struct PdfObject {
     pub anon: PdfObjectPart0,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PdfState {
     pub origin: V,
     pub window: V,
@@ -136,24 +136,18 @@ unsafe fn literal(s: *mut PdfStream, symbol: u32) {
 }
 
 unsafe fn repeat_bytes(s: *mut PdfStream, length0: u32, distance: u32) {
-    static mut lengths: [u32; 29] = unsafe {
-        [
-            3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 13u32, 15u32, 17u32, 19u32,
-            23u32, 27u32, 31u32, 35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32, 131u32,
-            163u32, 195u32, 227u32, 258u32,
-        ]
-    };
+    static LENGTHS: [u32; 29] = [
+        3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 13u32, 15u32, 17u32, 19u32, 23u32,
+        27u32, 31u32, 35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32, 131u32, 163u32,
+        195u32, 227u32, 258u32,
+    ];
     let mut k: u32 = 0u32;
-    while (k < 28u32 && length0 >= (*(&raw mut lengths as *mut u32).offset((k + 1u32) as isize))) {
+    while (k < 28u32 && length0 >= LENGTHS[(k + 1u32) as usize]) {
         k += 1;
     }
     literal(s, 257u32 + k);
     if k >= 8u32 && k < 28u32 {
-        stream_bits(
-            s,
-            length0 - (*(&raw mut lengths as *mut u32).offset(k as isize)),
-            k / 4u32 - 1u32,
-        );
+        stream_bits(s, length0 - LENGTHS[k as usize], k / 4u32 - 1u32);
     }
     let offset: u32 = distance - 1u32;
     if offset < 4u32 {
@@ -173,9 +167,9 @@ unsafe fn hash_position(s: *mut PdfStream, pos: u32) -> u32 {
     let key: u32 = (((*b.offset(0isize) as u32) * 251u32 + (*b.offset(1isize) as u32)) * 251u32
         + (*b.offset(2isize) as u32))
         & ((HASH_SIZE - 1) as u32);
-    let last: u32 = *(&raw mut (*s).head as *mut u16).offset(key as isize) as u32;
-    (*(&raw mut (*s).prev as *mut u16).offset(pos as isize)) = last as u16;
-    (*(&raw mut (*s).head as *mut u16).offset(key as isize)) = (pos + 1u32) as u16;
+    let last: u32 = (*s).head[key as usize] as u32;
+    (*s).prev[pos as usize] = last as u16;
+    (*s).head[key as usize] = (pos + 1u32) as u16;
     return last;
 }
 
@@ -236,7 +230,7 @@ unsafe fn deflate_block(s: *mut PdfStream, last: bool) {
                             }
                         }
                     }
-                    match_ = *(&raw mut (*s).prev as *mut u16).offset(at0 as isize) as u32;
+                    match_ = (*s).prev[at0 as usize] as u32;
                 }
                 attempts += 1;
             }
@@ -255,9 +249,8 @@ unsafe fn deflate_block(s: *mut PdfStream, last: bool) {
             literal(
                 s,
                 *data.offset({
-                    let place = &raw mut i;
-                    let old = *place;
-                    *place += 1;
+                    let old = i;
+                    i += 1;
                     old
                 } as isize) as u32,
             );
@@ -267,9 +260,8 @@ unsafe fn deflate_block(s: *mut PdfStream, last: bool) {
         literal(
             s,
             *data.offset({
-                let place = &raw mut i;
-                let old = *place;
-                *place += 1;
+                let old = i;
+                i += 1;
                 old
             } as isize) as u32,
         );
@@ -408,17 +400,14 @@ struct PdfPage {
     pub measure: *mut c_void,
 }
 unsafe fn object(pdf: *mut Pdf, index: i32) -> bool {
-    if (index < 1
-        || index > OBJECT_LIMIT
-        || (*(&raw mut (*pdf).offsets as *mut i64).offset(index as isize)) != 0)
-    {
+    if (index < 1 || index > OBJECT_LIMIT || (*pdf).offsets[index as usize] != 0) {
         return false;
     }
     let pos: i64 = _ftelli64((*pdf).file);
     if pos < 0i64 || pos > 512i64 * 1024i64 * 1024i64 {
         return false;
     }
-    (*(&raw mut (*pdf).offsets as *mut i64).offset(index as isize)) = pos;
+    (*pdf).offsets[index as usize] = pos;
     if (*pdf).n < index {
         (*pdf).n = index;
     }
@@ -448,84 +437,54 @@ unsafe fn finish_stream(d: *mut Pdf, s: *mut PdfStream) -> bool {
     return ferror((*s).out) == 0;
 }
 
-unsafe fn pdf_string(f: *mut c_void, s: *mut PdfStream, data: *mut u8, n: i32) {
-    let mut buffer: [i8; 1024] = [0; 1024];
-    let mut used: usize = 0usize;
-    (*(&raw mut buffer as *mut i8).offset({
-        let place = &raw mut used;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = 40 as i8;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let c: u8 = *data.offset(i as isize);
-                if (c as i32) == 40 || (c as i32) == 41 || (c as i32) == 92 {
-                    (*(&raw mut buffer as *mut i8).offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = 92 as i8;
-                }
-                if ((c as i32) < 32 || (c as i32) > 126) {
-                    (*(&raw mut buffer as *mut i8).offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = 92 as i8;
-                    (*(&raw mut buffer as *mut i8).offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = (48 + ((c as i32) >> 6)) as i8;
-                    (*(&raw mut buffer as *mut i8).offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = (48 + (((c as i32) >> 3) & 7)) as i8;
-                    (*(&raw mut buffer as *mut i8).offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = (48 + ((c as i32) & 7)) as i8;
-                } else {
-                    (*(&raw mut buffer as *mut i8).offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = c as i8;
-                }
-                if used > size_of::<[i8; 1024]>() - 5usize {
-                    if !s.is_null() {
-                        stream_data(s, (&raw mut buffer as *mut i8) as *mut c_void, used);
-                    } else {
-                        fwrite((&raw mut buffer as *mut i8) as *mut c_void, 1usize, used, f);
-                    }
-                    used = 0usize;
-                }
+fn encode_pdf_string(data: &[u8], mut write: impl FnMut(&[u8])) {
+    let mut buffer = [0u8; 1024];
+    buffer[0] = b'(';
+    let mut used = 1;
+    for &c in data {
+        match c {
+            b'(' | b')' | b'\\' => {
+                buffer[used..used + 2].copy_from_slice(&[b'\\', c]);
+                used += 2;
             }
-            i += 1;
+            32..=126 => {
+                buffer[used] = c;
+                used += 1;
+            }
+            _ => {
+                let octal = [
+                    b'\\',
+                    b'0' + (c >> 6),
+                    b'0' + ((c >> 3) & 7),
+                    b'0' + (c & 7),
+                ];
+                buffer[used..used + 4].copy_from_slice(&octal);
+                used += 4;
+            }
+        }
+        if used > buffer.len() - 5 {
+            write(&buffer[..used]);
+            used = 0;
         }
     }
-    (*(&raw mut buffer as *mut i8).offset({
-        let place = &raw mut used;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = 41 as i8;
-    if !s.is_null() {
-        stream_data(s, (&raw mut buffer as *mut i8) as *mut c_void, used);
-    } else {
-        fwrite((&raw mut buffer as *mut i8) as *mut c_void, 1usize, used, f);
-    }
+    buffer[used] = b')';
+    write(&buffer[..=used]);
+}
+
+unsafe fn pdf_string(f: *mut c_void, s: *mut PdfStream, data: &[u8]) {
+    encode_pdf_string(data, |bytes| {
+        // Both output paths synchronously read the buffer.
+        let ptr = bytes.as_ptr().cast_mut().cast();
+        if s.is_null() {
+            unsafe {
+                fwrite(ptr, 1, bytes.len(), f);
+            }
+        } else {
+            unsafe {
+                stream_data(s, ptr, bytes.len());
+            }
+        }
+    });
 }
 
 unsafe fn title_string(f: *mut c_void, title: *mut i8) {
@@ -543,22 +502,13 @@ unsafe fn title_string(f: *mut c_void, title: *mut i8) {
     ) == strlen(title)
         && strlen(title) < 1024usize
     {
-        pdf_string(
-            f,
-            null_mut::<PdfStream>(),
-            title as *mut u8,
-            strlen(title) as i32,
-        );
+        pdf_string(f, null_mut(), std::ffi::CStr::from_ptr(title).to_bytes());
     } else {
         fputs(c"<FEFF".as_ptr().cast_mut(), f);
         {
             let mut i: i32 = 0;
-            while (*(&raw mut w as *mut u16).offset(i as isize)) != 0 {
-                fprintf(
-                    f,
-                    c"%04x".as_ptr().cast_mut(),
-                    *(&raw mut w as *mut u16).offset(i as isize) as i32,
-                );
+            while w[i as usize] != 0 {
+                fprintf(f, c"%04x".as_ptr().cast_mut(), w[i as usize] as i32);
                 i += 1;
             }
         }
@@ -568,14 +518,12 @@ unsafe fn title_string(f: *mut c_void, title: *mut i8) {
 
 unsafe fn finish_pdf(d: *mut Pdf, layout: *mut Json) -> bool {
     let f: *mut c_void = (*d).file;
-    static mut faces: [*mut i8; 4] = unsafe {
-        [
-            c"Helvetica".as_ptr().cast_mut(),
-            c"Helvetica-Bold".as_ptr().cast_mut(),
-            c"Helvetica-Oblique".as_ptr().cast_mut(),
-            c"Helvetica-BoldOblique".as_ptr().cast_mut(),
-        ]
-    };
+    static mut faces: [*mut i8; 4] = [
+        c"Helvetica".as_ptr().cast_mut(),
+        c"Helvetica-Bold".as_ptr().cast_mut(),
+        c"Helvetica-Oblique".as_ptr().cast_mut(),
+        c"Helvetica-BoldOblique".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
@@ -614,7 +562,7 @@ unsafe fn finish_pdf(d: *mut Pdf, layout: *mut Json) -> bool {
         fputs(c" /Author ".as_ptr().cast_mut(), f);
         title_string(f, author);
     }
-    let mut now: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+    let mut now: _SYSTEMTIME = _SYSTEMTIME::default();
     GetSystemTime(&raw mut now);
     fprintf(
         f,
@@ -641,13 +589,13 @@ unsafe fn finish_pdf(d: *mut Pdf, layout: *mut Json) -> bool {
         let mut i: i32 = 1;
         while i <= (*d).n {
             {
-                if ((*(&raw mut (*d).offsets as *mut i64).offset(i as isize)) <= 0i64) {
+                if ((*d).offsets[i as usize] <= 0i64) {
                     return false;
                 }
                 fprintf(
                     f,
                     c"%010lld 00000 n\r\n".as_ptr().cast_mut(),
-                    *(&raw mut (*d).offsets as *mut i64).offset(i as isize),
+                    (*d).offsets[i as usize],
                 );
             }
             i += 1;
@@ -844,9 +792,8 @@ unsafe fn line_to(p: *mut PdfPage, pt: _POINTL) {
             (end).y
         );
         if {
-            let place = &raw mut (*p).strokes;
-            *place += 1;
-            *place
+            (*p).strokes += 1;
+            (*p).strokes
         } >= 512
         {
             flush_lines(p);
@@ -915,20 +862,37 @@ unsafe fn rectangle_pdf(p: *mut PdfPage, r: _RECTL, ellipse: bool) {
     end_shape(p, true);
 }
 
-unsafe fn poly_pdf(p: *mut PdfPage, rec: *mut tagENHMETARECORD) {
-    let short_points: bool = (*rec).iType >= 85u32;
-    let kind: u32 = if (short_points as i32) != 0 {
-        (((*rec).iType - 85u32) + 2u32)
+// EMF declares a single trailing item even for a record containing many
+// points. Decode the actual record length, including the 16-bit point form.
+fn poly_points(words: &[u32], compact: bool) -> Option<impl Iterator<Item = (f64, f64)> + '_> {
+    let first = offset_of!(tagEMRPOLYLINE, aptl) / 4;
+    let count = *words.get(first - 1)? as usize;
+    let stride = if compact { 1 } else { 2 };
+    let data = words.get(first..)?.get(..count.checked_mul(stride)?)?;
+    Some(data.chunks_exact(stride).map(move |xy| {
+        if compact {
+            (f64::from(xy[0] as i16), f64::from((xy[0] >> 16) as i16))
+        } else {
+            (f64::from(xy[0] as i32), f64::from(xy[1] as i32))
+        }
+    }))
+}
+
+unsafe fn poly_pdf(p: *mut PdfPage, words: &[u32]) -> bool {
+    let short_points = words[0] >= 85;
+    let kind = if short_points {
+        words[0] - 85 + 2
     } else {
-        (*rec).iType
+        words[0]
     };
-    let closed: bool = kind == 3u32;
-    let curve: bool = kind == 2u32 || kind == 5u32;
-    let to: bool = kind == 6u32 || kind == 5u32;
-    let large: *mut tagEMRPOLYLINE = rec as *mut tagEMRPOLYLINE;
-    let compact: *mut tagEMRPOLYLINE16 = rec as *mut tagEMRPOLYLINE16;
+    let closed = kind == 3;
+    let curve = matches!(kind, 2 | 5);
+    let to = matches!(kind, 6 | 5);
+    let Some(points) = poly_points(words, short_points) else {
+        return false;
+    };
     if !begin_shape(p, closed) {
-        return;
+        return true;
     }
     if to {
         stream_format!(
@@ -938,70 +902,50 @@ unsafe fn poly_pdf(p: *mut PdfPage, rec: *mut tagENHMETARECORD) {
             (((*p).state).pos).y
         );
     }
-    {
-        let mut i: u32 = 0u32;
-        while i < (*large).cptl {
-            {
-                let pt: V = if (short_points as i32) != 0 {
-                    point_pdf(
-                        &raw mut (*p).state,
-                        (*(&raw mut (*compact).apts as *mut tagPOINTS).offset(i as isize)).x as f64,
-                        (*(&raw mut (*compact).apts as *mut tagPOINTS).offset(i as isize)).y as f64,
-                    )
-                } else {
-                    point_pdf(
-                        &raw mut (*p).state,
-                        (*(&raw mut (*large).aptl as *mut _POINTL).offset(i as isize)).x as f64,
-                        (*(&raw mut (*large).aptl as *mut _POINTL).offset(i as isize)).y as f64,
-                    )
-                };
-                stream_format!(
-                    (&raw mut (*p).stream),
-                    c"%.0f %.0f ".as_ptr().cast_mut(),
-                    (pt).x,
-                    (pt).y
-                );
-                if i == 0 && !to {
-                    stream_text(c"m ".as_ptr().cast_mut(), &raw mut (*p).stream);
-                } else if !curve {
-                    stream_text(c"l ".as_ptr().cast_mut(), &raw mut (*p).stream);
-                } else if ((i + (to as u32)) % 3u32) == 0u32 {
-                    stream_text(c"c ".as_ptr().cast_mut(), &raw mut (*p).stream);
-                }
-                if to {
-                    (*p).state.pos = pt;
-                }
-            }
-            i += 1;
+    for (i, (x, y)) in points.enumerate() {
+        let pt = point_pdf(&raw mut (*p).state, x, y);
+        stream_format!(
+            (&raw mut (*p).stream),
+            c"%.0f %.0f ".as_ptr().cast_mut(),
+            pt.x,
+            pt.y
+        );
+        if i == 0 && !to {
+            stream_text(c"m ".as_ptr().cast_mut(), &raw mut (*p).stream);
+        } else if !curve {
+            stream_text(c"l ".as_ptr().cast_mut(), &raw mut (*p).stream);
+        } else if (i + usize::from(to)) % 3 == 0 {
+            stream_text(c"c ".as_ptr().cast_mut(), &raw mut (*p).stream);
+        }
+        if to {
+            (*p).state.pos = pt;
         }
     }
     end_shape(p, closed);
+    true
 }
 
-static mut widths: [[i32; 95]; 2] = unsafe {
+static WIDTHS: [[i32; 95]; 2] = [
     [
-        [
-            278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556,
-            556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667,
-            667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722,
-            667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500,
-            556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278,
-            556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
-        ],
-        [
-            278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556,
-            556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722,
-            722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722,
-            667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556,
-            611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333,
-            611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
-        ],
-    ]
-};
-unsafe fn advance(c: u8, bold: bool) -> i32 {
-    if ((c as i32) >= 32 && (c as i32) <= 126) {
-        return *((&raw mut widths as *mut [i32; 95]).offset(bold as isize) as *mut i32)
-            .offset(((c as i32) - 32) as isize);
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722,
+        722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
+        556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500,
+        500, 334, 260, 334, 584,
+    ],
+    [
+        278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722,
+        722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611,
+        611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556,
+        500, 389, 280, 389, 584,
+    ],
+];
+fn advance(c: u8, bold: bool) -> i32 {
+    if (32..=126).contains(&c) {
+        return WIDTHS[usize::from(bold)][usize::from(c - 32)];
     }
     'cases1: {
         match c as i32 {
@@ -1053,106 +997,91 @@ unsafe fn advance(c: u8, bold: bool) -> i32 {
     }
 }
 
-unsafe fn win_char(mut c: u16, unicode: *mut bool) -> u8 {
-    'cases1: {
-        match c as i32 {
-            8242 => {
-                return 39u8;
-            }
-            8243 => {
-                return 34u8;
-            }
-            8722 | 8208 | 8209 => {
-                return 45u8;
-            }
-            9 | 8201 | 8239 => {
-                return 32u8;
-            }
-            _ => {}
-        }
+fn win_char(mut c: u16, unicode: &mut bool) -> u8 {
+    match c {
+        8242 => return b'\'',
+        8243 => return b'"',
+        8722 | 8208 | 8209 => return b'-',
+        9 | 8201 | 8239 => return b' ',
+        0..=127 => return c as u8,
+        _ => {}
     }
-    if ((c as i32) < 128) {
-        return c as u8;
-    }
-    let mut fallback: i32 = 0;
-    let mut x: i8 = 63 as i8;
-    let ok: i32 = WideCharToMultiByte(
-        1252u32,
-        1024u32,
-        &raw mut c,
-        1,
-        &raw mut x,
-        1,
-        c"?".as_ptr().cast_mut(),
-        &raw mut fallback,
-    );
-    if ok == 0 || fallback != 0 {
-        (*unicode) = true;
-    }
-    return x as u8;
+    let mut fallback = 0;
+    let mut byte = b'?' as i8;
+    // SAFETY: the input and output are one unit each. Windows writes the
+    // fallback flag and never modifies the replacement string.
+    let ok = unsafe {
+        WideCharToMultiByte(
+            1252,
+            1024,
+            &mut c,
+            1,
+            &mut byte,
+            1,
+            c"?".as_ptr().cast_mut(),
+            &mut fallback,
+        )
+    };
+    *unicode |= ok == 0 || fallback != 0;
+    byte as u8
 }
 
-/* Use the PDF type widths to size columns before preview, printing or export.
-Reserve a full em for characters drawn by the Unicode outline path. */
-
+// Reserve a full em for characters drawn by the Unicode outline path.
 #[no_mangle]
-pub unsafe extern "C" fn paper_advance(c: u16, bold: bool) -> i32 {
-    let mut unicode: bool = false;
-    let code: u8 = win_char(c, &raw mut unicode);
-    return if (unicode as i32) != 0 {
+pub extern "C" fn paper_advance(c: u16, bold: bool) -> i32 {
+    let mut unicode = false;
+    let code = win_char(c, &mut unicode);
+    if unicode {
         1000
     } else {
         advance(code, bold)
-    };
+    }
 }
 
+fn label_width(units: &mut [u16], bold: bool, upper: bool) -> f64 {
+    if upper && !units.is_empty() {
+        // SAFETY: Windows changes case in place, without expanding the text.
+        unsafe { CharUpperBuffW(units.as_mut_ptr(), units.len() as u32) };
+    }
+    let mut chars = units.iter().copied().peekable();
+    let mut width = 0;
+    while let Some(c) = chars.next() {
+        width += paper_advance(c, bold);
+        if (0xd800..=0xdbff).contains(&c) {
+            chars.next_if(|n| (0xdc00..=0xdfff).contains(n));
+        }
+    }
+    f64::from(width) / 1000.0
+}
+
+/// # Safety
+/// The supplied string must be null or a readable, terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn paper_text_width(s: *mut i8, bold: bool, upper: bool) -> f64 {
-    if s.is_null() || (*s) == 0 {
-        return 0.0f64;
+    if s.is_null() {
+        return 0.0;
     }
-    let mut local: [u16; 256] = [0; 256];
-    let mut n: i32 = MultiByteToWideChar(
-        65001u32,
-        0u32,
-        s,
-        -1i32,
-        &raw mut local as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    let mut w: *mut u16 = &raw mut local as *mut u16;
-    if n == 0 {
-        n = MultiByteToWideChar(65001u32, 0u32, s, -1i32, null_mut::<u16>(), 0);
-        if n == 0 || n > 65537 {
-            return 360.0f64;
+    let mut local = [0u16; 256];
+    // Keep Windows' handling of malformed UTF-8. Length includes the terminator.
+    let mut n =
+        unsafe { MultiByteToWideChar(65001, 0, s, -1, local.as_mut_ptr(), local.len() as i32) };
+    let mut large;
+    let text = if n > 0 {
+        &mut local[..]
+    } else {
+        n = unsafe { MultiByteToWideChar(65001, 0, s, -1, null_mut(), 0) };
+        if !(1..=65537).contains(&n) {
+            return 360.0;
         }
-        w = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<u16>())) as *mut u16);
-        n = MultiByteToWideChar(65001u32, 0u32, s, -1i32, w, n);
-    }
-    if (upper as i32) != 0 && n > 1 {
-        CharUpperBuffW(w, (n as u32) - 1u32);
-    }
-    let mut width: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i + 1 < n {
-            {
-                width += paper_advance(*w.offset(i as isize), bold);
-                if ((*w.offset(i as isize) as i32) >= 55296
-                    && (*w.offset(i as isize) as i32) <= 56319
-                    && (*w.offset((i + 1) as isize) as i32) >= 56320
-                    && (*w.offset((i + 1) as isize) as i32) <= 57343)
-                {
-                    i += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    if w != (&raw mut local as *mut u16) {
-        free(w as *mut c_void);
-    }
-    return (width as f64) / 1000.0f64;
+        large = vec![0; n as usize];
+        n = unsafe { MultiByteToWideChar(65001, 0, s, -1, large.as_mut_ptr(), n) };
+        &mut large[..]
+    };
+    label_width(
+        &mut text[..n.saturating_sub(1).max(0) as usize],
+        bold,
+        upper,
+    )
 }
 
 /* When the standard fonts do not cover a label, keep the original UTF-16
@@ -1197,7 +1126,7 @@ unsafe fn outline_label(
     }
     SetTextAlign(dc, (24 | 0) as u32);
     SetBkMode(dc, 1);
-    let mut ext: tagSIZE = zeroed::<tagSIZE>();
+    let mut ext: tagSIZE = tagSIZE::default();
     let mut ok: bool = (if (glyphs as i32) != 0 {
         ((GetTextExtentPointI(dc, s, n, &raw mut ext) != 0) as i32)
     } else {
@@ -1288,46 +1217,55 @@ unsafe fn outline_label(
     return ok;
 }
 
-unsafe fn text_pdf(p: *mut PdfPage, r: *mut tagEMREXTTEXTOUTA) -> bool {
-    let s: *mut PdfState = &raw mut (*p).state;
-    let t: *mut tagEMRTEXT = &raw mut (*r).emrtext;
-    if (*t).nChars == 0 || !clipping(p) {
+fn record_text(words: &[u32], offset: u32, count: usize) -> Option<&[u16]> {
+    if offset % 2 != 0 {
+        return None;
+    }
+    let start = offset as usize / 2;
+    // SAFETY: each initialized DWORD contains two aligned, valid u16 values.
+    let units = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), words.len() * 2) };
+    units.get(start..start.checked_add(count)?)
+}
+
+unsafe fn text_pdf(p: *mut PdfPage, words: &[u32]) -> bool {
+    if std::mem::size_of_val(words) < size_of::<tagEMREXTTEXTOUTA>() {
+        return false;
+    }
+    // SAFETY: the fixed header was checked above and only contains DWORD-aligned fields.
+    let t = unsafe { &(*words.as_ptr().cast::<tagEMREXTTEXTOUTA>()).emrtext };
+    if t.nChars == 0 || !clipping(p) {
         return true;
     }
-    if (*t).nChars > 65535u32 || (*t).offString + (*t).nChars * 2u32 > (*r).emr.nSize {
+    if t.nChars > 65535 {
         return false;
     }
-    let n: i32 = (*t).nChars as i32;
-    let w: *mut u16 = (r as *mut u8).offset((*t).offString as isize) as *mut u16;
-    let dx: *mut i32 = (if (*t).offDx != 0 && (*t).offDx + (*t).nChars * 4u32 <= (*r).emr.nSize {
-        ((r as *mut u8).offset((*t).offDx as isize) as *mut i32)
-    } else {
-        null_mut::<i32>()
-    });
-    let buf: *mut u8 = malloc(n as usize) as *mut u8;
-    if buf.is_null() {
+    let n = t.nChars as usize;
+    let Some(text) = record_text(words, t.offString, n) else {
         return false;
-    }
-    let glyphs: bool = ((*t).fOptions & 16u32) != 0u32;
-    let mut unicode: bool = glyphs;
-    let mut width: f64 = 0.0f64;
-    let mut advance0: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*buf.offset(i as isize)) = (if (glyphs as i32) != 0 {
-                    63
-                } else {
-                    (win_char(*w.offset(i as isize), &raw mut unicode) as i32)
-                }) as u8;
-                advance0 += advance(*buf.offset(i as isize), (*s).font.bold) as f64;
-                if !dx.is_null() {
-                    width += *dx.offset(i as isize) as f64;
-                }
-            }
-            i += 1;
+    };
+    let mut width = 0.0;
+    if t.offDx != 0 && t.offDx % 4 == 0 {
+        let start = t.offDx as usize / 4;
+        if let Some(dx) = words.get(start..start + n) {
+            width = dx.iter().map(|&v| f64::from(v as i32)).sum();
         }
+    }
+    let s = &raw mut (*p).state;
+    let glyphs = t.fOptions & 16 != 0;
+    let mut unicode = glyphs;
+    let mut advance0 = 0.0;
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(n).is_err() {
+        return false;
+    }
+    for &ch in text {
+        let byte = if glyphs {
+            b'?'
+        } else {
+            win_char(ch, &mut unicode)
+        };
+        advance0 += f64::from(advance(byte, (*s).font.bold));
+        buf.push(byte);
     }
     let size: f64 =
         clamp((*s).font.size as f64, 1.0f64, 10000.0f64) * fabs((*s).viewport.y / (*s).extent.y);
@@ -1340,7 +1278,7 @@ unsafe fn text_pdf(p: *mut PdfPage, r: *mut tagEMREXTTEXTOUTA) -> bool {
     let angle: f64 = (-(*s).font.angle as f64) * (3.141592653589793f64 / 1800.0f64);
     let c: f64 = cos(angle);
     let sn: f64 = sin(angle);
-    let mut pos: V = point_pdf(s, (*t).ptlReference.x as f64, (*t).ptlReference.y as f64);
+    let mut pos: V = point_pdf(s, t.ptlReference.x as f64, t.ptlReference.y as f64);
     let horizontal: u32 = (*s).align & 6u32;
     let vertical: u32 = (*s).align & 24u32;
     let x: f64 = if horizontal == 6u32 {
@@ -1360,8 +1298,8 @@ unsafe fn text_pdf(p: *mut PdfPage, r: *mut tagEMREXTTEXTOUTA) -> bool {
     pos = add(pos, v(x * c - y * sn, x * sn + y * c));
     let f: *mut PdfStream = &raw mut (*p).stream;
     stream_text(c"q\n".as_ptr().cast_mut(), f);
-    if ((*t).fOptions & 4u32) != 0 {
-        let clip: tagRECT = clip_rect(s, (*t).rcl);
+    if (t.fOptions & 4u32) != 0 {
+        let clip: tagRECT = clip_rect(s, t.rcl);
         stream_format!(
             f,
             c"%ld %ld %ld %ld re W n\n".as_ptr().cast_mut(),
@@ -1394,21 +1332,13 @@ unsafe fn text_pdf(p: *mut PdfPage, r: *mut tagEMREXTTEXTOUTA) -> bool {
     rgb(f, (*s).text, false);
     if (unicode as i32) != 0 && !glyphs {
         stream_text(c"/Span << /ActualText <FEFF".as_ptr().cast_mut(), f);
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                stream_format!(
-                    f,
-                    c"%04X".as_ptr().cast_mut(),
-                    ((*(w).offset(i as isize)) as i32)
-                );
-                i += 1;
-            }
+        for &ch in text {
+            stream_format!(f, c"%04X".as_ptr().cast_mut(), i32::from(ch));
         }
         stream_text(c"> >> BDC\n".as_ptr().cast_mut(), f);
     }
-    let outlined: bool =
-        (unicode as i32) != 0 && (outline_label(p, w, n, width, size, glyphs) as i32) != 0;
+    let outlined: bool = (unicode as i32) != 0
+        && (outline_label(p, text.as_ptr().cast_mut(), n as i32, width, size, glyphs) as i32) != 0;
     if !glyphs || !outlined {
         let font: i32 = 1 + ((*s).font.bold as i32) + 2 * ((*s).font.italic as i32);
         stream_format!(
@@ -1421,7 +1351,7 @@ unsafe fn text_pdf(p: *mut PdfPage, r: *mut tagEMREXTTEXTOUTA) -> bool {
             (width / fmax(0.01f64, normal)),
             (if ((outlined as i32) != 0) { 3 } else { 0 })
         );
-        pdf_string(null_mut::<c_void>(), f, buf, n);
+        pdf_string(null_mut(), f, &buf);
         stream_text(c" Tj ET\n".as_ptr().cast_mut(), f);
     }
     if (unicode as i32) != 0 && !glyphs {
@@ -1437,7 +1367,6 @@ unsafe fn text_pdf(p: *mut PdfPage, r: *mut tagEMREXTTEXTOUTA) -> bool {
         );
     }
     stream_text(c"Q\n".as_ptr().cast_mut(), f);
-    free(buf as *mut c_void);
     return true;
 }
 
@@ -1554,8 +1483,7 @@ unsafe fn embed_image(d: *mut Pdf, pixels: *mut u8, w: i32, h: i32, alpha: bool)
                 {
                     let mut j: usize = 0usize;
                     while j < n {
-                        (*(&raw mut part as *mut u8).offset(j as isize)) =
-                            *pixels.offset((4usize * (i + j) + 3usize) as isize);
+                        part[j as usize] = *pixels.offset((4usize * (i + j) + 3usize) as isize);
                         j += 1;
                     }
                 }
@@ -1601,16 +1529,15 @@ unsafe fn embed_image(d: *mut Pdf, pixels: *mut u8, w: i32, h: i32, alpha: bool)
     if !ok {
         return -1i32;
     }
-    (*(&raw mut (*d).images as *mut PdfImage).offset((*d).nimages as isize)) = PdfImage {
+    (*d).images[(*d).nimages as usize] = PdfImage {
         hash: hash,
         obj: obj,
         w: w,
         h: h,
     };
     return {
-        let place = &raw mut (*d).nimages;
-        let old = *place;
-        *place += 1;
+        let old = (*d).nimages;
+        (*d).nimages += 1;
         old
     };
 }
@@ -1624,9 +1551,8 @@ unsafe fn bitmap_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
             return false;
         }
         let index: i32 = *(*p).raster.offset({
-            let place = &raw mut (*p).next;
-            let old = *place;
-            *place += 1;
+            let old = (*p).next;
+            (*p).next += 1;
             old
         } as isize);
         if !clipping(p) {
@@ -1767,18 +1693,19 @@ unsafe fn bitmap_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
         return false;
     }
     (*(*p).raster.offset({
-        let place = &raw mut (*p).nraster;
-        let old = *place;
-        *place += 1;
+        let old = (*p).nraster;
+        (*p).nraster += 1;
         old
     } as isize)) = index;
-    (*(&raw mut (*p).referenced as *mut bool).offset(index as isize)) = true;
+    (*p).referenced[index as usize] = true;
     return true;
 }
 
-unsafe fn object_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
+unsafe fn object_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD, words: &[u32]) -> bool {
     let s: *mut PdfState = &raw mut (*p).state;
-    let key: u32 = *(&raw mut (*rec).dParm as *mut u32).offset(0isize);
+    let Some(&key) = words.get(2) else {
+        return false;
+    };
     if (*rec).iType == 37u32 && (key & 2147483648u32) != 0 {
         let stock: u32 = key & 2147483647u32;
         if stock <= 5u32 || stock == 18u32 {
@@ -1810,12 +1737,12 @@ unsafe fn object_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
                 }),
                 width: 1.0f64,
                 style: if stock == 8u32 { 5 } else { 0 },
-                ..zeroed()
+                ..Default::default()
             };
         } else {
             (*s).font = PdfFont {
                 size: 12,
-                ..zeroed()
+                ..Default::default()
             };
         }
         return true;
@@ -1833,33 +1760,31 @@ unsafe fn object_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
                     color: (*pen).lopnColor,
                     width: fmax(0.4f64, (*pen).lopnWidth.x as f64),
                     style: ((*pen).lopnStyle & 15u32) as i32,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 break 'cases1;
             }
             95 => {
-                let pen: *mut tagEXTLOGPEN32 = &raw mut (*(rec as *mut tagEMREXTCREATEPEN)).elp;
-                (*o).type_ = 1;
-                (*o).anon.pen = PdfPen {
-                    color: (*pen).elpColor,
-                    width: (*pen).elpWidth as f64,
-                    style: ((*pen).elpPenStyle & 15u32) as i32,
-                    ..zeroed()
+                let start = offset_of!(tagEMREXTCREATEPEN, elp) / 4;
+                let Some(&[style, width, _, color, _, count, ref remaining @ ..]) =
+                    words.get(start..)
+                else {
+                    return false;
                 };
-                if ((*pen).elpNumEntries
-                    > (((size_of::<[u32; 8]>() / size_of::<u32>()) as i32) as u32))
-                {
+                let mut pen = PdfPen {
+                    color,
+                    width: f64::from(width),
+                    style: (style & 15) as i32,
+                    ..Default::default()
+                };
+                let count = count as usize;
+                if count > pen.dash.len() || count > remaining.len() {
                     return false;
                 }
-                (*o).anon.pen.n = (*pen).elpNumEntries as i32;
-                {
-                    let mut i: i32 = 0;
-                    while i < (*o).anon.pen.n {
-                        (*(&raw mut (*o).anon.pen.dash as *mut u32).offset(i as isize)) =
-                            *(&raw mut (*pen).elpStyleEntry as *mut u32).offset(i as isize);
-                        i += 1;
-                    }
-                }
+                pen.n = count as i32;
+                pen.dash[..count].copy_from_slice(&remaining[..count]);
+                (*o).type_ = 1;
+                (*o).anon.pen = pen;
                 break 'cases1;
             }
             39 => {
@@ -1907,6 +1832,22 @@ unsafe fn object_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
 }
 
 unsafe fn translate_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
+    let bytes = (*rec).nSize as usize;
+    if bytes < size_of::<tagEMR>() || bytes % 4 != 0 {
+        return false;
+    }
+    // SAFETY: EnumEnhMetaFile passes a DWORD-aligned record with nSize
+    // bytes, valid until the callback returns. No slice escapes the callback.
+    let words = unsafe { core::slice::from_raw_parts(rec.cast::<u32>(), bytes / 4) };
+    let params = &words[2..];
+    let needed = match (*rec).iType {
+        10 | 12 | 9 | 11 | 27 => 2,
+        17 | 18 | 19 | 22 | 24 | 25 | 34 => 1,
+        _ => 0,
+    };
+    if params.len() < needed {
+        return false;
+    }
     let s: *mut PdfState = &raw mut (*p).state;
     if (*p).scan_images {
         return (if (*rec).iType == 81u32 || (*rec).iType == 114u32 {
@@ -1927,34 +1868,29 @@ unsafe fn translate_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool 
                 if (*p).depth >= MAX_CLIP_DEPTH {
                     return false;
                 }
-                (*(&raw mut (*p).stack as *mut PdfState).offset({
-                    let place = &raw mut (*p).depth;
-                    let old = *place;
-                    *place += 1;
+                (*p).stack[{
+                    let old = (*p).depth;
+                    (*p).depth += 1;
                     old
-                } as isize)) = *s;
+                } as usize] = *s;
             }
             34 => {
-                let n: i32 = *(&raw mut (*rec).dParm as *mut u32).offset(0isize) as i32;
+                let n: i32 = params[0] as i32;
                 if n >= 0 || n < (-(*p).depth) {
                     return false;
                 }
                 (*p).depth += n;
-                (*s) = *(&raw mut (*p).stack as *mut PdfState).offset((*p).depth as isize);
+                (*s) = (*p).stack[(*p).depth as usize];
                 break 'cases1;
             }
             38 | 95 | 39 | 82 | 37 | 40 => {
-                return object_record(p, rec);
+                return object_record(p, rec, words);
             }
             17 => {
-                return (*(&raw mut (*rec).dParm as *mut u32).offset(0isize)) == 8u32
-                    || (*(&raw mut (*rec).dParm as *mut u32).offset(0isize)) == 1u32;
+                return params[0] == 8u32 || params[0] == 1u32;
             }
             10 | 12 | 9 | 11 => {
-                let value: V = v(
-                    (*(&raw mut (*rec).dParm as *mut u32).offset(0isize) as i32) as f64,
-                    (*(&raw mut (*rec).dParm as *mut u32).offset(1isize) as i32) as f64,
-                );
+                let value: V = v((params[0] as i32) as f64, (params[1] as i32) as f64);
                 if (*rec).iType == 10u32 {
                     (*s).window = value;
                 } else if (*rec).iType == 12u32 {
@@ -2000,22 +1936,22 @@ unsafe fn translate_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool 
                 break 'cases1;
             }
             19 => {
-                (*s).fill = *(&raw mut (*rec).dParm as *mut u32).offset(0isize) as i32;
+                (*s).fill = params[0] as i32;
             }
             18 => {
-                (*s).mode = *(&raw mut (*rec).dParm as *mut u32).offset(0isize) as i32;
+                (*s).mode = params[0] as i32;
             }
             22 => {
-                (*s).align = *(&raw mut (*rec).dParm as *mut u32).offset(0isize);
+                (*s).align = params[0];
             }
             24 => {
-                (*s).text = *(&raw mut (*rec).dParm as *mut u32).offset(0isize);
+                (*s).text = params[0];
             }
             25 => {
-                (*s).bg = *(&raw mut (*rec).dParm as *mut u32).offset(0isize);
+                (*s).bg = params[0];
             }
             84 => {
-                return text_pdf(p, rec as *mut tagEMREXTTEXTOUTA);
+                return text_pdf(p, words);
             }
             43 | 42 => {
                 rectangle_pdf(
@@ -2025,17 +1961,13 @@ unsafe fn translate_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool 
                 );
             }
             27 => {
-                (*s).pos = point_pdf(
-                    s,
-                    (*(&raw mut (*rec).dParm as *mut u32).offset(0isize) as i32) as f64,
-                    (*(&raw mut (*rec).dParm as *mut u32).offset(1isize) as i32) as f64,
-                );
+                (*s).pos = point_pdf(s, (params[0] as i32) as f64, (params[1] as i32) as f64);
             }
             54 => {
                 line_to(p, (*(rec as *mut tagEMRLINETO)).ptl);
             }
             3 | 4 | 6 | 2 | 5 | 86 | 87 | 89 | 85 | 88 => {
-                poly_pdf(p, rec);
+                return poly_pdf(p, words);
             }
             76 => {
                 let r: *mut tagEMRBITBLT = rec as *mut tagEMRBITBLT;
@@ -2148,12 +2080,12 @@ unsafe fn write_page(p: *mut PdfPage, emf: *mut c_void, index: i32, b: PaperFram
         {
             let mut i: i32 = 0;
             while i < (*d).nimages {
-                if *(&raw mut (*p).referenced as *mut bool).offset(i as isize) {
+                if (*p).referenced[i as usize] {
                     fprintf(
                         f,
                         c"/Im%d %d 0 R ".as_ptr().cast_mut(),
                         i + 1,
-                        (*(&raw mut (*d).images as *mut PdfImage).offset(i as isize)).obj,
+                        (*d).images[i as usize].obj,
                     );
                 }
                 i += 1;
@@ -2232,7 +2164,7 @@ unsafe fn record_page(d: *mut Pdf, layout: *mut Json, s: *mut Json, index: i32) 
     if emf.is_null() {
         return false;
     }
-    let mut header: tagENHMETAHEADER = zeroed::<tagENHMETAHEADER>();
+    let mut header: tagENHMETAHEADER = tagENHMETAHEADER::default();
     ok = ((ok as i32) != 0
         && GetEnhMetaFileHeader(emf, (size_of::<tagENHMETAHEADER>() as u32), &raw mut header) != 0
         && header.nBytes < 128u32 * 1024u32 * 1024u32);
@@ -2261,16 +2193,16 @@ unsafe fn record_page(d: *mut Pdf, layout: *mut Json, s: *mut Json, index: i32) 
                     color: 0u32,
                     width: 1.0f64,
                     style: 0,
-                    ..zeroed()
+                    ..Default::default()
                 },
                 brush: PdfBrush {
                     color: ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
                         | ((255u8 as u32) << 16)),
-                    ..zeroed()
+                    ..Default::default()
                 },
                 font: PdfFont {
                     size: 12,
-                    ..zeroed()
+                    ..Default::default()
                 },
                 bg: ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
                     | ((255u8 as u32) << 16)),
@@ -2282,7 +2214,7 @@ unsafe fn record_page(d: *mut Pdf, layout: *mut Json, s: *mut Json, index: i32) 
                     right: w,
                     bottom: h,
                 },
-                ..zeroed()
+                ..Default::default()
             };
             ok = !(*p).objects.is_null()
                 && !(*p).raster.is_null()
@@ -2309,7 +2241,7 @@ pub unsafe extern "C" fn write_layout_pdf(
     order: *mut i32,
     n: i32,
 ) -> bool {
-    return write_styled_pdf(f, layout, order, n, zeroed::<SheetStyle>());
+    return write_styled_pdf(f, layout, order, n, SheetStyle::default());
 }
 
 #[no_mangle]
@@ -2423,4 +2355,53 @@ pub unsafe extern "C" fn write_styled_pdf(
     }
     free(d as *mut c_void);
     return ok;
+}
+
+#[cfg(test)]
+mod emf_tests {
+    #[test]
+    fn escaped_pdf_strings_cross_buffer_boundaries() {
+        let mut bytes = vec![0; 256];
+        bytes.extend_from_slice(b"(\\)\xff");
+        let mut encoded = Vec::new();
+        encode_pdf_string(&bytes, |chunk| encoded.extend_from_slice(chunk));
+        assert_eq!(
+            encoded,
+            format!(r"({}\(\\\)\377)", r"\000".repeat(256)).as_bytes()
+        );
+    }
+
+    #[test]
+    fn text_offsets_and_surrogates_are_bounded() {
+        assert_eq!(record_text(&[0x12345678], 2, 1), Some(&[0x1234u16][..]));
+        assert!(record_text(&[0], 1, 1).is_none());
+        assert!(record_text(&[0], 2, 2).is_none());
+        assert!(record_text(&[0], u32::MAX - 1, 2).is_none());
+        assert_eq!(label_width(&mut [0xd83d, 0xde00], false, false), 1.0);
+        assert_eq!(
+            label_width(&mut [97], false, true),
+            label_width(&mut [65], false, false)
+        );
+    }
+
+    use super::*;
+    #[test]
+    fn variable_length_points_respect_record_boundaries() {
+        let mut words = [0; 11];
+        words[6] = 2;
+        words[7..].copy_from_slice(&[1, (-3i32) as u32, 4, 5]);
+        assert_eq!(
+            poly_points(&words, false).unwrap().collect::<Vec<_>>(),
+            [(1.0, -3.0), (4.0, 5.0)]
+        );
+        assert!(poly_points(&words[..10], false).is_none());
+        words[7..9].copy_from_slice(&[0xffff0001, 0x0004fffd]);
+        assert_eq!(
+            poly_points(&words[..9], true).unwrap().collect::<Vec<_>>(),
+            [(1.0, -1.0), (-3.0, 4.0)]
+        );
+        assert!(poly_points(&words[..8], true).is_none());
+        words[6] = u32::MAX;
+        assert!(poly_points(&words, true).is_none());
+    }
 }

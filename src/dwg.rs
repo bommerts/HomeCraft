@@ -14,7 +14,7 @@ pub unsafe extern "C" fn find_converter(exe: *mut u16) -> bool {
                 let mut pattern: [u16; 260] = [0; 260];
                 if (SHGetFolderPathW(
                     null_mut::<c_void>(),
-                    *(&raw mut folders as *mut i32).offset(i as isize),
+                    folders[i as usize],
                     null_mut::<c_void>(),
                     SHGFP_TYPE_CURRENT as u32,
                     &raw mut root as *mut u16,
@@ -111,7 +111,7 @@ unsafe fn conversion_finished(mut process: *mut c_void) -> bool {
         if result != 0u32 + 0u32 + 1u32 {
             return false;
         }
-        let mut msg: tagMSG = zeroed::<tagMSG>();
+        let mut msg: tagMSG = tagMSG::default();
         while PeekMessageW(&raw mut msg, null_mut::<c_void>(), 15u32, 15u32, 1u32) != 0 {
             if msg.message == 18u32 {
                 PostQuitMessage(msg.wParam as i32);
@@ -138,17 +138,15 @@ unsafe fn convert(
     importing: bool,
     options: *mut Json,
 ) -> bool {
-    static mut versions: [*mut i8; 6] = unsafe {
-        [
-            c"ACAD2018".as_ptr().cast_mut(),
-            c"ACAD2013".as_ptr().cast_mut(),
-            c"ACAD2010".as_ptr().cast_mut(),
-            c"ACAD2007".as_ptr().cast_mut(),
-            c"ACAD2004".as_ptr().cast_mut(),
-            c"ACAD2000".as_ptr().cast_mut(),
-        ]
-    };
-    let mut version: *mut i8 = *(&raw mut versions as *mut *mut i8).offset(0isize);
+    static mut versions: [*mut i8; 6] = [
+        c"ACAD2018".as_ptr().cast_mut(),
+        c"ACAD2013".as_ptr().cast_mut(),
+        c"ACAD2010".as_ptr().cast_mut(),
+        c"ACAD2007".as_ptr().cast_mut(),
+        c"ACAD2004".as_ptr().cast_mut(),
+        c"ACAD2000".as_ptr().cast_mut(),
+    ];
+    let mut version: *mut i8 = versions[0];
     if !importing {
         {
             let mut i: i32 = 1;
@@ -156,9 +154,9 @@ unsafe fn convert(
                 if is(
                     options,
                     c"dwgVersion".as_ptr().cast_mut(),
-                    *(&raw mut versions as *mut *mut i8).offset(i as isize),
+                    versions[i as usize],
                 ) {
-                    version = *(&raw mut versions as *mut *mut i8).offset(i as isize);
+                    version = versions[i as usize];
                 }
                 i += 1;
             }
@@ -191,9 +189,9 @@ unsafe fn convert(
         cb: (size_of::<_STARTUPINFOW>() as u32),
         dwFlags: 1u32,
         wShowWindow: 0u16,
-        ..zeroed()
+        ..Default::default()
     };
-    let mut pi: _PROCESS_INFORMATION = zeroed::<_PROCESS_INFORMATION>();
+    let mut pi: _PROCESS_INFORMATION = _PROCESS_INFORMATION::default();
     let job: *mut c_void = CreateJobObjectW(null_mut::<_SECURITY_ATTRIBUTES>(), null_mut::<u16>());
     if job.is_null() {
         return false;
@@ -256,11 +254,11 @@ unsafe fn copy_dwg(source: *mut u16, dest: *mut u16) -> bool {
             c"AC10".as_ptr().cast_mut() as *mut c_void,
             4usize,
         ) == 0
-        && (*(&raw mut buffer as *mut u8).offset(4isize) as i32) >= 48
-        && (*(&raw mut buffer as *mut u8).offset(4isize) as i32) <= 57
-        && (*(&raw mut buffer as *mut u8).offset(5isize) as i32) >= 48
-        && (*(&raw mut buffer as *mut u8).offset(5isize) as i32) <= 57);
-    let mut file: FileOutput = zeroed::<FileOutput>();
+        && (buffer[4] as i32) >= 48
+        && (buffer[4] as i32) <= 57
+        && (buffer[5] as i32) >= 48
+        && (buffer[5] as i32) <= 57);
+    let mut file: FileOutput = FileOutput::default();
     let out: *mut c_void = (if (ok as i32) != 0 {
         begin_output(&raw mut file, dest)
     } else {
@@ -345,7 +343,7 @@ unsafe fn exchange(
     if exe.is_null() || (*exe) == 0 || path.is_null() || (*path) == 0 {
         return false;
     }
-    let mut guid: _GUID = zeroed::<_GUID>();
+    let mut guid: _GUID = _GUID::default();
     let mut id0: [u16; 40] = [0; 40];
     let mut base: [u16; 260] = [0; 260];
     let mut folder: [u16; 260] = [0; 260];

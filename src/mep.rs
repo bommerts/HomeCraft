@@ -92,8 +92,8 @@ pub unsafe extern "C" fn run_width(o: *mut Json) -> f64 {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[f64; 9]>() / size_of::<f64>()) as i32)) {
-                if (fabs((*(&raw mut nominal as *mut f64).offset(i as isize)) - s) < 1e-05f64) {
-                    return *(&raw mut diameter as *mut f64).offset(i as isize);
+                if (fabs(nominal[i as usize] - s) < 1e-05f64) {
+                    return diameter[i as usize];
                 }
                 i += 1;
             }
@@ -239,9 +239,8 @@ unsafe fn clean_run(pts: *mut Json) {
                     }
                 }
                 (*(*pts).child.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = j;
             }
@@ -327,14 +326,10 @@ unsafe fn clean_spec(r: *mut Json) {
                 -1i32,
                 -2i32,
                 0,
-                number(
-                    r,
-                    *(&raw mut numbers as *mut *mut i8).offset(i as isize),
-                    f32::NAN as f64,
-                ) as f64,
+                number(r, numbers[i as usize], f32::NAN as f64) as f64,
             ) <= 0)
             {
-                unset(r, *(&raw mut numbers as *mut *mut i8).offset(i as isize));
+                unset(r, numbers[i as usize]);
             }
             i += 1;
         }
@@ -544,16 +539,9 @@ unsafe fn migrate_mep(p: *mut Json) {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let mut set: *mut Json =
-                    find_id(sets, *(&raw mut names as *mut *mut i8).offset(i as isize));
+                let mut set: *mut Json = find_id(sets, names[i as usize]);
                 if set.is_null() && i >= 2 && (first as i32) != 0 {
-                    set = push(
-                        sets,
-                        copy(find_id(
-                            originals,
-                            *(&raw mut names as *mut *mut i8).offset(i as isize),
-                        )),
-                    );
+                    set = push(sets, copy(find_id(originals, names[i as usize])));
                 }
                 if set.is_null() || !upgrade {
                     {
@@ -582,19 +570,14 @@ unsafe fn migrate_mep(p: *mut Json) {
                         {
                             if (i == 2 && j == 0)
                                 || (i == 3 && j == 1)
-                                || !get(over, *(&raw mut layers as *mut *mut i8).offset(j as isize))
-                                    .is_null()
+                                || !get(over, layers[j as usize]).is_null()
                             {
                                 {
                                     j += 1;
                                     continue 'cycle2;
                                 }
                             }
-                            setbool(
-                                over,
-                                *(&raw mut layers as *mut *mut i8).offset(j as isize),
-                                false,
-                            );
+                            setbool(over, layers[j as usize], false);
                         }
                         j += 1;
                     }
@@ -788,9 +771,8 @@ unsafe fn run_path(p: *mut Json, o: *mut Json, path: *mut *mut V3) -> i32 {
                     }
                 }
                 (*out.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = b;
             }
@@ -847,7 +829,7 @@ pub unsafe extern "C" fn run_elbows(o: *mut Json) -> i32 {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct RunTip {
     pub i: i32,
     pub bit: i32,
@@ -925,9 +907,8 @@ unsafe fn junctions(p: *mut Json, level: *mut i8, host0: *mut Json, tees: *mut i
                                 }
                             }
                             (*tips.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = RunTip {
                                 i: i,
@@ -935,7 +916,7 @@ unsafe fn junctions(p: *mut Json, level: *mut i8, host0: *mut Json, tees: *mut i
                                 level: text(o, c"levelId".as_ptr().cast_mut()),
                                 system: text(run_info(o), c"system".as_ptr().cast_mut()),
                                 q: xy(at(pts, if k != 0 { (count(pts) - 1) } else { 0 })),
-                                ..zeroed()
+                                ..Default::default()
                             };
                         }
                         k += 1;
@@ -1090,36 +1071,20 @@ unsafe fn rectangular_leg(s: *mut Scene, a: V3, b: V3, side: V3, w: f64, h: f64,
     let v0: V3 = plus(x, y);
     let v1: V3 = plus(x, times(y, -1i32 as f64));
     let mut shift: [V3; 4] = [v0, v1, times(v0, -1i32 as f64), times(v1, -1i32 as f64)];
-    let mut lo: [V3; 4] = [zeroed::<V3>(); 4];
-    let mut hi: [V3; 4] = [zeroed::<V3>(); 4];
+    let mut lo: [V3; 4] = [V3::default(); 4];
+    let mut hi: [V3; 4] = [V3::default(); 4];
     {
         let mut k: i32 = 0;
         while k < 4 {
             {
-                (*(&raw mut lo as *mut V3).offset(k as isize)) =
-                    plus(a, *(&raw mut shift as *mut V3).offset(k as isize));
-                (*(&raw mut hi as *mut V3).offset(k as isize)) =
-                    plus(b, *(&raw mut shift as *mut V3).offset(k as isize));
+                lo[k as usize] = plus(a, shift[k as usize]);
+                hi[k as usize] = plus(b, shift[k as usize]);
             }
             k += 1;
         }
     }
-    model_quad(
-        s,
-        *(&raw mut lo as *mut V3).offset(0isize),
-        *(&raw mut lo as *mut V3).offset(1isize),
-        *(&raw mut lo as *mut V3).offset(2isize),
-        *(&raw mut lo as *mut V3).offset(3isize),
-        rgb,
-    );
-    model_quad(
-        s,
-        *(&raw mut hi as *mut V3).offset(3isize),
-        *(&raw mut hi as *mut V3).offset(2isize),
-        *(&raw mut hi as *mut V3).offset(1isize),
-        *(&raw mut hi as *mut V3).offset(0isize),
-        rgb,
-    );
+    model_quad(s, lo[0], lo[1], lo[2], lo[3], rgb);
+    model_quad(s, hi[3], hi[2], hi[1], hi[0], rgb);
     {
         let mut k: i32 = 0;
         while k < 4 {
@@ -1127,10 +1092,10 @@ unsafe fn rectangular_leg(s: *mut Scene, a: V3, b: V3, side: V3, w: f64, h: f64,
                 let j: i32 = (k + 1) % 4;
                 model_quad(
                     s,
-                    *(&raw mut lo as *mut V3).offset(k as isize),
-                    *(&raw mut hi as *mut V3).offset(k as isize),
-                    *(&raw mut hi as *mut V3).offset(j as isize),
-                    *(&raw mut lo as *mut V3).offset(j as isize),
+                    lo[k as usize],
+                    hi[k as usize],
+                    hi[j as usize],
+                    lo[j as usize],
                     rgb,
                 );
             }
@@ -1217,7 +1182,7 @@ unsafe fn duct_legs(s: *mut Scene, path: *mut V3, n: i32, w: f64, h: f64, rgb: u
 
 unsafe fn run_fitting(s: *mut Scene, center: V3, r: f64, sides: i32, rgb: u32) {
     let bands: i32 = sides / 2;
-    let mut ring: [[V3; 16]; 2] = [[zeroed::<V3>(); 16]; 2];
+    let mut ring: [[V3; 16]; 2] = [[V3::default(); 16]; 2];
     {
         let mut i: i32 = 0;
         'cycle1: while i <= bands {
@@ -1259,10 +1224,7 @@ unsafe fn run_fitting(s: *mut Scene, center: V3, r: f64, sides: i32, rgb: u32) {
                         {
                             let j: i32 = (k + 1) % sides;
                             if i < bands {
-                                transmute::<
-                                    *mut c_void,
-                                    unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32),
-                                >((*s).triangle)(
+                                (*s).triangle.emit(
                                     (*s).user,
                                     *lower.offset(k as isize),
                                     *upper.offset(k as isize),
@@ -1271,10 +1233,7 @@ unsafe fn run_fitting(s: *mut Scene, center: V3, r: f64, sides: i32, rgb: u32) {
                                 );
                             }
                             if i > 1 {
-                                transmute::<
-                                    *mut c_void,
-                                    unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32),
-                                >((*s).triangle)(
+                                (*s).triangle.emit(
                                     (*s).user,
                                     *lower.offset(k as isize),
                                     *upper.offset(j as isize),
@@ -1429,7 +1388,7 @@ pub unsafe extern "C" fn run_model(s: *mut Scene, o: *mut Json, overlay: bool) {
 /* Pipe and duct tools use the same sketch editor as open trim paths. */
 
 #[no_mangle]
-pub unsafe extern "C" fn mep_tool_kind(cmd: i32) -> *mut i8 {
+pub extern "C" fn mep_tool_kind(cmd: i32) -> *mut i8 {
     'cases1: {
         match cmd {
             COLD => {
@@ -1516,7 +1475,7 @@ unsafe fn point_target(s: *mut Target, q: V, key: *mut i8) {
 
 unsafe fn line_target(s: *mut Target, a: V, b: V) {
     let mut d: f64 = 0.0;
-    let mut q: V = zeroed::<V>();
+    let mut q: V = V::default();
     if !(*s).guided {
         q = closest((*s).raw, a, b);
         d = dist(q, (*s).raw);
@@ -1545,7 +1504,7 @@ unsafe fn line_target(s: *mut Target, a: V, b: V) {
     }
 }
 
-unsafe fn guide_point(from: V, raw: V, diagonal: bool, grid: f64) -> V {
+fn guide_point(from: V, raw: V, diagonal: bool, grid: f64) -> V {
     let delta: V = sub(raw, from);
     if diagonal {
         let a: f64 = floor((atan2(delta.y, delta.x) * 4.0f64) / 3.141592653589793f64 + 0.5f64)
@@ -2243,7 +2202,7 @@ unsafe fn run_install(pts: *mut Json, keep: bool) {
         };
     }
     select_one(r);
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     changed(true);
 }
 
@@ -2345,7 +2304,7 @@ pub unsafe extern "C" fn run_click(raw: V, keys: u64) {
             value
         };
     }
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     status();
     redraw();
 }
@@ -2362,8 +2321,7 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
     }
     if key == 8 || key == 46 {
         if (*(&raw mut app.typed as *mut i8)) != 0 {
-            (*(&raw mut app.typed as *mut i8)
-                .offset((strlen(&raw mut app.typed as *mut i8) - 1usize) as isize)) = 0 as i8;
+            app.typed[(strlen(&raw mut app.typed as *mut i8) - 1usize) as usize] = 0 as i8;
         }
         status();
         return true;
@@ -2421,7 +2379,7 @@ pub unsafe extern "C" fn run_key(key: i32) -> bool {
         );
         build_leg(b, false, true, null_mut::<i8>());
     }
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     redraw();
     status();
     return true;
@@ -2615,15 +2573,14 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
     let mut length2: [i8; 64] = [0; 64];
     let mut height: [i8; 96] = [0; 96];
     let mut fit: [i8; 80] = [0; 80];
-    let mut f: [Setting; 25] = [zeroed::<Setting>(); 25];
+    let mut f: [Setting; 25] = [Setting::default(); 25];
     let mut n: i32 = 0;
     if !defaults {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"kind".as_ptr().cast_mut(),
             label: if (duct as i32) != 0 {
@@ -2639,12 +2596,11 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             items: types,
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"size".as_ptr().cast_mut(),
         label: if (duct as i32) != 0 {
@@ -2656,15 +2612,14 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
         initial: 1.0f64,
         min: 0.01f64,
         max: 240.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if !duct {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"material".as_ptr().cast_mut(),
             label: wide_ptr!("Material"),
@@ -2683,12 +2638,11 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             c"flex-duct".as_ptr().cast_mut(),
         )
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"shape".as_ptr().cast_mut(),
             label: wide_ptr!("Duct shape"),
@@ -2697,14 +2651,13 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"round=Round|rect=Rectangular".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"ductWidth".as_ptr().cast_mut(),
             label: wide_ptr!("Rectangular width"),
@@ -2712,14 +2665,13 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             initial: 14.0f64,
             min: 2.0f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"ductHeight".as_ptr().cast_mut(),
             label: wide_ptr!("Rectangular height"),
@@ -2727,7 +2679,7 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             initial: 8.0f64,
             min: 2.0f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if is(
@@ -2735,12 +2687,11 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
         c"kind".as_ptr().cast_mut(),
         c"drain".as_ptr().cast_mut(),
     ) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"slope".as_ptr().cast_mut(),
             label: wide_ptr!("Fall in inches per foot"),
@@ -2748,15 +2699,14 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             initial: 0.25f64,
             min: 0.0f64,
             max: 12.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"elevation".as_ptr().cast_mut(),
         label: wide_ptr!("Route"),
@@ -2767,14 +2717,13 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
         options: c"joists=Floor joists|ceiling=Ceiling|custom=Custom"
             .as_ptr()
             .cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"z".as_ptr().cast_mut(),
         label: wide_ptr!("Custom center height"),
@@ -2782,33 +2731,31 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
         initial: (if (duct as i32) != 0 { 84 } else { 48 }) as f64,
         min: -10000i32 as f64,
         max: 10000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if defaults {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"_reset".as_ptr().cast_mut(),
             label: wide_ptr!("Restore original defaults"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     } else {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Plan label"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         let rise: f64 = default_rise(draft);
         setbool(
@@ -2821,24 +2768,22 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             c"endRise".as_ptr().cast_mut(),
             (get(draft, c"riseEnd".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
         );
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"startRise".as_ptr().cast_mut(),
             label: wide_ptr!("Vertical leg at start"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"riseStart".as_ptr().cast_mut(),
             label: wide_ptr!("Start height above floor"),
@@ -2846,26 +2791,24 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             initial: rise,
             min: -10000i32 as f64,
             max: 10000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"endRise".as_ptr().cast_mut(),
             label: wide_ptr!("Vertical leg at end"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"riseEnd".as_ptr().cast_mut(),
             label: wide_ptr!("End height above floor"),
@@ -2873,14 +2816,13 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
             initial: rise,
             min: -10000i32 as f64,
             max: 10000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connections"),
             path: c"_reverse".as_ptr().cast_mut(),
             label: if (is(
@@ -2895,21 +2837,20 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                 wide_ptr!("Reverse direction")
             },
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
         if flag(draft, c"auto".as_ptr().cast_mut()) {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Connections"),
                 path: c"auto".as_ptr().cast_mut(),
                 label: wide_ptr!("Allow automatic rerouting"),
                 type_: CHECK_BOX,
                 initial: 1.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if !visiting_specs() {
@@ -2920,12 +2861,11 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                 &raw mut height as *mut i8,
                 &raw mut fit as *mut i8,
             );
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Measurements"),
                 path: c"_total".as_ptr().cast_mut(),
                 label: wide_ptr!("Length"),
@@ -2934,14 +2874,13 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut length0 as *mut i8,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Measurements"),
                 path: c"_plan".as_ptr().cast_mut(),
                 label: wide_ptr!("Plan length"),
@@ -2950,14 +2889,13 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut length2 as *mut i8,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Measurements"),
                 path: c"_height".as_ptr().cast_mut(),
                 label: wide_ptr!("Centerline"),
@@ -2966,14 +2904,13 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut height as *mut i8,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Measurements"),
                 path: c"_fittings".as_ptr().cast_mut(),
                 label: wide_ptr!("Fittings"),
@@ -2982,15 +2919,14 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut fit as *mut i8,
-                ..zeroed()
+                ..Default::default()
             };
             if flag(draft, c"auto".as_ptr().cast_mut()) {
-                (*(&raw mut f as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                f[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = Setting {
+                } as usize] = Setting {
                     page: wide_ptr!("Measurements"),
                     path: c"_origin".as_ptr().cast_mut(),
                     label: wide_ptr!("Origin"),
@@ -3003,7 +2939,7 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
                     } else {
                         c"Connect Fixtures".as_ptr().cast_mut()
                     },
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
         }
@@ -3019,7 +2955,7 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         if (is(
@@ -3251,9 +3187,8 @@ pub unsafe extern "C" fn mep_schedule(p: *mut Json, level: *mut i8, hvac: bool) 
                     }
                 }
                 (*groups.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = RunGroup {
                     level: text(r, c"levelId".as_ptr().cast_mut()),
@@ -3354,10 +3289,7 @@ pub unsafe extern "C" fn mep_schedule(p: *mut Json, level: *mut i8, hvac: bool) 
             {
                 let mut k: i32 = 0;
                 while (k < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                    push(
-                        row,
-                        string_value(*(&raw mut values as *mut *mut i8).offset(k as isize)),
-                    );
+                    push(row, string_value(values[k as usize]));
                     k += 1;
                 }
             }

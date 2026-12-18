@@ -9,7 +9,7 @@ const MEP_PAGE: i32 = 6;
 const OTHER_PAGE: i32 = 7;
 const MANAGER: i32 = 8;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Section {
     pub id: *mut i8,
     pub page: *mut u16,
@@ -228,12 +228,8 @@ unsafe fn section_for(key: *mut i8) -> Section {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[Section; 41]>() / size_of::<Section>()) as i32)) {
-            if strcmp(
-                (*(&raw mut sections as *mut Section).offset(i as isize)).id,
-                key,
-            ) == 0
-            {
-                return *(&raw mut sections as *mut Section).offset(i as isize);
+            if strcmp(sections[i as usize].id, key) == 0 {
+                return sections[i as usize];
             }
             i += 1;
         }
@@ -348,7 +344,7 @@ unsafe fn technique_defaults() {
             options: c"Right-drag with a camera tool to use the alternate technique."
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -356,7 +352,7 @@ unsafe fn technique_defaults() {
         target: values,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         put(
@@ -574,7 +570,7 @@ pub unsafe extern "C" fn default_fields_for(key: *mut i8) -> *mut Json {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Batch {
     pub entry: *mut Json,
     pub section: Section,
@@ -591,7 +587,7 @@ struct Entry {
     pub provider: *mut Batch,
 }
 unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
-    let mut groups: [Batch; 128] = [zeroed::<Batch>(); 128];
+    let mut groups: [Batch; 128] = [Batch::default(); 128];
     let mut n: i32 = 0;
     let mut total: i32 = 0;
     'to_done: {
@@ -609,18 +605,14 @@ unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
                     let mut k: i32 = 0;
                     while (k < n
                         && (s.provider >= CABINET_PAGE
-                            || (*(&raw mut groups as *mut Batch).offset(k as isize))
-                                .section
-                                .provider
-                                != s.provider))
+                            || groups[k as usize].section.provider != s.provider))
                     {
                         k += 1;
                     }
                     if k == n {
                         let g: *mut Batch = (&raw mut groups as *mut Batch).offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         }
                             as isize);
@@ -640,8 +632,7 @@ unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
                             break 'to_done;
                         }
                     }
-                    let fields: *mut Json =
-                        (*(&raw mut groups as *mut Batch).offset(k as isize)).fields;
+                    let fields: *mut Json = groups[k as usize].fields;
                     {
                         let mut j: i32 = 0;
                         while j < count(fields) {
@@ -733,9 +724,8 @@ unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
                                         used,
                                     );
                                     (*fields.offset({
-                                        let place = &raw mut used;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = used;
+                                        used += 1;
                                         old
                                     }
                                         as isize)) = Setting {
@@ -770,7 +760,7 @@ unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
                 owner: h,
                 initial_page: null_mut::<u16>(),
                 defaults: defaults,
-                ..zeroed()
+                ..Default::default()
             };
             if (inspect_settings(&raw mut ui) as i32) != 0 && count(changes) != 0 {
                 let mut ok: bool = true;
@@ -819,8 +809,8 @@ unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
         let mut i: i32 = 0;
         while i < n {
             {
-                drop((*(&raw mut groups as *mut Batch).offset(i as isize)).fields);
-                drop((*(&raw mut groups as *mut Batch).offset(i as isize)).changes);
+                drop(groups[i as usize].fields);
+                drop(groups[i as usize].changes);
             }
             i += 1;
         }
@@ -858,13 +848,11 @@ pub unsafe extern "C" fn category_defaults(first: *mut i8) {
                                 && n < ((size_of::<[*mut Json; 128]>() / size_of::<*mut Json>())
                                     as i32))
                             {
-                                (*(&raw mut wanted as *mut *mut Json).offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                wanted[{
+                                    let old = n;
+                                    n += 1;
                                     old
-                                }
-                                    as isize)) = entry;
+                                } as usize] = entry;
                             }
                         }
                         k += 1;
@@ -880,7 +868,7 @@ pub unsafe extern "C" fn category_defaults(first: *mut i8) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct TreeRow {
     pub item: *mut Json,
     pub node: *mut c_void,
@@ -901,6 +889,21 @@ struct DefaultTree {
     pub search: bool,
     pub first: *mut i8,
 }
+impl Default for DefaultTree {
+    fn default() -> Self {
+        Self {
+            layout: Default::default(),
+            tree: null_mut(),
+            rows: [Default::default(); 128],
+            n: 0,
+            anchor: 0,
+            updating: false,
+            search: false,
+            first: null_mut(),
+        }
+    }
+}
+
 unsafe fn row_index(d: *mut DefaultTree, node0: *mut c_void) -> i32 {
     if node0.is_null() {
         return -1i32;
@@ -908,7 +911,7 @@ unsafe fn row_index(d: *mut DefaultTree, node0: *mut c_void) -> i32 {
     {
         let mut i: i32 = 0;
         while i < (*d).n {
-            if (*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).node == node0 {
+            if (*d).rows[i as usize].node == node0 {
                 return i;
             }
             i += 1;
@@ -930,13 +933,13 @@ unsafe fn tree_cursor(d: *mut DefaultTree) -> i32 {
 }
 
 unsafe fn unfolded(d: *mut DefaultTree, i: i32) -> bool {
-    let parent: i32 = (*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).parent;
-    return (((*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).visible as i32) != 0
+    let parent: i32 = (*d).rows[i as usize].parent;
+    return (((*d).rows[i as usize].visible as i32) != 0
         && (parent < 0
             || ((SendMessageW(
                 (*d).tree,
                 (4352 + 39) as u32,
-                (*(&raw mut (*d).rows as *mut TreeRow).offset(parent as isize)).node as u64,
+                (*d).rows[parent as usize].node as u64,
                 32i64,
             ) as u32)
                 & 32u32)
@@ -954,9 +957,7 @@ unsafe fn selected_entries(d: *mut DefaultTree, entries: *mut *mut Json) -> i32 
                     && (*id((*r).item) as i32) != 0
                     && ((((*r).chosen as i32) != 0 && (unfolded(d, i) as i32) != 0)
                         || ((*r).parent >= 0
-                            && ((*(&raw mut (*d).rows as *mut TreeRow).offset((*r).parent as isize))
-                                .chosen as i32)
-                                != 0))
+                            && ((*d).rows[(*r).parent as usize].chosen as i32) != 0))
                 {
                     if !entries.is_null() {
                         (*entries.offset(n as isize)) = (*r).item;
@@ -1004,7 +1005,7 @@ unsafe fn tree_select(h: *mut c_void, d: *mut DefaultTree, i: i32, ctrl: bool, s
         {
             let mut k: i32 = 0;
             while k < (*d).n {
-                (*(&raw mut (*d).rows as *mut TreeRow).offset(k as isize)).chosen = false;
+                (*d).rows[k as usize].chosen = false;
                 k += 1;
             }
         }
@@ -1014,14 +1015,13 @@ unsafe fn tree_select(h: *mut c_void, d: *mut DefaultTree, i: i32, ctrl: bool, s
             let mut k: i32 = if (*d).anchor < i { (*d).anchor } else { i };
             while k <= (if (*d).anchor > i { (*d).anchor } else { i }) {
                 if unfolded(d, k) {
-                    (*(&raw mut (*d).rows as *mut TreeRow).offset(k as isize)).chosen = true;
+                    (*d).rows[k as usize].chosen = true;
                 }
                 k += 1;
             }
         }
     } else {
-        (*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).chosen =
-            !ctrl || !(*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).chosen;
+        (*d).rows[i as usize].chosen = !ctrl || !(*d).rows[i as usize].chosen;
         (*d).anchor = i;
     }
     (*d).updating = true;
@@ -1029,13 +1029,13 @@ unsafe fn tree_select(h: *mut c_void, d: *mut DefaultTree, i: i32, ctrl: bool, s
         (*d).tree,
         (4352 + 11) as u32,
         9u64,
-        (*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).node as i64,
+        (*d).rows[i as usize].node as i64,
     ) as i32);
     (SendMessageW(
         (*d).tree,
         (4352 + 20) as u32,
         0u64,
-        (*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).node as i64,
+        (*d).rows[i as usize].node as i64,
     ) as i32);
     (*d).updating = false;
     tree_detail(h, d);
@@ -1091,12 +1091,11 @@ unsafe fn tree_filter(h: *mut c_void, d: *mut DefaultTree) {
         while (!word.is_null()
             && n < ((size_of::<[*mut u16; 128]>() / size_of::<*mut u16>()) as i32))
         {
-            (*(&raw mut words as *mut *mut u16).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            words[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = word;
+            } as usize] = word;
             word = wcstok_s(null_mut::<u16>(), wide_ptr!(" \t\r\n"), &raw mut ctx);
         }
     }
@@ -1123,8 +1122,7 @@ unsafe fn tree_filter(h: *mut c_void, d: *mut DefaultTree) {
                 (*r).visible = (show_group as i32) != 0
                     || (contains_words((*r).item, &raw mut words as *mut *mut u16, n) as i32) != 0;
                 if (*r).parent >= 0 && ((*r).visible as i32) != 0 {
-                    (*(&raw mut (*d).rows as *mut TreeRow).offset((*r).parent as isize)).visible =
-                        true;
+                    (*d).rows[(*r).parent as usize].visible = true;
                 }
             }
             i += 1;
@@ -1150,7 +1148,7 @@ unsafe fn tree_filter(h: *mut c_void, d: *mut DefaultTree) {
                     text((*r).item, c"label".as_ptr().cast_mut()),
                 );
                 let parent: *mut c_void = if (*r).parent >= 0 {
-                    (*(&raw mut (*d).rows as *mut TreeRow).offset((*r).parent as isize)).node
+                    (*d).rows[(*r).parent as usize].node
                 } else {
                     ((-65536i32 as u64) as *mut c_void)
                 };
@@ -1163,7 +1161,7 @@ unsafe fn tree_filter(h: *mut c_void, d: *mut DefaultTree) {
                     mask: (1 | 4) as u32,
                     pszText: &raw mut text0 as *mut u16,
                     lParam: i as i64,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 (*r).node =
                     SendMessageW((*d).tree, (4352 + 50) as u32, 0u64, &raw mut insert as i64)
@@ -1175,8 +1173,7 @@ unsafe fn tree_filter(h: *mut c_void, d: *mut DefaultTree) {
                     if ((*d).search as i32) != 0
                         && (*r).parent >= 0
                         && (contains_words(
-                            (*(&raw mut (*d).rows as *mut TreeRow).offset((*r).parent as isize))
-                                .item,
+                            (*d).rows[(*r).parent as usize].item,
                             &raw mut words as *mut *mut u16,
                             n,
                         ) as i32)
@@ -1186,10 +1183,7 @@ unsafe fn tree_filter(h: *mut c_void, d: *mut DefaultTree) {
                     }
                     if ((*d).search as i32) != 0
                         && n == 1
-                        && _wcsicmp(
-                            *(&raw mut words as *mut *mut u16).offset(0isize),
-                            &raw mut text0 as *mut u16,
-                        ) == 0
+                        && _wcsicmp(words[0], &raw mut text0 as *mut u16) == 0
                     {
                         score = 2;
                     }
@@ -1233,11 +1227,7 @@ unsafe fn edit_selected(h: *mut c_void, d: *mut DefaultTree) {
     {
         let mut i: i32 = 0;
         while i < n {
-            if strcmp(
-                id(*(&raw mut wanted as *mut *mut Json).offset(i as isize)),
-                c"layers".as_ptr().cast_mut(),
-            ) == 0
-            {
+            if strcmp(id(wanted[i as usize]), c"layers".as_ptr().cast_mut()) == 0 {
                 EndDialog(h, 1i64);
                 panel(P_LAYERS);
                 return;
@@ -1246,7 +1236,7 @@ unsafe fn edit_selected(h: *mut c_void, d: *mut DefaultTree) {
         }
     }
     if n == 1 {
-        default_editor(id(*(&raw mut wanted as *mut *mut Json).offset(0isize)));
+        default_editor(id(wanted[0]));
     } else {
         batch_defaults(h, &raw mut wanted as *mut *mut Json, n);
     }
@@ -1271,7 +1261,7 @@ unsafe extern "C" fn defaults_tree_input(
                 x: ((((lp as u64) & 65535u64) as u16) as i16) as i32,
                 y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
             },
-            ..zeroed()
+            ..Default::default()
         };
         (SendMessageW(tree, (4352 + 17) as u32, 0u64, &raw mut ht as i64) as *mut c_void);
         if !ht.hItem.is_null() && (ht.flags & (((4 | 2) | 32) as u32)) != 0 {
@@ -1306,34 +1296,32 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut DefaultTree);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 6] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 11,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 6] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 11,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         d = lp as *mut DefaultTree;
         SetWindowLongPtrW(
             h,
@@ -1373,16 +1361,14 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                     }
                     let entry: *mut Json = at(items, i);
                     let children: *mut Json = get(entry, c"children".as_ptr().cast_mut());
-                    (*(&raw mut (*d).rows as *mut TreeRow).offset({
-                        let place = &raw mut (*d).n;
-                        let old = *place;
-                        *place += 1;
+                    (*d).rows[{
+                        let old = (*d).n;
+                        (*d).n += 1;
                         old
-                    }
-                        as isize)) = TreeRow {
+                    } as usize] = TreeRow {
                         item: entry,
                         parent: -1i32,
-                        ..zeroed()
+                        ..Default::default()
                     };
                     {
                         let mut j: i32 = 0;
@@ -1391,16 +1377,14 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                                 if (*d).n == 128 {
                                     break 'cycle2;
                                 }
-                                (*(&raw mut (*d).rows as *mut TreeRow).offset({
-                                    let place = &raw mut (*d).n;
-                                    let old = *place;
-                                    *place += 1;
+                                (*d).rows[{
+                                    let old = (*d).n;
+                                    (*d).n += 1;
                                     old
-                                }
-                                    as isize)) = TreeRow {
+                                } as usize] = TreeRow {
                                     item: at(children, j),
                                     parent: parent,
-                                    ..zeroed()
+                                    ..Default::default()
                                 };
                             }
                             j += 1;
@@ -1429,9 +1413,7 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                                 (*d).tree,
                                 (4352 + 2) as u32,
                                 2u64,
-                                (*(&raw mut (*d).rows as *mut TreeRow)
-                                    .offset((*row).parent as isize))
-                                .node as i64,
+                                (*d).rows[(*row).parent as usize].node as i64,
                             ) as i32);
                         }
                         tree_select(h, d, i, false, false);
@@ -1466,8 +1448,7 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             let ev: *mut tagNMTREEVIEWW = n as *mut tagNMTREEVIEWW;
             let i: i32 = row_index(d, (*ev).itemNew.hItem);
             if i >= 0 && !(*d).search {
-                (*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).expanded =
-                    (*ev).action == 2u32;
+                (*d).rows[i as usize].expanded = (*ev).action == 2u32;
             }
             tree_detail(h, d);
         } else if (*n).code == (-12i32 as u32) {
@@ -1480,10 +1461,7 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 if i >= 0 && i < (*d).n {
                     (*ev).nmcd.uItemState &= !1 as u32;
                     (*ev).clrText = ui_palette.text;
-                    (*ev).clrTextBk = if ((*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize))
-                        .chosen as i32)
-                        != 0
-                    {
+                    (*ev).clrTextBk = if ((*d).rows[i as usize].chosen as i32) != 0 {
                         ui_palette.pressed
                     } else {
                         ui_palette.field
@@ -1495,10 +1473,7 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             return 1i64;
         } else if (*n).code == (-3i32 as u32) || (*n).code == (-4i32 as u32) {
             let i: i32 = tree_cursor(d);
-            if (i < 0
-                || ((*n).code == (-3i32 as u32)
-                    && (*id((*(&raw mut (*d).rows as *mut TreeRow).offset(i as isize)).item)) == 0))
-            {
+            if (i < 0 || ((*n).code == (-3i32 as u32) && (*id((*d).rows[i as usize].item)) == 0)) {
                 return 0i64;
             }
             if (*n).code == (-3i32 as u32) {
@@ -1533,7 +1508,7 @@ unsafe extern "C" fn defaults_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
 pub unsafe extern "C" fn default_settings(first: *mut i8) {
     let mut d: DefaultTree = DefaultTree {
         first: first,
-        ..zeroed()
+        ..Default::default()
     };
     native_dialog(
         app.instance,

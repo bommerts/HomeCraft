@@ -77,16 +77,8 @@ unsafe fn usage(p: *mut Json, tag: *mut Json) -> i32 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            if (words(
-                text(tag, c"type".as_ptr().cast_mut()),
-                *(&raw mut keys as *mut *mut i8).offset(i as isize),
-            ) as i32)
-                != 0
-                || (words(
-                    room_name(app.lib, p, tag),
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                ) as i32)
-                    != 0
+            if (words(text(tag, c"type".as_ptr().cast_mut()), keys[i as usize]) as i32) != 0
+                || (words(room_name(app.lib, p, tag), keys[i as usize]) as i32) != 0
             {
                 return KITCHEN_SPACE + i;
             }
@@ -96,7 +88,7 @@ unsafe fn usage(p: *mut Json, tag: *mut Json) -> i32 {
     return GENERAL_SPACE;
 }
 
-unsafe fn wet(u: i32) -> bool {
+fn wet(u: i32) -> bool {
     return u == BATH_SPACE || u == LAUNDRY_SPACE || u == GARAGE_SPACE || u == UTILITY_SPACE;
 }
 
@@ -151,24 +143,11 @@ unsafe fn fixture_kind(o: *mut Json) -> i32 {
     };
 }
 
-unsafe fn valid_host(w: *mut Json) -> bool {
-    return !is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"divider".as_ptr().cast_mut(),
-    ) && !is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"railing".as_ptr().cast_mut(),
-    ) && !is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"deck-railing".as_ptr().cast_mut(),
-    ) && !is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"slab-footing".as_ptr().cast_mut(),
-    );
+fn valid_host(w: PlanRef<'_>) -> bool {
+    return !w.is(c"kind", c"divider")
+        && !w.is(c"kind", c"railing")
+        && !w.is(c"kind", c"deck-railing")
+        && !w.is(c"kind", c"slab-footing");
 }
 
 unsafe fn catalog(key: *mut i8) -> *mut Json {
@@ -176,7 +155,7 @@ unsafe fn catalog(key: *mut i8) -> *mut Json {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Context {
     pub p: *mut Json,
     pub level: *mut Json,
@@ -186,7 +165,7 @@ struct Context {
     pub automatic: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Mount {
     pub w: *mut Json,
     pub cab: *mut Json,
@@ -202,14 +181,16 @@ unsafe fn mount_near(ctx: *mut Context, p: V, radius: f64) -> Mount {
     let mut m: Mount = Mount {
         distance: radius,
         room: -1i32,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(walls) {
             {
                 let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), id((*ctx).level)) || !valid_host(w) {
+                if !is(w, c"levelId".as_ptr().cast_mut(), id((*ctx).level))
+                    || !valid_host(PlanRef::from_raw(w))
+                {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -299,7 +280,7 @@ unsafe fn counter_at(ctx: *mut Context, m: Mount) -> *mut Json {
 unsafe fn cabinet_side(ctx: *mut Context, p: V) -> Mount {
     let mut best: Mount = Mount {
         distance: 8.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     let objs: *mut Json = get((*ctx).p, c"objects".as_ptr().cast_mut());
     {
@@ -387,7 +368,7 @@ unsafe fn cabinet_side(ctx: *mut Context, p: V) -> Mount {
                                     point: spot,
                                     n: n,
                                     distance: out,
-                                    ..zeroed()
+                                    ..Default::default()
                                 };
                             }
                         }
@@ -455,7 +436,7 @@ pub unsafe extern "C" fn drag_device(o: *mut Json, pos: V) -> bool {
         cfg: get(settings(plan()), c"electrical".as_ptr().cast_mut()),
         faces: &raw mut app.faces,
         before: 0,
-        ..zeroed()
+        ..Default::default()
     };
     let m: Mount = mount_near(&raw mut ctx, pos, 36.0f64);
     if m.w.is_null()
@@ -521,11 +502,7 @@ unsafe fn place(
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                setnum(
-                    o,
-                    *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                    num(it, *(&raw mut fields as *mut *mut i8).offset(i as isize)),
-                );
+                setnum(o, fields[i as usize], num(it, fields[i as usize]));
                 i += 1;
             }
         }
@@ -689,7 +666,7 @@ unsafe fn place_device(
         cfg: cfg,
         faces: faces,
         before: 0,
-        ..zeroed()
+        ..Default::default()
     };
     let use_: bool = option(cfg, c"useDefaultHeights".as_ptr().cast_mut(), true);
     let specific: bool = cmd < EL_OUTLET || cmd > EL_ADD_LIGHT;
@@ -895,7 +872,7 @@ const GLAZING: i32 = -3;
 const DOORWAY: i32 = -2;
 const OBSTACLE: i32 = -1;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Mark {
     pub lo: f64,
     pub hi: f64,
@@ -904,7 +881,7 @@ struct Mark {
     pub source: *mut Json,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Edge {
     pub wall: *mut Json,
     pub a: V,
@@ -923,7 +900,7 @@ struct Piece {
     pub hi: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Pieces {
     pub a: *mut Piece,
     pub n: i32,
@@ -941,9 +918,8 @@ unsafe fn mark(e: *mut Edge, lo: f64, hi: f64, z: f64, kind: i32, source: *mut J
         ) as *mut Mark);
     }
     (*(*e).mark.offset({
-        let place = &raw mut (*e).count;
-        let old = *place;
-        *place += 1;
+        let old = (*e).count;
+        (*e).count += 1;
         old
     } as isize)) = Mark {
         lo: lo,
@@ -975,9 +951,8 @@ unsafe fn usable(pieces: *mut Pieces, index: i32, a: f64, b: f64) {
         ) as *mut Piece);
     }
     (*(*pieces).a.offset({
-        let place = &raw mut (*pieces).n;
-        let old = *place;
-        *place += 1;
+        let old = (*pieces).n;
+        (*pieces).n += 1;
         old
     } as isize)) = Piece {
         edge: index,
@@ -1029,7 +1004,7 @@ unsafe fn edges_of(ctx: *mut Context, r: Room, pieces: *mut Pieces) -> *mut Edge
                 (*e).u = u;
                 (*e).n = perp(u);
                 (*e).wall = span.wall;
-                if !valid_host((*e).wall) || (*e).len < 0.01f64 {
+                if !valid_host(PlanRef::from_raw((*e).wall)) || (*e).len < 0.01f64 {
                     {
                         k += 1;
                         continue 'cycle2;
@@ -1298,7 +1273,7 @@ unsafe fn station(
             sub(point0, pt((*e).wall, c"a".as_ptr().cast_mut())),
             unit(vec((*e).wall)),
         ),
-        ..zeroed()
+        ..Default::default()
     };
     return placed_on(
         ctx,
@@ -1389,7 +1364,7 @@ unsafe fn service_counter(
     nlights: *mut i32,
 ) -> bool {
     let mut any: bool = false;
-    let mut run: Mark = zeroed::<Mark>();
+    let mut run: Mark = Mark::default();
     let mut active: bool = false;
     {
         let mut j: i32 = 0;
@@ -1397,7 +1372,7 @@ unsafe fn service_counter(
             {
                 let end: bool = j == (*e).count;
                 let m: Mark = (if (end as i32) != 0 {
-                    zeroed::<Mark>()
+                    Mark::default()
                 } else {
                     (*(*e).mark.offset(j as isize))
                 });
@@ -1454,8 +1429,8 @@ unsafe fn service_counter(
                             ctx,
                             e,
                             (m.lo + m.hi) * 0.5f64,
-                            *(&raw mut h as *mut f64).offset(idx as isize),
-                            *(&raw mut keys as *mut *mut i8).offset(idx as isize),
+                            h[idx as usize],
+                            keys[idx as usize],
                         );
                     }
                     {
@@ -1762,7 +1737,7 @@ unsafe fn avoid_label(ctx: *mut Context, mut r: Room, point0: V, radius: f64) ->
 }
 
 unsafe fn ceiling_lights(ctx: *mut Context, mut r: Room, use_: i32, loads: *mut *mut Json) -> i32 {
-    let mut spots: [V; 16] = [zeroed::<V>(); 16];
+    let mut spots: [V; 16] = [V::default(); 16];
     let mut n: i32 = 0;
     let mut key: *mut i8 = c"el-light-flush".as_ptr().cast_mut();
     if use_ == KITCHEN_SPACE {
@@ -1798,13 +1773,11 @@ unsafe fn ceiling_lights(ctx: *mut Context, mut r: Room, use_: i32, loads: *mut 
                                 round(b.lo.y + (size.y * ((j as f64) + 0.5f64)) / (ny as f64)),
                             );
                             if (inside(q, r.p, r.n) as i32) != 0 && edge_distance(r, q) >= 16.0f64 {
-                                (*(&raw mut spots as *mut V).offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                spots[{
+                                    let old = n;
+                                    n += 1;
                                     old
-                                }
-                                    as isize)) = q;
+                                } as usize] = q;
                             }
                         }
                         j += 1;
@@ -1824,43 +1797,30 @@ unsafe fn ceiling_lights(ctx: *mut Context, mut r: Room, use_: i32, loads: *mut 
     }
     let it: *mut Json = catalog(key);
     if n == 0 {
-        (*(&raw mut spots as *mut V).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        spots[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = v(round(r.label.x), round(r.label.y));
+        } as usize] = v(round(r.label.x), round(r.label.y));
     }
     let size: f64 = fmax(
         num(it, c"width".as_ptr().cast_mut()),
         num(it, c"depth".as_ptr().cast_mut()),
     );
     if n == 1 && size < 24.0f64 {
-        (*(&raw mut spots as *mut V).offset(0isize)) = avoid_label(
-            ctx,
-            r,
-            *(&raw mut spots as *mut V).offset(0isize),
-            size * 0.5f64 + 4.0f64,
-        );
+        spots[0] = avoid_label(ctx, r, spots[0], size * 0.5f64 + 4.0f64);
     }
     let mut placed: i32 = 0;
     {
         let mut i: i32 = 0;
         while i < n {
             {
-                let o: *mut Json = placed_free(
-                    ctx,
-                    it,
-                    null_mut::<i8>(),
-                    *(&raw mut spots as *mut V).offset(i as isize),
-                    0.0f64,
-                    false,
-                );
+                let o: *mut Json =
+                    placed_free(ctx, it, null_mut::<i8>(), spots[i as usize], 0.0f64, false);
                 if !o.is_null() {
                     (*loads.offset({
-                        let place = &raw mut placed;
-                        let old = *place;
-                        *place += 1;
+                        let old = placed;
+                        placed += 1;
                         old
                     } as isize)) = o;
                 }
@@ -1989,14 +1949,10 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
                                 } else {
                                     0.0f64
                                 });
-                            let k: i32 = if rank > (*(&raw mut ranks as *mut f64).offset(0isize)) {
+                            let k: i32 = if rank > ranks[0] {
                                 0
                             } else {
-                                (if rank > (*(&raw mut ranks as *mut f64).offset(1isize)) {
-                                    1
-                                } else {
-                                    2
-                                })
+                                (if rank > ranks[1] { 1 } else { 2 })
                             };
                             if k == 2 {
                                 {
@@ -2005,16 +1961,13 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
                                 }
                             }
                             if k == 0 {
-                                (*(&raw mut ranks as *mut f64).offset(1isize)) =
-                                    *(&raw mut ranks as *mut f64).offset(0isize);
-                                (*(&raw mut door as *mut *mut Mark).offset(1isize)) =
-                                    *(&raw mut door as *mut *mut Mark).offset(0isize);
-                                (*(&raw mut side as *mut *mut Edge).offset(1isize)) =
-                                    *(&raw mut side as *mut *mut Edge).offset(0isize);
+                                ranks[1] = ranks[0];
+                                door[1] = door[0];
+                                side[1] = side[0];
                             }
-                            (*(&raw mut ranks as *mut f64).offset(k as isize)) = rank;
-                            (*(&raw mut door as *mut *mut Mark).offset(k as isize)) = opening;
-                            (*(&raw mut side as *mut *mut Edge).offset(k as isize)) = e;
+                            ranks[k as usize] = rank;
+                            door[k as usize] = opening;
+                            side[k as usize] = e;
                         }
                         j += 1;
                     }
@@ -2027,8 +1980,8 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
         let mut j: i32 = 0;
         'cycle5: while j < 2 {
             {
-                let e: *mut Edge = *(&raw mut side as *mut *mut Edge).offset(j as isize);
-                let d: *mut Mark = *(&raw mut door as *mut *mut Mark).offset(j as isize);
+                let e: *mut Edge = side[j as usize];
+                let d: *mut Mark = door[j as usize];
                 if d.is_null() {
                     {
                         j += 1;
@@ -2061,13 +2014,11 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
                                 c"switch".as_ptr().cast_mut(),
                             );
                             if !o.is_null() {
-                                (*(&raw mut switches as *mut *mut Json).offset({
-                                    let place = &raw mut m;
-                                    let old = *place;
-                                    *place += 1;
+                                switches[{
+                                    let old = m;
+                                    m += 1;
                                     old
-                                }
-                                    as isize)) = o;
+                                } as usize] = o;
                                 break 'cycle6;
                             }
                         }
@@ -2081,7 +2032,7 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
     if m == 0 {
         return;
     }
-    let mut last: *mut Json = *(&raw mut switches as *mut *mut Json).offset(0isize);
+    let mut last: *mut Json = switches[0];
     {
         let mut i: i32 = 0;
         while i < n {
@@ -2092,12 +2043,8 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
                     let mut j: i32 = i;
                     while j < n {
                         {
-                            let d: f64 = dist(
-                                device_anchor(last),
-                                device_anchor(
-                                    *(&raw mut loads as *mut *mut Json).offset(j as isize),
-                                ),
-                            );
+                            let d: f64 =
+                                dist(device_anchor(last), device_anchor(loads[j as usize]));
                             if d < closest0 {
                                 best = j;
                                 closest0 = d;
@@ -2106,10 +2053,9 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
                         j += 1;
                     }
                 }
-                let next: *mut Json = *(&raw mut loads as *mut *mut Json).offset(best as isize);
-                (*(&raw mut loads as *mut *mut Json).offset(best as isize)) =
-                    *(&raw mut loads as *mut *mut Json).offset(i as isize);
-                (*(&raw mut loads as *mut *mut Json).offset(i as isize)) = next;
+                let next: *mut Json = loads[best as usize];
+                loads[best as usize] = loads[i as usize];
+                loads[i as usize] = next;
                 connect_wire((*ctx).p, last, next);
                 last = next;
             }
@@ -2118,27 +2064,19 @@ unsafe fn room_lights(ctx: *mut Context, r: Room, edges: *mut Edge, use_: i32) {
     }
     if m == 2 {
         let mut best: i32 = 0;
-        let pos: V = device_anchor(*(&raw mut switches as *mut *mut Json).offset(1isize));
+        let pos: V = device_anchor(switches[1]);
         {
             let mut j: i32 = 1;
             while j < n {
-                if (dist(
-                    pos,
-                    device_anchor(*(&raw mut loads as *mut *mut Json).offset(j as isize)),
-                ) < dist(
-                    pos,
-                    device_anchor(*(&raw mut loads as *mut *mut Json).offset(best as isize)),
-                )) {
+                if (dist(pos, device_anchor(loads[j as usize]))
+                    < dist(pos, device_anchor(loads[best as usize])))
+                {
                     best = j;
                 }
                 j += 1;
             }
         }
-        connect_wire(
-            (*ctx).p,
-            *(&raw mut switches as *mut *mut Json).offset(1isize),
-            *(&raw mut loads as *mut *mut Json).offset(best as isize),
-        );
+        connect_wire((*ctx).p, switches[1], loads[best as usize]);
     }
 }
 
@@ -2149,8 +2087,8 @@ unsafe fn outside(ctx: *mut Context, direction: i32) {
     let mut score: f64 = -(1e+300f64 as f32) as f64;
     let mut lo: f64 = 0.0f64;
     let mut hi: f64 = 0.0f64;
-    let mut normal: V = zeroed::<V>();
-    let mut best: V = zeroed::<V>();
+    let mut normal: V = V::default();
+    let mut best: V = V::default();
     {
         let mut i: i32 = 0;
         'cycle1: while i < (*f).edges {
@@ -2158,7 +2096,7 @@ unsafe fn outside(ctx: *mut Context, direction: i32) {
                 let e: Stretch = *(*f).edge.offset(i as isize);
                 let len: f64 = dist(e.a, e.b);
                 if (((e.left < 0) as i32) == ((e.right < 0) as i32)
-                    || !valid_host(e.wall)
+                    || !valid_host(PlanRef::from_raw(e.wall))
                     || len < 36.0f64)
                 {
                     {
@@ -2245,19 +2183,16 @@ unsafe fn outside(ctx: *mut Context, direction: i32) {
                 }
                 let mut j: i32 = nd;
                 while (j != 0
-                    && num(
-                        *(&raw mut doors as *mut *mut Json).offset((j - 1) as isize),
-                        c"width".as_ptr().cast_mut(),
-                    ) < num(o, c"width".as_ptr().cast_mut()))
+                    && num(doors[(j - 1) as usize], c"width".as_ptr().cast_mut())
+                        < num(o, c"width".as_ptr().cast_mut()))
                 {
                     if (j < ((size_of::<[*mut Json; 32]>() / size_of::<*mut Json>()) as i32)) {
-                        (*(&raw mut doors as *mut *mut Json).offset(j as isize)) =
-                            *(&raw mut doors as *mut *mut Json).offset((j - 1) as isize);
+                        doors[j as usize] = doors[(j - 1) as usize];
                     }
                     j -= 1;
                 }
                 if (j < ((size_of::<[*mut Json; 32]>() / size_of::<*mut Json>()) as i32)) {
-                    (*(&raw mut doors as *mut *mut Json).offset(j as isize)) = o;
+                    doors[j as usize] = o;
                 }
                 if (nd < ((size_of::<[*mut Json; 32]>() / size_of::<*mut Json>()) as i32)) {
                     nd += 1;
@@ -2270,21 +2205,19 @@ unsafe fn outside(ctx: *mut Context, direction: i32) {
         let mut j: i32 = 0;
         while j < nd {
             {
-                let o: *mut Json = *(&raw mut doors as *mut *mut Json).offset(j as isize);
-                (*(&raw mut candidates as *mut f64).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                let o: *mut Json = doors[j as usize];
+                candidates[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = num(o, c"offset".as_ptr().cast_mut())
+                } as usize] = num(o, c"offset".as_ptr().cast_mut())
                     + num(o, c"width".as_ptr().cast_mut()) * 0.5f64
                     + 18.0f64;
-                (*(&raw mut candidates as *mut f64).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                candidates[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = num(o, c"offset".as_ptr().cast_mut())
+                } as usize] = num(o, c"offset".as_ptr().cast_mut())
                     - num(o, c"width".as_ptr().cast_mut()) * 0.5f64
                     - 18.0f64;
             }
@@ -2294,12 +2227,11 @@ unsafe fn outside(ctx: *mut Context, direction: i32) {
     {
         let mut k: i32 = 0;
         while k <= 16 {
-            (*(&raw mut candidates as *mut f64).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            candidates[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = (lo + hi) * 0.5f64
+            } as usize] = (lo + hi) * 0.5f64
                 + ((((if (k % 2) != 0 { 1 } else { (-1i32) }) * ((k + 1) / 2)) as f64) * length0)
                     / 18.0f64;
             k += 1;
@@ -2309,7 +2241,7 @@ unsafe fn outside(ctx: *mut Context, direction: i32) {
         let mut i: i32 = 0;
         'cycle7: while i < n {
             {
-                let x: f64 = *(&raw mut candidates as *mut f64).offset(i as isize);
+                let x: f64 = candidates[i as usize];
                 if x < lo + margin || x > hi - margin {
                     {
                         i += 1;
@@ -2352,7 +2284,7 @@ unsafe fn outside(ctx: *mut Context, direction: i32) {
                     ),
                     u: unit(vec(wall)),
                     n: normal,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 station(
                     ctx,
@@ -2417,7 +2349,7 @@ pub unsafe extern "C" fn auto_devices(
                         continue 'cycle1;
                     }
                 }
-                let mut list: Pieces = zeroed::<Pieces>();
+                let mut list: Pieces = Pieces::default();
                 let e: *mut Edge = edges_of(&raw mut ctx, r, &raw mut list);
                 if e.is_null() {
                     {
@@ -2492,7 +2424,7 @@ pub unsafe extern "C" fn electrical_surface(
         cfg: get(settings(p), c"electrical".as_ptr().cast_mut()),
         faces: &raw mut f,
         before: 0,
-        ..zeroed()
+        ..Default::default()
     };
     let mut o: *mut Json = null_mut::<Json>();
     if cmd == EL_ADD_LIGHT {

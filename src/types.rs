@@ -722,7 +722,7 @@ pub const CAM_ISO_NEXT: i32 = 5543;
 pub const CAM_LOWER: i32 = 5544;
 pub const LIBRARY_ITEM: i32 = 6000;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct WallPreset {
     pub width: f64,
     pub height: f64,
@@ -730,7 +730,7 @@ pub struct WallPreset {
     pub style: [i8; 32],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct BeamPreset {
     pub width: f64,
     pub depth: f64,
@@ -750,8 +750,22 @@ pub struct DeckPreset {
     pub fixed: bool,
     pub steps: bool,
 }
+impl Default for DeckPreset {
+    fn default() -> Self {
+        Self {
+            material: [0; 256],
+            edges: [0; 16],
+            style: [0; 32],
+            height: 0.0,
+            rail: 0.0,
+            fixed: false,
+            steps: false,
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct StairPreset {
     pub width: [f64; 8],
     pub tread: f64,
@@ -760,7 +774,7 @@ pub struct StairPreset {
     pub style: [i8; 32],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct ViewBox {
     pub lo: V3,
     pub hi: V3,
@@ -768,7 +782,7 @@ pub struct ViewBox {
     pub has_frame: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct PasteOutline {
     pub points: *mut V,
     pub delta: V,
@@ -833,7 +847,8 @@ pub struct App {
     pub pane_list: u32,
     pub feature_limited: bool,
     pub outline_selection: u64,
-    pub mirrors: *mut MirrorBook,
+    /// Opaque mirror collection, owned and released by effects.
+    pub mirrors: *mut c_void,
     pub image_eye: V,
     pub turning_plants: bool,
     pub lens: *mut Json,
@@ -1067,7 +1082,7 @@ pub unsafe extern "C" fn selection_count() -> i32 {
 #[inline]
 pub unsafe extern "C" fn selected_at(i: i32) -> *mut Json {
     return if i != 0 {
-        (*(&raw mut app.others as *mut *mut Json).offset((i - 1) as isize))
+        app.others[(i - 1) as usize]
     } else {
         app.sel
     };
@@ -1097,7 +1112,7 @@ pub const SNAP_CROSS: i32 = 4;
 pub const SNAP_PERP: i32 = 5;
 pub const SNAP_NEAR: i32 = 6;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct PlanGrips {
     pub center: V,
     pub at: [V; 12],
@@ -1108,7 +1123,7 @@ pub struct PlanGrips {
     pub leaders: *mut Json,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Transform {
     pub delta: V,
     pub center: V,
@@ -1117,7 +1132,7 @@ pub struct Transform {
 }
 pub type WallPreview = *mut c_void;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct EditAction {
     pub definition: *mut Json,
     pub cmd: i32,
@@ -1145,7 +1160,7 @@ pub const ACTION_FIELD: i32 = 13;
 pub const PAPER_LENGTH: i32 = 14;
 pub const PAPER_HEIGHT: i32 = 15;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Field {
     pub o: *mut Json,
     pub key: *mut i8,
@@ -1155,7 +1170,7 @@ pub struct Field {
     pub edited: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Form {
     pub fields: [Field; 8],
     pub n: i32,
@@ -1163,7 +1178,7 @@ pub struct Form {
     pub owner: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Setting {
     pub page: *mut u16,
     pub path: *mut i8,
@@ -1176,7 +1191,7 @@ pub struct Setting {
     pub items: *mut Json,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Inspector {
     pub title: *mut u16,
     pub target: *mut Json,
@@ -1196,7 +1211,7 @@ pub struct Inspector {
     pub help: *mut u16,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct PlanPalette {
     pub background: u32,
     pub line: u32,
@@ -1256,7 +1271,7 @@ pub struct DialogAnchor {
     pub flags: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct DialogLayout {
     pub size: tagSIZE,
     pub anchors: *mut DialogAnchor,
@@ -1265,7 +1280,7 @@ pub struct DialogLayout {
     pub base: [tagRECT; 32],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct RoomSection {
     pub valid: bool,
     pub below: bool,
@@ -1284,7 +1299,7 @@ pub struct RoomSection {
     pub drop: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct SpecPreview {
     pub plan: *mut Json,
     pub hosts: *mut Json,
@@ -1306,7 +1321,7 @@ pub const MAX_TEXTURE_FIELDS: i32 = 24;
 pub type FilterRows = *mut c_void;
 pub const TOOL_MATCH_LIMIT: i32 = 14;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct OpeningPlacement {
     pub wall: *mut Json,
     pub existing: *mut Json,
@@ -1325,8 +1340,23 @@ pub struct RoomCaption {
     pub anchor: V,
     pub height: f64,
 }
+impl Default for RoomCaption {
+    fn default() -> Self {
+        Self {
+            name: [0; 1024],
+            measure: [0; 160],
+            area: [0; 64],
+            lines: [null_mut(); 12],
+            n: 0,
+            names: 0,
+            anchor: Default::default(),
+            height: 0.0,
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct FrameLabelBox {
     pub center: V,
     pub axis: V,
@@ -1335,7 +1365,7 @@ pub struct FrameLabelBox {
     pub wall: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct PlatformEdit {
     pub defaults: *mut Json,
     pub height: f64,
@@ -1356,7 +1386,7 @@ pub unsafe extern "C" fn frame_tool() -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Plank {
     pub along: f64,
     pub across: f64,
@@ -1378,7 +1408,7 @@ pub struct PaintHit {
     pub source: *mut Json,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct PaintSet {
     pub items: *mut PaintHit,
     pub n: i32,
@@ -1390,14 +1420,14 @@ pub const CAB_SIDE: i32 = 1;
 pub const CAB_FRONT: i32 = 2;
 pub const CAB_CUT: i32 = 3;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Footprint {
     pub pt: [V; 16],
     pub edge: [i32; 16],
     pub n: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Cabinet {
     pub owner: *mut Json,
     pub kind: *mut Json,
@@ -1424,7 +1454,7 @@ pub struct Cabinet {
     pub filler: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct CabinetFace {
     pub kind: *mut i8,
     pub style: *mut i8,
@@ -1438,7 +1468,7 @@ pub struct CabinetFace {
     pub outside: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Basin {
     pub center: V,
     pub faucet: V,
@@ -1453,7 +1483,7 @@ pub struct Basin {
     pub cooktop: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Filler {
     pub owner: *mut Json,
     pub other: *mut Json,
@@ -1482,7 +1512,7 @@ pub struct CounterCell {
     pub n: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Counter {
     pub owner: *mut Json,
     pub outline: *mut Json,
@@ -1498,7 +1528,7 @@ pub struct Counter {
     pub ncells: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Kitchen {
     pub tops: *mut Counter,
     pub splash: *mut Splash,
@@ -1511,7 +1541,7 @@ pub struct Kitchen {
     pub ncells: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct CabinetEnds {
     pub left: bool,
     pub right: bool,
@@ -1535,8 +1565,18 @@ pub struct LightPanel {
     pub fields: *mut Setting,
     pub output: [i8; 128],
 }
+impl Default for LightPanel {
+    fn default() -> Self {
+        Self {
+            item: null_mut(),
+            fields: null_mut(),
+            output: [0; 128],
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Lamp {
     pub point: V3,
     pub dir: V3,
@@ -1554,13 +1594,22 @@ pub struct Lamps {
     pub count: i32,
     pub lamps: [Lamp; 64],
 }
+impl Default for Lamps {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            lamps: [Default::default(); 64],
+        }
+    }
+}
+
 #[inline]
-pub unsafe extern "C" fn tee_count(mask: u8) -> i32 {
+pub extern "C" fn tee_count(mask: u8) -> i32 {
     return ((mask as i32) & 1) + (((mask as i32) >> 1) & 1);
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct FencePost {
     pub p: V,
     pub dir: V,
@@ -1569,7 +1618,7 @@ pub struct FencePost {
     pub gate: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct FenceLayout {
     pub post: *mut FencePost,
     pub length: f64,
@@ -1581,7 +1630,7 @@ pub const CAD_DEFAULT_FIELDS: i32 = 12;
 pub const NOTE_MAX_TEXT: i32 = 32767;
 pub const NOTE_MAX_LINES: i32 = 4096;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct NoteBox {
     pub content: *mut u16,
     pub lines: *mut *mut u16,
@@ -1599,7 +1648,7 @@ pub struct NoteBox {
     pub fill: *mut i8,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct PlanTextMatch {
     pub item: *mut Json,
     pub group: *mut i8,
@@ -1613,6 +1662,15 @@ pub struct PlanTextResults {
     pub entries: [PlanTextMatch; 200],
     pub fields: i32,
 }
+impl Default for PlanTextResults {
+    fn default() -> Self {
+        Self {
+            entries: [Default::default(); 200],
+            fields: 0,
+        }
+    }
+}
+
 pub const LEADER_GRIP: i32 = 1000000;
 pub const DIM_MAX_POINTS: i32 = 2048;
 #[repr(C)]
@@ -1648,7 +1706,7 @@ pub struct DimText {
     pub value_text: [i8; 512],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct DimLayout {
     pub feet: *mut DimFoot,
     pub texts: *mut DimText,
@@ -1669,7 +1727,7 @@ pub struct DimLayout {
     pub running: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct DimHit {
     pub p: V,
     pub anchor: *mut Json,
@@ -1679,7 +1737,7 @@ pub struct DimHit {
     pub order: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct DimHits {
     pub hits: *mut DimHit,
     pub n: i32,
@@ -1696,6 +1754,18 @@ pub struct Clearance {
     pub value: f64,
     pub label: [i8; 64],
 }
+impl Default for Clearance {
+    fn default() -> Self {
+        Self {
+            a: Default::default(),
+            b: Default::default(),
+            shift: Default::default(),
+            value: 0.0,
+            label: [0; 64],
+        }
+    }
+}
+
 pub const DIM_GRIP: i32 = 16384;
 pub const DIM_LABEL_GRIP: i32 = 18432;
 pub const DIM_ROTATE_GRIP: i32 = 20480;
@@ -1705,7 +1775,7 @@ pub const DIM_EXTEND_LOW: i32 = 26624;
 pub const DIM_EXTEND_HIGH: i32 = 26625;
 pub const DIM_ADD_GRIP: i32 = 26626;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct CutPlane {
     pub n: V3,
     pub k: f64,
@@ -1724,7 +1794,7 @@ pub struct Key {
     pub point: *mut Json,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Route {
     pub pts: *mut V,
     pub cum: *mut f64,
@@ -1739,7 +1809,7 @@ pub struct Route {
     pub started: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct HeadView {
     pub eye: V3,
     pub forward: V3,
@@ -1752,13 +1822,13 @@ pub struct HeadView {
     pub height: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct HeadOrigin {
     pub base: V3,
     pub yaw: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct SolarDay {
     pub rise: f64,
     pub set: f64,
@@ -1766,7 +1836,7 @@ pub struct SolarDay {
     pub polar: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct SunMap {
     pub origin: V,
     pub offset: V,
@@ -1777,7 +1847,7 @@ pub struct SunMap {
     pub height_map: *mut f32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Sky {
     pub w: i32,
     pub h: i32,
@@ -1809,7 +1879,7 @@ pub struct DrawingEdges {
     pub width: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct TableWriter {
     pub file: *mut c_void,
     pub count: i32,
@@ -1821,7 +1891,7 @@ pub struct TableWriter {
     pub failed: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct ReportText {
     pub data: *mut i8,
     pub size: usize,
@@ -1832,7 +1902,7 @@ pub const SCOPE_ROOMS: i32 = 0;
 pub const SCOPE_FLOOR: i32 = 1;
 pub const SCOPE_PLAN: i32 = 2;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct FeatureMesh {
     pub faces: *mut FeatureFace,
     pub n: i32,
@@ -1862,6 +1932,20 @@ pub struct CurveChain {
     pub radius: f64,
     pub sweep: f64,
 }
+impl Default for CurveChain {
+    fn default() -> Self {
+        Self {
+            parts: [null_mut(); 360],
+            points: [Default::default(); 361],
+            center: Default::default(),
+            reverse: [false; 360],
+            count: 0,
+            radius: 0.0,
+            sweep: 0.0,
+        }
+    }
+}
+
 pub const P_BROWSER: i32 = 0;
 pub const P_MATERIALS: i32 = 1;
 pub const P_LAYERS: i32 = 2;
@@ -2010,13 +2094,15 @@ pub struct ChiefReport {
 }
 pub type PixelRows = *mut c_void;
 #[inline]
-pub unsafe extern "C" fn image_strip(w: i32, h: i32) -> i32 {
-    let lines: i32 = 2097152 / w;
-    return if lines < h { lines } else { h };
+pub extern "C" fn image_strip(w: i32, h: i32) -> i32 {
+    if w <= 0 || h <= 0 {
+        return 0;
+    }
+    (2_097_152 / w).min(h)
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct FileOutput {
     pub target: *mut u16,
     pub temp: *mut u16,
@@ -2039,7 +2125,7 @@ pub const ARRAY: i32 = 4;
 pub const OBJECT: i32 = 5;
 pub type Kind = i32;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Json {
     pub key: *mut i8,
     pub value: *mut i8,
@@ -2118,7 +2204,7 @@ pub fn clamp(x: f64, low: f64, high: f64) -> f64 {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct V {
     pub x: f64,
     pub y: f64,
@@ -2127,6 +2213,24 @@ pub struct V {
 pub fn v(x: f64, y: f64) -> V {
     V { x, y }
 }
+impl PlanRef<'_> {
+    pub(crate) fn xy(self) -> V {
+        v(self.num(c"x"), self.num(c"y"))
+    }
+
+    pub(crate) fn point(self, name: &std::ffi::CStr) -> V {
+        self.field(name).xy()
+    }
+
+    pub(crate) fn direction(self) -> V {
+        sub(self.point(c"b"), self.point(c"a"))
+    }
+
+    pub(crate) fn along(self, distance: f64) -> V {
+        add(self.point(c"a"), mul(unit(self.direction()), distance))
+    }
+}
+
 #[inline]
 pub unsafe fn xy(j: *mut Json) -> V {
     v(
@@ -2187,15 +2291,16 @@ pub fn rotate(a: V, r: f64) -> V {
 
 #[inline]
 pub unsafe extern "C" fn vec(w: *mut Json) -> V {
-    return sub(
-        pt(w, c"b".as_ptr().cast_mut()),
-        pt(w, c"a".as_ptr().cast_mut()),
-    );
+    let w = PlanRef::from_raw(w);
+
+    return sub(w.point(c"b"), w.point(c"a"));
 }
 
 #[inline]
 pub unsafe extern "C" fn along(w: *mut Json, s: f64) -> V {
-    return add(pt(w, c"a".as_ptr().cast_mut()), mul(unit(vec(w)), s));
+    let w = PlanRef::from_raw(w);
+
+    return add(w.point(c"a"), mul(unit(w.direction()), s));
 }
 
 #[inline]
@@ -2205,14 +2310,14 @@ pub unsafe extern "C" fn setxy(j: *mut Json, p: V) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct CadPath {
     pub p: *mut V,
     pub n: i32,
     pub closed: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Range1 {
     pub lo: f64,
     pub hi: f64,
@@ -2221,7 +2326,7 @@ pub const SHAPE_UNION: i32 = 0;
 pub const SHAPE_DIFFERENCE: i32 = 1;
 pub const SHAPE_INTERSECTION: i32 = 2;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Bounds {
     pub lo: V,
     pub hi: V,
@@ -2249,7 +2354,7 @@ pub struct Stretch {
     pub right: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Faces {
     pub room: *mut Room,
     pub n: i32,
@@ -2315,7 +2420,7 @@ pub struct FreeWallInterval {
     pub end: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Leaf {
     pub a: V,
     pub b: V,
@@ -2327,14 +2432,14 @@ pub struct Leaf {
 }
 pub const MAX_LITE_LINES: i32 = 192;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct LiteLine {
     pub a: V,
     pub b: V,
 }
 pub const ROOF_EDGES: i32 = 512;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct RoofEdge {
     pub a: V,
     pub b: V,
@@ -2370,7 +2475,7 @@ pub const EDGE_WALL: i32 = 7;
 pub const EDGE_KINDS: i32 = 8;
 pub type RoofLineKind = i32;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct RoofLine {
     pub a: V,
     pub b: V,
@@ -2390,7 +2495,7 @@ pub struct RoofLine {
     pub down_b: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct RailRun {
     pub a: V,
     pub b: V,
@@ -2412,7 +2517,7 @@ pub struct RailRun {
     pub columns: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct RailList {
     pub runs: *mut RailRun,
     pub n: i32,
@@ -2448,7 +2553,7 @@ pub struct DeckPart {
     pub type_: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Deck {
     pub owner: *mut Json,
     pub cfg: *mut Json,
@@ -2484,7 +2589,7 @@ pub struct Deck {
     pub rails: RailList,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Library {
     pub data: *mut Json,
     pub models: *mut u8,
@@ -2493,7 +2598,7 @@ pub struct Library {
     pub stock_bytes: usize,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct V3 {
     pub x: f64,
     pub y: f64,
@@ -2542,7 +2647,7 @@ pub fn normalized(a: V3) -> V3 {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct MaterialMap {
     pub def: *mut Json,
     pub rough: f64,
@@ -2577,8 +2682,23 @@ pub struct FinishRef {
     pub used: bool,
     pub molding: i32,
 }
+impl Default for FinishRef {
+    fn default() -> Self {
+        Self {
+            owner: null_mut(),
+            level: null_mut(),
+            slot: [0; 128],
+            map: 0,
+            room: 0,
+            rgb: 0,
+            used: false,
+            molding: 0,
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct MaterialBook {
     pub maps: *mut MaterialMap,
     pub refs: *mut FinishRef,
@@ -2590,7 +2710,7 @@ pub struct MaterialBook {
     pub limited: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Chimney {
     pub owner: *mut Json,
     pub q: [V; 16],
@@ -2605,19 +2725,40 @@ pub struct Chimney {
     pub exterior: bool,
     pub short_pipe: bool,
 }
-pub type Triangle = *mut c_void;
+/// The scene and its C callers use a nullable function pointer.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default)]
+pub struct Triangle(Option<unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>);
+
+impl Triangle {
+    pub const fn new(draw: unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)) -> Self {
+        Self(Some(draw))
+    }
+
+    pub fn is_null(self) -> bool {
+        self.0.is_none()
+    }
+
+    /// # Safety
+    /// The context must belong to this callback and stay valid until it returns.
+    pub unsafe fn emit(self, user: *mut c_void, a: V3, b: V3, c: V3, color: u32) {
+        if let Some(draw) = self.0 {
+            unsafe { draw(user, a, b, c, color) }
+        }
+    }
+}
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Scene {
     pub lib: Library,
     pub plan: *mut Json,
-    pub triangle: *mut c_void,
+    pub triangle: Triangle,
     pub user: *mut c_void,
     pub framing: bool,
     pub ceilings: bool,
     pub only_level: *mut i8,
     pub omit_roofs: bool,
-    pub glass: *mut c_void,
+    pub glass: Triangle,
     pub book: *mut MaterialBook,
     pub level: *mut Json,
     pub faces: *mut Faces,
@@ -2638,7 +2779,7 @@ pub struct Scene {
     pub drawing_member: *mut *mut Timber,
     pub molding: i32,
     pub xray: bool,
-    pub cut_only: *mut c_void,
+    pub cut_only: Triangle,
     pub part: *mut c_void,
     pub top_level: *mut Json,
     pub neighbor_walls: *mut Json,
@@ -2737,7 +2878,7 @@ pub struct HouseFrame {
 }
 pub type FrameEdge = *mut c_void;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Rise {
     pub wall: *mut Json,
     pub a: f64,
@@ -2747,14 +2888,14 @@ pub struct Rise {
     pub rule: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Profiles {
     pub items: *mut Rise,
     pub n: i32,
     pub capacity: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct RoomMeasure {
     pub floor: f64,
     pub ceiling: f64,
@@ -2776,7 +2917,7 @@ pub struct WallFinishSpan {
     pub left: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Tread {
     pub points: *mut V,
     pub count: i32,
@@ -2796,7 +2937,7 @@ pub struct Tread {
 }
 pub type TreadVisitor = *mut c_void;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct StairLayout {
     pub box_: Bounds,
     pub local: Bounds,
@@ -2847,8 +2988,9 @@ pub struct TerrainField {
     pub reference: V,
     pub refs: i32,
     pub perimeter: *mut Json,
-    pub contours: *mut ContourMap,
-    pub bands: *mut TerrainBand,
+    /// Opaque caches owned by this field. Released together by terrain_free.
+    pub contours: *mut c_void,
+    pub bands: *mut c_void,
     pub band_samples: i32,
 }
 pub type GroundTriangle = *mut c_void;
@@ -2861,7 +3003,7 @@ pub const IMPORT_LABEL: i32 = 3;
 pub const IMPORT_POINT: i32 = 4;
 pub type ImportKind = i32;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct ImportElement {
     pub kind: i32,
     pub source: *mut Json,
@@ -2892,14 +3034,14 @@ pub const CAD_MAP_NEW: i32 = 1;
 pub const CAD_MAP_WALLS: i32 = 2;
 pub type CadLayerMode = i32;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct DxfVertex {
     pub pos: V,
     pub z: f64,
     pub bulge: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct DxfItem {
     pub kind: i32,
     pub layer: i32,
@@ -2966,14 +3108,14 @@ pub struct TraceOptions {
     pub gap: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct ModelBounds {
     pub lo: V3,
     pub hi: V3,
     pub triangles: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct PlanWindow {
     pub faces: Faces,
     pub colors: PlanPalette,
@@ -2990,7 +3132,7 @@ pub struct PlanWindow {
     pub value: *mut i8,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct ImageLayout {
     pub width: i32,
     pub height: i32,
@@ -3028,7 +3170,7 @@ pub const PRINT_GRAY: i32 = 1;
 pub const PRINT_BW: i32 = 2;
 pub type PrintColor = i32;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct SheetStyle {
     pub color: i32,
     pub fine: bool,
@@ -3127,8 +3269,20 @@ pub struct XrApplicationInfo {
     pub engineVersion: u32,
     pub apiVersion: u64,
 }
+impl Default for XrApplicationInfo {
+    fn default() -> Self {
+        Self {
+            applicationName: [0; 128],
+            applicationVersion: 0,
+            engineName: [0; 128],
+            engineVersion: 0,
+            apiVersion: 0,
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrInstanceCreateInfo {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3146,6 +3300,16 @@ pub struct XrEventDataBuffer {
     pub next: *mut c_void,
     pub varying: [u8; 4000],
 }
+impl Default for XrEventDataBuffer {
+    fn default() -> Self {
+        Self {
+            type_: 0,
+            next: null_mut(),
+            varying: [0; 4000],
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct XrSystemGetInfo {
@@ -3162,7 +3326,7 @@ pub struct XrSessionCreateInfo {
     pub systemId: u64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrQuaternionf {
     pub x: f32,
     pub y: f32,
@@ -3170,20 +3334,20 @@ pub struct XrQuaternionf {
     pub w: f32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrVector3f {
     pub x: f32,
     pub y: f32,
     pub z: f32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrPosef {
     pub orientation: XrQuaternionf,
     pub position: XrVector3f,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrReferenceSpaceCreateInfo {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3191,7 +3355,7 @@ pub struct XrReferenceSpaceCreateInfo {
     pub poseInReferenceSpace: XrPosef,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrActionSpaceCreateInfo {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3200,7 +3364,7 @@ pub struct XrActionSpaceCreateInfo {
     pub poseInActionSpace: XrPosef,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrSpaceLocation {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3208,7 +3372,7 @@ pub struct XrSpaceLocation {
     pub pose: XrPosef,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrViewConfigurationView {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3241,7 +3405,7 @@ pub struct XrSwapchainImageBaseHeader {
     pub next: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrSwapchainImageAcquireInfo {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3254,7 +3418,7 @@ pub struct XrSwapchainImageWaitInfo {
     pub timeout: i64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrSwapchainImageReleaseInfo {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3267,7 +3431,7 @@ pub struct XrSessionBeginInfo {
     pub primaryViewConfigurationType: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrFrameState {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3276,13 +3440,13 @@ pub struct XrFrameState {
     pub shouldRender: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrFrameWaitInfo {
     pub type_: i32,
     pub next: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrFrameBeginInfo {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3306,7 +3470,7 @@ pub struct XrFrameEndInfo {
     pub layers: *mut *mut XrCompositionLayerBaseHeader,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrViewState {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3322,7 +3486,7 @@ pub struct XrViewLocateInfo {
     pub space: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrFovf {
     pub angleLeft: f32,
     pub angleRight: f32,
@@ -3330,7 +3494,7 @@ pub struct XrFovf {
     pub angleDown: f32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrView {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3346,6 +3510,18 @@ pub struct XrActionSetCreateInfo {
     pub localizedActionSetName: [i8; 128],
     pub priority: u32,
 }
+impl Default for XrActionSetCreateInfo {
+    fn default() -> Self {
+        Self {
+            type_: 0,
+            next: null_mut(),
+            actionSetName: [0; 64],
+            localizedActionSetName: [0; 128],
+            priority: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct XrActionCreateInfo {
@@ -3357,8 +3533,22 @@ pub struct XrActionCreateInfo {
     pub subactionPaths: *mut u64,
     pub localizedActionName: [i8; 128],
 }
+impl Default for XrActionCreateInfo {
+    fn default() -> Self {
+        Self {
+            type_: 0,
+            next: null_mut(),
+            actionName: [0; 64],
+            actionType: 0,
+            countSubactionPaths: 0,
+            subactionPaths: null_mut(),
+            localizedActionName: [0; 128],
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrActionSuggestedBinding {
     pub action: *mut c_void,
     pub binding: u64,
@@ -3389,7 +3579,7 @@ pub struct XrActionStateGetInfo {
     pub subactionPath: u64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrActionStateBoolean {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3399,7 +3589,7 @@ pub struct XrActionStateBoolean {
     pub isActive: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrActionStatePose {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3420,32 +3610,32 @@ pub struct XrActionsSyncInfo {
     pub activeActionSets: *mut XrActiveActionSet,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrOffset2Di {
     pub x: i32,
     pub y: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrExtent2Di {
     pub width: i32,
     pub height: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrRect2Di {
     pub offset: XrOffset2Di,
     pub extent: XrExtent2Di,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrSwapchainSubImage {
     pub swapchain: *mut c_void,
     pub imageRect: XrRect2Di,
     pub imageArrayIndex: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrCompositionLayerProjectionView {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3464,7 +3654,7 @@ pub struct XrCompositionLayerProjection {
     pub views: *mut XrCompositionLayerProjectionView,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrEventDataSessionStateChanged {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3481,14 +3671,14 @@ pub struct XrGraphicsBindingOpenGLWin32KHR {
     pub hGLRC: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrSwapchainImageOpenGLKHR {
     pub type_: i32,
     pub next: *mut c_void,
     pub image: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrGraphicsRequirementsOpenGLKHR {
     pub type_: i32,
     pub next: *mut c_void,
@@ -3507,7 +3697,7 @@ pub struct XrNegotiateLoaderInfo {
     pub maxApiVersion: u64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct XrNegotiateRuntimeRequest {
     pub structType: i32,
     pub structVersion: u32,

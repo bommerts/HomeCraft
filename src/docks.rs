@@ -6,74 +6,72 @@ struct DocksRecord4 {
     pub title: *mut u16,
     pub label: *mut u16,
 }
-static mut panels: [DocksRecord4; 12] = unsafe {
-    [
-        DocksRecord4 {
-            id: c"library-browser".as_ptr().cast_mut(),
-            title: wide_ptr!("Library Browser"),
-            label: wide_ptr!("Library"),
-        },
-        DocksRecord4 {
-            id: c"materials".as_ptr().cast_mut(),
-            title: wide_ptr!("Materials"),
-            label: wide_ptr!("Materials"),
-        },
-        DocksRecord4 {
-            id: c"layers".as_ptr().cast_mut(),
-            title: wide_ptr!("Active Layer Display Options"),
-            label: wide_ptr!("Layers"),
-        },
-        DocksRecord4 {
-            id: c"project-browser".as_ptr().cast_mut(),
-            title: wide_ptr!("Project Browser"),
-            label: wide_ptr!("Project"),
-        },
-        DocksRecord4 {
-            id: c"tool-palette".as_ptr().cast_mut(),
-            title: wide_ptr!("Child Tool Palette"),
-            label: wide_ptr!("Tool Palette"),
-        },
-        DocksRecord4 {
-            id: c"properties".as_ptr().cast_mut(),
-            title: wide_ptr!("Object Properties"),
-            label: wide_ptr!("Properties"),
-        },
-        DocksRecord4 {
-            id: c"action-history".as_ptr().cast_mut(),
-            title: wide_ptr!("Action History"),
-            label: wide_ptr!("History"),
-        },
-        DocksRecord4 {
-            id: c"walkthrough-preview".as_ptr().cast_mut(),
-            title: wide_ptr!("Walkthrough Preview"),
-            label: wide_ptr!("Walkthrough"),
-        },
-        DocksRecord4 {
-            id: c"cameras".as_ptr().cast_mut(),
-            title: wide_ptr!("Cameras"),
-            label: wide_ptr!("Cameras"),
-        },
-        DocksRecord4 {
-            id: c"estimate".as_ptr().cast_mut(),
-            title: wide_ptr!("Estimate"),
-            label: wide_ptr!("Estimate"),
-        },
-        DocksRecord4 {
-            id: c"library".as_ptr().cast_mut(),
-            title: wide_ptr!("Library"),
-            label: wide_ptr!("Catalog"),
-        },
-        DocksRecord4 {
-            id: c"openings-library".as_ptr().cast_mut(),
-            title: wide_ptr!("Doors & Windows"),
-            label: wide_ptr!("Doors && Windows"),
-        },
-    ]
-};
+const PANELS: [DocksRecord4; 12] = [
+    DocksRecord4 {
+        id: c"library-browser".as_ptr().cast_mut(),
+        title: wide_ptr!("Library Browser"),
+        label: wide_ptr!("Library"),
+    },
+    DocksRecord4 {
+        id: c"materials".as_ptr().cast_mut(),
+        title: wide_ptr!("Materials"),
+        label: wide_ptr!("Materials"),
+    },
+    DocksRecord4 {
+        id: c"layers".as_ptr().cast_mut(),
+        title: wide_ptr!("Active Layer Display Options"),
+        label: wide_ptr!("Layers"),
+    },
+    DocksRecord4 {
+        id: c"project-browser".as_ptr().cast_mut(),
+        title: wide_ptr!("Project Browser"),
+        label: wide_ptr!("Project"),
+    },
+    DocksRecord4 {
+        id: c"tool-palette".as_ptr().cast_mut(),
+        title: wide_ptr!("Child Tool Palette"),
+        label: wide_ptr!("Tool Palette"),
+    },
+    DocksRecord4 {
+        id: c"properties".as_ptr().cast_mut(),
+        title: wide_ptr!("Object Properties"),
+        label: wide_ptr!("Properties"),
+    },
+    DocksRecord4 {
+        id: c"action-history".as_ptr().cast_mut(),
+        title: wide_ptr!("Action History"),
+        label: wide_ptr!("History"),
+    },
+    DocksRecord4 {
+        id: c"walkthrough-preview".as_ptr().cast_mut(),
+        title: wide_ptr!("Walkthrough Preview"),
+        label: wide_ptr!("Walkthrough"),
+    },
+    DocksRecord4 {
+        id: c"cameras".as_ptr().cast_mut(),
+        title: wide_ptr!("Cameras"),
+        label: wide_ptr!("Cameras"),
+    },
+    DocksRecord4 {
+        id: c"estimate".as_ptr().cast_mut(),
+        title: wide_ptr!("Estimate"),
+        label: wide_ptr!("Estimate"),
+    },
+    DocksRecord4 {
+        id: c"library".as_ptr().cast_mut(),
+        title: wide_ptr!("Library"),
+        label: wide_ptr!("Catalog"),
+    },
+    DocksRecord4 {
+        id: c"openings-library".as_ptr().cast_mut(),
+        title: wide_ptr!("Doors & Windows"),
+        label: wide_ptr!("Doors && Windows"),
+    },
+];
 #[no_mangle]
 pub unsafe extern "C" fn panel_id(index: i32) -> *mut i8 {
     return (if index >= 0 && index < PANEL_COUNT {
-        (*(&raw mut panels as *mut DocksRecord4).offset(index as isize)).id
+        PANELS[index as usize].id
     } else {
         c"".as_ptr().cast_mut()
     });
@@ -82,7 +80,7 @@ pub unsafe extern "C" fn panel_id(index: i32) -> *mut i8 {
 #[no_mangle]
 pub unsafe extern "C" fn panel_title(index: i32) -> *mut u16 {
     return (if index >= 0 && index < PANEL_COUNT {
-        (*(&raw mut panels as *mut DocksRecord4).offset(index as isize)).title
+        PANELS[index as usize].title
     } else {
         wide_ptr!("")
     });
@@ -92,11 +90,7 @@ unsafe fn panel_number(key: *mut i8) -> i32 {
     {
         let mut i: i32 = 0;
         while i < PANEL_COUNT {
-            if strcmp(
-                key,
-                (*(&raw mut panels as *mut DocksRecord4).offset(i as isize)).id,
-            ) == 0
-            {
+            if strcmp(key, PANELS[i as usize].id) == 0 {
                 return i;
             }
             i += 1;
@@ -105,7 +99,7 @@ unsafe fn panel_number(key: *mut i8) -> i32 {
     return -1i32;
 }
 
-unsafe fn side_name(side: i32) -> *mut i8 {
+fn side_name(side: i32) -> *mut i8 {
     return if side != 0 {
         c"right".as_ptr().cast_mut()
     } else {
@@ -543,7 +537,7 @@ pub unsafe extern "C" fn dock_layout(mut raw: *mut Json) -> *mut Json {
         let mut i: i32 = 0;
         while (i < ((size_of::<[i32; 3]>() / size_of::<i32>()) as i32)) {
             {
-                let p: i32 = *(&raw mut defaults as *mut i32).offset(i as isize);
+                let p: i32 = defaults[i as usize];
                 let key: *mut i8 = panel_id(p);
                 if locate(known, key) < 0 && dock_find(out, key).side < 0 {
                     add_panel(out, (p != P_PALETTE) as i32, 0, key, DOCK_TAB, false);
@@ -788,7 +782,7 @@ pub unsafe extern "C" fn dock_refresh(model: bool) {
     {
         let mut i: i32 = 0;
         while i < PANEL_COUNT {
-            if *(&raw mut dock.shown as *mut bool).offset(i as isize) {
+            if dock.shown[i as usize] {
                 browser_refresh(i, model);
             }
             i += 1;
@@ -957,10 +951,8 @@ unsafe fn start_drag(h: *mut c_void, mode: i32, index: i32, pt: tagPOINT) {
         let b: *mut Frame = a.offset(1isize);
         let groups: *mut Json = groups_at(dock.layout, (*a).side);
         dock.initial = (*a).area.bottom - (*a).area.top;
-        (*(&raw mut dock.weights as *mut f64).offset(0isize)) =
-            num(at(groups, (*a).group), c"size".as_ptr().cast_mut());
-        (*(&raw mut dock.weights as *mut f64).offset(1isize)) =
-            num(at(groups, (*b).group), c"size".as_ptr().cast_mut());
+        dock.weights[0] = num(at(groups, (*a).group), c"size".as_ptr().cast_mut());
+        dock.weights[1] = num(at(groups, (*b).group), c"size".as_ptr().cast_mut());
     }
     SetCapture(h);
 }
@@ -1001,8 +993,7 @@ unsafe fn move_drag(pt: tagPOINT) {
             fmin(ui_px(80) as f64, (h as f64) * 0.3f64),
             (h as f64) - fmin(ui_px(80) as f64, (h as f64) * 0.3f64),
         ) / (h as f64);
-        let total: f64 = (*(&raw mut dock.weights as *mut f64).offset(0isize))
-            + (*(&raw mut dock.weights as *mut f64).offset(1isize));
+        let total: f64 = dock.weights[0] + dock.weights[1];
         let groups: *mut Json = groups_at(dock.layout, (*a).side);
         setnum(
             at(groups, (*a).group),
@@ -1049,12 +1040,12 @@ unsafe fn stop_drag(mut commit0: bool) {
             setnum(
                 at(groups, (*a).group),
                 c"size".as_ptr().cast_mut(),
-                *(&raw mut dock.weights as *mut f64).offset(0isize),
+                dock.weights[0],
             );
             setnum(
                 at(groups, (*b).group),
                 c"size".as_ptr().cast_mut(),
-                *(&raw mut dock.weights as *mut f64).offset(1isize),
+                dock.weights[1],
             );
         }
         apply_change(false);
@@ -1130,10 +1121,13 @@ unsafe fn tab_hit(f: *mut Frame, h: *mut c_void, pt: tagPOINT) -> i32 {
     if h != (*f).tabs {
         return (*f).active;
     }
-    let mut hit: tagTCHITTESTINFO = tagTCHITTESTINFO { pt: pt, ..zeroed() };
+    let mut hit: tagTCHITTESTINFO = tagTCHITTESTINFO {
+        pt: pt,
+        ..Default::default()
+    };
     let i: i32 = SendMessageW(h, (4864 + 13) as u32, 0u64, &raw mut hit as i64) as i32;
     return (if i >= 0 && i < (*f).n {
-        (*(&raw mut (*f).ids as *mut i32).offset(i as isize))
+        (*f).ids[i as usize]
     } else {
         (-1i32)
     });
@@ -1187,7 +1181,7 @@ unsafe extern "C" fn dock_drag(
 
 const RAIL_TAB: i32 = 20;
 unsafe fn label_font(side: i32) -> *mut c_void {
-    let mut font: tagLOGFONTW = zeroed::<tagLOGFONTW>();
+    let mut font: tagLOGFONTW = tagLOGFONTW::default();
     GetObjectW(
         app.font,
         (size_of::<tagLOGFONTW>() as i32),
@@ -1258,7 +1252,7 @@ unsafe fn draw_rail(f: *mut Frame, p: i32, d: *mut tagDRAWITEMSTRUCT) {
             SetTextColor(dc, ui_palette.text);
             SetTextAlign(dc, (0 | 0) as u32);
             let label: *mut u16 = panel_title(p);
-            let mut extent: tagSIZE = zeroed::<tagSIZE>();
+            let mut extent: tagSIZE = tagSIZE::default();
             let n: i32 = lstrlenW(label);
             GetTextExtentPoint32W(dc, label, n, &raw mut extent);
             let x: i32 = (r.left
@@ -1326,7 +1320,7 @@ unsafe extern "C" fn rail_proc(
             y: (((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32,
         };
         if pt.x == (-1i32) && pt.y == (-1i32) {
-            pt = zeroed::<tagPOINT>();
+            pt = tagPOINT::default();
             ClientToScreen(h, &raw mut pt);
         }
         window_menu(f, p, pt);
@@ -1347,10 +1341,9 @@ unsafe fn display_rail(f: *mut Frame, w: i32, h: i32) {
             let mut i: i32 = 0;
             'cycle1: while i < (*f).n {
                 {
-                    let p: i32 = *(&raw mut (*f).ids as *mut i32).offset(i as isize);
-                    (*(&raw mut show as *mut bool).offset(p as isize)) = true;
-                    let mut button: *mut c_void =
-                        *(&raw mut (*f).buttons as *mut *mut c_void).offset(p as isize);
+                    let p: i32 = (*f).ids[i as usize];
+                    show[p as usize] = true;
+                    let mut button: *mut c_void = (*f).buttons[p as usize];
                     if button.is_null() {
                         button = {
                             let value = control(
@@ -1360,8 +1353,7 @@ unsafe fn display_rail(f: *mut Frame, w: i32, h: i32) {
                                 (11 | 65536) as u32,
                                 RAIL_TAB + p,
                             );
-                            (*(&raw mut (*f).buttons as *mut *mut c_void).offset(p as isize)) =
-                                value;
+                            (*f).buttons[p as usize] = value;
                             value
                         };
                         if button.is_null() {
@@ -1395,13 +1387,8 @@ unsafe fn display_rail(f: *mut Frame, w: i32, h: i32) {
     {
         let mut i: i32 = 0;
         while i < PANEL_COUNT {
-            if !(*(&raw mut (*f).buttons as *mut *mut c_void).offset(i as isize)).is_null()
-                && !(*(&raw mut show as *mut bool).offset(i as isize))
-            {
-                ShowWindow(
-                    *(&raw mut (*f).buttons as *mut *mut c_void).offset(i as isize),
-                    0,
-                );
+            if !(*f).buttons[i as usize].is_null() && !show[i as usize] {
+                ShowWindow((*f).buttons[i as usize], 0);
             }
             i += 1;
         }
@@ -1431,8 +1418,7 @@ unsafe extern "C" fn dock_host(
         if (((*f).rail as i32) != 0
             && p >= 0
             && p < PANEL_COUNT
-            && (lp as *mut c_void)
-                == (*(&raw mut (*f).buttons as *mut *mut c_void).offset(p as isize))
+            && (lp as *mut c_void) == (*f).buttons[p as usize]
             && ((((wp >> 16) & 65535u64) as u16) as i32) == 0)
         {
             panel(p);
@@ -1457,7 +1443,7 @@ unsafe extern "C" fn dock_host(
         if (*n).hwndFrom == (*f).tabs && (*n).code == (-551i32 as u32) {
             let index: i32 = SendMessageW((*f).tabs, (4864 + 11) as u32, 0u64, 0i64) as i32;
             if index >= 0 && index < (*f).n {
-                panel(*(&raw mut (*f).ids as *mut i32).offset(index as isize));
+                panel((*f).ids[index as usize]);
             }
             return 0i64;
         }
@@ -1548,11 +1534,11 @@ unsafe fn layout_tabs(f: *mut Frame, g: *mut Json) {
                 if p == (*f).active {
                     active = n;
                 }
-                if n >= prev || (*(&raw mut (*f).ids as *mut i32).offset(n as isize)) != p {
+                if n >= prev || (*f).ids[n as usize] != p {
                     let mut item: tagTCITEMW = tagTCITEMW {
                         mask: 1u32,
-                        pszText: (*(&raw mut panels as *mut DocksRecord4).offset(p as isize)).label,
-                        ..zeroed()
+                        pszText: PANELS[p as usize].label,
+                        ..Default::default()
                     };
                     SendMessageW(
                         (*f).tabs,
@@ -1561,12 +1547,11 @@ unsafe fn layout_tabs(f: *mut Frame, g: *mut Json) {
                         &raw mut item as i64,
                     );
                 }
-                (*(&raw mut (*f).ids as *mut i32).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                (*f).ids[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = p;
+                } as usize] = p;
             }
             i += 1;
         }
@@ -1576,9 +1561,8 @@ unsafe fn layout_tabs(f: *mut Frame, g: *mut Json) {
             (*f).tabs,
             (4864 + 8) as u32,
             {
-                let place = &raw mut prev;
-                *place -= 1;
-                *place
+                prev -= 1;
+                prev
             } as u64,
             0i64,
         ) as i32);
@@ -1672,10 +1656,10 @@ unsafe fn layout_frame(
         let p: i32 = (*f).active;
         browser_init(p, app.main);
         browser_position(p, r, true);
-        if !(*(&raw mut dock.shown as *mut bool).offset(p as isize)) {
+        if !dock.shown[p as usize] {
             browser_refresh(p, true);
         }
-        (*(&raw mut dock.shown as *mut bool).offset(p as isize)) = true;
+        dock.shown[p as usize] = true;
     }
 }
 
@@ -1694,9 +1678,8 @@ unsafe fn dock_sections(groups: *mut Json, indexes: *mut i32, weight: *mut f64) 
                     }
                 }
                 (*indexes.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = i;
                 *weight += num(g, c"size".as_ptr().cast_mut());
@@ -1746,75 +1729,53 @@ pub unsafe extern "C" fn dock_arrange(mut area: tagRECT) -> tagRECT {
             while i < 2 {
                 {
                     let d: *mut Json = dock_at(dock.layout, i);
-                    (*(&raw mut n as *mut i32).offset(i as isize)) = dock_sections(
+                    n[i as usize] = dock_sections(
                         get(d, c"groups".as_ptr().cast_mut()),
                         (&raw mut groups as *mut [i32; 12]).offset(i as isize) as *mut i32,
                         (&raw mut weight as *mut f64).offset(i as isize),
                     );
-                    (*(&raw mut rail as *mut bool).offset(i as isize)) =
-                        flag(d, c"collapsed".as_ptr().cast_mut());
-                    (*(&raw mut widths as *mut i32).offset(i as isize)) =
-                        if (*(&raw mut n as *mut i32).offset(i as isize)) != 0 {
-                            ui_px(
-                                if (*(&raw mut rail as *mut bool).offset(i as isize) as i32) != 0 {
-                                    26
-                                } else {
-                                    (5 + (num(d, c"width".as_ptr().cast_mut()) as i32))
-                                },
-                            )
+                    rail[i as usize] = flag(d, c"collapsed".as_ptr().cast_mut());
+                    widths[i as usize] = if n[i as usize] != 0 {
+                        ui_px(if (rail[i as usize] as i32) != 0 {
+                            26
                         } else {
-                            0
-                        };
+                            (5 + (num(d, c"width".as_ptr().cast_mut()) as i32))
+                        })
+                    } else {
+                        0
+                    };
                 }
                 i += 1;
             }
         }
         let space: i32 = fmax(0.0f64, (area.right - area.left - ui_px(175)) as f64) as i32;
-        if (*(&raw mut widths as *mut i32).offset(0isize))
-            + (*(&raw mut widths as *mut i32).offset(1isize))
-            > space
-        {
+        if widths[0] + widths[1] > space {
             {
                 let mut i: i32 = 0;
                 while i < 2 {
-                    if (*(&raw mut widths as *mut i32).offset(i as isize)) != 0
-                        && !(*(&raw mut rail as *mut bool).offset(i as isize))
-                    {
-                        (*(&raw mut widths as *mut i32).offset(i as isize)) = fmin(
-                            *(&raw mut widths as *mut i32).offset(i as isize) as f64,
-                            fmax(
-                                ui_px(175) as f64,
-                                (space - (*(&raw mut widths as *mut i32).offset((1 - i) as isize)))
-                                    as f64,
-                            ),
-                        )
-                            as i32;
+                    if widths[i as usize] != 0 && !rail[i as usize] {
+                        widths[i as usize] = fmin(
+                            widths[i as usize] as f64,
+                            fmax(ui_px(175) as f64, (space - widths[(1 - i) as usize]) as f64),
+                        ) as i32;
                     }
                     i += 1;
                 }
             }
             {
                 let mut i: i32 = 0;
-                while (i < 2
-                    && (*(&raw mut widths as *mut i32).offset(0isize))
-                        + (*(&raw mut widths as *mut i32).offset(1isize))
-                        > space)
-                {
-                    if (*(&raw mut widths as *mut i32).offset(i as isize)) != 0 {
-                        (*(&raw mut rail as *mut bool).offset(i as isize)) = true;
-                        (*(&raw mut widths as *mut i32).offset(i as isize)) = ui_px(26);
+                while (i < 2 && widths[0] + widths[1] > space) {
+                    if widths[i as usize] != 0 {
+                        rail[i as usize] = true;
+                        widths[i as usize] = ui_px(26);
                     }
                     i += 1;
                 }
             }
             {
                 let mut i: i32 = 0;
-                while (i < 2
-                    && (*(&raw mut widths as *mut i32).offset(0isize))
-                        + (*(&raw mut widths as *mut i32).offset(1isize))
-                        > space)
-                {
-                    (*(&raw mut widths as *mut i32).offset(i as isize)) = 0;
+                while (i < 2 && widths[0] + widths[1] > space) {
+                    widths[i as usize] = 0;
                     i += 1;
                 }
             }
@@ -1825,15 +1786,15 @@ pub unsafe extern "C" fn dock_arrange(mut area: tagRECT) -> tagRECT {
         let mut i: i32 = 0;
         'cycle5: while i < 2 {
             {
-                let w: i32 = *(&raw mut widths as *mut i32).offset(i as isize);
+                let w: i32 = widths[i as usize];
                 let x: i32 = if i != 0 { (area.right - w) } else { area.left };
-                let edge: i32 = if w != 0 && !(*(&raw mut rail as *mut bool).offset(i as isize)) {
+                let edge: i32 = if w != 0 && !rail[i as usize] {
                     ui_px(5)
                 } else {
                     0
                 };
                 position(
-                    *(&raw mut dock.edges as *mut *mut c_void).offset(i as isize),
+                    dock.edges[i as usize],
                     if i != 0 { x } else { ((x + w) - edge) },
                     area.top,
                     edge,
@@ -1849,12 +1810,12 @@ pub unsafe extern "C" fn dock_arrange(mut area: tagRECT) -> tagRECT {
                 let left: i32 = x + (if i != 0 { edge } else { 0 });
                 let right: i32 = (left + w) - edge;
                 let mut top: i32 = area.top;
-                if *(&raw mut rail as *mut bool).offset(i as isize) {
-                    (*(&raw mut weight as *mut f64).offset(i as isize)) = 0.0f64;
+                if rail[i as usize] {
+                    weight[i as usize] = 0.0f64;
                     {
                         let mut j: i32 = 0;
-                        while (j < (*(&raw mut n as *mut i32).offset(i as isize))) {
-                            *(&raw mut weight as *mut f64).offset(i as isize) += count(get(
+                        while (j < n[i as usize]) {
+                            weight[i as usize] += count(get(
                                 at(
                                     groups_at(dock.layout, i),
                                     *((&raw mut groups as *mut [i32; 12]).offset(i as isize)
@@ -1862,13 +1823,12 @@ pub unsafe extern "C" fn dock_arrange(mut area: tagRECT) -> tagRECT {
                                         .offset(j as isize),
                                 ),
                                 c"ids".as_ptr().cast_mut(),
-                            ))
-                                as f64;
+                            )) as f64;
                             j += 1;
                         }
                     }
                 }
-                let gap: i32 = if (*(&raw mut rail as *mut bool).offset(i as isize) as i32) != 0 {
+                let gap: i32 = if (rail[i as usize] as i32) != 0 {
                     0
                 } else {
                     ui_px(5)
@@ -1877,49 +1837,38 @@ pub unsafe extern "C" fn dock_arrange(mut area: tagRECT) -> tagRECT {
                     ui_px(120) as f64,
                     fmax(
                         0.0f64,
-                        ((height - ((*(&raw mut n as *mut i32).offset(i as isize)) - 1) * gap)
-                            / (*(&raw mut n as *mut i32).offset(i as isize)))
-                            as f64,
+                        ((height - (n[i as usize] - 1) * gap) / n[i as usize]) as f64,
                     ),
                 ) as i32;
-                let mut available: i32 = fmax(
-                    0.0f64,
-                    (height - ((*(&raw mut n as *mut i32).offset(i as isize)) - 1) * gap) as f64,
-                ) as i32;
-                let mut remaining: f64 = *(&raw mut weight as *mut f64).offset(i as isize);
+                let mut available: i32 =
+                    fmax(0.0f64, (height - (n[i as usize] - 1) * gap) as f64) as i32;
+                let mut remaining: f64 = weight[i as usize];
                 {
                     let mut j: i32 = 0;
-                    while (j < (*(&raw mut n as *mut i32).offset(i as isize))) {
+                    while (j < n[i as usize]) {
                         {
                             let k: i32 = *((&raw mut groups as *mut [i32; 12]).offset(i as isize)
                                 as *mut i32)
                                 .offset(j as isize);
                             let group: *mut Json = at(groups_at(dock.layout, i), k);
-                            let share: f64 =
-                                if (*(&raw mut rail as *mut bool).offset(i as isize) as i32) != 0 {
-                                    (count(get(group, c"ids".as_ptr().cast_mut())) as f64)
-                                } else {
-                                    num(group, c"size".as_ptr().cast_mut())
-                                };
-                            let h: i32 = if j + 1 == (*(&raw mut n as *mut i32).offset(i as isize))
-                            {
+                            let share: f64 = if (rail[i as usize] as i32) != 0 {
+                                (count(get(group, c"ids".as_ptr().cast_mut())) as f64)
+                            } else {
+                                num(group, c"size".as_ptr().cast_mut())
+                            };
+                            let h: i32 = if j + 1 == n[i as usize] {
                                 available
                             } else {
                                 (clamp(
                                     round(((available as f64) * share) / remaining),
                                     min_height as f64,
-                                    (available
-                                        - min_height
-                                            * ((*(&raw mut n as *mut i32).offset(i as isize))
-                                                - j
-                                                - 1)) as f64,
+                                    (available - min_height * (n[i as usize] - j - 1)) as f64,
                                 ) as i32)
                             };
                             layout_frame(
                                 {
-                                    let place = &raw mut dock.count;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = dock.count;
+                                    dock.count += 1;
                                     old
                                 },
                                 group,
@@ -1931,20 +1880,16 @@ pub unsafe extern "C" fn dock_arrange(mut area: tagRECT) -> tagRECT {
                                     right: right,
                                     bottom: top + h,
                                 },
-                                *(&raw mut rail as *mut bool).offset(i as isize),
-                                (j + 1 < (*(&raw mut n as *mut i32).offset(i as isize))),
+                                rail[i as usize],
+                                (j + 1 < n[i as usize]),
                             );
                             let p: i32 = active_panel(group);
-                            (*(&raw mut visible0 as *mut bool).offset(p as isize)) =
-                                !(*(&raw mut rail as *mut bool).offset(i as isize))
-                                    && h > (if (*(&raw mut dock.frames as *mut Frame)
-                                        .offset((dock.count - 1) as isize))
-                                    .n > 1
-                                    {
-                                        53
-                                    } else {
-                                        26
-                                    });
+                            visible0[p as usize] = !rail[i as usize]
+                                && h > (if dock.frames[(dock.count - 1) as usize].n > 1 {
+                                    53
+                                } else {
+                                    26
+                                });
                             available -= h;
                             top += h + gap;
                             remaining -= share;
@@ -1975,19 +1920,16 @@ pub unsafe extern "C" fn dock_arrange(mut area: tagRECT) -> tagRECT {
         let mut p: i32 = 0;
         while p < PANEL_COUNT {
             {
-                if !(*(&raw mut visible0 as *mut bool).offset(p as isize))
-                    && (*(&raw mut dock.shown as *mut bool).offset(p as isize) as i32) != 0
-                {
-                    browser_position(p, zeroed::<tagRECT>(), false);
+                if !visible0[p as usize] && (dock.shown[p as usize] as i32) != 0 {
+                    browser_position(p, tagRECT::default(), false);
                 }
-                (*(&raw mut dock.shown as *mut bool).offset(p as isize)) =
-                    *(&raw mut visible0 as *mut bool).offset(p as isize);
+                dock.shown[p as usize] = visible0[p as usize];
             }
             p += 1;
         }
     }
-    area.left += *(&raw mut widths as *mut i32).offset(0isize);
-    area.right -= *(&raw mut widths as *mut i32).offset(1isize);
+    area.left += widths[0];
+    area.right -= widths[1];
     dock.arranging = false;
     return area;
 }
@@ -2005,17 +1947,11 @@ pub unsafe extern "C" fn dock_dispose() {
         let mut i: i32 = 0;
         while i < PANEL_COUNT {
             {
-                if !(*(&raw mut dock.frames as *mut Frame).offset(i as isize))
-                    .host
-                    .is_null()
-                {
-                    DestroyWindow((*(&raw mut dock.frames as *mut Frame).offset(i as isize)).host);
+                if !dock.frames[i as usize].host.is_null() {
+                    DestroyWindow(dock.frames[i as usize].host);
                 }
-                if !(*(&raw mut dock.frames as *mut Frame).offset(i as isize))
-                    .split
-                    .is_null()
-                {
-                    DestroyWindow((*(&raw mut dock.frames as *mut Frame).offset(i as isize)).split);
+                if !dock.frames[i as usize].split.is_null() {
+                    DestroyWindow(dock.frames[i as usize].split);
                 }
             }
             i += 1;
@@ -2024,8 +1960,8 @@ pub unsafe extern "C" fn dock_dispose() {
     {
         let mut i: i32 = 0;
         while i < 2 {
-            if !(*(&raw mut dock.edges as *mut *mut c_void).offset(i as isize)).is_null() {
-                DestroyWindow(*(&raw mut dock.edges as *mut *mut c_void).offset(i as isize));
+            if !dock.edges[i as usize].is_null() {
+                DestroyWindow(dock.edges[i as usize]);
             }
             i += 1;
         }
@@ -2042,10 +1978,10 @@ pub unsafe extern "C" fn dock_init() {
         let mut i: i32 = 0;
         while i < 2 {
             {
-                (*(&raw mut dock.edges as *mut *mut c_void).offset(i as isize)) =
+                dock.edges[i as usize] =
                     control(app.main, wide_ptr!("STATIC"), wide_ptr!(""), 256u32, 0);
                 SetWindowSubclass(
-                    *(&raw mut dock.edges as *mut *mut c_void).offset(i as isize),
+                    dock.edges[i as usize],
                     sash_proc as *mut c_void,
                     1u64,
                     i as u64,

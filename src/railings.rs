@@ -19,36 +19,18 @@ unsafe fn rail_style(owner: *mut Json) -> *mut i8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn rail_post_width(o: *mut Json) -> f64 {
-    let base: f64 = if (is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"railing".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        clamp(
-            number(o, c"thickness".as_ptr().cast_mut(), 3.5f64),
-            2.5f64,
-            5.5f64,
-        )
+    let o = PlanRef::from_raw(o);
+
+    let base: f64 = if (o.is(c"kind", c"railing") as i32) != 0 {
+        clamp(o.number(c"thickness", 3.5f64), 2.5f64, 5.5f64)
     } else {
-        (if (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"spiral".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
+        (if (o.is(c"type", c"spiral") as i32) != 0 {
             2.0f64
         } else {
             3.5f64
         })
     };
-    return clamp(
-        number(o, c"newelWidth".as_ptr().cast_mut(), base),
-        0.5f64,
-        24.0f64,
-    );
+    return clamp(o.number(c"newelWidth", base), 0.5f64, 24.0f64);
 }
 
 unsafe extern "C" fn run_order(lhs: *mut c_void, rhs: *mut c_void) -> i32 {
@@ -76,9 +58,8 @@ unsafe fn merge_spans(q: *mut Range1, n: i32) -> i32 {
                         fmax((*q.offset((m - 1) as isize)).hi, (*q.offset(i as isize)).hi);
                 } else {
                     (*q.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
+                        let old = m;
+                        m += 1;
                         old
                     } as isize)) = *q.offset(i as isize);
                 }
@@ -182,9 +163,8 @@ unsafe fn wall_covers(
                 };
                 if r.hi - r.lo > 0.5f64 {
                     (*cuts.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = r;
                 }
@@ -196,14 +176,14 @@ unsafe fn wall_covers(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Arrival {
     pub a: V,
     pub b: V,
     pub height: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Doors {
     pub e: [Arrival; 12],
     pub n: i32,
@@ -229,13 +209,11 @@ unsafe extern "C" fn spiral_exits(ctx: *mut c_void, t: *mut Tread) {
                 if (fabs(u.x - v0.x) < 1e-06f64 && fabs(fabs(u.x) - (*doors).size) < 1e-06f64)
                     || (fabs(u.y - v0.y) < 1e-06f64 && fabs(fabs(u.y) - (*doors).size) < 1e-06f64)
                 {
-                    (*(&raw mut (*doors).e as *mut Arrival).offset({
-                        let place = &raw mut (*doors).n;
-                        let old = *place;
-                        *place += 1;
+                    (*doors).e[{
+                        let old = (*doors).n;
+                        (*doors).n += 1;
                         old
-                    }
-                        as isize)) = Arrival {
+                    } as usize] = Arrival {
                         a: a,
                         b: b,
                         height: (*t).top,
@@ -257,7 +235,7 @@ unsafe fn passages(p: *mut Json, o: *mut Json) -> Doors {
         center: xy(o),
         size: spiral_well_half(o),
         rotation: num(o, c"rotation".as_ptr().cast_mut()),
-        ..zeroed()
+        ..Default::default()
     };
     let mut l: StairLayout = stair_layout(
         p,
@@ -270,25 +248,23 @@ unsafe fn passages(p: *mut Json, o: *mut Json) -> Doors {
         &raw mut d as *mut c_void,
     );
     if !spiral {
-        (*(&raw mut d.e as *mut Arrival).offset({
-            let place = &raw mut d.n;
-            let old = *place;
-            *place += 1;
+        d.e[{
+            let old = d.n;
+            d.n += 1;
             old
-        } as isize)) = Arrival {
-            a: *(&raw mut l.top as *mut V).offset(0isize),
-            b: *(&raw mut l.top as *mut V).offset(1isize),
+        } as usize] = Arrival {
+            a: l.top[0],
+            b: l.top[1],
             height: l.base + l.rise,
         };
     }
-    (*(&raw mut d.e as *mut Arrival).offset({
-        let place = &raw mut d.n;
-        let old = *place;
-        *place += 1;
+    d.e[{
+        let old = d.n;
+        d.n += 1;
         old
-    } as isize)) = Arrival {
-        a: *(&raw mut l.bottom as *mut V).offset(0isize),
-        b: *(&raw mut l.bottom as *mut V).offset(1isize),
+    } as usize] = Arrival {
+        a: l.bottom[0],
+        b: l.bottom[1],
         height: l.base,
     };
     return d;
@@ -330,7 +306,7 @@ unsafe fn arrival_cuts(
                     let mut k: i32 = 0;
                     'cycle2: while k < d.n && n < cap {
                         {
-                            let door: Arrival = *(&raw mut d.e as *mut Arrival).offset(k as isize);
+                            let door: Arrival = d.e[k as usize];
                             if fabs(door.height - z) > 1.5f64 {
                                 {
                                     k += 1;
@@ -463,9 +439,8 @@ pub unsafe extern "C" fn rail_add(list: *mut RailList, mut r: RailRun) {
         }
     }
     (*(*list).runs.offset({
-        let place = &raw mut (*list).n;
-        let old = *place;
-        *place += 1;
+        let old = (*list).n;
+        (*list).n += 1;
         old
     } as isize)) = r;
 }
@@ -505,7 +480,7 @@ unsafe fn rails_below(p: *mut Json, index: i32, openings: bool, rails: *mut Rail
     }
 }
 
-unsafe fn rail_top_at(r: RailRun, q: V) -> f64 {
+fn rail_top_at(r: RailRun, q: V) -> f64 {
     let d: V = sub(r.b, r.a);
     let t: f64 = clamp(
         dot(sub(q, r.a), d) / fmax(1e-06f64, dot(d, d)),
@@ -619,7 +594,7 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
         get(p, c"levels".as_ptr().cast_mut()),
         text(w, c"levelId".as_ptr().cast_mut()),
     );
-    let mut lower: RailList = zeroed::<RailList>();
+    let mut lower: RailList = RailList::default();
     {
         let mut i: i32 = 0;
         while i < count(get(p, c"levels".as_ptr().cast_mut())) {
@@ -630,7 +605,7 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
         }
     }
     let z: f64 = num(level, c"elevation".as_ptr().cast_mut());
-    let mut gaps: [Range1; 256] = [zeroed::<Range1>(); 256];
+    let mut gaps: [Range1; 256] = [Range1::default(); 256];
     let n: i32 = rail_gaps(
         p,
         w,
@@ -642,18 +617,16 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let mut cuts: [f64; 514] = [0.0; 514];
     let mut k: i32 = 0;
-    (*(&raw mut cuts as *mut f64).offset({
-        let place = &raw mut k;
-        let old = *place;
-        *place += 1;
+    cuts[{
+        let old = k;
+        k += 1;
         old
-    } as isize)) = 0.0f64;
-    (*(&raw mut cuts as *mut f64).offset({
-        let place = &raw mut k;
-        let old = *place;
-        *place += 1;
+    } as usize] = 0.0f64;
+    cuts[{
+        let old = k;
+        k += 1;
         old
-    } as isize)) = len;
+    } as usize] = len;
     {
         let mut i: i32 = 0;
         'cycle2: while i < count(walls) {
@@ -684,13 +657,11 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
                                 && dist(point0, along(w, x)) < 0.05f64
                                 && k < ((size_of::<[f64; 514]>() / size_of::<f64>()) as i32))
                             {
-                                (*(&raw mut cuts as *mut f64).offset({
-                                    let place = &raw mut k;
-                                    let old = *place;
-                                    *place += 1;
+                                cuts[{
+                                    let old = k;
+                                    k += 1;
                                     old
-                                }
-                                    as isize)) = x;
+                                } as usize] = x;
                             }
                         }
                         j += 1;
@@ -704,14 +675,13 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
         let mut i: i32 = 1;
         while i < k {
             {
-                let x: f64 = *(&raw mut cuts as *mut f64).offset(i as isize);
+                let x: f64 = cuts[i as usize];
                 let mut j: i32 = i;
-                while (j > 0 && x < (*(&raw mut cuts as *mut f64).offset((j - 1) as isize))) {
-                    (*(&raw mut cuts as *mut f64).offset(j as isize)) =
-                        *(&raw mut cuts as *mut f64).offset((j - 1) as isize);
+                while (j > 0 && x < cuts[(j - 1) as usize]) {
+                    cuts[j as usize] = cuts[(j - 1) as usize];
                     j -= 1;
                 }
-                (*(&raw mut cuts as *mut f64).offset(j as isize)) = x;
+                cuts[j as usize] = x;
             }
             i += 1;
         }
@@ -720,18 +690,13 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
         let mut i: i32 = 0;
         while i <= n {
             {
-                let hi: f64 = (if i < n {
-                    (*(&raw mut gaps as *mut Range1).offset(i as isize)).lo
-                } else {
-                    len
-                });
+                let hi: f64 = (if i < n { gaps[i as usize].lo } else { len });
                 {
                     let mut t: i32 = 1;
                     'cycle7: while t < k {
                         {
-                            let a: f64 =
-                                fmax(lo, *(&raw mut cuts as *mut f64).offset((t - 1) as isize));
-                            let b: f64 = fmin(hi, *(&raw mut cuts as *mut f64).offset(t as isize));
+                            let a: f64 = fmax(lo, cuts[(t - 1) as usize]);
+                            let b: f64 = fmin(hi, cuts[t as usize]);
                             if b - a < 0.01f64 {
                                 {
                                     t += 1;
@@ -747,7 +712,7 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
                                 owner: w,
                                 start: true,
                                 end: true,
-                                ..zeroed()
+                                ..Default::default()
                             };
                             let prev: i32 = (*out).n;
                             rail_add(out, run0);
@@ -770,7 +735,7 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
                     }
                 }
                 if i < n {
-                    lo = (*(&raw mut gaps as *mut Range1).offset(i as isize)).hi;
+                    lo = gaps[i as usize].hi;
                 }
             }
             i += 1;
@@ -780,7 +745,7 @@ pub unsafe extern "C" fn railing_runs(p: *mut Json, w: *mut Json, out: *mut Rail
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct StairSides {
     pub p: *mut Json,
     pub o: *mut Json,
@@ -861,7 +826,7 @@ unsafe fn rail_section(
     if !force && !enabled && !wall {
         return;
     }
-    let mut cuts: [Range1; 256] = [zeroed::<Range1>(); 256];
+    let mut cuts: [Range1; 256] = [Range1::default(); 256];
     let mut n: i32 = 0;
     if !force {
         n = wall_covers(
@@ -909,22 +874,18 @@ unsafe fn rail_section(
                                 }
                             }
                             let lo: f64 = if cover != 0 {
-                                (*(&raw mut cuts as *mut Range1).offset(i as isize)).lo
+                                cuts[i as usize].lo
                             } else {
                                 (if i != 0 {
-                                    (*(&raw mut cuts as *mut Range1).offset((i - 1) as isize)).hi
+                                    cuts[(i - 1) as usize].hi
                                 } else {
                                     0.0f64
                                 })
                             };
                             let hi: f64 = (if cover != 0 {
-                                (*(&raw mut cuts as *mut Range1).offset(i as isize)).hi
+                                cuts[i as usize].hi
                             } else {
-                                (if i < n {
-                                    (*(&raw mut cuts as *mut Range1).offset(i as isize)).lo
-                                } else {
-                                    len
-                                })
+                                (if i < n { cuts[i as usize].lo } else { len })
                             });
                             if hi - lo < 0.1f64
                                 || (!force && (cover != 0 || n != 0) && hi - lo < 6.0f64)
@@ -959,7 +920,7 @@ unsafe fn rail_section(
                                 start: (first as i32) != 0 || lo > 0.01f64,
                                 end: ((last as i32) != 0 || hi < len - 0.01f64),
                                 wall: cover != 0,
-                                ..zeroed()
+                                ..Default::default()
                             };
                             rail_add((*sides).out, part);
                         }
@@ -1026,9 +987,8 @@ unsafe extern "C" fn stair_sides(ctx: *mut c_void, t: *mut Tread) {
         let split: bool =
             (u as i32) != 0 && (flag(o, c"splitLanding".as_ptr().cast_mut()) as i32) != 0;
         let second: bool = {
-            let place = &raw mut (*st).landings;
-            let old = *place;
-            *place += 1;
+            let old = (*st).landings;
+            (*st).landings += 1;
             old
         } > 0;
         let across: V = unit(sub(*q.offset(1isize), *q.offset(0isize)));
@@ -1117,10 +1077,8 @@ unsafe extern "C" fn stair_sides(ctx: *mut c_void, t: *mut Tread) {
     }
     if (*t).flight != 0 || ((*t).ramp as i32) != 0 {
         if ((*t).first_step as i32) != 0 || ((*t).ramp as i32) != 0 {
-            (*(&raw mut (*st).start as *mut V).offset(0isize)) =
-                *(&raw mut (*t).front as *mut V).offset(0isize);
-            (*(&raw mut (*st).start as *mut V).offset(1isize)) =
-                *(&raw mut (*t).front as *mut V).offset(1isize);
+            (*st).start[0] = (*t).front[0];
+            (*st).start[1] = (*t).front[1];
             (*st).z0 = (*t).top
                 - (if ((*t).ramp as i32) != 0 {
                     (*t).step
@@ -1136,12 +1094,9 @@ unsafe extern "C" fn stair_sides(ctx: *mut c_void, t: *mut Tread) {
             while side < 2 {
                 rail_section(
                     st,
-                    *(&raw mut (*st).start as *mut V).offset(side as isize),
-                    *(&raw mut (*t).back as *mut V).offset(side as isize),
-                    sub(
-                        *(&raw mut (*t).front as *mut V).offset((1 - side) as isize),
-                        *(&raw mut (*t).front as *mut V).offset(side as isize),
-                    ),
+                    (*st).start[side as usize],
+                    (*t).back[side as usize],
+                    sub((*t).front[(1 - side) as usize], (*t).front[side as usize]),
                     (*st).z0,
                     (*t).top
                         + (if ((*t).ramp as i32) != 0 {
@@ -1221,8 +1176,8 @@ unsafe extern "C" fn stair_sides(ctx: *mut c_void, t: *mut Tread) {
                         continue 'cycle4;
                     }
                 }
-                let a: V = *(&raw mut (*t).front as *mut V).offset(i as isize);
-                let b: V = *(&raw mut (*t).back as *mut V).offset(i as isize);
+                let a: V = (*t).front[i as usize];
+                let b: V = (*t).back[i as usize];
                 let mid: V = mul(add(a, b), 0.5f64);
                 let mut inside0: V = sub(xy(o), mid);
                 if i != (if (left as i32) != 0 { 1 } else { 0 }) {
@@ -1253,7 +1208,7 @@ pub unsafe extern "C" fn stair_rails(p: *mut Json, o: *mut Json, out: *mut RailL
         p: p,
         o: o,
         out: out,
-        ..zeroed()
+        ..Default::default()
     };
     stair_layout(
         p,
@@ -1435,7 +1390,7 @@ unsafe fn guard_spans(
                     start: true,
                     end: true,
                     guard: true,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 follow_flight(&raw mut r, lower, 0.0f64);
                 rail_add(out, r);
@@ -1456,7 +1411,7 @@ pub unsafe extern "C" fn well_guards(
     let sources: *mut Json = node(ARRAY);
     let open: *mut Json = stair_outlines(p, index, sources);
     let z: f64 = num(level, c"elevation".as_ptr().cast_mut());
-    let mut lower: RailList = zeroed::<RailList>();
+    let mut lower: RailList = RailList::default();
     if count(open) != 0 {
         rails_below(p, index, true, &raw mut lower);
     }
@@ -1513,7 +1468,7 @@ pub unsafe extern "C" fn well_guards(
                                     continue 'cycle3;
                                 }
                             }
-                            let mut cuts: [Range1; 256] = [zeroed::<Range1>(); 256];
+                            let mut cuts: [Range1; 256] = [Range1::default(); 256];
                             let mut n: i32 = wall_covers(
                                 p,
                                 id(level),
@@ -1554,17 +1509,12 @@ pub unsafe extern "C" fn well_guards(
                                 while k <= n {
                                     {
                                         let lo: f64 = if k != 0 {
-                                            (*(&raw mut cuts as *mut Range1)
-                                                .offset((k - 1) as isize))
-                                            .hi
+                                            cuts[(k - 1) as usize].hi
                                         } else {
                                             0.0f64
                                         };
-                                        let hi: f64 = (if k < n {
-                                            (*(&raw mut cuts as *mut Range1).offset(k as isize)).lo
-                                        } else {
-                                            len
-                                        });
+                                        let hi: f64 =
+                                            (if k < n { cuts[k as usize].lo } else { len });
                                         guard_spans(
                                             p,
                                             o,
@@ -1640,16 +1590,16 @@ pub unsafe extern "C" fn railing_options() -> *mut Json {
 pub unsafe extern "C" fn edit_railing_preset(reset: bool) {
     let preset: *mut WallPreset = wall_preset(HALF_WALL, DRAW_RAILING);
     if reset {
-        (*preset) = zeroed::<WallPreset>();
+        (*preset) = WallPreset::default();
     } else {
         let o: *mut Json = railing_options();
-        let mut f: [Setting; 3] = [Setting { page: wide_ptr!("New railing"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("New railing"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 24.0f64, max: 72.0f64, ..zeroed() }, Setting { page: wide_ptr!("New railing"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 3.5f64, min: 1.5f64, max: 8.0f64, ..zeroed() }];
+        let mut f: [Setting; 3] = [Setting { page: wide_ptr!("New railing"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("New railing"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 24.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("New railing"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 3.5f64, min: 1.5f64, max: 8.0f64, ..Default::default() }];
         let mut ui: Inspector = Inspector {
             title: wide_ptr!("New Railings"),
             target: o,
             fields: &raw mut f as *mut Setting,
             count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
-            ..zeroed()
+            ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
             (*preset).width = num(o, c"thickness".as_ptr().cast_mut());
@@ -1802,7 +1752,7 @@ unsafe fn outline_stairwell(
                     dir: u,
                     kind: 1,
                 };
-                let mut span: Range1 = zeroed::<Range1>();
+                let mut span: Range1 = Range1::default();
                 {
                     let mut j: i32 = 0;
                     'cycle3: while j < count(walls) {
@@ -1857,8 +1807,7 @@ unsafe fn outline_stairwell(
                         let mut j: i32 = 0;
                         'cycle4: while j < doors.n - 1 {
                             {
-                                let door: Arrival =
-                                    *(&raw mut doors.e as *mut Arrival).offset(j as isize);
+                                let door: Arrival = doors.e[j as usize];
                                 if (covers(a, b, door.a, door.b, 1.0f64, 0.5f64, &raw mut span)
                                     as i32)
                                     != 0
@@ -1935,8 +1884,8 @@ unsafe fn outline_stairwell(
         }
     }
     if !attached {
-        let mut from: V = zeroed::<V>();
-        let mut to: V = zeroed::<V>();
+        let mut from: V = V::default();
+        let mut to: V = V::default();
         let mut nearest: f64 = f64::INFINITY;
         {
             let mut i: i32 = 0;
@@ -2162,17 +2111,13 @@ pub unsafe extern "C" fn create_stairwell(p: *mut Json, o: *mut Json) -> bool {
         let mut i: i32 = 0;
         'cycle1: while i < 2 {
             {
-                if (*(&raw mut land as *mut *mut Json).offset(i as isize)).is_null() {
+                if land[i as usize].is_null() {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
-                let other: *mut Json = stair_well(
-                    p,
-                    *(&raw mut land as *mut *mut Json).offset(i as isize),
-                    l.upper,
-                );
+                let other: *mut Json = stair_well(p, land[i as usize], l.upper);
                 {
                     let mut j: i32 = 0;
                     while j < count(other) {
@@ -2209,7 +2154,7 @@ pub unsafe extern "C" fn create_stairwell(p: *mut Json, o: *mut Json) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct NearbyFace {
     pub toward: V,
     pub d: f64,
@@ -2232,7 +2177,7 @@ unsafe fn set_stair_position(o: *mut Json, q: V) {
 }
 
 unsafe fn align_corner(o: *mut Json, q: V) -> bool {
-    let mut faces: [NearbyFace; 64] = [zeroed::<NearbyFace>(); 64];
+    let mut faces: [NearbyFace; 64] = [NearbyFace::default(); 64];
     let mut n: i32 = 0;
     let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
     let range: f64 = fmax(24.0f64, num(o, c"width".as_ptr().cast_mut()));
@@ -2271,15 +2216,13 @@ unsafe fn align_corner(o: *mut Json, q: V) -> bool {
                     {
                         let mut j: i32 = 1;
                         while j < n {
-                            if (*(&raw mut faces as *mut NearbyFace).offset(j as isize)).d
-                                > (*(&raw mut faces as *mut NearbyFace).offset(k as isize)).d
-                            {
+                            if faces[j as usize].d > faces[k as usize].d {
                                 k = j;
                             }
                             j += 1;
                         }
                     }
-                    if ((*(&raw mut faces as *mut NearbyFace).offset(k as isize)).d <= d) {
+                    if (faces[k as usize].d <= d) {
                         {
                             i += 1;
                             continue 'cycle1;
@@ -2288,7 +2231,7 @@ unsafe fn align_corner(o: *mut Json, q: V) -> bool {
                 } else {
                     n += 1;
                 }
-                (*(&raw mut faces as *mut NearbyFace).offset(k as isize)) = NearbyFace {
+                faces[k as usize] = NearbyFace {
                     toward: mul(normal, (if sd >= 0.0f64 { (-1i32) } else { 1 }) as f64),
                     d: d,
                 };
@@ -2296,8 +2239,8 @@ unsafe fn align_corner(o: *mut Json, q: V) -> bool {
             i += 1;
         }
     }
-    let mut side: NearbyFace = zeroed::<NearbyFace>();
-    let mut ahead: NearbyFace = zeroed::<NearbyFace>();
+    let mut side: NearbyFace = NearbyFace::default();
+    let mut ahead: NearbyFace = NearbyFace::default();
     let mut best: f64 = f64::INFINITY;
     let left: bool = is(o, c"turn".as_ptr().cast_mut(), c"left".as_ptr().cast_mut());
     {
@@ -2307,8 +2250,8 @@ unsafe fn align_corner(o: *mut Json, q: V) -> bool {
                 let mut j: i32 = i + 1;
                 'cycle4: while j < n {
                     {
-                        let x: NearbyFace = *(&raw mut faces as *mut NearbyFace).offset(i as isize);
-                        let y: NearbyFace = *(&raw mut faces as *mut NearbyFace).offset(j as isize);
+                        let x: NearbyFace = faces[i as usize];
+                        let y: NearbyFace = faces[j as usize];
                         if fabs(dot(x.toward, y.toward)) > 0.02f64 || x.d + y.d >= best {
                             {
                                 j += 1;
@@ -2360,8 +2303,8 @@ unsafe fn follow_landing(o: *mut Json, q: V) -> bool {
     let all: *mut Json = get(plan(), c"stairs".as_ptr().cast_mut());
     let mut landing: *mut Json = null_mut::<Json>();
     let mut best: f64 = f64::INFINITY;
-    let mut top: V = zeroed::<V>();
-    let mut inward: V = zeroed::<V>();
+    let mut top: V = V::default();
+    let mut inward: V = V::default();
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(all) {
@@ -2452,7 +2395,7 @@ unsafe fn follow_landing(o: *mut Json, q: V) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct StairSnap {
     pub layout: StairLayout,
     pub axis: [V; 2],
@@ -2478,7 +2421,7 @@ unsafe fn align_stair_edge(s: *mut StairSnap, a: V, b: V) {
         return;
     }
     let u: V = unit(sub(b, a));
-    let j: i32 = if fabs(dot(*(&raw mut (*s).axis as *mut V).offset(0isize), perp(u))) > 0.98f64 {
+    let j: i32 = if fabs(dot((*s).axis[0], perp(u))) > 0.98f64 {
         0
     } else {
         1
@@ -2501,7 +2444,7 @@ unsafe fn align_stair_edge(s: *mut StairSnap, a: V, b: V) {
                 let x: V = pt(w, c"a".as_ptr().cast_mut());
                 let dir: V = unit(vec(w));
                 let normal: V = perp(dir);
-                let local: f64 = dot(normal, *(&raw mut (*s).axis as *mut V).offset(j as isize));
+                let local: f64 = dot(normal, (*s).axis[j as usize]);
                 if fabs(cross(dir, u)) > 0.01f64 || fabs(local) <= 0.99f64 {
                     {
                         i += 1;
@@ -2514,10 +2457,7 @@ unsafe fn align_stair_edge(s: *mut StairSnap, a: V, b: V) {
                     (-0.5f64)
                 }) * num(w, c"thickness".as_ptr().cast_mut());
                 let off: f64 = target - dot(sub(a, x), normal);
-                if fabs(off) > (*s).reach
-                    || fabs(off * local)
-                        >= fabs(*(&raw mut (*s).best as *mut f64).offset(j as isize))
-                {
+                if fabs(off) > (*s).reach || fabs(off * local) >= fabs((*s).best[j as usize]) {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -2529,7 +2469,7 @@ unsafe fn align_stair_edge(s: *mut StairSnap, a: V, b: V) {
                     - fmax(0.0f64, fmin(start, end))
                     >= 6.0f64
                 {
-                    (*(&raw mut (*s).best as *mut f64).offset(j as isize)) = off * local;
+                    (*s).best[j as usize] = off * local;
                 }
             }
             i += 1;
@@ -2548,27 +2488,15 @@ unsafe extern "C" fn align_piece(ctx: *mut c_void, t: *mut Tread) {
             );
         }
         if (*t).last_step {
-            align_stair_edge(
-                s,
-                *(&raw mut (*s).start as *mut V).offset(0isize),
-                *(&raw mut (*s).start as *mut V).offset(1isize),
-            );
+            align_stair_edge(s, (*s).start[0], (*s).start[1]);
             {
                 let mut i: i32 = 0;
                 while i < 2 {
-                    align_stair_edge(
-                        s,
-                        *(&raw mut (*s).start as *mut V).offset(i as isize),
-                        *(&raw mut (*t).back as *mut V).offset(i as isize),
-                    );
+                    align_stair_edge(s, (*s).start[i as usize], (*t).back[i as usize]);
                     i += 1;
                 }
             }
-            align_stair_edge(
-                s,
-                *(&raw mut (*t).back as *mut V).offset(0isize),
-                *(&raw mut (*t).back as *mut V).offset(1isize),
-            );
+            align_stair_edge(s, (*t).back[0], (*t).back[1]);
         }
     } else {
         {
@@ -2608,7 +2536,7 @@ unsafe fn align_stair_walls(o: *mut Json) {
             c"type".as_ptr().cast_mut(),
             c"spiral".as_ptr().cast_mut(),
         ),
-        ..zeroed()
+        ..Default::default()
     };
     snap0.center = mul(add(snap0.layout.box_.lo, snap0.layout.box_.hi), 0.5f64);
     stair_layout(
@@ -2621,22 +2549,8 @@ unsafe fn align_stair_walls(o: *mut Json) {
     {
         let mut j: i32 = 0;
         while j < 2 {
-            if (fpclassify(
-                2,
-                1,
-                -1i32,
-                -2i32,
-                0,
-                *(&raw mut snap0.best as *mut f64).offset(j as isize) as f64,
-            ) <= 0)
-            {
-                q = add(
-                    q,
-                    mul(
-                        *(&raw mut snap0.axis as *mut V).offset(j as isize),
-                        *(&raw mut snap0.best as *mut f64).offset(j as isize),
-                    ),
-                );
+            if (fpclassify(2, 1, -1i32, -2i32, 0, snap0.best[j as usize] as f64) <= 0) {
+                q = add(q, mul(snap0.axis[j as usize], snap0.best[j as usize]));
             }
             j += 1;
         }
@@ -2691,12 +2605,8 @@ unsafe fn stair_template(k: i32, shape: *mut Json) -> *mut Json {
     if o.is_null() {
         return null_mut::<Json>();
     }
-    if (*(&raw mut (*preset).width as *mut f64).offset(k as isize)) > 0.0f64 {
-        setnum(
-            o,
-            c"width".as_ptr().cast_mut(),
-            *(&raw mut (*preset).width as *mut f64).offset(k as isize),
-        );
+    if (*preset).width[k as usize] > 0.0f64 {
+        setnum(o, c"width".as_ptr().cast_mut(), (*preset).width[k as usize]);
     }
     if k == 7 {
         setnum(
@@ -2783,8 +2693,7 @@ pub unsafe extern "C" fn stair_draft(a: V, b: V, freehand: bool, down: bool) -> 
     if o.is_null() {
         return null_mut::<Json>();
     }
-    let mut angle: f64 =
-        *(&raw mut app.stair_preset.rotation as *mut f64).offset(stair_index() as isize);
+    let mut angle: f64 = app.stair_preset.rotation[stair_index() as usize];
     let dragged: bool = dist(a, b) >= 12.0f64;
     let follow: bool = app.variant == STAIR_KIND;
     let run: bool = !follow && (k == 0 || k == 6);
@@ -3140,15 +3049,14 @@ unsafe fn stair_options_for(
         c"winders".as_ptr().cast_mut(),
         flag(shape, c"winders".as_ptr().cast_mut()),
     );
-    let mut f: [Setting; 12] = [zeroed::<Setting>(); 12];
+    let mut f: [Setting; 12] = [Setting::default(); 12];
     let mut n: i32 = 0;
     if k >= 1 && k <= 3 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Shape"),
             path: c"turn".as_ptr().cast_mut(),
             label: wide_ptr!("Default direction"),
@@ -3157,29 +3065,27 @@ unsafe fn stair_options_for(
             min: 0.0f64,
             max: 0.0f64,
             options: c"right=Clockwise|left=Counterclockwise".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
         if tool == 1 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Shape"),
                 path: c"winders".as_ptr().cast_mut(),
                 label: wide_ptr!("Make winders"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if k == 2 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Shape"),
                 path: c"gap".as_ptr().cast_mut(),
                 label: wide_ptr!("Gap"),
@@ -3187,42 +3093,39 @@ unsafe fn stair_options_for(
                 initial: 4.0f64,
                 min: 0.0f64,
                 max: 120.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Shape"),
                 path: c"splitLanding".as_ptr().cast_mut(),
                 label: wide_ptr!("Split landing"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Shape"),
             path: c"onlyOnDoubleClick".as_ptr().cast_mut(),
             label: wide_ptr!("Show only on double-click"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !shape_only {
         if k != 4 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Size"),
                 path: c"width".as_ptr().cast_mut(),
                 label: if k == 7 {
@@ -3234,16 +3137,15 @@ unsafe fn stair_options_for(
                 initial: 36.0f64,
                 min: 12.0f64,
                 max: 240.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if k < 6 && k != 4 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Size"),
                 path: c"tread".as_ptr().cast_mut(),
                 label: wide_ptr!("Tread depth"),
@@ -3251,16 +3153,15 @@ unsafe fn stair_options_for(
                 initial: 10.5f64,
                 min: 6.0f64,
                 max: 20.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if k != 7 && k != 4 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Size"),
                 path: c"rails".as_ptr().cast_mut(),
                 label: wide_ptr!("Railings"),
@@ -3271,11 +3172,11 @@ unsafe fn stair_options_for(
                 options: c"both=Both sides|left=Left|right=Right|none=None"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             };
         }
         if k != 7 {
-            (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("Size"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..zeroed() };
+            (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("Size"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..Default::default() };
         }
     }
     let before: *mut Json = copy(o);
@@ -3299,7 +3200,7 @@ unsafe fn stair_options_for(
         owner: owner,
         diagram: stair_diagram as *mut c_void,
         context: &raw mut tool as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -3354,7 +3255,7 @@ unsafe fn stair_options_for(
             if k != 4
                 && num(o, c"width".as_ptr().cast_mut()) != num(before, c"width".as_ptr().cast_mut())
             {
-                (*(&raw mut (*preset).width as *mut f64).offset(active_stair_kind() as isize)) =
+                (*preset).width[active_stair_kind() as usize] =
                     num(o, c"width".as_ptr().cast_mut());
             }
             if k != 4
@@ -3413,7 +3314,7 @@ unsafe fn stair_options(shape_only: bool) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct StairDefaults {
     pub shape: *mut Json,
     pub edited: bool,
@@ -3479,7 +3380,7 @@ unsafe fn stair_defaults() {
         } else {
             node(OBJECT)
         },
-        ..zeroed()
+        ..Default::default()
     };
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Stair and Ramp Defaults"),
@@ -3488,7 +3389,7 @@ unsafe fn stair_defaults() {
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
         context: &raw mut context as *mut c_void,
         on_edit: edit_stair_defaults as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let stairs: *mut Json = get(draft, c"stairs".as_ptr().cast_mut());
@@ -3570,7 +3471,7 @@ pub unsafe extern "C" fn stair_command(cmd: i32) -> bool {
             if cmd == NEW_STAIR_OPTIONS {
                 stair_options(false);
             } else {
-                let mut defaults: StairPreset = zeroed::<StairPreset>();
+                let mut defaults: StairPreset = StairPreset::default();
                 memcpy(
                     (&raw mut defaults.rotation as *mut f64) as *mut c_void,
                     (&raw mut app.stair_preset.rotation as *mut f64) as *mut c_void,
@@ -3714,17 +3615,17 @@ static mut rail_finishes: [Setting; 5] = unsafe {
     ]
 };
 unsafe fn railing_dialog(o: *mut Json) {
-    let mut f: [Setting; 12] = [Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 300.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 3.5f64, min: 0.5f64, max: 48.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"newelSpacing".as_ptr().cast_mut(), label: wide_ptr!("Post spacing (0 for ends)"), type_: DISTANCE, initial: 72.0f64, min: 0.0f64, max: 480.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"balusterSpacing".as_ptr().cast_mut(), label: wide_ptr!("Baluster spacing"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 72.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"noRoomDef".as_ptr().cast_mut(), label: wide_ptr!("Ignore for room detection"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"newels".as_ptr().cast_mut(), label: wide_ptr!("Newel posts"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"newelWidth".as_ptr().cast_mut(), label: wide_ptr!("Newel width"), type_: POSITIVE, initial: rail_post_width(o), min: 1.0f64, max: 12.0f64, ..zeroed() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"balusterWidth".as_ptr().cast_mut(), label: wide_ptr!("Baluster width"), type_: POSITIVE, initial: 1.25f64, min: 0.5f64, max: 6.0f64, ..zeroed() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"handrailWidth".as_ptr().cast_mut(), label: wide_ptr!("Handrail width"), type_: POSITIVE, initial: 2.5f64, min: 1.0f64, max: 8.0f64, ..zeroed() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"handrailHeight".as_ptr().cast_mut(), label: wide_ptr!("Handrail height"), type_: POSITIVE, initial: 1.75f64, min: 0.75f64, max: 8.0f64, ..zeroed() }];
+    let mut f: [Setting; 12] = [Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 300.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 3.5f64, min: 0.5f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"newelSpacing".as_ptr().cast_mut(), label: wide_ptr!("Post spacing (0 for ends)"), type_: DISTANCE, initial: 72.0f64, min: 0.0f64, max: 480.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"balusterSpacing".as_ptr().cast_mut(), label: wide_ptr!("Baluster spacing"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"noRoomDef".as_ptr().cast_mut(), label: wide_ptr!("Ignore for room detection"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"newels".as_ptr().cast_mut(), label: wide_ptr!("Newel posts"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"newelWidth".as_ptr().cast_mut(), label: wide_ptr!("Newel width"), type_: POSITIVE, initial: rail_post_width(o), min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"balusterWidth".as_ptr().cast_mut(), label: wide_ptr!("Baluster width"), type_: POSITIVE, initial: 1.25f64, min: 0.5f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"handrailWidth".as_ptr().cast_mut(), label: wide_ptr!("Handrail width"), type_: POSITIVE, initial: 2.5f64, min: 1.0f64, max: 8.0f64, ..Default::default() }, Setting { page: wide_ptr!("Posts and Rails"), path: c"handrailHeight".as_ptr().cast_mut(), label: wide_ptr!("Handrail height"), type_: POSITIVE, initial: 1.75f64, min: 0.75f64, max: 8.0f64, ..Default::default() }];
     let t: *mut Json = copy(o);
     setstr(t, c"railStyle".as_ptr().cast_mut(), rail_style(o));
-    let mut fields: [Setting; 18] = [zeroed::<Setting>(); 18];
+    let mut fields: [Setting; 18] = [Setting::default(); 18];
     memcpy(
         (&raw mut fields as *mut Setting) as *mut c_void,
         (&raw mut f as *mut Setting) as *mut c_void,
         size_of::<[Setting; 12]>(),
     );
     let mut n: i32 = ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32);
-    let mut gaps: [Range1; 256] = [zeroed::<Range1>(); 256];
+    let mut gaps: [Range1; 256] = [Range1::default(); 256];
     let total: i32 = rail_gaps(
         plan(),
         o,
@@ -3745,8 +3646,7 @@ unsafe fn railing_dialog(o: *mut Json) {
                     let mut length0: [i8; 64] = [0; 64];
                     plan_length(
                         &raw mut length0 as *mut i8,
-                        (*(&raw mut gaps as *mut Range1).offset(j as isize)).hi
-                            - (*(&raw mut gaps as *mut Range1).offset(j as isize)).lo,
+                        gaps[j as usize].hi - gaps[j as usize].lo,
                         plan(),
                     );
                     snprintf(
@@ -3764,12 +3664,11 @@ unsafe fn railing_dialog(o: *mut Json) {
                 j += 1;
             }
         }
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Posts and Rails"),
             path: c"_railGaps".as_ptr().cast_mut(),
             label: wide_ptr!("Stair openings"),
@@ -3778,7 +3677,7 @@ unsafe fn railing_dialog(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut info as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
     memcpy(
@@ -3791,7 +3690,7 @@ unsafe fn railing_dialog(o: *mut Json) {
         target: t,
         fields: &raw mut fields as *mut Setting,
         count: (n + ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32)),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_finishes(&raw mut ui, o) {
         merge_fields(o, t);
@@ -3875,19 +3774,10 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let missing: bool =
-                    get(o, *(&raw mut key as *mut *mut i8).offset(i as isize)).is_null();
-                setbool(
-                    t,
-                    *(&raw mut automatic as *mut *mut i8).offset(i as isize),
-                    missing,
-                );
+                let missing: bool = get(o, key[i as usize]).is_null();
+                setbool(t, automatic[i as usize], missing);
                 if missing {
-                    setnum(
-                        t,
-                        *(&raw mut key as *mut *mut i8).offset(i as isize),
-                        *(&raw mut initial as *mut f64).offset(i as isize),
-                    );
+                    setnum(t, key[i as usize], initial[i as usize]);
                 }
             }
             i += 1;
@@ -3912,7 +3802,7 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             })
         },
     );
-    let mut f: [Setting; 101] = [zeroed::<Setting>(); 101];
+    let mut f: [Setting; 101] = [Setting::default(); 101];
     let mut n: i32 = 0;
     if regular {
         setstr(
@@ -3920,41 +3810,38 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             c"_shape".as_ptr().cast_mut(),
             text(o, c"type".as_ptr().cast_mut()),
         );
-        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("General"), path: c"_shape".as_ptr().cast_mut(), label: wide_ptr!("Shape"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"straight=Straight|l=L-shaped (landing)|winder=L-shaped (winders)|u=U-shaped|spiral=Spiral|curved=Curved".as_ptr().cast_mut(), ..zeroed() };
+        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("General"), path: c"_shape".as_ptr().cast_mut(), label: wide_ptr!("Shape"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"straight=Straight|l=L-shaped (landing)|winder=L-shaped (winders)|u=U-shaped|spiral=Spiral|curved=Curved".as_ptr().cast_mut(), ..Default::default() };
     }
     if !platform {
         setbool(t, c"_lock".as_ptr().cast_mut(), app.stair_lock_top);
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"_lock".as_ptr().cast_mut(),
             label: wide_ptr!("Lock top position"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"_reverse".as_ptr().cast_mut(),
             label: wide_ptr!("Reverse direction"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"width".as_ptr().cast_mut(),
         label: wide_ptr!("Width"),
@@ -3962,15 +3849,14 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 36.0f64,
         min: 12.0f64,
         max: 240.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if !regular {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"length".as_ptr().cast_mut(),
             label: wide_ptr!("Length"),
@@ -3978,30 +3864,28 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: (if (platform as i32) != 0 { 39 } else { 360 }) as f64,
             min: 12.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !platform {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"down".as_ptr().cast_mut(),
             label: wide_ptr!("Down from this floor"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if (split as i32) != 0 || (arc as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"turn".as_ptr().cast_mut(),
             label: wide_ptr!("Turn"),
@@ -4010,15 +3894,14 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"right=Right|left=Left".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"x".as_ptr().cast_mut(),
         label: wide_ptr!("X"),
@@ -4026,14 +3909,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: -1000000.0f64,
         max: 1000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"y".as_ptr().cast_mut(),
         label: wide_ptr!("Y"),
@@ -4041,14 +3923,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: -1000000.0f64,
         max: 1000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"rotation".as_ptr().cast_mut(),
         label: wide_ptr!("Rotation (degrees)"),
@@ -4056,38 +3937,35 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: -360i32 as f64,
         max: 360.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"label".as_ptr().cast_mut(),
         label: wide_ptr!("Label"),
         type_: LABEL,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Heights"),
         path: c"autoBottom".as_ptr().cast_mut(),
         label: wide_ptr!("Automatic bottom"),
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Heights"),
         path: c"bottom".as_ptr().cast_mut(),
         label: wide_ptr!("Bottom elevation"),
@@ -4095,26 +3973,24 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: -1000000.0f64,
         max: 1000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Heights"),
         path: c"autoRise".as_ptr().cast_mut(),
         label: wide_ptr!("Automatic rise"),
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Heights"),
         path: c"rise".as_ptr().cast_mut(),
         label: wide_ptr!("Total rise"),
@@ -4122,27 +3998,25 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: 1.0f64,
         max: 600.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if regular {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Heights"),
             path: c"autoCount".as_ptr().cast_mut(),
             label: wide_ptr!("Best fit"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Heights"),
             path: c"risers".as_ptr().cast_mut(),
             label: wide_ptr!("Number of risers"),
@@ -4154,14 +4028,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
                 (if (split as i32) != 0 { 3 } else { 2 })
             }) as f64,
             max: 80.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Heights"),
             path: c"treadLock".as_ptr().cast_mut(),
             label: wide_ptr!("When resizing"),
@@ -4172,14 +4045,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             options: c"auto=Automatic treads|depth=Keep tread depth|count=Keep tread count"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Treads"),
             path: c"tread".as_ptr().cast_mut(),
             label: wide_ptr!("Tread depth"),
@@ -4187,14 +4059,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 10.5f64,
             min: 4.0f64,
             max: 30.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Treads"),
             path: c"nosing".as_ptr().cast_mut(),
             label: wide_ptr!("Nosing"),
@@ -4202,14 +4073,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 1.0f64,
             min: 0.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Treads"),
             path: c"treadThickness".as_ptr().cast_mut(),
             label: wide_ptr!("Tread thickness"),
@@ -4217,53 +4087,49 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 1.0f64,
             min: 0.5f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Treads"),
             path: c"nosingAtTop".as_ptr().cast_mut(),
             label: wide_ptr!("Nosing at top"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Treads"),
             path: c"riserAtTop".as_ptr().cast_mut(),
             label: wide_ptr!("Riser at top"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Treads"),
             path: c"openRisers".as_ptr().cast_mut(),
             label: wide_ptr!("Open risers"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
         if arc {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Treads"),
                 path: c"innerRadius".as_ptr().cast_mut(),
                 label: wide_ptr!("Inner radius"),
@@ -4275,16 +4141,15 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
                 },
                 min: (if (spiral as i32) != 0 { 1 } else { 6 }) as f64,
                 max: 600.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if spiral {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Treads"),
                 path: c"treadAngle".as_ptr().cast_mut(),
                 label: wide_ptr!("Degrees per tread"),
@@ -4292,28 +4157,26 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
                 initial: 30.0f64,
                 min: 10.0f64,
                 max: 60.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if split {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Landing"),
                 path: c"autoSplit".as_ptr().cast_mut(),
                 label: wide_ptr!("Balance flights"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Landing"),
                 path: c"split".as_ptr().cast_mut(),
                 label: wide_ptr!("First flight risers"),
@@ -4321,15 +4184,14 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
                 initial: 0.0f64,
                 min: 1.0f64,
                 max: 80.0f64,
-                ..zeroed()
+                ..Default::default()
             };
             if u {
-                (*(&raw mut f as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                f[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = Setting {
+                } as usize] = Setting {
                     page: wide_ptr!("Landing"),
                     path: c"gap".as_ptr().cast_mut(),
                     label: wide_ptr!("Gap"),
@@ -4337,28 +4199,26 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
                     initial: 4.0f64,
                     min: 0.0f64,
                     max: 120.0f64,
-                    ..zeroed()
+                    ..Default::default()
                 };
-                (*(&raw mut f as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                f[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = Setting {
+                } as usize] = Setting {
                     page: wide_ptr!("Landing"),
                     path: c"splitLanding".as_ptr().cast_mut(),
                     label: wide_ptr!("Split landing"),
                     type_: CHECK_BOX,
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
         }
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Style"),
             path: c"stringers".as_ptr().cast_mut(),
             label: wide_ptr!("Stringers"),
@@ -4367,14 +4227,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"closed=Closed|open=Open|center=Center".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Style"),
             path: c"stringerAbove".as_ptr().cast_mut(),
             label: wide_ptr!("Above nosing"),
@@ -4382,14 +4241,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 2.0f64,
             min: 0.0f64,
             max: 12.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Style"),
             path: c"stringerBelow".as_ptr().cast_mut(),
             label: wide_ptr!("Below tread"),
@@ -4397,14 +4255,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 11.0f64,
             min: 1.0f64,
             max: 24.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Style"),
             path: c"runnerWidth".as_ptr().cast_mut(),
             label: wide_ptr!("Runner width (0 for none)"),
@@ -4412,41 +4269,38 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Style"),
             path: c"runnerTucked".as_ptr().cast_mut(),
             label: wide_ptr!("Tuck runner"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Style"),
         path: c"openUnderneath".as_ptr().cast_mut(),
         label: wide_ptr!("Open underneath"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Style"),
         path: c"skirtInset".as_ptr().cast_mut(),
         label: wide_ptr!("Skirt inset"),
@@ -4454,14 +4308,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: -6i32 as f64,
         max: 119.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Railing"),
         path: c"railLeft".as_ptr().cast_mut(),
         label: if (platform as i32) != 0 {
@@ -4471,52 +4324,48 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         },
         type_: CHECK_BOX,
         initial: (!platform as i32) as f64,
-        ..zeroed()
+        ..Default::default()
     };
     if !platform {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Railing"),
             path: c"railRight".as_ptr().cast_mut(),
             label: wide_ptr!("Right railing"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Railing"),
             path: c"wallRailLeft".as_ptr().cast_mut(),
             label: wide_ptr!("Left wall handrail"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Railing"),
             path: c"wallRailRight".as_ptr().cast_mut(),
             label: wide_ptr!("Right wall handrail"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Railing"),
             path: c"railHeight".as_ptr().cast_mut(),
             label: wide_ptr!("Rail height"),
@@ -4524,28 +4373,26 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 36.0f64,
             min: 24.0f64,
             max: 60.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Railing"),
             path: c"railOpenings".as_ptr().cast_mut(),
             label: wide_ptr!("Open intersecting rails"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Railing"),
         path: c"railStyle".as_ptr().cast_mut(),
         label: wide_ptr!("Infill"),
@@ -4557,14 +4404,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable"
                 .as_ptr()
                 .cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Railing"),
         path: c"landingRailHeight".as_ptr().cast_mut(),
         label: wide_ptr!("Landing rail height"),
@@ -4572,14 +4418,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 36.0f64,
         min: 24.0f64,
         max: 60.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Railing"),
         path: c"railOffset".as_ptr().cast_mut(),
         label: wide_ptr!("Rail offset"),
@@ -4587,27 +4432,25 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: -6i32 as f64,
         max: 12.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Posts and Rails"),
         path: c"newels".as_ptr().cast_mut(),
         label: wide_ptr!("Newels"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Posts and Rails"),
         path: c"newelWidth".as_ptr().cast_mut(),
         label: wide_ptr!("Newel width"),
@@ -4615,14 +4458,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 3.5f64,
         min: 1.0f64,
         max: 12.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Posts and Rails"),
         path: c"balusterWidth".as_ptr().cast_mut(),
         label: wide_ptr!("Baluster width"),
@@ -4630,14 +4472,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 1.25f64,
         min: 0.5f64,
         max: 6.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Posts and Rails"),
         path: c"balustersPerTread".as_ptr().cast_mut(),
         label: wide_ptr!("Balusters per tread"),
@@ -4645,14 +4486,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 2.0f64,
         min: 1.0f64,
         max: 4.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Posts and Rails"),
         path: c"handrailWidth".as_ptr().cast_mut(),
         label: wide_ptr!("Handrail width"),
@@ -4660,14 +4500,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 2.5f64,
         min: 1.0f64,
         max: 8.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Posts and Rails"),
         path: c"handrailHeight".as_ptr().cast_mut(),
         label: wide_ptr!("Handrail height"),
@@ -4675,7 +4514,7 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         initial: 1.75f64,
         min: 0.75f64,
         max: 8.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if platform {
         let mut edges: [*mut i8; 4] = [
@@ -4693,21 +4532,20 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         {
             let mut i: i32 = 0;
             while i < 4 {
-                (*(&raw mut f as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                f[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = Setting {
+                } as usize] = Setting {
                     page: wide_ptr!("Edges"),
-                    path: *(&raw mut edges as *mut *mut i8).offset(i as isize),
-                    label: *(&raw mut names as *mut *mut u16).offset(i as isize),
+                    path: edges[i as usize],
+                    label: names[i as usize],
                     type_: CHOICE,
                     initial: 0.0f64,
                     min: 0.0f64,
                     max: 0.0f64,
                     options: c"auto=Automatic|on=On|off=Off".as_ptr().cast_mut(),
-                    ..zeroed()
+                    ..Default::default()
                 };
                 i += 1;
             }
@@ -4775,14 +4613,12 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
                     while (i
                         < ((size_of::<[[*mut i8; 2]; 8]>() / size_of::<[*mut i8; 2]>()) as i32))
                     {
-                        if *(&raw mut shown as *mut bool).offset(i as isize) {
-                            (*(&raw mut f as *mut Setting).offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                        if shown[i as usize] {
+                            f[{
+                                let old = n;
+                                n += 1;
                                 old
-                            }
-                                as isize)) = Setting {
+                            } as usize] = Setting {
                                 page: if j != 0 {
                                     wide_ptr!("Right Edges")
                                 } else {
@@ -4791,13 +4627,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
                                 path: *((&raw mut keys as *mut [*mut i8; 2]).offset(i as isize)
                                     as *mut *mut i8)
                                     .offset(j as isize),
-                                label: *(&raw mut names as *mut *mut u16).offset(i as isize),
+                                label: names[i as usize],
                                 type_: CHOICE,
                                 initial: 0.0f64,
                                 min: 0.0f64,
                                 max: 0.0f64,
                                 options: c"auto=Automatic|on=On|off=Off".as_ptr().cast_mut(),
-                                ..zeroed()
+                                ..Default::default()
                             };
                         }
                         i += 1;
@@ -4807,12 +4643,11 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             }
         }
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Plan Display"),
         path: c"above".as_ptr().cast_mut(),
         label: wide_ptr!("Floor above"),
@@ -4823,40 +4658,37 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         options: c"auto=Automatic|always=Always|never=Never"
             .as_ptr()
             .cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Plan Display"),
         path: c"autoStairwell".as_ptr().cast_mut(),
         label: wide_ptr!("Cut stairwell"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if regular {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Plan Display"),
             path: c"showWalkline".as_ptr().cast_mut(),
             label: wide_ptr!("Show walkline"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Plan Display"),
             path: c"walkline".as_ptr().cast_mut(),
             label: wide_ptr!("Walkline inset"),
@@ -4864,39 +4696,36 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 12.0f64,
             min: 1.0f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Plan Display"),
             path: c"breakline".as_ptr().cast_mut(),
             label: wide_ptr!("Breakline"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Plan Display"),
             path: c"autoBreak".as_ptr().cast_mut(),
             label: wide_ptr!("Automatic break"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Plan Display"),
             path: c"breakAt".as_ptr().cast_mut(),
             label: wide_ptr!("Distance from start"),
@@ -4904,14 +4733,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Plan Display"),
             path: c"breakAfter".as_ptr().cast_mut(),
             label: wide_ptr!("After break"),
@@ -4922,14 +4750,13 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             options: c"normal=Normal|outline=Outline|nothing=Nothing"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Plan Display"),
             path: c"breakBefore".as_ptr().cast_mut(),
             label: wide_ptr!("Before on floor above"),
@@ -4940,15 +4767,14 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             options: c"normal=Normal|outline=Outline|nothing=Nothing"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Materials"),
         path: c"_finish.tread".as_ptr().cast_mut(),
         label: if (ramp as i32) != 0 {
@@ -4961,48 +4787,45 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             })
         },
         type_: CHOICE,
-        ..zeroed()
+        ..Default::default()
     };
     if !ramp {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Materials"),
             path: c"_finish.riser".as_ptr().cast_mut(),
             label: wide_ptr!("Risers"),
             type_: CHOICE,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !platform && !spiral {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Materials"),
             path: c"_finish.stringer".as_ptr().cast_mut(),
             label: wide_ptr!("Stringers and skirts"),
             type_: CHOICE,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if regular {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Materials"),
             path: c"_finish.runner".as_ptr().cast_mut(),
             label: wide_ptr!("Runner"),
             type_: CHOICE,
-            ..zeroed()
+            ..Default::default()
         };
     }
     memcpy(
@@ -5044,7 +4867,7 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
         target: t,
         fields: &raw mut f as *mut Setting,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_finishes(&raw mut ui, o) {
         if platform {
@@ -5079,21 +4902,16 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    if ((flag(t, *(&raw mut automatic as *mut *mut i8).offset(i as isize)) as i32)
-                        != 0
+                    if ((flag(t, automatic[i as usize]) as i32) != 0
                         && fabs(
-                            num(t, *(&raw mut key as *mut *mut i8).offset(i as isize))
-                                - number(
-                                    o,
-                                    *(&raw mut key as *mut *mut i8).offset(i as isize),
-                                    *(&raw mut initial as *mut f64).offset(i as isize),
-                                ),
+                            num(t, key[i as usize])
+                                - number(o, key[i as usize], initial[i as usize]),
                         ) < 0.0001f64)
                     {
-                        unset(t, *(&raw mut key as *mut *mut i8).offset(i as isize));
-                        unset(o, *(&raw mut key as *mut *mut i8).offset(i as isize));
+                        unset(t, key[i as usize]);
+                        unset(o, key[i as usize]);
                     }
-                    unset(t, *(&raw mut automatic as *mut *mut i8).offset(i as isize));
+                    unset(t, automatic[i as usize]);
                 }
                 i += 1;
             }
@@ -5151,16 +4969,7 @@ pub unsafe extern "C" fn stair_specification(o: *mut Json) -> bool {
             let mut after: StairLayout =
                 stair_layout(plan(), t, null_mut::<c_void>(), null_mut::<c_void>());
             let delta: V = mul(
-                sub(
-                    add(
-                        *(&raw mut l.top as *mut V).offset(0isize),
-                        *(&raw mut l.top as *mut V).offset(1isize),
-                    ),
-                    add(
-                        *(&raw mut after.top as *mut V).offset(0isize),
-                        *(&raw mut after.top as *mut V).offset(1isize),
-                    ),
-                ),
+                sub(add(l.top[0], l.top[1]), add(after.top[0], after.top[1])),
                 0.5f64,
             );
             set_stair_position(t, add(xy(t), delta));

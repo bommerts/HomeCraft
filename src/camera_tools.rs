@@ -16,7 +16,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Stop at walls"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Camera"),
@@ -24,7 +24,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Show active view in plan"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Camera"),
@@ -34,7 +34,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             initial: 60.0f64,
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Camera"),
@@ -44,7 +44,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             initial: 55.0f64,
             min: 5.0f64,
             max: 150.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Camera"),
@@ -54,7 +54,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             initial: 0.0f64,
             min: -80i32 as f64,
             max: 80.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Camera"),
@@ -62,7 +62,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Show shadows"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Overviews"),
@@ -72,7 +72,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             initial: 50.0f64,
             min: 5.0f64,
             max: 150.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Overviews"),
@@ -80,7 +80,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Show lower floors"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Overviews"),
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Fill cut surfaces"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Overviews"),
@@ -96,7 +96,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Orthographic shadows"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Overviews"),
@@ -104,7 +104,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Lower floors in ortho"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Overviews"),
@@ -112,7 +112,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Fill cuts in ortho"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sections"),
@@ -120,7 +120,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Fill cut surfaces"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sections"),
@@ -130,14 +130,14 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sections"),
             path: c"sectionClipSides".as_ptr().cast_mut(),
             label: wide_ptr!("Clip at line ends"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sections"),
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"plan=Paper|custom=Custom color".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sections"),
@@ -159,7 +159,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#ffffff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sections"),
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Fill back-clipped cuts"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Wall elevations"),
@@ -175,7 +175,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             label: wide_ptr!("Fill cut surfaces"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Wall elevations"),
@@ -186,7 +186,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"plan=Paper|custom=Custom color".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Wall elevations"),
@@ -197,7 +197,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"#ffffff".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walkthrough"),
@@ -207,7 +207,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             initial: 60.0f64,
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walkthrough"),
@@ -217,7 +217,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
             initial: 36.0f64,
             min: 1.0f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let d: *mut Json = camera_defaults(plan());
@@ -229,7 +229,7 @@ pub unsafe extern "C" fn camera_default_page(page: *mut u16) {
         count: ((size_of::<[Setting; 23]>() / size_of::<Setting>()) as i32),
         owner: null_mut::<c_void>(),
         initial_page: page,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         put(
@@ -456,7 +456,7 @@ pub unsafe extern "C" fn camera_edit_fields(cam: *mut Json, edits: *mut Json) ->
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct CameraForm {
     pub initial: *mut Json,
     pub ui: *mut Inspector,
@@ -554,103 +554,95 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
     camera_values(c, draft);
     let look: *mut Json = copy(draft);
     render_specification(c, look, null_mut::<Json>());
-    let mut f: [Setting; 40] = [zeroed::<Setting>(); 40];
+    let mut f: [Setting; 40] = [Setting::default(); 40];
     let mut n: i32 = 0;
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("View"),
         path: c"name".as_ptr().cast_mut(),
         label: wide_ptr!("Name"),
         type_: LABEL,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("View"),
         path: c"label".as_ptr().cast_mut(),
         label: wide_ptr!("Plan label"),
         type_: LABEL,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("View"),
         path: c"noLabel".as_ptr().cast_mut(),
         label: wide_ptr!("Hide label in plan"),
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
     if !s.is_null() || (walk as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("View"),
             path: c"allFloors".as_ptr().cast_mut(),
             label: wide_ptr!("Marker on all floors"),
             type_: CHECK_BOX,
             initial: camera_all_floors(c) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("View"),
         path: c"shadows".as_ptr().cast_mut(),
         label: wide_ptr!("Show shadows"),
         type_: CHECK_BOX,
         initial: (s.is_null() as i32) as f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("View"),
         path: c"sunlight".as_ptr().cast_mut(),
         label: wide_ptr!("Sunlight"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("View"),
         path: c"hideFacing".as_ptr().cast_mut(),
         label: wide_ptr!("Hide facing exterior walls"),
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("View"),
         path: c"backdrop".as_ptr().cast_mut(),
         label: wide_ptr!("Background"),
@@ -665,14 +657,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
                 .as_ptr()
                 .cast_mut()
         },
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("View"),
         path: c"backdropColor".as_ptr().cast_mut(),
         label: wide_ptr!("Custom color"),
@@ -681,14 +672,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
         min: 0.0f64,
         max: 0.0f64,
         options: c"#ffffff".as_ptr().cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Position"),
         path: c"_angle".as_ptr().cast_mut(),
         label: wide_ptr!("Camera angle"),
@@ -696,15 +686,14 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
         initial: 0.0f64,
         min: -360i32 as f64,
         max: 360.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if !s.is_null() {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"_centerX".as_ptr().cast_mut(),
             label: wide_ptr!("Cut midpoint X"),
@@ -712,14 +701,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"_centerY".as_ptr().cast_mut(),
             label: wide_ptr!("Cut midpoint Y"),
@@ -727,16 +715,15 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if s.is_null() {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"position.x".as_ptr().cast_mut(),
             label: wide_ptr!("Camera X"),
@@ -744,14 +731,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"position.z".as_ptr().cast_mut(),
             label: wide_ptr!("Camera Y in plan"),
@@ -759,14 +745,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"eyeHeight".as_ptr().cast_mut(),
             label: wide_ptr!("Height above floor"),
@@ -774,14 +759,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 60.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"_distance".as_ptr().cast_mut(),
             label: wide_ptr!("Look distance in plan"),
@@ -789,14 +773,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 100.0f64,
             min: 1e-05f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"_pitch".as_ptr().cast_mut(),
             label: wide_ptr!("Tilt"),
@@ -804,15 +787,14 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 0.0f64,
             min: -89.999f64,
             max: 89.999f64,
-            ..zeroed()
+            ..Default::default()
         };
         if !ortho {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Position"),
                 path: c"clipWithin".as_ptr().cast_mut(),
                 label: wide_ptr!("Near clip distance"),
@@ -820,16 +802,15 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
                 initial: 2.0f64,
                 min: 0.1f64,
                 max: 12000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = if (ortho as i32) != 0 {
+    } as usize] = if (ortho as i32) != 0 {
         Setting {
             page: wide_ptr!("Position"),
             path: c"fov".as_ptr().cast_mut(),
@@ -838,7 +819,7 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 480.0f64,
             min: 1.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         }
     } else {
         Setting {
@@ -849,7 +830,7 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 55.0f64,
             min: 5.0f64,
             max: 150.0f64,
-            ..zeroed()
+            ..Default::default()
         }
     };
     if is(
@@ -857,18 +838,17 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
         c"view".as_ptr().cast_mut(),
         c"floor-overview".as_ptr().cast_mut(),
     ) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"showLowerFloors".as_ptr().cast_mut(),
             label: wide_ptr!("Show lower floors"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !s.is_null()
@@ -879,40 +859,37 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
         ) as i32)
             != 0
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"poche".as_ptr().cast_mut(),
             label: wide_ptr!("Fill cut surfaces"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !s.is_null() {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Clipping"),
             path: c"fit".as_ptr().cast_mut(),
             label: wide_ptr!("Fit model to window"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Clipping"),
             path: c"section.backClip".as_ptr().cast_mut(),
             label: wide_ptr!("Back clip (0 for none)"),
@@ -920,26 +897,24 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Clipping"),
             path: c"section.clipSides".as_ptr().cast_mut(),
             label: wide_ptr!("Clip at line ends"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Clipping"),
             path: c"_width".as_ptr().cast_mut(),
             label: wide_ptr!("Cut line length"),
@@ -947,26 +922,24 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 240.0f64,
             min: 1.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Clipping"),
             path: c"_clipY".as_ptr().cast_mut(),
             label: wide_ptr!("Limit elevation"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Clipping"),
             path: c"_minY".as_ptr().cast_mut(),
             label: wide_ptr!("Bottom"),
@@ -974,14 +947,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Clipping"),
             path: c"_maxY".as_ptr().cast_mut(),
             label: wide_ptr!("Top"),
@@ -989,15 +961,14 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             initial: 96.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Navigation"),
         path: c"moveStep".as_ptr().cast_mut(),
         label: wide_ptr!("Move step (0 for automatic)"),
@@ -1005,14 +976,13 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
         initial: 0.0f64,
         min: 0.0f64,
         max: 5000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Navigation"),
         path: c"rotateStep".as_ptr().cast_mut(),
         label: wide_ptr!("Rotation step (degrees)"),
@@ -1020,7 +990,7 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
         initial: 5.0f64,
         min: 0.01f64,
         max: 180.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     let mut title: [u16; 128] = [0; 128];
     let mut camera_name: [u16; 96] = [0; 96];
@@ -1040,9 +1010,9 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
         initial: look,
         height: num(look, c"fov".as_ptr().cast_mut()),
         fit: option(look, c"fit".as_ptr().cast_mut(), true),
-        ..zeroed()
+        ..Default::default()
     };
-    let mut ui: Inspector = Inspector { title:   &raw mut title  as *mut u16 , target: changes, fields:   &raw mut f  as *mut Setting , count: n, defaults: look, context:   &raw mut form  as *mut c_void , on_edit:  camera_controls as *mut c_void , help: wide_ptr!("Set the view direction and camera height under Position. The camera angle runs counterclockwise from the plan's X axis. Backdrop sets what appears behind the model. For elevations and sections, clipping controls which parts of the model are visible."), ..zeroed() };
+    let mut ui: Inspector = Inspector { title:   &raw mut title  as *mut u16 , target: changes, fields:   &raw mut f  as *mut Setting , count: n, defaults: look, context:   &raw mut form  as *mut c_void , on_edit:  camera_controls as *mut c_void , help: wide_ptr!("Set the view direction and camera height under Position. The camera angle runs counterclockwise from the plan's X axis. Backdrop sets what appears behind the model. For elevations and sections, clipping controls which parts of the model are visible."), ..Default::default() };
     form.ui = &raw mut ui;
     let mut ok: bool = false;
     'cycle1: while inspect_settings(&raw mut ui) {
@@ -1303,7 +1273,7 @@ unsafe fn save_view(new_view: bool) {
     name_camera_copy(plan(), draft);
     let mut f: Form = Form {
         title: wide_ptr!("Save Camera"),
-        ..zeroed()
+        ..Default::default()
     };
     field(
         &raw mut f,
@@ -1717,16 +1687,9 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
                             while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32))
                             {
                                 {
-                                    let value: *mut Json = get(
-                                        app.lens,
-                                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                                    );
+                                    let value: *mut Json = get(app.lens, fields[i as usize]);
                                     if !value.is_null() {
-                                        put(
-                                            draft,
-                                            *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                                            copy(value),
-                                        );
+                                        put(draft, fields[i as usize], copy(value));
                                     }
                                 }
                                 i += 1;

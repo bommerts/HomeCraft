@@ -12,7 +12,7 @@ struct Barrier {
     pub high: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Branch {
     pub lo: V,
     pub hi: V,
@@ -22,7 +22,7 @@ struct Branch {
     pub n: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SurfacePatch {
     pub box_: Bounds,
     pub first: i32,
@@ -33,7 +33,7 @@ struct SurfacePatch {
     pub deck: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct WalkWorld {
     pub p: *mut Json,
     pub site: *mut WalkSite,
@@ -80,9 +80,8 @@ unsafe fn block(w: *mut WalkWorld, a: V, b: V, thick: f64, low: f64, high: f64) 
         ) as *mut Barrier);
     }
     (*(*w).blocks.offset({
-        let place = &raw mut (*w).n;
-        let old = *place;
-        *place += 1;
+        let old = (*w).n;
+        (*w).n += 1;
         old
     } as isize)) = Barrier {
         a: a,
@@ -111,9 +110,8 @@ unsafe extern "C" fn vertical_order(a: *mut c_void, b: *mut c_void) -> i32 {
 
 unsafe fn partition_blocks(w: *mut WalkWorld, first: i32, n: i32) -> i32 {
     let slot: i32 = {
-        let place = &raw mut (*w).nodes;
-        let old = *place;
-        *place += 1;
+        let old = (*w).nodes;
+        (*w).nodes += 1;
         old
     };
     let b: *mut Branch = (*w).tree.offset(slot as isize);
@@ -137,7 +135,7 @@ unsafe fn partition_blocks(w: *mut WalkWorld, first: i32, n: i32) -> i32 {
         hi: z,
         first: first,
         n: n,
-        ..zeroed()
+        ..Default::default()
     };
     if n > LEAF_SIZE {
         qsort(
@@ -296,9 +294,8 @@ unsafe fn patch(w: *mut WalkWorld, q: *mut V, n: i32, z: f64, origin: V, slope: 
         (*w).point_capacity = capacity;
     }
     let f: *mut SurfacePatch = (*w).surfaces.offset({
-        let place = &raw mut (*w).patches;
-        let old = *place;
-        *place += 1;
+        let old = (*w).patches;
+        (*w).patches += 1;
         old
     } as isize);
     (*f) = SurfacePatch {
@@ -308,7 +305,7 @@ unsafe fn patch(w: *mut WalkWorld, q: *mut V, n: i32, z: f64, origin: V, slope: 
         slope: slope,
         z: z,
         deck: deck,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
@@ -316,9 +313,8 @@ unsafe fn patch(w: *mut WalkWorld, q: *mut V, n: i32, z: f64, origin: V, slope: 
             {
                 include(&raw mut (*f).box_, *q.offset(i as isize));
                 (*(*w).points.offset({
-                    let place = &raw mut (*w).vertices;
-                    let old = *place;
-                    *place += 1;
+                    let old = (*w).vertices;
+                    (*w).vertices += 1;
                     old
                 } as isize)) = *q.offset(i as isize);
             }
@@ -386,12 +382,9 @@ unsafe fn surface_at(w: *mut WalkWorld, q: V, last: f64, deck: bool) -> f64 {
 unsafe extern "C" fn stair_patch(ctx: *mut c_void, t: *mut Tread) {
     let w: *mut WalkWorld = ctx as *mut WalkWorld;
     let mut z: f64 = (*t).top;
-    let mut slope: V = zeroed::<V>();
+    let mut slope: V = V::default();
     if (*t).flight != 0 || ((*t).ramp as i32) != 0 {
-        let d: V = sub(
-            *(&raw mut (*t).back as *mut V).offset(0isize),
-            *(&raw mut (*t).front as *mut V).offset(0isize),
-        );
+        let d: V = sub((*t).back[0], (*t).front[0]);
         slope = mul(d, (*t).step / fmax(1e-09f64, dot(d, d)));
         z -= (*t).step
             * (if ((*t).ramp as i32) != 0 {
@@ -404,8 +397,8 @@ unsafe extern "C" fn stair_patch(ctx: *mut c_void, t: *mut Tread) {
             while i < 2 {
                 block(
                     w,
-                    *(&raw mut (*t).front as *mut V).offset(i as isize),
-                    *(&raw mut (*t).back as *mut V).offset(i as isize),
+                    (*t).front[i as usize],
+                    (*t).back[i as usize],
                     1.5f64,
                     (*t).top - (*t).step - ((if ((*t).ramp as i32) != 0 { 2 } else { 10 }) as f64),
                     (*t).top + 2.0f64,
@@ -414,15 +407,7 @@ unsafe extern "C" fn stair_patch(ctx: *mut c_void, t: *mut Tread) {
             }
         }
     }
-    patch(
-        w,
-        (*t).points,
-        (*t).count,
-        z,
-        *(&raw mut (*t).front as *mut V).offset(0isize),
-        slope,
-        false,
-    );
+    patch(w, (*t).points, (*t).count, z, (*t).front[0], slope, false);
 }
 
 unsafe fn rails(w: *mut WalkWorld, list: *mut RailList) {
@@ -494,24 +479,9 @@ unsafe fn deck_patches(w: *mut WalkWorld, d: *mut Deck) {
                 } else if (*p).type_ == DK_COLUMN {
                     block(
                         w,
-                        mul(
-                            add(
-                                *(&raw mut (*p).q as *mut V).offset(0isize),
-                                *(&raw mut (*p).q as *mut V).offset(3isize),
-                            ),
-                            0.5f64,
-                        ),
-                        mul(
-                            add(
-                                *(&raw mut (*p).q as *mut V).offset(1isize),
-                                *(&raw mut (*p).q as *mut V).offset(2isize),
-                            ),
-                            0.5f64,
-                        ),
-                        dist(
-                            *(&raw mut (*p).q as *mut V).offset(0isize),
-                            *(&raw mut (*p).q as *mut V).offset(3isize),
-                        ),
+                        mul(add((*p).q[0], (*p).q[3]), 0.5f64),
+                        mul(add((*p).q[1], (*p).q[2]), 0.5f64),
+                        dist((*p).q[0], (*p).q[3]),
                         (*p).z - (*p).depth,
                         (*p).z,
                     );
@@ -695,8 +665,8 @@ unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
                         while j < shape.n {
                             block(
                                 w,
-                                *(&raw mut shape.pt as *mut V).offset(j as isize),
-                                *(&raw mut shape.pt as *mut V).offset(((j + 1) % shape.n) as isize),
+                                shape.pt[j as usize],
+                                shape.pt[((j + 1) % shape.n) as usize],
                                 1.0f64,
                                 bottom,
                                 bottom + c.height + 2.0f64,
@@ -982,9 +952,9 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
     (*w) = WalkWorld {
         p: p,
         site: site,
-        ..zeroed()
+        ..Default::default()
     };
-    let mut runs: RailList = zeroed::<RailList>();
+    let mut runs: RailList = RailList::default();
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
     let stairs: *mut Json = get(p, c"stairs".as_ptr().cast_mut());
@@ -1024,7 +994,7 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
     let mut scene: Scene = Scene {
         lib: app.lib,
         plan: p,
-        ..zeroed()
+        ..Default::default()
     };
     chimney_list(&raw mut scene);
     {
@@ -1037,8 +1007,8 @@ pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut W
                     while j < c.n {
                         block(
                             w,
-                            *(&raw mut c.q as *mut V).offset(j as isize),
-                            *(&raw mut c.q as *mut V).offset(((j + 1) % c.n) as isize),
+                            c.q[j as usize],
+                            c.q[((j + 1) % c.n) as usize],
                             0.0f64,
                             c.base,
                             c.top,

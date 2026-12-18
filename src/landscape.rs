@@ -5,15 +5,13 @@ unsafe extern "C" fn stop_order(a: *mut c_void, b: *mut c_void) -> i32 {
     return (((x > y) as i32) - ((x < y) as i32));
 }
 
-unsafe fn gate_here(gates: *mut Json, s: f64, tol: f64) -> bool {
+fn gate_here(gates: PlanRef<'_>, s: f64, tol: f64) -> bool {
     {
         let mut i: i32 = 0;
-        while i < count(gates) {
+        while i < gates.count() {
             {
-                let gate: *mut Json = at(gates, i);
-                if fabs(num(gate, c"s".as_ptr().cast_mut()) - s)
-                    < num(gate, c"width".as_ptr().cast_mut()) * 0.5f64 - tol
-                {
+                let gate: PlanRef<'_> = gates.at(i);
+                if fabs(gate.num(c"s") - s) < gate.num(c"width") * 0.5f64 - tol {
                     return true;
                 }
             }
@@ -26,7 +24,7 @@ unsafe fn gate_here(gates: *mut Json, s: f64, tol: f64) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn free_fence(f: *mut FenceLayout) {
     free((*f).post as *mut c_void);
-    (*f) = zeroed::<FenceLayout>();
+    (*f) = FenceLayout::default();
 }
 
 #[no_mangle]
@@ -42,7 +40,7 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
     let mut f: FenceLayout = FenceLayout {
         length: len,
         closed: closed,
-        ..zeroed()
+        ..Default::default()
     };
     if len < 1.0f64 || count(pts) < 2 {
         return f;
@@ -69,14 +67,13 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
                     let mut j: i32 = 0;
                     while j < pieces {
                         (*stops.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         } as isize)) = FencePost {
                             s: s + (d * (j as f64)) / (pieces as f64),
                             end: j == 0,
-                            ..zeroed()
+                            ..Default::default()
                         };
                         j += 1;
                     }
@@ -87,14 +84,13 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
         }
     }
     (*stops.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = FencePost {
         s: len,
         end: true,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
@@ -109,14 +105,13 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
                                 + (k as f64) * num(gate, c"width".as_ptr().cast_mut()) * 0.5f64;
                             if q >= 0.0f64 && q <= len {
                                 (*stops.offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = n;
+                                    n += 1;
                                     old
                                 } as isize)) = FencePost {
                                     s: q,
                                     end: true,
-                                    ..zeroed()
+                                    ..Default::default()
                                 };
                             }
                         }
@@ -139,7 +134,7 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
         'cycle5: while i < n {
             {
                 let a: FencePost = *stops.offset(i as isize);
-                if gate_here(gates, a.s, 0.5f64) {
+                if gate_here(PlanRef::from_raw(gates), a.s, 0.5f64) {
                     {
                         i += 1;
                         continue 'cycle5;
@@ -153,9 +148,8 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
                     };
                 } else {
                     (*stops.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
+                        let old = m;
+                        m += 1;
                         old
                     } as isize)) = a;
                 }
@@ -194,9 +188,8 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
                 }
                 a.p = site_path_at(pts, closed, a.s, &raw mut a.dir);
                 (*stops.offset({
-                    let place = &raw mut f.n;
-                    let old = *place;
-                    *place += 1;
+                    let old = f.n;
+                    f.n += 1;
                     old
                 } as isize)) = a;
             }
@@ -213,7 +206,7 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
                     len
                 });
                 (*stops.offset(i as isize)).gate = gate_here(
-                    gates,
+                    PlanRef::from_raw(gates),
                     ((*stops.offset(i as isize)).s + next) * 0.5f64,
                     0.0f64,
                 );
@@ -224,7 +217,7 @@ pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
     return f;
 }
 
-unsafe fn xyz0(p: V, z: f64) -> V3 {
+fn xyz0(p: V, z: f64) -> V3 {
     return V3 {
         x: p.x,
         y: z,
@@ -248,41 +241,21 @@ unsafe fn graded_bar(
     }
     let off: V = mul(perp(unit(sub(b, a))), w * 0.5f64);
     let mut q: [V; 4] = [add(a, off), add(b, off), sub(b, off), sub(a, off)];
-    let mut top: [V3; 4] = [zeroed::<V3>(); 4];
-    let mut base: [V3; 4] = [zeroed::<V3>(); 4];
+    let mut top: [V3; 4] = [V3::default(); 4];
+    let mut base: [V3; 4] = [V3::default(); 4];
     {
         let mut i: i32 = 0;
         while i < 4 {
             {
                 let end: bool = i == 1 || i == 2;
-                (*(&raw mut top as *mut V3).offset(i as isize)) = xyz0(
-                    *(&raw mut q as *mut V).offset(i as isize),
-                    if (end as i32) != 0 { hi1 } else { hi0 },
-                );
-                (*(&raw mut base as *mut V3).offset(i as isize)) = xyz0(
-                    *(&raw mut q as *mut V).offset(i as isize),
-                    if (end as i32) != 0 { lo1 } else { lo0 },
-                );
+                top[i as usize] = xyz0(q[i as usize], if (end as i32) != 0 { hi1 } else { hi0 });
+                base[i as usize] = xyz0(q[i as usize], if (end as i32) != 0 { lo1 } else { lo0 });
             }
             i += 1;
         }
     }
-    model_quad(
-        s,
-        *(&raw mut top as *mut V3).offset(0isize),
-        *(&raw mut top as *mut V3).offset(1isize),
-        *(&raw mut top as *mut V3).offset(2isize),
-        *(&raw mut top as *mut V3).offset(3isize),
-        rgb,
-    );
-    model_quad(
-        s,
-        *(&raw mut base as *mut V3).offset(3isize),
-        *(&raw mut base as *mut V3).offset(2isize),
-        *(&raw mut base as *mut V3).offset(1isize),
-        *(&raw mut base as *mut V3).offset(0isize),
-        rgb,
-    );
+    model_quad(s, top[0], top[1], top[2], top[3], rgb);
+    model_quad(s, base[3], base[2], base[1], base[0], rgb);
     {
         let mut i: i32 = 0;
         while i < 4 {
@@ -290,10 +263,10 @@ unsafe fn graded_bar(
                 let j: i32 = (i + 1) % 4;
                 model_quad(
                     s,
-                    *(&raw mut base as *mut V3).offset(i as isize),
-                    *(&raw mut base as *mut V3).offset(j as isize),
-                    *(&raw mut top as *mut V3).offset(j as isize),
-                    *(&raw mut top as *mut V3).offset(i as isize),
+                    base[i as usize],
+                    base[j as usize],
+                    top[j as usize],
+                    top[i as usize],
                     rgb,
                 );
             }
@@ -391,7 +364,7 @@ unsafe fn fence_model(s: *mut Scene, o: *mut Json) {
                         posts,
                     );
                 } else {
-                    let mut q: [V; 4] = [zeroed::<V>(); 4];
+                    let mut q: [V; 4] = [V::default(); 4];
                     let width: f64 = (if (iron as i32) != 0 {
                         2
                     } else {
@@ -696,7 +669,7 @@ pub unsafe extern "C" fn terrain_wall(
     let mut start: f64 = 0.0f64;
     let divisions: i32 = clamp(ceil(total / 24.0f64), 1.0f64, 65536.0f64) as i32;
     let mut station: i32 = 1;
-    let mut h: Range1 = zeroed::<Range1>();
+    let mut h: Range1 = Range1::default();
     let mut first: bool = true;
     {
         let mut i: i32 = 1;
@@ -760,7 +733,7 @@ pub unsafe extern "C" fn terrain_wall(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Hardscape {
     pub scene: *mut Scene,
     pub o: *mut Json,
@@ -784,46 +757,27 @@ unsafe extern "C" fn slab_face(context: *mut c_void, a: V, b: V, c: V) {
     let h: *mut Hardscape = context as *mut Hardscape;
     let s: *mut Scene = (*h).scene;
     let mut pts: [V; 3] = [a, b, c];
-    let mut upper: [V3; 3] = [zeroed::<V3>(); 3];
-    let mut lower: [V3; 3] = [zeroed::<V3>(); 3];
+    let mut upper: [V3; 3] = [V3::default(); 3];
+    let mut lower: [V3; 3] = [V3::default(); 3];
     {
         let mut i: i32 = 0;
         while i < 3 {
             {
-                let z: f64 = paved_top(h, *(&raw mut pts as *mut V).offset(i as isize));
-                (*(&raw mut upper as *mut V3).offset(i as isize)) =
-                    xyz0(*(&raw mut pts as *mut V).offset(i as isize), z);
-                (*(&raw mut lower as *mut V3).offset(i as isize)) = xyz0(
-                    *(&raw mut pts as *mut V).offset(i as isize),
-                    z - (*h).thickness,
-                );
+                let z: f64 = paved_top(h, pts[i as usize]);
+                upper[i as usize] = xyz0(pts[i as usize], z);
+                lower[i as usize] = xyz0(pts[i as usize], z - (*h).thickness);
             }
             i += 1;
         }
     }
-    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>((*s).triangle)(
-        (*s).user,
-        *(&raw mut upper as *mut V3).offset(0isize),
-        *(&raw mut upper as *mut V3).offset(2isize),
-        *(&raw mut upper as *mut V3).offset(1isize),
-        (*h).surface,
-    );
+    (*s).triangle
+        .emit((*s).user, upper[0], upper[2], upper[1], (*h).surface);
     if (*h).pond {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>((*s).triangle)(
-            (*s).user,
-            *(&raw mut lower as *mut V3).offset(0isize),
-            *(&raw mut lower as *mut V3).offset(2isize),
-            *(&raw mut lower as *mut V3).offset(1isize),
-            (*h).side,
-        );
+        (*s).triangle
+            .emit((*s).user, lower[0], lower[2], lower[1], (*h).side);
     } else {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>((*s).triangle)(
-            (*s).user,
-            *(&raw mut lower as *mut V3).offset(0isize),
-            *(&raw mut lower as *mut V3).offset(1isize),
-            *(&raw mut lower as *mut V3).offset(2isize),
-            (*h).side,
-        );
+        (*s).triangle
+            .emit((*s).user, lower[0], lower[1], lower[2], (*h).side);
     }
 }
 
@@ -860,8 +814,8 @@ unsafe fn draped_slab(h: *mut Hardscape, ring: *mut Json) {
                             let end: V = xy(at(loop_, (i + 1) % count(loop_)));
                             let n: i32 =
                                 clamp(ceil(dist(start, end) / 12.0f64), 1.0f64, 512.0f64) as i32;
-                            let mut prev: V3 = zeroed::<V3>();
-                            let mut below: V3 = zeroed::<V3>();
+                            let mut prev: V3 = V3::default();
+                            let mut below: V3 = V3::default();
                             {
                                 let mut j: i32 = 0;
                                 while j <= n {
@@ -918,7 +872,7 @@ unsafe fn paved_model(s: *mut Scene, o: *mut Json) {
         thickness: depth + fmax(0.0f64, number(o, c"raise".as_ptr().cast_mut(), 1.0f64)),
         water: f64::INFINITY,
         pond: is(o, c"kind".as_ptr().cast_mut(), c"pond".as_ptr().cast_mut()),
-        ..zeroed()
+        ..Default::default()
     };
     h.surface = surface_finish(
         s,
@@ -1018,7 +972,7 @@ unsafe fn paved_model(s: *mut Scene, o: *mut Json) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Walkway {
     pub o: *mut Json,
     pub q: *mut V,
@@ -1026,7 +980,7 @@ struct Walkway {
     pub box_: Bounds,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct WalkSite {
     pub field: *mut TerrainField,
     pub grade: f64,
@@ -1050,7 +1004,7 @@ pub unsafe extern "C" fn walk_site(p: *mut Json) -> *mut WalkSite {
     (*site) = WalkSite {
         field: terrain_field(p),
         grade: number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p)),
-        ..zeroed()
+        ..Default::default()
     };
     (*site).below = if !(*site).field.is_null() {
         terrain_bottom((*site).field, t)
@@ -1080,15 +1034,14 @@ pub unsafe extern "C" fn walk_site(p: *mut Json) -> *mut WalkSite {
                         ) as *mut Walkway);
                     }
                     let w: *mut Walkway = (*site).paving.offset({
-                        let place = &raw mut (*site).n;
-                        let old = *place;
-                        *place += 1;
+                        let old = (*site).n;
+                        (*site).n += 1;
                         old
                     } as isize);
                     (*w) = Walkway {
                         o: o,
                         n: count(ring),
-                        ..zeroed()
+                        ..Default::default()
                     };
                     vertices += (*w).n;
                     (*w).q = (resize(null_mut::<c_void>(), (((*w).n as usize) * size_of::<V>()))
@@ -1182,7 +1135,7 @@ pub unsafe extern "C" fn walk_level_base(
     site: *mut WalkSite,
     pos: V,
 ) -> f64 {
-    let mut own: Faces = zeroed::<Faces>();
+    let mut own: Faces = Faces::default();
     let mut rooms: *mut Faces = &raw mut own;
     if p == plan() && floor_data() == level && app.faces.n != 0 {
         rooms = &raw mut app.faces;
@@ -1288,10 +1241,7 @@ pub unsafe extern "C" fn landscape_model(s: *mut Scene) {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json = get(
-                    (*s).plan,
-                    *(&raw mut sets as *mut *mut i8).offset(j as isize),
-                );
+                let a: *mut Json = get((*s).plan, sets[j as usize]);
                 {
                     let mut i: i32 = 0;
                     'cycle2: while i < count(a) {

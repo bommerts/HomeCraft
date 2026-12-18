@@ -1,9 +1,9 @@
 use crate::*;
-unsafe fn dots(x: f64) -> i32 {
+fn dots(x: f64) -> i32 {
     return (clamp(round((x * 102.0f64)), ((-100000i32) as f64), 100000.0f64) as i32);
 }
 
-unsafe fn box_(x: f64, y: f64, w: f64, h: f64) -> tagRECT {
+fn box_(x: f64, y: f64, w: f64, h: f64) -> tagRECT {
     return tagRECT {
         left: dots(x),
         top: dots(y),
@@ -129,7 +129,7 @@ pub unsafe extern "C" fn page_macros(
         0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
-    let mut t: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+    let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
     GetLocalTime((&raw mut t));
     snprintf(
         ((&raw mut date) as *mut i8),
@@ -305,7 +305,7 @@ pub unsafe extern "C" fn paper_line(
         return;
     }
     let mut dx: [i32; 4096] = [0; 4096];
-    let mut extent: tagSIZE = zeroed::<tagSIZE>();
+    let mut extent: tagSIZE = tagSIZE::default();
     if (((n <= ((size_of::<[i32; 4096]>() / size_of::<i32>()) as i32))
         && (GetTextExtentExPointW(
             dc,
@@ -350,7 +350,7 @@ pub unsafe extern "C" fn paper_line(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SheetText {
     pub dc: *mut c_void,
     pub x: f64,
@@ -540,7 +540,7 @@ pub unsafe extern "C" fn sheet_text(
             })
         }),
         bold: flag(o, c"bold".as_ptr().cast_mut()),
-        ..zeroed()
+        ..Default::default()
     };
     let mut font: *mut c_void = null_mut::<c_void>();
     let mut old: *mut c_void = null_mut::<c_void>();
@@ -590,7 +590,7 @@ pub unsafe extern "C" fn sheet_text(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct TitleCell {
     pub x: f64,
     pub y: f64,
@@ -798,7 +798,7 @@ unsafe fn title_block(dc: *mut c_void, layout: *mut Json, s: *mut Json, b: Paper
             (*((&raw mut sizes) as *mut f64).offset(5isize)) = (1.25f64 * k);
             pad = ((0.12f64 * k) + 0.02f64);
         }
-        let mut cells: [TitleCell; 6] = [zeroed::<TitleCell>(); 6];
+        let mut cells: [TitleCell; 6] = [TitleCell::default(); 6];
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[TitleCell; 6]>() / size_of::<TitleCell>()) as i32)) {
@@ -1163,7 +1163,7 @@ unsafe fn viewport(dc: *mut c_void, o: *mut Json, r: tagRECT, measure: *mut Boun
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_plan_extent(o: *mut Json) -> Bounds {
-    let mut box_: Bounds = zeroed::<Bounds>();
+    let mut box_: Bounds = Bounds::default();
     viewport(
         null_mut::<c_void>(),
         o,
@@ -1219,7 +1219,7 @@ unsafe fn ink(o: *mut Json, key: *mut i8) -> u32 {
         | (((c as u8) as u32) << 16));
 }
 
-unsafe fn dot_point(a: V) -> tagPOINT {
+fn dot_point(a: V) -> tagPOINT {
     return tagPOINT {
         x: (clamp(round((a).x), ((-1000000i32) as f64), 1000000.0f64) as i32),
         y: (clamp(round((a).y), ((-1000000i32) as f64), 1000000.0f64) as i32),
@@ -1471,7 +1471,7 @@ unsafe fn detail_symbol(
             c"shape".as_ptr().cast_mut(),
             c"hexagon".as_ptr().cast_mut(),
         ) {
-            let mut pts: [tagPOINT; 6] = [zeroed::<tagPOINT>(); 6];
+            let mut pts: [tagPOINT; 6] = [tagPOINT::default(); 6];
             {
                 let mut i: i32 = 0;
                 while (i < 6) {
@@ -1943,7 +1943,7 @@ pub unsafe extern "C" fn draw_layout_page(
 color, and no print settings are written back to individual items. */
 
 #[no_mangle]
-pub unsafe extern "C" fn output_color(style: SheetStyle, c: u32, fill: bool) -> u32 {
+pub extern "C" fn output_color(style: SheetStyle, c: u32, fill: bool) -> u32 {
     if ((style).color == PRINT_COLOR) {
         return c;
     }
@@ -2135,7 +2135,7 @@ pub unsafe extern "C" fn draw_output(
     if (emf).is_null() {
         return false;
     }
-    let mut head: tagENHMETAHEADER = zeroed::<tagENHMETAHEADER>();
+    let mut head: tagENHMETAHEADER = tagENHMETAHEADER::default();
     let saved: i32 = SaveDC(dc);
     let ok: bool = ((((saved != 0)
         && (GetEnhMetaFileHeader(emf, (size_of::<tagENHMETAHEADER>() as u32), (&raw mut head))
@@ -2424,6 +2424,20 @@ struct DrawingPrint {
     pub style: SheetStyle,
     pub area: [tagRECT; 128],
 }
+impl Default for DrawingPrint {
+    fn default() -> Self {
+        Self {
+            owner: null_mut(),
+            layout: null_mut(),
+            order: null_mut(),
+            n: 0,
+            actual: false,
+            style: Default::default(),
+            area: [Default::default(); 128],
+        }
+    }
+}
+
 unsafe extern "C" fn drawing_pages(a: *mut PrintArea, data: *mut c_void) -> i32 {
     let job: *mut DrawingPrint = (data as *mut DrawingPrint);
     if (((((*a).width <= 0) || ((*a).height <= 0)) || ((*a).dpi_x <= 0)) || ((*a).dpi_y <= 0)) {
@@ -2532,7 +2546,7 @@ pub unsafe extern "C" fn print_pages(
         n: n,
         actual: actual,
         style: style,
-        ..zeroed()
+        ..Default::default()
     };
     return native_print(
         owner,

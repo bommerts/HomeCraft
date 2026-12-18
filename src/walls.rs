@@ -21,12 +21,14 @@ pub unsafe extern "C" fn wall_layer_hatch(material0: *mut i8) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn type_width(type_: *mut Json) -> f64 {
+    let type_ = PlanRef::from_raw(type_);
+
     let mut width: f64 = 0.0f64;
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
+    let layers: PlanRef<'_> = type_.field(c"layers");
     {
         let mut i: i32 = 0;
-        while i < count(layers) {
-            width += num(at(layers, i), c"thickness".as_ptr().cast_mut());
+        while i < layers.count() {
+            width += layers.at(i).num(c"thickness");
             i += 1;
         }
     }
@@ -35,10 +37,17 @@ pub unsafe extern "C" fn type_width(type_: *mut Json) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_top(w: *mut Json, distance: f64) -> f64 {
-    let start: f64 = num(w, c"height".as_ptr().cast_mut());
-    let end: f64 = number(w, c"heightB".as_ptr().cast_mut(), start);
+    let w = PlanRef::from_raw(w);
+
+    let start: f64 = w.num(c"height");
+    let end: f64 = w.number(c"heightB", start);
     return start
-        + (end - start) * clamp(distance / fmax(0.001f64, length(vec(w))), 0.0f64, 1.0f64);
+        + (end - start)
+            * clamp(
+                distance / fmax(0.001f64, length(w.direction())),
+                0.0f64,
+                1.0f64,
+            );
 }
 
 unsafe fn wall_default(p: *mut Json, interior: bool) -> *mut Json {
@@ -128,7 +137,7 @@ unsafe fn normalize_curve(w: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut CurveChain) -> bool {
-    (*chain) = zeroed::<CurveChain>();
+    (*chain) = CurveChain::default();
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let curve: *mut Json = get(w, c"curve".as_ptr().cast_mut());
     if (*id(curve)) == 0 {
@@ -158,12 +167,11 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
                     if (n >= ((size_of::<[*mut Json; 360]>() / size_of::<*mut Json>()) as i32)) {
                         return false;
                     }
-                    (*(&raw mut parts as *mut *mut Json).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                    parts[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize)) = o;
+                    } as usize] = o;
                 }
             }
             i += 1;
@@ -172,10 +180,7 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
     if n == 0 {
         return false;
     }
-    let mut start: V = pt(
-        *(&raw mut parts as *mut *mut Json).offset(0isize),
-        c"a".as_ptr().cast_mut(),
-    );
+    let mut start: V = pt(parts[0], c"a".as_ptr().cast_mut());
     let mut found: bool = false;
     {
         let mut i: i32 = 0;
@@ -186,7 +191,7 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
                     'cycle3: while k < 2 {
                         {
                             let q: V = pt(
-                                *(&raw mut parts as *mut *mut Json).offset(i as isize),
+                                parts[i as usize],
                                 if k != 0 {
                                     c"b".as_ptr().cast_mut()
                                 } else {
@@ -200,19 +205,11 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
                                     if (j != i
                                         && (dist(
                                             q,
-                                            pt(
-                                                *(&raw mut parts as *mut *mut Json)
-                                                    .offset(j as isize),
-                                                c"a".as_ptr().cast_mut(),
-                                            ),
+                                            pt(parts[j as usize], c"a".as_ptr().cast_mut()),
                                         ) < 0.01f64
                                             || dist(
                                                 q,
-                                                pt(
-                                                    *(&raw mut parts as *mut *mut Json)
-                                                        .offset(j as isize),
-                                                    c"b".as_ptr().cast_mut(),
-                                                ),
+                                                pt(parts[j as usize], c"b".as_ptr().cast_mut()),
                                             ) < 0.01f64))
                                     {
                                         joint = true;
@@ -239,7 +236,7 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
         num(curve, c"cy".as_ptr().cast_mut()),
     );
     (*chain).radius = num(curve, c"r".as_ptr().cast_mut());
-    (*(&raw mut (*chain).points as *mut V).offset(0isize)) = start;
+    (*chain).points[0] = start;
     {
         let mut k: i32 = 0;
         while k < n {
@@ -248,21 +245,11 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
                 {
                     let mut i: i32 = 0;
                     'cycle6: while i < n {
-                        if (!(*(&raw mut used as *mut bool).offset(i as isize))
-                            && (dist(
-                                cursor,
-                                pt(
-                                    *(&raw mut parts as *mut *mut Json).offset(i as isize),
-                                    c"a".as_ptr().cast_mut(),
-                                ),
-                            ) < 0.01f64
-                                || dist(
-                                    cursor,
-                                    pt(
-                                        *(&raw mut parts as *mut *mut Json).offset(i as isize),
-                                        c"b".as_ptr().cast_mut(),
-                                    ),
-                                ) < 0.01f64))
+                        if (!used[i as usize]
+                            && (dist(cursor, pt(parts[i as usize], c"a".as_ptr().cast_mut()))
+                                < 0.01f64
+                                || dist(cursor, pt(parts[i as usize], c"b".as_ptr().cast_mut()))
+                                    < 0.01f64))
                         {
                             index = i;
                             break 'cycle6;
@@ -273,14 +260,14 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
                 if index < 0 {
                     return false;
                 }
-                (*(&raw mut used as *mut bool).offset(index as isize)) = true;
-                let part: *mut Json = *(&raw mut parts as *mut *mut Json).offset(index as isize);
-                (*(&raw mut (*chain).parts as *mut *mut Json).offset(k as isize)) = part;
-                (*(&raw mut (*chain).reverse as *mut bool).offset(k as isize)) =
+                used[index as usize] = true;
+                let part: *mut Json = parts[index as usize];
+                (*chain).parts[k as usize] = part;
+                (*chain).reverse[k as usize] =
                     dist(cursor, pt(part, c"b".as_ptr().cast_mut())) < 0.01f64;
                 let next: V = pt(
                     part,
-                    if (*(&raw mut (*chain).reverse as *mut bool).offset(k as isize) as i32) != 0 {
+                    if ((*chain).reverse[k as usize] as i32) != 0 {
                         c"a".as_ptr().cast_mut()
                     } else {
                         c"b".as_ptr().cast_mut()
@@ -289,7 +276,7 @@ pub unsafe extern "C" fn curve_chain(p: *mut Json, w: *mut Json, chain: *mut Cur
                 let x: V = sub(cursor, (*chain).center);
                 let y: V = sub(next, (*chain).center);
                 (*chain).sweep += atan2(cross(x, y), dot(x, y));
-                (*(&raw mut (*chain).points as *mut V).offset((k + 1) as isize)) = {
+                (*chain).points[(k + 1) as usize] = {
                     let value = next;
                     cursor = value;
                     value
@@ -360,9 +347,8 @@ unsafe fn clean_types(types: *mut Json) {
                             size_of::<[i8; 64]>(),
                             c"wt-%d".as_ptr().cast_mut(),
                             {
-                                let place = &raw mut k;
-                                *place += 1;
-                                *place
+                                k += 1;
+                                k
                             },
                         );
                         if find_id(types, &raw mut name as *mut i8).is_null() {
@@ -574,37 +560,12 @@ pub unsafe extern "C" fn orient_wall_layers(p: *mut Json, w: *mut Json, faces: *
     orient_layers(w, side, interior, true);
 }
 
-unsafe fn valid_alignment(o: *mut Json) -> bool {
-    return (is(
-        o,
-        c"align".as_ptr().cast_mut(),
-        c"exterior".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            o,
-            c"align".as_ptr().cast_mut(),
-            c"interior".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            o,
-            c"align".as_ptr().cast_mut(),
-            c"center".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            o,
-            c"align".as_ptr().cast_mut(),
-            c"main-inside".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            o,
-            c"align".as_ptr().cast_mut(),
-            c"main-outside".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
+fn valid_alignment(o: PlanRef<'_>) -> bool {
+    return (o.is(c"align", c"exterior") as i32) != 0
+        || (o.is(c"align", c"interior") as i32) != 0
+        || (o.is(c"align", c"center") as i32) != 0
+        || (o.is(c"align", c"main-inside") as i32) != 0
+        || (o.is(c"align", c"main-outside") as i32) != 0;
 }
 
 unsafe fn normalize_wall(
@@ -768,7 +729,7 @@ unsafe fn normalize_wall(
         if !flag(pony, c"cap".as_ptr().cast_mut()) {
             unset(pony, c"cap".as_ptr().cast_mut());
         }
-        if !valid_alignment(pony) {
+        if !valid_alignment(PlanRef::from_raw(pony)) {
             unset(pony, c"align".as_ptr().cast_mut());
         }
     }
@@ -885,19 +846,15 @@ pub unsafe extern "C" fn normalize_wall_types(p: *mut Json, loading: bool, legac
     }
 }
 
-unsafe fn main_face(type_: *mut Json, inside_layer: bool) -> f64 {
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    let stop: i32 = (clamp(
-        num(type_, c"main".as_ptr().cast_mut()),
-        0.0f64,
-        (count(layers) - 1) as f64,
-    ) as i32)
+fn main_face(type_: PlanRef<'_>, inside_layer: bool) -> f64 {
+    let layers: PlanRef<'_> = type_.field(c"layers");
+    let stop: i32 = (clamp(type_.num(c"main"), 0.0f64, (layers.count() - 1) as f64) as i32)
         + (inside_layer as i32);
     let mut offset: f64 = 0.0f64;
     {
         let mut i: i32 = 0;
         while i < stop {
-            offset += fmax(0.0f64, num(at(layers, i), c"thickness".as_ptr().cast_mut()));
+            offset += fmax(0.0f64, layers.at(i).num(c"thickness"));
             i += 1;
         }
     }
@@ -936,13 +893,13 @@ pub unsafe extern "C" fn pony_offset(p: *mut Json, w: *mut Json, lower: *mut Jso
     let mut setback: f64 = width - size;
     if ((main_in as i32) != 0 || (main_out as i32) != 0) && !upper.is_null() {
         let full: f64 = type_width(upper);
-        setback = main_face(upper, main_in)
+        setback = main_face(PlanRef::from_raw(upper), main_in)
             * (if full > 0.0f64 {
                 (width / full)
             } else {
                 1.0f64
             })
-            - main_face(lower, main_in);
+            - main_face(PlanRef::from_raw(lower), main_in);
     } else if (main_out as i32) != 0
         || (is(
             pony,
@@ -967,7 +924,7 @@ pub unsafe extern "C" fn pony_offset(p: *mut Json, w: *mut Json, lower: *mut Jso
     };
 }
 
-unsafe fn rounded(q: V) -> V {
+fn rounded(q: V) -> V {
     return v(
         round(q.x * 1000.0f64) / 1000.0f64,
         round(q.y * 1000.0f64) / 1000.0f64,
@@ -1026,7 +983,7 @@ unsafe fn pony_defaults(p: *mut Json, wall: *mut Json, height: f64, glass: bool)
     let align: *mut i8 = if (glass as i32) != 0 {
         c"center".as_ptr().cast_mut()
     } else {
-        (if (valid_alignment(def) as i32) != 0 {
+        (if (valid_alignment(PlanRef::from_raw(def)) as i32) != 0 {
             text(def, c"align".as_ptr().cast_mut())
         } else {
             c"main-inside".as_ptr().cast_mut()
@@ -1372,9 +1329,8 @@ pub unsafe extern "C" fn wall_covered(a: V, b: V, divider: bool) -> bool {
                 let hi: f64 = fmin(len, fmax(u, v0));
                 if hi - lo >= 1.0f64 {
                     (*list.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = WallSpan { lo: lo, hi: hi };
                 }
@@ -1486,8 +1442,8 @@ pub unsafe extern "C" fn select_curve(w: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant: i32) -> bool {
-    let mut q: [V; 361] = [zeroed::<V>(); 361];
-    let mut center: V = zeroed::<V>();
+    let mut q: [V; 361] = [V::default(); 361];
+    let mut center: V = V::default();
     let n: i32 = arc_points(a, b, through, facet, &raw mut q as *mut V, &raw mut center);
     let tool: i32 = if variant == CURVE_INT {
         INTERIOR
@@ -1513,7 +1469,7 @@ pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant
     let mut kind: *mut i8 = null_mut::<i8>();
     let attrs: *mut Json = wall_attributes(tool, variant, &raw mut width, &raw mut kind);
     let curve: *mut Json = put(attrs, c"curve".as_ptr().cast_mut(), node(OBJECT));
-    static mut serial: u32 = unsafe { 0 };
+    static mut serial: u32 = 0;
     let mut key: [i8; 80] = [0; 80];
     snprintf(
         &raw mut key as *mut i8,
@@ -1521,9 +1477,8 @@ pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant
         c"curve-%llu-%u".as_ptr().cast_mut(),
         GetTickCount64(),
         {
-            let place = &raw mut serial;
-            *place += 1;
-            *place
+            serial += 1;
+            serial
         },
     );
     setstr(curve, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
@@ -1540,8 +1495,8 @@ pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant
                 let w: *mut Json = wall_with(
                     plan(),
                     level_id(),
-                    *(&raw mut q as *mut V).offset(i as isize),
-                    *(&raw mut q as *mut V).offset((i + 1) as isize),
+                    q[i as usize],
+                    q[(i + 1) as usize],
                     width,
                     kind,
                     attrs,
@@ -1585,11 +1540,11 @@ pub unsafe extern "C" fn build_polygon(center: V, sides: i32, by: *mut i8, size:
             size
         })
     };
-    let mut q: [V; 64] = [zeroed::<V>(); 64];
+    let mut q: [V; 64] = [V::default(); 64];
     {
         let mut i: i32 = 0;
         while i < sides {
-            (*(&raw mut q as *mut V).offset(i as isize)) = rounded(add(
+            q[i as usize] = rounded(add(
                 center,
                 rotate(
                     v(radius, 0.0f64),
@@ -1604,14 +1559,7 @@ pub unsafe extern "C" fn build_polygon(center: V, sides: i32, by: *mut i8, size:
     {
         let mut i: i32 = 0;
         while i < sides {
-            if draw_wall(
-                *(&raw mut q as *mut V).offset(i as isize),
-                *(&raw mut q as *mut V).offset(((i + 1) % sides) as isize),
-                EXTERIOR,
-                0,
-            )
-            .is_null()
-            {
+            if draw_wall(q[i as usize], q[((i + 1) % sides) as usize], EXTERIOR, 0).is_null() {
                 return false;
             }
             i += 1;
@@ -2271,7 +2219,7 @@ unsafe fn continues_line(walls: *mut Json, w: *mut Json, p: V, axis: V) -> bool 
     return false;
 }
 
-unsafe fn eighth(x: f64) -> f64 {
+fn eighth(x: f64) -> f64 {
     return floor(x * 8.0f64 + 0.5f64) / 8.0f64;
 }
 
@@ -2381,8 +2329,8 @@ pub unsafe extern "C" fn region_rectangle(
 }
 
 unsafe fn region_position(pixel: V, pos: *mut V) -> bool {
-    let mut eye: V3 = zeroed::<V3>();
-    let mut dir: V3 = zeroed::<V3>();
+    let mut eye: V3 = V3::default();
+    let mut dir: V3 = V3::default();
     let w: *mut Json = app.region_drag.wall;
     if w.is_null()
         || !(strcmp(entity_group(plan(), w), c"walls".as_ptr().cast_mut()) == 0)
@@ -2433,8 +2381,8 @@ unsafe fn region_start(pixel: V) -> bool {
             1
         };
     } else if strcmp(group, c"openings".as_ptr().cast_mut()) == 0 {
-        let mut eye: V3 = zeroed::<V3>();
-        let mut dir: V3 = zeroed::<V3>();
+        let mut eye: V3 = V3::default();
+        let mut dir: V3 = V3::default();
         w = host(plan(), hit.owner);
         if !w.is_null() && (view_ray(pixel, &raw mut eye, &raw mut dir) as i32) != 0 {
             side = if cross(vec(w), v(dir.x, dir.z)) < 0.0f64 {
@@ -2658,7 +2606,7 @@ unsafe fn resolve_region(edit: *mut RegionEdit, r: *mut Json) -> bool {
                 let mut i: i32 = 0;
                 while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                     {
-                        let key: *mut i8 = *(&raw mut bounds as *mut *mut i8).offset(i as isize);
+                        let key: *mut i8 = bounds[i as usize];
                         if !get(prior, key).is_null() {
                             put(r, key, copy(get(prior, key)));
                         } else {
@@ -2671,7 +2619,7 @@ unsafe fn resolve_region(edit: *mut RegionEdit, r: *mut Json) -> bool {
         }
     } else {
         if was {
-            let mut corners: [V; 4] = [zeroed::<V>(); 4];
+            let mut corners: [V; 4] = [V::default(); 4];
             outline(
                 get(plan(), c"walls".as_ptr().cast_mut()),
                 w,
@@ -2778,13 +2726,7 @@ unsafe extern "C" fn region_changes(h: *mut c_void, changes: *mut Json, context:
         {
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                sync_inspector_field(
-                    h,
-                    (*e).ui.target,
-                    changes,
-                    r,
-                    *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                );
+                sync_inspector_field(h, (*e).ui.target, changes, r, keys[k as usize]);
                 k += 1;
             }
         }
@@ -2841,7 +2783,7 @@ unsafe extern "C" fn region_changes(h: *mut c_void, changes: *mut Json, context:
             }),
         );
     } else {
-        (*(&raw mut (*e).area as *mut i8).offset(0isize)) = 0 as i8;
+        (*e).area[0] = 0 as i8;
         drop(r);
     }
     {
@@ -2849,7 +2791,7 @@ unsafe extern "C" fn region_changes(h: *mut c_void, changes: *mut Json, context:
         while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             enable_inspector_field(
                 h,
-                *(&raw mut keys as *mut *mut i8).offset(k as isize),
+                keys[k as usize],
                 !flag((*e).previous, c"full".as_ptr().cast_mut()),
             );
             k += 1;
@@ -2921,7 +2863,7 @@ unsafe fn edit_region(o: *mut Json) {
             path: c"full".as_ptr().cast_mut(),
             label: wide_ptr!("Whole face"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Region"),
@@ -2932,7 +2874,7 @@ unsafe fn edit_region(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"left=Left|right=Right".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Region"),
@@ -2942,7 +2884,7 @@ unsafe fn edit_region(o: *mut Json) {
             initial: 0.0f64,
             min: -th,
             max: len + th,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Region"),
@@ -2952,7 +2894,7 @@ unsafe fn edit_region(o: *mut Json) {
             initial: 0.0f64,
             min: -th,
             max: len + th,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Region"),
@@ -2962,7 +2904,7 @@ unsafe fn edit_region(o: *mut Json) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 9999.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Region"),
@@ -2972,7 +2914,7 @@ unsafe fn edit_region(o: *mut Json) {
             initial: 0.0f64,
             min: 1.0f64,
             max: 10000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Region"),
@@ -2993,7 +2935,7 @@ unsafe fn edit_region(o: *mut Json) {
             initial: 0.0f64,
             min: 1.0f64,
             max: len + 2.0f64 * th,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Region"),
@@ -3004,7 +2946,7 @@ unsafe fn edit_region(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut edit.area as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Wall"),
@@ -3015,7 +2957,7 @@ unsafe fn edit_region(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut edit.length as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Wall"),
@@ -3026,7 +2968,7 @@ unsafe fn edit_region(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut edit.facing as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Wall"),
@@ -3039,7 +2981,7 @@ unsafe fn edit_region(o: *mut Json) {
             options: c"Excludes doors, windows and intersecting walls."
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     edit.ui = Inspector {
@@ -3047,7 +2989,7 @@ unsafe fn edit_region(o: *mut Json) {
         target: values,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     edit.ui.context = &raw mut edit as *mut c_void;
     edit.ui.on_edit = region_changes as *mut c_void;
@@ -3106,7 +3048,7 @@ unsafe fn curve_required(p: *mut Json, w: *mut Json) -> bool {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json = get(p, *(&raw mut sets as *mut *mut i8).offset(j as isize));
+                let a: *mut Json = get(p, sets[j as usize]);
                 {
                     let mut k: i32 = 0;
                     while k < count(a) {
@@ -3264,7 +3206,7 @@ unsafe fn resize_facet(p: *mut Json, w: *mut Json, len: f64, apply: bool) -> boo
 
 #[no_mangle]
 pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: f64) -> bool {
-    let mut chain: CurveChain = zeroed::<CurveChain>();
+    let mut chain: CurveChain = CurveChain::default();
     let p: *mut Json = plan();
     if (!curve_chain(p, w, &raw mut chain)
         || !(fpclassify(2, 1, -1i32, -2i32, 0, (radius + facet) as f64) <= 0)
@@ -3278,8 +3220,8 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
     if (n < 1 || n > ((size_of::<[*mut Json; 360]>() / size_of::<*mut Json>()) as i32)) {
         return false;
     }
-    let a: V = *(&raw mut chain.points as *mut V).offset(0isize);
-    let b: V = *(&raw mut chain.points as *mut V).offset(n as isize);
+    let a: V = chain.points[0];
+    let b: V = chain.points[n as usize];
     let mid: V = mul(add(a, b), 0.5f64);
     let axis: V = unit(sub(b, a));
     let half: f64 = dist(a, b) * 0.5f64;
@@ -3294,8 +3236,8 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
         ((half * half) / (radius + h))
     };
     let bend: V = add(mid, mul(perp(axis), copysign(sag, -chain.sweep)));
-    let mut pts: [V; 361] = [zeroed::<V>(); 361];
-    let mut center: V = zeroed::<V>();
+    let mut pts: [V; 361] = [V::default(); 361];
+    let mut center: V = V::default();
     facet = clamp(facet, 0.5f64, 180.0f64);
     let m: i32 = arc_points(a, b, bend, facet, &raw mut pts as *mut V, &raw mut center);
     if (m < 1 || m >= ((size_of::<[V; 361]>() / size_of::<V>()) as i32)) {
@@ -3307,13 +3249,9 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
         let mut i: i32 = 0;
         while i < n {
             {
-                (*(&raw mut keep as *mut bool).offset(i as isize)) = m >= n
-                    || (curve_required(
-                        p,
-                        *(&raw mut chain.parts as *mut *mut Json).offset(i as isize),
-                    ) as i32)
-                        != 0;
-                if *(&raw mut keep as *mut bool).offset(i as isize) {
+                keep[i as usize] =
+                    m >= n || (curve_required(p, chain.parts[i as usize]) as i32) != 0;
+                if keep[i as usize] {
                     required += 1;
                 }
             }
@@ -3326,8 +3264,8 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
     {
         let mut i: i32 = 0;
         while i < n && required < m {
-            if !(*(&raw mut keep as *mut bool).offset(i as isize)) {
-                (*(&raw mut keep as *mut bool).offset(i as isize)) = true;
+            if !keep[i as usize] {
+                keep[i as usize] = true;
                 required += 1;
             }
             i += 1;
@@ -3338,15 +3276,12 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
     {
         let mut i: i32 = 0;
         while i < n {
-            if *(&raw mut keep as *mut bool).offset(i as isize) {
-                (*(&raw mut source as *mut i32).offset(k as isize)) = i;
+            if keep[i as usize] {
+                source[k as usize] = i;
                 if !resize_facet(
                     p,
-                    *(&raw mut chain.parts as *mut *mut Json).offset(i as isize),
-                    dist(
-                        *(&raw mut pts as *mut V).offset(k as isize),
-                        *(&raw mut pts as *mut V).offset((k + 1) as isize),
-                    ),
+                    chain.parts[i as usize],
+                    dist(pts[k as usize], pts[(k + 1) as usize]),
                     false,
                 ) {
                     return false;
@@ -3368,10 +3303,9 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
                 let old: i32 = if (extra as i32) != 0 {
                     (n - 1)
                 } else {
-                    (*(&raw mut source as *mut i32).offset(i as isize))
+                    source[i as usize]
                 };
-                let prototype: *mut Json =
-                    *(&raw mut chain.parts as *mut *mut Json).offset(old as isize);
+                let prototype: *mut Json = chain.parts[old as usize];
                 let part: *mut Json = if (extra as i32) != 0 {
                     create(
                         p,
@@ -3404,15 +3338,7 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
                         set_object_layer(p, part, layer);
                     }
                 } else {
-                    resize_facet(
-                        p,
-                        part,
-                        dist(
-                            *(&raw mut pts as *mut V).offset(i as isize),
-                            *(&raw mut pts as *mut V).offset((i + 1) as isize),
-                        ),
-                        true,
-                    );
+                    resize_facet(p, part, dist(pts[i as usize], pts[(i + 1) as usize]), true);
                 }
                 let def: *mut Json = get(part, c"curve".as_ptr().cast_mut());
                 setnum(def, c"cx".as_ptr().cast_mut(), center.x);
@@ -3421,21 +3347,21 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
                 setnum(def, c"facet".as_ptr().cast_mut(), facet);
                 setpt(
                     part,
-                    if (*(&raw mut chain.reverse as *mut bool).offset(old as isize) as i32) != 0 {
+                    if (chain.reverse[old as usize] as i32) != 0 {
                         c"b".as_ptr().cast_mut()
                     } else {
                         c"a".as_ptr().cast_mut()
                     },
-                    *(&raw mut pts as *mut V).offset(i as isize),
+                    pts[i as usize],
                 );
                 setpt(
                     part,
-                    if (*(&raw mut chain.reverse as *mut bool).offset(old as isize) as i32) != 0 {
+                    if (chain.reverse[old as usize] as i32) != 0 {
                         c"a".as_ptr().cast_mut()
                     } else {
                         c"b".as_ptr().cast_mut()
                     },
-                    *(&raw mut pts as *mut V).offset((i + 1) as isize),
+                    pts[(i + 1) as usize],
                 );
             }
             i += 1;
@@ -3444,19 +3370,13 @@ pub unsafe extern "C" fn revise_curve(w: *mut Json, mut radius: f64, mut facet: 
     {
         let mut i: i32 = n - 1;
         while i >= 0 {
-            if !(*(&raw mut keep as *mut bool).offset(i as isize)) {
-                erase(
-                    p,
-                    *(&raw mut chain.parts as *mut *mut Json).offset(i as isize),
-                );
+            if !keep[i as usize] {
+                erase(p, chain.parts[i as usize]);
             }
             i -= 1;
         }
     }
-    select_curve(
-        *(&raw mut chain.parts as *mut *mut Json)
-            .offset(*(&raw mut source as *mut i32).offset(0isize) as isize),
-    );
+    select_curve(chain.parts[source[0] as usize]);
     return true;
 }
 
@@ -3513,7 +3433,7 @@ pub unsafe extern "C" fn wall_specification(w: *mut Json) -> bool {
     if get(data, c"typeId".as_ptr().cast_mut()).is_null() {
         setstr(data, c"typeId".as_ptr().cast_mut(), c"".as_ptr().cast_mut());
     }
-    let mut f: [Setting; 46] = [Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height at start"), type_: POSITIVE, initial: 96.0f64, min: 0.1f64, max: 10000.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"sloped".as_ptr().cast_mut(), label: wide_ptr!("Sloping top"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"heightB".as_ptr().cast_mut(), label: wide_ptr!("Height at end"), type_: DISTANCE, initial: 96.0f64, min: 0.0f64, max: 10000.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 6.0f64, min: 0.01f64, max: 1000.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"noRoomDef".as_ptr().cast_mut(), label: wide_ptr!("No room definition"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"hatch".as_ptr().cast_mut(), label: wide_ptr!("Hatching"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=None|diagonal=Diagonal|cross=Crosshatch|dense=Dense diagonal".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Wall type"), path: c"typeId".as_ptr().cast_mut(), label: wide_ptr!("Wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Wall type"), path: c"reverseLayers".as_ptr().cast_mut(), label: wide_ptr!("Reverse layers"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Wall type"), path: c"split".as_ptr().cast_mut(), label: wide_ptr!("Pony wall"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.lowerTypeId".as_ptr().cast_mut(), label: wide_ptr!("Lower wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Wall type"), path: c"pony.height".as_ptr().cast_mut(), label: wide_ptr!("Split above floor"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 10000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.align".as_ptr().cast_mut(), label: wide_ptr!("Align faces"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|exterior=Exterior|center=Center|main-inside=Main layer inside|main-outside=Main layer outside".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.cap".as_ptr().cast_mut(), label: wide_ptr!("Cap"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"bearing".as_ptr().cast_mut(), label: wide_ptr!("Bearing wall"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"retainFraming".as_ptr().cast_mut(), label: wide_ptr!("Retain wall framing"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"bearingFooting".as_ptr().cast_mut(), label: wide_ptr!("Bearing wall with footing"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"footing".as_ptr().cast_mut(), label: wide_ptr!("Footing below foundation wall"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"footingWidth".as_ptr().cast_mut(), label: wide_ptr!("Footing width"), type_: POSITIVE, initial: number(get(plan(), c"foundation".as_ptr().cast_mut()), c"footingWidth".as_ptr().cast_mut(), 16.0f64), min: 0.1f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"footingDepth".as_ptr().cast_mut(), label: wide_ptr!("Footing depth"), type_: POSITIVE, initial: number(get(plan(), c"foundation".as_ptr().cast_mut()), c"footingDepth".as_ptr().cast_mut(), 8.0f64), min: 0.1f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"footingAlign".as_ptr().cast_mut(), label: wide_ptr!("Footing alignment"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=Offset|main=Main layer|outside=Outside face".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"footingOffset".as_ptr().cast_mut(), label: wide_ptr!("Offset toward interior"), type_: DISTANCE, initial: 0.0f64, min:   -1200i32  as f64 , max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"sillPlate".as_ptr().cast_mut(), label: wide_ptr!("Treated sill plate"), type_: CHECK_BOX, initial:  option(get(plan(), c"foundation".as_ptr().cast_mut()), c"sillPlate".as_ptr().cast_mut(), true) as i32 as f64 , ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"sillWidth".as_ptr().cast_mut(), label: wide_ptr!("Plate width"), type_: POSITIVE, initial: 5.5f64, min: 0.5f64, max: 48.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"sillHeight".as_ptr().cast_mut(), label: wide_ptr!("Plate thickness"), type_: DISTANCE, initial: 1.5f64, min: 0.0f64, max: 12.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"sillCount".as_ptr().cast_mut(), label: wide_ptr!("Number of plates"), type_: REAL_VALUE, initial: 1.0f64, min: 1.0f64, max: 4.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.gable".as_ptr().cast_mut(), label: wide_ptr!("Full gable wall"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.dutch".as_ptr().cast_mut(), label: wide_ptr!("Dutch gable"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.shedHigh".as_ptr().cast_mut(), label: wide_ptr!("High shed wall"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64), min: 0.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.overhang".as_ptr().cast_mut(), label: wide_ptr!("Overhang"), type_: DISTANCE, initial: number(settings(plan()), c"eaveOverhang".as_ptr().cast_mut(), 18.0f64), min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.upperPitch".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch"), type_: ROOF_PITCH, initial: 0.0f64, min: 0.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.upperStart".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch starts at"), type_: DISTANCE, initial: 120.0f64, min: 0.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.knee".as_ptr().cast_mut(), label: wide_ptr!("Knee wall"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.extendDown".as_ptr().cast_mut(), label: wide_ptr!("Extend slope downward"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.noFrieze".as_ptr().cast_mut(), label: wide_ptr!("Hide frieze board"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roof.bayRoof".as_ptr().cast_mut(), label: wide_ptr!("Bay window roof"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=Follow bay walls|existing=Use existing roof|extend=Extend over bay|rect=Rectangular roof".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.style".as_ptr().cast_mut(), label: wide_ptr!("Return on gable wall"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|hip=Hip|gable=Gable|full=Full".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.length".as_ptr().cast_mut(), label: wide_ptr!("Length"), type_: POSITIVE, initial: 24.0f64, min: 6.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.extend".as_ptr().cast_mut(), label: wide_ptr!("Extra projection"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.sloping".as_ptr().cast_mut(), label: wide_ptr!("Sloping"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.gutters".as_ptr().cast_mut(), label: wide_ptr!("Include gutters"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.shadowBoards".as_ptr().cast_mut(), label: wide_ptr!("Shadow boards"), type_: CHECK_BOX, initial:  flag(settings(plan()), c"roofShadowBoards".as_ptr().cast_mut()) as i32 as f64 , ..zeroed() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.ridgeCaps".as_ptr().cast_mut(), label: wide_ptr!("Ridge caps"), type_: CHECK_BOX, initial:  option(settings(plan()), c"roofRidgeCaps".as_ptr().cast_mut(), true) as i32 as f64 , ..zeroed() }, Setting { page: wide_ptr!("Geometry"), path:  if ! curve .is_null() { c"curve.r".as_ptr().cast_mut() } else { c"length".as_ptr().cast_mut() } , label:  if ! curve .is_null() { wide_ptr!("Radius") } else { wide_ptr!("Length") } , type_: POSITIVE, initial: 0.0f64, min: 1.0f64, max: 1000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Geometry"), path:  if ! curve .is_null() { c"curve.facet".as_ptr().cast_mut() } else { c"angle".as_ptr().cast_mut() } , label:  if ! curve .is_null() { wide_ptr!("Facet angle (degrees)") } else { wide_ptr!("Angle (degrees)") } , type_:  if ! curve .is_null() { REAL_VALUE } else { DEGREES } , initial: 7.5f64, min:  if ! curve .is_null() { 0.5f64 } else { ( -360i32  as f64) } , max:  (if ! curve .is_null() { 180 } else { 360 }) as f64 , ..zeroed() }, Setting { page: wide_ptr!("Geometry"), path: c"lock".as_ptr().cast_mut(), label: wide_ptr!("Keep fixed"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"start=Start|center=Center|end=End".as_ptr().cast_mut(), ..zeroed() }];
+    let mut f: [Setting; 46] = [Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height at start"), type_: POSITIVE, initial: 96.0f64, min: 0.1f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"sloped".as_ptr().cast_mut(), label: wide_ptr!("Sloping top"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"heightB".as_ptr().cast_mut(), label: wide_ptr!("Height at end"), type_: DISTANCE, initial: 96.0f64, min: 0.0f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 6.0f64, min: 0.01f64, max: 1000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"noRoomDef".as_ptr().cast_mut(), label: wide_ptr!("No room definition"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"hatch".as_ptr().cast_mut(), label: wide_ptr!("Hatching"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=None|diagonal=Diagonal|cross=Crosshatch|dense=Dense diagonal".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"typeId".as_ptr().cast_mut(), label: wide_ptr!("Wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Wall type"), path: c"reverseLayers".as_ptr().cast_mut(), label: wide_ptr!("Reverse layers"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"split".as_ptr().cast_mut(), label: wide_ptr!("Pony wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.lowerTypeId".as_ptr().cast_mut(), label: wide_ptr!("Lower wall type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Wall type"), path: c"pony.height".as_ptr().cast_mut(), label: wide_ptr!("Split above floor"), type_: POSITIVE, initial: 36.0f64, min: 1.0f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.align".as_ptr().cast_mut(), label: wide_ptr!("Align faces"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|exterior=Exterior|center=Center|main-inside=Main layer inside|main-outside=Main layer outside".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Wall type"), path: c"pony.cap".as_ptr().cast_mut(), label: wide_ptr!("Cap"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"bearing".as_ptr().cast_mut(), label: wide_ptr!("Bearing wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"retainFraming".as_ptr().cast_mut(), label: wide_ptr!("Retain wall framing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"bearingFooting".as_ptr().cast_mut(), label: wide_ptr!("Bearing wall with footing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footing".as_ptr().cast_mut(), label: wide_ptr!("Footing below foundation wall"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footingWidth".as_ptr().cast_mut(), label: wide_ptr!("Footing width"), type_: POSITIVE, initial: number(get(plan(), c"foundation".as_ptr().cast_mut()), c"footingWidth".as_ptr().cast_mut(), 16.0f64), min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footingDepth".as_ptr().cast_mut(), label: wide_ptr!("Footing depth"), type_: POSITIVE, initial: number(get(plan(), c"foundation".as_ptr().cast_mut()), c"footingDepth".as_ptr().cast_mut(), 8.0f64), min: 0.1f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footingAlign".as_ptr().cast_mut(), label: wide_ptr!("Footing alignment"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=Offset|main=Main layer|outside=Outside face".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"footingOffset".as_ptr().cast_mut(), label: wide_ptr!("Offset toward interior"), type_: DISTANCE, initial: 0.0f64, min:   -1200i32  as f64 , max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillPlate".as_ptr().cast_mut(), label: wide_ptr!("Treated sill plate"), type_: CHECK_BOX, initial:  option(get(plan(), c"foundation".as_ptr().cast_mut()), c"sillPlate".as_ptr().cast_mut(), true) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillWidth".as_ptr().cast_mut(), label: wide_ptr!("Plate width"), type_: POSITIVE, initial: 5.5f64, min: 0.5f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillHeight".as_ptr().cast_mut(), label: wide_ptr!("Plate thickness"), type_: DISTANCE, initial: 1.5f64, min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillCount".as_ptr().cast_mut(), label: wide_ptr!("Number of plates"), type_: REAL_VALUE, initial: 1.0f64, min: 1.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.gable".as_ptr().cast_mut(), label: wide_ptr!("Full gable wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.dutch".as_ptr().cast_mut(), label: wide_ptr!("Dutch gable"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.shedHigh".as_ptr().cast_mut(), label: wide_ptr!("High shed wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: number(settings(plan()), c"roofPitch".as_ptr().cast_mut(), 6.0f64), min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.overhang".as_ptr().cast_mut(), label: wide_ptr!("Overhang"), type_: DISTANCE, initial: number(settings(plan()), c"eaveOverhang".as_ptr().cast_mut(), 18.0f64), min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.upperPitch".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch"), type_: ROOF_PITCH, initial: 0.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.upperStart".as_ptr().cast_mut(), label: wide_ptr!("Upper pitch starts at"), type_: DISTANCE, initial: 120.0f64, min: 0.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.knee".as_ptr().cast_mut(), label: wide_ptr!("Knee wall"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.extendDown".as_ptr().cast_mut(), label: wide_ptr!("Extend slope downward"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.noFrieze".as_ptr().cast_mut(), label: wide_ptr!("Hide frieze board"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roof.bayRoof".as_ptr().cast_mut(), label: wide_ptr!("Bay window roof"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"=Follow bay walls|existing=Use existing roof|extend=Extend over bay|rect=Rectangular roof".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.style".as_ptr().cast_mut(), label: wide_ptr!("Return on gable wall"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=None|hip=Hip|gable=Gable|full=Full".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.length".as_ptr().cast_mut(), label: wide_ptr!("Length"), type_: POSITIVE, initial: 24.0f64, min: 6.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.extend".as_ptr().cast_mut(), label: wide_ptr!("Extra projection"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.sloping".as_ptr().cast_mut(), label: wide_ptr!("Sloping"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.gutters".as_ptr().cast_mut(), label: wide_ptr!("Include gutters"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.shadowBoards".as_ptr().cast_mut(), label: wide_ptr!("Shadow boards"), type_: CHECK_BOX, initial:  flag(settings(plan()), c"roofShadowBoards".as_ptr().cast_mut()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Roof returns"), path: c"roof.roofReturn.ridgeCaps".as_ptr().cast_mut(), label: wide_ptr!("Ridge caps"), type_: CHECK_BOX, initial:  option(settings(plan()), c"roofRidgeCaps".as_ptr().cast_mut(), true) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Geometry"), path:  if ! curve .is_null() { c"curve.r".as_ptr().cast_mut() } else { c"length".as_ptr().cast_mut() } , label:  if ! curve .is_null() { wide_ptr!("Radius") } else { wide_ptr!("Length") } , type_: POSITIVE, initial: 0.0f64, min: 1.0f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Geometry"), path:  if ! curve .is_null() { c"curve.facet".as_ptr().cast_mut() } else { c"angle".as_ptr().cast_mut() } , label:  if ! curve .is_null() { wide_ptr!("Facet angle (degrees)") } else { wide_ptr!("Angle (degrees)") } , type_:  if ! curve .is_null() { REAL_VALUE } else { DEGREES } , initial: 7.5f64, min:  if ! curve .is_null() { 0.5f64 } else { ( -360i32  as f64) } , max:  (if ! curve .is_null() { 180 } else { 360 }) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Geometry"), path: c"lock".as_ptr().cast_mut(), label: wide_ptr!("Keep fixed"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"start=Start|center=Center|end=End".as_ptr().cast_mut(), ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: if !curve.is_null() {
             wide_ptr!("Curved Wall Specification")
@@ -3524,7 +3444,7 @@ pub unsafe extern "C" fn wall_specification(w: *mut Json) -> bool {
         fields: &raw mut f as *mut Setting,
         count: (((size_of::<[Setting; 46]>() / size_of::<Setting>()) as i32)
             - (if !curve.is_null() { 1 } else { 0 })),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let mut ok: bool = true;
@@ -3626,17 +3546,8 @@ pub unsafe extern "C" fn wall_specification(w: *mut Json) -> bool {
                     {
                         let mut k: i32 = 0;
                         while (k < ((size_of::<[*mut i8; 16]>() / size_of::<*mut i8>()) as i32)) {
-                            if !get(data, *(&raw mut keys as *mut *mut i8).offset(k as isize))
-                                .is_null()
-                            {
-                                put(
-                                    part,
-                                    *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                                    copy(get(
-                                        data,
-                                        *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                                    )),
-                                );
+                            if !get(data, keys[k as usize]).is_null() {
+                                put(part, keys[k as usize], copy(get(data, keys[k as usize])));
                             }
                             k += 1;
                         }
@@ -3732,58 +3643,52 @@ struct TypeEditor {
     pub headline_dirty: bool,
     pub original_width: [u16; 80],
 }
-static mut type_uses: [*mut i8; 5] = unsafe {
-    [
-        c"exterior".as_ptr().cast_mut(),
-        c"interior".as_ptr().cast_mut(),
-        c"foundation".as_ptr().cast_mut(),
-        c"railing".as_ptr().cast_mut(),
-        c"other".as_ptr().cast_mut(),
-    ]
-};
-static mut use_labels: [*mut u16; 5] = unsafe {
-    [
-        wide_ptr!("Exterior wall"),
-        wide_ptr!("Interior wall"),
-        wide_ptr!("Foundation wall"),
-        wide_ptr!("Railing"),
-        wide_ptr!("Other"),
-    ]
-};
+const TYPE_USES: [*mut i8; 5] = [
+    c"exterior".as_ptr().cast_mut(),
+    c"interior".as_ptr().cast_mut(),
+    c"foundation".as_ptr().cast_mut(),
+    c"railing".as_ptr().cast_mut(),
+    c"other".as_ptr().cast_mut(),
+];
+const USE_LABELS: [*mut u16; 5] = [
+    wide_ptr!("Exterior wall"),
+    wide_ptr!("Interior wall"),
+    wide_ptr!("Foundation wall"),
+    wide_ptr!("Railing"),
+    wide_ptr!("Other"),
+];
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct WallsRecord1521 {
     pub name: *mut i8,
     pub depth: f64,
 }
-static mut stud_sizes: [WallsRecord1521; 6] = unsafe {
-    [
-        WallsRecord1521 {
-            name: c"2x3".as_ptr().cast_mut(),
-            depth: 2.5f64,
-        },
-        WallsRecord1521 {
-            name: c"2x4".as_ptr().cast_mut(),
-            depth: 3.5f64,
-        },
-        WallsRecord1521 {
-            name: c"2x6".as_ptr().cast_mut(),
-            depth: 5.5f64,
-        },
-        WallsRecord1521 {
-            name: c"2x8".as_ptr().cast_mut(),
-            depth: 7.25f64,
-        },
-        WallsRecord1521 {
-            name: c"2x10".as_ptr().cast_mut(),
-            depth: 9.25f64,
-        },
-        WallsRecord1521 {
-            name: c"2x12".as_ptr().cast_mut(),
-            depth: 11.25f64,
-        },
-    ]
-};
+const STUD_SIZES: [WallsRecord1521; 6] = [
+    WallsRecord1521 {
+        name: c"2x3".as_ptr().cast_mut(),
+        depth: 2.5f64,
+    },
+    WallsRecord1521 {
+        name: c"2x4".as_ptr().cast_mut(),
+        depth: 3.5f64,
+    },
+    WallsRecord1521 {
+        name: c"2x6".as_ptr().cast_mut(),
+        depth: 5.5f64,
+    },
+    WallsRecord1521 {
+        name: c"2x8".as_ptr().cast_mut(),
+        depth: 7.25f64,
+    },
+    WallsRecord1521 {
+        name: c"2x10".as_ptr().cast_mut(),
+        depth: 9.25f64,
+    },
+    WallsRecord1521 {
+        name: c"2x12".as_ptr().cast_mut(),
+        depth: 11.25f64,
+    },
+];
 unsafe fn edited_type(d: *mut TypeEditor) -> *mut Json {
     return at((*d).types, (*d).index);
 }
@@ -3820,12 +3725,11 @@ unsafe fn type_text(h: *mut c_void, child: i32, value: *mut i8, capacity: i32) -
         &raw mut buf as *mut u16,
         ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
     ) as i32);
-    while len != 0 && iswctype(*(&raw mut buf as *mut u16).offset((len - 1) as isize), 8u16) != 0 {
-        (*(&raw mut buf as *mut u16).offset({
-            let place = &raw mut len;
-            *place -= 1;
-            *place
-        } as isize)) = 0u16;
+    while len != 0 && iswctype(buf[(len - 1) as usize], 8u16) != 0 {
+        buf[{
+            len -= 1;
+            len
+        } as usize] = 0u16;
     }
     let mut p: *mut u16 = &raw mut buf as *mut u16;
     while iswctype(*p, 8u16) != 0 {
@@ -3860,9 +3764,7 @@ unsafe fn type_title(types: *mut Json, t: *mut Json, name: *mut i8, duplicate: b
         let mut suffix: *mut u16 = wcsrchr(&raw mut root as *mut u16, 40u16);
         if !suffix.is_null()
             && suffix > (&raw mut root as *mut u16)
-            && (*(&raw mut root as *mut u16)
-                .offset((wcslen(&raw mut root as *mut u16) - 1usize) as isize)
-                as i32)
+            && (root[(wcslen(&raw mut root as *mut u16) - 1usize) as usize] as i32)
                 == (41u16 as i32)
         {
             while suffix > (&raw mut root as *mut u16)
@@ -4111,17 +4013,10 @@ unsafe fn read_type(d: *mut TypeEditor) -> bool {
     let use_: i32 = (SendMessageW(GetDlgItem((*d).host, 17), 327u32, 0u64, 0i64) as u32) as i32;
     if (use_ >= 0
         && use_ < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)
-        && (!(strcmp(
-            *(&raw mut type_uses as *mut *mut i8).offset(use_ as isize),
-            c"other".as_ptr().cast_mut(),
-        ) == 0)
+        && (!(strcmp(TYPE_USES[use_ as usize], c"other".as_ptr().cast_mut()) == 0)
             || !get(t, c"use".as_ptr().cast_mut()).is_null()))
     {
-        setstr(
-            t,
-            c"use".as_ptr().cast_mut(),
-            *(&raw mut type_uses as *mut *mut i8).offset(use_ as isize),
-        );
+        setstr(t, c"use".as_ptr().cast_mut(), TYPE_USES[use_ as usize]);
     }
     (*d).headline_dirty = false;
     return true;
@@ -4201,7 +4096,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                     } else {
                         wide_ptr!("")
                     },
-                    ..zeroed()
+                    ..Default::default()
                 };
                 (SendMessageW(grid, (4096 + 77) as u32, 0u64, &raw mut r as i64) as i32);
                 wide(
@@ -4210,7 +4105,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                     text(l, c"name".as_ptr().cast_mut()),
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 1;
                     _macro_lvi.pszText = &raw mut buf as *mut u16;
                     SendMessageW(
@@ -4232,7 +4127,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                     &raw mut length0 as *mut i8,
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 2;
                     _macro_lvi.pszText = &raw mut buf as *mut u16;
                     SendMessageW(
@@ -4255,7 +4150,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                         },
                     );
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 3;
                         _macro_lvi.pszText = &raw mut buf as *mut u16;
                         SendMessageW(
@@ -4266,7 +4161,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                         );
                     }
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 6;
                         _macro_lvi.pszText =
                             if (flag(l, c"insulation".as_ptr().cast_mut()) as i32) != 0 {
@@ -4283,7 +4178,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                     }
                 }
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 4;
                     _macro_lvi.pszText = layer_role(l);
                     SendMessageW(
@@ -4323,7 +4218,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                         &raw mut space as *mut u16,
                     );
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 5;
                         _macro_lvi.pszText = &raw mut buf as *mut u16;
                         SendMessageW(
@@ -4340,7 +4235,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
     }
     (*d).layer = clamp((*d).layer as f64, 0.0f64, (count(layers) - 1) as f64) as i32;
     {
-        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
         _macro_lvi.stateMask = (2 | 1) as u32;
         _macro_lvi.state = (2 | 1) as u32;
         SendMessageW(
@@ -4411,7 +4306,7 @@ unsafe fn show_type(d: *mut TypeEditor, reset_layer: bool) {
                         wide_ptr!("")
                     },
                 );
-                let mut measure: tagSIZE = zeroed::<tagSIZE>();
+                let mut measure: tagSIZE = tagSIZE::default();
                 if GetTextExtentPoint32W(
                     dc,
                     &raw mut buf as *mut u16,
@@ -4449,11 +4344,7 @@ unsafe fn show_type(d: *mut TypeEditor, reset_layer: bool) {
     SetDlgItemTextW(h, 16, &raw mut name as *mut u16);
     let mut use_: i32 = 0;
     while (use_ < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32) - 1
-        && !is(
-            t,
-            c"use".as_ptr().cast_mut(),
-            *(&raw mut type_uses as *mut *mut i8).offset(use_ as isize),
-        ))
+        && !is(t, c"use".as_ptr().cast_mut(), TYPE_USES[use_ as usize]))
     {
         use_ += 1;
     }
@@ -4531,12 +4422,9 @@ unsafe fn nearest_stud(depth: f64) -> i32 {
     {
         let mut i: i32 = 1;
         while (i < ((size_of::<[WallsRecord1521; 6]>() / size_of::<WallsRecord1521>()) as i32)) {
-            if (fabs(
-                (*(&raw mut stud_sizes as *mut WallsRecord1521).offset(i as isize)).depth - depth,
-            ) < fabs(
-                (*(&raw mut stud_sizes as *mut WallsRecord1521).offset(near0 as isize)).depth
-                    - depth,
-            )) {
+            if (fabs(STUD_SIZES[i as usize].depth - depth)
+                < fabs(STUD_SIZES[near0 as usize].depth - depth))
+            {
                 near0 = i;
             }
             i += 1;
@@ -4551,6 +4439,15 @@ struct LayerEdit {
     pub initial: *mut Json,
     pub previous: [i8; 128],
 }
+impl Default for LayerEdit {
+    fn default() -> Self {
+        Self {
+            initial: null_mut(),
+            previous: [0; 128],
+        }
+    }
+}
+
 unsafe extern "C" fn layer_controls(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
     let edit: *mut LayerEdit = context as *mut LayerEdit;
     let base: *mut Json = (*edit).initial;
@@ -4580,15 +4477,11 @@ unsafe extern "C" fn layer_controls(h: *mut c_void, changes: *mut Json, context:
         'cycle1: while (i
             < ((size_of::<[WallsRecord1521; 6]>() / size_of::<WallsRecord1521>()) as i32))
         {
-            if strcmp(
-                next,
-                (*(&raw mut stud_sizes as *mut WallsRecord1521).offset(i as isize)).name,
-            ) == 0
-            {
+            if strcmp(next, STUD_SIZES[i as usize].name) == 0 {
                 setnum(
                     changes,
                     c"thickness".as_ptr().cast_mut(),
-                    (*(&raw mut stud_sizes as *mut WallsRecord1521).offset(i as isize)).depth,
+                    STUD_SIZES[i as usize].depth,
                 );
                 refresh_inspector_field(h, c"thickness".as_ptr().cast_mut());
                 let name: *mut i8 = text(
@@ -4684,7 +4577,7 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
         !old.is_null() && num(t, c"main".as_ptr().cast_mut()) == ((*d).layer as f64);
     let mut edit: LayerEdit = LayerEdit {
         initial: l,
-        ..zeroed()
+        ..Default::default()
     };
     snprintf(
         &raw mut edit.previous as *mut i8,
@@ -4698,7 +4591,7 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Layer"),
@@ -4716,7 +4609,7 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
                 0.0f64
             },
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Layer"),
@@ -4729,7 +4622,7 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
             options: c"standard=Standard|framing=Framing|cladding=Cladding|air=Air gap"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Layer"),
@@ -4751,7 +4644,7 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"2x3|2x4|2x6|2x8|2x10|2x12".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Layer"),
@@ -4761,14 +4654,14 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
             initial: 16.0f64,
             min: 1.0f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Layer"),
             path: c"insulation".as_ptr().cast_mut(),
             label: wide_ptr!("Insulated"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -4779,7 +4672,7 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
         owner: (*d).host,
         context: &raw mut edit as *mut c_void,
         on_edit: layer_controls as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     'cycle1: while inspect_settings(&raw mut ui) {
         let name: *mut i8 = text(l, c"name".as_ptr().cast_mut());
@@ -4803,12 +4696,8 @@ unsafe fn edit_type_layer(d: *mut TypeEditor, add_layer: bool) {
                 setstr(
                     l,
                     c"stud".as_ptr().cast_mut(),
-                    (*(&raw mut stud_sizes as *mut WallsRecord1521).offset(nearest_stud(num(
-                        l,
-                        c"thickness".as_ptr().cast_mut(),
-                    ))
-                        as isize))
-                    .name,
+                    STUD_SIZES[nearest_stud(num(l, c"thickness".as_ptr().cast_mut())) as usize]
+                        .name,
                 );
             }
             if num(l, c"spacing".as_ptr().cast_mut()) <= 0.0f64 {
@@ -5147,7 +5036,7 @@ unsafe fn draw_type_preview(d: *mut TypeEditor, item: *mut tagDRAWITEMSTRUCT) {
     let mut y: f64 = r.top as f64;
     let t: *mut Json = edited_type(d);
     let layers: *mut Json = get(t, c"layers".as_ptr().cast_mut());
-    let mut selected0: tagRECT = zeroed::<tagRECT>();
+    let mut selected0: tagRECT = tagRECT::default();
     {
         let mut i: i32 = 0;
         while i < count(layers) {
@@ -5230,7 +5119,7 @@ unsafe extern "C" fn preview_click(
     ref_;
     if msg == 513u32 || msg == 515u32 {
         let d: *mut TypeEditor = data as *mut TypeEditor;
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         GetClientRect(child, &raw mut r);
         let mut scale: f64 = 0.0;
         r = preview_bounds(d, r, &raw mut scale);
@@ -5253,7 +5142,7 @@ unsafe extern "C" fn preview_click(
                             }
                         }
                         {
-                            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                             _macro_lvi.stateMask = (2 | 1) as u32;
                             _macro_lvi.state = (2 | 1) as u32;
                             SendMessageW(
@@ -5454,78 +5343,76 @@ unsafe extern "C" fn types_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut TypeEditor);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 17] = unsafe {
-            [
-                DialogAnchor {
-                    id: 11,
-                    flags: GROW_Y,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 23,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 24,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 25,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 26,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 27,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 28,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 29,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 30,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 31,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 17] = [
+            DialogAnchor {
+                id: 11,
+                flags: GROW_Y,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 23,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 24,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 25,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 26,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 27,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 28,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 29,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 30,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 31,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         d = lp as *mut TypeEditor;
         SetWindowLongPtrW(
             h,
@@ -5557,7 +5444,7 @@ unsafe extern "C" fn types_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
                     GetDlgItem(h, 17),
                     323u32,
                     0u64,
-                    *(&raw mut use_labels as *mut *mut u16).offset(i as isize) as i64,
+                    USE_LABELS[i as usize] as i64,
                 ) as u32) as i32);
                 i += 1;
             }
@@ -5760,7 +5647,7 @@ unsafe fn edit_new_wall(reset: bool) {
         return;
     }
     if reset {
-        (*preset) = zeroed::<WallPreset>();
+        (*preset) = WallPreset::default();
     } else {
         let data: *mut Json = node(OBJECT);
         let slab: bool = variant == SLAB_FOOTING;
@@ -5825,7 +5712,7 @@ unsafe fn edit_new_wall(reset: bool) {
                 initial: 0.0f64,
                 min: 0.01f64,
                 max: 1200.0f64,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("New wall"),
@@ -5839,14 +5726,14 @@ unsafe fn edit_new_wall(reset: bool) {
                 initial: 0.0f64,
                 min: 1.0f64,
                 max: 12000.0f64,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("New wall"),
                 path: c"defaults".as_ptr().cast_mut(),
                 label: wide_ptr!("Use plan defaults"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("New wall"),
@@ -5875,7 +5762,7 @@ unsafe fn edit_new_wall(reset: bool) {
                 } else {
                     (&raw mut info as *mut i8)
                 },
-                ..zeroed()
+                ..Default::default()
             },
         ];
         let mut ui: Inspector = Inspector {
@@ -5895,7 +5782,7 @@ unsafe fn edit_new_wall(reset: bool) {
             } else {
                 (((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32) - 1)
             }),
-            ..zeroed()
+            ..Default::default()
         };
         let ok: bool = inspect_settings(&raw mut ui);
         if ok {
@@ -5937,11 +5824,11 @@ unsafe fn edit_new_wall(reset: bool) {
             if next != current {
                 (*preset) = WallPreset {
                     kind: next,
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
             if flag(data, c"defaults".as_ptr().cast_mut()) {
-                (*preset) = zeroed::<WallPreset>();
+                (*preset) = WallPreset::default();
             } else {
                 if fabs(width - num(data, c"width".as_ptr().cast_mut())) > 0.0001f64 {
                     (*preset).width = num(data, c"width".as_ptr().cast_mut());
@@ -6038,7 +5925,7 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
                         options: c"side=Side length|corner=Radius to corner|flat=Radius to side"
                             .as_ptr()
                             .cast_mut(),
-                        ..zeroed()
+                        ..Default::default()
                     },
                     Setting {
                         page: wide_ptr!("Room"),
@@ -6048,7 +5935,7 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
                         initial: 6.0f64,
                         min: 3.0f64,
                         max: 64.0f64,
-                        ..zeroed()
+                        ..Default::default()
                     },
                     Setting {
                         page: wide_ptr!("Room"),
@@ -6058,7 +5945,7 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
                         initial: 120.0f64,
                         min: 12.0f64,
                         max: 100000.0f64,
-                        ..zeroed()
+                        ..Default::default()
                     },
                 ];
                 let mut ui: Inspector = Inspector {
@@ -6066,7 +5953,7 @@ pub unsafe extern "C" fn wall_command(cmd: i32) -> bool {
                     target: data,
                     fields: &raw mut fields as *mut Setting,
                     count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if inspect_settings(&raw mut ui) {
                     put(app.prefs, c"polygonRoom".as_ptr().cast_mut(), copy(data));

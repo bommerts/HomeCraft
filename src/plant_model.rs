@@ -4,14 +4,14 @@ const LEAVES: i32 = 1;
 const BLOOM: i32 = 2;
 const PARTS: i32 = 3;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Branch {
     pub p: *mut V3,
     pub n: i32,
     pub cap: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Plant {
     pub part: [Branch; 3],
     pub seed: u32,
@@ -51,11 +51,11 @@ unsafe fn sample(c: *mut Plant, a: f64, b: f64) -> f64 {
     return a + (b - a) * mulberry_next(&raw mut (*c).seed);
 }
 
-unsafe fn point3(x: f64, y: f64, z: f64) -> V3 {
+fn point3(x: f64, y: f64, z: f64) -> V3 {
     return V3 { x: x, y: y, z: z };
 }
 
-unsafe fn rounded3(a: V3) -> V3 {
+fn rounded3(a: V3) -> V3 {
     return point3(
         (a.x as f32) as f64,
         (a.y as f32) as f64,
@@ -63,23 +63,23 @@ unsafe fn rounded3(a: V3) -> V3 {
     );
 }
 
-unsafe fn outward(angle: f64, radius: f64, y: f64) -> V3 {
+fn outward(angle: f64, radius: f64, y: f64) -> V3 {
     return point3(cos(angle) * radius, y, sin(angle) * radius);
 }
 
-unsafe fn vertical(y: f64) -> V3 {
+fn vertical(y: f64) -> V3 {
     return point3(0.0f64, y, 0.0f64);
 }
 
-unsafe fn offset3(a: V3, b: V3, k: f64) -> V3 {
+fn offset3(a: V3, b: V3, k: f64) -> V3 {
     return plus(a, times(b, k));
 }
 
-unsafe fn diff3(b: V3, a: V3) -> V3 {
+fn diff3(b: V3, a: V3) -> V3 {
     return offset3(b, a, -1i32 as f64);
 }
 
-unsafe fn between(a: V3, b: V3, t: f64) -> V3 {
+fn between(a: V3, b: V3, t: f64) -> V3 {
     return offset3(a, diff3(b, a), t);
 }
 
@@ -101,21 +101,18 @@ unsafe fn face(m: *mut Branch, a: V3, b: V3, d: V3) {
         ) as *mut V3);
     }
     (*(*m).p.offset({
-        let place = &raw mut (*m).n;
-        let old = *place;
-        *place += 1;
+        let old = (*m).n;
+        (*m).n += 1;
         old
     } as isize)) = a;
     (*(*m).p.offset({
-        let place = &raw mut (*m).n;
-        let old = *place;
-        *place += 1;
+        let old = (*m).n;
+        (*m).n += 1;
         old
     } as isize)) = b;
     (*(*m).p.offset({
-        let place = &raw mut (*m).n;
-        let old = *place;
-        *place += 1;
+        let old = (*m).n;
+        (*m).n += 1;
         old
     } as isize)) = d;
 }
@@ -150,7 +147,7 @@ struct Turn {
     pub axis: V3,
     pub w: f64,
 }
-unsafe fn to_direction(mut d: V3) -> Turn {
+fn to_direction(mut d: V3) -> Turn {
     d = normalized(d);
     let w: f64 = 1.0f64 + d.y;
     if w < 2.220446049250313e-16f64 {
@@ -174,7 +171,7 @@ unsafe fn to_direction(mut d: V3) -> Turn {
     };
 }
 
-unsafe fn place(a: V3, q: Turn, center: V3) -> V3 {
+fn place(a: V3, q: Turn, center: V3) -> V3 {
     let t: V3 = normal3(q.axis, a);
     return rounded3(plus(
         center,
@@ -182,22 +179,20 @@ unsafe fn place(a: V3, q: Turn, center: V3) -> V3 {
     ));
 }
 
-unsafe fn ring_point(r: f64, h: f64, k: i32, count0: i32) -> V3 {
+fn ring_point(r: f64, h: f64, k: i32, count0: i32) -> V3 {
     let a: f64 = ((k as f64) / (count0 as f64)) * (2.0f64 * 3.141592653589793f64);
     return rounded3(point3(r * sin(a), h, r * cos(a)));
 }
 
 unsafe fn stem(m: *mut Branch, mid: V3, q: Turn, len: f64, r0: f64, r1: f64, seg: i32, caps: bool) {
-    let mut top: [V3; 17] = [zeroed::<V3>(); 17];
-    let mut bottom: [V3; 17] = [zeroed::<V3>(); 17];
+    let mut top: [V3; 17] = [V3::default(); 17];
+    let mut bottom: [V3; 17] = [V3::default(); 17];
     {
         let mut i: i32 = 0;
         while i <= seg {
             {
-                (*(&raw mut top as *mut V3).offset(i as isize)) =
-                    place(ring_point(r1, len * 0.5f64, i, seg), q, mid);
-                (*(&raw mut bottom as *mut V3).offset(i as isize)) =
-                    place(ring_point(r0, (-len) * 0.5f64, i, seg), q, mid);
+                top[i as usize] = place(ring_point(r1, len * 0.5f64, i, seg), q, mid);
+                bottom[i as usize] = place(ring_point(r0, (-len) * 0.5f64, i, seg), q, mid);
             }
             i += 1;
         }
@@ -209,16 +204,16 @@ unsafe fn stem(m: *mut Branch, mid: V3, q: Turn, len: f64, r0: f64, r1: f64, seg
                 if r1 > 0.0f64 {
                     face(
                         m,
-                        *(&raw mut top as *mut V3).offset(i as isize),
-                        *(&raw mut bottom as *mut V3).offset(i as isize),
-                        *(&raw mut top as *mut V3).offset((i + 1) as isize),
+                        top[i as usize],
+                        bottom[i as usize],
+                        top[(i + 1) as usize],
                     );
                 }
                 face(
                     m,
-                    *(&raw mut bottom as *mut V3).offset(i as isize),
-                    *(&raw mut bottom as *mut V3).offset((i + 1) as isize),
-                    *(&raw mut top as *mut V3).offset((i + 1) as isize),
+                    bottom[i as usize],
+                    bottom[(i + 1) as usize],
+                    top[(i + 1) as usize],
                 );
             }
             i += 1;
@@ -230,24 +225,14 @@ unsafe fn stem(m: *mut Branch, mid: V3, q: Turn, len: f64, r0: f64, r1: f64, seg
         {
             let mut i: i32 = 0;
             while i < seg {
-                face(
-                    m,
-                    *(&raw mut top as *mut V3).offset(i as isize),
-                    *(&raw mut top as *mut V3).offset((i + 1) as isize),
-                    a,
-                );
+                face(m, top[i as usize], top[(i + 1) as usize], a);
                 i += 1;
             }
         }
         {
             let mut i: i32 = 0;
             while i < seg {
-                face(
-                    m,
-                    *(&raw mut bottom as *mut V3).offset((i + 1) as isize),
-                    *(&raw mut bottom as *mut V3).offset(i as isize),
-                    b,
-                );
+                face(m, bottom[(i + 1) as usize], bottom[i as usize], b);
                 i += 1;
             }
         }
@@ -344,46 +329,38 @@ unsafe extern "C" fn make_spheres(
             z: 1.0f64,
         },
     ];
-    static mut f: [[u8; 3]; 20] = unsafe {
-        [
-            [0u8, 11u8, 5u8],
-            [0u8, 5u8, 1u8],
-            [0u8, 1u8, 7u8],
-            [0u8, 7u8, 10u8],
-            [0u8, 10u8, 11u8],
-            [1u8, 5u8, 9u8],
-            [5u8, 11u8, 4u8],
-            [11u8, 10u8, 2u8],
-            [10u8, 7u8, 6u8],
-            [7u8, 1u8, 8u8],
-            [3u8, 9u8, 4u8],
-            [3u8, 4u8, 2u8],
-            [3u8, 2u8, 6u8],
-            [3u8, 6u8, 8u8],
-            [3u8, 8u8, 9u8],
-            [4u8, 9u8, 5u8],
-            [2u8, 4u8, 11u8],
-            [6u8, 2u8, 10u8],
-            [8u8, 6u8, 7u8],
-            [9u8, 8u8, 1u8],
-        ]
-    };
+    static mut f: [[u8; 3]; 20] = [
+        [0u8, 11u8, 5u8],
+        [0u8, 5u8, 1u8],
+        [0u8, 1u8, 7u8],
+        [0u8, 7u8, 10u8],
+        [0u8, 10u8, 11u8],
+        [1u8, 5u8, 9u8],
+        [5u8, 11u8, 4u8],
+        [11u8, 10u8, 2u8],
+        [10u8, 7u8, 6u8],
+        [7u8, 1u8, 8u8],
+        [3u8, 9u8, 4u8],
+        [3u8, 4u8, 2u8],
+        [3u8, 2u8, 6u8],
+        [3u8, 6u8, 8u8],
+        [3u8, 8u8, 9u8],
+        [4u8, 9u8, 5u8],
+        [2u8, 4u8, 11u8],
+        [6u8, 2u8, 10u8],
+        [8u8, 6u8, 7u8],
+        [9u8, 8u8, 1u8],
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[u8; 3]; 20]>() / size_of::<[u8; 3]>()) as i32)) {
             {
-                let a: V3 = *(&raw mut p as *mut V3).offset(
-                    *((&raw mut f as *mut [u8; 3]).offset(i as isize) as *mut u8).offset(0isize)
-                        as isize,
-                );
-                let b: V3 = *(&raw mut p as *mut V3).offset(
-                    *((&raw mut f as *mut [u8; 3]).offset(i as isize) as *mut u8).offset(1isize)
-                        as isize,
-                );
-                let d: V3 = *(&raw mut p as *mut V3).offset(
-                    *((&raw mut f as *mut [u8; 3]).offset(i as isize) as *mut u8).offset(2isize)
-                        as isize,
-                );
+                let a: V3 = p[*((&raw mut f as *mut [u8; 3]).offset(i as isize) as *mut u8)
+                    .offset(0isize) as usize];
+                let b: V3 = p[*((&raw mut f as *mut [u8; 3]).offset(i as isize) as *mut u8)
+                    .offset(1isize) as usize];
+                let d: V3 = p[*((&raw mut f as *mut [u8; 3]).offset(i as isize) as *mut u8)
+                    .offset(2isize) as usize];
                 let ab: V3 = plus(a, b);
                 let ad: V3 = plus(a, d);
                 let bd: V3 = plus(b, d);
@@ -392,16 +369,14 @@ unsafe extern "C" fn make_spheres(
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[V3; 3]>() / size_of::<V3>()) as i32)) {
-                        (*(&raw mut ico20 as *mut V3).offset((3 * i + j) as isize)) =
-                            rounded3(normalized(*(&raw mut q as *mut V3).offset(j as isize)));
+                        ico20[(3 * i + j) as usize] = rounded3(normalized(q[j as usize]));
                         j += 1;
                     }
                 }
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[V3; 12]>() / size_of::<V3>()) as i32)) {
-                        (*(&raw mut ico80 as *mut V3).offset((12 * i + j) as isize)) =
-                            rounded3(normalized(*(&raw mut r as *mut V3).offset(j as isize)));
+                        ico80[(12 * i + j) as usize] = rounded3(normalized(r[j as usize]));
                         j += 1;
                     }
                 }
@@ -414,24 +389,19 @@ unsafe extern "C" fn make_spheres(
 
 unsafe fn spindle(m: *mut Branch, center: V3, dir: V3, len: f64, r: f64) {
     let q: Turn = to_direction(dir);
-    let mut p: [V3; 3] = [zeroed::<V3>(); 3];
+    let mut p: [V3; 3] = [V3::default(); 3];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[V3; 60]>() / size_of::<V3>()) as i32)) {
             {
-                let u: V3 = *(&raw mut ico20 as *mut V3).offset(i as isize);
-                (*(&raw mut p as *mut V3).offset((i % 3) as isize)) = place(
+                let u: V3 = ico20[i as usize];
+                p[(i % 3) as usize] = place(
                     rounded3(point3(u.x * r, u.y * len * 0.5f64, u.z * r)),
                     q,
                     center,
                 );
                 if (i % 3) == 2 {
-                    face(
-                        m,
-                        *(&raw mut p as *mut V3).offset(0isize),
-                        *(&raw mut p as *mut V3).offset(1isize),
-                        *(&raw mut p as *mut V3).offset(2isize),
-                    );
+                    face(m, p[0], p[1], p[2]);
                 }
             }
             i += 1;
@@ -455,18 +425,18 @@ unsafe fn blob(
     {
         let mut i: i32 = 0;
         while i < 4 {
-            (*(&raw mut p as *mut f64).offset(i as isize)) = sample(c, 0.0f64, 6.28f64);
+            p[i as usize] = sample(c, 0.0f64, 6.28f64);
             i += 1;
         }
     }
     {
         let mut i: i32 = 0;
         while i < 3 {
-            (*(&raw mut f as *mut f64).offset(i as isize)) = sample(c, 2.2f64, 3.4f64);
+            f[i as usize] = sample(c, 2.2f64, 3.4f64);
             i += 1;
         }
     }
-    let mut tri: [V3; 3] = [zeroed::<V3>(); 3];
+    let mut tri: [V3; 3] = [V3::default(); 3];
     let n: i32 = (if (fine as i32) != 0 {
         ((size_of::<[V3; 240]>() / size_of::<V3>()) as i32)
     } else {
@@ -477,24 +447,17 @@ unsafe fn blob(
         while i < n {
             {
                 let u: V3 = if (fine as i32) != 0 {
-                    (*(&raw mut ico80 as *mut V3).offset(i as isize))
+                    ico80[i as usize]
                 } else {
-                    (*(&raw mut ico20 as *mut V3).offset(i as isize))
+                    ico20[i as usize]
                 };
                 let x: f64 = u.x;
                 let y: f64 = u.y;
                 let z: f64 = u.z;
-                let noise: f64 = sin((*(&raw mut f as *mut f64).offset(0isize)) * x
-                    + (*(&raw mut p as *mut f64).offset(0isize)))
-                    * sin((*(&raw mut f as *mut f64).offset(1isize)) * y
-                        + (*(&raw mut p as *mut f64).offset(1isize)))
-                    * sin((*(&raw mut f as *mut f64).offset(2isize)) * z
-                        + (*(&raw mut p as *mut f64).offset(2isize)))
-                    + 0.45f64
-                        * sin(5.1f64 * x + 4.3f64 * z + (*(&raw mut p as *mut f64).offset(3isize)))
-                        * cos(4.7f64 * y - (*(&raw mut p as *mut f64).offset(0isize)));
+                let noise: f64 = sin(f[0] * x + p[0]) * sin(f[1] * y + p[1]) * sin(f[2] * z + p[2])
+                    + 0.45f64 * sin(5.1f64 * x + 4.3f64 * z + p[3]) * cos(4.7f64 * y - p[0]);
                 let k: f64 = 1.0f64 + rough * noise;
-                (*(&raw mut tri as *mut V3).offset((i % 3) as isize)) = rounded3(point3(
+                tri[(i % 3) as usize] = rounded3(point3(
                     center.x + x * rx * k,
                     fmax(floor_y, center.y + y * ry * k),
                     center.z + z * rz * k,
@@ -502,9 +465,9 @@ unsafe fn blob(
                 if (i % 3) == 2 {
                     face(
                         (&raw mut (*c).part as *mut Branch).offset(part as isize),
-                        *(&raw mut tri as *mut V3).offset(0isize),
-                        *(&raw mut tri as *mut V3).offset(1isize),
-                        *(&raw mut tri as *mut V3).offset(2isize),
+                        tri[0],
+                        tri[1],
+                        tri[2],
                     );
                 }
             }
@@ -689,7 +652,7 @@ unsafe fn broadleaf(c: *mut Plant, form: *mut i8) {
         let mut i: i32 = 0;
         while i < n {
             {
-                let mut u: V3 = zeroed::<V3>();
+                let mut u: V3 = V3::default();
                 if i < 3 {
                     let dx: f64 = sample(c, -0.3f64, 0.3f64);
                     u = normalized(point3(dx, 1.0f64, sample(c, -0.3f64, 0.3f64)));
@@ -842,7 +805,7 @@ unsafe fn conifer(c: *mut Plant) {
                 let rot: f64 = sample(c, 0.0f64, 6.28f64);
                 let cs: f64 = cos(rot);
                 let sn: f64 = sin(rot);
-                let mut p: [[V3; 17]; 3] = [[zeroed::<V3>(); 17]; 3];
+                let mut p: [[V3; 17]; 3] = [[V3::default(); 17]; 3];
                 {
                     let mut j: i32 = 0;
                     while j <= 2 {
@@ -1007,7 +970,7 @@ unsafe fn pine(c: *mut Plant) {
 unsafe fn columnar(c: *mut Plant) {
     let h: f64 = (*c).height;
     let ph: f64 = sample(c, 0.0f64, 6.28f64);
-    let mut p: [[V3; 13]; 15] = [[zeroed::<V3>(); 13]; 15];
+    let mut p: [[V3; 13]; 15] = [[V3::default(); 13]; 15];
     {
         let mut i: i32 = 0;
         while i <= 14 {
@@ -1087,7 +1050,7 @@ unsafe fn half_leaves(m: *mut Branch, a: V3, b: V3, side: V3, w0: f64, w1: f64, 
     }
 }
 
-unsafe fn frond_point(base: V3, out: V3, el: f64, len: f64, droop: f64, t: f64) -> V3 {
+fn frond_point(base: V3, out: V3, el: f64, len: f64, droop: f64, t: f64) -> V3 {
     return plus(
         offset3(base, out, len * t * cos(el)),
         vertical(len * (t * sin(el) - droop * t * t)),
@@ -1424,12 +1387,12 @@ unsafe fn upright(c: *mut Plant) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Blade {
     pub tip: V3,
     pub dir: V3,
 }
-unsafe fn blade_point(base: V3, out: V3, len: f64, tilt: f64, arch: f64, t: f64) -> V3 {
+fn blade_point(base: V3, out: V3, len: f64, tilt: f64, arch: f64, t: f64) -> V3 {
     let reach: f64 = len * sin(tilt) * t * (1.0f64 + arch * t);
     return plus(
         offset3(base, out, reach),
@@ -1540,7 +1503,7 @@ unsafe fn grass(c: *mut Plant) {
         if !(*c).flowering {
             return;
         }
-        let mut stems: [Blade; 20] = [zeroed::<Blade>(); 20];
+        let mut stems: [Blade; 20] = [Blade::default(); 20];
         blades(
             c,
             BLOOM,
@@ -1558,14 +1521,10 @@ unsafe fn grass(c: *mut Plant) {
             let mut i: i32 = 0;
             while (i < ((size_of::<[Blade; 20]>() / size_of::<Blade>()) as i32)) {
                 {
-                    let d: V3 = (*(&raw mut stems as *mut Blade).offset(i as isize)).dir;
+                    let d: V3 = stems[i as usize].dir;
                     spindle(
                         (&raw mut (*c).part as *mut Branch).offset(BLOOM as isize),
-                        offset3(
-                            (*(&raw mut stems as *mut Blade).offset(i as isize)).tip,
-                            d,
-                            (-s) * 0.05f64,
-                        ),
+                        offset3(stems[i as usize].tip, d, (-s) * 0.05f64),
                         d,
                         s * 0.14f64,
                         s * 0.028f64,
@@ -1645,8 +1604,8 @@ unsafe fn hosta(c: *mut Plant) {
                     });
                 let rise: f64 = h * (if i < 6 { 0.62f64 } else { 0.42f64 });
                 let width: f64 = len * 0.42f64;
-                let mut prev: V3 = zeroed::<V3>();
-                let mut bottom: V3 = zeroed::<V3>();
+                let mut prev: V3 = V3::default();
+                let mut bottom: V3 = V3::default();
                 let mut w: f64 = 0.0f64;
                 {
                     let mut k: i32 = 0;
@@ -1860,7 +1819,7 @@ unsafe fn spikes(c: *mut Plant, strappy: bool) {
 }
 
 unsafe fn flower_center(m: *mut Branch, top: V3, r: f64) {
-    let mut p: [[V3; 9]; 6] = [[zeroed::<V3>(); 9]; 6];
+    let mut p: [[V3; 9]; 6] = [[V3::default(); 9]; 6];
     {
         let mut j: i32 = 0;
         while j <= 5 {
@@ -2034,19 +1993,9 @@ unsafe fn groundcover(c: *mut Plant) {
     }
 }
 
-unsafe fn woody(sp: *mut Json) -> bool {
-    return (is(
-        sp,
-        c"type".as_ptr().cast_mut(),
-        c"deciduous-tree".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            sp,
-            c"type".as_ptr().cast_mut(),
-            c"shrub".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
+fn woody(sp: PlanRef<'_>) -> bool {
+    return (sp.is(c"type", c"deciduous-tree") as i32) != 0
+        || (sp.is(c"type", c"shrub") as i32) != 0;
 }
 
 unsafe fn grow(
@@ -2105,7 +2054,7 @@ unsafe fn grow(
         broadleaf(c, form);
     }
     if !bloom || (bare as i32) != 0 {
-        (*(&raw mut (*c).part as *mut Branch).offset(BLOOM as isize)).n = 0;
+        (*c).part[BLOOM as usize].n = 0;
     }
     let tree: bool = (is(
         sp,
@@ -2129,9 +2078,7 @@ unsafe fn grow(
         let mut j: i32 = 0;
         'cycle1: while j < PARTS {
             {
-                if (*(&raw mut (*c).part as *mut Branch).offset(LEAVES as isize)).n != 0
-                    && j != LEAVES
-                {
+                if (*c).part[LEAVES as usize].n != 0 && j != LEAVES {
                     {
                         j += 1;
                         continue 'cycle1;
@@ -2139,11 +2086,9 @@ unsafe fn grow(
                 }
                 {
                     let mut i: i32 = 0;
-                    while (i < (*(&raw mut (*c).part as *mut Branch).offset(j as isize)).n) {
+                    while (i < (*c).part[j as usize].n) {
                         {
-                            let q: V3 = *(*(&raw mut (*c).part as *mut Branch).offset(j as isize))
-                                .p
-                                .offset(i as isize);
+                            let q: V3 = *(*c).part[j as usize].p.offset(i as isize);
                             x0 = fmin(x0, q.x);
                             x1 = fmax(x1, q.x);
                             z0 = fmin(z0, q.z);
@@ -2172,11 +2117,9 @@ unsafe fn grow(
         while j < PARTS {
             {
                 let mut i: i32 = 0;
-                while (i < (*(&raw mut (*c).part as *mut Branch).offset(j as isize)).n) {
+                while (i < (*c).part[j as usize].n) {
                     {
-                        let q: *mut V3 = (*(&raw mut (*c).part as *mut Branch).offset(j as isize))
-                            .p
-                            .offset(i as isize);
+                        let q: *mut V3 = (*c).part[j as usize].p.offset(i as isize);
                         let k: f64 = if base > 0.0f64 {
                             clamp((*q).y / base, 0.0f64, 1.0f64)
                         } else {
@@ -2202,11 +2145,9 @@ unsafe fn grow(
         while j < PARTS {
             {
                 let mut i: i32 = 0;
-                while (i < (*(&raw mut (*c).part as *mut Branch).offset(j as isize)).n) {
+                while (i < (*c).part[j as usize].n) {
                     {
-                        let q: *mut V3 = (*(&raw mut (*c).part as *mut Branch).offset(j as isize))
-                            .p
-                            .offset(i as isize);
+                        let q: *mut V3 = (*c).part[j as usize].p.offset(i as isize);
                         (*q) = rounded3(point3((*q).x * sx, (*q).y * sy, (*q).z * sz));
                     }
                     i += 1;
@@ -2277,8 +2218,23 @@ struct PlantKey {
     pub bare: bool,
     pub bloom: bool,
 }
+impl Default for PlantKey {
+    fn default() -> Self {
+        Self {
+            name: [0; 64],
+            seed: 0,
+            width: 0.0,
+            depth: 0.0,
+            height: 0.0,
+            image: false,
+            bare: false,
+            bloom: false,
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PlantMesh {
     pub key: PlantKey,
     pub refs: i32,
@@ -2378,10 +2334,10 @@ unsafe fn picture(m: *mut PlantMesh, c: *mut Plant) {
         let mut j: i32 = 0;
         while j < PARTS {
             {
-                let p: *mut V3 = (*(&raw mut (*c).part as *mut Branch).offset(j as isize)).p;
+                let p: *mut V3 = (*c).part[j as usize].p;
                 {
                     let mut i: i32 = 0;
-                    while (i < (*(&raw mut (*c).part as *mut Branch).offset(j as isize)).n) {
+                    while (i < (*c).part[j as usize].n) {
                         draw_patch(
                             grid,
                             rows,
@@ -2442,9 +2398,8 @@ unsafe fn picture(m: *mut PlantMesh, c: *mut Plant) {
                         ) as *mut Patch);
                     }
                     (*(*m).patch.offset({
-                        let place = &raw mut (*m).patches;
-                        let old = *place;
-                        *place += 1;
+                        let old = (*m).patches;
+                        (*m).patches += 1;
                         old
                     } as isize)) = Patch {
                         left: x as u16,
@@ -2482,9 +2437,9 @@ unsafe fn build_mesh(key: PlantKey, sp: *mut Json) -> *mut PlantMesh {
         key: key,
         refs: 1,
         bytes: size_of::<PlantMesh>(),
-        ..zeroed()
+        ..Default::default()
     };
-    let mut c: Plant = zeroed::<Plant>();
+    let mut c: Plant = Plant::default();
     grow(
         &raw mut c, sp, key.width, key.depth, key.height, key.seed, key.bare, key.bloom,
     );
@@ -2496,9 +2451,8 @@ unsafe fn build_mesh(key: PlantKey, sp: *mut Json) -> *mut PlantMesh {
             let mut i: i32 = 0;
             while i < PARTS {
                 {
-                    (*(&raw mut (*m).n as *mut i32).offset(i as isize)) =
-                        (*(&raw mut c.part as *mut Branch).offset(i as isize)).n;
-                    n += *(&raw mut (*m).n as *mut i32).offset(i as isize);
+                    (*m).n[i as usize] = c.part[i as usize].n;
+                    n += (*m).n[i as usize];
                 }
                 i += 1;
             }
@@ -2512,15 +2466,12 @@ unsafe fn build_mesh(key: PlantKey, sp: *mut Json) -> *mut PlantMesh {
             while j < PARTS {
                 {
                     let mut i: i32 = 0;
-                    while (i < (*(&raw mut c.part as *mut Branch).offset(j as isize)).n) {
+                    while (i < c.part[j as usize].n) {
                         {
-                            let p: V3 = *(*(&raw mut c.part as *mut Branch).offset(j as isize))
-                                .p
-                                .offset(i as isize);
+                            let p: V3 = *c.part[j as usize].p.offset(i as isize);
                             (*(*m).points.offset({
-                                let place = &raw mut k;
-                                let old = *place;
-                                *place += 1;
+                                let old = k;
+                                k += 1;
                                 old
                             } as isize)) = Vertex {
                                 x: p.x as f32,
@@ -2538,7 +2489,7 @@ unsafe fn build_mesh(key: PlantKey, sp: *mut Json) -> *mut PlantMesh {
     {
         let mut j: i32 = 0;
         while j < PARTS {
-            free((*(&raw mut c.part as *mut Branch).offset(j as isize)).p as *mut c_void);
+            free(c.part[j as usize].p as *mut c_void);
             j += 1;
         }
     }
@@ -2558,18 +2509,19 @@ unsafe fn key_equal(a: *mut PlantKey, b: *mut PlantKey) -> bool {
 
 const MESH_LIMIT: i32 = 25165824;
 static mut mesh_lock: _RTL_SRWLOCK = unsafe { zeroed::<_RTL_SRWLOCK>() };
-static mut saved: [*mut PlantMesh; 256] = unsafe { [null_mut::<PlantMesh>(); 256] };
-static mut used_meshes: i32 = unsafe { 0 };
-static mut mesh_bytes: usize = unsafe { 0 };
+static mut saved: [*mut PlantMesh; 256] = [null_mut::<PlantMesh>(); 256];
+static mut used_meshes: i32 = 0;
+static mut mesh_bytes: usize = 0;
 #[no_mangle]
 pub unsafe extern "C" fn clear_plant_models() {
     AcquireSRWLockExclusive(&raw mut mesh_lock);
     while used_meshes != 0 {
-        release_mesh(*(&raw mut saved as *mut *mut PlantMesh).offset({
-            let place = &raw mut used_meshes;
-            *place -= 1;
-            *place
-        } as isize));
+        release_mesh(
+            saved[{
+                used_meshes -= 1;
+                used_meshes
+            } as usize],
+        );
     }
     mesh_bytes = 0usize;
     ReleaseSRWLockExclusive(&raw mut mesh_lock);
@@ -2587,8 +2539,7 @@ unsafe fn plant_mesh(mut key: PlantKey, sp: *mut Json) -> *mut PlantMesh {
             let mut i: i32 = used_meshes - 1;
             while i >= 0 {
                 {
-                    let hit: *mut PlantMesh =
-                        *(&raw mut saved as *mut *mut PlantMesh).offset(i as isize);
+                    let hit: *mut PlantMesh = saved[i as usize];
                     if key_equal(&raw mut key, &raw mut (*hit).key) {
                         memmove(
                             (&raw mut saved as *mut *mut PlantMesh).offset(i as isize)
@@ -2598,8 +2549,7 @@ unsafe fn plant_mesh(mut key: PlantKey, sp: *mut Json) -> *mut PlantMesh {
                                 .offset(1isize) as *mut c_void,
                             (((used_meshes - i - 1) as usize) * size_of::<*mut PlantMesh>()),
                         );
-                        (*(&raw mut saved as *mut *mut PlantMesh)
-                            .offset((used_meshes - 1) as isize)) = hit;
+                        saved[(used_meshes - 1) as usize] = hit;
                         _InterlockedIncrement(&raw mut (*hit).refs);
                         ReleaseSRWLockExclusive(&raw mut mesh_lock);
                         release_mesh(m);
@@ -2623,25 +2573,23 @@ unsafe fn plant_mesh(mut key: PlantKey, sp: *mut Json) -> *mut PlantMesh {
             == ((size_of::<[*mut PlantMesh; 256]>() / size_of::<*mut PlantMesh>()) as i32)
             || mesh_bytes + (*m).bytes > (MESH_LIMIT as usize)))
     {
-        mesh_bytes -= (*(*(&raw mut saved as *mut *mut PlantMesh).offset(0isize))).bytes;
-        release_mesh(*(&raw mut saved as *mut *mut PlantMesh).offset(0isize));
+        mesh_bytes -= (*saved[0]).bytes;
+        release_mesh(saved[0]);
         memmove(
             (&raw mut saved as *mut *mut PlantMesh) as *mut c_void,
             (&raw mut saved as *mut *mut PlantMesh).offset(1isize) as *mut c_void,
             (({
-                let place = &raw mut used_meshes;
-                *place -= 1;
-                *place
+                used_meshes -= 1;
+                used_meshes
             } as usize)
                 * size_of::<*mut PlantMesh>()),
         );
     }
-    (*(&raw mut saved as *mut *mut PlantMesh).offset({
-        let place = &raw mut used_meshes;
-        let old = *place;
-        *place += 1;
+    saved[{
+        let old = used_meshes;
+        used_meshes += 1;
         old
-    } as isize)) = m;
+    } as usize] = m;
     mesh_bytes += (*m).bytes;
     _InterlockedIncrement(&raw mut (*m).refs);
     ReleaseSRWLockExclusive(&raw mut mesh_lock);
@@ -2689,7 +2637,7 @@ unsafe fn show_picture(
         while (i < ((size_of::<[u32; 18]>() / size_of::<u32>()) as i32)) {
             {
                 let shade: u32 = (145 + 22 * (i % SHADES)) as u32;
-                (*(&raw mut tint as *mut u32).offset(i as isize)) =
+                tint[i as usize] =
                     rgb_times(*colors.offset((i / SHADES) as isize), shade * 65793u32);
             }
             i += 1;
@@ -2716,7 +2664,7 @@ unsafe fn show_picture(
                     point3(b.x, lo, b.y),
                     point3(b.x, hi, b.y),
                     point3(a.x, hi, a.y),
-                    *(&raw mut tint as *mut u32).offset(p.ink as isize),
+                    tint[p.ink as usize],
                 );
             }
             i += 1;
@@ -2740,7 +2688,9 @@ pub unsafe extern "C" fn plant_model(s: *mut Scene, o: *mut Json, def: *mut Json
         c"winter".as_ptr().cast_mut(),
     );
     let deciduous: bool = !flag(sp, c"evergreen".as_ptr().cast_mut());
-    let bare: bool = (winter as i32) != 0 && (deciduous as i32) != 0 && (woody(sp) as i32) != 0;
+    let bare: bool = (winter as i32) != 0
+        && (deciduous as i32) != 0
+        && (woody(PlanRef::from_raw(sp)) as i32) != 0;
     let fall: bool = (deciduous as i32) != 0
         && !bare
         && ((winter as i32) != 0
@@ -2762,7 +2712,7 @@ pub unsafe extern "C" fn plant_model(s: *mut Scene, o: *mut Json, def: *mut Json
         ),
         bare: bare,
         bloom: plant_blooms((*s).plan, sp),
-        ..zeroed()
+        ..Default::default()
     };
     if key.image {
         key.seed = 40503u32 + (key.seed % 3u32) * 7919u32;
@@ -2793,13 +2743,10 @@ pub unsafe extern "C" fn plant_model(s: *mut Scene, o: *mut Json, def: *mut Json
         {
             let mut i: i32 = 0;
             while i < PARTS {
-                (*(&raw mut colors as *mut u32).offset(i as isize)) = plan_color(
+                colors[i as usize] = plan_color(
                     (*s).lib,
                     (*s).plan,
-                    text(
-                        get(def, c"slots".as_ptr().cast_mut()),
-                        *(&raw mut slots as *mut *mut i8).offset(i as isize),
-                    ),
+                    text(get(def, c"slots".as_ptr().cast_mut()), slots[i as usize]),
                     13153436u32,
                 );
                 i += 1;
@@ -2818,7 +2765,7 @@ pub unsafe extern "C" fn plant_model(s: *mut Scene, o: *mut Json, def: *mut Json
             let mut j: i32 = 0;
             'cycle2: while j < PARTS {
                 {
-                    if (*(&raw mut (*m).n as *mut i32).offset(j as isize)) == 0 {
+                    if (*m).n[j as usize] == 0 {
                         {
                             j += 1;
                             continue 'cycle2;
@@ -2827,18 +2774,15 @@ pub unsafe extern "C" fn plant_model(s: *mut Scene, o: *mut Json, def: *mut Json
                     let rgb: u32 = surface_finish(
                         s,
                         o,
-                        *(&raw mut slots as *mut *mut i8).offset(j as isize),
-                        text(
-                            get(def, c"slots".as_ptr().cast_mut()),
-                            *(&raw mut slots as *mut *mut i8).offset(j as isize),
-                        ),
+                        slots[j as usize],
+                        text(get(def, c"slots".as_ptr().cast_mut()), slots[j as usize]),
                         13153436u32,
                     );
                     {
                         let mut i: i32 = 0;
-                        while (i < (*(&raw mut (*m).n as *mut i32).offset(j as isize))) {
+                        while (i < (*m).n[j as usize]) {
                             {
-                                let mut tri: [V3; 3] = [zeroed::<V3>(); 3];
+                                let mut tri: [V3; 3] = [V3::default(); 3];
                                 {
                                     let mut k: i32 = 0;
                                     while k < 3 {
@@ -2850,26 +2794,16 @@ pub unsafe extern "C" fn plant_model(s: *mut Scene, o: *mut Json, def: *mut Json
                                                     mul(side, (*p.offset(k as isize)).z as f64),
                                                 ),
                                             );
-                                            (*(&raw mut tri as *mut V3).offset(k as isize)) =
-                                                point3(
-                                                    t.x,
-                                                    base + ((*p.offset(k as isize)).y as f64),
-                                                    t.y,
-                                                );
+                                            tri[k as usize] = point3(
+                                                t.x,
+                                                base + ((*p.offset(k as isize)).y as f64),
+                                                t.y,
+                                            );
                                         }
                                         k += 1;
                                     }
                                 }
-                                transmute::<
-                                    *mut c_void,
-                                    unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32),
-                                >((*s).triangle)(
-                                    (*s).user,
-                                    *(&raw mut tri as *mut V3).offset(0isize),
-                                    *(&raw mut tri as *mut V3).offset(1isize),
-                                    *(&raw mut tri as *mut V3).offset(2isize),
-                                    rgb,
-                                );
+                                (*s).triangle.emit((*s).user, tri[0], tri[1], tri[2], rgb);
                             }
                             {
                                 i += 3;

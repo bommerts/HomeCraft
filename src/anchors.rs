@@ -86,13 +86,13 @@ unsafe fn end_point(walls: *mut Json, w: *mut Json, end: i32, side: i32) -> V {
             },
         );
     }
-    let mut c: [V; 4] = [zeroed::<V>(); 4];
+    let mut c: [V; 4] = [V::default(); 4];
     outline(walls, w, &raw mut c as *mut V);
-    return *(&raw mut c as *mut V).offset((if side > 0 { end } else { (3 - end) }) as isize);
+    return c[(if side > 0 { end } else { (3 - end) }) as usize];
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct WallEnd {
     pub w: *mut Json,
     pub end: i32,
@@ -102,7 +102,7 @@ struct WallEnd {
 /* Find a terminating branch that actually crosses the measured face of a through wall. */
 
 unsafe fn tee_bound(walls: *mut Json, w: *mut Json, end: i32, side: i32, position: f64) -> WallEnd {
-    let mut out: WallEnd = zeroed::<WallEnd>();
+    let mut out: WallEnd = WallEnd::default();
     let origin: V = pt(w, c"a".as_ptr().cast_mut());
     let u: V = unit(vec(w));
     let span: f64 = length(vec(w));
@@ -338,30 +338,30 @@ unsafe fn run_end(walls: *mut Json, mut w: *mut Json, mut end: i32, mut side: i3
     };
 }
 
-unsafe fn face_point(w: *mut Json, s: f64, side: i32) -> V {
+fn face_point(w: PlanRef<'_>, s: f64, side: i32) -> V {
     return add(
-        along(w, s),
+        w.along(s),
         mul(
-            perp(unit(vec(w))),
-            (side as f64) * num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
+            perp(unit(w.direction())),
+            (side as f64) * w.num(c"thickness") * 0.5f64,
         ),
     );
 }
 
-unsafe fn object_point(o: *mut Json, lx: f64, ly: f64) -> V {
+fn object_point(o: PlanRef<'_>, lx: f64, ly: f64) -> V {
     return add(
-        xy(o),
+        o.xy(),
         rotate(
             v(
-                (if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
+                (if (o.flag(c"mirrored") as i32) != 0 {
                     (-lx)
                 } else {
                     lx
-                }) * num(o, c"width".as_ptr().cast_mut())
+                }) * o.num(c"width")
                     * 0.5f64,
-                ly * num(o, c"depth".as_ptr().cast_mut()) * 0.5f64,
+                ly * o.num(c"depth") * 0.5f64,
             ),
-            num(o, c"rotation".as_ptr().cast_mut()),
+            o.num(c"rotation"),
         ),
     );
 }
@@ -403,7 +403,7 @@ pub unsafe extern "C" fn dim_resolve(
             } else {
                 num(a, c"s".as_ptr().cast_mut())
             };
-            (*result) = face_point(w, along0, side);
+            (*result) = face_point(PlanRef::from_raw(w), along0, side);
         }
     } else if is(a, c"k".as_ptr().cast_mut(), c"open".as_ptr().cast_mut()) {
         let o: *mut Json = find_id(
@@ -425,7 +425,7 @@ pub unsafe extern "C" fn dim_resolve(
                 })
             }) as f64;
         (*result) = face_point(
-            w,
+            PlanRef::from_raw(w),
             num(o, c"offset".as_ptr().cast_mut())
                 + mark
                     * (num(o, c"width".as_ptr().cast_mut()) * 0.5f64
@@ -441,7 +441,7 @@ pub unsafe extern "C" fn dim_resolve(
             return false;
         }
         (*result) = object_point(
-            o,
+            PlanRef::from_raw(o),
             num(a, c"lx".as_ptr().cast_mut()),
             num(a, c"ly".as_ptr().cast_mut()),
         );
@@ -728,11 +728,7 @@ unsafe fn note_layers(p: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            setbool(
-                values,
-                *(&raw mut names as *mut *mut i8).offset(i as isize),
-                i < 5,
-            );
+            setbool(values, names[i as usize], i < 5);
             i += 1;
         }
     }
@@ -797,7 +793,7 @@ pub unsafe extern "C" fn normalize_dimensions(p: *mut Json, migration: bool) {
                             }
                             had = true;
                             let mut prev: V = dim_point(d, j);
-                            let mut q: V = zeroed::<V>();
+                            let mut q: V = V::default();
                             if dim_resolve(p, level, a, &raw mut prev, &raw mut q) {
                                 live = true;
                                 if dist(q, prev) > 1e-08f64 {
@@ -984,15 +980,14 @@ pub unsafe extern "C" fn dim_hit(list: *mut DimHits, q: V, owned: *mut Json, cen
         ) as *mut DimHit);
     }
     (*(*list).hits.offset({
-        let place = &raw mut (*list).n;
-        let old = *place;
-        *place += 1;
+        let old = (*list).n;
+        (*list).n += 1;
         old
     } as isize)) = DimHit {
         p: q,
         anchor: owned,
         center: center,
-        ..zeroed()
+        ..Default::default()
     };
 }
 
@@ -1006,7 +1001,7 @@ pub unsafe extern "C" fn free_dim_hits(list: *mut DimHits) {
         }
     }
     free((*list).hits as *mut c_void);
-    (*list) = zeroed::<DimHits>();
+    (*list) = DimHits::default();
 }
 
 unsafe extern "C" fn hit_position(a: *mut c_void, b: *mut c_void) -> i32 {
@@ -1072,9 +1067,8 @@ unsafe fn sort_hits(list: *mut DimHits, start: V, axis: V, nearest: bool) {
                     }
                 } else {
                     (*(*list).hits.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = x;
                 }
@@ -1211,7 +1205,7 @@ pub unsafe extern "C" fn dim_end_to_end(
         };
     }
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut hits: [DimHit; 2] = [zeroed::<DimHit>(); 2];
+    let mut hits: [DimHit; 2] = [DimHit::default(); 2];
     {
         let mut j: i32 = 0;
         while j < 2 {
@@ -1220,30 +1214,23 @@ pub unsafe extern "C" fn dim_end_to_end(
                 if e.w.is_null() {
                     e = run_end(walls, w, j, side);
                 }
-                (*(&raw mut hits as *mut DimHit).offset(j as isize)) = DimHit {
+                hits[j as usize] = DimHit {
                     p: e.q,
                     anchor: dim_wall_end(e.w, e.end, e.side),
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
             j += 1;
         }
     }
     let mut d: *mut Json = null_mut::<Json>();
-    if dist(
-        (*(&raw mut hits as *mut DimHit).offset(0isize)).p,
-        (*(&raw mut hits as *mut DimHit).offset(1isize)).p,
-    ) >= 1.0f64
-    {
+    if dist(hits[0].p, hits[1].p) >= 1.0f64 {
         d = dim_from_hits(
             text(w, c"levelId".as_ptr().cast_mut()),
             &raw mut hits as *mut DimHit,
             2,
             u,
-            add(
-                (*(&raw mut hits as *mut DimHit).offset(0isize)).p,
-                mul(perp(u), (side * 30) as f64),
-            ),
+            add(hits[0].p, mul(perp(u), (side * 30) as f64)),
             c"end".as_ptr().cast_mut(),
             false,
             true,
@@ -1260,8 +1247,8 @@ pub unsafe extern "C" fn dim_end_to_end(
             floor(((side * 30) as f64) * dot(unit(vec(d)), u) + 0.5f64),
         );
     }
-    drop((*(&raw mut hits as *mut DimHit).offset(0isize)).anchor);
-    drop((*(&raw mut hits as *mut DimHit).offset(1isize)).anchor);
+    drop(hits[0].anchor);
+    drop(hits[1].anchor);
     return d;
 }
 
@@ -1368,7 +1355,7 @@ pub unsafe extern "C" fn dim_snap(
                             while k <= 1 {
                                 {
                                     let x: V = face_point(
-                                        w,
+                                        PlanRef::from_raw(w),
                                         num(o, c"offset".as_ptr().cast_mut())
                                             + (k as f64)
                                                 * num(o, c"width".as_ptr().cast_mut())
@@ -1406,7 +1393,12 @@ pub unsafe extern "C" fn dim_snap(
                         {
                             let mut y: i32 = -1i32;
                             while y <= 1 {
-                                if closer(at0, object_point(o, x as f64, y as f64), &raw mut r, q) {
+                                if closer(
+                                    at0,
+                                    object_point(PlanRef::from_raw(o), x as f64, y as f64),
+                                    &raw mut r,
+                                    q,
+                                ) {
                                     best = swap_handle(best, dim_object(o, x as f64, y as f64));
                                 }
                                 y += 1;
@@ -1443,7 +1435,7 @@ pub unsafe extern "C" fn dim_snap(
                 if (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0
                     && count(pts) == 3
                 {
-                    let mut c: V = zeroed::<V>();
+                    let mut c: V = V::default();
                     let mut sweep: f64 = 0.0;
                     if (arc_geometry(
                         xy(at(pts, 0)),
@@ -1515,7 +1507,7 @@ pub unsafe extern "C" fn dim_snap(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct MeasureLine {
     pub a: V,
     pub u: V,
@@ -1590,7 +1582,7 @@ unsafe fn locate_wall(
                         }
                     }
                 }
-                let base: V = face_point(w, 0.0f64, side);
+                let base: V = face_point(PlanRef::from_raw(w), 0.0f64, side);
                 let t: f64 = clamp((-across(line, base)) / cross((*line).u, wu), from, to);
                 let q: V = add(base, mul(wu, t));
                 if within(line, q) {
@@ -1653,7 +1645,7 @@ pub unsafe extern "C" fn locate_dims(
         u: unit(sub(b, a)),
         len: dist(a, b),
         reach: reach,
-        ..zeroed()
+        ..Default::default()
     };
     if m.len < 0.5f64 {
         return m.hits;
@@ -1824,7 +1816,7 @@ pub unsafe extern "C" fn locate_dims(
                                     }
                                 }
                                 let q: V = face_point(
-                                    w,
+                                    PlanRef::from_raw(w),
                                     num(o, c"offset".as_ptr().cast_mut())
                                         + (mark as f64)
                                             * (num(o, c"width".as_ptr().cast_mut()) * 0.5f64
@@ -1902,7 +1894,7 @@ pub unsafe extern "C" fn locate_dims(
                                         1
                                     });
                                 let ly: i32 = if (along_x as i32) != 0 { side } else { j };
-                                let q: V = object_point(o, lx as f64, ly as f64);
+                                let q: V = object_point(PlanRef::from_raw(o), lx as f64, ly as f64);
                                 if within(&raw mut m, q) {
                                     dim_hit(
                                         &raw mut m.hits,
@@ -2026,7 +2018,7 @@ pub unsafe extern "C" fn resize_dimension(
     if dim_count(d) != 2 || count(anchors) != 2 || count(walls) > 8192 {
         return false;
     }
-    let mut ends: [V; 2] = [zeroed::<V>(); 2];
+    let mut ends: [V; 2] = [V::default(); 2];
     {
         let mut k: i32 = 0;
         while k < 2 {
@@ -2045,7 +2037,7 @@ pub unsafe extern "C" fn resize_dimension(
                     is(a, c"end".as_ptr().cast_mut(), c"b".as_ptr().cast_mut()) as i32,
                     clamp(num(a, c"side".as_ptr().cast_mut()), -1i32 as f64, 1.0f64) as i32,
                 );
-                (*(&raw mut ends as *mut V).offset(k as isize)) = pt(
+                ends[k as usize] = pt(
                     e.w,
                     if e.end != 0 {
                         c"b".as_ptr().cast_mut()
@@ -2057,27 +2049,15 @@ pub unsafe extern "C" fn resize_dimension(
             k += 1;
         }
     }
-    let t: V = unit(sub(
-        *(&raw mut ends as *mut V).offset(1isize),
-        *(&raw mut ends as *mut V).offset(0isize),
-    ));
+    let t: V = unit(sub(ends[1], ends[0]));
     let u: V = dim_axis(d);
     let cosine: f64 = fabs(dot(t, u));
-    let span: f64 = dist(
-        *(&raw mut ends as *mut V).offset(0isize),
-        *(&raw mut ends as *mut V).offset(1isize),
-    );
+    let span: f64 = dist(ends[0], ends[1]);
     let value: f64 = fabs(dot(vec(d), u));
     if cosine < 0.99f64 || span < 1.0f64 || value < 1.0f64 {
         return false;
     }
-    let side: f64 = cross(
-        t,
-        sub(
-            pt(d, c"a".as_ptr().cast_mut()),
-            *(&raw mut ends as *mut V).offset(0isize),
-        ),
-    );
+    let side: f64 = cross(t, sub(pt(d, c"a".as_ptr().cast_mut()), ends[0]));
     let mut covered: f64 = 0.0f64;
     {
         let mut pass: i32 = 0;
@@ -2097,14 +2077,8 @@ pub unsafe extern "C" fn resize_dimension(
                                     continue 'cycle3;
                                 }
                             }
-                            let a: V = sub(
-                                pt(w, c"a".as_ptr().cast_mut()),
-                                *(&raw mut ends as *mut V).offset(0isize),
-                            );
-                            let b: V = sub(
-                                pt(w, c"b".as_ptr().cast_mut()),
-                                *(&raw mut ends as *mut V).offset(0isize),
-                            );
+                            let a: V = sub(pt(w, c"a".as_ptr().cast_mut()), ends[0]);
+                            let b: V = sub(pt(w, c"b".as_ptr().cast_mut()), ends[0]);
                             if fabs(cross(a, t)) > 0.5f64 || fabs(cross(b, t)) > 0.5f64 {
                                 {
                                     i += 1;
@@ -2155,7 +2129,7 @@ pub unsafe extern "C" fn resize_dimension(
                                         c"a".as_ptr().cast_mut()
                                     },
                                 ),
-                                *(&raw mut ends as *mut V).offset(0isize),
+                                ends[0],
                             );
                             if fabs(cross(t, q)) > 0.5f64
                                 || dot(t, q) <= 0.5f64
@@ -2179,7 +2153,7 @@ pub unsafe extern "C" fn resize_dimension(
                                                     c"b".as_ptr().cast_mut()
                                                 },
                                             ),
-                                            *(&raw mut ends as *mut V).offset(0isize),
+                                            ends[0],
                                         ),
                                     )
                                     > 0.0f64)
@@ -2226,9 +2200,9 @@ pub unsafe extern "C" fn resize_dimension(
                     }
                 }
                 if (dist(
-                    *(&raw mut ends as *mut V).offset(1isize),
+                    ends[1],
                     closest(
-                        *(&raw mut ends as *mut V).offset(1isize),
+                        ends[1],
                         pt(w, c"a".as_ptr().cast_mut()),
                         pt(w, c"b".as_ptr().cast_mut()),
                     ),
@@ -2332,8 +2306,7 @@ pub unsafe extern "C" fn resize_dimension(
                                     c"a".as_ptr().cast_mut()
                                 },
                             );
-                            let mut join: bool =
-                                (dist(q, *(&raw mut ends as *mut V).offset(1isize)) < 0.5f64);
+                            let mut join: bool = (dist(q, ends[1]) < 0.5f64);
                             if !join {
                                 {
                                     let mut k: i32 = 0;

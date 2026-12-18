@@ -22,7 +22,7 @@ pub unsafe extern "C" fn room_dimensions(room: *mut Room) -> V {
     if fabs(u.x) < fabs(u.y) - 1e-09f64 {
         u = perp(u);
     }
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < (*room).n {
@@ -41,7 +41,7 @@ pub unsafe extern "C" fn room_dimensions(room: *mut Room) -> V {
 
 #[no_mangle]
 pub unsafe extern "C" fn room_bounds(r: *mut Room) -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < (*r).n {
@@ -275,7 +275,7 @@ to draw a plan or a camera-facing card on another floor. */
 
 #[no_mangle]
 pub unsafe extern "C" fn room_caption_lines(r: *mut Room, three: bool, out: *mut RoomCaption) {
-    (*out) = zeroed::<RoomCaption>();
+    (*out) = RoomCaption::default();
     let p: *mut Json = plan();
     let tag: *mut Json = (*r).tag;
     let spec: *mut Json = get(tag, c"labelSpec".as_ptr().cast_mut());
@@ -380,13 +380,11 @@ pub unsafe extern "C" fn room_caption_lines(r: *mut Room, three: bool, out: *mut
             while !row.is_null() && (*out).n < 10 {
                 {
                     if (*row.offset(strspn(row, c" \t".as_ptr().cast_mut()) as isize)) != 0 {
-                        (*(&raw mut (*out).lines as *mut *mut i8).offset({
-                            let place = &raw mut (*out).n;
-                            let old = *place;
-                            *place += 1;
+                        (*out).lines[{
+                            let old = (*out).n;
+                            (*out).n += 1;
                             old
-                        }
-                            as isize)) = row;
+                        } as usize] = row;
                     }
                 }
                 row = strtok_s(null_mut::<i8>(), c"\r\n".as_ptr().cast_mut(), &raw mut save);
@@ -402,12 +400,11 @@ pub unsafe extern "C" fn room_caption_lines(r: *mut Room, three: bool, out: *mut
             room_dimensions(r),
             units(p),
         );
-        (*(&raw mut (*out).lines as *mut *mut i8).offset({
-            let place = &raw mut (*out).n;
-            let old = *place;
-            *place += 1;
+        (*out).lines[{
+            let old = (*out).n;
+            (*out).n += 1;
             old
-        } as isize)) = &raw mut (*out).measure as *mut i8;
+        } as usize] = &raw mut (*out).measure as *mut i8;
     }
     if (labels as i32) != 0
         && (show_part(options, type_, defaults, c"area".as_ptr().cast_mut()) as i32) != 0
@@ -427,12 +424,11 @@ pub unsafe extern "C" fn room_caption_lines(r: *mut Room, three: bool, out: *mut
             },
             units(p),
         );
-        (*(&raw mut (*out).lines as *mut *mut i8).offset({
-            let place = &raw mut (*out).n;
-            let old = *place;
-            *place += 1;
+        (*out).lines[{
+            let old = (*out).n;
+            (*out).n += 1;
             old
-        } as isize)) = &raw mut (*out).area as *mut i8;
+        } as usize] = &raw mut (*out).area as *mut i8;
     }
 }
 
@@ -598,7 +594,7 @@ unsafe fn sync_type(p: *mut Json, tag: *mut Json, key: *mut i8) {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let slot: *mut i8 = *(&raw mut slots as *mut *mut i8).offset(i as isize);
+                let slot: *mut i8 = slots[i as usize];
                 let mut name: [i8; 768] = [0; 768];
                 let len: i32 = snprintf(
                     &raw mut name as *mut i8,
@@ -730,9 +726,9 @@ unsafe fn clean_room_options(tag: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let x: *mut Json = get(tag, *(&raw mut fields as *mut *mut i8).offset(i as isize));
+                let x: *mut Json = get(tag, fields[i as usize]);
                 if !x.is_null() && (*x).kind != OBJECT {
-                    unset(tag, *(&raw mut fields as *mut *mut i8).offset(i as isize));
+                    unset(tag, fields[i as usize]);
                 }
             }
             i += 1;
@@ -773,9 +769,9 @@ unsafe fn clean_room_options(tag: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let x: *mut Json = get(tag, *(&raw mut bools as *mut *mut i8).offset(i as isize));
+                let x: *mut Json = get(tag, bools[i as usize]);
                 if !x.is_null() && (*x).kind != J_BOOL {
-                    unset(tag, *(&raw mut bools as *mut *mut i8).offset(i as isize));
+                    unset(tag, bools[i as usize]);
                 }
             }
             i += 1;
@@ -792,15 +788,9 @@ unsafe fn clean_room_options(tag: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let x: *mut Json = get(
-                    options,
-                    *(&raw mut parts as *mut *mut i8).offset(i as isize),
-                );
+                let x: *mut Json = get(options, parts[i as usize]);
                 if !x.is_null() && (*x).kind != J_BOOL {
-                    unset(
-                        options,
-                        *(&raw mut parts as *mut *mut i8).offset(i as isize),
-                    );
+                    unset(options, parts[i as usize]);
                 }
             }
             i += 1;
@@ -881,9 +871,9 @@ unsafe fn clean_room_options(tag: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let x: *mut Json = get(c, *(&raw mut flags as *mut *mut i8).offset(i as isize));
+                let x: *mut Json = get(c, flags[i as usize]);
                 if !x.is_null() && (*x).kind != J_BOOL {
-                    unset(c, *(&raw mut flags as *mut *mut i8).offset(i as isize));
+                    unset(c, flags[i as usize]);
                 }
             }
             i += 1;
@@ -891,9 +881,9 @@ unsafe fn clean_room_options(tag: *mut Json) {
     }
 }
 
-unsafe fn plane_point(p: *mut Json) -> bool {
-    return fabs(number(p, c"x".as_ptr().cast_mut(), 100000000.0f64)) < 10000000.0f64
-        && fabs(number(p, c"y".as_ptr().cast_mut(), 100000000.0f64)) < 10000000.0f64;
+fn plane_point(p: PlanRef<'_>) -> bool {
+    return fabs(p.number(c"x", 100000000.0f64)) < 10000000.0f64
+        && fabs(p.number(c"y", 100000000.0f64)) < 10000000.0f64;
 }
 
 unsafe fn normalize_ceiling_planes(p: *mut Json) {
@@ -909,9 +899,9 @@ unsafe fn normalize_ceiling_planes(p: *mut Json) {
                         text(o, c"levelId".as_ptr().cast_mut()),
                     )
                     .is_null()
-                    || !plane_point(get(o, c"a".as_ptr().cast_mut()))
-                    || !plane_point(get(o, c"b".as_ptr().cast_mut()))
-                    || !plane_point(get(o, c"up".as_ptr().cast_mut()))
+                    || !plane_point(PlanRef::from_raw(get(o, c"a".as_ptr().cast_mut())))
+                    || !plane_point(PlanRef::from_raw(get(o, c"b".as_ptr().cast_mut())))
+                    || !plane_point(PlanRef::from_raw(get(o, c"up".as_ptr().cast_mut())))
                     || length(vec(o)) < 1.0f64
                 {
                     remove_at(planes, i);
@@ -1025,14 +1015,9 @@ pub unsafe extern "C" fn normalize_room_tags(p: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn room_floor_offset(tag: *mut Json) -> f64 {
-    return number(
-        tag,
-        c"floorOffset".as_ptr().cast_mut(),
-        num(
-            get(tag, c"structure".as_ptr().cast_mut()),
-            c"floorOffset".as_ptr().cast_mut(),
-        ),
-    );
+    let tag = PlanRef::from_raw(tag);
+
+    return tag.number(c"floorOffset", tag.field(c"structure").num(c"floorOffset"));
 }
 
 #[no_mangle]
@@ -1226,25 +1211,53 @@ unsafe fn room_suggestion(
     const OFFICE: i32 = 10;
     const GYM: i32 = 11;
     const MECH: i32 = 12;
-    static mut patterns: [*mut i8; 13] = unsafe {
-        [c"car|cars|truck|suv|vehicle|automobile|sedan|minivan|pickup".as_ptr().cast_mut(), c"toilet|toilets|wc|water closet|bidet".as_ptr().cast_mut(), c"tub|bathtub|bath tub|shower|showers|soaking".as_ptr().cast_mut(), c"bed|beds|bunk|daybed|crib|headboard".as_ptr().cast_mut(), c"range|stove|cooktop|oven|ovens|refrigerator|fridge|dishwasher|microwave|kitchen".as_ptr().cast_mut(), c"washer|dryer|washing machine|laundry".as_ptr().cast_mut(), c"closet|hanging rod|clothes rod|wardrobe".as_ptr().cast_mut(), c"shelving|shelf|shelves".as_ptr().cast_mut(), c"dining|dinette|buffet|sideboard|china cabinet".as_ptr().cast_mut(), c"sofa|couch|sectional|loveseat|love seat|recliner|armchair|television|tv|fireplace|piano".as_ptr().cast_mut(), c"desk|office|bookcase|bookshelf|filing|file cabinet|workstation".as_ptr().cast_mut(), c"treadmill|elliptical|exercise|weight|weights|rowing|gym|bench press".as_ptr().cast_mut(), c"furnace|water heater|boiler|air handler|hvac|electrical panel|breaker panel".as_ptr().cast_mut()]
-    };
-    static mut exclude: [*mut i8; 8] = unsafe {
-        [
-            null_mut::<i8>(),
-            null_mut::<i8>(),
-            c"tub chair|shower curtain rod".as_ptr().cast_mut(),
-            c"bedside|bed bench|flower bed|bedding|truck bed"
-                .as_ptr()
-                .cast_mut(),
-            c"toy".as_ptr().cast_mut(),
-            c"dishwasher".as_ptr().cast_mut(),
-            null_mut::<i8>(),
-            c"bookshelf|bookshelves|bookcase|wall shelf|floating shelf"
-                .as_ptr()
-                .cast_mut(),
-        ]
-    };
+    const PATTERNS: [*mut i8; 13] = [
+        c"car|cars|truck|suv|vehicle|automobile|sedan|minivan|pickup"
+            .as_ptr()
+            .cast_mut(),
+        c"toilet|toilets|wc|water closet|bidet".as_ptr().cast_mut(),
+        c"tub|bathtub|bath tub|shower|showers|soaking"
+            .as_ptr()
+            .cast_mut(),
+        c"bed|beds|bunk|daybed|crib|headboard".as_ptr().cast_mut(),
+        c"range|stove|cooktop|oven|ovens|refrigerator|fridge|dishwasher|microwave|kitchen"
+            .as_ptr()
+            .cast_mut(),
+        c"washer|dryer|washing machine|laundry".as_ptr().cast_mut(),
+        c"closet|hanging rod|clothes rod|wardrobe"
+            .as_ptr()
+            .cast_mut(),
+        c"shelving|shelf|shelves".as_ptr().cast_mut(),
+        c"dining|dinette|buffet|sideboard|china cabinet"
+            .as_ptr()
+            .cast_mut(),
+        c"sofa|couch|sectional|loveseat|love seat|recliner|armchair|television|tv|fireplace|piano"
+            .as_ptr()
+            .cast_mut(),
+        c"desk|office|bookcase|bookshelf|filing|file cabinet|workstation"
+            .as_ptr()
+            .cast_mut(),
+        c"treadmill|elliptical|exercise|weight|weights|rowing|gym|bench press"
+            .as_ptr()
+            .cast_mut(),
+        c"furnace|water heater|boiler|air handler|hvac|electrical panel|breaker panel"
+            .as_ptr()
+            .cast_mut(),
+    ];
+    const EXCLUDE: [*mut i8; 8] = [
+        null_mut::<i8>(),
+        null_mut::<i8>(),
+        c"tub chair|shower curtain rod".as_ptr().cast_mut(),
+        c"bedside|bed bench|flower bed|bedding|truck bed"
+            .as_ptr()
+            .cast_mut(),
+        c"toy".as_ptr().cast_mut(),
+        c"dishwasher".as_ptr().cast_mut(),
+        null_mut::<i8>(),
+        c"bookshelf|bookshelves|bookcase|wall shelf|floating shelf"
+            .as_ptr()
+            .cast_mut(),
+    ];
     let mut found: [*mut i8; 13] = [null_mut::<i8>(); 13];
     let mut primary: bool = false;
     let mut tub: bool = false;
@@ -1313,19 +1326,13 @@ unsafe fn room_suggestion(
                         < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32))
                     {
                         {
-                            if (!(*(&raw mut found as *mut *mut i8).offset(j as isize)).is_null()
-                                || !has_words(
-                                    &raw mut words as *mut i8,
-                                    *(&raw mut patterns as *mut *mut i8).offset(j as isize),
-                                )
+                            if (!found[j as usize].is_null()
+                                || !has_words(&raw mut words as *mut i8, PATTERNS[j as usize])
                                 || (j
                                     < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)
-                                    && !(*(&raw mut exclude as *mut *mut i8).offset(j as isize))
-                                        .is_null()
-                                    && (has_words(
-                                        &raw mut words as *mut i8,
-                                        *(&raw mut exclude as *mut *mut i8).offset(j as isize),
-                                    ) as i32)
+                                    && !EXCLUDE[j as usize].is_null()
+                                    && (has_words(&raw mut words as *mut i8, EXCLUDE[j as usize])
+                                        as i32)
                                         != 0))
                             {
                                 {
@@ -1333,8 +1340,7 @@ unsafe fn room_suggestion(
                                     continue 'cycle3;
                                 }
                             }
-                            (*(&raw mut found as *mut *mut i8).offset(j as isize)) =
-                                if (*label as i32) != 0 { label } else { name };
+                            found[j as usize] = if (*label as i32) != 0 { label } else { name };
                             if j == BED {
                                 primary = (has_words(
                                     &raw mut words as *mut i8,
@@ -1442,13 +1448,11 @@ unsafe fn room_suggestion(
     }
     let mut source: i32 = -1i32;
     let mut type_: *mut i8 = null_mut::<i8>();
-    if !(*(&raw mut found as *mut *mut i8).offset(CAR as isize)).is_null() {
+    if !found[CAR as usize].is_null() {
         source = CAR;
         type_ = c"garage".as_ptr().cast_mut();
-    } else if !(*(&raw mut found as *mut *mut i8).offset(TOILET as isize)).is_null()
-        || !(*(&raw mut found as *mut *mut i8).offset(BATH as isize)).is_null()
-    {
-        if (*(&raw mut found as *mut *mut i8).offset(BATH as isize)).is_null() {
+    } else if !found[TOILET as usize].is_null() || !found[BATH as usize].is_null() {
+        if found[BATH as usize].is_null() {
             source = TOILET;
             type_ = c"half-bath".as_ptr().cast_mut();
         } else {
@@ -1456,38 +1460,36 @@ unsafe fn room_suggestion(
                 reason,
                 512usize,
                 c"%s%s%s".as_ptr().cast_mut(),
-                if !(*(&raw mut found as *mut *mut i8).offset(TOILET as isize)).is_null() {
-                    (*(&raw mut found as *mut *mut i8).offset(TOILET as isize))
+                if !found[TOILET as usize].is_null() {
+                    found[TOILET as usize]
                 } else {
                     c"".as_ptr().cast_mut()
                 },
-                if !(*(&raw mut found as *mut *mut i8).offset(TOILET as isize)).is_null() {
+                if !found[TOILET as usize].is_null() {
                     c" + ".as_ptr().cast_mut()
                 } else {
                     c"".as_ptr().cast_mut()
                 },
-                *(&raw mut found as *mut *mut i8).offset(BATH as isize),
+                found[BATH as usize],
             );
             return if ((tub as i32) != 0 && (shower as i32) != 0)
                 || sinks >= 2
-                || (area >= 100.0f64
-                    && !(*(&raw mut found as *mut *mut i8).offset(TOILET as isize)).is_null())
+                || (area >= 100.0f64 && !found[TOILET as usize].is_null())
             {
                 c"primary-bath".as_ptr().cast_mut()
             } else {
                 c"bath".as_ptr().cast_mut()
             };
         }
-    } else if !(*(&raw mut found as *mut *mut i8).offset(BED as isize)).is_null() {
+    } else if !found[BED as usize].is_null() {
         source = BED;
         type_ = if (primary as i32) != 0 {
             c"primary-bedroom".as_ptr().cast_mut()
         } else {
             c"bedroom".as_ptr().cast_mut()
         };
-    } else if !(*(&raw mut found as *mut *mut i8).offset(COOK as isize)).is_null() || cabinets >= 3
-    {
-        if (*(&raw mut found as *mut *mut i8).offset(COOK as isize)).is_null() {
+    } else if !found[COOK as usize].is_null() || cabinets >= 3 {
+        if found[COOK as usize].is_null() {
             snprintf(
                 reason,
                 512usize,
@@ -1498,15 +1500,13 @@ unsafe fn room_suggestion(
         }
         source = COOK;
         type_ = c"kitchen".as_ptr().cast_mut();
-    } else if !(*(&raw mut found as *mut *mut i8).offset(LAUNDRY as isize)).is_null() {
+    } else if !found[LAUNDRY as usize].is_null() {
         source = LAUNDRY;
         type_ = c"laundry".as_ptr().cast_mut();
-    } else if ((!(*(&raw mut found as *mut *mut i8).offset(ROD as isize)).is_null()
-        && area <= 150.0f64)
-        || (!(*(&raw mut found as *mut *mut i8).offset(SHELF as isize)).is_null()
-            && area < 50.0f64))
+    } else if ((!found[ROD as usize].is_null() && area <= 150.0f64)
+        || (!found[SHELF as usize].is_null() && area < 50.0f64))
     {
-        source = if !(*(&raw mut found as *mut *mut i8).offset(ROD as isize)).is_null() {
+        source = if !found[ROD as usize].is_null() {
             ROD
         } else {
             SHELF
@@ -1517,21 +1517,19 @@ unsafe fn room_suggestion(
             c"closet".as_ptr().cast_mut()
         };
     } else {
-        static mut names: [*mut i8; 5] = unsafe {
-            [
-                c"dining".as_ptr().cast_mut(),
-                c"living".as_ptr().cast_mut(),
-                c"office".as_ptr().cast_mut(),
-                c"gym".as_ptr().cast_mut(),
-                c"mechanical".as_ptr().cast_mut(),
-            ]
-        };
+        static mut names: [*mut i8; 5] = [
+            c"dining".as_ptr().cast_mut(),
+            c"living".as_ptr().cast_mut(),
+            c"office".as_ptr().cast_mut(),
+            c"gym".as_ptr().cast_mut(),
+            c"mechanical".as_ptr().cast_mut(),
+        ];
         {
             let mut j: i32 = DINING;
             'cycle6: while j <= MECH {
-                if !(*(&raw mut found as *mut *mut i8).offset(j as isize)).is_null() {
+                if !found[j as usize].is_null() {
                     source = j;
-                    type_ = *(&raw mut names as *mut *mut i8).offset((j - DINING) as isize);
+                    type_ = names[(j - DINING) as usize];
                     break 'cycle6;
                 }
                 j += 1;
@@ -1543,7 +1541,7 @@ unsafe fn room_suggestion(
             reason,
             512usize,
             c"%s".as_ptr().cast_mut(),
-            *(&raw mut found as *mut *mut i8).offset(source as isize),
+            found[source as usize],
         );
         return type_;
     }
@@ -1711,8 +1709,8 @@ pub unsafe extern "C" fn stored_room(index: i32) -> *mut Json {
         {
             let mut i: i32 = 0;
             while i < app.others_count {
-                if (*(&raw mut app.others as *mut *mut Json).offset(i as isize)) == temp {
-                    (*(&raw mut app.others as *mut *mut Json).offset(i as isize)) = tag;
+                if app.others[i as usize] == temp {
+                    app.others[i as usize] = tag;
                 }
                 i += 1;
             }
@@ -1996,9 +1994,8 @@ pub unsafe extern "C" fn copy_room_walls(clip: *mut Json) {
             }
             'cycle7: while i < end {
                 let mut e: Stretch = *(*f).edge.offset({
-                    let place = &raw mut i;
-                    let old = *place;
-                    *place += 1;
+                    let old = i;
+                    i += 1;
                     old
                 } as isize);
                 if !room_edge(f, e) {
@@ -2266,31 +2263,23 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
                                     {
                                         if conditioned {
                                             accumulate(
-                                                *(&raw mut totals as *mut *mut Json)
-                                                    .offset(k as isize),
+                                                totals[k as usize],
                                                 c"conditioned".as_ptr().cast_mut(),
                                                 area,
                                             );
                                         }
                                         if !opening {
                                             accumulate(
-                                                *(&raw mut totals as *mut *mut Json)
-                                                    .offset(k as isize),
+                                                totals[k as usize],
                                                 c"interior".as_ptr().cast_mut(),
                                                 (*r).area,
                                             );
                                             accumulate(
-                                                *(&raw mut totals as *mut *mut Json)
-                                                    .offset(k as isize),
+                                                totals[k as usize],
                                                 c"standard".as_ptr().cast_mut(),
                                                 area,
                                             );
-                                            accumulate(
-                                                *(&raw mut totals as *mut *mut Json)
-                                                    .offset(k as isize),
-                                                group,
-                                                area,
-                                            );
+                                            accumulate(totals[k as usize], group, area);
                                         }
                                     }
                                     k += 1;
@@ -2309,7 +2298,7 @@ pub unsafe extern "C" fn room_summary() -> *mut Json {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct AreaReport {
     pub layout: DialogLayout,
     pub summary: *mut Json,
@@ -2318,29 +2307,25 @@ struct AreaReport {
     pub level: i32,
     pub filling: bool,
 }
-static mut floor_titles: [*mut i8; 8] = unsafe {
-    [
-        c"Floor".as_ptr().cast_mut(),
-        c"Living Area".as_ptr().cast_mut(),
-        c"Garage".as_ptr().cast_mut(),
-        c"Porches".as_ptr().cast_mut(),
-        c"Decks & Patios".as_ptr().cast_mut(),
-        c"Other".as_ptr().cast_mut(),
-        c"Conditioned".as_ptr().cast_mut(),
-        c"Interior (all rooms)".as_ptr().cast_mut(),
-    ]
-};
-static mut room_titles: [*mut i8; 7] = unsafe {
-    [
-        c"Room".as_ptr().cast_mut(),
-        c"Type".as_ptr().cast_mut(),
-        c"Interior Size".as_ptr().cast_mut(),
-        c"Interior Area".as_ptr().cast_mut(),
-        c"Standard Area".as_ptr().cast_mut(),
-        c"Living".as_ptr().cast_mut(),
-        c"Conditioned".as_ptr().cast_mut(),
-    ]
-};
+static mut floor_titles: [*mut i8; 8] = [
+    c"Floor".as_ptr().cast_mut(),
+    c"Living Area".as_ptr().cast_mut(),
+    c"Garage".as_ptr().cast_mut(),
+    c"Porches".as_ptr().cast_mut(),
+    c"Decks & Patios".as_ptr().cast_mut(),
+    c"Other".as_ptr().cast_mut(),
+    c"Conditioned".as_ptr().cast_mut(),
+    c"Interior (all rooms)".as_ptr().cast_mut(),
+];
+static mut room_titles: [*mut i8; 7] = [
+    c"Room".as_ptr().cast_mut(),
+    c"Type".as_ptr().cast_mut(),
+    c"Interior Size".as_ptr().cast_mut(),
+    c"Interior Area".as_ptr().cast_mut(),
+    c"Standard Area".as_ptr().cast_mut(),
+    c"Living".as_ptr().cast_mut(),
+    c"Conditioned".as_ptr().cast_mut(),
+];
 unsafe extern "C" fn by_area(a: *mut c_void, b: *mut c_void) -> i32 {
     let x: *mut Json = *(a as *mut *mut Json);
     let y: *mut Json = *(b as *mut *mut Json);
@@ -2387,7 +2372,7 @@ unsafe fn summary_columns(h: *mut c_void) {
                                 ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
                                 *headers.offset(j as isize),
                             );
-                            (*(&raw mut labels as *mut *mut u16).offset(j as isize)) =
+                            labels[j as usize] =
                                 (&raw mut words as *mut [u16; 64]).offset(j as isize) as *mut u16;
                         }
                         j += 1;
@@ -2407,7 +2392,7 @@ unsafe fn summary_columns(h: *mut c_void) {
                 let mut fmt: tagLVCOLUMNW = tagLVCOLUMNW {
                     mask: 1u32,
                     fmt: 1,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 {
                     let mut j: i32 = if k != 0 { 3 } else { 1 };
@@ -2439,7 +2424,7 @@ unsafe fn summary_row(grid: *mut c_void, out: *mut ReportText, cells: *mut *mut 
                     ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
                     *cells.offset(i as isize),
                 );
-                (*(&raw mut labels as *mut *mut u16).offset(i as isize)) =
+                labels[i as usize] =
                     (&raw mut words as *mut [u16; 512]).offset(i as isize) as *mut u16;
             }
             i += 1;
@@ -2449,17 +2434,15 @@ unsafe fn summary_row(grid: *mut c_void, out: *mut ReportText, cells: *mut *mut 
 }
 
 unsafe fn floor_summary_rows(d: *mut AreaReport, grid: *mut c_void, out: *mut ReportText) {
-    static mut keys: [*mut i8; 7] = unsafe {
-        [
-            c"living".as_ptr().cast_mut(),
-            c"garage".as_ptr().cast_mut(),
-            c"porch".as_ptr().cast_mut(),
-            c"exterior".as_ptr().cast_mut(),
-            c"other".as_ptr().cast_mut(),
-            c"conditioned".as_ptr().cast_mut(),
-            c"interior".as_ptr().cast_mut(),
-        ]
-    };
+    const KEYS: [*mut i8; 7] = [
+        c"living".as_ptr().cast_mut(),
+        c"garage".as_ptr().cast_mut(),
+        c"porch".as_ptr().cast_mut(),
+        c"exterior".as_ptr().cast_mut(),
+        c"other".as_ptr().cast_mut(),
+        c"conditioned".as_ptr().cast_mut(),
+        c"interior".as_ptr().cast_mut(),
+    ];
     if !out.is_null() {
         append_report_row(
             out,
@@ -2491,8 +2474,7 @@ unsafe fn floor_summary_rows(d: *mut AreaReport, grid: *mut c_void, out: *mut Re
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
                         {
-                            let area: f64 =
-                                num(entry, *(&raw mut keys as *mut *mut i8).offset(j as isize));
+                            let area: f64 = num(entry, KEYS[j as usize]);
                             if area > 0.0f64 {
                                 format_area(
                                     (&raw mut values as *mut [i8; 64]).offset(j as isize)
@@ -2501,9 +2483,7 @@ unsafe fn floor_summary_rows(d: *mut AreaReport, grid: *mut c_void, out: *mut Re
                                     units(plan()),
                                 );
                             }
-                            (*(&raw mut cells as *mut *mut i8).offset((j + 1) as isize)) = if area
-                                > 0.0f64
-                            {
+                            cells[(j + 1) as usize] = if area > 0.0f64 {
                                 ((&raw mut values as *mut [i8; 64]).offset(j as isize) as *mut i8)
                             } else {
                                 c"".as_ptr().cast_mut()
@@ -2649,7 +2629,7 @@ unsafe fn show_floor_areas(h: *mut c_void, d: *mut AreaReport, i: i32) {
         SetDlgItemTextW(h, 15, wide_ptr!("Select a floor to see individual rooms."));
     }
     if n != 0 {
-        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
         _macro_lvi.stateMask = (2 | 1) as u32;
         _macro_lvi.state = (2 | 1) as u32;
         SendMessageW(grid, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
@@ -2666,42 +2646,40 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut AreaReport);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 8] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 11,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 8] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 11,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         d = lp as *mut AreaReport;
         SetWindowLongPtrW(
             h,
@@ -2731,7 +2709,7 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         let list: *mut c_void = GetDlgItem(h, 10);
         floor_summary_rows(d, list, null_mut::<ReportText>());
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = (2 | 1) as u32;
             _macro_lvi.state = (2 | 1) as u32;
             SendMessageW(
@@ -2787,7 +2765,7 @@ unsafe extern "C" fn area_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         'cases2: {
             match ((wp & 65535u64) as u16) as i32 {
                 12 => {
-                    let mut out: ReportText = zeroed::<ReportText>();
+                    let mut out: ReportText = ReportText::default();
                     floor_summary_rows(d, null_mut::<c_void>(), &raw mut out);
                     {
                         let mut i: i32 = 0;
@@ -2865,7 +2843,7 @@ pub unsafe extern "C" fn show_area_summary() {
     let mut d: AreaReport = AreaReport {
         summary: summary,
         floors: floors,
-        ..zeroed()
+        ..Default::default()
     };
     if native_dialog(
         app.instance,
@@ -2970,7 +2948,7 @@ struct Plate {
     pub a: f64,
     pub b: f64,
 }
-unsafe fn round_height(x: f64) -> f64 {
+fn round_height(x: f64) -> f64 {
     return round(x * 1000.0f64) / 1000.0f64;
 }
 
@@ -3076,9 +3054,8 @@ unsafe fn adjust_ceiling_walls(
                 let a: f64 = num(w, c"height".as_ptr().cast_mut());
                 let b: f64 = number(w, c"heightB".as_ptr().cast_mut(), a);
                 let plate: *mut Plate = plates.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize);
                 (*plate) = Plate {
@@ -3312,16 +3289,14 @@ pub unsafe extern "C" fn set_room_ceiling(
     return true;
 }
 
-static mut ceiling_types: [*mut i8; 6] = unsafe {
-    [
-        c"flat".as_ptr().cast_mut(),
-        c"vaulted".as_ptr().cast_mut(),
-        c"cathedral".as_ptr().cast_mut(),
-        c"tray".as_ptr().cast_mut(),
-        c"coffered".as_ptr().cast_mut(),
-        c"none".as_ptr().cast_mut(),
-    ]
-};
+const CEILING_TYPES: [*mut i8; 6] = [
+    c"flat".as_ptr().cast_mut(),
+    c"vaulted".as_ptr().cast_mut(),
+    c"cathedral".as_ptr().cast_mut(),
+    c"tray".as_ptr().cast_mut(),
+    c"coffered".as_ptr().cast_mut(),
+    c"none".as_ptr().cast_mut(),
+];
 unsafe fn ceiling_editable(tag: *mut Json) -> bool {
     return !layer_locked(object_layer(plan(), tag, c"rooms".as_ptr().cast_mut()))
         && !item_locked(tag);
@@ -3332,11 +3307,7 @@ unsafe fn ceiling_kind(tag: *mut Json) -> i32 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if is(
-                spec,
-                c"type".as_ptr().cast_mut(),
-                *(&raw mut ceiling_types as *mut *mut i8).offset(i as isize),
-            ) {
+            if is(spec, c"type".as_ptr().cast_mut(), CEILING_TYPES[i as usize]) {
                 return FLAT_CEILING + i;
             }
             i += 1;
@@ -3404,7 +3375,7 @@ pub unsafe extern "C" fn ceiling_corners(plane: *mut Json, q: *mut V) {
 }
 
 unsafe fn rooms_under_plane(plane: *mut Json, apply: bool) -> i32 {
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut q: [V; 4] = [V::default(); 4];
     ceiling_corners(plane, &raw mut q as *mut V);
     let mut n: i32 = 0;
     {
@@ -3457,6 +3428,18 @@ struct CeilingEdit {
     pub ridge: [i8; 64],
     pub rooms: [i8; 96],
 }
+impl Default for CeilingEdit {
+    fn default() -> Self {
+        Self {
+            plane: null_mut(),
+            inside: 0.0,
+            angle: [0; 64],
+            ridge: [0; 64],
+            rooms: [0; 96],
+        }
+    }
+}
+
 unsafe extern "C" fn ceiling_edit_values(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
     let d: *mut CeilingEdit = context as *mut CeilingEdit;
     let o: *mut Json = copy((*d).plane);
@@ -3507,7 +3490,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
     let mut edit: CeilingEdit = CeilingEdit {
         plane: plane,
         inside: h,
-        ..zeroed()
+        ..Default::default()
     };
     plan_length(&raw mut baseline as *mut i8, length(vec(plane)), plan());
     let mut f: [Setting; 9] = [
@@ -3519,7 +3502,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
             initial: 6.0f64,
             min: 0.0f64,
             max: 24.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Plane"),
@@ -3530,7 +3513,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut edit.angle as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Plane"),
@@ -3540,7 +3523,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
             initial: h,
             min: elev + 12.0f64,
             max: elev + 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Plane"),
@@ -3551,7 +3534,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut edit.ridge as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Plane"),
@@ -3561,7 +3544,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
             initial: 120.0f64,
             min: 6.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Plane"),
@@ -3572,14 +3555,14 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut baseline as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Plane"),
             path: c"reverse".as_ptr().cast_mut(),
             label: wide_ptr!("Reverse direction"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Plane"),
@@ -3590,14 +3573,14 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut edit.rooms as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Plane"),
             path: c"_switch".as_ptr().cast_mut(),
             label: wide_ptr!("Turn off flat ceilings below"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -3607,7 +3590,7 @@ unsafe fn plane_settings(plane: *mut Json) -> bool {
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
         context: &raw mut edit as *mut c_void,
         on_edit: ceiling_edit_values as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if !inspect_settings(&raw mut ui) {
         return false;
@@ -3720,14 +3703,13 @@ unsafe fn room_paint_changes(edits: *mut Json, room: *mut Room, index: i32) -> b
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                if get(edits, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
+                if get(edits, keys[i as usize]).is_null() {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
-                let mut choice: *mut i8 =
-                    text(edits, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                let mut choice: *mut i8 = text(edits, keys[i as usize]);
                 if !(strcmp(choice, c"_mixed".as_ptr().cast_mut()) == 0) {
                     if (*choice as i32) != 0 && !catalog_install(p, catalog_material(p, choice)) {
                         return false;
@@ -3786,7 +3768,7 @@ unsafe fn room_paint_changes(edits: *mut Json, room: *mut Room, index: i32) -> b
                             }
                         }
                     } else {
-                        let slot: *mut i8 = *(&raw mut slots as *mut *mut i8).offset(i as isize);
+                        let slot: *mut i8 = slots[i as usize];
                         let mut key: [i8; 768] = [0; 768];
                         if (snprintf(
                             &raw mut key as *mut i8,
@@ -3835,7 +3817,7 @@ unsafe fn room_paint_changes(edits: *mut Json, room: *mut Room, index: i32) -> b
                         }
                     }
                 }
-                unset(edits, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                unset(edits, keys[i as usize]);
             }
             i += 1;
         }
@@ -3924,7 +3906,7 @@ unsafe fn room_dimensions_edit(
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            unset(temp, *(&raw mut fields as *mut *mut i8).offset(i as isize));
+            unset(temp, fields[i as usize]);
             i += 1;
         }
     }
@@ -4019,8 +4001,8 @@ unsafe fn apply_room_label(t: *mut Json, temp: *mut Json) {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    unset(spec, *(&raw mut keys as *mut *mut i8).offset(i as isize));
-                    unset(old, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                    unset(spec, keys[i as usize]);
+                    unset(old, keys[i as usize]);
                 }
                 i += 1;
             }
@@ -4049,7 +4031,7 @@ unsafe fn apply_room_label(t: *mut Json, temp: *mut Json) {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let key: *mut i8 = *(&raw mut parts as *mut *mut i8).offset(i as isize);
+                    let key: *mut i8 = parts[i as usize];
                     let def: bool = (i == 3
                         || (show_part(null_mut::<Json>(), type_, defaults, key) as i32) != 0);
                     if !get(options, key).is_null()
@@ -4082,6 +4064,20 @@ struct RoomOptions {
     pub conditioned: [i8; 160],
     pub platform: PlatformEdit,
 }
+impl Default for RoomOptions {
+    fn default() -> Self {
+        Self {
+            types: null_mut(),
+            model: null_mut(),
+            temp: null_mut(),
+            full_height: false,
+            living: [0; 160],
+            conditioned: [0; 160],
+            platform: Default::default(),
+        }
+    }
+}
+
 unsafe fn area_choices(o: *mut RoomOptions, t: *mut Json) {
     snprintf(
         &raw mut (*o).living as *mut i8,
@@ -4158,14 +4154,11 @@ unsafe extern "C" fn room_options(h: *mut c_void, edits: *mut Json, context: *mu
             {
                 let mut i: i32 = 0;
                 while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                    if !get(plan(), *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
+                    if !get(plan(), keys[i as usize]).is_null() {
                         put(
                             (*o).model,
-                            *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                            copy(get(
-                                plan(),
-                                *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                            )),
+                            keys[i as usize],
+                            copy(get(plan(), keys[i as usize])),
                         );
                     }
                     i += 1;
@@ -4214,7 +4207,7 @@ unsafe fn adopt_room_types(draft: *mut Json) {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let key: *mut i8 = *(&raw mut keys as *mut *mut i8).offset(i as isize);
+                let key: *mut i8 = keys[i as usize];
                 let value: *mut Json = get(draft, key);
                 if json_stamp(0u64, value) == json_stamp(0u64, get(plan(), key)) {
                     {
@@ -4253,8 +4246,7 @@ unsafe fn adopt_room_types(draft: *mut Json) {
                         let mut k: i32 = 0;
                         while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                             {
-                                let key: *mut i8 =
-                                    *(&raw mut keys0 as *mut *mut i8).offset(k as isize);
+                                let key: *mut i8 = keys0[k as usize];
                                 if !get(src, key).is_null() {
                                     put(dst, key, copy(get(src, key)));
                                 } else {
@@ -4383,7 +4375,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
             index,
             num(floor_data(), c"height".as_ptr().cast_mut()),
         ) >= 48.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     area_choices(
         &raw mut options,
@@ -4399,8 +4391,8 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         c"_conditioned".as_ptr().cast_mut(),
         area_rule(tag, c"conditioned".as_ptr().cast_mut()),
     );
-    let mut fields: [Setting; 62] = [Setting { page: wide_ptr!("Room"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Room type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Room"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name (blank uses type)"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Room"), path: c"_living".as_ptr().cast_mut(), label: wide_ptr!("Living area"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .living  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Room"), path: c"_conditioned".as_ptr().cast_mut(), label: wide_ptr!("Conditioned space"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .conditioned  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Room"), path: c"roofOver".as_ptr().cast_mut(), label: wide_ptr!("Roof over this room"), type_: CHECK_BOX, initial:  (!(strcmp(room_kind( app .lib, plan(), tag), c"exterior".as_ptr().cast_mut()) == 0) as i32) as f64 , ..zeroed() }, Setting { page: wide_ptr!("Room"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Interior dimensions"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut size  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Room"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Interior area"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut area  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Room"), path: c"_perimeter".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut perimeter  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Room"), path: c"_types".as_ptr().cast_mut(), label: wide_ptr!("Room types"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Define Room Types...".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"_above".as_ptr().cast_mut(), label: wide_ptr!("Floor above"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut above  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"_ceilingElevation".as_ptr().cast_mut(), label: wide_ptr!("Ceiling elevation"), type_: DISTANCE, initial:  elev + h , min:  elev + 24.0f64 , max:  elev + 600.0f64 , ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"_floorElevation".as_ptr().cast_mut(), label: wide_ptr!("Floor elevation"), type_: DISTANCE, initial:  elev + off , min:  elev - 120.0f64 , max:  elev + 120.0f64 , ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"_below".as_ptr().cast_mut(), label: wide_ptr!("Floor below"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut below  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"_rough".as_ptr().cast_mut(), label: wide_ptr!("Rough ceiling (R)"), type_: DISTANCE, initial:  (h - off) + floor_finish , min: 24.0f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"_finished".as_ptr().cast_mut(), label: wide_ptr!("Finished ceiling (F)"), type_: DISTANCE, initial:   h - number(ceil0, c"finish".as_ptr().cast_mut(), 0.5f64)  - off , min: 24.0f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorOffset".as_ptr().cast_mut(), label: wide_ptr!("Relative floor height"), type_: DISTANCE, initial: off, min:   -120i32  as f64 , max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorFinish".as_ptr().cast_mut(), label: wide_ptr!("Floor finish thickness"), type_: DISTANCE, initial: 0.75f64, min: 0.0f64, max: 12.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"_resetFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default finish thickness"), type_: CHECK_BOX, initial:  ( get(get(tag, c"structure".as_ptr().cast_mut()), c"floorFinish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..zeroed() }, Setting { page: wide_ptr!("Materials"), path: c"_floorMaterial".as_ptr().cast_mut(), label: wide_ptr!("Floor"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_wallMaterial".as_ptr().cast_mut(), label: wide_ptr!("Walls facing this room"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_ceilingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Ceiling"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_fillMode".as_ptr().cast_mut(), label: wide_ptr!("Plan fill"), type_: CHOICE, initial:  (if  get(tag, c"fill".as_ptr().cast_mut()) .is_null() { 0 } else { (if  ( *text(tag, c"fill".as_ptr().cast_mut())  as i32) != 0  { 2 } else { 1 }) }) as f64 , min: 0.0f64, max: 0.0f64, options: c"auto=Room type default|none=No fill|color=Solid color".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Materials"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill color (#RRGGBB)"), type_: HEX_COLOR, ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|vaulted=Vaulted (shed)|cathedral=Cathedral|tray=Tray|coffered=Coffered|none=No ceiling".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.height".as_ptr().cast_mut(), label: wide_ptr!("Height above level"), type_: POSITIVE, initial: h, min: 24.0f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.finish".as_ptr().cast_mut(), label: wide_ptr!("Finish thickness"), type_: DISTANCE, initial: 0.5f64, min: 0.0f64, max: 48.0f64, ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"_resetCeilingFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default ceiling finish"), type_: CHECK_BOX, initial:  ( get(ceil0, c"finish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.adjustWalls".as_ptr().cast_mut(), label: wide_ptr!("Move walls with ceiling"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 24.0f64, ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.direction".as_ptr().cast_mut(), label: wide_ptr!("Ridge or low side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|x=Horizontal|y=Vertical".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.flip".as_ptr().cast_mut(), label: wide_ptr!("Reverse slope"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.followRoof".as_ptr().cast_mut(), label: wide_ptr!("Follow roof above"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"followHeight".as_ptr().cast_mut(), label: wide_ptr!("Height from walls"), type_: CHECK_BOX, initial:  ( get(ceil0, c"height".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..zeroed() }, Setting { page: wide_ptr!("Ceiling"), path: c"_flat".as_ptr().cast_mut(), label: wide_ptr!("Flat ceiling over this room"), type_: CHECK_BOX, initial:  (( !is(ceil0, c"type".as_ptr().cast_mut(), c"vaulted".as_ptr().cast_mut()) && !is(ceil0, c"type".as_ptr().cast_mut(), c"cathedral".as_ptr().cast_mut())  && !is(ceil0, c"type".as_ptr().cast_mut(), c"none".as_ptr().cast_mut())) as i32) as f64 , ..zeroed() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayInset".as_ptr().cast_mut(), label: wide_ptr!("Tray inset"), type_: POSITIVE, initial: 18.0f64, min: 1.0f64, max: 240.0f64, ..zeroed() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRise".as_ptr().cast_mut(), label: wide_ptr!("Tray rise"), type_: POSITIVE, initial: 12.0f64, min: 1.0f64, max: 72.0f64, ..zeroed() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.traySides".as_ptr().cast_mut(), label: wide_ptr!("Tray sides"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"vertical=Vertical|sloped=Sloped".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRecess".as_ptr().cast_mut(), label: wide_ptr!("Raise center"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayCrown".as_ptr().cast_mut(), label: wide_ptr!("Crown molding"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.cofferSpacing".as_ptr().cast_mut(), label: wide_ptr!("Coffer spacing"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..zeroed() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamWidth".as_ptr().cast_mut(), label: wide_ptr!("Beam width"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 24.0f64, ..zeroed() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamDepth".as_ptr().cast_mut(), label: wide_ptr!("Beam depth"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 36.0f64, ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"_retainFloor".as_ptr().cast_mut(), label: wide_ptr!("Retain floor framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_FLOOR, floor_data()) as i32 as f64 , ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"_retainCeiling".as_ptr().cast_mut(), label: wide_ptr!("Retain ceiling framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_CEILING, floor_data()) as i32 as f64 , ..zeroed() }, Setting { page: wide_ptr!("Framing"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"The entire platform on this floor".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomMoldings".as_ptr().cast_mut(), label: wide_ptr!("Moldings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|default=Use room type defaults|edit=Edit individual moldings...".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomCovers".as_ptr().cast_mut(), label: wide_ptr!("Wall coverings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|none=None|edit=Edit wall coverings...".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.show".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.name".as_ptr().cast_mut(), label: wide_ptr!("Show name"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"name".as_ptr().cast_mut()) as i32 as f64), ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.dims".as_ptr().cast_mut(), label: wide_ptr!("Show dimensions"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"dims".as_ptr().cast_mut()) as i32 as f64), ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.area".as_ptr().cast_mut(), label: wide_ptr!("Show area"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"area".as_ptr().cast_mut()) as i32 as f64), ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.text".as_ptr().cast_mut(), label: wide_ptr!("Custom label"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.size".as_ptr().cast_mut(), label: wide_ptr!("Name text height"), type_: POSITIVE, initial: number(get(settings(plan()), c"roomLabels".as_ptr().cast_mut()), c"size".as_ptr().cast_mut(), 9.0f64), min: 0.1f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.angle".as_ptr().cast_mut(), label: wide_ptr!("Clockwise angle"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.absolute".as_ptr().cast_mut(), label: wide_ptr!("Absolute position"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.border".as_ptr().cast_mut(), label: wide_ptr!("Display border"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.fill".as_ptr().cast_mut(), label: wide_ptr!("Background (#RRGGBB)"), type_: HEX_COLOR, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"_labelParts".as_ptr().cast_mut(), label: wide_ptr!("Use default label content"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"_labelSize".as_ptr().cast_mut(), label: wide_ptr!("Use default text height"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"_labelPosition".as_ptr().cast_mut(), label: wide_ptr!("Center label automatically"), type_: CHECK_BOX, ..zeroed() }];
-    let mut combined: [Setting; 94] = [zeroed::<Setting>(); 94];
+    let mut fields: [Setting; 62] = [Setting { page: wide_ptr!("Room"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Room type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: types }, Setting { page: wide_ptr!("Room"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name (blank uses type)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_living".as_ptr().cast_mut(), label: wide_ptr!("Living area"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .living  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_conditioned".as_ptr().cast_mut(), label: wide_ptr!("Conditioned space"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  options .conditioned  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"roofOver".as_ptr().cast_mut(), label: wide_ptr!("Roof over this room"), type_: CHECK_BOX, initial:  (!(strcmp(room_kind( app .lib, plan(), tag), c"exterior".as_ptr().cast_mut()) == 0) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Interior dimensions"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut size  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Interior area"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut area  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_perimeter".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut perimeter  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Room"), path: c"_types".as_ptr().cast_mut(), label: wide_ptr!("Room types"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Define Room Types...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_above".as_ptr().cast_mut(), label: wide_ptr!("Floor above"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut above  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_ceilingElevation".as_ptr().cast_mut(), label: wide_ptr!("Ceiling elevation"), type_: DISTANCE, initial:  elev + h , min:  elev + 24.0f64 , max:  elev + 600.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_floorElevation".as_ptr().cast_mut(), label: wide_ptr!("Floor elevation"), type_: DISTANCE, initial:  elev + off , min:  elev - 120.0f64 , max:  elev + 120.0f64 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_below".as_ptr().cast_mut(), label: wide_ptr!("Floor below"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut below  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_rough".as_ptr().cast_mut(), label: wide_ptr!("Rough ceiling (R)"), type_: DISTANCE, initial:  (h - off) + floor_finish , min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_finished".as_ptr().cast_mut(), label: wide_ptr!("Finished ceiling (F)"), type_: DISTANCE, initial:   h - number(ceil0, c"finish".as_ptr().cast_mut(), 0.5f64)  - off , min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorOffset".as_ptr().cast_mut(), label: wide_ptr!("Relative floor height"), type_: DISTANCE, initial: off, min:   -120i32  as f64 , max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"structure.floorFinish".as_ptr().cast_mut(), label: wide_ptr!("Floor finish thickness"), type_: DISTANCE, initial: 0.75f64, min: 0.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_resetFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default finish thickness"), type_: CHECK_BOX, initial:  ( get(get(tag, c"structure".as_ptr().cast_mut()), c"floorFinish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_floorMaterial".as_ptr().cast_mut(), label: wide_ptr!("Floor"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_wallMaterial".as_ptr().cast_mut(), label: wide_ptr!("Walls facing this room"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_ceilingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Ceiling"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Materials"), path: c"_fillMode".as_ptr().cast_mut(), label: wide_ptr!("Plan fill"), type_: CHOICE, initial:  (if  get(tag, c"fill".as_ptr().cast_mut()) .is_null() { 0 } else { (if  ( *text(tag, c"fill".as_ptr().cast_mut())  as i32) != 0  { 2 } else { 1 }) }) as f64 , min: 0.0f64, max: 0.0f64, options: c"auto=Room type default|none=No fill|color=Solid color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill color (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|vaulted=Vaulted (shed)|cathedral=Cathedral|tray=Tray|coffered=Coffered|none=No ceiling".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.height".as_ptr().cast_mut(), label: wide_ptr!("Height above level"), type_: POSITIVE, initial: h, min: 24.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.finish".as_ptr().cast_mut(), label: wide_ptr!("Finish thickness"), type_: DISTANCE, initial: 0.5f64, min: 0.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"_resetCeilingFinish".as_ptr().cast_mut(), label: wide_ptr!("Use default ceiling finish"), type_: CHECK_BOX, initial:  ( get(ceil0, c"finish".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.adjustWalls".as_ptr().cast_mut(), label: wide_ptr!("Move walls with ceiling"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.pitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.direction".as_ptr().cast_mut(), label: wide_ptr!("Ridge or low side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|x=Horizontal|y=Vertical".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.flip".as_ptr().cast_mut(), label: wide_ptr!("Reverse slope"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"ceiling.followRoof".as_ptr().cast_mut(), label: wide_ptr!("Follow roof above"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"followHeight".as_ptr().cast_mut(), label: wide_ptr!("Height from walls"), type_: CHECK_BOX, initial:  ( get(ceil0, c"height".as_ptr().cast_mut()) .is_null() as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Ceiling"), path: c"_flat".as_ptr().cast_mut(), label: wide_ptr!("Flat ceiling over this room"), type_: CHECK_BOX, initial:  (( !is(ceil0, c"type".as_ptr().cast_mut(), c"vaulted".as_ptr().cast_mut()) && !is(ceil0, c"type".as_ptr().cast_mut(), c"cathedral".as_ptr().cast_mut())  && !is(ceil0, c"type".as_ptr().cast_mut(), c"none".as_ptr().cast_mut())) as i32) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayInset".as_ptr().cast_mut(), label: wide_ptr!("Tray inset"), type_: POSITIVE, initial: 18.0f64, min: 1.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRise".as_ptr().cast_mut(), label: wide_ptr!("Tray rise"), type_: POSITIVE, initial: 12.0f64, min: 1.0f64, max: 72.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.traySides".as_ptr().cast_mut(), label: wide_ptr!("Tray sides"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"vertical=Vertical|sloped=Sloped".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayRecess".as_ptr().cast_mut(), label: wide_ptr!("Raise center"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.trayCrown".as_ptr().cast_mut(), label: wide_ptr!("Crown molding"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.cofferSpacing".as_ptr().cast_mut(), label: wide_ptr!("Coffer spacing"), type_: POSITIVE, initial: 48.0f64, min: 12.0f64, max: 240.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamWidth".as_ptr().cast_mut(), label: wide_ptr!("Beam width"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Tray and coffers"), path: c"ceiling.beamDepth".as_ptr().cast_mut(), label: wide_ptr!("Beam depth"), type_: POSITIVE, initial: 6.0f64, min: 1.0f64, max: 36.0f64, ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_retainFloor".as_ptr().cast_mut(), label: wide_ptr!("Retain floor framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_FLOOR, floor_data()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_retainCeiling".as_ptr().cast_mut(), label: wide_ptr!("Retain ceiling framing"), type_: CHECK_BOX, initial:  frame_retained(plan(), FRAME_CEILING, floor_data()) as i32 as f64 , ..Default::default() }, Setting { page: wide_ptr!("Framing"), path: c"_scope".as_ptr().cast_mut(), label: wide_ptr!("Applies to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"The entire platform on this floor".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomMoldings".as_ptr().cast_mut(), label: wide_ptr!("Moldings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|default=Use room type defaults|edit=Edit individual moldings...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Moldings"), path: c"_roomCovers".as_ptr().cast_mut(), label: wide_ptr!("Wall coverings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=No change|none=None|edit=Edit wall coverings...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.show".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.name".as_ptr().cast_mut(), label: wide_ptr!("Show name"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"name".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.dims".as_ptr().cast_mut(), label: wide_ptr!("Show dimensions"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"dims".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelOptions.area".as_ptr().cast_mut(), label: wide_ptr!("Show area"), type_: CHECK_BOX, initial: (show_part(null_mut::<Json>(), label_type, label_defaults, c"area".as_ptr().cast_mut()) as i32 as f64), ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.text".as_ptr().cast_mut(), label: wide_ptr!("Custom label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.size".as_ptr().cast_mut(), label: wide_ptr!("Name text height"), type_: POSITIVE, initial: number(get(settings(plan()), c"roomLabels".as_ptr().cast_mut()), c"size".as_ptr().cast_mut(), 9.0f64), min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.angle".as_ptr().cast_mut(), label: wide_ptr!("Clockwise angle"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.absolute".as_ptr().cast_mut(), label: wide_ptr!("Absolute position"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical position"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.border".as_ptr().cast_mut(), label: wide_ptr!("Display border"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelSpec.fill".as_ptr().cast_mut(), label: wide_ptr!("Background (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelParts".as_ptr().cast_mut(), label: wide_ptr!("Use default label content"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelSize".as_ptr().cast_mut(), label: wide_ptr!("Use default text height"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"_labelPosition".as_ptr().cast_mut(), label: wide_ptr!("Center label automatically"), type_: CHECK_BOX, ..Default::default() }];
+    let mut combined: [Setting; 94] = [Setting::default(); 94];
     memcpy(
         (&raw mut combined as *mut Setting) as *mut c_void,
         (&raw mut fields as *mut Setting) as *mut c_void,
@@ -4432,7 +4424,7 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
         defaults: defaults,
         context: &raw mut options as *mut c_void,
         on_edit: room_options as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if (inspect_settings(&raw mut ui) as i32) != 0 && (room_finish_edit(temp, tag) as i32) != 0 {
         adopt_room_types(options.model);
@@ -4446,9 +4438,8 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
             while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
                 {
                     let group: i32 = if i != 0 { FRAME_CEILING } else { FRAME_FLOOR };
-                    if !get(temp, *(&raw mut retain as *mut *mut i8).offset(i as isize)).is_null()
-                        && (flag(temp, *(&raw mut retain as *mut *mut i8).offset(i as isize))
-                            as i32)
+                    if !get(temp, retain[i as usize]).is_null()
+                        && (flag(temp, retain[i as usize]) as i32)
                             != (frame_retained(plan(), group, floor_data()) as i32)
                     {
                         {
@@ -4458,16 +4449,13 @@ pub unsafe extern "C" fn room_specification(mut tag: *mut Json, mut index: i32) 
                                     plan(),
                                     group,
                                     floor_data(),
-                                    flag(
-                                        temp,
-                                        *(&raw mut retain as *mut *mut i8).offset(i as isize),
-                                    ),
+                                    flag(temp, retain[i as usize]),
                                 ) as i32))
                                 != 0;
                             *place
                         };
                     }
-                    unset(temp, *(&raw mut retain as *mut *mut i8).offset(i as isize));
+                    unset(temp, retain[i as usize]);
                 }
                 i += 1;
             }
@@ -4688,7 +4676,7 @@ unsafe fn change_label_parts(dst: *mut Json, values: *mut Json) {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let key: *mut i8 = *(&raw mut keys as *mut *mut i8).offset(i as isize);
+                let key: *mut i8 = keys[i as usize];
                 if get(values, key).is_null() {
                     {
                         i += 1;
@@ -4735,12 +4723,8 @@ unsafe fn copy_type(e: *mut Json, t: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(t, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
-                put(
-                    e,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                    copy(get(t, *(&raw mut keys as *mut *mut i8).offset(i as isize))),
-                );
+            if !get(t, keys[i as usize]).is_null() {
+                put(e, keys[i as usize], copy(get(t, keys[i as usize])));
             }
             i += 1;
         }
@@ -4750,7 +4734,7 @@ unsafe fn copy_type(e: *mut Json, t: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let key: *mut i8 = *(&raw mut slots as *mut *mut i8).offset(i as isize);
+                let key: *mut i8 = slots[i as usize];
                 put(
                     e,
                     key,
@@ -4818,10 +4802,7 @@ unsafe fn edit_room_types(
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let name: *mut i8 = text(
-                    changes,
-                    *(&raw mut slots as *mut *mut i8).offset(i as isize),
-                );
+                let name: *mut i8 = text(changes, slots[i as usize]);
                 if (*name as i32) != 0 && !catalog_install(p, catalog_material(p, name)) {
                     return false;
                 }
@@ -4853,9 +4834,8 @@ unsafe fn edit_room_types(
                                 size_of::<[i8; 64]>(),
                                 c"room-type-%d".as_ptr().cast_mut(),
                                 {
-                                    let place = &raw mut serial;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = serial;
+                                    serial += 1;
                                     old
                                 },
                             );
@@ -4978,17 +4958,8 @@ unsafe fn edit_room_types(
                     {
                         let mut i: i32 = 0;
                         while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                            if !get(changes, *(&raw mut keys as *mut *mut i8).offset(i as isize))
-                                .is_null()
-                            {
-                                put(
-                                    e,
-                                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                                    copy(get(
-                                        changes,
-                                        *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                                    )),
-                                );
+                            if !get(changes, keys[i as usize]).is_null() {
+                                put(e, keys[i as usize], copy(get(changes, keys[i as usize])));
                             }
                             i += 1;
                         }
@@ -4997,8 +4968,7 @@ unsafe fn edit_room_types(
                         let mut i: i32 = 0;
                         while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
                             {
-                                let slot: *mut i8 =
-                                    *(&raw mut slots as *mut *mut i8).offset(i as isize);
+                                let slot: *mut i8 = slots[i as usize];
                                 if !get(changes, slot).is_null() {
                                     put(
                                         e,
@@ -5125,12 +5095,8 @@ unsafe fn type_form(t: *mut Json) -> *mut Json {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
-            if (*text(form, *(&raw mut slots as *mut *mut i8).offset(i as isize))) == 0 {
-                setstr(
-                    form,
-                    *(&raw mut slots as *mut *mut i8).offset(i as isize),
-                    c"".as_ptr().cast_mut(),
-                );
+            if (*text(form, slots[i as usize])) == 0 {
+                setstr(form, slots[i as usize], c"".as_ptr().cast_mut());
             }
             i += 1;
         }
@@ -5163,15 +5129,11 @@ unsafe fn type_form(t: *mut Json) -> *mut Json {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            if get(parts, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
+            if get(parts, keys[i as usize]).is_null() {
                 setbool(
                     parts,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                    option(
-                        labels,
-                        *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                        true,
-                    ),
+                    keys[i as usize],
+                    option(labels, keys[i as usize], true),
                 );
             }
             i += 1;
@@ -5180,22 +5142,20 @@ unsafe fn type_form(t: *mut Json) -> *mut Json {
     return form;
 }
 
-static mut type_help: [u16; 222] = unsafe {
-    [
-        65u16, 32, 114, 111, 111, 109, 32, 116, 121, 112, 101, 32, 115, 101, 116, 115, 32, 116,
-        104, 101, 32, 102, 117, 110, 99, 116, 105, 111, 110, 44, 32, 97, 114, 101, 97, 32, 99, 97,
-        108, 99, 117, 108, 97, 116, 105, 111, 110, 115, 44, 32, 109, 111, 108, 100, 105, 110, 103,
-        115, 44, 32, 112, 108, 97, 110, 32, 102, 105, 108, 108, 44, 32, 108, 97, 98, 101, 108, 115,
-        32, 97, 110, 100, 32, 102, 105, 110, 105, 115, 104, 101, 115, 32, 102, 111, 114, 32, 114,
-        111, 111, 109, 115, 32, 111, 102, 32, 116, 104, 97, 116, 32, 116, 121, 112, 101, 46, 32,
-        82, 111, 111, 109, 115, 32, 116, 104, 97, 116, 32, 117, 115, 101, 32, 116, 104, 101, 32,
-        100, 101, 102, 97, 117, 108, 116, 32, 102, 105, 110, 105, 115, 104, 32, 102, 111, 108, 108,
-        111, 119, 32, 99, 104, 97, 110, 103, 101, 115, 32, 104, 101, 114, 101, 46, 32, 70, 105,
-        110, 105, 115, 104, 101, 115, 32, 112, 97, 105, 110, 116, 101, 100, 32, 111, 110, 32, 105,
-        110, 100, 105, 118, 105, 100, 117, 97, 108, 32, 114, 111, 111, 109, 115, 32, 115, 116, 97,
-        121, 32, 105, 110, 32, 112, 108, 97, 99, 101, 46, 0,
-    ]
-};
+static mut type_help: [u16; 222] = [
+    65u16, 32, 114, 111, 111, 109, 32, 116, 121, 112, 101, 32, 115, 101, 116, 115, 32, 116, 104,
+    101, 32, 102, 117, 110, 99, 116, 105, 111, 110, 44, 32, 97, 114, 101, 97, 32, 99, 97, 108, 99,
+    117, 108, 97, 116, 105, 111, 110, 115, 44, 32, 109, 111, 108, 100, 105, 110, 103, 115, 44, 32,
+    112, 108, 97, 110, 32, 102, 105, 108, 108, 44, 32, 108, 97, 98, 101, 108, 115, 32, 97, 110,
+    100, 32, 102, 105, 110, 105, 115, 104, 101, 115, 32, 102, 111, 114, 32, 114, 111, 111, 109,
+    115, 32, 111, 102, 32, 116, 104, 97, 116, 32, 116, 121, 112, 101, 46, 32, 82, 111, 111, 109,
+    115, 32, 116, 104, 97, 116, 32, 117, 115, 101, 32, 116, 104, 101, 32, 100, 101, 102, 97, 117,
+    108, 116, 32, 102, 105, 110, 105, 115, 104, 32, 102, 111, 108, 108, 111, 119, 32, 99, 104, 97,
+    110, 103, 101, 115, 32, 104, 101, 114, 101, 46, 32, 70, 105, 110, 105, 115, 104, 101, 115, 32,
+    112, 97, 105, 110, 116, 101, 100, 32, 111, 110, 32, 105, 110, 100, 105, 118, 105, 100, 117, 97,
+    108, 32, 114, 111, 111, 109, 115, 32, 115, 116, 97, 121, 32, 105, 110, 32, 112, 108, 97, 99,
+    101, 46, 0,
+];
 unsafe fn type_fields(
     owner: *mut c_void,
     model: *mut Json,
@@ -5231,7 +5191,7 @@ unsafe fn type_fields(
         );
         setstr(form, c"label".as_ptr().cast_mut(), &raw mut name as *mut i8);
     }
-    let mut fields: [Setting; 14] = [Setting { page: wide_ptr!("Type"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Type name"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Type"), path: c"fn".as_ptr().cast_mut(), label: wide_ptr!("Function"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|garage=Garage|porch=Porch|slab=Slab|deck=Deck|balcony=Balcony|court=Court|attic=Attic|open-below=Open below".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Type"), path: c"living".as_ptr().cast_mut(), label: wide_ptr!("Include in living area"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Type"), path: c"conditioned".as_ptr().cast_mut(), label: wide_ptr!("Conditioned"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Type"), path: c"_areaNote".as_ptr().cast_mut(), label: wide_ptr!("After changing function"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Area follows the new function unless changed here.".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Finishes"), path: c"floor".as_ptr().cast_mut(), label: wide_ptr!("Floor material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Finishes"), path: c"ceiling".as_ptr().cast_mut(), label: wide_ptr!("Ceiling material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Finishes"), path: c"_moldingMode".as_ptr().cast_mut(), label: wide_ptr!("Moldings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (many as i32) != 0  { c"keep=No change|floor=Use floor defaults|freeze=Keep current profiles".as_ptr().cast_mut() } else { c"keep=No change|floor=Use floor defaults|edit=Edit individual moldings...".as_ptr().cast_mut() } , ..zeroed() }, Setting { page: wide_ptr!("Finishes"), path: c"_fillMode".as_ptr().cast_mut(), label: wide_ptr!("Plan fill"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Default tint|none=No fill|color=Solid color".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Finishes"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill color (#RRGGBB)"), type_: HEX_COLOR, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.name".as_ptr().cast_mut(), label: wide_ptr!("Show name"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.dims".as_ptr().cast_mut(), label: wide_ptr!("Show dimensions"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.area".as_ptr().cast_mut(), label: wide_ptr!("Show area"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Defaults"), path: c"_restore".as_ptr().cast_mut(), label: wide_ptr!("Reset to original defaults"), type_: CHECK_BOX, ..zeroed() }];
+    let mut fields: [Setting; 14] = [Setting { page: wide_ptr!("Type"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Type name"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Type"), path: c"fn".as_ptr().cast_mut(), label: wide_ptr!("Function"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"interior=Interior|garage=Garage|porch=Porch|slab=Slab|deck=Deck|balcony=Balcony|court=Court|attic=Attic|open-below=Open below".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Type"), path: c"living".as_ptr().cast_mut(), label: wide_ptr!("Include in living area"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Type"), path: c"conditioned".as_ptr().cast_mut(), label: wide_ptr!("Conditioned"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Type"), path: c"_areaNote".as_ptr().cast_mut(), label: wide_ptr!("After changing function"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Area follows the new function unless changed here.".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Finishes"), path: c"floor".as_ptr().cast_mut(), label: wide_ptr!("Floor material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Finishes"), path: c"ceiling".as_ptr().cast_mut(), label: wide_ptr!("Ceiling material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Finishes"), path: c"_moldingMode".as_ptr().cast_mut(), label: wide_ptr!("Moldings"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (many as i32) != 0  { c"keep=No change|floor=Use floor defaults|freeze=Keep current profiles".as_ptr().cast_mut() } else { c"keep=No change|floor=Use floor defaults|edit=Edit individual moldings...".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("Finishes"), path: c"_fillMode".as_ptr().cast_mut(), label: wide_ptr!("Plan fill"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Default tint|none=No fill|color=Solid color".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Finishes"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill color (#RRGGBB)"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.name".as_ptr().cast_mut(), label: wide_ptr!("Show name"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.dims".as_ptr().cast_mut(), label: wide_ptr!("Show dimensions"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Label"), path: c"labelParts.area".as_ptr().cast_mut(), label: wide_ptr!("Show area"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Defaults"), path: c"_restore".as_ptr().cast_mut(), label: wide_ptr!("Reset to original defaults"), type_: CHECK_BOX, ..Default::default() }];
     let start: i32 = if (fixed as i32) != 0 {
         2
     } else {
@@ -5257,8 +5217,7 @@ unsafe fn type_fields(
                     let mut j: i32 = start;
                     while j < end {
                         {
-                            let key: *mut i8 =
-                                (*(&raw mut fields as *mut Setting).offset(j as isize)).path;
+                            let key: *mut i8 = fields[j as usize].path;
                             if json_stamp(0u64, property(form, key))
                                 != json_stamp(0u64, property(b, key))
                             {
@@ -5291,7 +5250,7 @@ unsafe fn type_fields(
         defaults: form,
         mixed: mixed,
         help: &raw mut type_help as *mut u16,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ok: bool = inspect_settings(&raw mut ui);
     if many {
@@ -5368,6 +5327,19 @@ struct RoomTypePanel {
     pub choice: [i8; 512],
     pub filling: bool,
 }
+impl Default for RoomTypePanel {
+    fn default() -> Self {
+        Self {
+            layout: Default::default(),
+            model: null_mut(),
+            types: null_mut(),
+            initial: null_mut(),
+            choice: [0; 512],
+            filling: false,
+        }
+    }
+}
+
 unsafe fn type_table(list: *mut c_void) {
     let mut columns: [*mut u16; 5] = [
         wide_ptr!("Name"),
@@ -5438,7 +5410,7 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
     };
     let edits: *mut Json = get((*d).model, c"roomTypeEdits".as_ptr().cast_mut());
     let mut first: i32 = -1i32;
-    let mut functions: Setting = Setting { options: c"interior=Interior|garage=Garage|porch=Porch|slab=Slab|deck=Deck|balcony=Balcony|court=Court|attic=Attic|open-below=Open below".as_ptr().cast_mut(), ..zeroed() };
+    let mut functions: Setting = Setting { options: c"interior=Interior|garage=Garage|porch=Porch|slab=Slab|deck=Deck|balcony=Balcony|court=Court|attic=Attic|open-below=Open below".as_ptr().cast_mut(), ..Default::default() };
     {
         let mut i: i32 = 0;
         while i < count(types) {
@@ -5508,7 +5480,7 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
                 }) != 0);
                 if row >= 0 && (pick as i32) != 0 {
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.stateMask = 2u32;
                         _macro_lvi.state = 2u32;
                         SendMessageW(
@@ -5530,7 +5502,7 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
     if first < 0 && count(types) != 0 {
         first = 0;
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = 2u32;
             _macro_lvi.state = 2u32;
             SendMessageW(list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
@@ -5538,7 +5510,7 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
     }
     if first >= 0 {
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = 1u32;
             _macro_lvi.state = 1u32;
             SendMessageW(
@@ -5581,62 +5553,60 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut RoomTypePanel);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 13] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 9,
-                    flags: MOVE_X,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 13] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 9,
+                flags: MOVE_X,
+            },
+        ];
         d = lp as *mut RoomTypePanel;
         SetWindowLongPtrW(
             h,
@@ -5721,7 +5691,7 @@ unsafe extern "C" fn type_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
     if cmd == 16 || cmd == 19 {
         (*d).filling = true;
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = 2u32;
             _macro_lvi.state = (if cmd == 16 { 2 } else { 0 }) as u32;
             SendMessageW(
@@ -5859,7 +5829,7 @@ unsafe fn type_editor(owner: *mut c_void, model: *mut Json, initial: *mut i8, ch
     let mut d: RoomTypePanel = RoomTypePanel {
         model: model,
         initial: initial,
-        ..zeroed()
+        ..Default::default()
     };
     if native_dialog(
         app.instance,
@@ -5965,16 +5935,14 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
                         && (set_room_ceiling(
                             &raw mut app.faces,
                             k,
-                            *(&raw mut ceiling_types as *mut *mut i8)
-                                .offset((cmd - FLAT_CEILING) as isize),
+                            CEILING_TYPES[(cmd - FLAT_CEILING) as usize],
                             0.0f64,
                         ) as i32)
                             != 0
                     {
                         (*tags.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         } as isize)) = (*app.faces.room.offset(k as isize)).tag;
                     }

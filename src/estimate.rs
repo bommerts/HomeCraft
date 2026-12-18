@@ -170,12 +170,12 @@ unsafe fn finish_name(p: *mut Json, a: *mut Json, slot: *mut i8, fallback: *mut 
     );
 }
 
-unsafe fn polygon_area(pts: *mut Json) -> f64 {
+fn polygon_area(pts: PlanRef<'_>) -> f64 {
     let mut a: f64 = 0.0f64;
     {
         let mut i: i32 = 0;
-        while i < count(pts) {
-            a += cross(xy(at(pts, i)), xy(at(pts, (i + 1) % count(pts))));
+        while i < pts.count() {
+            a += cross(pts.at(i).xy(), pts.at((i + 1) % pts.count()).xy());
             i += 1;
         }
     }
@@ -201,7 +201,7 @@ unsafe fn paint_finish(p: *mut Json, mat: *mut i8) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct CostDetails {
     pub parts: *mut Json,
     pub level: *mut Json,
@@ -610,7 +610,7 @@ unsafe fn room_lines(
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 11]>() / size_of::<*mut i8>()) as i32)) {
-            if prefix(mat, *(&raw mut exclude as *mut *mut i8).offset(i as isize)) {
+            if prefix(mat, exclude[i as usize]) {
                 floor = false;
             }
             i += 1;
@@ -797,27 +797,21 @@ unsafe fn rail_cost(rows: *mut Json, list: *mut RailList, level: bool) {
                 let r: RailRun = *(*list).runs.offset(j as isize);
                 let run0: f64 = dist(r.a, r.b);
                 if level {
-                    static mut names: [*mut i8; 6] = unsafe {
-                        [
-                            c"balusters".as_ptr().cast_mut(),
-                            c"open".as_ptr().cast_mut(),
-                            c"middle".as_ptr().cast_mut(),
-                            c"solid".as_ptr().cast_mut(),
-                            c"glass".as_ptr().cast_mut(),
-                            c"cable".as_ptr().cast_mut(),
-                        ]
-                    };
-                    static mut costs: [f64; 6] =
-                        unsafe { [55.0f64, 30.0f64, 36.0f64, 40.0f64, 180.0f64, 95.0f64] };
+                    const NAMES: [*mut i8; 6] = [
+                        c"balusters".as_ptr().cast_mut(),
+                        c"open".as_ptr().cast_mut(),
+                        c"middle".as_ptr().cast_mut(),
+                        c"solid".as_ptr().cast_mut(),
+                        c"glass".as_ptr().cast_mut(),
+                        c"cable".as_ptr().cast_mut(),
+                    ];
+                    static COSTS: [f64; 6] =
+                        [55.0f64, 30.0f64, 36.0f64, 40.0f64, 180.0f64, 95.0f64];
                     let mut k: i32 = 0;
                     {
                         let mut i: i32 = 0;
                         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                            if strcmp(
-                                *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                r.style,
-                            ) == 0
-                            {
+                            if strcmp(NAMES[i as usize], r.style) == 0 {
                                 k = i;
                             }
                             i += 1;
@@ -829,13 +823,13 @@ unsafe fn rail_cost(rows: *mut Json, list: *mut RailList, level: bool) {
                         &raw mut code as *mut i8,
                         size_of::<[i8; 64]>(),
                         c"railing-%s".as_ptr().cast_mut(),
-                        *(&raw mut names as *mut *mut i8).offset(k as isize),
+                        NAMES[k as usize],
                     );
                     snprintf(
                         &raw mut label as *mut i8,
                         size_of::<[i8; 80]>(),
                         c"Railing, %s".as_ptr().cast_mut(),
-                        *(&raw mut names as *mut *mut i8).offset(k as isize),
+                        NAMES[k as usize],
                     );
                     rate(
                         quantity(
@@ -846,7 +840,7 @@ unsafe fn rail_cost(rows: *mut Json, list: *mut RailList, level: bool) {
                             c"lf".as_ptr().cast_mut(),
                             run0 / 12.0f64,
                         ),
-                        *(&raw mut costs as *mut f64).offset(k as isize),
+                        COSTS[k as usize],
                     );
                     {
                         j += 1;
@@ -897,7 +891,7 @@ unsafe fn rail_cost(rows: *mut Json, list: *mut RailList, level: bool) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct StringerCost {
     pub runs: i32,
     pub length: f64,
@@ -911,13 +905,7 @@ unsafe extern "C" fn count_stringers(ctx: *mut c_void, t: *mut Tread) {
         (*cost).runs += 1;
         (*cost).length += 12.0f64;
     }
-    (*cost).length += hypot(
-        dist(
-            *(&raw mut (*t).front as *mut V).offset(0isize),
-            *(&raw mut (*t).back as *mut V).offset(0isize),
-        ),
-        (*t).step,
-    );
+    (*cost).length += hypot(dist((*t).front[0], (*t).back[0]), (*t).step);
 }
 
 #[repr(C)]
@@ -1482,11 +1470,11 @@ unsafe fn stem_cost(p: *mut Json, rows: *mut Json, w: *mut Json, faces: *mut Fac
             1.0f64,
             4.0f64,
         );
-        static mut sizes: [f64; 5] = unsafe { [3.5f64, 5.5f64, 7.25f64, 9.25f64, 11.25f64] };
-        static mut prices: [f64; 5] = unsafe { [1.35f64, 1.85f64, 2.6f64, 3.4f64, 4.3f64] };
+        static SIZES: [f64; 5] = [3.5f64, 5.5f64, 7.25f64, 9.25f64, 11.25f64];
+        static PRICES: [f64; 5] = [1.35f64, 1.85f64, 2.6f64, 3.4f64, 4.3f64];
         let mut size: i32 = 0;
         while (size < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32) - 1
-            && width > (*(&raw mut sizes as *mut f64).offset(size as isize)) + 0.01f64)
+            && width > SIZES[size as usize] + 0.01f64)
         {
             size += 1;
         }
@@ -1511,7 +1499,7 @@ unsafe fn stem_cost(p: *mut Json, rows: *mut Json, w: *mut Json, faces: *mut Fac
             &raw mut name as *mut i8,
             c"lf".as_ptr().cast_mut(),
             (len * qty * 1.05f64) / 12.0f64,
-            *(&raw mut prices as *mut f64).offset(size as isize),
+            PRICES[size as usize],
         );
         base_cost(
             rows,
@@ -1874,7 +1862,7 @@ unsafe fn wall_lines(
         c"kind".as_ptr().cast_mut(),
         c"railing".as_ptr().cast_mut(),
     ) {
-        let mut list: RailList = zeroed::<RailList>();
+        let mut list: RailList = RailList::default();
         railing_runs(p, w, &raw mut list);
         rail_cost(rows, &raw mut list, true);
         return;
@@ -2002,7 +1990,7 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
                             let e: RoofLine = *lines.offset(j as isize);
                             let o: *mut Json = e.plane;
                             let feet: f64 = e.span / 12.0f64;
-                            *(&raw mut len as *mut f64).offset(e.kind as isize) += feet;
+                            len[e.kind as usize] += feet;
                             if e.gutter {
                                 gutter += feet;
                                 spouts += (e.down_a as i32) + (e.down_b as i32);
@@ -2042,7 +2030,10 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
                             if (is(o, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
                                 && get(o, c"dormerId".as_ptr().cast_mut()).is_null()
                             {
-                                area += polygon_area(get(o, c"outline".as_ptr().cast_mut()));
+                                area += polygon_area(PlanRef::from_raw(get(
+                                    o,
+                                    c"outline".as_ptr().cast_mut(),
+                                )));
                             }
                         }
                         j += 1;
@@ -2056,11 +2047,11 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
         }
     }
     let drip: f64 = (if (option(sup, c"dripEdgeEave".as_ptr().cast_mut(), true) as i32) != 0 {
-        (*(&raw mut len as *mut f64).offset(EDGE_EAVE as isize))
+        len[EDGE_EAVE as usize]
     } else {
         0.0f64
     }) + (if (option(sup, c"dripEdgeGable".as_ptr().cast_mut(), true) as i32) != 0 {
-        (*(&raw mut len as *mut f64).offset(EDGE_RAKE as isize))
+        len[EDGE_RAKE as usize]
     } else {
         0.0f64
     });
@@ -2096,7 +2087,7 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
                 c"roof-ridge-vent-lf".as_ptr().cast_mut(),
                 c"Ridge vent".as_ptr().cast_mut(),
                 c"lf".as_ptr().cast_mut(),
-                ceil((*(&raw mut len as *mut f64).offset(EDGE_RIDGE as isize)) - 1e-09f64),
+                ceil(len[EDGE_RIDGE as usize] - 1e-09f64),
             ),
             4.75f64,
         );
@@ -2109,7 +2100,7 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
                 c"roof-valley-lf".as_ptr().cast_mut(),
                 c"Valley flashing".as_ptr().cast_mut(),
                 c"lf".as_ptr().cast_mut(),
-                ceil((*(&raw mut len as *mut f64).offset(EDGE_VALLEY as isize)) - 1e-09f64),
+                ceil(len[EDGE_VALLEY as usize] - 1e-09f64),
             ),
             4.5f64,
         );
@@ -2122,7 +2113,7 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
                 c"roof-wall-flashing-lf".as_ptr().cast_mut(),
                 c"Step and wall flashing".as_ptr().cast_mut(),
                 c"lf".as_ptr().cast_mut(),
-                ceil((*(&raw mut len as *mut f64).offset(EDGE_WALL as isize)) - 1e-09f64),
+                ceil(len[EDGE_WALL as usize] - 1e-09f64),
             ),
             3.0f64,
         );
@@ -2170,9 +2161,7 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
             c"Fascia board".as_ptr().cast_mut(),
             c"lf".as_ptr().cast_mut(),
             ceil(
-                ((*(&raw mut len as *mut f64).offset(EDGE_EAVE as isize))
-                    + (*(&raw mut len as *mut f64).offset(EDGE_RAKE as isize))
-                    + (*(&raw mut len as *mut f64).offset(EDGE_TOP as isize)))
+                (len[EDGE_EAVE as usize] + len[EDGE_RAKE as usize] + len[EDGE_TOP as usize])
                     * 1.05f64
                     - 1e-09f64,
             ),
@@ -2289,7 +2278,7 @@ unsafe fn roof_supplies(p: *mut Json, rows: *mut Json, level: *mut i8) {
     }
 }
 
-unsafe fn stock_feet(inches: f64) -> f64 {
+fn stock_feet(inches: f64) -> f64 {
     return clamp(ceil(inches / 24.0f64) * 2.0f64, 8.0f64, 20.0f64);
 }
 
@@ -2380,7 +2369,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                     c"concrete-steps".as_ptr().cast_mut(),
                     c"Concrete steps".as_ptr().cast_mut(),
                     c"ea".as_ptr().cast_mut(),
-                    *(&raw mut d.counts as *mut i32).offset(DK_STEP_BLOCK as isize) as f64,
+                    d.counts[DK_STEP_BLOCK as usize] as f64,
                 ),
                 95.0f64,
             );
@@ -2405,11 +2394,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
             &raw mut code as *mut i8,
             &raw mut label as *mut i8,
             c"lf".as_ptr().cast_mut(),
-            ceil(
-                (d.plank_length * 1.1f64
-                    + (*(&raw mut d.lengths as *mut f64).offset(DK_STEP as isize)))
-                    / 12.0f64,
-            ),
+            ceil((d.plank_length * 1.1f64 + d.lengths[DK_STEP as usize]) / 12.0f64),
         );
         if !boards.is_null() {
             setstr(
@@ -2511,7 +2496,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                 &raw mut code as *mut i8,
                 &raw mut label as *mut i8,
                 c"ea".as_ptr().cast_mut(),
-                *(&raw mut d.counts as *mut i32).offset(DK_POST as isize) as f64,
+                d.counts[DK_POST as usize] as f64,
             ),
             ((if d.post_width < 4.0f64 { 14 } else { 22 }) as f64),
         );
@@ -2534,7 +2519,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                 &raw mut code as *mut i8,
                 &raw mut label as *mut i8,
                 c"ea".as_ptr().cast_mut(),
-                (2 * (*(&raw mut d.counts as *mut i32).offset(DK_JOIST as isize))) as f64,
+                (2 * d.counts[DK_JOIST as usize]) as f64,
             ),
             1.6f64,
         );
@@ -2572,8 +2557,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                             &raw mut label as *mut i8,
                             c"lf".as_ptr().cast_mut(),
                             ceil(
-                                (*(&raw mut d.lengths as *mut f64)
-                                    .offset((if i != 0 { DK_LEDGER } else { DK_RIM }) as isize))
+                                d.lengths[(if i != 0 { DK_LEDGER } else { DK_RIM }) as usize]
                                     / 12.0f64,
                             ),
                         ),
@@ -2590,10 +2574,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                 c"ledger-lag".as_ptr().cast_mut(),
                 c"Ledger lag screws 1/2 x 4 in".as_ptr().cast_mut(),
                 c"ea".as_ptr().cast_mut(),
-                2.0f64
-                    * ceil(
-                        (*(&raw mut d.lengths as *mut f64).offset(DK_LEDGER as isize)) / 16.0f64,
-                    ),
+                2.0f64 * ceil(d.lengths[DK_LEDGER as usize] / 16.0f64),
             ),
             1.2f64,
         );
@@ -2618,7 +2599,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                 &raw mut code as *mut i8,
                 &raw mut label as *mut i8,
                 c"lf".as_ptr().cast_mut(),
-                ceil((*(&raw mut d.lengths as *mut f64).offset(DK_BEAM as isize)) / 12.0f64),
+                ceil(d.lengths[DK_BEAM as usize] / 12.0f64),
             ),
             (3.25f64 * (d.plies as f64) * d.beam_depth) / 9.25f64,
         );
@@ -2628,7 +2609,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
             c"footing-deck".as_ptr().cast_mut(),
             c"Deck footing, 16 in diameter x 42 in".as_ptr().cast_mut(),
             c"ea".as_ptr().cast_mut(),
-            *(&raw mut d.counts as *mut i32).offset(DK_FOOT as isize) as f64,
+            d.counts[DK_FOOT as usize] as f64,
         );
         if !pads.is_null() {
             snprintf(
@@ -2658,7 +2639,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                 c"stringer-pt-2x12".as_ptr().cast_mut(),
                 c"Stair stringer, 2x12 treated".as_ptr().cast_mut(),
                 c"ea".as_ptr().cast_mut(),
-                *(&raw mut d.counts as *mut i32).offset(DK_STRINGER as isize) as f64,
+                d.counts[DK_STRINGER as usize] as f64,
             ),
             28.0f64,
         );
@@ -2669,7 +2650,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                 c"landing-pad".as_ptr().cast_mut(),
                 c"Concrete landing pad".as_ptr().cast_mut(),
                 c"ea".as_ptr().cast_mut(),
-                *(&raw mut d.counts as *mut i32).offset(DK_PAD as isize) as f64,
+                d.counts[DK_PAD as usize] as f64,
             ),
             140.0f64,
         );
@@ -2680,7 +2661,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                 c"deck-skirt".as_ptr().cast_mut(),
                 c"Skirt boards".as_ptr().cast_mut(),
                 c"lf".as_ptr().cast_mut(),
-                ceil((*(&raw mut d.lengths as *mut f64).offset(DK_SKIRT as isize)) / 12.0f64),
+                ceil(d.lengths[DK_SKIRT as usize] / 12.0f64),
             ),
             6.0f64,
         );
@@ -2692,7 +2673,7 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
             c"deck-gate".as_ptr().cast_mut(),
             c"Deck gate with hardware".as_ptr().cast_mut(),
             c"ea".as_ptr().cast_mut(),
-            *(&raw mut d.counts as *mut i32).offset(DK_GATE as isize) as f64,
+            d.counts[DK_GATE as usize] as f64,
         ),
         180.0f64,
     );
@@ -2703,11 +2684,11 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
             c"porch-beam".as_ptr().cast_mut(),
             c"Porch beam, 3-ply 2x10 wrapped".as_ptr().cast_mut(),
             c"lf".as_ptr().cast_mut(),
-            ceil((*(&raw mut d.lengths as *mut f64).offset(DK_LINTEL as isize)) / 12.0f64),
+            ceil(d.lengths[DK_LINTEL as usize] / 12.0f64),
         ),
         14.0f64,
     );
-    if (*(&raw mut d.counts as *mut i32).offset(DK_LINTEL as isize)) != 0 {
+    if d.counts[DK_LINTEL as usize] != 0 {
         rate(
             quantity(
                 rows,
@@ -2715,12 +2696,12 @@ unsafe fn deck_cost(p: *mut Json, rows: *mut Json, mut d: Deck) {
                 c"porch-post".as_ptr().cast_mut(),
                 c"Porch post, 6x6 wrapped".as_ptr().cast_mut(),
                 c"ea".as_ptr().cast_mut(),
-                *(&raw mut d.counts as *mut i32).offset(DK_COLUMN as isize) as f64,
+                d.counts[DK_COLUMN as usize] as f64,
             ),
             85.0f64,
         );
     }
-    if d.rails.n != 0 && (*(&raw mut d.counts as *mut i32).offset(DK_GATE as isize)) == 0 {
+    if d.rails.n != 0 && d.counts[DK_GATE as usize] == 0 {
         let mut len: f64 = 0.0f64;
         {
             let mut i: i32 = 0;
@@ -2782,16 +2763,14 @@ unsafe fn cost_code(out: *mut i8, cap: usize, key: *mut i8) {
             {
                 if isalnum(*p as i32) != 0 {
                     (*out.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = tolower(*p as i32) as i8;
                 } else if n == 0 || (*out.offset((n - 1usize) as isize) as i32) != 45 {
                     (*out.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = 45 as i8;
                 }
@@ -3010,8 +2989,8 @@ unsafe fn counter_price(mat: *mut i8) -> f64 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(mat, *(&raw mut codes as *mut *mut i8).offset(i as isize)) == 0 {
-                return *(&raw mut price as *mut f64).offset(i as isize);
+            if strcmp(mat, codes[i as usize]) == 0 {
+                return price[i as usize];
             }
             i += 1;
         }
@@ -3187,11 +3166,9 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         );
                     }
                 }
-                let mut bs: [Basin; 2] = [zeroed::<Basin>(); 2];
+                let mut bs: [Basin; 2] = [Basin::default(); 2];
                 let count0: i32 = cabinet_basins(c, &raw mut bs as *mut Basin);
-                if count0 != 0
-                    && ((*(&raw mut bs as *mut Basin).offset(0isize)).cooktop as i32) != 0
-                {
+                if count0 != 0 && (bs[0].cooktop as i32) != 0 {
                     rate(
                         quantity(
                             rows,
@@ -3205,17 +3182,17 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                     );
                 } else if count0 != 0 {
                     let type_: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if ((*(&raw mut bs as *mut Basin).offset(0isize)).vessel as i32) != 0 {
+                        (if (bs[0].vessel as i32) != 0 {
                             c"Vessel".as_ptr().cast_mut()
                         } else {
-                            (if ((*(&raw mut bs as *mut Basin).offset(0isize)).oval as i32) != 0 {
+                            (if (bs[0].oval as i32) != 0 {
                                 c"Undermount".as_ptr().cast_mut()
                             } else {
                                 c"Integrated".as_ptr().cast_mut()
                             })
                         })
                     } else {
-                        (if ((*(&raw mut bs as *mut Basin).offset(0isize)).apron as i32) != 0 {
+                        (if (bs[0].apron as i32) != 0 {
                             c"Farmhouse".as_ptr().cast_mut()
                         } else {
                             (if count0 == 2 {
@@ -3241,17 +3218,17 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         c"kitchen".as_ptr().cast_mut()
                     };
                     let variant: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if ((*(&raw mut bs as *mut Basin).offset(0isize)).vessel as i32) != 0 {
+                        (if (bs[0].vessel as i32) != 0 {
                             c"vessel".as_ptr().cast_mut()
                         } else {
-                            (if ((*(&raw mut bs as *mut Basin).offset(0isize)).oval as i32) != 0 {
+                            (if (bs[0].oval as i32) != 0 {
                                 c"undermount".as_ptr().cast_mut()
                             } else {
                                 c"integrated".as_ptr().cast_mut()
                             })
                         })
                     } else {
-                        (if ((*(&raw mut bs as *mut Basin).offset(0isize)).apron as i32) != 0 {
+                        (if (bs[0].apron as i32) != 0 {
                             c"farmhouse".as_ptr().cast_mut()
                         } else {
                             (if count0 == 2 {
@@ -3292,17 +3269,17 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         variant,
                     );
                     let desc: *mut i8 = if (c.vanity as i32) != 0 {
-                        (if ((*(&raw mut bs as *mut Basin).offset(0isize)).vessel as i32) != 0 {
+                        (if (bs[0].vessel as i32) != 0 {
                             c"Vessel lavatory sink".as_ptr().cast_mut()
                         } else {
-                            (if ((*(&raw mut bs as *mut Basin).offset(0isize)).oval as i32) != 0 {
+                            (if (bs[0].oval as i32) != 0 {
                                 c"Undermount lavatory sink".as_ptr().cast_mut()
                             } else {
                                 c"Integrated vanity top bowl".as_ptr().cast_mut()
                             })
                         })
                     } else {
-                        (if ((*(&raw mut bs as *mut Basin).offset(0isize)).apron as i32) != 0 {
+                        (if (bs[0].apron as i32) != 0 {
                             c"Farmhouse (apron) sink".as_ptr().cast_mut()
                         } else {
                             (if count0 == 2 {
@@ -3329,16 +3306,12 @@ pub unsafe extern "C" fn cabinet_takeoff(p: *mut Json, rows: *mut Json, level: *
                         (if (c.vanity as i32) != 0 {
                             140
                         } else {
-                            (if ((*(&raw mut bs as *mut Basin).offset(0isize)).apron as i32) != 0 {
-                                650
-                            } else {
-                                320
-                            })
+                            (if (bs[0].apron as i32) != 0 { 650 } else { 320 })
                         }) as f64,
                     );
                     cost_alias(bowl, &raw mut legacy as *mut i8);
                     cost_ref(bowl, o);
-                    if (*(&raw mut bs as *mut Basin).offset(0isize)).show_faucet {
+                    if bs[0].show_faucet {
                         rate(
                             quantity(
                                 rows,
@@ -3828,7 +3801,7 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
                     }
                 }
                 let ring: *mut Json = site_polygon(o);
-                let area: f64 = polygon_area(ring);
+                let area: f64 = polygon_area(PlanRef::from_raw(ring));
                 let sf: f64 = area / 144.0f64;
                 drop(ring);
                 if terrain {
@@ -4204,7 +4177,7 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
         let b: Bounds = site_bounds(p);
         let wh: V = sub(b.hi, b.lo);
         let mut area: f64 = if count(get(t, c"perimeter".as_ptr().cast_mut())) >= 3 {
-            polygon_area(get(t, c"perimeter".as_ptr().cast_mut()))
+            polygon_area(PlanRef::from_raw(get(t, c"perimeter".as_ptr().cast_mut())))
         } else {
             (wh.x * wh.y)
         };
@@ -4212,7 +4185,7 @@ unsafe fn selected_landscape(p: *mut Json, rows: *mut Json, scope: *mut Json) {
         {
             let mut i: i32 = 0;
             while i < count(loops) {
-                area -= polygon_area(at(loops, i));
+                area -= polygon_area(PlanRef::from_raw(at(loops, i)));
                 i += 1;
             }
         }
@@ -4594,7 +4567,7 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json = get(p, *(&raw mut groups as *mut *mut i8).offset(k as isize));
+                let a: *mut Json = get(p, groups[k as usize]);
                 {
                     let mut i: i32 = 0;
                     'cycle3: while i < count(a) {
@@ -4832,14 +4805,14 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                         break 'cases4;
                                     }
                                     2 => {
-                                        let mut cost: StringerCost = zeroed::<StringerCost>();
+                                        let mut cost: StringerCost = StringerCost::default();
                                         let layout: StairLayout = stair_layout(
                                             p,
                                             o,
                                             count_stringers as *mut c_void,
                                             &raw mut cost as *mut c_void,
                                         );
-                                        let mut list: RailList = zeroed::<RailList>();
+                                        let mut list: RailList = RailList::default();
                                         stair_rails(p, o, &raw mut list);
                                         rail_cost(rows, &raw mut list, false);
                                         if layout.risers > 0 {
@@ -4992,9 +4965,7 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
                                                 ceil(length(vec(o)) / 12.0f64 - 1e-06f64),
                                             ),
                                             if size != 0 {
-                                                (plies
-                                                    * (*(&raw mut price as *mut f64)
-                                                        .offset((size / 2 - 2) as isize)))
+                                                (plies * price[(size / 2 - 2) as usize])
                                             } else {
                                                 (round(
                                                     num(o, c"width".as_ptr().cast_mut())
@@ -5155,37 +5126,35 @@ pub unsafe extern "C" fn line_amounts(r: *mut Json) {
     );
 }
 
-static mut categories: [*mut i8; 22] = unsafe {
-    [
-        c"Subfloor".as_ptr().cast_mut(),
-        c"Framing".as_ptr().cast_mut(),
-        c"Roofing".as_ptr().cast_mut(),
-        c"Siding".as_ptr().cast_mut(),
-        c"Insulation".as_ptr().cast_mut(),
-        c"Wallboard".as_ptr().cast_mut(),
-        c"Flooring".as_ptr().cast_mut(),
-        c"Foundation".as_ptr().cast_mut(),
-        c"Doors".as_ptr().cast_mut(),
-        c"Windows".as_ptr().cast_mut(),
-        c"Cabinets".as_ptr().cast_mut(),
-        c"Appliance".as_ptr().cast_mut(),
-        c"Fixtures".as_ptr().cast_mut(),
-        c"Furniture".as_ptr().cast_mut(),
-        c"Electrical".as_ptr().cast_mut(),
-        c"Hardware".as_ptr().cast_mut(),
-        c"Interior Trim".as_ptr().cast_mut(),
-        c"Exterior Trim".as_ptr().cast_mut(),
-        c"Decks-Walks".as_ptr().cast_mut(),
-        c"Landscaping".as_ptr().cast_mut(),
-        c"Masonry".as_ptr().cast_mut(),
-        c"General".as_ptr().cast_mut(),
-    ]
-};
+const CATEGORIES: [*mut i8; 22] = [
+    c"Subfloor".as_ptr().cast_mut(),
+    c"Framing".as_ptr().cast_mut(),
+    c"Roofing".as_ptr().cast_mut(),
+    c"Siding".as_ptr().cast_mut(),
+    c"Insulation".as_ptr().cast_mut(),
+    c"Wallboard".as_ptr().cast_mut(),
+    c"Flooring".as_ptr().cast_mut(),
+    c"Foundation".as_ptr().cast_mut(),
+    c"Doors".as_ptr().cast_mut(),
+    c"Windows".as_ptr().cast_mut(),
+    c"Cabinets".as_ptr().cast_mut(),
+    c"Appliance".as_ptr().cast_mut(),
+    c"Fixtures".as_ptr().cast_mut(),
+    c"Furniture".as_ptr().cast_mut(),
+    c"Electrical".as_ptr().cast_mut(),
+    c"Hardware".as_ptr().cast_mut(),
+    c"Interior Trim".as_ptr().cast_mut(),
+    c"Exterior Trim".as_ptr().cast_mut(),
+    c"Decks-Walks".as_ptr().cast_mut(),
+    c"Landscaping".as_ptr().cast_mut(),
+    c"Masonry".as_ptr().cast_mut(),
+    c"General".as_ptr().cast_mut(),
+];
 #[no_mangle]
 pub unsafe extern "C" fn cost_category(index: i32) -> *mut i8 {
     return (if (index >= 0 && index < ((size_of::<[*mut i8; 22]>() / size_of::<*mut i8>()) as i32))
     {
-        (*(&raw mut categories as *mut *mut i8).offset(index as isize))
+        CATEGORIES[index as usize]
     } else {
         null_mut::<i8>()
     });
@@ -5195,7 +5164,7 @@ unsafe fn category_index(s: *mut i8) -> i32 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 22]>() / size_of::<*mut i8>()) as i32)) {
-            if _stricmp(s, *(&raw mut categories as *mut *mut i8).offset(i as isize)) == 0 {
+            if _stricmp(s, CATEGORIES[i as usize]) == 0 {
                 return i;
             }
             i += 1;
@@ -5207,8 +5176,7 @@ unsafe fn category_index(s: *mut i8) -> i32 {
 unsafe fn classify_line(r: *mut Json) {
     let s: *mut i8 = text(r, c"category".as_ptr().cast_mut());
     let code: *mut i8 = text(r, c"code".as_ptr().cast_mut());
-    let mut mapped: *mut i8 =
-        *(&raw mut categories as *mut *mut i8).offset(category_index(s) as isize);
+    let mut mapped: *mut i8 = CATEGORIES[category_index(s) as usize];
     let mut aliases: [[*mut i8; 2]; 20] = [
         [
             c"Appliances".as_ptr().cast_mut(),
@@ -5326,10 +5294,7 @@ unsafe fn classify_line(r: *mut Json) {
         {
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                if prefix(
-                    code,
-                    *(&raw mut floor_codes as *mut *mut i8).offset(k as isize),
-                ) {
+                if prefix(code, floor_codes[k as usize]) {
                     mapped = c"Subfloor".as_ptr().cast_mut();
                 }
                 k += 1;
@@ -5338,10 +5303,7 @@ unsafe fn classify_line(r: *mut Json) {
         {
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                if prefix(
-                    code,
-                    *(&raw mut roof_codes as *mut *mut i8).offset(k as isize),
-                ) {
+                if prefix(code, roof_codes[k as usize]) {
                     mapped = c"Roofing".as_ptr().cast_mut();
                 }
                 k += 1;
@@ -5496,7 +5458,7 @@ unsafe fn price_line(p: *mut Json, r: *mut Json, catalog: bool) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let k: *mut i8 = *(&raw mut fields as *mut *mut i8).offset(i as isize);
+                let k: *mut i8 = fields[i as usize];
                 let initial: f64 = if i == 3 {
                     setting(
                         s,
@@ -5560,7 +5522,7 @@ unsafe fn price_line(p: *mut Json, r: *mut Json, catalog: bool) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let k: *mut i8 = *(&raw mut keys as *mut *mut i8).offset(i as isize);
+                let k: *mut i8 = keys[i as usize];
                 let v: *mut i8 = value(
                     exact,
                     k,
@@ -5611,8 +5573,7 @@ pub unsafe extern "C" fn list_summary(report: *mut Json, tax: f64) {
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                        *(&raw mut total as *mut f64).offset(j as isize) +=
-                            num(r, *(&raw mut keys as *mut *mut i8).offset(j as isize));
+                        total[j as usize] += num(r, keys[j as usize]);
                         j += 1;
                     }
                 }
@@ -5624,22 +5585,10 @@ pub unsafe extern "C" fn list_summary(report: *mut Json, tax: f64) {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             {
-                if !(fpclassify(
-                    2,
-                    1,
-                    -1i32,
-                    -2i32,
-                    0,
-                    *(&raw mut total as *mut f64).offset(j as isize) as f64,
-                ) <= 0)
-                {
+                if !(fpclassify(2, 1, -1i32, -2i32, 0, total[j as usize] as f64) <= 0) {
                     setbool(report, c"limited".as_ptr().cast_mut(), true);
                 }
-                setnum(
-                    report,
-                    *(&raw mut keys as *mut *mut i8).offset(j as isize),
-                    *(&raw mut total as *mut f64).offset(j as isize),
-                );
+                setnum(report, keys[j as usize], total[j as usize]);
             }
             j += 1;
         }
@@ -5649,7 +5598,7 @@ pub unsafe extern "C" fn list_summary(report: *mut Json, tax: f64) {
     setnum(
         report,
         c"tax".as_ptr().cast_mut(),
-        ((*(&raw mut total as *mut f64).offset(0isize)) * tax) / 100.0f64,
+        (total[0] * tax) / 100.0f64,
     );
     setnum(
         report,
@@ -5872,7 +5821,7 @@ unsafe fn takeoff_member(rows: *mut Json, m: *mut Timber) {
     let stock: *mut Lumber = lumber((*m).size);
     let mut code: [i8; 128] = [0; 128];
     let mut name: [i8; 160] = [0; 160];
-    if (*m).span > 0.0f64 && (*(&raw mut (*m).label as *mut i8).offset(0isize) as i32) != 0 {
+    if (*m).span > 0.0f64 && ((*m).label[0] as i32) != 0 {
         strcpy(&raw mut code as *mut i8, c"truss-".as_ptr().cast_mut());
         let mut j: usize = 6usize;
         {
@@ -5880,27 +5829,23 @@ unsafe fn takeoff_member(rows: *mut Json, m: *mut Timber) {
             while ((*x as i32) != 0 && j + 1usize < size_of::<[i8; 128]>()) {
                 {
                     if isalnum(*x as i32) != 0 {
-                        (*(&raw mut code as *mut i8).offset({
-                            let place = &raw mut j;
-                            let old = *place;
-                            *place += 1;
+                        code[{
+                            let old = j;
+                            j += 1;
                             old
-                        } as isize)) = tolower(*x as i32) as i8;
-                    } else if (*(&raw mut code as *mut i8).offset((j - 1usize) as isize) as i32)
-                        != 45
-                    {
-                        (*(&raw mut code as *mut i8).offset({
-                            let place = &raw mut j;
-                            let old = *place;
-                            *place += 1;
+                        } as usize] = tolower(*x as i32) as i8;
+                    } else if (code[(j - 1usize) as usize] as i32) != 45 {
+                        code[{
+                            let old = j;
+                            j += 1;
                             old
-                        } as isize)) = 45 as i8;
+                        } as usize] = 45 as i8;
                     }
                 }
                 x = x.add(1);
             }
         }
-        (*(&raw mut code as *mut i8).offset(j as isize)) = 0 as i8;
+        code[j as usize] = 0 as i8;
         rate(
             quantity(
                 rows,
@@ -5956,7 +5901,7 @@ unsafe fn takeoff_member(rows: *mut Json, m: *mut Timber) {
         let mut i: i32 = 0;
         'cycle2: while (i < ((size_of::<[Takeoff; 24]>() / size_of::<Takeoff>()) as i32)) {
             {
-                let item: Takeoff = *(&raw mut timber_items as *mut Takeoff).offset(i as isize);
+                let item: Takeoff = timber_items[i as usize];
                 if !(strcmp((*m).role, item.role) == 0) {
                     {
                         i += 1;
@@ -6204,12 +6149,8 @@ unsafe fn frame_costs(
                     < ((size_of::<[HouseFramePart0; 256]>() / size_of::<HouseFramePart0>()) as i32)
                     && (is(at(levels, i), c"id".as_ptr().cast_mut(), level) as i32) != 0)
                 {
-                    floor_sf = (*(&raw mut f.areas as *mut HouseFramePart0).offset(i as isize))
-                        .subfloor
-                        / 144.0f64;
-                    roof_sf = (*(&raw mut f.areas as *mut HouseFramePart0).offset(i as isize))
-                        .sheathing
-                        / 144.0f64;
+                    floor_sf = f.areas[i as usize].subfloor / 144.0f64;
+                    roof_sf = f.areas[i as usize].sheathing / 144.0f64;
                     break 'cycle4;
                 }
                 i += 1;
@@ -6243,17 +6184,9 @@ unsafe fn frame_costs(
                             < ((size_of::<[HouseFramePart0; 256]>() / size_of::<HouseFramePart0>())
                                 as i32))
                         {
-                            if (*(&raw mut f.areas as *mut HouseFramePart0).offset(k as isize))
-                                .subfloor
-                                > 144.0f64
-                            {
+                            if f.areas[k as usize].subfloor > 144.0f64 {
                                 qty += ceil(
-                                    (((*(&raw mut f.areas as *mut HouseFramePart0)
-                                        .offset(k as isize))
-                                    .subfloor
-                                        / 144.0f64)
-                                        * 1.08f64)
-                                        / 32.0f64,
+                                    ((f.areas[k as usize].subfloor / 144.0f64) * 1.08f64) / 32.0f64,
                                 );
                             }
                             k += 1;
@@ -6436,7 +6369,7 @@ unsafe fn paint_span_area(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FinishRooms {
     pub plan: *mut Json,
     pub ceilings: *mut Json,
@@ -6475,12 +6408,8 @@ unsafe fn finish_piece(
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(w, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
-                put(
-                    piece,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                    copy(get(w, *(&raw mut keys as *mut *mut i8).offset(i as isize))),
-                );
+            if !get(w, keys[i as usize]).is_null() {
+                put(piece, keys[i as usize], copy(get(w, keys[i as usize])));
             }
             i += 1;
         }
@@ -6818,7 +6747,7 @@ unsafe fn ceiling_share(room: *mut FinishRooms, tag: *mut Json, m: RoomMeasure) 
     );
 }
 
-unsafe fn sheets(area: f64) -> f64 {
+fn sheets(area: f64) -> f64 {
     return if area > 144.0f64 {
         ceil((area * 1.08f64) / ((144 * 32) as f64))
     } else {
@@ -7024,11 +6953,11 @@ unsafe fn in_room(o: *mut Json, room: Room, level: *mut i8) -> bool {
             && (get(v0, c"x".as_ptr().cast_mut()).is_null()
                 || get(v0, c"y".as_ptr().cast_mut()).is_null()))
         {
-            v0 = get(o, *(&raw mut points as *mut *mut i8).offset(j as isize));
+            v0 = get(o, points[j as usize]);
             j += 1;
         }
     }
-    let mut pos: V = zeroed::<V>();
+    let mut pos: V = V::default();
     if !get(v0, c"x".as_ptr().cast_mut()).is_null() && !get(v0, c"y".as_ptr().cast_mut()).is_null()
     {
         pos = xy(v0);
@@ -7052,12 +6981,12 @@ unsafe fn in_room(o: *mut Json, room: Room, level: *mut i8) -> bool {
             c"path".as_ptr().cast_mut(),
         ];
         let mut n: i32 = 0;
-        pos = zeroed::<V>();
+        pos = V::default();
         {
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32) && n == 0) {
                 {
-                    let a: *mut Json = get(o, *(&raw mut keys as *mut *mut i8).offset(k as isize));
+                    let a: *mut Json = get(o, keys[k as usize]);
                     {
                         let mut i: i32 = 0;
                         while i < count(a) {
@@ -7133,7 +7062,7 @@ unsafe fn takeoff_subset(p: *mut Json, scope: *mut Json) -> *mut Json {
     let mut f: Faces = if !tag.is_null() {
         detect(p, level)
     } else {
-        zeroed::<Faces>()
+        Faces::default()
     };
     let ri: i32 = if !tag.is_null() {
         room_at(&raw mut f, pt(tag, c"at".as_ptr().cast_mut()))
@@ -7193,7 +7122,7 @@ unsafe fn takeoff_subset(p: *mut Json, scope: *mut Json) -> *mut Json {
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 24]>() / size_of::<*mut i8>()) as i32)) {
-                        if strcmp(key, *(&raw mut groups as *mut *mut i8).offset(j as isize)) == 0 {
+                        if strcmp(key, groups[j as usize]) == 0 {
                             filter = true;
                         }
                         j += 1;
@@ -7284,17 +7213,8 @@ unsafe fn opening_frame_costs(report: *mut Json, plan0: *mut Json, work: *mut Js
                     {
                         let mut k: i32 = 0;
                         while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                            if !get(plan0, *(&raw mut keys as *mut *mut i8).offset(k as isize))
-                                .is_null()
-                            {
-                                put(
-                                    local,
-                                    *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                                    copy(get(
-                                        plan0,
-                                        *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                                    )),
-                                );
+                            if !get(plan0, keys[k as usize]).is_null() {
+                                put(local, keys[k as usize], copy(get(plan0, keys[k as usize])));
                             }
                             k += 1;
                         }
@@ -7431,7 +7351,7 @@ unsafe fn calculate(
         }
     }
     let index: *mut WallIndex = wall_index(walls);
-    let mut room: FinishRooms = zeroed::<FinishRooms>();
+    let mut room: FinishRooms = FinishRooms::default();
     if has_rooms {
         room.plan = node(OBJECT);
         room.ceilings = node(OBJECT);
@@ -7615,7 +7535,7 @@ unsafe fn calculate(
                     }
                 }
                 if scope.is_null() {
-                    let mut list: RailList = zeroed::<RailList>();
+                    let mut list: RailList = RailList::default();
                     well_guards(p, i, &raw mut faces, &raw mut list);
                     rail_cost(rows, &raw mut list, true);
                 }
@@ -8280,9 +8200,8 @@ unsafe fn floor_orders(p: *mut Json, report: *mut Json, frame: *mut HouseFrame) 
                                 }
                             }
                             if {
-                                let place = &raw mut allocations;
-                                *place += 1;
-                                *place
+                                allocations += 1;
+                                allocations
                             } > 4096 * 4
                             {
                                 setbool(report, c"limited".as_ptr().cast_mut(), true);
@@ -8461,7 +8380,7 @@ unsafe fn build_list(p: *mut Json, source: *mut Json, sum: bool) -> *mut Json {
         } else {
             node(OBJECT)
         }),
-        ..zeroed()
+        ..Default::default()
     };
     let split_floors: bool = !selected && count(levels) > 1;
     let mut frame: HouseFrame = zeroed::<HouseFrame>();
@@ -8687,7 +8606,7 @@ pub unsafe extern "C" fn materials_list(p: *mut Json, source: *mut Json, sum: bo
         while k < count(levels) {
             {
                 let level: *mut Json = at(levels, k);
-                let mut f: Faces = zeroed::<Faces>();
+                let mut f: Faces = Faces::default();
                 let mut scanned: bool = false;
                 {
                     let mut j: i32 = 0;
@@ -8802,10 +8721,7 @@ pub unsafe extern "C" fn estimate_csv(f: *mut c_void) -> bool {
                                 fputc(44, f);
                             }
                             if j < 5 {
-                                csv_cell(
-                                    f,
-                                    text(r, *(&raw mut columns as *mut *mut i8).offset(j as isize)),
-                                );
+                                csv_cell(f, text(r, columns[j as usize]));
                             } else {
                                 fprintf(
                                     f,
@@ -8814,7 +8730,7 @@ pub unsafe extern "C" fn estimate_csv(f: *mut c_void) -> bool {
                                     } else {
                                         c"%.2f".as_ptr().cast_mut()
                                     },
-                                    num(r, *(&raw mut columns as *mut *mut i8).offset(j as isize)),
+                                    num(r, columns[j as usize]),
                                 );
                             }
                         }

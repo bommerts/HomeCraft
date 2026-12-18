@@ -10,11 +10,11 @@ unsafe fn fixture(o: *mut Json) -> *mut Json {
     return get(item_of(o), c"fx".as_ptr().cast_mut());
 }
 
-unsafe fn thousandth(x: f64) -> f64 {
+fn thousandth(x: f64) -> f64 {
     return round(x * 1000.0f64) / 1000.0f64;
 }
 
-unsafe fn at_precision(q: V) -> V {
+fn at_precision(q: V) -> V {
     return v(thousandth(q.x), thousandth(q.y));
 }
 
@@ -184,7 +184,7 @@ pub unsafe extern "C" fn support_at(
 
 unsafe fn remember_support(o: *mut Json, parent: *mut Json, dz: f64) {
     let h: *mut Json = put(o, c"host".as_ptr().cast_mut(), node(OBJECT));
-    let mut local: V = zeroed::<V>();
+    let mut local: V = V::default();
     let mut lr: f64 = 0.0f64;
     if !parent.is_null() {
         local = at_precision(rotate(
@@ -556,16 +556,14 @@ unsafe fn rugs_first(objects: *mut Json) {
                 (*items.offset(
                     (if (floor_covering(o) as i32) != 0 {
                         {
-                            let place = &raw mut start;
-                            let old = *place;
-                            *place += 1;
+                            let old = start;
+                            start += 1;
                             old
                         }
                     } else {
                         {
-                            let place = &raw mut end;
-                            let old = *place;
-                            *place += 1;
+                            let old = end;
+                            end += 1;
                             old
                         }
                     }) as isize,
@@ -748,7 +746,7 @@ pub unsafe extern "C" fn counter_cutout(o: *mut Json) -> *mut Json {
         let mut i: i32 = 0;
         while i < n {
             {
-                let mut q: V = zeroed::<V>();
+                let mut q: V = V::default();
                 if bath {
                     let a: f64 = (2.0f64 * 3.141592653589793f64 * (i as f64)) / (n as f64);
                     let x: f64 = cos(a);
@@ -906,7 +904,7 @@ pub unsafe extern "C" fn fixture_schedule(p: *mut Json, level: *mut i8) -> *mut 
                         continue 'cycle1;
                     }
                 }
-                let mut rooms: Faces = zeroed::<Faces>();
+                let mut rooms: Faces = Faces::default();
                 let mut ready: bool = false;
                 {
                     let mut i: i32 = 0;
@@ -1381,7 +1379,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Label"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -1391,7 +1389,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 24.0f64,
             min: minimum,
             max: 6000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -1401,7 +1399,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 24.0f64,
             min: minimum,
             max: 6000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -1411,7 +1409,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 24.0f64,
             min: minimum,
             max: 6000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -1421,46 +1419,45 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -1200i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
             path: c"rotation".as_ptr().cast_mut(),
             label: wide_ptr!("Rotation in degrees"),
             type_: DEGREES,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
             path: c"mirrored".as_ptr().cast_mut(),
             label: wide_ptr!("Mirror"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
             path: c"x".as_ptr().cast_mut(),
             label: wide_ptr!("Center X"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
             path: c"y".as_ptr().cast_mut(),
             label: wide_ptr!("Center Y"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         },
     ];
-    let mut f: [Setting; 64] = [zeroed::<Setting>(); 64];
+    let mut f: [Setting; 64] = [Setting::default(); 64];
     let mut n: i32 = 0;
     if count(types) > 1 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"catalogId".as_ptr().cast_mut(),
             label: wide_ptr!("Type"),
@@ -1486,30 +1483,28 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
         ) as i32)
             != 0
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"props.followTerrain".as_ptr().cast_mut(),
             label: wide_ptr!("Sits on terrain"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let p: *mut Json = plan();
     let mut counter_height: [i8; 64] = [0; 64];
     let mut stack_height: [i8; 64] = [0; 64];
     if (*text(fx, c"spec".as_ptr().cast_mut())) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"_spec".as_ptr().cast_mut(),
             label: wide_ptr!("Specification"),
@@ -1518,7 +1513,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: text(fx, c"spec".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         };
     }
     if needs_surface(o) {
@@ -1534,12 +1529,11 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             } else {
                 text(item_of(parent), c"name".as_ptr().cast_mut())
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Position"),
                 path: c"_host".as_ptr().cast_mut(),
                 label: if (counter as i32) != 0 {
@@ -1552,14 +1546,13 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: name,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Position"),
                 path: c"_supportOffset".as_ptr().cast_mut(),
                 label: if (counter as i32) != 0 {
@@ -1573,20 +1566,19 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
                 ),
                 min: -1200i32 as f64,
                 max: 12000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         } else {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Position"),
                 path: c"placeOnSupport".as_ptr().cast_mut(),
                 label: wide_ptr!("Place on supporting surface"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if counter {
@@ -1595,12 +1587,11 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
                 num(o, c"elevation".as_ptr().cast_mut()) - standard_offset(o),
                 p,
             );
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Position"),
                 path: c"_counter".as_ptr().cast_mut(),
                 label: wide_ptr!("Counter height"),
@@ -1609,7 +1600,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut counter_height as *mut i8,
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
@@ -1618,18 +1609,17 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
         c"id".as_ptr().cast_mut(),
         c"fx-fireplace-masonry".as_ptr().cast_mut(),
     ) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"inWall".as_ptr().cast_mut(),
             label: wide_ptr!("Built into wall"),
             type_: CHECK_BOX,
             initial: masonry_in_wall(plan(), o) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut optional: [Setting; 29] = [
@@ -1639,14 +1629,14 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Extend to ceiling"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fixture"),
             path: c"props.dispenser".as_ptr().cast_mut(),
             label: wide_ptr!("Ice and water dispenser"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fixture"),
@@ -1657,7 +1647,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"closed=Closed|open=Open".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fixture"),
@@ -1665,14 +1655,14 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Spout and valve"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fixture"),
             path: c"props.shower".as_ptr().cast_mut(),
             label: wide_ptr!("Shower head"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fixture"),
@@ -1683,7 +1673,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"left=Left|right=Right".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fireplace"),
@@ -1691,7 +1681,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Fire lit"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fireplace"),
@@ -1701,7 +1691,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 36.0f64,
             min: 6.0f64,
             max: 180.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fireplace"),
@@ -1711,7 +1701,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 29.0f64,
             min: 6.0f64,
             max: 180.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fireplace"),
@@ -1719,7 +1709,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Mantel"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fireplace"),
@@ -1729,7 +1719,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 54.0f64,
             min: 6.0f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fireplace"),
@@ -1739,7 +1729,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 18.0f64,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fireplace"),
@@ -1749,7 +1739,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 1.0f64,
             min: 0.0f64,
             max: 96.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Fireplace"),
@@ -1757,7 +1747,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Hearth pad"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Chimney"),
@@ -1780,7 +1770,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
                     .as_ptr()
                     .cast_mut()
             },
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Chimney"),
@@ -1790,7 +1780,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 30.0f64,
             min: 12.0f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Chimney"),
@@ -1800,7 +1790,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 20.0f64,
             min: 12.0f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Chimney"),
@@ -1813,7 +1803,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             options: c"ceiling=To ceiling|roof=Through roof|none=None"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
@@ -1821,7 +1811,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Include chairs"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
@@ -1841,7 +1831,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             } else {
                 4
             }) as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
@@ -1854,7 +1844,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             options: c"counter=Counter (24 in)|bar=Bar (30 in)"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
@@ -1867,7 +1857,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             options: c"upholstered=Upholstered|panel=Panel|slat=Slats"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
@@ -1877,7 +1867,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 4.0f64,
             min: 0.0f64,
             max: 12.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
@@ -1885,14 +1875,14 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Show books"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
             path: c"props.cover".as_ptr().cast_mut(),
             label: wide_ptr!("Cover"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
@@ -1900,7 +1890,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Fire lit"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Furniture"),
@@ -1911,7 +1901,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"open=Open|closed=Closed".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1921,7 +1911,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 800.0f64,
             min: 0.0f64,
             max: 200000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1931,32 +1921,21 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             initial: 2700.0f64,
             min: 1000.0f64,
             max: 15000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[Setting; 29]>() / size_of::<Setting>()) as i32)) {
-            if (!get(
-                defaults,
-                (*(&raw mut optional as *mut Setting).offset(i as isize))
-                    .path
-                    .offset(6isize),
-            )
-            .is_null()
+            if (!get(defaults, optional[i as usize].path.offset(6isize)).is_null()
                 || (i == 0 && (flag(fx, c"toCeiling".as_ptr().cast_mut()) as i32) != 0))
-                && (!has_lights(o)
-                    || wcscmp(
-                        (*(&raw mut optional as *mut Setting).offset(i as isize)).page,
-                        wide_ptr!("Lighting"),
-                    ) != 0)
+                && (!has_lights(o) || wcscmp(optional[i as usize].page, wide_ptr!("Lighting")) != 0)
             {
-                (*(&raw mut f as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                f[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = *(&raw mut optional as *mut Setting).offset(i as isize);
+                } as usize] = optional[i as usize];
             }
             i += 1;
         }
@@ -1967,25 +1946,23 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             c"kind".as_ptr().cast_mut(),
             c"Fireplace".as_ptr().cast_mut(),
         ) {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Fireplace"),
                 path: c"props.surround".as_ptr().cast_mut(),
                 label: wide_ptr!("Surround"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         } else {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Fixture"),
                 path: c"props.surround".as_ptr().cast_mut(),
                 label: wide_ptr!("Surround walls"),
@@ -1996,19 +1973,18 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
                 options: c"three=Three walls|back=Back only|none=None"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
-    let mut stack: Chimney = zeroed::<Chimney>();
+    let mut stack: Chimney = Chimney::default();
     if chimney_info(p, o, &raw mut stack) {
         plan_length(&raw mut stack_height as *mut i8, stack.top, p);
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Chimney"),
             path: c"_top".as_ptr().cast_mut(),
             label: wide_ptr!("Top elevation"),
@@ -2017,7 +1993,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut stack_height as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut title: [u16; 256] = [0; 256];
@@ -2032,9 +2008,9 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
         fields: &raw mut f as *mut Setting,
         count: n,
         defaults: initial,
-        ..zeroed()
+        ..Default::default()
     };
-    let mut panel: LightPanel = zeroed::<LightPanel>();
+    let mut panel: LightPanel = LightPanel::default();
     let light: bool = has_lights(o);
     if light {
         append_light_fields(&raw mut ui, &raw mut f as *mut Setting, &raw mut panel, o);
@@ -2128,13 +2104,8 @@ unsafe fn shelf_model(s: *mut Scene, o: *mut Json, base: f64) {
     {
         let mut j: i32 = 0;
         while j < 3 {
-            (*(&raw mut books as *mut u32).offset(j as isize)) = surface_finish(
-                s,
-                o,
-                *(&raw mut slots as *mut *mut i8).offset(j as isize),
-                null_mut::<i8>(),
-                6443842u32,
-            );
+            books[j as usize] =
+                surface_finish(s, o, slots[j as usize], null_mut::<i8>(), 6443842u32);
             j += 1;
         }
     }
@@ -2172,7 +2143,7 @@ unsafe fn shelf_model(s: *mut Scene, o: *mut Json, base: f64) {
                         z + thick
                             + fmin(11.0f64, step - thick - 1.0f64)
                                 * (0.77f64 + (((j * 17 + i * 3) % 9) as f64) * 0.025f64),
-                        *(&raw mut books as *mut u32).offset(((i + j * 2) % 3) as isize),
+                        books[((i + j * 2) % 3) as usize],
                     );
                     x += width + 0.05f64;
                     j += 1;

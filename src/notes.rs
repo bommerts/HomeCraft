@@ -219,7 +219,7 @@ pub unsafe extern "C" fn note_rows(
     return rows;
 }
 
-unsafe fn macro_char(c: i8, first: bool) -> bool {
+fn macro_char(c: i8, first: bool) -> bool {
     return (((((c as i32) == 95) || (((c as i32) >= 65) && ((c as i32) <= 90)))
         || (((c as i32) >= 97) && ((c as i32) <= 122)))
         || (!first && ((((c as i32) >= 48) && ((c as i32) <= 57)) || ((c as i32) == 46))));
@@ -353,7 +353,7 @@ unsafe fn builtin_macro(p: *mut Json, level: *mut i8, name: *mut i8, buf: *mut i
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Expansion {
     pub s: *mut i8,
     pub n: usize,
@@ -483,7 +483,7 @@ pub unsafe extern "C" fn expand_with_macros(
 ) -> *mut i8 {
     let mut out: Expansion = Expansion {
         macros: macros,
-        ..zeroed()
+        ..Default::default()
     };
     expand_part(
         (&raw mut out),
@@ -878,7 +878,7 @@ pub unsafe extern "C" fn note_box(p: *mut Json, o: *mut Json) -> NoteBox {
         } else {
             text(style, c"fill".as_ptr().cast_mut())
         }),
-        ..zeroed()
+        ..Default::default()
     };
     if flag(o, c"rich".as_ptr().cast_mut()) {
         (b).width = fmax(0.0f64, num(o, c"width".as_ptr().cast_mut()));
@@ -926,7 +926,7 @@ pub unsafe extern "C" fn note_box(p: *mut Json, o: *mut Json) -> NoteBox {
 pub unsafe extern "C" fn free_note_box(b: *mut NoteBox) {
     free(((*b).content as *mut c_void));
     free(((*b).lines as *mut c_void));
-    (*b) = zeroed::<NoteBox>();
+    (*b) = NoteBox::default();
 }
 
 #[no_mangle]
@@ -957,7 +957,7 @@ struct TextChange {
     pub text0: *mut i8,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct NoteSearch {
     pub query: *mut u16,
     pub replacement: *mut u16,
@@ -1191,7 +1191,7 @@ pub unsafe extern "C" fn rename_macro(
         match_case: true,
         replace: true,
         budget: (((32u32 * 1024u32) * 1024u32) as usize),
-        ..zeroed()
+        ..Default::default()
     };
     (f).qn = (wcslen((f).query) as i32);
     (f).rn = (wcslen((f).replacement) as i32);
@@ -1246,25 +1246,23 @@ pub unsafe extern "C" fn rename_macro(
 }
 
 unsafe fn searched_object_group(group: *mut i8) -> bool {
-    static mut skip: [*mut i8; 15] = unsafe {
-        [
-            c"levels".as_ptr().cast_mut(),
-            c"layerSets".as_ptr().cast_mut(),
-            c"userLayers".as_ptr().cast_mut(),
-            c"textures".as_ptr().cast_mut(),
-            c"wallTypes".as_ptr().cast_mut(),
-            c"roomTypes".as_ptr().cast_mut(),
-            c"renderBackdrops".as_ptr().cast_mut(),
-            c"layoutImages".as_ptr().cast_mut(),
-            c"cadImports".as_ptr().cast_mut(),
-            c"cadData".as_ptr().cast_mut(),
-            c"framingOverview".as_ptr().cast_mut(),
-            c"layerLocks".as_ptr().cast_mut(),
-            c"rendering".as_ptr().cast_mut(),
-            c"renderViews".as_ptr().cast_mut(),
-            c"layers3d".as_ptr().cast_mut(),
-        ]
-    };
+    static mut skip: [*mut i8; 15] = [
+        c"levels".as_ptr().cast_mut(),
+        c"layerSets".as_ptr().cast_mut(),
+        c"userLayers".as_ptr().cast_mut(),
+        c"textures".as_ptr().cast_mut(),
+        c"wallTypes".as_ptr().cast_mut(),
+        c"roomTypes".as_ptr().cast_mut(),
+        c"renderBackdrops".as_ptr().cast_mut(),
+        c"layoutImages".as_ptr().cast_mut(),
+        c"cadImports".as_ptr().cast_mut(),
+        c"cadData".as_ptr().cast_mut(),
+        c"framingOverview".as_ptr().cast_mut(),
+        c"layerLocks".as_ptr().cast_mut(),
+        c"rendering".as_ptr().cast_mut(),
+        c"renderViews".as_ptr().cast_mut(),
+        c"layers3d".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
@@ -1300,7 +1298,7 @@ unsafe fn scan_plan_text(
         replace: replace,
         budget: (((32u32 * 1024u32) * 1024u32) as usize),
         results: results,
-        ..zeroed()
+        ..Default::default()
     };
     (f).qn = (wcslen((f).query) as i32);
     (f).rn = (wcslen((f).replacement) as i32);

@@ -1,253 +1,380 @@
-use crate::*;
+//! Measurement parsing and display. Lengths are stored in inches. The plan picks
+//! the unit that people type and read.
+use crate::{get, is, number, settings, text, Json, FEET, MM};
+use std::{borrow::Cow, ffi::CStr};
+
+const UNIT_NAMES: [&CStr; 5] = [c"ft-in", c"in", c"mm", c"cm", c"m"];
+
+/// Display names indexed by unit, kept as a C array for the dialogs.
 #[no_mangle]
-pub static mut unit_names: [*mut i8; 5] = unsafe {
-    [
-        c"ft-in".as_ptr().cast_mut(),
-        c"in".as_ptr().cast_mut(),
-        c"mm".as_ptr().cast_mut(),
-        c"cm".as_ptr().cast_mut(),
-        c"m".as_ptr().cast_mut(),
-    ]
-};
-static mut factors: [f64; 5] = unsafe { [1.0f64, 1.0f64, 25.4f64, 2.54f64, 0.0254f64] };
+pub static mut unit_names: [*mut i8; 5] = [
+    UNIT_NAMES[0].as_ptr().cast_mut(),
+    UNIT_NAMES[1].as_ptr().cast_mut(),
+    UNIT_NAMES[2].as_ptr().cast_mut(),
+    UNIT_NAMES[3].as_ptr().cast_mut(),
+    UNIT_NAMES[4].as_ptr().cast_mut(),
+];
+
+/// Discriminants match the C constants `FEET` through `METERS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+    FeetInches,
+    Inches,
+    Millimeters,
+    Centimeters,
+    Meters,
+}
+
+impl Unit {
+    const ALL: [Self; 5] = [
+        Self::FeetInches,
+        Self::Inches,
+        Self::Millimeters,
+        Self::Centimeters,
+        Self::Meters,
+    ];
+
+    fn from_id(id: i32) -> Option<Self> {
+        Self::ALL.get(usize::try_from(id).ok()?).copied()
+    }
+
+    fn from_name(name: &CStr) -> Option<Self> {
+        let index = UNIT_NAMES.iter().position(|&known| known == name)?;
+        Some(Self::ALL[index])
+    }
+
+    fn from_suffix(suffix: &str) -> Option<Self> {
+        match suffix {
+            "\"" | "in" | "inch" | "inches" => Some(Self::Inches),
+            "mm" => Some(Self::Millimeters),
+            "cm" => Some(Self::Centimeters),
+            "m" => Some(Self::Meters),
+            _ => None,
+        }
+    }
+
+    /// How many of this unit make one inch. Feet and inches count in inches.
+    fn per_inch(self) -> f64 {
+        match self {
+            Self::FeetInches | Self::Inches => 1.0,
+            Self::Millimeters => 25.4,
+            Self::Centimeters => 2.54,
+            Self::Meters => 0.0254,
+        }
+    }
+}
+
+/// The characters `isspace` accepts. Rust's ASCII test leaves out vertical tab.
+fn is_space(c: char) -> bool {
+    matches!(c, '\t'..='\r' | ' ')
+}
+
+fn skip_space(s: &str) -> &str {
+    s.trim_start_matches(is_space)
+}
+
+/// Lower the case, drop thousands separators and straighten typographic quotes.
+/// Only ASCII can appear in a valid length, so reject everything else.
+fn normalize(input: &str) -> Option<String> {
+    const LIMIT: usize = 127;
+    let mut out = String::with_capacity(input.len().min(LIMIT));
+    for c in input.chars() {
+        if out.len() >= LIMIT {
+            return None;
+        }
+        match c {
+            ',' => {}
+            '\u{2019}' | '\u{2032}' => out.push('\''),
+            '\u{201d}' | '\u{2033}' => out.push('"'),
+            c if c.is_ascii() => out.push(c.to_ascii_lowercase()),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Read plain digits with an optional point and return the remaining text.
+/// Exponents and hexadecimal stay in the remainder, where no unit matches them.
+fn decimal(s: &str) -> Option<(f64, &str)> {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let s = skip_space(s);
+    let mut end = digits(s);
+    if s[end..].starts_with('.') {
+        end += 1;
+        end += digits(&s[end..]);
+    }
+    let (value, rest) = s.split_at(end);
+    let value: f64 = value.parse().ok()?;
+    value.is_finite().then_some((value, rest))
+}
+
+/// Read `6`, `11/16` or `6 11/16` and return the text after trailing space.
+fn mixed(s: &str) -> Option<(f64, &str)> {
+    let (first, after) = decimal(s)?;
+    let rest = skip_space(after);
+    let spaced = rest.len() < after.len();
+    let (whole, numerator, rest) = if let Some(rest) = rest.strip_prefix('/') {
+        (0.0, first, rest)
+    } else if spaced && rest.starts_with(|c: char| c.is_ascii_digit()) {
+        let (numerator, rest) = decimal(rest)?;
+        (first, numerator, rest.strip_prefix('/')?)
+    } else {
+        return Some((first, rest));
+    };
+    let (denominator, rest) = decimal(rest)?;
+    (denominator != 0.0).then(|| (whole + numerator / denominator, skip_space(rest)))
+}
+
+/// Remove a feet mark or word, but leave the inches that may follow it.
+fn strip_feet(s: &str) -> Option<&str> {
+    ["'", "ft", "feet", "foot"]
+        .iter()
+        .find_map(|mark| s.strip_prefix(mark))
+}
+
+/// Convert typed text to inches. `unit` applies when the text names no unit.
+/// The caller checks the range.
+fn parse_length(input: &str, mut unit: Unit) -> Option<f64> {
+    let input = normalize(input)?;
+    let s = input.trim_matches(is_space);
+    let (sign, s) = match s.strip_prefix('-') {
+        Some(rest) => (-1.0, rest),
+        None => (1.0, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (mut value, mut rest) = mixed(s)?;
+    if let Some(after) = strip_feet(rest) {
+        // A hyphen may join feet and inches, as in 12'-6".
+        let after = skip_space(after);
+        let after = after.strip_prefix('-').map_or(after, skip_space);
+        let (inches, after) = if after.is_empty() {
+            (0.0, after)
+        } else {
+            mixed(after)?
+        };
+        // Metric units cannot follow feet.
+        if after.starts_with(['m', 'c']) {
+            return None;
+        }
+        value = value * 12.0 + inches;
+        unit = Unit::Inches;
+        rest = after;
+    }
+    if !rest.is_empty() {
+        unit = Unit::from_suffix(rest)?;
+    }
+    Some(sign * value / unit.per_inch())
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+fn metric_text(inches: f64, unit: Unit, places: i32) -> String {
+    let places = match (usize::try_from(places), unit) {
+        (Ok(places @ 0..=6), _) => places,
+        (_, Unit::Millimeters) => 0,
+        (_, Unit::Centimeters) => 1,
+        _ => 3,
+    };
+    let value = inches * unit.per_inch();
+    // Whole units round halves away from zero, unlike the formatter.
+    let digits = if places == 0 {
+        format!("{:.0}", value.round())
+    } else {
+        format!("{value:.places$}")
+    };
+    let digits = if places == 0 {
+        digits.as_str()
+    } else {
+        digits.trim_end_matches('0').trim_end_matches('.')
+    };
+    let digits = if digits == "-0" { "0" } else { digits };
+    let name = UNIT_NAMES[unit as usize].to_string_lossy();
+    format!("{digits} {name}")
+}
+
+fn imperial_text(inches: f64, show_feet: bool, fraction: i32) -> String {
+    let fraction = match fraction {
+        1..=64 => i64::from(fraction),
+        _ => 8,
+    };
+    let total = (inches.abs() * fraction as f64).round() as i64;
+    let (whole, part) = (total / fraction, total % fraction);
+    let (feet, whole) = if show_feet {
+        (whole / 12, whole % 12)
+    } else {
+        (0, whole)
+    };
+    let mut out = String::new();
+    if inches < 0.0 {
+        out.push('-');
+    }
+    if feet != 0 {
+        out += &format!("{feet}' ");
+    }
+    if whole != 0 || feet != 0 || part == 0 {
+        out += &whole.to_string();
+        if part != 0 {
+            out.push(' ');
+        }
+    }
+    if part != 0 {
+        let divisor = gcd(fraction, part);
+        out += &format!("{}/{}", part / divisor, fraction / divisor);
+    }
+    out.push('"');
+    out
+}
+
+fn measurement_text(inches: f64, unit: i32, fraction: i32, places: i32) -> Cow<'static, str> {
+    if !inches.is_finite() || inches.abs() > 1e8 {
+        return "?".into();
+    }
+    match Unit::from_id(unit) {
+        Some(unit @ (Unit::Millimeters | Unit::Centimeters | Unit::Meters)) => {
+            metric_text(inches, unit, places).into()
+        }
+        None if unit >= MM => "?".into(),
+        unit => imperial_text(inches, unit == Some(Unit::FeetInches), fraction).into(),
+    }
+}
+
+/// Group the whole digits in threes. Leave the sign and any fraction alone.
+fn group_thousands(number: &str) -> String {
+    let (whole, tail) = number.split_at(number.find('.').unwrap_or(number.len()));
+    let (sign, digits) = whole.split_at(usize::from(whole.starts_with('-')));
+    let mut out = String::with_capacity(number.len() + digits.len() / 3);
+    out += sign;
+    for (i, digit) in digits.chars().enumerate() {
+        if i != 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out += tail;
+    out
+}
+
+fn area_text(square_inches: f64, metric: bool) -> Cow<'static, str> {
+    if !square_inches.is_finite() || square_inches.abs() > 1e25 {
+        return "?".into();
+    }
+    let (value, name) = if metric {
+        let tenths = (square_inches * 0.0254 * 0.0254 * 10.0).round();
+        (tenths / 10.0, "m\u{b2}")
+    } else {
+        ((square_inches / 144.0).round(), "sq ft")
+    };
+    let value = if value == 0.0 { 0.0 } else { value }; // Drop the sign of -0.
+    let places = usize::from(metric && value != value.trunc());
+    let digits = group_thousands(&format!("{value:.places$}"));
+    format!("{digits} {name}").into()
+}
+
+fn fraction_setting(value: f64) -> i32 {
+    if (1.0..=64.0).contains(&value) {
+        value.round() as i32
+    } else {
+        8
+    }
+}
+
+fn decimals_setting(value: f64) -> i32 {
+    value.round().clamp(-1.0, 6.0) as i32
+}
+
+/// Copy a label and its NUL into a C buffer.
+///
+/// # Safety
+/// `out` must be writable for 64 bytes, the size every caller declares.
+unsafe fn write_label(out: *mut i8, label: &str) {
+    const CAPACITY: usize = 64;
+    debug_assert!(label.len() < CAPACITY);
+    let n = label.len().min(CAPACITY - 1);
+    // SAFETY: at most 64 bytes are written. The label is a separate Rust string.
+    unsafe {
+        out.copy_from_nonoverlapping(label.as_ptr().cast(), n);
+        out.add(n).write(0);
+    }
+}
+
+/// # Safety
+/// `p` must be null or a live plan.
+unsafe fn display_number(p: *mut Json, key: &CStr, fallback: f64) -> f64 {
+    // SAFETY: the JSON lookups accept null and missing members.
+    unsafe {
+        let display = get(settings(p), c"unitDisplay".as_ptr().cast_mut());
+        number(display, key.as_ptr().cast_mut(), fallback)
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn units(p: *mut Json) -> i32 {
-    let u: *mut i8 = text(
-        get(settings(p), c"unitDisplay".as_ptr().cast_mut()),
-        c"units".as_ptr().cast_mut(),
-    );
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(u, *(&raw mut unit_names as *mut *mut i8).offset(i as isize)) == 0 {
-                return i;
-            }
-            i += 1;
+    // SAFETY: JSON lookups accept null and always return a terminated string,
+    // which stays alive while the plan does.
+    unsafe {
+        let display = get(settings(p), c"unitDisplay".as_ptr().cast_mut());
+        let name = CStr::from_ptr(text(display, c"units".as_ptr().cast_mut()));
+        if let Some(unit) = Unit::from_name(name) {
+            unit as i32
+        } else if is(
+            p,
+            c"units".as_ptr().cast_mut(),
+            c"metric".as_ptr().cast_mut(),
+        ) {
+            MM
+        } else {
+            FEET
         }
     }
-    return if (is(
-        p,
-        c"units".as_ptr().cast_mut(),
-        c"metric".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        MM
-    } else {
-        FEET
-    };
-}
-
-unsafe fn skip(mut s: *mut i8) -> *mut i8 {
-    while isspace((*s as u8) as i32) != 0 {
-        s = s.add(1);
-    }
-    return s;
-}
-
-unsafe fn decimal(s: *mut *mut i8, x: *mut f64) -> bool {
-    let p: *mut i8 = skip(*s);
-    if isdigit((*p as u8) as i32) == 0 && (*p as i32) != 46 {
-        return false;
-    }
-    let mut end: *mut i8 = p;
-    while isdigit((*end as u8) as i32) != 0 {
-        end = end.add(1);
-    }
-    if (*end as i32) == 46 {
-        end = end.add(1);
-        while isdigit((*end as u8) as i32) != 0 {
-            end = end.add(1);
-        }
-    }
-    (*x) = strtod(p, s);
-    return ((*s) == end && (*s) != p && fpclassify(2, 1, -1i32, -2i32, 0, *x as f64) <= 0);
-}
-
-unsafe fn mixed(s: *mut *mut i8, x: *mut f64) -> bool {
-    let mut a: f64 = 0.0;
-    let mut b: f64 = 0.0f64;
-    let mut d: f64 = 0.0;
-    if !decimal(s, &raw mut a) {
-        return false;
-    }
-    let end: *mut i8 = *s;
-    (*s) = skip(*s);
-    if (*(*s) as i32) == 47 {
-        b = a;
-        a = 0.0f64;
-    } else if (*s) != end && isdigit((*(*s) as u8) as i32) != 0 {
-        if !decimal(s, &raw mut b) || (*(*s) as i32) != 47 {
-            return false;
-        }
-    } else {
-        (*x) = a;
-        return true;
-    }
-    {
-        let place = s;
-        *place = (*place).add(1);
-        *place
-    };
-    if !decimal(s, &raw mut d) || d == 0.0f64 {
-        return false;
-    }
-    (*x) = a + b / d;
-    (*s) = skip(*s);
-    return true;
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn read_length(mut s: *mut i8, mut u: i32, x: *mut f64) -> bool {
-    if s.is_null() || x.is_null() || u < FEET || u > METERS {
+pub unsafe extern "C" fn read_length(s: *mut i8, u: i32, x: *mut f64) -> bool {
+    let Some(unit) = Unit::from_id(u) else {
+        return false;
+    };
+    if s.is_null() || x.is_null() {
         return false;
     }
-    let mut buf: [i8; 128] = [0; 128];
-    let mut n: usize = 0usize;
-    'cycle1: while (*s) != 0 {
-        if n >= size_of::<[i8; 128]>() - 1usize {
-            return false;
-        }
-        if strncmp(s, c"\xe2\x80".as_ptr().cast_mut(), 2usize) == 0
-            && ((*s.offset(2isize) as u8) as i32) >= 128
-        {
-            let end: u8 = *s.offset(2isize) as u8;
-            if (end as i32) == 153 || (end as i32) == 178 {
-                (*(&raw mut buf as *mut i8).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = 39 as i8;
-            } else if (end as i32) == 157 || (end as i32) == 179 {
-                (*(&raw mut buf as *mut i8).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = 34 as i8;
-            } else {
-                return false;
-            }
-            {
-                let place = &raw mut s;
-                *place = (*place).offset(3isize);
-                *place
-            };
-            {
-                continue 'cycle1;
-            }
-        }
-        if (*s as i32) != 44 {
-            (*(&raw mut buf as *mut i8).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = tolower((*s as u8) as i32) as i8;
-        }
-        s = s.add(1);
-    }
-    while n != 0
-        && isspace((*(&raw mut buf as *mut i8).offset((n - 1usize) as isize) as u8) as i32) != 0
-    {
-        n -= 1;
-    }
-    (*(&raw mut buf as *mut i8).offset(n as isize)) = 0 as i8;
-    let mut p: *mut i8 = skip(&raw mut buf as *mut i8);
-    let sign: f64 = (if (*p as i32) == 45 { (-1i32) } else { 1 }) as f64;
-    let mut a: f64 = 0.0;
-    let mut b: f64 = 0.0f64;
-    if (*p as i32) == 45 || (*p as i32) == 43 {
-        p = p.add(1);
-    }
-    if !mixed(&raw mut p, &raw mut a) {
+    // SAFETY: callers pass a terminated string. Bad UTF-8 is never a length.
+    let Ok(input) = (unsafe { CStr::from_ptr(s) }).to_str() else {
         return false;
-    }
-    if (*p as i32) == 39
-        || strncmp(p, c"ft".as_ptr().cast_mut(), 2usize) == 0
-        || strncmp(p, c"feet".as_ptr().cast_mut(), 4usize) == 0
-        || strncmp(p, c"foot".as_ptr().cast_mut(), 4usize) == 0
-    {
-        p = skip(p.offset(
-            (if (*p as i32) == 39 {
-                1
-            } else {
-                (if (*p.offset(1isize) as i32) == 116 {
-                    2
-                } else {
-                    4
-                })
-            }) as isize,
-        ));
-        if (*p as i32) == 45 {
-            p = skip(p.offset(1isize));
-        }
-        if (*p as i32) != 0 && !mixed(&raw mut p, &raw mut b) {
-            return false;
-        }
-        if (*p as i32) == 109 || (*p as i32) == 99 {
-            return false;
-        }
-        a = a * 12.0f64 + b;
-        u = INCHES;
-    }
-    if (*p) != 0 {
-        if strcmp(p, c"\"".as_ptr().cast_mut()) == 0
-            || strcmp(p, c"in".as_ptr().cast_mut()) == 0
-            || strcmp(p, c"inch".as_ptr().cast_mut()) == 0
-            || strcmp(p, c"inches".as_ptr().cast_mut()) == 0
-        {
-            u = INCHES;
-        } else if strcmp(p, c"mm".as_ptr().cast_mut()) == 0 {
-            u = MM;
-        } else if strcmp(p, c"cm".as_ptr().cast_mut()) == 0 {
-            u = CM;
-        } else if strcmp(p, c"m".as_ptr().cast_mut()) == 0 {
-            u = METERS;
-        } else {
-            return false;
-        }
-    }
-    (*x) = (sign * a) / (*(&raw mut factors as *mut f64).offset(u as isize));
-    return (fpclassify(2, 1, -1i32, -2i32, 0, *x as f64) <= 0 && fabs(*x) < 10000000.0f64);
+    };
+    let Some(inches) = parse_length(input, unit) else {
+        return false;
+    };
+    // SAFETY: `x` is not null, and callers pass a valid number. As before, it
+    // also receives a well-formed length that is out of range.
+    unsafe { x.write(inches) };
+    inches.is_finite() && inches.abs() < 1e7
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn format_length(out: *mut i8, x: f64, u: i32, fraction: i32) {
-    format_measurement(out, x, u, fraction, -1i32);
+    // SAFETY: the caller provides the 64-byte buffer.
+    unsafe { format_measurement(out, x, u, fraction, -1) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn plan_fraction(p: *mut Json) -> i32 {
-    let fraction: f64 = number(
-        get(settings(p), c"unitDisplay".as_ptr().cast_mut()),
-        c"fraction".as_ptr().cast_mut(),
-        8.0f64,
-    );
-    return (if fraction >= 1.0f64 && fraction <= 64.0f64 {
-        (round(fraction) as i32)
-    } else {
-        8
-    });
+    // SAFETY: the caller provides a live plan or null.
+    fraction_setting(unsafe { display_number(p, c"fraction", 8.0) })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn plan_decimals(p: *mut Json) -> i32 {
-    return clamp(
-        round(number(
-            get(settings(p), c"unitDisplay".as_ptr().cast_mut()),
-            c"decimals".as_ptr().cast_mut(),
-            -1i32 as f64,
-        )),
-        -1i32 as f64,
-        6.0f64,
-    ) as i32;
+    // SAFETY: the caller provides a live plan or null.
+    decimals_setting(unsafe { display_number(p, c"decimals", -1.0) })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn plan_length(out: *mut i8, x: f64, p: *mut Json) {
-    format_measurement(out, x, units(p), plan_fraction(p), plan_decimals(p));
+    // SAFETY: the caller provides the 64-byte buffer and a live plan or null.
+    unsafe { format_measurement(out, x, units(p), plan_fraction(p), plan_decimals(p)) }
 }
 
 #[no_mangle]
@@ -258,187 +385,236 @@ pub unsafe extern "C" fn format_measurement(
     fraction: i32,
     places: i32,
 ) {
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0) || fabs(x) > 100000000.0f64) {
-        strcpy(out, c"?".as_ptr().cast_mut());
-        return;
-    }
-    if u >= MM {
-        let decimals: i32 = if places >= 0 && places <= 6 {
-            places
-        } else {
-            (if u == MM {
-                0
-            } else {
-                (if u == CM { 1 } else { 3 })
-            })
-        };
-        let mut t: [i8; 48] = [0; 48];
-        snprintf(
-            &raw mut t as *mut i8,
-            size_of::<[i8; 48]>(),
-            c"%.*f".as_ptr().cast_mut(),
-            decimals,
-            if decimals != 0 {
-                (x * (*(&raw mut factors as *mut f64).offset(u as isize)))
-            } else {
-                round(x * (*(&raw mut factors as *mut f64).offset(u as isize)))
-            },
-        );
-        if decimals != 0 {
-            let mut n: usize = strlen(&raw mut t as *mut i8);
-            while n != 0 && (*(&raw mut t as *mut i8).offset((n - 1usize) as isize) as i32) == 48 {
-                (*(&raw mut t as *mut i8).offset({
-                    let place = &raw mut n;
-                    *place -= 1;
-                    *place
-                } as isize)) = 0 as i8;
-            }
-            if n != 0 && (*(&raw mut t as *mut i8).offset((n - 1usize) as isize) as i32) == 46 {
-                (*(&raw mut t as *mut i8).offset((n - 1usize) as isize)) = 0 as i8;
-            }
-        }
-        snprintf(
-            out,
-            64usize,
-            c"%s %s".as_ptr().cast_mut(),
-            if strcmp(&raw mut t as *mut i8, c"-0".as_ptr().cast_mut()) == 0 {
-                c"0".as_ptr().cast_mut()
-            } else {
-                (&raw mut t as *mut i8)
-            },
-            *(&raw mut unit_names as *mut *mut i8).offset(u as isize),
-        );
-        return;
-    }
-    let f: i32 = if fraction > 0 && fraction <= 64 {
-        fraction
-    } else {
-        8
-    };
-    let total: i64 = llround(fabs(x) * (f as f64));
-    let mut whole: i32 = (total / (f as i64)) as i32;
-    let r: i32 = (total % (f as i64)) as i32;
-    let ft: i32 = if u == FEET { (whole / 12) } else { 0 };
-    whole -= ft * 12;
-    let mut g: i32 = f;
-    let mut t: i32 = r;
-    while t != 0 {
-        let k: i32 = g % t;
-        g = t;
-        t = k;
-    }
-    let mut a: [i8; 24] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut b: [i8; 24] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    let mut c: [i8; 16] = [0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    if ft != 0 {
-        snprintf(
-            &raw mut a as *mut i8,
-            size_of::<[i8; 24]>(),
-            c"%d' ".as_ptr().cast_mut(),
-            ft,
-        );
-    }
-    if whole != 0 || ft != 0 || r == 0 {
-        snprintf(
-            &raw mut b as *mut i8,
-            size_of::<[i8; 24]>(),
-            c"%d%s".as_ptr().cast_mut(),
-            whole,
-            if r != 0 {
-                c" ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-    }
-    if r != 0 {
-        snprintf(
-            &raw mut c as *mut i8,
-            size_of::<[i8; 16]>(),
-            c"%d/%d".as_ptr().cast_mut(),
-            r / g,
-            f / g,
-        );
-    }
-    snprintf(
-        out,
-        64usize,
-        c"%s%s%s%s\"".as_ptr().cast_mut(),
-        if x < 0.0f64 {
-            c"-".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        &raw mut a as *mut i8,
-        &raw mut b as *mut i8,
-        &raw mut c as *mut i8,
-    );
+    // SAFETY: the caller provides the 64-byte buffer.
+    unsafe { write_label(out, &measurement_text(x, u, fraction, places)) }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn format_area(out: *mut i8, area: f64, u: i32) {
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, area as f64) <= 0) || fabs(area) > 1e+25f64) {
-        strcpy(out, c"?".as_ptr().cast_mut());
-        return;
+    // SAFETY: the caller provides the 64-byte buffer.
+    unsafe { write_label(out, &area_text(area, u >= MM)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CM, INCHES, METERS};
+
+    #[track_caller]
+    fn check_length(input: &str, unit: Unit, expected: f64) {
+        let inches = parse_length(input, unit).unwrap_or_else(|| panic!("rejected {input:?}"));
+        assert!(
+            (inches - expected).abs() < 1e-9,
+            "{input:?} gave {inches}, expected {expected}"
+        );
     }
-    let metric: bool = u >= MM;
-    let number0: f64 = if (metric as i32) != 0 {
-        (round(area * 0.0254f64 * 0.0254f64 * 10.0f64) / 10.0f64)
-    } else {
-        round(area / 144.0f64)
-    };
-    let mut text0: [i8; 40] = [0; 40];
-    snprintf(
-        &raw mut text0 as *mut i8,
-        size_of::<[i8; 40]>(),
-        c"%.*f".as_ptr().cast_mut(),
-        if (metric as i32) != 0 && number0 != trunc(number0) {
-            1
-        } else {
-            0
-        },
-        if number0 == 0.0f64 { 0.0f64 } else { number0 },
-    );
-    let n: usize = strcspn(&raw mut text0 as *mut i8, c".".as_ptr().cast_mut());
-    let mut k: usize = 0usize;
-    {
-        let mut i: usize = 0usize;
-        while i < n {
-            {
-                if i != 0
-                    && (*(&raw mut text0 as *mut i8).offset((i - 1usize) as isize) as i32) != 45
-                    && ((n - i) % 3usize) == 0usize
-                {
-                    (*out.offset({
-                        let place = &raw mut k;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = 44 as i8;
-                }
-                (*out.offset({
-                    let place = &raw mut k;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = *(&raw mut text0 as *mut i8).offset(i as isize);
-            }
-            i += 1;
+
+    #[test]
+    fn reads_the_lengths_in_the_native_suite() {
+        check_length("12'-6 11/16\"", Unit::Millimeters, 150.6875);
+        check_length("3.2m", Unit::FeetInches, 3200.0 / 25.4);
+        check_length("10 ft", Unit::FeetInches, 120.0);
+        check_length("254", Unit::Millimeters, 10.0);
+    }
+
+    #[test]
+    fn reads_every_unit_alias() {
+        for input in ["2\"", "2in", "2 INCH", "2 Inches", "1/6 ft"] {
+            check_length(input, Unit::Meters, 2.0);
+        }
+        for input in ["3'", "3ft", "3 FEET", "3 foot", "3\u{2019}", "3\u{2032}"] {
+            check_length(input, Unit::Meters, 36.0);
+        }
+        check_length("50.8 mm", Unit::Inches, 2.0);
+        check_length("5.08cm", Unit::Inches, 2.0);
+        check_length("0.0508 M", Unit::Inches, 2.0);
+        check_length("5' 6\u{201d}", Unit::Meters, 66.0);
+        check_length("5\u{2032}6\u{2033}", Unit::Meters, 66.0);
+    }
+
+    #[test]
+    fn unnamed_lengths_use_the_current_unit() {
+        check_length("6", Unit::FeetInches, 6.0);
+        check_length("6", Unit::Inches, 6.0);
+        check_length("2.54", Unit::Centimeters, 1.0);
+        check_length("2.54", Unit::Meters, 100.0);
+    }
+
+    #[test]
+    fn reads_signs_spacing_fractions_and_separators() {
+        for (input, expected) in [
+            ("1,234.5", 1234.5),
+            (" \t\u{b}+7\r\n", 7.0),
+            ("- 5' 3\"", -63.0),
+            ("5'-", 60.0),
+            ("5' - 3", 63.0),
+            (".5", 0.5),
+            ("5.", 5.0),
+            ("3 / 4", 0.75),
+            ("1 3/ 4", 1.75),
+            ("1 1/2' 1 1/2", 19.5),
+        ] {
+            check_length(input, Unit::Inches, expected);
+        }
+        assert!(parse_length("-0", Unit::Inches).unwrap().is_sign_negative());
+    }
+
+    #[test]
+    fn rejects_malformed_lengths() {
+        for input in [
+            "",
+            " ",
+            "-",
+            ".",
+            "abc",
+            "1/0",
+            "1/",
+            "1 2",
+            "1 .5/2",
+            "1 3 /4",
+            "--5",
+            "5'--3",
+            "0xff",
+            "0x1p+3in",
+            "1e3",
+            "2.3e-4 feet",
+            "1/1e2",
+            "2' 0x1",
+            "nan",
+            "inf",
+            "5 yd",
+            "5' 3mm",
+            "5' 3 cm",
+            "5' in",
+            "5 in 3",
+            "5\u{201c}",
+            "5\u{a0}",
+            "\u{665}",
+        ] {
+            assert_eq!(parse_length(input, Unit::Inches), None, "{input:?}");
         }
     }
-    snprintf(
-        out.offset(k as isize),
-        64usize - k,
-        c"%s %s".as_ptr().cast_mut(),
-        (&raw mut text0 as *mut i8).offset(n as isize),
-        if (metric as i32) != 0 {
-            c"m\xc2\xb2".as_ptr().cast_mut()
-        } else {
-            c"sq ft".as_ptr().cast_mut()
-        },
-    );
+
+    #[test]
+    fn limits_text_after_removing_separators() {
+        let digits = |n| "0".repeat(n);
+        assert!(parse_length(&digits(127), Unit::Inches).is_some());
+        assert!(parse_length(&digits(128), Unit::Inches).is_none());
+        assert!(parse_length(&(",".repeat(200) + "5"), Unit::Inches).is_some());
+        // Trailing text still counts once the limit is reached.
+        assert!(parse_length(&(digits(127) + ","), Unit::Inches).is_none());
+    }
+
+    #[test]
+    fn formats_feet_inches_and_fractions() {
+        for (inches, unit, fraction, expected) in [
+            (552.625, FEET, 8, "46' 0 5/8\""),
+            (552.625, INCHES, 8, "552 5/8\""),
+            (0.0, FEET, 8, "0\""),
+            (0.75, FEET, 8, "3/4\""),
+            (-0.75, FEET, 8, "-3/4\""),
+            (12.0, FEET, 8, "1' 0\""),
+            (11.999, FEET, 8, "1' 0\""),
+            (0.0625, FEET, 8, "1/8\""),
+            (0.0625, FEET, 64, "1/16\""),
+            (0.5, INCHES, 1, "1\""),
+            (0.125, INCHES, 0, "1/8\""),
+            (0.125, INCHES, 65, "1/8\""),
+            (-0.001, FEET, 8, "-0\""),
+            (1e8, FEET, 64, "8333333' 4\""),
+        ] {
+            assert_eq!(measurement_text(inches, unit, fraction, -1), expected);
+        }
+    }
+
+    #[test]
+    fn formats_metric_lengths() {
+        for (inches, unit, places, expected) in [
+            (10.0, MM, -1, "254 mm"),
+            (10.0, CM, -1, "25.4 cm"),
+            (10.0, METERS, -1, "0.254 m"),
+            (20.0, CM, 0, "51 cm"),
+            (7.5, MM, 0, "191 mm"),
+            (100.0, CM, 2, "254 cm"),
+            (1000.0 / 25.4, MM, 0, "1000 mm"),
+            (1.0, MM, 7, "25 mm"),
+            (1.0 / 3.0, MM, 6, "8.466667 mm"),
+            (-0.001, MM, 0, "0 mm"),
+            (-0.00001, MM, 2, "0 mm"),
+        ] {
+            assert_eq!(measurement_text(inches, unit, 8, places), expected);
+        }
+        let close = measurement_text(1.125, MM, 8, 2);
+        assert!(close == "28.57 mm" || close == "28.58 mm");
+    }
+
+    #[test]
+    fn formats_areas() {
+        for (area, metric, expected) in [
+            (144.0, false, "1 sq ft"),
+            (144.0 * 999.0, false, "999 sq ft"),
+            (144.0 * 1234567.0, false, "1,234,567 sq ft"),
+            (144.0 * -123456.0, false, "-123,456 sq ft"),
+            (-1.0, false, "0 sq ft"),
+            (-1.0, true, "0 m\u{b2}"),
+            (15500.031, true, "10 m\u{b2}"),
+            (1234.5 / 0.0254 / 0.0254, true, "1,234.5 m\u{b2}"),
+        ] {
+            assert_eq!(area_text(area, metric), expected);
+        }
+    }
+
+    #[test]
+    fn marks_unusable_numbers() {
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.1e25] {
+            assert_eq!(measurement_text(x, FEET, 8, -1), "?");
+            assert_eq!(measurement_text(x, MM, 8, -1), "?");
+            assert_eq!(area_text(x, false), "?");
+        }
+        assert_eq!(measurement_text(1.0, METERS + 1, 8, -1), "?");
+    }
+
+    #[test]
+    fn clamps_display_settings() {
+        for (value, expected) in [(0.9, 8), (1.0, 1), (15.5, 16), (64.0, 64), (64.1, 8)] {
+            assert_eq!(fraction_setting(value), expected);
+        }
+        for (value, expected) in [(-9.0, -1), (-1.0, -1), (0.0, 0), (2.5, 3), (99.0, 6)] {
+            assert_eq!(decimals_setting(value), expected);
+        }
+    }
+
+    #[test]
+    fn c_interface_round_trips_and_keeps_its_contract() {
+        unsafe {
+            let mut out = [0x55i8; 64];
+            let mut x = 0.0;
+            for n in -64..64 {
+                let inches = f64::from(n) / 32.0;
+                format_length(out.as_mut_ptr(), inches, FEET, 32);
+                assert!(read_length(out.as_mut_ptr(), FEET, &mut x));
+                assert_eq!(x, inches);
+            }
+            let read = |s: &CStr, unit| {
+                let mut x = 7.0;
+                let ok = read_length(s.as_ptr().cast_mut(), unit, &mut x);
+                (ok, x)
+            };
+            assert_eq!(read(c"1/0", FEET), (false, 7.0));
+            assert_eq!(read(c"5\xff", FEET), (false, 7.0));
+            assert_eq!(read(c"5", FEET - 1), (false, 7.0));
+            assert_eq!(read(c"5", METERS + 1), (false, 7.0));
+            assert_eq!(read(c"9999999", INCHES), (true, 9999999.0));
+            assert_eq!(read(c"10000000", INCHES), (false, 1e7));
+            assert!(!read_length(std::ptr::null_mut(), FEET, &mut x));
+            assert!(!read_length(
+                c"5".as_ptr().cast_mut(),
+                FEET,
+                std::ptr::null_mut()
+            ));
+            assert_eq!(units(std::ptr::null_mut()), FEET);
+            assert_eq!(plan_fraction(std::ptr::null_mut()), 8);
+            assert_eq!(plan_decimals(std::ptr::null_mut()), -1);
+        }
+    }
 }

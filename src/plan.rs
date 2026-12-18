@@ -6,7 +6,7 @@ static mut palette: PlanPalette = unsafe {
     }
 };
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct MarqueeEntry {
     pub object: *mut Json,
     pub box_: Bounds,
@@ -79,14 +79,13 @@ unsafe fn note_obstacle(d: *mut Draw, box_: FrameLabelBox) {
         ) as *mut FrameLabelBox);
     }
     (*(*d).obstacles.offset({
-        let place = &raw mut (*d).n_obstacles;
-        let old = *place;
-        *place += 1;
+        let old = (*d).n_obstacles;
+        (*d).n_obstacles += 1;
         old
     } as isize)) = box_;
 }
 
-unsafe fn rgb(c: u32) -> u32 {
+fn rgb(c: u32) -> u32 {
     return ((((((c >> 16) as u8) as i32) | (((((c >> 8) as u8) as u16) as i32) << 8)) as u32)
         | (((c as u8) as u32) << 16));
 }
@@ -101,7 +100,7 @@ unsafe fn display_color(d: *mut Draw, mut ink: u32) -> u32 {
     return plan_ink(ink, &raw mut palette);
 }
 
-unsafe fn px(x: f64) -> i32 {
+fn px(x: f64) -> i32 {
     return clamp(round(x), -8000000i32 as f64, 8000000.0f64) as i32;
 }
 
@@ -119,23 +118,19 @@ unsafe fn hit_score(d: *mut Draw, distance: f64) {
     }
     let mut n: i32 = (*d).hits;
     let mut i: i32 = 0;
-    while (i < n
-        && (*(&raw mut (*d).candidates as *mut *mut Json).offset(i as isize)) != (*d).owner)
-    {
+    while (i < n && (*d).candidates[i as usize] != (*d).owner) {
         i += 1;
     }
     if i < n {
-        if distance >= (*(&raw mut (*d).scores as *mut f64).offset(i as isize)) {
+        if distance >= (*d).scores[i as usize] {
             return;
         }
         {
             let mut k: i32 = i;
             while k < n - 1 {
                 {
-                    (*(&raw mut (*d).candidates as *mut *mut Json).offset(k as isize)) =
-                        *(&raw mut (*d).candidates as *mut *mut Json).offset((k + 1) as isize);
-                    (*(&raw mut (*d).scores as *mut f64).offset(k as isize)) =
-                        *(&raw mut (*d).scores as *mut f64).offset((k + 1) as isize);
+                    (*d).candidates[k as usize] = (*d).candidates[(k + 1) as usize];
+                    (*d).scores[k as usize] = (*d).scores[(k + 1) as usize];
                 }
                 k += 1;
             }
@@ -143,7 +138,7 @@ unsafe fn hit_score(d: *mut Draw, distance: f64) {
         n -= 1;
     }
     i = 0;
-    while (i < n && (*(&raw mut (*d).scores as *mut f64).offset(i as isize)) < distance) {
+    while (i < n && (*d).scores[i as usize] < distance) {
         i += 1;
     }
     if (i >= ((size_of::<[*mut Json; 128]>() / size_of::<*mut Json>()) as i32)) {
@@ -156,18 +151,16 @@ unsafe fn hit_score(d: *mut Draw, distance: f64) {
         let mut k: i32 = n - 1;
         while k > i {
             {
-                (*(&raw mut (*d).candidates as *mut *mut Json).offset(k as isize)) =
-                    *(&raw mut (*d).candidates as *mut *mut Json).offset((k - 1) as isize);
-                (*(&raw mut (*d).scores as *mut f64).offset(k as isize)) =
-                    *(&raw mut (*d).scores as *mut f64).offset((k - 1) as isize);
+                (*d).candidates[k as usize] = (*d).candidates[(k - 1) as usize];
+                (*d).scores[k as usize] = (*d).scores[(k - 1) as usize];
             }
             k -= 1;
         }
     }
-    (*(&raw mut (*d).candidates as *mut *mut Json).offset(i as isize)) = (*d).owner;
-    (*(&raw mut (*d).scores as *mut f64).offset(i as isize)) = distance;
+    (*d).candidates[i as usize] = (*d).owner;
+    (*d).scores[i as usize] = distance;
     (*d).hits = n;
-    (*d).hit = *(&raw mut (*d).candidates as *mut *mut Json).offset(0isize);
+    (*d).hit = (*d).candidates[0];
 }
 
 /* Measure the same primitives the plan view uses. Colors are sampled
@@ -212,15 +205,13 @@ unsafe fn sample_mode(s: *mut Json, field: *mut i8, histogram: *mut i8, n: i32) 
 }
 
 unsafe fn sample_stroke(d: *mut Draw, ink: u32, fill: u32, width: i32) {
-    static mut styles: [*mut i8; 5] = unsafe {
-        [
-            c"Solid".as_ptr().cast_mut(),
-            c"Dashed".as_ptr().cast_mut(),
-            c"Dotted".as_ptr().cast_mut(),
-            c"Center".as_ptr().cast_mut(),
-            c"Hidden".as_ptr().cast_mut(),
-        ]
-    };
+    const STYLES: [*mut i8; 5] = [
+        c"Solid".as_ptr().cast_mut(),
+        c"Dashed".as_ptr().cast_mut(),
+        c"Dotted".as_ptr().cast_mut(),
+        c"Center".as_ptr().cast_mut(),
+        c"Hidden".as_ptr().cast_mut(),
+    ];
     let s: *mut Json = (*d).sample;
     sample_ink(s, c"color".as_ptr().cast_mut(), ink);
     sample_ink(s, c"fill".as_ptr().cast_mut(), fill);
@@ -229,13 +220,11 @@ unsafe fn sample_stroke(d: *mut Draw, ink: u32, fill: u32, width: i32) {
             setstr(
                 s,
                 c"lineStyle".as_ptr().cast_mut(),
-                (*(&raw mut styles as *mut *mut i8).offset(
-                    (clamp(
-                        (*d).dash as f64,
-                        0.0f64,
-                        ((((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32) - 1) as f64),
-                    ) as i32) as isize,
-                )),
+                STYLES[(clamp(
+                    (*d).dash as f64,
+                    0.0f64,
+                    ((((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32) - 1) as f64),
+                ) as i32) as usize],
             );
         }
         sample_mode(
@@ -250,7 +239,7 @@ unsafe fn sample_stroke(d: *mut Draw, ink: u32, fill: u32, width: i32) {
 /* Collect the geometry for each object before applying a selection modifier.
 Its drawing, label and callout can arrive in separate passes. */
 
-unsafe fn marquee_hash(o: *mut Json) -> u32 {
+fn marquee_hash(o: *mut Json) -> u32 {
     let key: usize = o as usize;
     return (((key >> 4) ^ (key >> 17)) as u32) * 2654435761u32;
 }
@@ -314,131 +303,97 @@ unsafe fn marquee_entry(d: *mut Draw, o: *mut Json) -> *mut MarqueeEntry {
         .buckets
         .offset((hash & (((*d).capacity - 1) as u32)) as isize);
     let e: *mut MarqueeEntry = (*d).entries.offset({
-        let place = &raw mut (*d).entry_count;
-        let old = *place;
-        *place += 1;
+        let old = (*d).entry_count;
+        (*d).entry_count += 1;
         old
     } as isize);
     (*e) = MarqueeEntry {
         object: o,
         next: *head,
-        ..zeroed()
+        ..Default::default()
     };
     (*head) = (*d).entry_count;
     return e;
 }
 
-unsafe fn overlaps_axis(
-    origin: f64,
-    delta: f64,
-    lo: f64,
-    hi: f64,
-    start: *mut f64,
-    end: *mut f64,
-) -> bool {
-    if fabs(delta) < 1e-12f64 {
+fn overlaps_axis(origin: f64, delta: f64, lo: f64, hi: f64, range: &mut Range1) -> bool {
+    if delta.abs() < 1e-12 {
         return origin >= lo && origin <= hi;
     }
-    let a: f64 = (lo - origin) / delta;
-    let b: f64 = (hi - origin) / delta;
-    (*start) = fmax(*start, fmin(a, b));
-    (*end) = fmin(*end, fmax(a, b));
-    return (*start) <= (*end);
+    let a = (lo - origin) / delta;
+    let b = (hi - origin) / delta;
+    range.lo = range.lo.max(a.min(b));
+    range.hi = range.hi.min(a.max(b));
+    range.lo <= range.hi
 }
 
-unsafe fn touches_box(r: Bounds, q: *mut V, n: i32, closed: bool) -> bool {
-    {
-        let mut i: i32 = if (closed as i32) != 0 { 0 } else { 1 };
-        while i < n {
+fn touches_box(r: Bounds, points: &[V], closed: bool) -> bool {
+    let Some(&last) = points.last() else {
+        return false;
+    };
+    let mut a = last;
+    for (i, &b) in points.iter().enumerate() {
+        if closed || i != 0 {
+            let delta = sub(b, a);
+            let mut range = Range1 { lo: 0.0, hi: 1.0 };
+            if overlaps_axis(a.x, delta.x, r.lo.x, r.hi.x, &mut range)
+                && overlaps_axis(a.y, delta.y, r.lo.y, r.hi.y, &mut range)
             {
-                let a: V = *q.offset((if i != 0 { (i - 1) } else { (n - 1) }) as isize);
-                let delta: V = sub(*q.offset(i as isize), a);
-                let mut start: f64 = 0.0f64;
-                let mut end: f64 = 1.0f64;
-                if (overlaps_axis(a.x, delta.x, r.lo.x, r.hi.x, &raw mut start, &raw mut end)
-                    as i32)
-                    != 0
-                    && (overlaps_axis(a.y, delta.y, r.lo.y, r.hi.y, &raw mut start, &raw mut end)
-                        as i32)
-                        != 0
-                {
-                    return true;
-                }
+                return true;
             }
-            i += 1;
         }
+        a = b;
     }
-    return (closed as i32) != 0 && n >= 3 && (inside(r.lo, q, n) as i32) != 0;
+    closed && points.len() >= 3 && crate::geometry::contains(points, r.lo)
 }
 
-unsafe fn marquee_geometry(d: *mut Draw, q: *mut V, n: i32, closed: bool) {
-    let e: *mut MarqueeEntry = marquee_entry(d, (*d).owner);
+unsafe fn marquee_geometry(d: *mut Draw, points: &[V], closed: bool) {
+    let e = marquee_entry(d, (*d).owner);
     if e.is_null() {
         return;
     }
     if (*d).crossing {
-        if !(*e).touch {
-            (*e).touch = touches_box((*d).region, q, n, closed);
-        }
+        (*e).touch = (*e).touch || touches_box((*d).region, points, closed);
     } else {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                include(&raw mut (*e).box_, *q.offset(i as isize));
-                i += 1;
-            }
+        for &p in points {
+            crate::geometry::grow(&mut (*e).box_, p);
         }
     }
 }
 
-// Store linework at copy time, including after a cut or a floor change.
-// Limit it to 1 MiB and use the full bounds for larger selections.
-
-unsafe fn trace_path(outline: *mut PasteOutline, q: *mut V, n: i32, closed: bool) {
-    if (*outline).limited {
+// Store at most 1 MiB of linework. Larger selections use their full bounds.
+unsafe fn trace_path(outline: *mut PasteOutline, points: &[V], closed: bool) {
+    let outline = &mut *outline;
+    if outline.limited || points.len() < 2 {
         return;
     }
-    let limit: i32 = 65536;
-    let lines: i32 = (n - 1) + (closed as i32);
-    if lines > (limit - (*outline).n) / 2 {
-        (*outline).limited = true;
+    const LIMIT: usize = 65_536;
+    let lines = points.len() - 1 + usize::from(closed);
+    let start = outline.n as usize;
+    if lines > LIMIT.saturating_sub(start) / 2 {
+        outline.limited = true;
         return;
     }
-    if (*outline).n + lines * 2 > (*outline).capacity {
-        let mut cap: i32 = if (*outline).capacity != 0 {
-            (*outline).capacity
-        } else {
-            64
-        };
-        while cap < (*outline).n + lines * 2 {
-            cap *= 2;
-        }
-        (*outline).points = (resize(
-            (*outline).points as *mut c_void,
-            ((cap as usize) * size_of::<V>()),
-        ) as *mut V);
-        (*outline).capacity = cap;
+    let end = start + lines * 2;
+    if end > outline.capacity as usize {
+        let cap = end.next_power_of_two().max(64);
+        outline.points = resize(outline.points.cast(), cap * size_of::<V>()).cast();
+        outline.capacity = cap as i32;
     }
-    {
-        let mut i: i32 = 0;
-        while i < lines {
-            {
-                (*(*outline).points.offset({
-                    let place = &raw mut (*outline).n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = *q.offset(i as isize);
-                (*(*outline).points.offset({
-                    let place = &raw mut (*outline).n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = *q.offset(((i + 1) % n) as isize);
-            }
-            i += 1;
-        }
+    // SAFETY: the range is reserved above. Only the new slots may be uninitialized.
+    let tail = unsafe {
+        std::slice::from_raw_parts_mut(
+            outline
+                .points
+                .add(start)
+                .cast::<std::mem::MaybeUninit<[V; 2]>>(),
+            lines,
+        )
+    };
+    for (i, pair) in tail.iter_mut().enumerate() {
+        pair.write([points[i], points[(i + 1) % points.len()]]);
     }
+    outline.n = end as i32;
 }
 
 unsafe fn path(
@@ -453,22 +408,20 @@ unsafe fn path(
     if n < 2 {
         return;
     }
+    // SAFETY: the caller supplies n initialized points, read only during this draw.
+    let points = unsafe { std::slice::from_raw_parts(q, n as usize) };
     if !(*d).sample.is_null() {
         sample_stroke(d, ink, fill, width);
     }
     if (*d).measuring {
         if !(*d).capture.is_null() && (!(*d).skip_owner || ((*d).trace_attached as i32) != 0) {
-            trace_path((*d).capture, q, n, closed);
+            trace_path((*d).capture, points, closed);
         }
         if (*d).skip_owner {
             return;
         }
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                include(&raw mut (*d).extent, *q.offset(i as isize));
-                i += 1;
-            }
+        for &point in points {
+            crate::geometry::grow(&mut (*d).extent, point);
         }
         return;
     }
@@ -490,67 +443,48 @@ unsafe fn path(
             return;
         }
         if (*d).selecting {
-            marquee_geometry(d, q, n, closed);
+            marquee_geometry(d, points, closed);
             return;
         }
-        if (closed as i32) != 0 && fill != 4294967295u32 && (inside((*d).test, q, n) as i32) != 0 {
-            hit_score(d, 0.0f64);
+        if closed && fill != u32::MAX && crate::geometry::contains(points, (*d).test) {
+            hit_score(d, 0.0);
         }
-        {
-            let mut i: i32 = if (closed as i32) != 0 { 0 } else { 1 };
-            while i < n {
-                {
-                    let c: V = closest(
-                        (*d).test,
-                        *q.offset(i as isize),
-                        *q.offset((((i + n) - 1) % n) as isize),
-                    );
-                    let distance: f64 = dist(c, (*d).test) * tool_zoom();
-                    if (distance
-                        <= fmax(
-                            clamp(
-                                number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0f64),
-                                1.0f64,
-                                80.0f64,
-                            ),
-                            (width as f64) * 0.5f64,
-                        ))
-                    {
-                        hit_score(d, distance);
-                    }
-                }
-                i += 1;
+        let tolerance = clamp(
+            number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0),
+            1.0,
+            80.0,
+        )
+        .max(f64::from(width) * 0.5);
+        for i in usize::from(!closed)..points.len() {
+            let previous = if i == 0 { points.len() - 1 } else { i - 1 };
+            let c = closest((*d).test, points[i], points[previous]);
+            let distance = dist(c, (*d).test) * tool_zoom();
+            if distance <= tolerance {
+                hit_score(d, distance)
             }
         }
         return;
     }
-    let mut small: [tagPOINT; 96] = [zeroed::<tagPOINT>(); 96];
-    let p: *mut tagPOINT =
-        ((if (n <= ((size_of::<[tagPOINT; 96]>() / size_of::<tagPOINT>()) as i32)) {
-            ((&raw mut small as *mut tagPOINT) as *mut c_void)
-        } else {
-            resize(null_mut::<c_void>(), ((n as usize) * size_of::<tagPOINT>()))
-        }) as *mut tagPOINT);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                if (*d).icon_scale > 0.0f64 {
-                    let z: V = add(
-                        (*d).icon_origin,
-                        mul(*q.offset(i as isize), (*d).icon_scale),
-                    );
-                    (*p.offset(i as isize)) = tagPOINT {
-                        x: px(z.x),
-                        y: px(z.y),
-                    };
-                } else {
-                    (*p.offset(i as isize)) = pixel(*q.offset(i as isize));
-                }
+    let mut small = [tagPOINT::default(); 96];
+    let mut large;
+    let screen_points = if points.len() <= small.len() {
+        &mut small[..points.len()]
+    } else {
+        large = vec![tagPOINT::default(); points.len()];
+        &mut large[..]
+    };
+    for (out, &point) in screen_points.iter_mut().zip(points) {
+        *out = if (*d).icon_scale > 0.0 {
+            let z = add((*d).icon_origin, mul(point, (*d).icon_scale));
+            tagPOINT {
+                x: px(z.x),
+                y: px(z.y),
             }
-            i += 1;
-        }
+        } else {
+            pixel(point)
+        };
     }
+    let p = screen_points.as_mut_ptr();
     let dc: *mut c_void = (*d).dc;
     ink = display_color(d, ink);
     fill = display_color(d, fill);
@@ -564,53 +498,24 @@ unsafe fn path(
     if (app.thin_lines as i32) != 0 && !app.printing {
         width = 1;
     }
-    if (*d).dash != 0 && !(*d).selected {
-        static mut lengths: [[u32; 4]; 5] = unsafe {
-            [
-                [0; 4],
-                {
-                    let mut values = [0; 4];
-                    values[0] = 9u32;
-                    values[1] = 5u32;
-                    values
-                },
-                {
-                    let mut values = [0; 4];
-                    values[0] = 2u32;
-                    values[1] = 3u32;
-                    values
-                },
-                [16u32, 4u32, 3u32, 4u32],
-                {
-                    let mut values = [0; 4];
-                    values[0] = 5u32;
-                    values[1] = 4u32;
-                    values
-                },
-            ]
-        };
-        let mut lb: tagLOGBRUSH = tagLOGBRUSH {
-            lbStyle: 0u32,
+    if (1..=4).contains(&(*d).dash) && !(*d).selected {
+        const LENGTHS: [[u32; 4]; 5] = [
+            [0; 4],
+            [9, 5, 0, 0],
+            [2, 3, 0, 0],
+            [16, 4, 3, 4],
+            [5, 4, 0, 0],
+        ];
+        let mut lb = tagLOGBRUSH {
+            lbStyle: 0,
             lbColor: ink,
-            lbHatch: 0u64,
+            lbHatch: 0,
         };
-        let mut pattern: [u32; 4] = [0; 4];
-        let count0: i32 = if (*d).dash == 3 { 4 } else { 2 };
-        {
-            let mut i: i32 = 0;
-            while i < count0 {
-                (*(&raw mut pattern as *mut u32).offset(i as isize)) = if (app.printing as i32) != 0
-                {
-                    (*((&raw mut lengths as *mut [u32; 4]).offset((*d).dash as isize) as *mut u32)
-                        .offset(i as isize))
-                } else {
-                    (ui_px(
-                        *((&raw mut lengths as *mut [u32; 4]).offset((*d).dash as isize)
-                            as *mut u32)
-                            .offset(i as isize) as i32,
-                    ) as u32)
-                };
-                i += 1;
+        let mut pattern = LENGTHS[(*d).dash as usize];
+        let count0 = if (*d).dash == 3 { 4 } else { 2 };
+        if !app.printing {
+            for n in &mut pattern[..count0] {
+                *n = ui_px(*n as i32) as u32;
             }
         }
         pen = ExtCreatePen(
@@ -665,9 +570,6 @@ unsafe fn path(
     if !brush.is_null() {
         DeleteObject(brush);
     }
-    if p != (&raw mut small as *mut tagPOINT) {
-        free(p as *mut c_void);
-    }
 }
 
 unsafe fn segment(d: *mut Draw, a: V, b: V, ink: u32, width: i32) {
@@ -700,7 +602,7 @@ unsafe fn aligned_caption(
         );
     }
     if ((*d).selecting as i32) != 0 && !(*d).measuring && ((*d).centers as i32) != 0 {
-        marquee_geometry(d, &raw mut at0, 1, false);
+        marquee_geometry(d, &[at0], false);
         return;
     }
     if ((*d).measuring as i32) != 0 || ((*d).selecting as i32) != 0 {
@@ -728,18 +630,15 @@ unsafe fn aligned_caption(
                     angle,
                 ),
             );
-            let mut box_: [V; 4] = [zeroed::<V>(); 4];
+            let mut box_: [V; 4] = [V::default(); 4];
             footprint(c, angle, w, h, &raw mut box_ as *mut V);
             if !(*d).measuring {
-                marquee_geometry(d, &raw mut box_ as *mut V, 4, true);
+                marquee_geometry(d, &box_, true);
             } else {
                 {
                     let mut i: i32 = 0;
                     while i < 4 {
-                        include(
-                            &raw mut (*d).extent,
-                            *(&raw mut box_ as *mut V).offset(i as isize),
-                        );
+                        include(&raw mut (*d).extent, box_[i as usize]);
                         i += 1;
                     }
                 }
@@ -827,7 +726,7 @@ unsafe fn aligned_caption(
     );
     let old: *mut c_void = SelectObject((*d).dc, font);
     if ((*d).collect as i32) != 0 && !(*d).openings {
-        let mut measure: tagSIZE = zeroed::<tagSIZE>();
+        let mut measure: tagSIZE = tagSIZE::default();
         if GetTextExtentPoint32W(
             (*d).dc,
             &raw mut buf as *mut u16,
@@ -1089,51 +988,45 @@ unsafe fn flower_ink(sp: *mut Json) -> u32 {
         pub key: *mut i8,
         pub color: u32,
     }
-    static mut colors: [PlanRecord475; 8] = unsafe {
-        [
-            PlanRecord475 {
-                key: c"flower-white".as_ptr().cast_mut(),
-                color: 15921127u32,
-            },
-            PlanRecord475 {
-                key: c"flower-pink".as_ptr().cast_mut(),
-                color: 14978993u32,
-            },
-            PlanRecord475 {
-                key: c"flower-red".as_ptr().cast_mut(),
-                color: 13117498u32,
-            },
-            PlanRecord475 {
-                key: c"flower-purple".as_ptr().cast_mut(),
-                color: 9200826u32,
-            },
-            PlanRecord475 {
-                key: c"flower-blue".as_ptr().cast_mut(),
-                color: 7114712u32,
-            },
-            PlanRecord475 {
-                key: c"flower-yellow".as_ptr().cast_mut(),
-                color: 15711788u32,
-            },
-            PlanRecord475 {
-                key: c"flower-orange".as_ptr().cast_mut(),
-                color: 15501868u32,
-            },
-            PlanRecord475 {
-                key: c"grass-plume".as_ptr().cast_mut(),
-                color: 13480831u32,
-            },
-        ]
-    };
+    const COLORS: [PlanRecord475; 8] = [
+        PlanRecord475 {
+            key: c"flower-white".as_ptr().cast_mut(),
+            color: 15921127u32,
+        },
+        PlanRecord475 {
+            key: c"flower-pink".as_ptr().cast_mut(),
+            color: 14978993u32,
+        },
+        PlanRecord475 {
+            key: c"flower-red".as_ptr().cast_mut(),
+            color: 13117498u32,
+        },
+        PlanRecord475 {
+            key: c"flower-purple".as_ptr().cast_mut(),
+            color: 9200826u32,
+        },
+        PlanRecord475 {
+            key: c"flower-blue".as_ptr().cast_mut(),
+            color: 7114712u32,
+        },
+        PlanRecord475 {
+            key: c"flower-yellow".as_ptr().cast_mut(),
+            color: 15711788u32,
+        },
+        PlanRecord475 {
+            key: c"flower-orange".as_ptr().cast_mut(),
+            color: 15501868u32,
+        },
+        PlanRecord475 {
+            key: c"grass-plume".as_ptr().cast_mut(),
+            color: 13480831u32,
+        },
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[PlanRecord475; 8]>() / size_of::<PlanRecord475>()) as i32)) {
-            if is(
-                sp,
-                c"flower".as_ptr().cast_mut(),
-                (*(&raw mut colors as *mut PlanRecord475).offset(i as isize)).key,
-            ) {
-                return rgb((*(&raw mut colors as *mut PlanRecord475).offset(i as isize)).color);
+            if is(sp, c"flower".as_ptr().cast_mut(), COLORS[i as usize].key) {
+                return rgb(COLORS[i as usize].color);
             }
             i += 1;
         }
@@ -1178,56 +1071,50 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
         pub type_: *mut i8,
         pub form: *mut i8,
     }
-    static mut shapes: [PlanRecord498; 7] = unsafe {
-        [
-            PlanRecord498 {
-                key: c"deciduous".as_ptr().cast_mut(),
-                type_: c"deciduous-tree".as_ptr().cast_mut(),
-                form: c"round".as_ptr().cast_mut(),
-            },
-            PlanRecord498 {
-                key: c"conifer".as_ptr().cast_mut(),
-                type_: c"evergreen-tree".as_ptr().cast_mut(),
-                form: c"conical".as_ptr().cast_mut(),
-            },
-            PlanRecord498 {
-                key: c"palm".as_ptr().cast_mut(),
-                type_: c"palm".as_ptr().cast_mut(),
-                form: c"palm-fan".as_ptr().cast_mut(),
-            },
-            PlanRecord498 {
-                key: c"shrub".as_ptr().cast_mut(),
-                type_: c"shrub".as_ptr().cast_mut(),
-                form: c"mound".as_ptr().cast_mut(),
-            },
-            PlanRecord498 {
-                key: c"perennial".as_ptr().cast_mut(),
-                type_: c"perennial".as_ptr().cast_mut(),
-                form: c"hosta".as_ptr().cast_mut(),
-            },
-            PlanRecord498 {
-                key: c"grass".as_ptr().cast_mut(),
-                type_: c"grass".as_ptr().cast_mut(),
-                form: c"grass".as_ptr().cast_mut(),
-            },
-            PlanRecord498 {
-                key: c"groundcover".as_ptr().cast_mut(),
-                type_: c"groundcover".as_ptr().cast_mut(),
-                form: c"mat".as_ptr().cast_mut(),
-            },
-        ]
-    };
+    static mut shapes: [PlanRecord498; 7] = [
+        PlanRecord498 {
+            key: c"deciduous".as_ptr().cast_mut(),
+            type_: c"deciduous-tree".as_ptr().cast_mut(),
+            form: c"round".as_ptr().cast_mut(),
+        },
+        PlanRecord498 {
+            key: c"conifer".as_ptr().cast_mut(),
+            type_: c"evergreen-tree".as_ptr().cast_mut(),
+            form: c"conical".as_ptr().cast_mut(),
+        },
+        PlanRecord498 {
+            key: c"palm".as_ptr().cast_mut(),
+            type_: c"palm".as_ptr().cast_mut(),
+            form: c"palm-fan".as_ptr().cast_mut(),
+        },
+        PlanRecord498 {
+            key: c"shrub".as_ptr().cast_mut(),
+            type_: c"shrub".as_ptr().cast_mut(),
+            form: c"mound".as_ptr().cast_mut(),
+        },
+        PlanRecord498 {
+            key: c"perennial".as_ptr().cast_mut(),
+            type_: c"perennial".as_ptr().cast_mut(),
+            form: c"hosta".as_ptr().cast_mut(),
+        },
+        PlanRecord498 {
+            key: c"grass".as_ptr().cast_mut(),
+            type_: c"grass".as_ptr().cast_mut(),
+            form: c"grass".as_ptr().cast_mut(),
+        },
+        PlanRecord498 {
+            key: c"groundcover".as_ptr().cast_mut(),
+            type_: c"groundcover".as_ptr().cast_mut(),
+            form: c"mat".as_ptr().cast_mut(),
+        },
+    ];
     {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[PlanRecord498; 7]>() / size_of::<PlanRecord498>()) as i32))
         {
-            if strcmp(
-                kind,
-                (*(&raw mut shapes as *mut PlanRecord498).offset(i as isize)).key,
-            ) == 0
-            {
-                type_ = (*(&raw mut shapes as *mut PlanRecord498).offset(i as isize)).type_;
-                form = (*(&raw mut shapes as *mut PlanRecord498).offset(i as isize)).form;
+            if strcmp(kind, shapes[i as usize].key) == 0 {
+                type_ = shapes[i as usize].type_;
+                form = shapes[i as usize].form;
                 break 'cycle1;
             }
             i += 1;
@@ -1267,7 +1154,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
     if c.seed == 0 {
         c.seed = 2654435769u32;
     }
-    let mut p: [V; 128] = [zeroed::<V>(); 128];
+    let mut p: [V; 128] = [V::default(); 128];
     let tree: u32 = rgb(4944692u32);
     let conifer: u32 = rgb(3103290u32);
     let shrub: u32 = rgb(5405242u32);
@@ -1301,7 +1188,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
         {
             let mut i: i32 = 0;
             while i < 48 {
-                (*(&raw mut p as *mut V).offset(i as isize)) = canopy_point(
+                p[i as usize] = canopy_point(
                     &raw mut c,
                     (2.0f64 * 3.141592653589793f64 * (i as f64)) / 48.0f64,
                     1.0f64,
@@ -1343,8 +1230,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                     } else {
                         0.14f64
                     }) * fabs(sin((n as f64) * a * 0.5f64));
-                    (*(&raw mut p as *mut V).offset(i as isize)) =
-                        canopy_point(&raw mut c, c.rot + a, k);
+                    p[i as usize] = canopy_point(&raw mut c, c.rot + a, k);
                 }
                 i += 1;
             }
@@ -1376,10 +1262,9 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                             + ((i as f64) / (arms as f64)) * 2.0f64 * 3.141592653589793f64
                             + (mulberry_next(&raw mut c.seed) - 0.5f64) * 0.5f64;
                         let mid: f64 = a + (mulberry_next(&raw mut c.seed) - 0.5f64) * 0.35f64;
-                        (*(&raw mut p as *mut V).offset(0isize)) = center;
-                        (*(&raw mut p as *mut V).offset(1isize)) =
-                            canopy_point(&raw mut c, mid, 0.3f64);
-                        (*(&raw mut p as *mut V).offset(2isize)) = canopy_point(
+                        p[0] = center;
+                        p[1] = canopy_point(&raw mut c, mid, 0.3f64);
+                        p[2] = canopy_point(
                             &raw mut c,
                             a + (mulberry_next(&raw mut c.seed) - 0.5f64) * 0.3f64,
                             0.58f64,
@@ -1409,7 +1294,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
             while i < 48 {
                 {
                     let a: f64 = ((i as f64) / 48.0f64) * 2.0f64 * 3.141592653589793f64;
-                    (*(&raw mut p as *mut V).offset(i as isize)) = canopy_point(
+                    p[i as usize] = canopy_point(
                         &raw mut c,
                         c.rot + a,
                         0.9f64 + 0.1f64 * fabs(sin(4.0f64 * a)),
@@ -1463,7 +1348,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                             0.72f64
                         })
                     };
-                    (*(&raw mut p as *mut V).offset(i as isize)) = canopy_point(&raw mut c, a, k);
+                    p[i as usize] = canopy_point(&raw mut c, a, k);
                 }
                 i += 1;
             }
@@ -1510,8 +1395,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
         {
             let mut i: i32 = 0;
             while i < n {
-                (*(&raw mut jitter as *mut f64).offset(i as isize)) =
-                    0.9f64 + mulberry_next(&raw mut c.seed) * 0.1f64;
+                jitter[i as usize] = 0.9f64 + mulberry_next(&raw mut c.seed) * 0.1f64;
                 i += 1;
             }
         }
@@ -1524,10 +1408,10 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                         (a / (2.0f64 * 3.141592653589793f64)) * (n as f64) + (n as f64),
                         n as f64,
                     ) as i32;
-                    (*(&raw mut p as *mut V).offset(i as isize)) = canopy_point(
+                    p[i as usize] = canopy_point(
                         &raw mut c,
                         c.rot + a,
-                        (*(&raw mut jitter as *mut f64).offset(k as isize))
+                        jitter[k as usize]
                             * (0.84f64 + 0.16f64 * fabs(sin((n as f64) * a * 0.5f64))),
                     );
                 }
@@ -1563,11 +1447,9 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
             while i < 16 {
                 {
                     let a: f64 = c.rot + ((i as f64) / 16.0f64) * 2.0f64 * 3.141592653589793f64;
-                    (*(&raw mut p as *mut V).offset(0isize)) = canopy_point(&raw mut c, a, 0.06f64);
-                    (*(&raw mut p as *mut V).offset(1isize)) =
-                        canopy_point(&raw mut c, a + 0.15f64, 0.55f64);
-                    (*(&raw mut p as *mut V).offset(2isize)) =
-                        canopy_point(&raw mut c, a + 0.05f64, 0.95f64);
+                    p[0] = canopy_point(&raw mut c, a, 0.06f64);
+                    p[1] = canopy_point(&raw mut c, a + 0.15f64, 0.55f64);
+                    p[2] = canopy_point(&raw mut c, a + 0.05f64, 0.95f64);
                     path(d, &raw mut p as *mut V, 3, false, shrub, 4294967295u32, 1);
                 }
                 i += 1;
@@ -1614,12 +1496,12 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
             while i < n {
                 {
                     let a: f64 = c.rot + ((i as f64) / (n as f64)) * 2.0f64 * 3.141592653589793f64;
-                    (*(&raw mut p as *mut V).offset(0isize)) = canopy_point(
+                    p[0] = canopy_point(
                         &raw mut c,
                         a,
                         if (palm as i32) != 0 { 0.08f64 } else { 0.05f64 },
                     );
-                    (*(&raw mut p as *mut V).offset(steps as isize)) = canopy_point(
+                    p[steps as usize] = canopy_point(
                         &raw mut c,
                         a,
                         if (palm as i32) != 0 { 1.0f64 } else { 0.98f64 },
@@ -1632,17 +1514,16 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                                 let delta: f64 = w
                                     * sin(3.141592653589793f64 * t)
                                     * (if (fan as i32) != 0 { t } else { 1.0f64 });
-                                (*(&raw mut p as *mut V).offset(k as isize)) = canopy_point(
+                                p[k as usize] = canopy_point(
                                     &raw mut c,
                                     a + delta,
                                     t * (if (palm as i32) != 0 { 1.0f64 } else { 0.98f64 }),
                                 );
-                                (*(&raw mut p as *mut V).offset((2 * steps - k) as isize)) =
-                                    canopy_point(
-                                        &raw mut c,
-                                        a - delta,
-                                        t * (if (palm as i32) != 0 { 1.0f64 } else { 0.98f64 }),
-                                    );
+                                p[(2 * steps - k) as usize] = canopy_point(
+                                    &raw mut c,
+                                    a - delta,
+                                    t * (if (palm as i32) != 0 { 1.0f64 } else { 0.98f64 }),
+                                );
                             }
                             k += 1;
                         }
@@ -1657,13 +1538,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
                         1,
                     );
                     if palm {
-                        segment(
-                            d,
-                            *(&raw mut p as *mut V).offset(0isize),
-                            *(&raw mut p as *mut V).offset(steps as isize),
-                            detail,
-                            1,
-                        );
+                        segment(d, p[0], p[steps as usize], detail, 1);
                     }
                 }
                 i += 1;
@@ -1680,7 +1555,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
             while i < 60 {
                 {
                     let a: f64 = ((i as f64) / 60.0f64) * 2.0f64 * 3.141592653589793f64;
-                    (*(&raw mut p as *mut V).offset(i as isize)) = canopy_point(
+                    p[i as usize] = canopy_point(
                         &raw mut c,
                         c.rot + a,
                         0.82f64
@@ -1751,7 +1626,7 @@ pub unsafe extern "C" fn plant_icon(dc: *mut c_void, r: tagRECT, o: *mut Json, s
 }
 
 unsafe fn panel_mark(d: *mut Draw, a: V, b: V, width: f64, fill: u32) {
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut q: [V; 4] = [V::default(); 4];
     let u: V = sub(b, a);
     if length(u) < 0.001f64 {
         return;
@@ -1775,7 +1650,7 @@ unsafe fn panel_mark(d: *mut Draw, a: V, b: V, width: f64, fill: u32) {
 }
 
 unsafe fn swing_mark(d: *mut Draw, hinge: V, closed: V, sweep: f64, hidden: bool) {
-    let mut arc: [V; 25] = [zeroed::<V>(); 25];
+    let mut arc: [V; 25] = [V::default(); 25];
     let arm: V = sub(closed, hinge);
     if fabs(sweep) < 1e-06f64 {
         return;
@@ -1783,8 +1658,7 @@ unsafe fn swing_mark(d: *mut Draw, hinge: V, closed: V, sweep: f64, hidden: bool
     {
         let mut i: i32 = 0;
         while i < 25 {
-            (*(&raw mut arc as *mut V).offset(i as isize)) =
-                add(hinge, rotate(arm, (sweep * (i as f64)) / 24.0f64));
+            arc[i as usize] = add(hinge, rotate(arm, (sweep * (i as f64)) / 24.0f64));
             i += 1;
         }
     }
@@ -1793,8 +1667,8 @@ unsafe fn swing_mark(d: *mut Draw, hinge: V, closed: V, sweep: f64, hidden: bool
             let mut i: i32 = 0;
             while (i + 4 < ((size_of::<[V; 25]>() / size_of::<V>()) as i32)) {
                 {
-                    let x: V = *(&raw mut arc as *mut V).offset(i as isize);
-                    let y: V = *(&raw mut arc as *mut V).offset((i + 4) as isize);
+                    let x: V = arc[i as usize];
+                    let y: V = arc[(i + 4) as usize];
                     note_obstacle(
                         d,
                         FrameLabelBox {
@@ -1812,11 +1686,8 @@ unsafe fn swing_mark(d: *mut Draw, hinge: V, closed: V, sweep: f64, hidden: bool
         note_obstacle(
             d,
             FrameLabelBox {
-                center: mul(
-                    add(hinge, *(&raw mut arc as *mut V).offset(24isize)),
-                    0.5f64,
-                ),
-                axis: unit(sub(*(&raw mut arc as *mut V).offset(24isize), hinge)),
+                center: mul(add(hinge, arc[24]), 0.5f64),
+                axis: unit(sub(arc[24], hinge)),
                 half_width: length(arm) * 0.5f64,
                 half_height: 1.5f64,
                 wall: false,
@@ -1829,7 +1700,7 @@ unsafe fn swing_mark(d: *mut Draw, hinge: V, closed: V, sweep: f64, hidden: bool
         segment(
             d,
             hinge,
-            *(&raw mut arc as *mut V).offset(24isize),
+            arc[24],
             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
             1,
         );
@@ -1853,12 +1724,12 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
         c"family".as_ptr().cast_mut(),
         c"garden".as_ptr().cast_mut(),
     );
-    let mut edge: [V; 13] = [zeroed::<V>(); 13];
-    let mut roof: [V; 13] = [zeroed::<V>(); 13];
+    let mut edge: [V; 13] = [V::default(); 13];
+    let mut roof: [V; 13] = [V::default(); 13];
     {
         let mut i: i32 = 0;
         while i <= n {
-            (*(&raw mut edge as *mut V).offset(i as isize)) = add(
+            edge[i as usize] = add(
                 center,
                 add(
                     mul(axis, (*points.offset(i as isize)).x),
@@ -1877,8 +1748,8 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
         let mut i: i32 = 0;
         'cycle2: while i < n {
             {
-                let a: V = *(&raw mut edge as *mut V).offset(i as isize);
-                let b: V = *(&raw mut edge as *mut V).offset((i + 1) as isize);
+                let a: V = edge[i as usize];
+                let b: V = edge[(i + 1) as usize];
                 let u: V = unit(sub(b, a));
                 let normal: V = mul(perp(u), sign);
                 let style: *mut i8 = bay_style(r, i, n);
@@ -1890,23 +1761,20 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
                     ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
                         | ((255u8 as u32) << 16)),
                 );
-                (*(&raw mut roof as *mut V).offset(i as isize)) = add(a, mul(normal, 3.25f64));
+                roof[i as usize] = add(a, mul(normal, 3.25f64));
                 if i != 0 {
-                    (*(&raw mut roof as *mut V).offset(i as isize)) = add(
-                        *(&raw mut roof as *mut V).offset(i as isize),
+                    roof[i as usize] = add(
+                        roof[i as usize],
                         mul(
-                            perp(unit(sub(
-                                *(&raw mut edge as *mut V).offset(i as isize),
-                                *(&raw mut edge as *mut V).offset((i - 1) as isize),
-                            ))),
+                            perp(unit(sub(edge[i as usize], edge[(i - 1) as usize]))),
                             1.35f64 * sign,
                         ),
                     );
                 } else {
-                    (*(&raw mut roof as *mut V).offset(0isize)) = sub(a, mul(axis, 3.0f64));
+                    roof[0] = sub(a, mul(axis, 3.0f64));
                 }
                 if i + 1 == n {
-                    (*(&raw mut roof as *mut V).offset(n as isize)) = add(b, mul(axis, 3.0f64));
+                    roof[n as usize] = add(b, mul(axis, 3.0f64));
                 }
                 if dist(a, b) < 4.0f64 {
                     {
@@ -1974,8 +1842,8 @@ unsafe fn bay_plan(d: *mut Draw, r: *mut Json, points: *mut V, n: i32, center: V
                 let s: f64 = if (garden as i32) != 0 { 0.9f64 } else { 1.6f64 };
                 panel_mark(
                     d,
-                    sub(*(&raw mut edge as *mut V).offset(i as isize), mul(axis, s)),
-                    add(*(&raw mut edge as *mut V).offset(i as isize), mul(axis, s)),
+                    sub(edge[i as usize], mul(axis, s)),
+                    add(edge[i as usize], mul(axis, s)),
                     2.0f64 * s,
                     ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
                         | ((255u8 as u32) << 16)),
@@ -2054,7 +1922,7 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
     let out: V = mul(perp(axis), side as f64);
     let a: V = along(w, off - width * 0.5f64);
     let b: V = along(w, off + width * 0.5f64);
-    let mut points0: [V; 13] = [zeroed::<V>(); 13];
+    let mut points0: [V; 13] = [V::default(); 13];
     let stations: i32 = bay_profile(o, r, &raw mut points0 as *mut V);
     let saved: i32 = (*d).dash;
     let white: u32 =
@@ -2200,7 +2068,7 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
         );
         (*d).dash = saved;
     } else {
-        let mut leaves: [Leaf; 8] = [zeroed::<Leaf>(); 8];
+        let mut leaves: [Leaf; 8] = [Leaf::default(); 8];
         let n: i32 = opening_panels(
             plan(),
             def,
@@ -2212,13 +2080,7 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
             &raw mut leaves as *mut Leaf,
         );
         if strcmp(f, c"entry".as_ptr().cast_mut()) == 0 && n == 1 && width - 1.5f64 >= 52.0f64 {
-            let delta: f64 = (width
-                - 1.5f64
-                - dist(
-                    (*(&raw mut leaves as *mut Leaf).offset(0isize)).a,
-                    (*(&raw mut leaves as *mut Leaf).offset(0isize)).b,
-                ))
-                * 0.5f64;
+            let delta: f64 = (width - 1.5f64 - dist(leaves[0].a, leaves[0].b)) * 0.5f64;
             {
                 let mut k: i32 = 0;
                 while k < 2 {
@@ -2254,7 +2116,7 @@ unsafe fn opening_plan(d: *mut Draw, o: *mut Json, w: *mut Json, def: *mut Json)
             let mut i: i32 = 0;
             while i < n {
                 {
-                    let leaf: Leaf = *(&raw mut leaves as *mut Leaf).offset(i as isize);
+                    let leaf: Leaf = leaves[i as usize];
                     let casement: bool = strcmp(f, c"casement".as_ptr().cast_mut()) == 0;
                     let thickness: f64 = if (win as i32) != 0 {
                         1.5f64
@@ -2396,11 +2258,11 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
     let mut r: f64 = 0.0;
     let mut sx: f64 = 0.0;
     let mut sy: f64 = 0.0;
-    let mut p: V = zeroed::<V>();
+    let mut p: V = V::default();
     model_symbol(w, o, def, &raw mut p, &raw mut r, &raw mut sx, &raw mut sy);
     let axis: V = rotate(v(1.0f64, 0.0f64), r);
     let normal: V = perp(axis);
-    let mut corners: [V; 4] = [zeroed::<V>(); 4];
+    let mut corners: [V; 4] = [V::default(); 4];
     footprint(
         p,
         r,
@@ -2472,7 +2334,7 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
                 } else {
                     fill
                 };
-                let mut local: [V; 65] = [zeroed::<V>(); 65];
+                let mut local: [V; 65] = [V::default(); 65];
                 let mut q: *mut V = &raw mut local as *mut V;
                 let mut n: i32 = 0;
                 if is(a, c"k".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
@@ -2642,11 +2504,11 @@ unsafe fn line_head(
     }
     let delta: V = mul(unit(sub(previous, tip)), scale);
     if strcmp(type_, c"dot".as_ptr().cast_mut()) == 0 {
-        let mut dot0: [V; 16] = [zeroed::<V>(); 16];
+        let mut dot0: [V; 16] = [V::default(); 16];
         {
             let mut j: i32 = 0;
             while j < 16 {
-                (*(&raw mut dot0 as *mut V).offset(j as isize)) = add(
+                dot0[j as usize] = add(
                     tip,
                     rotate(
                         mul(delta, 0.22f64),
@@ -2688,12 +2550,12 @@ unsafe fn line_head(
 }
 
 unsafe fn center_mark(d: *mut Draw, a: V, size: f64, angle: f64, ink: u32) {
-    let mut c: [V; 15] = [zeroed::<V>(); 15];
+    let mut c: [V; 15] = [V::default(); 15];
     let r: f64 = size * 0.42f64;
     {
         let mut j: i32 = 0;
         while j < 15 {
-            (*(&raw mut c as *mut V).offset(j as isize)) = add(
+            c[j as usize] = add(
                 a,
                 rotate(
                     v(r, 0.0f64),
@@ -2775,11 +2637,11 @@ unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
         }
     }
     if l.angular {
-        let mut arc: [V; 97] = [zeroed::<V>(); 97];
+        let mut arc: [V; 97] = [V::default(); 97];
         {
             let mut i: i32 = 0;
             while i < 97 {
-                (*(&raw mut arc as *mut V).offset(i as isize)) = add(
+                arc[i as usize] = add(
                     l.center,
                     rotate(
                         v(l.radius, 0.0f64),
@@ -2822,11 +2684,11 @@ unsafe fn dim_plan(d: *mut Draw, o: *mut Json, temporary: bool) {
                 let f: *mut DimFoot = l.feet.offset(k as isize);
                 let a: V = (*f).foot;
                 if (l.running as i32) != 0 && k == 0 {
-                    let mut ring: [V; 24] = [zeroed::<V>(); 24];
+                    let mut ring: [V; 24] = [V::default(); 24];
                     {
                         let mut i: i32 = 0;
                         while i < 24 {
-                            (*(&raw mut ring as *mut V).offset(i as isize)) = add(
+                            ring[i as usize] = add(
                                 a,
                                 rotate(
                                     v(fmax(1.0f64, l.mark * 0.4f64), 0.0f64),
@@ -3090,7 +2952,7 @@ unsafe fn shape(d: *mut Draw, o: *mut Json) {
                 n: n,
                 angle: num(o, c"hatchAngle".as_ptr().cast_mut()),
                 spacing: num(o, c"hatchSpacing".as_ptr().cast_mut()),
-                ..zeroed()
+                ..Default::default()
             };
             draw_cad_hatch(d, &raw mut e, ink);
         } else if !exact {
@@ -3174,7 +3036,7 @@ unsafe fn arc_overlay(d: *mut Draw, draft: *mut Json) {
     }
     (*d).dash = 0;
     if !draft.is_null() {
-        let mut c: V = zeroed::<V>();
+        let mut c: V = V::default();
         let mut sw: f64 = 0.0;
         if arc_geometry(
             xy(at(pts, 0)),
@@ -3328,7 +3190,7 @@ unsafe fn cad_overlay(d: *mut Draw) {
         let mut i: i32 = 0;
         while i < count(track) {
             {
-                let mut square: [V; 4] = [zeroed::<V>(); 4];
+                let mut square: [V; 4] = [V::default(); 4];
                 footprint(
                     xy(at(track, i)),
                     0.0f64,
@@ -3627,7 +3489,7 @@ unsafe fn draw_block(d: *mut Draw, b: *mut Json) {
             k += 1;
         }
     }
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut q: [V; 4] = [V::default(); 4];
     if !(*d).dc.is_null()
         && ((*d).selected as i32) != 0
         && (cad_block_outline(b, &raw mut q as *mut V) as i32) != 0
@@ -3664,11 +3526,11 @@ unsafe fn disk_plan(d: *mut Draw, c: V, radius: f64, ink: u32, fill: u32, width:
         );
         return;
     }
-    let mut q: [V; 40] = [zeroed::<V>(); 40];
+    let mut q: [V; 40] = [V::default(); 40];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[V; 40]>() / size_of::<V>()) as i32)) {
-            (*(&raw mut q as *mut V).offset(i as isize)) = add(
+            q[i as usize] = add(
                 c,
                 rotate(
                     v(radius, 0.0f64),
@@ -3738,7 +3600,7 @@ unsafe fn cloud_plan(d: *mut Draw, o: *mut Json, ink: u32) {
                             let b: V = add(a, chord);
                             let mid: V =
                                 add(mul(add(a, b), 0.5f64), mul(normal, length(chord) * 0.32f64));
-                            let mut c: V = zeroed::<V>();
+                            let mut c: V = V::default();
                             let mut sweep: f64 = 0.0;
                             if !arc_geometry(a, mid, b, &raw mut c, &raw mut sweep) {
                                 {
@@ -3746,11 +3608,11 @@ unsafe fn cloud_plan(d: *mut Draw, o: *mut Json, ink: u32) {
                                     continue 'cycle2;
                                 }
                             }
-                            let mut curve: [V; 9] = [zeroed::<V>(); 9];
+                            let mut curve: [V; 9] = [V::default(); 9];
                             {
                                 let mut j: i32 = 0;
                                 while j < 9 {
-                                    (*(&raw mut curve as *mut V).offset(j as isize)) =
+                                    curve[j as usize] =
                                         add(c, rotate(sub(a, c), (sweep * (j as f64)) / 8.0f64));
                                     j += 1;
                                 }
@@ -3832,8 +3694,7 @@ unsafe fn north_plan(d: *mut Draw, o: *mut Json, ink: u32) {
                     let axis: V = rotate(n, ((i as f64) * 3.141592653589793f64) / 2.0f64);
                     let side: V = mul(perp(axis), 0.16f64);
                     let mut left: [V; 3] = [c, add(c, mul(axis, 0.95f64)), sub(c, side)];
-                    let mut right: [V; 3] =
-                        [c, *(&raw mut left as *mut V).offset(1isize), add(c, side)];
+                    let mut right: [V; 3] = [c, left[1], add(c, side)];
                     path(
                         d,
                         &raw mut left as *mut V,
@@ -3855,7 +3716,7 @@ unsafe fn north_plan(d: *mut Draw, o: *mut Json, ink: u32) {
                     caption(
                         d,
                         add(c, mul(axis, 1.22f64)),
-                        *(&raw mut names as *mut *mut i8).offset(i as isize),
+                        names[i as usize],
                         px(clamp(
                             r * tool_zoom() * (if i != 0 { 0.29f64 } else { 0.42f64 }),
                             4.0f64,
@@ -3927,12 +3788,12 @@ unsafe fn marker_plan(d: *mut Draw, o: *mut Json, ink: u32, size: f64) {
                 let mut side: i32 = 0;
                 while side < 2 {
                     {
-                        let mut wedge: [V; 14] = [zeroed::<V>(); 14];
-                        (*(&raw mut wedge as *mut V).offset(0isize)) = c;
+                        let mut wedge: [V; 14] = [V::default(); 14];
+                        wedge[0] = c;
                         {
                             let mut i: i32 = 0;
                             while i <= 12 {
-                                (*(&raw mut wedge as *mut V).offset((i + 1) as isize)) = add(
+                                wedge[(i + 1) as usize] = add(
                                     c,
                                     rotate(
                                         v(r, 0.0f64),
@@ -3974,37 +3835,27 @@ unsafe fn marker_plan(d: *mut Draw, o: *mut Json, ink: u32, size: f64) {
     free(lower as *mut c_void);
 }
 
-unsafe fn outline_exit(center: V, target: V, q: *mut V, n: i32) -> V {
-    let dir: V = unit(sub(target, center));
-    let mut best: f64 = 1e+30f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let start: V = *q.offset(i as isize);
-                let u: V = sub(*q.offset(((i + 1) % n) as isize), start);
-                let v0: V = sub(start, center);
-                let det: f64 = cross(dir, u);
-                if fabs(det) < 1e-08f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = cross(v0, u) / det;
-                let s: f64 = cross(v0, dir) / det;
-                if t >= 0.0f64 && s >= (-1e-08f64) && s <= 1.0f64 + 1e-08f64 {
-                    best = fmin(t, best);
-                }
-            }
-            i += 1;
+fn outline_exit(center: V, target: V, points: &[V]) -> V {
+    let dir = unit(sub(target, center));
+    let mut best = 1e30_f64;
+    for (&start, &end) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let u = sub(end, start);
+        let v0 = sub(start, center);
+        let det = cross(dir, u);
+        if det.abs() < 1e-8 {
+            continue;
+        }
+        let t = cross(v0, u) / det;
+        let s = cross(v0, dir) / det;
+        if t >= 0.0 && (-1e-8..=1.0 + 1e-8).contains(&s) {
+            best = best.min(t);
         }
     }
-    return if best < 1e+30f64 {
+    if best < 1e30 {
         add(center, mul(dir, best))
     } else {
         center
-    };
+    }
 }
 
 unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, size: f64) {
@@ -4064,7 +3915,7 @@ unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, si
     let h: f64 = size * (if (*lower as i32) != 0 { 1.5f64 } else { 0.9f64 });
     let center: V = pt(o, c"at".as_ptr().cast_mut());
     let tip: V = pt(o, c"tip".as_ptr().cast_mut());
-    let mut q: [V; 40] = [zeroed::<V>(); 40];
+    let mut q: [V; 40] = [V::default(); 40];
     let mut n: i32 = 0;
     if strcmp(kind, c"box".as_ptr().cast_mut()) == 0 {
         footprint(center, 0.0f64, w * 2.0f64, h * 2.0f64, &raw mut q as *mut V);
@@ -4087,12 +3938,11 @@ unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, si
         {
             let mut i: i32 = 0;
             while i < 6 {
-                (*(&raw mut q as *mut V).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                q[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = add(center, *(&raw mut hex as *mut V).offset(i as isize));
+                } as usize] = add(center, hex[i as usize]);
                 i += 1;
             }
         }
@@ -4109,13 +3959,11 @@ unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, si
                     {
                         let mut k: i32 = 0;
                         while k <= 6 {
-                            (*(&raw mut q as *mut V).offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                            q[{
+                                let old = n;
+                                n += 1;
                                 old
-                            }
-                                as isize)) = add(
+                            } as usize] = add(
                                 center,
                                 add(
                                     v0,
@@ -4139,12 +3987,11 @@ unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, si
         {
             let mut i: i32 = 0;
             while i < 40 {
-                (*(&raw mut q as *mut V).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                q[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = add(
+                } as usize] = add(
                     center,
                     rotate(v(w, 0.0f64), ((i as f64) * 3.141592653589793f64) / 20.0f64),
                 );
@@ -4158,15 +4005,13 @@ unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, si
             outline_exit(
                 center,
                 add(center, rotate(v(1.0f64, 0.0f64), hat - 0.62f64)),
-                &raw mut q as *mut V,
-                n,
+                &q[..n as usize],
             ),
             add(center, rotate(v(fmax(w, h) * 1.75f64, 0.0f64), hat)),
             outline_exit(
                 center,
                 add(center, rotate(v(1.0f64, 0.0f64), hat + 0.62f64)),
-                &raw mut q as *mut V,
-                n,
+                &q[..n as usize],
             ),
         ];
         path(d, &raw mut tri as *mut V, 3, true, ink, ink, 1);
@@ -4204,7 +4049,7 @@ unsafe fn callout_plan(d: *mut Draw, o: *mut Json, nums: *mut Json, ink: u32, si
         && dist(center, tip) > 1.0f64
         && !inside(tip, &raw mut q as *mut V, n)
     {
-        let start: V = outline_exit(center, tip, &raw mut q as *mut V, n);
+        let start: V = outline_exit(center, tip, &q[..n as usize]);
         segment(d, start, tip, ink, 1);
         line_head(
             d,
@@ -4511,7 +4356,7 @@ unsafe fn plan_rails(d: *mut Draw, list: *mut RailList, ghost: bool) {
                 if strcmp(r.style, c"solid".as_ptr().cast_mut()) == 0 {
                     w = number(o, c"thickness".as_ptr().cast_mut(), 4.5f64);
                 }
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 let ink: u32 = (if (ghost as i32) != 0 {
                     ((((113u8 as i32) | (((116u8 as u16) as i32) << 8)) as u32)
                         | ((122u8 as u32) << 16))
@@ -4575,11 +4420,11 @@ unsafe fn plan_rails(d: *mut Draw, list: *mut RailList, ghost: bool) {
         }
     }
     free((*list).runs as *mut c_void);
-    (*list) = zeroed::<RailList>();
+    (*list) = RailList::default();
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct StairPlan {
     pub d: *mut Draw,
     pub o: *mut Json,
@@ -4616,20 +4461,8 @@ unsafe extern "C" fn draw_tread(ctx: *mut c_void, step: *mut Tread) {
     let st: *mut StairPlan = ctx as *mut StairPlan;
     let d: *mut Draw = (*st).d;
     let l: StairLayout = (*st).layout;
-    let mut a: V = mul(
-        add(
-            *(&raw mut (*step).front as *mut V).offset(0isize),
-            *(&raw mut (*step).front as *mut V).offset(1isize),
-        ),
-        0.5f64,
-    );
-    let mut b: V = mul(
-        add(
-            *(&raw mut (*step).back as *mut V).offset(0isize),
-            *(&raw mut (*step).back as *mut V).offset(1isize),
-        ),
-        0.5f64,
-    );
+    let mut a: V = mul(add((*step).front[0], (*step).front[1]), 0.5f64);
+    let mut b: V = mul(add((*step).back[0], (*step).back[1]), 0.5f64);
     let mut normal: V = perp(unit(sub(l.break_b, l.break_a)));
     if dot(normal, sub(b, a)) < 0.0f64 {
         normal = mul(normal, -1i32 as f64);
@@ -4652,7 +4485,7 @@ unsafe extern "C" fn draw_tread(ctx: *mut c_void, step: *mut Tread) {
                         continue 'cycle1;
                     }
                 }
-                let mut clipped: [V; 36] = [zeroed::<V>(); 36];
+                let mut clipped: [V; 36] = [V::default(); 36];
                 let mut q: *mut V = (*step).points;
                 let mut n: i32 = (*step).count;
                 if cut {
@@ -4710,14 +4543,14 @@ unsafe extern "C" fn draw_tread(ctx: *mut c_void, step: *mut Tread) {
     if (*step).ramp {
         segment(
             d,
-            *(&raw mut (*step).front as *mut V).offset(0isize),
+            (*step).front[0],
             b,
             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
             1,
         );
         segment(
             d,
-            *(&raw mut (*step).front as *mut V).offset(1isize),
+            (*step).front[1],
             b,
             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),
             1,
@@ -4748,12 +4581,12 @@ unsafe extern "C" fn draw_tread(ctx: *mut c_void, step: *mut Tread) {
         }
     }
     if !(*st).arrow {
-        (*(&raw mut (*st).start as *mut V).offset(0isize)) = a;
-        (*(&raw mut (*st).start as *mut V).offset(1isize)) = b;
+        (*st).start[0] = a;
+        (*st).start[1] = b;
         (*st).arrow = true;
     }
-    (*(&raw mut (*st).end as *mut V).offset(0isize)) = a;
-    (*(&raw mut (*st).end as *mut V).offset(1isize)) = b;
+    (*st).end[0] = a;
+    (*st).end[1] = b;
     if !(strcmp(stair_mode(st, after), c"outline".as_ptr().cast_mut()) == 0) {
         segment(
             d,
@@ -4782,21 +4615,21 @@ unsafe extern "C" fn draw_tread(ctx: *mut c_void, step: *mut Tread) {
             1
         };
         let x: V = add(
-            *(&raw mut (*step).front as *mut V).offset(inner as isize),
+            (*step).front[inner as usize],
             mul(
                 sub(
-                    *(&raw mut (*step).front as *mut V).offset((1 - inner) as isize),
-                    *(&raw mut (*step).front as *mut V).offset(inner as isize),
+                    (*step).front[(1 - inner) as usize],
+                    (*step).front[inner as usize],
                 ),
                 off,
             ),
         );
         let y: V = add(
-            *(&raw mut (*step).back as *mut V).offset(inner as isize),
+            (*step).back[inner as usize],
             mul(
                 sub(
-                    *(&raw mut (*step).back as *mut V).offset((1 - inner) as isize),
-                    *(&raw mut (*step).back as *mut V).offset(inner as isize),
+                    (*step).back[(1 - inner) as usize],
+                    (*step).back[inner as usize],
                 ),
                 off,
             ),
@@ -4822,7 +4655,7 @@ unsafe fn draw_stair_layout(
         o: o,
         layout: layout,
         ghost: above,
-        ..zeroed()
+        ..Default::default()
     };
     if (is(
         o,
@@ -4839,7 +4672,7 @@ unsafe fn draw_stair_layout(
     if (*d).dc.is_null() {
         return;
     }
-    let mut rails: RailList = zeroed::<RailList>();
+    let mut rails: RailList = RailList::default();
     stair_rails(p, o, &raw mut rails);
     if l.has_break {
         let mut m: i32 = 0;
@@ -4865,9 +4698,8 @@ unsafe fn draw_stair_layout(
                         }
                     }
                     (*rails.runs.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
+                        let old = m;
+                        m += 1;
                         old
                     } as isize)) = r;
                 }
@@ -4889,15 +4721,15 @@ unsafe fn draw_stair_layout(
     let down: bool = (above as i32) != 0 || (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0;
     if st.arrow {
         let tip: V = if (down as i32) != 0 {
-            (*(&raw mut st.start as *mut V).offset(0isize))
+            st.start[0]
         } else {
-            (*(&raw mut st.end as *mut V).offset(1isize))
+            st.end[1]
         };
         let back: V = unit(sub(
             if (down as i32) != 0 {
-                (*(&raw mut st.start as *mut V).offset(1isize))
+                st.start[1]
             } else {
-                (*(&raw mut st.end as *mut V).offset(0isize))
+                st.end[0]
             },
             tip,
         ));
@@ -4938,14 +4770,14 @@ unsafe fn draw_stair_layout(
     let mut pos: V = l.label;
     if st.arrow {
         let x: V = if (down as i32) != 0 {
-            (*(&raw mut st.end as *mut V).offset(1isize))
+            st.end[1]
         } else {
-            (*(&raw mut st.start as *mut V).offset(0isize))
+            st.start[0]
         };
         let y: V = if (down as i32) != 0 {
-            (*(&raw mut st.end as *mut V).offset(0isize))
+            st.end[0]
         } else {
-            (*(&raw mut st.start as *mut V).offset(1isize))
+            st.start[1]
         };
         pos = add(
             x,
@@ -4975,7 +4807,7 @@ unsafe fn stair_plan(d: *mut Draw, o: *mut Json, above: bool) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PlanExample {
     pub save: i32,
     pub width: i32,
@@ -5042,7 +4874,7 @@ pub unsafe extern "C" fn draw_stair_example(
     o: *mut Json,
     layout: StairLayout,
 ) {
-    let mut before: PlanExample = zeroed::<PlanExample>();
+    let mut before: PlanExample = PlanExample::default();
     if !begin_example(&raw mut before, dc, r, layout.box_) {
         return;
     }
@@ -5079,13 +4911,7 @@ unsafe fn below_stairs(d: *mut Draw, stairs: *mut Json) {
                 ) {
                     let mut layout: StairLayout =
                         stair_layout(plan(), o, null_mut::<c_void>(), null_mut::<c_void>());
-                    let x: V = mul(
-                        add(
-                            *(&raw mut layout.top as *mut V).offset(0isize),
-                            *(&raw mut layout.top as *mut V).offset(1isize),
-                        ),
-                        0.5f64,
-                    );
+                    let x: V = mul(add(layout.top[0], layout.top[1]), 0.5f64);
                     if room_at(&raw mut app.faces, x) < 0
                         && room_at(&raw mut app.faces, layout.label) < 0
                     {
@@ -5100,7 +4926,7 @@ unsafe fn below_stairs(d: *mut Draw, stairs: *mut Json) {
             i += 1;
         }
     }
-    let mut guards: RailList = zeroed::<RailList>();
+    let mut guards: RailList = RailList::default();
     well_guards(plan(), app.level, &raw mut app.faces, &raw mut guards);
     plan_rails(d, &raw mut guards, true);
 }
@@ -5143,16 +4969,16 @@ unsafe fn pitch_position(d: *mut Draw, c: V, u: V, q: *mut V, n: i32, size: f64,
                                             add(
                                                 mul(
                                                     u,
-                                                    ((*(&raw mut shifts as *mut i32).offset(
-                                                        (if flip != 0 { i } else { j }) as isize,
-                                                    )) * 16)
+                                                    (shifts
+                                                        [(if flip != 0 { i } else { j }) as usize]
+                                                        * 16)
                                                         as f64,
                                                 ),
                                                 mul(
                                                     perp(u),
-                                                    ((*(&raw mut shifts as *mut i32).offset(
-                                                        (if flip != 0 { j } else { i }) as isize,
-                                                    )) * 16)
+                                                    (shifts
+                                                        [(if flip != 0 { j } else { i }) as usize]
+                                                        * 16)
                                                         as f64,
                                                 ),
                                             ),
@@ -5193,9 +5019,8 @@ unsafe fn pitch_position(d: *mut Draw, c: V, u: V, q: *mut V, n: i32, size: f64,
                                             'cycle4: while k < (*d).n_obstacles {
                                                 {
                                                     if {
-                                                        let place = &raw mut (*d).note_budget;
-                                                        *place -= 1;
-                                                        *place
+                                                        (*d).note_budget -= 1;
+                                                        (*d).note_budget
                                                     } <= 0
                                                     {
                                                         return c;
@@ -5242,7 +5067,7 @@ unsafe fn pitch_arrow(d: *mut Draw, r: *mut Json, q: *mut V, n: i32, ink: u32, d
     {
         return;
     }
-    let mut c: V = zeroed::<V>();
+    let mut c: V = V::default();
     let u: V = unit(pt(r, c"up".as_ptr().cast_mut()));
     {
         let mut i: i32 = 0;
@@ -5357,7 +5182,7 @@ pub unsafe extern "C" fn draw_roof_example(
 ) {
     let planes: *mut Json = get(p, c"roofPlanes".as_ptr().cast_mut());
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut box_: Bounds = zeroed::<Bounds>();
+    let mut box_: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < count(planes) {
@@ -5377,7 +5202,7 @@ pub unsafe extern "C" fn draw_roof_example(
             i += 1;
         }
     }
-    let mut before: PlanExample = zeroed::<PlanExample>();
+    let mut before: PlanExample = PlanExample::default();
     if !begin_example(&raw mut before, dc, r, box_) {
         return;
     }
@@ -5619,7 +5444,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                     text(o, c"planeId".as_ptr().cast_mut()),
                 );
                 owner(d, o);
-                let mut q: [V; 24] = [zeroed::<V>(); 24];
+                let mut q: [V; 24] = [V::default(); 24];
                 let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
                 let hole: bool = flag(o, c"hole".as_ptr().cast_mut());
                 let col: u32 = if !r.is_null() { trim } else { err };
@@ -5640,17 +5465,11 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                 );
                 if !hole {
                     let j: i32 = if n == 4 { 0 } else { 3 };
+                    segment(d, q[j as usize], q[(j + n / 2) as usize], col, 1);
                     segment(
                         d,
-                        *(&raw mut q as *mut V).offset(j as isize),
-                        *(&raw mut q as *mut V).offset((j + n / 2) as isize),
-                        col,
-                        1,
-                    );
-                    segment(
-                        d,
-                        *(&raw mut q as *mut V).offset((j + n / 4) as isize),
-                        *(&raw mut q as *mut V).offset((j + (3 * n) / 4) as isize),
+                        q[(j + n / 4) as usize],
+                        q[(j + (3 * n) / 4) as usize],
                         col,
                         1,
                     );
@@ -5673,7 +5492,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                 }
                 owner(d, o);
                 let c: V = pt(o, c"at".as_ptr().cast_mut());
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 let r: *mut Json =
                     roof_at(p, level_id(), c, text(o, c"planeId".as_ptr().cast_mut()));
                 let data: *mut Json = dormer_model(p, o, r);
@@ -5828,8 +5647,8 @@ unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
                             dashed(d, *q.offset(2isize), *q.offset(3isize), rail);
                         }
                         DK_GATE => {
-                            let mut hinge: [V; 2] = [zeroed::<V>(); 2];
-                            let mut latch: [V; 2] = [zeroed::<V>(); 2];
+                            let mut hinge: [V; 2] = [V::default(); 2];
+                            let mut latch: [V; 2] = [V::default(); 2];
                             let n: i32 = gate_leaves(
                                 part,
                                 &raw mut hinge as *mut V,
@@ -5839,19 +5658,14 @@ unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
                                 let mut k: i32 = 0;
                                 while k < n {
                                     {
-                                        let arm: V = sub(
-                                            *(&raw mut latch as *mut V).offset(k as isize),
-                                            *(&raw mut hinge as *mut V).offset(k as isize),
-                                        );
-                                        let mut a: V =
-                                            *(&raw mut latch as *mut V).offset(k as isize);
+                                        let arm: V = sub(latch[k as usize], hinge[k as usize]);
+                                        let mut a: V = latch[k as usize];
                                         {
                                             let mut j: i32 = 1;
                                             while j <= 18 {
                                                 {
                                                     let b: V = add(
-                                                        *(&raw mut hinge as *mut V)
-                                                            .offset(k as isize),
+                                                        hinge[k as usize],
                                                         rotate(
                                                             arm,
                                                             ((((if k != 0 { (-1i32) } else { 1 })
@@ -5867,13 +5681,7 @@ unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
                                                 j += 1;
                                             }
                                         }
-                                        segment(
-                                            d,
-                                            *(&raw mut hinge as *mut V).offset(k as isize),
-                                            a,
-                                            rail,
-                                            2,
-                                        );
+                                        segment(d, hinge[k as usize], a, rail, 2);
                                     }
                                     k += 1;
                                 }
@@ -5897,7 +5705,7 @@ pub unsafe extern "C" fn run_offsets(q: *mut V, n: i32, half: f64, left: *mut V,
         let mut i: i32 = 0;
         while i < n {
             {
-                let mut off: V = zeroed::<V>();
+                let mut off: V = V::default();
                 if n > 1 {
                     let j: i32 = if i != 0 { (i - 1) } else { 0 };
                     let k: i32 = if i + 1 < n { i } else { (n - 2) };
@@ -5938,13 +5746,13 @@ unsafe fn flex_edge(d: *mut Draw, a: V, b: V, width: f64, col: u32) {
     ) as i32)
         * 8;
     let amplitude: f64 = clamp(width * 0.07f64, 0.3f64, 1.2f64);
-    let mut q: [V; 2049] = [zeroed::<V>(); 2049];
+    let mut q: [V; 2049] = [V::default(); 2049];
     let dir: V = sub(b, a);
     let normal: V = perp(unit(dir));
     {
         let mut i: i32 = 0;
         while i <= n {
-            (*(&raw mut q as *mut V).offset(i as isize)) = add(
+            q[i as usize] = add(
                 add(a, mul(dir, (i as f64) / (n as f64))),
                 mul(
                     normal,
@@ -5991,12 +5799,12 @@ unsafe fn duct_hatch(
         let mut k: i32 = 0;
         while k < 4 {
             {
-                (*(&raw mut distances as *mut f64).offset(k as isize)) = dot(
+                distances[k as usize] = dot(
                     sub(*corners.offset(k as isize), *corners.offset(0isize)),
                     normal,
                 );
-                lo = fmin(lo, *(&raw mut distances as *mut f64).offset(k as isize));
-                hi = fmax(hi, *(&raw mut distances as *mut f64).offset(k as isize));
+                lo = fmin(lo, distances[k as usize]);
+                hi = fmax(hi, distances[k as usize]);
             }
             k += 1;
         }
@@ -6016,15 +5824,15 @@ unsafe fn duct_hatch(
                 if mark >= hi {
                     break 'cycle2;
                 }
-                let mut line: [tagPOINT; 4] = [zeroed::<tagPOINT>(); 4];
+                let mut line: [tagPOINT; 4] = [tagPOINT::default(); 4];
                 let mut n: i32 = 0;
                 {
                     let mut k: i32 = 0;
                     'cycle3: while k < 4 {
                         {
                             let next: i32 = (k + 1) % 4;
-                            let a: f64 = *(&raw mut distances as *mut f64).offset(k as isize);
-                            let b: f64 = *(&raw mut distances as *mut f64).offset(next as isize);
+                            let a: f64 = distances[k as usize];
+                            let b: f64 = distances[next as usize];
                             if ((a > mark) as i32) == ((b > mark) as i32) {
                                 {
                                     k += 1;
@@ -6032,13 +5840,11 @@ unsafe fn duct_hatch(
                                 }
                             }
                             let t: f64 = (mark - a) / (b - a);
-                            (*(&raw mut line as *mut tagPOINT).offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                            line[{
+                                let old = n;
+                                n += 1;
                                 old
-                            }
-                                as isize)) = pixel(add(
+                            } as usize] = pixel(add(
                                 *corners.offset(k as isize),
                                 mul(
                                     sub(
@@ -6252,7 +6058,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
                         c"flex-duct".as_ptr().cast_mut(),
                     );
                 if rect {
-                    let mut box_: [V; 4] = [zeroed::<V>(); 4];
+                    let mut box_: [V; 4] = [V::default(); 4];
                     footprint(
                         at0,
                         0.0f64,
@@ -6376,7 +6182,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mut Json) {
-    let mut box_: Bounds = zeroed::<Bounds>();
+    let mut box_: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < count(runs) {
@@ -6397,7 +6203,7 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
         box_.lo = sub(box_.lo, v(12.0f64, 12.0f64));
         box_.hi = add(box_.hi, v(12.0f64, 12.0f64));
     }
-    let mut before: PlanExample = zeroed::<PlanExample>();
+    let mut before: PlanExample = PlanExample::default();
     if !begin_example(&raw mut before, dc, r, box_) {
         return;
     }
@@ -6437,7 +6243,7 @@ pub unsafe extern "C" fn draw_run_example(dc: *mut c_void, r: tagRECT, runs: *mu
 }
 
 unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
-    let mut q: [V; 25] = [zeroed::<V>(); 25];
+    let mut q: [V; 25] = [V::default(); 25];
     let n: i32 = wire_curve(plan(), o, &raw mut q as *mut V, true);
     if n < 2 {
         return;
@@ -6506,12 +6312,11 @@ unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
             display_color(d, ink),
         );
         let old: *mut c_void = SelectObject((*d).dc, pen);
-        let mut pts: [tagPOINT; 25] = [zeroed::<tagPOINT>(); 25];
+        let mut pts: [tagPOINT; 25] = [tagPOINT::default(); 25];
         {
             let mut i: i32 = 0;
             while i < n {
-                (*(&raw mut pts as *mut tagPOINT).offset(i as isize)) =
-                    pixel(*(&raw mut q as *mut V).offset(i as isize));
+                pts[i as usize] = pixel(q[i as usize]);
                 i += 1;
             }
         }
@@ -6528,7 +6333,7 @@ unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
     {
         caption(
             d,
-            *(&raw mut q as *mut V).offset(12isize),
+            q[12],
             text(o, c"label".as_ptr().cast_mut()),
             clamp(4.5f64 * tool_zoom(), 9.0f64, 128.0f64) as i32,
             ink,
@@ -6604,12 +6409,7 @@ unsafe fn beam_plan(d: *mut Draw, o: *mut Json, preview: bool) {
         {
             let mut j: i32 = 0;
             while j < 4 {
-                dashed(
-                    d,
-                    *(&raw mut q as *mut V).offset(j as isize),
-                    *(&raw mut q as *mut V).offset(((j + 1) % 4) as isize),
-                    col,
-                );
+                dashed(d, q[j as usize], q[((j + 1) % 4) as usize], col);
                 j += 1;
             }
         }
@@ -6711,26 +6511,23 @@ unsafe fn draw_cad_hatch(d: *mut Draw, e: *mut ImportElement, ink: u32) {
                             if (((a0 <= y) as i32) == ((b0 <= y) as i32)) {
                                 {
                                     j = {
-                                        let place = &raw mut i;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = i;
+                                        i += 1;
                                         old
                                     };
                                     continue 'cycle3;
                                 }
                             }
                             (*cuts.offset({
-                                let place = &raw mut count0;
-                                let old = *place;
-                                *place += 1;
+                                let old = count0;
+                                count0 += 1;
                                 old
                             } as isize)) =
                                 dot(a, axis) + ((y - a0) / (b0 - a0)) * dot(sub(b, a), axis);
                         }
                         j = {
-                            let place = &raw mut i;
-                            let old = *place;
-                            *place += 1;
+                            let old = i;
+                            i += 1;
                             old
                         };
                     }
@@ -6829,7 +6626,7 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
             }
             IMPORT_CIRCLE | IMPORT_ARC => {
                 let full: bool = (*e).kind == IMPORT_CIRCLE;
-                let mut q: [V; 257] = [zeroed::<V>(); 257];
+                let mut q: [V; 257] = [V::default(); 257];
                 let sweep: f64 = if (full as i32) != 0 {
                     (2.0f64 * 3.141592653589793f64)
                 } else {
@@ -6846,7 +6643,7 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
                 {
                     let mut i: i32 = 0;
                     while i <= n {
-                        (*(&raw mut q as *mut V).offset(i as isize)) = add(
+                        q[i as usize] = add(
                             (*e).anchor,
                             rotate(
                                 v((*e).radius, 0.0f64),
@@ -6943,7 +6740,7 @@ unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement)
                                 t as *mut c_void,
                                 bytes,
                             );
-                            (*(&raw mut label as *mut i8).offset(bytes as isize)) = 0 as i8;
+                            label[bytes as usize] = 0 as i8;
                             let pos: V = add(
                                 (*e).anchor,
                                 rotate(
@@ -6999,7 +6796,7 @@ unsafe fn draw_import(d: *mut Draw, o: *mut Json, remaining: *mut i32) -> bool {
         imported_primitive as *mut c_void,
         d as *mut c_void,
     );
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut q: [V; 4] = [V::default(); 4];
     if !(*d).dc.is_null()
         && ((*d).selected as i32) != 0
         && (import_outline(plan(), o, &raw mut q as *mut V) as i32) != 0
@@ -7130,8 +6927,7 @@ unsafe fn linework(d: *mut Draw) {
         let mut k: i32 = 0;
         'cycle4: while (k < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let arr: *mut Json =
-                    get(plan(), *(&raw mut sets as *mut *mut i8).offset(k as isize));
+                let arr: *mut Json = get(plan(), sets[k as usize]);
                 if k == 4 {
                     below_stairs(d, arr);
                 }
@@ -7242,8 +7038,7 @@ unsafe fn linework(d: *mut Draw) {
                                                 {
                                                     c"cad-construction".as_ptr().cast_mut()
                                                 } else {
-                                                    (*(&raw mut layers as *mut *mut i8)
-                                                        .offset(k as isize))
+                                                    layers[k as usize]
                                                 })
                                             })
                                         })
@@ -7307,6 +7102,17 @@ struct Contours {
     pub labels: [V; 128],
     pub count: i32,
 }
+impl Default for Contours {
+    fn default() -> Self {
+        Self {
+            draw: null_mut(),
+            terrain: null_mut(),
+            labels: [Default::default(); 128],
+            count: 0,
+        }
+    }
+}
+
 unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64, primary: bool) {
     let c: *mut Contours = ctx as *mut Contours;
     let d: *mut Draw = (*c).draw;
@@ -7402,7 +7208,7 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
                 {
                     let mut i: i32 = 0;
                     'cycle5: while i < (*c).count {
-                        if (dist(*(&raw mut (*c).labels as *mut V).offset(i as isize), p)
+                        if (dist((*c).labels[i as usize], p)
                             < ((if (primary as i32) != 0 { 70 } else { 52 }) as f64))
                         {
                             clear = false;
@@ -7417,12 +7223,11 @@ unsafe extern "C" fn contour_line(ctx: *mut c_void, pts: *mut V, n: i32, z: f64,
                         continue 'cycle3;
                     }
                 }
-                (*(&raw mut (*c).labels as *mut V).offset({
-                    let place = &raw mut (*c).count;
-                    let old = *place;
-                    *place += 1;
+                (*c).labels[{
+                    let old = (*c).count;
+                    (*c).count += 1;
                     old
-                } as isize)) = p;
+                } as usize] = p;
                 if u.x < 0.0f64 {
                     u = mul(u, -1i32 as f64);
                 }
@@ -7473,7 +7278,7 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: *mut V, n: i32, pattern: i32, c:
         );
         return;
     }
-    let mut small: [tagPOINT; 96] = [zeroed::<tagPOINT>(); 96];
+    let mut small: [tagPOINT; 96] = [tagPOINT::default(); 96];
     let p: *mut tagPOINT =
         ((if (n <= ((size_of::<[tagPOINT; 96]>() / size_of::<tagPOINT>()) as i32)) {
             ((&raw mut small as *mut tagPOINT) as *mut c_void)
@@ -7500,11 +7305,11 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: *mut V, n: i32, pattern: i32, c:
 }
 
 unsafe fn elevation_mark(d: *mut Draw, p: V, radius: f64, c: u32, reference: bool) {
-    let mut ring: [V; 16] = [zeroed::<V>(); 16];
+    let mut ring: [V; 16] = [V::default(); 16];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[V; 16]>() / size_of::<V>()) as i32)) {
-            (*(&raw mut ring as *mut V).offset(i as isize)) = add(
+            ring[i as usize] = add(
                 p,
                 rotate(
                     v(radius, 0.0f64),
@@ -7774,7 +7579,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
         let mut contours: Contours = Contours {
             draw: d,
             terrain: t,
-            ..zeroed()
+            ..Default::default()
         };
         let field: *mut TerrainField = terrain_field(plan());
         let dash: i32 = (*d).dash;
@@ -7801,7 +7606,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let list: *mut Json = get(t, *(&raw mut groups as *mut *mut i8).offset(k as isize));
+                let list: *mut Json = get(t, groups[k as usize]);
                 {
                     let mut i: i32 = 0;
                     'cycle2: while i < count(list) {
@@ -7862,7 +7667,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                                 );
                                 (*d).dash = dash;
                                 if k == 1 {
-                                    let mut dir: V = zeroed::<V>();
+                                    let mut dir: V = V::default();
                                     let pos: V =
                                         site_path_at(pts, closed, total / 2.0f64, &raw mut dir);
                                     let mut label: [i8; 64] = [0; 64];
@@ -7895,7 +7700,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                                         let mut j: i32 = 0;
                                         while j <= m {
                                             {
-                                                let mut dir: V = zeroed::<V>();
+                                                let mut dir: V = V::default();
                                                 let pos: V = site_path_at(
                                                     pts,
                                                     false,
@@ -8063,7 +7868,7 @@ unsafe fn parcel_label(q: *mut V, n: i32, area: f64, size: f64) -> V {
     if best > 4.0f64 * size {
         return center;
     }
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut j: i32 = 0;
         while j < n {
@@ -8120,8 +7925,8 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
         let inner: *mut Json =
             site_offset(pts, num(o, c"setback".as_ptr().cast_mut()) * sign, true);
         let mut best: f64 = 0.0f64;
-        let mut a0: V = zeroed::<V>();
-        let mut b0: V = zeroed::<V>();
+        let mut a0: V = V::default();
+        let mut b0: V = V::default();
         let col: u32 = rgb(9405818u32);
         if polygon_signed_area(inner) * sign > 1.0f64 {
             {
@@ -8181,11 +7986,11 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
         let mut j: i32 = 0;
         'cycle2: while j < n {
             {
-                let mut mark: [V; 12] = [zeroed::<V>(); 12];
+                let mut mark: [V; 12] = [V::default(); 12];
                 {
                     let mut k: i32 = 0;
                     while (k < ((size_of::<[V; 12]>() / size_of::<V>()) as i32)) {
-                        (*(&raw mut mark as *mut V).offset(k as isize)) = add(
+                        mark[k as usize] = add(
                             *q.offset(j as isize),
                             rotate(
                                 v(3.2f64 / tool_zoom(), 0.0f64),
@@ -8308,7 +8113,7 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
                 styled_caption(
                     d,
                     add(center, v(0.0f64, ((i - 1) as f64) * space * 1.35f64)),
-                    *(&raw mut lines as *mut *mut i8).offset(i as isize),
+                    lines[i as usize],
                     px((size as f64) * 1.1f64),
                     ink,
                     0.0f64,
@@ -8435,11 +8240,11 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
                 let span: V = sub(b, a);
                 if (j + 1 < layout.n || (layout.closed as i32) != 0) {
                     if post.gate {
-                        let mut swing: [V; 17] = [zeroed::<V>(); 17];
+                        let mut swing: [V; 17] = [V::default(); 17];
                         {
                             let mut k: i32 = 0;
                             while (k < ((size_of::<[V; 17]>() / size_of::<V>()) as i32)) {
-                                (*(&raw mut swing as *mut V).offset(k as isize)) = add(
+                                swing[k as usize] = add(
                                     a,
                                     rotate(
                                         span,
@@ -8455,9 +8260,7 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
                         segment(
                             d,
                             a,
-                            (*(&raw mut swing as *mut V).offset(
-                                (((size_of::<[V; 17]>() / size_of::<V>()) as i32) - 1) as isize,
-                            )),
+                            swing[(((size_of::<[V; 17]>() / size_of::<V>()) as i32) - 1) as usize],
                             col,
                             2,
                         );
@@ -8515,7 +8318,7 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
                         }
                     }
                 }
-                let mut q: [V; 12] = [zeroed::<V>(); 12];
+                let mut q: [V; 12] = [V::default(); 12];
                 let size: f64 = fmax(
                     r * (if (post.end as i32) != 0 && (chain as i32) != 0 {
                         1.25f64
@@ -8528,7 +8331,7 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
                     {
                         let mut k: i32 = 0;
                         while (k < ((size_of::<[V; 12]>() / size_of::<V>()) as i32)) {
-                            (*(&raw mut q as *mut V).offset(k as isize)) = add(
+                            q[k as usize] = add(
                                 a,
                                 rotate(
                                     v(size / 2.0f64, 0.0f64),
@@ -8581,7 +8384,7 @@ unsafe fn site_plan(d: *mut Draw) {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json = get(plan(), *(&raw mut sets as *mut *mut i8).offset(k as isize));
+                let a: *mut Json = get(plan(), sets[k as usize]);
                 {
                     let mut i: i32 = 0;
                     'cycle2: while i < count(a) {
@@ -8673,7 +8476,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                         let mut j: i32 = 0;
                                         while j <= marks {
                                             {
-                                                let mut dir: V = zeroed::<V>();
+                                                let mut dir: V = V::default();
                                                 let p: V = site_path_at(
                                                     line,
                                                     false,
@@ -8784,13 +8587,7 @@ unsafe fn locate_living(f: *mut Faces) {
                     let mut j: i32 = 0;
                     'cycle4: while (j < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32)) {
                         {
-                            let p: V = add(
-                                c,
-                                v(
-                                    *(&raw mut dx as *mut f64).offset(j as isize),
-                                    *(&raw mut dy as *mut f64).offset(i as isize),
-                                ),
-                            );
+                            let p: V = add(c, v(dx[j as usize], dy[i as usize]));
                             if !inside(p, q, n) {
                                 {
                                     j += 1;
@@ -8898,7 +8695,7 @@ pub unsafe extern "C" fn living_area(pos: *mut V, area: *mut f64) -> bool {
 
 unsafe fn living_caption(d: *mut Draw) {
     let o: *mut Json = living_label();
-    let mut pos: V = zeroed::<V>();
+    let mut pos: V = V::default();
     let mut area: f64 = 0.0;
     if !object_visible(plan(), o, c"living-area".as_ptr().cast_mut(), false)
         || (flag(o, c"hidden".as_ptr().cast_mut()) as i32) != 0
@@ -9213,7 +9010,7 @@ unsafe fn ceiling_source(r: *mut Room) -> *mut i8 {
                         continue 'cycle1;
                     }
                 }
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 ceiling_corners(o, &raw mut q as *mut V);
                 if overlaps_room(r, &raw mut q as *mut V, 4) {
                     return c"VAULTED CLG (CLG PLANES)".as_ptr().cast_mut();
@@ -9491,7 +9288,7 @@ unsafe fn ceiling_lines(d: *mut Draw) {
                     }
                 }
                 owner(d, o);
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 ceiling_corners(o, &raw mut q as *mut V);
                 let c: u32 = ((((103u8 as i32) | (((98u8 as u16) as i32) << 8)) as u32)
                     | ((143u8 as u32) << 16));
@@ -9509,7 +9306,7 @@ unsafe fn ceiling_lines(d: *mut Draw) {
 
 unsafe fn opening_symbols(d: *mut Draw, p: *mut Json, ops: *mut Json) {
     (*d).openings = true;
-    (*(&raw mut (*d).spans as *mut i32).offset(0isize)) = (*d).n_obstacles;
+    (*d).spans[0] = (*d).n_obstacles;
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(ops) {
@@ -9539,7 +9336,7 @@ unsafe fn opening_symbols(d: *mut Draw, p: *mut Json, ops: *mut Json) {
             i += 1;
         }
     }
-    (*(&raw mut (*d).spans as *mut i32).offset(1isize)) = (*d).n_obstacles;
+    (*d).spans[1] = (*d).n_obstacles;
     (*d).openings = false;
 }
 
@@ -9586,25 +9383,23 @@ unsafe fn place_caption(
         half_height: half.y,
         wall: false,
     };
-    let mut nearby: [FrameLabelBox; 128] = [zeroed::<FrameLabelBox>(); 128];
+    let mut nearby: [FrameLabelBox; 128] = [FrameLabelBox::default(); 128];
     let mut n: i32 = 0;
     {
         let mut k: i32 = 0;
         while k < 4 {
             {
-                let mut i: i32 = *(&raw mut (*d).spans as *mut i32).offset(k as isize);
-                while (i < (*(&raw mut (*d).spans as *mut i32).offset((k + 1) as isize))
+                let mut i: i32 = (*d).spans[k as usize];
+                while (i < (*d).spans[(k + 1) as usize]
                     && n < ((size_of::<[FrameLabelBox; 128]>() / size_of::<FrameLabelBox>())
                         as i32))
                 {
                     if note_overlap(bounds0, *(*d).obstacles.offset(i as isize)) {
-                        (*(&raw mut nearby as *mut FrameLabelBox).offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                        nearby[{
+                            let old = n;
+                            n += 1;
                             old
-                        }
-                            as isize)) = *(*d).obstacles.offset(i as isize);
+                        } as usize] = *(*d).obstacles.offset(i as isize);
                     }
                     i += 1;
                 }
@@ -9732,7 +9527,7 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
     if (*room).area < 288.0f64 {
         return;
     }
-    let mut label: RoomCaption = zeroed::<RoomCaption>();
+    let mut label: RoomCaption = RoomCaption::default();
     room_caption_lines(room, false, &raw mut label);
     let mut n: i32 = label.n;
     if n == 0 {
@@ -9748,7 +9543,7 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
     {
         let mut i: i32 = 0;
         while i < n {
-            (*(&raw mut sizes as *mut f64).offset(i as isize)) = if i < label.names {
+            sizes[i as usize] = if i < label.names {
                 height
             } else {
                 (height * 0.72f64)
@@ -9769,11 +9564,11 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
             let mut i: i32 = 0;
             while i < n {
                 {
-                    total += (*(&raw mut sizes as *mut f64).offset(i as isize)) * 1.35f64;
+                    total += sizes[i as usize] * 1.35f64;
                     span = fmax(
                         span,
                         (paper_text_width(*lines.offset(i as isize), i < label.names, false)
-                            * (*(&raw mut sizes as *mut f64).offset(i as isize))
+                            * sizes[i as usize]
                             * 1.04f64),
                     );
                 }
@@ -9849,7 +9644,7 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
         || (*text(spec, c"fill".as_ptr().cast_mut()) as i32) != 0
         || (mask as i32) != 0
     {
-        let mut corners: [V; 4] = [zeroed::<V>(); 4];
+        let mut corners: [V; 4] = [V::default(); 4];
         footprint(
             anchor,
             angle,
@@ -9897,7 +9692,7 @@ unsafe fn room_caption(d: *mut Draw, room: *mut Room) {
                         c"room-labels".as_ptr().cast_mut()
                     },
                 );
-                let h0: f64 = (*(&raw mut sizes as *mut f64).offset(i as isize)) * scale;
+                let h0: f64 = sizes[i as usize] * scale;
                 let pos: V = add(anchor, rotate(v(0.0f64, y + h0 * 0.675f64), angle));
                 styled_caption(
                     d,
@@ -10059,7 +9854,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                 while i < count(bearing) {
                     {
                         let line: *mut Json = at(bearing, i);
-                        let mut q: [V; 4] = [zeroed::<V>(); 4];
+                        let mut q: [V; 4] = [V::default(); 4];
                         let a: V = pt(line, c"a".as_ptr().cast_mut());
                         let b: V = pt(line, c"b".as_ptr().cast_mut());
                         footprint(
@@ -10103,7 +9898,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
             while i < count(pads) {
                 {
                     let pad: *mut Json = at(pads, i);
-                    let mut q: [V; 32] = [zeroed::<V>(); 32];
+                    let mut q: [V; 32] = [V::default(); 32];
                     footprint(
                         xy(pad),
                         0.0f64,
@@ -10158,7 +9953,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                             continue 'cycle5;
                         }
                     }
-                    let mut q: [V; 4] = [zeroed::<V>(); 4];
+                    let mut q: [V; 4] = [V::default(); 4];
                     footing_corners(p, w, &raw mut app.faces, &raw mut q as *mut V);
                     owner(d, w);
                     path(
@@ -10282,7 +10077,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                         continue 'cycle8;
                     }
                 }
-                let mut q: [V; 32] = [zeroed::<V>(); 32];
+                let mut q: [V; 32] = [V::default(); 32];
                 let n: i32 = pier_outline(o, &raw mut q as *mut V);
                 owner(d, o);
                 path(
@@ -10310,7 +10105,7 @@ unsafe fn arrow_head(d: *mut Draw, tip: V, dir: V, size: f64, ink: u32) {
     path(d, &raw mut q as *mut V, 3, true, ink, ink, 1);
 }
 
-unsafe fn upright_angle(dir: V) -> f64 {
+fn upright_angle(dir: V) -> f64 {
     let mut r: f64 = atan2(dir.y, dir.x);
     if r > 3.141592653589793f64 * 0.5f64 {
         r -= 3.141592653589793f64;
@@ -10321,14 +10116,14 @@ unsafe fn upright_angle(dir: V) -> f64 {
     return r;
 }
 
-unsafe fn note_axis_gap(a: FrameLabelBox, b: FrameLabelBox, u: V) -> bool {
+fn note_axis_gap(a: FrameLabelBox, b: FrameLabelBox, u: V) -> bool {
     let sa: f64 = fabs(dot(a.axis, u)) * a.half_width + fabs(cross(a.axis, u)) * a.half_height;
     let sb: f64 = fabs(dot(b.axis, u)) * b.half_width + fabs(cross(b.axis, u)) * b.half_height;
     return fabs(dot(sub(a.center, b.center), u)) >= sa + sb;
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn note_overlap(a: FrameLabelBox, b: FrameLabelBox) -> bool {
+pub extern "C" fn note_overlap(a: FrameLabelBox, b: FrameLabelBox) -> bool {
     return !note_axis_gap(a, b, a.axis)
         && !note_axis_gap(a, b, perp(a.axis))
         && !note_axis_gap(a, b, b.axis)
@@ -10358,7 +10153,7 @@ unsafe fn note_inside(box_: FrameLabelBox, note: *mut FrameNote) -> bool {
     return true;
 }
 
-unsafe fn note_offset(zoom: f64) -> f64 {
+fn note_offset(zoom: f64) -> f64 {
     return 6.0f64 + (round(clamp(5.5f64 * zoom, 10.0f64, 32.0f64)) * 0.65f64) / zoom;
 }
 
@@ -10391,8 +10186,8 @@ pub unsafe extern "C" fn frame_note_position(
     budget: *mut i32,
     boxes: *mut FrameLabelBox,
 ) -> V {
-    static mut along0: [f64; 5] = unsafe { [0.0f64, 0.3f64, -0.3f64, 0.6f64, -0.6f64] };
-    static mut steps: [i32; 9] = unsafe { [0, 1, -1i32, 2, -2i32, 3, -3i32, 4, -4i32] };
+    static ALONG0: [f64; 5] = [0.0f64, 0.3f64, -0.3f64, 0.6f64, -0.6f64];
+    static STEPS: [i32; 9] = [0, 1, -1i32, 2, -2i32, 3, -3i32, 4, -4i32];
     let axis: V = unit((*note).u);
     let mut fallback: V = (*note).pos;
     let mut found: bool = false;
@@ -10411,16 +10206,8 @@ pub unsafe extern "C" fn frame_note_position(
                             let c: V = add(
                                 (*note).pos,
                                 add(
-                                    mul(
-                                        axis,
-                                        (*(&raw mut along0 as *mut f64).offset(i as isize))
-                                            * (*note).length,
-                                    ),
-                                    mul(
-                                        perp(axis),
-                                        ((*(&raw mut steps as *mut i32).offset(j as isize)) * 16)
-                                            as f64,
-                                    ),
+                                    mul(axis, ALONG0[i as usize] * (*note).length),
+                                    mul(perp(axis), (STEPS[j as usize] * 16) as f64),
                                 ),
                             );
                             note_boxes(note, c, zoom, boxes);
@@ -10518,12 +10305,12 @@ unsafe fn frame_line_plan(d: *mut Draw, line: *mut Json, labels: bool) {
         c"kind".as_ptr().cast_mut(),
         c"reference-marker".as_ptr().cast_mut(),
     ) {
-        let mut q: [V; 18] = [zeroed::<V>(); 18];
+        let mut q: [V; 18] = [V::default(); 18];
         let radius: f64 = fmax(5.0f64, 4.0f64 / tool_zoom());
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[V; 18]>() / size_of::<V>()) as i32)) {
-                (*(&raw mut q as *mut V).offset(i as isize)) = add(
+                q[i as usize] = add(
                     a,
                     rotate(
                         v(radius, 0.0f64),
@@ -10781,7 +10568,7 @@ unsafe fn framing_plan(d: *mut Draw) {
                     if !(*d).writer.is_null() && m.source.is_null() {
                         dxf_layer((*d).writer, c"framing".as_ptr().cast_mut(), false);
                     }
-                    let mut q: [V; 8] = [zeroed::<V>(); 8];
+                    let mut q: [V; 8] = [V::default(); 8];
                     let n: i32 = timber_outline(&raw mut m, &raw mut q as *mut V);
                     if n < 3 {
                         {
@@ -10809,12 +10596,7 @@ unsafe fn framing_plan(d: *mut Draw) {
                         {
                             let mut j: i32 = 0;
                             while j < n {
-                                dashed(
-                                    d,
-                                    *(&raw mut q as *mut V).offset(j as isize),
-                                    *(&raw mut q as *mut V).offset(((j + 1) % n) as isize),
-                                    ink,
-                                );
+                                dashed(d, q[j as usize], q[((j + 1) % n) as usize], ink);
                                 j += 1;
                             }
                         }
@@ -10842,20 +10624,8 @@ unsafe fn framing_plan(d: *mut Draw) {
                         );
                     }
                     if (stud as i32) != 0 && n == 4 && tool_zoom() * m.width > 2.5f64 {
-                        segment(
-                            d,
-                            *(&raw mut q as *mut V).offset(0isize),
-                            *(&raw mut q as *mut V).offset(2isize),
-                            ink,
-                            1,
-                        );
-                        segment(
-                            d,
-                            *(&raw mut q as *mut V).offset(1isize),
-                            *(&raw mut q as *mut V).offset(3isize),
-                            ink,
-                            1,
-                        );
+                        segment(d, q[0], q[2], ink, 1);
+                        segment(d, q[1], q[3], ink, 1);
                     }
                 }
                 i += 1;
@@ -10874,7 +10644,7 @@ unsafe fn framing_plan(d: *mut Draw) {
                 while i < f.n {
                     {
                         let m: *mut Timber = f.items.offset(i as isize);
-                        if ((*(&raw mut (*m).label as *mut i8).offset(0isize) as i32) != 0
+                        if (((*m).label[0] as i32) != 0
                             && (*m).span <= 0.0f64
                             && (frame_plan_member(m) as i32) != 0)
                         {
@@ -10899,7 +10669,7 @@ unsafe fn framing_plan(d: *mut Draw) {
                                     }
                                 }
                                 let arm: V = mul((*note).u, (*note).length * 0.5f64);
-                                let mut boxes: [FrameLabelBox; 2] = [zeroed::<FrameLabelBox>(); 2];
+                                let mut boxes: [FrameLabelBox; 2] = [FrameLabelBox::default(); 2];
                                 let pos: V = frame_note_position(
                                     note,
                                     (*d).obstacles,
@@ -10908,10 +10678,7 @@ unsafe fn framing_plan(d: *mut Draw) {
                                     &raw mut (*d).note_budget,
                                     &raw mut boxes as *mut FrameLabelBox,
                                 );
-                                note_obstacle(
-                                    d,
-                                    *(&raw mut boxes as *mut FrameLabelBox).offset(0isize),
-                                );
+                                note_obstacle(d, boxes[0]);
                                 framing_arrow(
                                     d,
                                     sub(pos, arm),
@@ -10984,9 +10751,9 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
     {
         let mut i: i32 = 0;
         while i < fp.n {
-            if (*(&raw mut fp.edge as *mut i32).offset(i as isize)) == CAB_FRONT {
-                let a: V = *(&raw mut fp.pt as *mut V).offset(i as isize);
-                let b: V = *(&raw mut fp.pt as *mut V).offset(((i + 1) % fp.n) as isize);
+            if fp.edge[i as usize] == CAB_FRONT {
+                let a: V = fp.pt[i as usize];
+                let b: V = fp.pt[((i + 1) % fp.n) as usize];
                 let off: V = mul(perp(unit(sub(b, a))), 0.8f64);
                 segment(d, add(a, off), add(b, off), ink, 1);
             }
@@ -11001,12 +10768,12 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
         ) as i32)
             != 0
     {
-        let mut arc: [V; 28] = [zeroed::<V>(); 28];
+        let mut arc: [V; 28] = [V::default(); 28];
         let radius: f64 = 0.37f64 * fmin(c.width, c.depth);
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[V; 28]>() / size_of::<V>()) as i32)) {
-                (*(&raw mut arc as *mut V).offset(i as isize)) = add(
+                arc[i as usize] = add(
                     c.center,
                     rotate(
                         v(radius, 0.0f64),
@@ -11036,13 +10803,13 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
             1,
         );
     }
-    let mut basins: [Basin; 2] = [zeroed::<Basin>(); 2];
+    let mut basins: [Basin; 2] = [Basin::default(); 2];
     let n: i32 = cabinet_basins(c, &raw mut basins as *mut Basin);
     {
         let mut j: i32 = 0;
         while j < n {
             {
-                let b: Basin = *(&raw mut basins as *mut Basin).offset(j as isize);
+                let b: Basin = basins[j as usize];
                 let pts: *mut Json = basin_outline(c, b, 0.0f64);
                 let q: *mut V = points(pts);
                 path(
@@ -11093,11 +10860,11 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                                         0.0f64
                                     }),
                             );
-                            let mut ring: [V; 18] = [zeroed::<V>(); 18];
+                            let mut ring: [V; 18] = [V::default(); 18];
                             {
                                 let mut i: i32 = 0;
                                 while (i < ((size_of::<[V; 18]>() / size_of::<V>()) as i32)) {
-                                    (*(&raw mut ring as *mut V).offset(i as isize)) = add(
+                                    ring[i as usize] = add(
                                         center,
                                         rotate(
                                             v(
@@ -11168,7 +10935,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                     if (doors as i32) != 0 && strcmp(item.kind, c"door".as_ptr().cast_mut()) == 0 {
                         let hinge: V = if (item.left as i32) != 0 { a } else { b };
                         let arm: V = sub(if (item.left as i32) != 0 { b } else { a }, hinge);
-                        let mut sweep: [V; 17] = [zeroed::<V>(); 17];
+                        let mut sweep: [V; 17] = [V::default(); 17];
                         let angle: f64 = ((clamp(
                             number(c.props, c"swingAngle".as_ptr().cast_mut(), 90.0f64),
                             0.0f64,
@@ -11180,7 +10947,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                         {
                             let mut j: i32 = 0;
                             while (j < ((size_of::<[V; 17]>() / size_of::<V>()) as i32)) {
-                                (*(&raw mut sweep as *mut V).offset(j as isize)) = add(
+                                sweep[j as usize] = add(
                                     hinge,
                                     rotate(
                                         arm,
@@ -11196,9 +10963,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                         segment(
                             d,
                             hinge,
-                            (*(&raw mut sweep as *mut V).offset(
-                                (((size_of::<[V; 17]>() / size_of::<V>()) as i32) - 1) as isize,
-                            )),
+                            sweep[(((size_of::<[V; 17]>() / size_of::<V>()) as i32) - 1) as usize],
                             ink,
                             2,
                         );
@@ -11349,7 +11114,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                     }
                 }
                 if !automatic && (*text(o, c"label".as_ptr().cast_mut()) as i32) != 0 {
-                    let mut box_: Bounds = zeroed::<Bounds>();
+                    let mut box_: Bounds = Bounds::default();
                     {
                         let mut j: i32 = 0;
                         while j < n {
@@ -11550,7 +11315,7 @@ unsafe fn molding_plan(d: *mut Draw) {
         'cycle1: while i < count(trim) {
             {
                 let o: *mut Json = at(trim, i);
-                let mut q: [V; 6] = [zeroed::<V>(); 6];
+                let mut q: [V; 6] = [V::default(); 6];
                 if !here(o)
                     || !object_visible(p, o, c"corner-trim".as_ptr().cast_mut(), false)
                     || !corner_outline(p, o, &raw mut app.faces, &raw mut q as *mut V)
@@ -11644,12 +11409,12 @@ unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
                     ];
                     path(d, &raw mut tri as *mut V, 3, true, ink, ink, 1);
                     if (*text(c, c"label".as_ptr().cast_mut())) != 0 {
-                        let mut ring: [V; 24] = [zeroed::<V>(); 24];
+                        let mut ring: [V; 24] = [V::default(); 24];
                         let center: V = sub(q, mul(n, 10.0f64 * scale));
                         {
                             let mut k: i32 = 0;
                             while k < 24 {
-                                (*(&raw mut ring as *mut V).offset(k as isize)) = add(
+                                ring[k as usize] = add(
                                     center,
                                     rotate(
                                         v(10.0f64 * scale, 0.0f64),
@@ -11743,7 +11508,7 @@ unsafe fn camera_marker(d: *mut Draw, c: *mut Json, live: bool) {
             add(a, mul(rotate(u, -focal), reach)),
         ];
         path(d, &raw mut fan as *mut V, 3, false, ink, 4294967295u32, 1);
-        let mut q: [V; 4] = [zeroed::<V>(); 4];
+        let mut q: [V; 4] = [V::default(); 4];
         footprint(
             a,
             atan2(u.y, u.x),
@@ -11885,14 +11650,14 @@ unsafe fn camera_plan(d: *mut Draw) {
                 sub(q, mul(add(u, n), 6.0f64)),
             ];
             let mut sector: [V; 26] = {
-                let mut values = [zeroed::<V>(); 26];
+                let mut values = [V::default(); 26];
                 values[0] = q;
                 values
             };
             {
                 let mut i: i32 = -12i32;
                 while i <= 12 {
-                    (*(&raw mut sector as *mut V).offset((i + 13) as isize)) =
+                    sector[(i + 13) as usize] =
                         add(q, mul(rotate(u, (i as f64) / 24.0f64), 60.0f64));
                     i += 1;
                 }
@@ -12158,36 +11923,34 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
 }
 
 unsafe fn window_abbr(o: *mut Json) -> *mut i8 {
-    static mut types: [[*mut i8; 2]; 14] = unsafe {
+    static mut types: [[*mut i8; 2]; 14] = [
+        [c"win-fixed".as_ptr().cast_mut(), c"FX".as_ptr().cast_mut()],
+        [c"shaped".as_ptr().cast_mut(), c"FX".as_ptr().cast_mut()],
         [
-            [c"win-fixed".as_ptr().cast_mut(), c"FX".as_ptr().cast_mut()],
-            [c"shaped".as_ptr().cast_mut(), c"FX".as_ptr().cast_mut()],
-            [
-                c"single-hung".as_ptr().cast_mut(),
-                c"SH".as_ptr().cast_mut(),
-            ],
-            [
-                c"double-hung".as_ptr().cast_mut(),
-                c"DH".as_ptr().cast_mut(),
-            ],
-            [c"casement".as_ptr().cast_mut(), c"CS".as_ptr().cast_mut()],
-            [c"awning".as_ptr().cast_mut(), c"AW".as_ptr().cast_mut()],
-            [c"hopper".as_ptr().cast_mut(), c"HP".as_ptr().cast_mut()],
-            [
-                c"win-sliding".as_ptr().cast_mut(),
-                c"SL".as_ptr().cast_mut(),
-            ],
-            [c"bay".as_ptr().cast_mut(), c"BAY".as_ptr().cast_mut()],
-            [c"box".as_ptr().cast_mut(), c"BOX".as_ptr().cast_mut()],
-            [c"bow".as_ptr().cast_mut(), c"BOW".as_ptr().cast_mut()],
-            [c"garden".as_ptr().cast_mut(), c"GDN".as_ptr().cast_mut()],
-            [
-                c"pass-through".as_ptr().cast_mut(),
-                c"PT".as_ptr().cast_mut(),
-            ],
-            [c"niche".as_ptr().cast_mut(), c"NICHE".as_ptr().cast_mut()],
-        ]
-    };
+            c"single-hung".as_ptr().cast_mut(),
+            c"SH".as_ptr().cast_mut(),
+        ],
+        [
+            c"double-hung".as_ptr().cast_mut(),
+            c"DH".as_ptr().cast_mut(),
+        ],
+        [c"casement".as_ptr().cast_mut(), c"CS".as_ptr().cast_mut()],
+        [c"awning".as_ptr().cast_mut(), c"AW".as_ptr().cast_mut()],
+        [c"hopper".as_ptr().cast_mut(), c"HP".as_ptr().cast_mut()],
+        [
+            c"win-sliding".as_ptr().cast_mut(),
+            c"SL".as_ptr().cast_mut(),
+        ],
+        [c"bay".as_ptr().cast_mut(), c"BAY".as_ptr().cast_mut()],
+        [c"box".as_ptr().cast_mut(), c"BOX".as_ptr().cast_mut()],
+        [c"bow".as_ptr().cast_mut(), c"BOW".as_ptr().cast_mut()],
+        [c"garden".as_ptr().cast_mut(), c"GDN".as_ptr().cast_mut()],
+        [
+            c"pass-through".as_ptr().cast_mut(),
+            c"PT".as_ptr().cast_mut(),
+        ],
+        [c"niche".as_ptr().cast_mut(), c"NICHE".as_ptr().cast_mut()],
+    ];
     if !is(
         o,
         c"kind".as_ptr().cast_mut(),
@@ -12287,7 +12050,7 @@ unsafe fn opening_callout(d: *mut Draw, o: *mut Json, pos: V, marks: *mut Json) 
     if (*s) == 0 {
         return;
     }
-    let mut q: [V; 32] = [zeroed::<V>(); 32];
+    let mut q: [V; 32] = [V::default(); 32];
     let n: i32 = if (is(
         o,
         c"kind".as_ptr().cast_mut(),
@@ -12313,7 +12076,7 @@ unsafe fn opening_callout(d: *mut Draw, o: *mut Json, pos: V, marks: *mut Json) 
     {
         let mut j: i32 = 0;
         while j < n {
-            (*(&raw mut q as *mut V).offset(j as isize)) = add(
+            q[j as usize] = add(
                 pos,
                 mul(
                     v(
@@ -12349,7 +12112,7 @@ unsafe fn opening_callout(d: *mut Draw, o: *mut Json, pos: V, marks: *mut Json) 
 }
 
 unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
-    (*(&raw mut (*d).spans as *mut i32).offset(2isize)) = (*d).n_obstacles;
+    (*d).spans[2] = (*d).n_obstacles;
     (*d).openings = true;
     let mut marks: *mut Json = null_mut::<Json>();
     {
@@ -12583,7 +12346,7 @@ unsafe fn opening_labels(d: *mut Draw, p: *mut Json, ops: *mut Json) {
         }
     }
     (*d).openings = false;
-    (*(&raw mut (*d).spans as *mut i32).offset(3isize)) = (*d).n_obstacles;
+    (*d).spans[3] = (*d).n_obstacles;
 }
 
 unsafe fn plan_tables(d: *mut Draw, p: *mut Json) {
@@ -12708,7 +12471,7 @@ unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
         let mut k: i32 = 0;
         while k <= 4096 && t < hi {
             {
-                let mut intervals: [Range1; 2] = [zeroed::<Range1>(); 2];
+                let mut intervals: [Range1; 2] = [Range1::default(); 2];
                 let n: i32 =
                     line_intervals(q, 4, dir, axis, t, &raw mut intervals as *mut Range1, 2);
                 let c: V = mul(axis, t);
@@ -12717,22 +12480,8 @@ unsafe fn layer_pattern(d: *mut Draw, q: *mut V, dir: V, mut spacing: f64) {
                     while i < n {
                         {
                             let mut line: [tagPOINT; 2] = [
-                                pixel(add(
-                                    c,
-                                    mul(
-                                        dir,
-                                        (*(&raw mut intervals as *mut Range1).offset(i as isize))
-                                            .lo,
-                                    ),
-                                )),
-                                pixel(add(
-                                    c,
-                                    mul(
-                                        dir,
-                                        (*(&raw mut intervals as *mut Range1).offset(i as isize))
-                                            .hi,
-                                    ),
-                                )),
+                                pixel(add(c, mul(dir, intervals[i as usize].lo))),
+                                pixel(add(c, mul(dir, intervals[i as usize].hi))),
                             ];
                             Polyline((*d).dc, &raw mut line as *mut tagPOINT, 2);
                         }
@@ -12786,12 +12535,11 @@ unsafe extern "C" fn draw_layer_strip(
         c"wallFill".as_ptr().cast_mut(),
         c"solid".as_ptr().cast_mut(),
     ) {
-        let mut polygon: [tagPOINT; 4] = [zeroed::<tagPOINT>(); 4];
+        let mut polygon: [tagPOINT; 4] = [tagPOINT::default(); 4];
         {
             let mut k: i32 = 0;
             while k < 4 {
-                (*(&raw mut polygon as *mut tagPOINT).offset(k as isize)) =
-                    pixel(*q.offset(k as isize));
+                polygon[k as usize] = pixel(*q.offset(k as isize));
                 k += 1;
             }
         }
@@ -12842,7 +12590,7 @@ unsafe extern "C" fn frame_edge_plan(context: *mut c_void, a: V, b: V) {
 }
 
 unsafe fn region_linework(d: *mut Draw, w: *mut Json, r: *mut Json, ink: u32) {
-    let mut corners: [V; 4] = [zeroed::<V>(); 4];
+    let mut corners: [V; 4] = [V::default(); 4];
     outline(
         get(plan(), c"walls".as_ptr().cast_mut()),
         w,
@@ -12912,7 +12660,7 @@ unsafe fn reference_walls(
                     );
                     (*d).dash = dash;
                 } else {
-                    let mut q: [V; 4] = [zeroed::<V>(); 4];
+                    let mut q: [V; 4] = [V::default(); 4];
                     outline(nearby_walls(index, w), w, &raw mut q as *mut V);
                     if (is(
                         w,
@@ -12927,20 +12675,8 @@ unsafe fn reference_walls(
                         ) as i32)
                             != 0
                     {
-                        segment(
-                            d,
-                            *(&raw mut q as *mut V).offset(0isize),
-                            *(&raw mut q as *mut V).offset(1isize),
-                            ink,
-                            1,
-                        );
-                        segment(
-                            d,
-                            *(&raw mut q as *mut V).offset(3isize),
-                            *(&raw mut q as *mut V).offset(2isize),
-                            ink,
-                            1,
-                        );
+                        segment(d, q[0], q[1], ink, 1);
+                        segment(d, q[3], q[2], ink, 1);
                     } else {
                         path(d, &raw mut q as *mut V, 4, true, ink, 4294967295u32, 1);
                     }
@@ -13148,7 +12884,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         continue 'cycle2;
                     }
                 }
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 let neighbors: *mut Json = if !index.is_null() {
                     nearby_walls(index, w)
                 } else {
@@ -13192,7 +12928,7 @@ unsafe fn draw_all(d: *mut Draw) {
                     c"kind".as_ptr().cast_mut(),
                     c"railing".as_ptr().cast_mut(),
                 ) {
-                    let mut list: RailList = zeroed::<RailList>();
+                    let mut list: RailList = RailList::default();
                     railing_runs(p, w, &raw mut list);
                     plan_rails(d, &raw mut list, false);
                 } else if is(
@@ -13528,7 +13264,7 @@ unsafe fn draw_all(d: *mut Draw) {
                         continue 'cycle6;
                     }
                 }
-                let mut c: Chimney = zeroed::<Chimney>();
+                let mut c: Chimney = Chimney::default();
                 if !chimney_info(p, o, &raw mut c) {
                     {
                         i += 1;
@@ -13564,8 +13300,8 @@ unsafe fn draw_all(d: *mut Draw) {
                             while k < 2 {
                                 segment(
                                     d,
-                                    *(&raw mut c.q as *mut V).offset(k as isize),
-                                    *(&raw mut c.q as *mut V).offset((k + 2) as isize),
+                                    c.q[k as usize],
+                                    c.q[(k + 2) as usize],
                                     ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                                         | ((38u8 as u32) << 16)),
                                     1,
@@ -13896,21 +13632,16 @@ pub unsafe extern "C" fn pick_plan(pos: V, walls_only: bool, foreground: bool) -
         let mut i: i32 = 0;
         'cycle1: while i < d.hits {
             {
-                if (foreground as i32) != 0
-                    && (*(&raw mut d.scores as *mut f64).offset(i as isize)) >= 100000.0f64
-                {
+                if (foreground as i32) != 0 && d.scores[i as usize] >= 100000.0f64 {
                     break 'cycle1;
                 }
                 if !walls_only
                     || strcmp(
-                        entity_group(
-                            plan(),
-                            *(&raw mut d.candidates as *mut *mut Json).offset(i as isize),
-                        ),
+                        entity_group(plan(), d.candidates[i as usize]),
                         c"walls".as_ptr().cast_mut(),
                     ) == 0
                 {
-                    return *(&raw mut d.candidates as *mut *mut Json).offset(i as isize);
+                    return d.candidates[i as usize];
                 }
             }
             i += 1;
@@ -13986,9 +13717,8 @@ pub unsafe extern "C" fn pick_next(pos: V, previous: *mut Json) -> *mut Json {
     {
         let mut i: i32 = 0;
         while i < d.hits {
-            if (*(&raw mut d.candidates as *mut *mut Json).offset(i as isize)) == previous {
-                return *(&raw mut d.candidates as *mut *mut Json)
-                    .offset(((i + 1) % d.hits) as isize);
+            if d.candidates[i as usize] == previous {
+                return d.candidates[((i + 1) % d.hits) as usize];
             }
             i += 1;
         }
@@ -14029,7 +13759,7 @@ pub unsafe extern "C" fn marquee_select(a: V, b: V, mode: i32) {
                         continue 'cycle1;
                     }
                 }
-                let mut box_: Bounds = zeroed::<Bounds>();
+                let mut box_: Bounds = Bounds::default();
                 {
                     let mut k: i32 = 0;
                     while k < (*r).n {
@@ -14149,7 +13879,7 @@ pub unsafe extern "C" fn nearest_wall(pos: V, mut tolerance: f64, skip: *mut Jso
 }
 
 unsafe fn walk_arrow(d: *mut Draw, route: *mut Route, at0: f64, end: bool, scale: f64, color: u32) {
-    let mut tangent: V = zeroed::<V>();
+    let mut tangent: V = V::default();
     let p: V = route_position(route, at0, &raw mut tangent);
     let back: V = sub(
         p,
@@ -14180,15 +13910,13 @@ unsafe fn walk_arrow(d: *mut Draw, route: *mut Route, at0: f64, end: bool, scale
 
 unsafe fn key_marker(d: *mut Draw, r: *mut Route, index: i32, scale: f64, color: u32) {
     let k: *mut Key = (*r).keys.offset(index as isize);
-    let mut u: V = zeroed::<V>();
+    let mut u: V = V::default();
     let c: V = xy((*k).point);
     route_position(r, fmin((*k).distance + 0.5f64, (*r).length), &raw mut u);
     u = mul(
         rotate(
             u,
-            ((-(*(&raw mut (*k).value as *mut f64).offset(HEADING as isize)))
-                * 3.141592653589793f64)
-                / 180.0f64,
+            ((-(*k).value[HEADING as usize]) * 3.141592653589793f64) / 180.0f64,
         ),
         scale,
     );
@@ -14245,7 +13973,7 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
     if count(pts) == 0 || count(pts) > 4096 {
         return;
     }
-    let mut r: Route = zeroed::<Route>();
+    let mut r: Route = Route::default();
     let show: bool = path_curve(walk, &raw mut r);
     let scale: f64 = camera_scale();
     let px0: f64 = 1.0f64 / fmax(0.02f64, tool_zoom());
@@ -14386,7 +14114,7 @@ unsafe fn draw_walk(d: *mut Draw, walk: *mut Json, draft: bool) {
             false,
             true,
         );
-        let mut hover: V = zeroed::<V>();
+        let mut hover: V = V::default();
         if walk == app.sel
             && (is(app.tool_options, c"id".as_ptr().cast_mut(), id(walk)) as i32) != 0
             && (walk_key_preview(&raw mut r, &raw mut hover) as i32) != 0
@@ -14427,7 +14155,7 @@ unsafe fn draft_walk(d: *mut Draw) {
         draw_walk(d, walk, true);
         return;
     }
-    let mut placed: Route = zeroed::<Route>();
+    let mut placed: Route = Route::default();
     if path_curve(walk, &raw mut placed) {
         path(
             d,
@@ -14498,8 +14226,8 @@ pub unsafe extern "C" fn sheet_outline(dc: *mut c_void) {
     {
         return;
     }
-    let mut outer: Bounds = zeroed::<Bounds>();
-    let mut printable: Bounds = zeroed::<Bounds>();
+    let mut outer: Bounds = Bounds::default();
+    let mut printable: Bounds = Bounds::default();
     let mut name: [i8; 128] = [0; 128];
     if !drawing_outline(
         plan(),
@@ -14553,15 +14281,15 @@ unsafe extern "C" fn ghost_wall(ctx: *mut c_void, w: *mut Json, a: V, b: V, movi
     {
         return;
     }
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut q: [V; 4] = [V::default(); 4];
     let n: V = mul(
         perp(unit(sub(b, a))),
         num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64,
     );
-    (*(&raw mut q as *mut V).offset(0isize)) = add(a, n);
-    (*(&raw mut q as *mut V).offset(1isize)) = add(b, n);
-    (*(&raw mut q as *mut V).offset(2isize)) = sub(b, n);
-    (*(&raw mut q as *mut V).offset(3isize)) = sub(a, n);
+    q[0] = add(a, n);
+    q[1] = add(b, n);
+    q[2] = sub(b, n);
+    q[3] = sub(a, n);
     path(
         d,
         &raw mut q as *mut V,
@@ -14598,13 +14326,13 @@ unsafe fn wall_preview(d: *mut Draw, a: V, b: V) {
     } else {
         let mut t: Transform = Transform {
             delta: sub(b, a),
-            ..zeroed()
+            ..Default::default()
         };
         if app.handle == GRIP_ROTATE {
             t = Transform {
                 center: mul(add(x, y), 0.5f64),
                 angle: wall_grip_angle(w, a, b, app.drag_ctrl, app.drag_shift),
-                ..zeroed()
+                ..Default::default()
             };
             dashed(d, t.center, b, palette.line);
         }
@@ -14696,7 +14424,7 @@ unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
                         continue 'cycle1;
                     }
                 }
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 let mut n: i32 = 4;
                 if !get(o, c"catalogId".as_ptr().cast_mut()).is_null() {
                     footprint(
@@ -14709,8 +14437,8 @@ unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
                 } else if !get(o, c"a".as_ptr().cast_mut()).is_null()
                     && !get(o, c"b".as_ptr().cast_mut()).is_null()
                 {
-                    (*(&raw mut q as *mut V).offset(0isize)) = pt(o, c"a".as_ptr().cast_mut());
-                    (*(&raw mut q as *mut V).offset(1isize)) = pt(o, c"b".as_ptr().cast_mut());
+                    q[0] = pt(o, c"a".as_ptr().cast_mut());
+                    q[1] = pt(o, c"b".as_ptr().cast_mut());
                     n = 2;
                 } else {
                     let box_: Bounds = item_bounds(o);
@@ -14732,10 +14460,7 @@ unsafe fn group_preview(d: *mut Draw, g: *mut PlanGrips, start: V, end: V) {
                 {
                     let mut j: i32 = 0;
                     while j < n {
-                        (*(&raw mut q as *mut V).offset(j as isize)) = add(
-                            add(c, shift),
-                            rotate(sub(*(&raw mut q as *mut V).offset(j as isize), c), angle),
-                        );
+                        q[j as usize] = add(add(c, shift), rotate(sub(q[j as usize], c), angle));
                         j += 1;
                     }
                 }
@@ -14809,15 +14534,14 @@ unsafe fn arc_readout(d: *mut Draw, center: V, first: V, sweep: f64, width: f64)
 // doors, grid lines and intersections, stays visible during a drag.
 
 unsafe fn preview_wall_band(d: *mut Draw, band: *mut V, n: i32) {
-    let mut pixels: [tagPOINT; 722] = [zeroed::<tagPOINT>(); 722];
+    let mut pixels: [tagPOINT; 722] = [tagPOINT::default(); 722];
     if (n < 3 || n > ((size_of::<[tagPOINT; 722]>() / size_of::<tagPOINT>()) as i32)) {
         return;
     }
     {
         let mut i: i32 = 0;
         while i < n {
-            (*(&raw mut pixels as *mut tagPOINT).offset(i as isize)) =
-                pixel(*band.offset(i as isize));
+            pixels[i as usize] = pixel(*band.offset(i as isize));
             i += 1;
         }
     }
@@ -14825,7 +14549,7 @@ unsafe fn preview_wall_band(d: *mut Draw, band: *mut V, n: i32) {
     let mask: *mut c_void = CreatePolygonRgn(&raw mut pixels as *mut tagPOINT, n, 1);
     let state: i32 = if !mask.is_null() { SaveDC((*d).dc) } else { 0 };
     if state != 0 {
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         if ExtSelectClipRgn((*d).dc, mask, 1) > 1 && GetClipBox((*d).dc, &raw mut r) > 1 {
             let color0: *mut c_void = CreateCompatibleDC((*d).dc);
             let dot0: *mut c_void = CreateCompatibleBitmap((*d).dc, 1, 1);
@@ -14912,8 +14636,8 @@ unsafe fn pending_wall(d: *mut Draw, a: V, b: V, chord: bool) {
 unsafe fn bending_wall(d: *mut Draw) {
     let a: V = app.bend_a;
     let b: V = app.bend_b;
-    let mut pts: [V; 361] = [zeroed::<V>(); 361];
-    let mut center: V = zeroed::<V>();
+    let mut pts: [V; 361] = [V::default(); 361];
+    let mut center: V = V::default();
     let n: i32 = arc_points(
         a,
         b,
@@ -14931,19 +14655,14 @@ unsafe fn bending_wall(d: *mut Draw) {
         return;
     }
     let width: f64 = drawing_width(app.tool, app.variant);
-    let mut band: [V; 722] = [zeroed::<V>(); 722];
+    let mut band: [V; 722] = [V::default(); 722];
     {
         let mut i: i32 = 0;
         while i <= n {
             {
-                let half: V = mul(
-                    unit(sub(*(&raw mut pts as *mut V).offset(i as isize), center)),
-                    width / 2.0f64,
-                );
-                (*(&raw mut band as *mut V).offset(i as isize)) =
-                    add(*(&raw mut pts as *mut V).offset(i as isize), half);
-                (*(&raw mut band as *mut V).offset(((2 * n + 1) - i) as isize)) =
-                    sub(*(&raw mut pts as *mut V).offset(i as isize), half);
+                let half: V = mul(unit(sub(pts[i as usize], center)), width / 2.0f64);
+                band[i as usize] = add(pts[i as usize], half);
+                band[((2 * n + 1) - i) as usize] = sub(pts[i as usize], half);
             }
             i += 1;
         }
@@ -15001,7 +14720,7 @@ unsafe extern "C" fn draw_dim_handle(data: *mut c_void, code: i32, p: V) {
     }
     let point0: bool = code < DIM_LABEL_GRIP;
     let label: bool = code >= DIM_LABEL_GRIP && code < DIM_ROTATE_GRIP;
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut q: [V; 4] = [V::default(); 4];
     if !point0 {
         size *= if (label as i32) != 0 { 0.7f64 } else { 0.85f64 };
     }
@@ -15042,7 +14761,7 @@ unsafe extern "C" fn draw_dim_handle(data: *mut c_void, code: i32, p: V) {
 
 unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
     if (*g).box_.valid {
-        let mut corners: [V; 4] = [zeroed::<V>(); 4];
+        let mut corners: [V; 4] = [V::default(); 4];
         let span: V = sub((*g).box_.hi, (*g).box_.lo);
         footprint(
             (*g).center,
@@ -15056,8 +14775,8 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
             while i < 4 {
                 dashed(
                     d,
-                    *(&raw mut corners as *mut V).offset(i as isize),
-                    *(&raw mut corners as *mut V).offset(((i + 1) % 4) as isize),
+                    corners[i as usize],
+                    corners[((i + 1) % 4) as usize],
                     palette.line,
                 );
                 i += 1;
@@ -15073,7 +14792,7 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                     let mut j: i32 = 0;
                     while j < count(pts) {
                         {
-                            let mut q: [V; 4] = [zeroed::<V>(); 4];
+                            let mut q: [V; 4] = [V::default(); 4];
                             footprint(xy(at(pts, j)), 0.0f64, size, size, &raw mut q as *mut V);
                             path(
                                 d,
@@ -15098,13 +14817,13 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
         while i < (*g).n + gates {
             {
                 let p: V = (if i < (*g).n {
-                    (*(&raw mut (*g).at as *mut V).offset(i as isize))
+                    (*g).at[i as usize]
                 } else {
                     gate_position((*g).fence, i - (*g).n)
                 });
-                let mut q: [V; 16] = [zeroed::<V>(); 16];
+                let mut q: [V; 16] = [V::default(); 16];
                 let code: i32 = (if i < (*g).n {
-                    (*(&raw mut (*g).code as *mut i32).offset(i as isize))
+                    (*g).code[i as usize]
                 } else {
                     GRIP_SITE_GATE
                 });
@@ -15124,7 +14843,7 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
                     {
                         let mut j: i32 = 0;
                         while (j < ((size_of::<[V; 16]>() / size_of::<V>()) as i32)) {
-                            (*(&raw mut q as *mut V).offset(j as isize)) = add(
+                            q[j as usize] = add(
                                 p,
                                 rotate(
                                     v(size * 0.66f64, 0.0f64),
@@ -15289,7 +15008,7 @@ unsafe fn paint_overlay(d: *mut Draw) {
                         }
                     }
                 } else if !get(owner, c"catalogId".as_ptr().cast_mut()).is_null() {
-                    let mut q: [V; 4] = [zeroed::<V>(); 4];
+                    let mut q: [V; 4] = [V::default(); 4];
                     footprint(
                         xy(owner),
                         num(owner, c"rotation".as_ptr().cast_mut()),
@@ -15355,7 +15074,7 @@ unsafe fn draw_paste(d: *mut Draw) {
         return;
     }
     if (*s).n == 0 || ((*s).limited as i32) != 0 {
-        let mut q: [V; 4] = [zeroed::<V>(); 4];
+        let mut q: [V; 4] = [V::default(); 4];
         let size: V = sub((*s).box_.hi, (*s).box_.lo);
         footprint(
             add(mul(add((*s).box_.lo, (*s).box_.hi), 0.5f64), (*s).delta),
@@ -15367,12 +15086,7 @@ unsafe fn draw_paste(d: *mut Draw) {
         {
             let mut i: i32 = 0;
             while i < 4 {
-                dashed(
-                    d,
-                    *(&raw mut q as *mut V).offset(i as isize),
-                    *(&raw mut q as *mut V).offset(((i + 1) % 4) as isize),
-                    palette.line,
-                );
+                dashed(d, q[i as usize], q[((i + 1) % 4) as usize], palette.line);
                 i += 1;
             }
         }
@@ -15383,12 +15097,12 @@ unsafe fn draw_paste(d: *mut Draw) {
         return;
     }
     let old: *mut c_void = SelectObject((*d).dc, pen);
-    let mut pts: [tagPOINT; 512] = [zeroed::<tagPOINT>(); 512];
+    let mut pts: [tagPOINT; 512] = [tagPOINT::default(); 512];
     let mut lengths: [u32; 256] = [0; 256];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[u32; 256]>() / size_of::<u32>()) as i32)) {
-            (*(&raw mut lengths as *mut u32).offset(i as isize)) = 2u32;
+            lengths[i as usize] = 2u32;
             i += 1;
         }
     }
@@ -15406,7 +15120,7 @@ unsafe fn draw_paste(d: *mut Draw) {
                 {
                     let mut j: i32 = 0;
                     while j < n {
-                        (*(&raw mut pts as *mut tagPOINT).offset(j as isize)) =
+                        pts[j as usize] =
                             pixel(add(*(*s).points.offset((i + j) as isize), (*s).delta));
                         j += 1;
                     }
@@ -15513,7 +15227,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         paint_overlay(&raw mut d);
     }
     if (app.corner_hover as i32) != 0 && app.drag == 0 {
-        let mut q: [V; 6] = [zeroed::<V>(); 6];
+        let mut q: [V; 6] = [V::default(); 6];
         if corner_preview(app.mouse, &raw mut q as *mut V) {
             d.dash = 1;
             path(
@@ -15528,7 +15242,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             d.dash = 0;
             disk_plan(
                 &raw mut d,
-                *(&raw mut q as *mut V).offset(1isize),
+                q[1],
                 fmax(2.0f64, 5.0f64 / tool_zoom()),
                 palette.line,
                 4294967295u32,
@@ -15757,16 +15471,15 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
     }
     if app.snap_active {
         let c: V = app.snapped;
-        let mut box_: [V; 4] = [zeroed::<V>(); 4];
+        let mut box_: [V; 4] = [V::default(); 4];
         let r: f64 = 5.0f64 / tool_zoom();
         let ink: u32 = palette.snap;
         'cases7: {
             match app.snap_kind {
                 SNAP_MID => {
-                    (*(&raw mut box_ as *mut V).offset(0isize)) = add(c, v(0.0f64, (-1.2f64) * r));
-                    (*(&raw mut box_ as *mut V).offset(1isize)) = add(c, v(1.1f64 * r, 0.8f64 * r));
-                    (*(&raw mut box_ as *mut V).offset(2isize)) =
-                        add(c, v((-1.1f64) * r, 0.8f64 * r));
+                    box_[0] = add(c, v(0.0f64, (-1.2f64) * r));
+                    box_[1] = add(c, v(1.1f64 * r, 0.8f64 * r));
+                    box_[2] = add(c, v((-1.1f64) * r, 0.8f64 * r));
                     path(
                         &raw mut d,
                         &raw mut box_ as *mut V,
@@ -15840,19 +15553,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         && app.variant >= CAM_PLACE
         && app.variant <= CAM_WALL
     {
-        let mut edge: [V; 2] = [zeroed::<V>(); 2];
+        let mut edge: [V; 2] = [V::default(); 2];
         let a: V = if app.drag == 1 { app.start } else { app.mouse };
         let b: V = if app.drag == 1 { app.end } else { a };
         let preview: *mut Json = camera_preview(app.variant, a, b, &raw mut edge as *mut V);
         if !preview.is_null() {
             if app.variant == CAM_WALL {
-                segment(
-                    &raw mut d,
-                    *(&raw mut edge as *mut V).offset(0isize),
-                    *(&raw mut edge as *mut V).offset(1isize),
-                    palette.line,
-                    4,
-                );
+                segment(&raw mut d, edge[0], edge[1], palette.line, 4);
             }
             d.selected = true;
             camera_marker(&raw mut d, preview, true);
@@ -15929,7 +15636,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             run_plan(&raw mut d, preview, 0, true);
             drop(preview);
         }
-        let mut box_: [V; 4] = [zeroed::<V>(); 4];
+        let mut box_: [V; 4] = [V::default(); 4];
         footprint(
             xy(at(app.sketch, 0)),
             0.0f64,
@@ -15947,29 +15654,27 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             1,
         );
     } else if count(app.sketch) != 0 && !cad_drawing() && !note_sketch() {
-        let mut q: [V; 1025] = [zeroed::<V>(); 1025];
+        let mut q: [V; 1025] = [V::default(); 1025];
         let mut n: i32 = 0;
         {
             let mut i: i32 = 0;
             while i < count(app.sketch) {
                 if n < 1024 {
-                    (*(&raw mut q as *mut V).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                    q[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize)) = xy(at(app.sketch, i));
+                    } as usize] = xy(at(app.sketch, i));
                 }
                 i += 1;
             }
         }
         let site_drawing: bool = site_sketch();
-        (*(&raw mut q as *mut V).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        q[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = if (site_drawing as i32) != 0 {
+        } as usize] = if (site_drawing as i32) != 0 {
             app.end
         } else {
             (if (app.snap_active as i32) != 0 {
@@ -15980,39 +15685,26 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         };
         if site_drawing {
             let pts: *mut Json = copy(app.sketch);
-            if dist(
-                *(&raw mut q as *mut V).offset((n - 1) as isize),
-                *(&raw mut q as *mut V).offset((n - 2) as isize),
-            ) > 0.01f64
-            {
-                push(pts, point(*(&raw mut q as *mut V).offset((n - 1) as isize)));
+            if dist(q[(n - 1) as usize], q[(n - 2) as usize]) > 0.01f64 {
+                push(pts, point(q[(n - 1) as usize]));
             }
             if count(pts) >= 2 {
                 site_preview_plan(&raw mut d, pts);
             }
             drop(pts);
             if (app.sketch_closed as i32) != 0 && n >= 3 {
-                dashed(
-                    &raw mut d,
-                    *(&raw mut q as *mut V).offset((n - 1) as isize),
-                    *(&raw mut q as *mut V).offset(0isize),
-                    palette.line,
-                );
+                dashed(&raw mut d, q[(n - 1) as usize], q[0], palette.line);
             }
             if (n > 3
                 && (site_closes() as i32) != 0
-                && dist(
-                    *(&raw mut q as *mut V).offset((n - 1) as isize),
-                    *(&raw mut q as *mut V).offset(0isize),
-                ) * tool_zoom()
-                    < 10.0f64)
+                && dist(q[(n - 1) as usize], q[0]) * tool_zoom() < 10.0f64)
             {
-                let mut ring0: [V; 16] = [zeroed::<V>(); 16];
+                let mut ring0: [V; 16] = [V::default(); 16];
                 {
                     let mut i: i32 = 0;
                     while (i < ((size_of::<[V; 16]>() / size_of::<V>()) as i32)) {
-                        (*(&raw mut ring0 as *mut V).offset(i as isize)) = add(
-                            *(&raw mut q as *mut V).offset(0isize),
+                        ring0[i as usize] = add(
+                            q[0],
                             rotate(
                                 v(8.0f64 / tool_zoom(), 0.0f64),
                                 ((2.0f64 * 3.141592653589793f64 * (i as f64))
@@ -16032,16 +15724,13 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     2,
                 );
             }
-            if dist(
-                *(&raw mut q as *mut V).offset((n - 1) as isize),
-                *(&raw mut q as *mut V).offset((n - 2) as isize),
-            ) > 1.0f64
+            if dist(q[(n - 1) as usize], q[(n - 2) as usize]) > 1.0f64
                 && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
             {
                 dimension(
                     &raw mut d,
-                    *(&raw mut q as *mut V).offset((n - 2) as isize),
-                    *(&raw mut q as *mut V).offset((n - 1) as isize),
+                    q[(n - 2) as usize],
+                    q[(n - 1) as usize],
                     (-15i32 as f64) / tool_zoom(),
                 );
             }
@@ -16059,9 +15748,9 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             let mut i: i32 = 0;
             while i < n - 1 {
                 {
-                    let mut box_: [V; 4] = [zeroed::<V>(); 4];
+                    let mut box_: [V; 4] = [V::default(); 4];
                     footprint(
-                        *(&raw mut q as *mut V).offset(i as isize),
+                        q[i as usize],
                         0.0f64,
                         7.0f64 / tool_zoom(),
                         7.0f64 / tool_zoom(),
@@ -16122,7 +15811,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             {
                 let a: V = xy(at(ring, i));
                 let b: V = xy(at(ring, (i + 1) % count(ring)));
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 footprint(a, 0.0f64, grip, grip, &raw mut q as *mut V);
                 path(
                     &raw mut d,
@@ -16203,7 +15892,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         && selection_count() == 1
         && (option(app.prefs, c"temporaryDimensions".as_ptr().cast_mut(), true) as i32) != 0
     {
-        let mut list: [Clearance; 8] = [zeroed::<Clearance>(); 8];
+        let mut list: [Clearance; 8] = [Clearance::default(); 8];
         let n: i32 = clearances(
             plan(),
             app.sel,
@@ -16214,7 +15903,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             let mut j: i32 = 0;
             while j < n {
                 {
-                    let mut g: Clearance = *(&raw mut list as *mut Clearance).offset(j as isize);
+                    let mut g: Clearance = list[j as usize];
                     let a: V = add(g.a, g.shift);
                     let b: V = add(g.b, g.shift);
                     let size: f64 = fmin(7.0f64 / tool_zoom(), g.value / 3.0f64);
@@ -16282,7 +15971,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             let mut i: i32 = 0;
             while i < 2 {
                 {
-                    let mut q: [V; 4] = [zeroed::<V>(); 4];
+                    let mut q: [V; 4] = [V::default(); 4];
                     footprint(
                         if i != 0 { a } else { b },
                         0.0f64,
@@ -16329,12 +16018,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         stair_dimensions(&raw mut d, app.sel);
     }
     if !app.printing && app.drag == 0 && !get(app.sel, c"curve".as_ptr().cast_mut()).is_null() {
-        let mut curve: CurveChain = zeroed::<CurveChain>();
+        let mut curve: CurveChain = CurveChain::default();
         if curve_chain(plan(), app.sel, &raw mut curve) {
             arc_readout(
                 &raw mut d,
                 curve.center,
-                *(&raw mut curve.points as *mut V).offset(0isize),
+                curve.points[0],
                 curve.sweep,
                 num(app.sel, c"thickness".as_ptr().cast_mut()),
             );
@@ -16468,7 +16157,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             segment(&raw mut d, add(a, half), sub(a, half), palette.line, 2);
             drop(data);
         } else if !o.is_null() {
-            let mut q: [V; 24] = [zeroed::<V>(); 24];
+            let mut q: [V; 24] = [V::default(); 24];
             let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
             path(
                 &raw mut d,
@@ -16503,7 +16192,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         if !draft.is_null() {
             let center: V = along(c.wall, num(draft, c"offset".as_ptr().cast_mut()));
             let axis: V = unit(vec(c.wall));
-            let mut q: [V; 4] = [zeroed::<V>(); 4];
+            let mut q: [V; 4] = [V::default(); 4];
             footprint(
                 center,
                 atan2(axis.y, axis.x),
@@ -16587,20 +16276,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             {
                 dimension(
                     &raw mut d,
-                    mul(
-                        add(
-                            *(&raw mut l.bottom as *mut V).offset(0isize),
-                            *(&raw mut l.bottom as *mut V).offset(1isize),
-                        ),
-                        0.5f64,
-                    ),
-                    mul(
-                        add(
-                            *(&raw mut l.top as *mut V).offset(0isize),
-                            *(&raw mut l.top as *mut V).offset(1isize),
-                        ),
-                        0.5f64,
-                    ),
+                    mul(add(l.bottom[0], l.bottom[1]), 0.5f64),
+                    mul(add(l.top[0], l.top[1]), 0.5f64),
                     num(o, c"width".as_ptr().cast_mut()) * 0.5f64 + 10.0f64 / tool_zoom(),
                 );
             }
@@ -16783,12 +16460,12 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     6.0f64,
                     1000000.0f64,
                 );
-                let mut q: [V; 48] = [zeroed::<V>(); 48];
+                let mut q: [V; 48] = [V::default(); 48];
                 let center: V = pt(app.sel, c"c".as_ptr().cast_mut());
                 {
                     let mut i: i32 = 0;
                     while (i < ((size_of::<[V; 48]>() / size_of::<V>()) as i32)) {
-                        (*(&raw mut q as *mut V).offset(i as isize)) = add(
+                        q[i as usize] = add(
                             center,
                             rotate(
                                 v(radius, 0.0f64),
@@ -16808,12 +16485,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     4294967295u32,
                     2,
                 );
-                dimension(
-                    &raw mut d,
-                    center,
-                    *(&raw mut q as *mut V).offset(0isize),
-                    0.0f64,
-                );
+                dimension(&raw mut d, center, q[0], 0.0f64);
             } else if app.handle > GRIP_MOVE && app.handle < GRIP_END {
                 let draft: *mut Json = copy(app.sel);
                 if drag_shape(draft, app.handle, b, app.drag_ctrl, app.drag_shift) {
@@ -16821,7 +16493,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     if !w.is_null() {
                         symbol(&raw mut d, w, draft);
                     } else {
-                        let mut q: [V; 4] = [zeroed::<V>(); 4];
+                        let mut q: [V; 4] = [V::default(); 4];
                         let width: f64 = num(draft, c"width".as_ptr().cast_mut());
                         let depth: f64 = num(draft, c"depth".as_ptr().cast_mut());
                         footprint(
@@ -16844,18 +16516,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                         if app.handle == GRIP_ROTATE {
                             dashed(&raw mut d, xy(draft), b, palette.line);
                         } else {
-                            dimension(
-                                &raw mut d,
-                                *(&raw mut q as *mut V).offset(0isize),
-                                *(&raw mut q as *mut V).offset(1isize),
-                                (-14i32 as f64) / tool_zoom(),
-                            );
-                            dimension(
-                                &raw mut d,
-                                *(&raw mut q as *mut V).offset(1isize),
-                                *(&raw mut q as *mut V).offset(2isize),
-                                (-14i32 as f64) / tool_zoom(),
-                            );
+                            dimension(&raw mut d, q[0], q[1], (-14i32 as f64) / tool_zoom());
+                            dimension(&raw mut d, q[1], q[2], (-14i32 as f64) / tool_zoom());
                         }
                     }
                 }
@@ -17022,7 +16684,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             } else if !get(app.sel, c"width".as_ptr().cast_mut()).is_null()
                 && !get(app.sel, c"x".as_ptr().cast_mut()).is_null()
             {
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 footprint(
                     add(xy(app.sel), sub(b, a)),
                     num(app.sel, c"rotation".as_ptr().cast_mut()),
@@ -17102,7 +16764,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 } else {
                     1.5f64
                 };
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 footprint(
                     mul(add(a, b), 0.5f64),
                     atan2(b.y - a.y, b.x - a.x),
@@ -17122,7 +16784,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             }
         } else if app.variant == DRAW_RAILING {
             let rail: *mut Json = railing_options();
-            let mut list: RailList = zeroed::<RailList>();
+            let mut list: RailList = RailList::default();
             setstr(
                 rail,
                 c"kind".as_ptr().cast_mut(),
@@ -17188,8 +16850,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 if fabs(a.x - b.x) >= 1.0f64 {
                     dimension(
                         &raw mut d,
-                        *(&raw mut box_ as *mut V).offset(0isize),
-                        *(&raw mut box_ as *mut V).offset(1isize),
+                        box_[0],
+                        box_[1],
                         ((if b.y > a.y { (-1i32) } else { 1 }) as f64)
                             * copysign(18.0f64 / tool_zoom(), b.x - a.x),
                     );
@@ -17197,8 +16859,8 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 if fabs(a.y - b.y) >= 1.0f64 {
                     dimension(
                         &raw mut d,
-                        *(&raw mut box_ as *mut V).offset(1isize),
-                        *(&raw mut box_ as *mut V).offset(2isize),
+                        box_[1],
+                        box_[2],
                         ((if b.x > a.x { (-1i32) } else { 1 }) as f64)
                             * copysign(18.0f64 / tool_zoom(), b.y - a.y),
                     );
@@ -17235,11 +16897,11 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             d.selected = false;
             drop(draft);
         } else if app.tool == SITE_HILL || app.tool == SITE_VALLEY {
-            let mut q: [V; 64] = [zeroed::<V>(); 64];
+            let mut q: [V; 64] = [V::default(); 64];
             {
                 let mut i: i32 = 0;
                 while i < 64 {
-                    (*(&raw mut q as *mut V).offset(i as isize)) = add(
+                    q[i as usize] = add(
                         a,
                         rotate(
                             sub(b, a),
@@ -17271,7 +16933,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         {
             dimension(&raw mut d, a, b, (-18i32 as f64) / tool_zoom());
         }
-        let mut q: [V; 4] = [zeroed::<V>(); 4];
+        let mut q: [V; 4] = [V::default(); 4];
         footprint(
             b,
             0.0f64,
@@ -17318,7 +16980,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
             } else {
                 app.mouse
             };
-            let mut q: [V; 25] = [zeroed::<V>(); 25];
+            let mut q: [V; 25] = [V::default(); 25];
             disk_plan(
                 &raw mut overlay,
                 a,
@@ -17410,7 +17072,7 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                     2,
                 );
             } else {
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 footprint(
                     xy(preview),
                     num(preview, c"rotation".as_ptr().cast_mut()),
@@ -17493,7 +17155,7 @@ pub unsafe extern "C" fn trace_clipboard(outline: *mut PasteOutline) {
 }
 
 unsafe fn wall_limits(local: bool) -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
@@ -17558,11 +17220,8 @@ pub unsafe extern "C" fn remember_zoom() {
     }
     if app.zoom_count != 0 {
         let i: i32 = app.zoom_count - 1;
-        if (*(&raw mut app.zoom_history as *mut AppPart2).offset(i as isize)).scale == app.zoom
-            && dist(
-                (*(&raw mut app.zoom_history as *mut AppPart2).offset(i as isize)).center,
-                app.center,
-            ) == 0.0
+        if app.zoom_history[i as usize].scale == app.zoom
+            && dist(app.zoom_history[i as usize].center, app.center) == 0.0
         {
             return;
         }
@@ -17575,15 +17234,13 @@ pub unsafe extern "C" fn remember_zoom() {
             ((app.zoom_count as usize) * size_of::<AppPart2>()),
         );
     }
-    (*(&raw mut app.zoom_history as *mut AppPart2).offset(app.zoom_count as isize)).center =
-        app.center;
-    (*(&raw mut app.zoom_history as *mut AppPart2).offset({
-        let place = &raw mut app.zoom_count;
-        let old = *place;
-        *place += 1;
+    app.zoom_history[app.zoom_count as usize].center = app.center;
+    app.zoom_history[{
+        let old = app.zoom_count;
+        app.zoom_count += 1;
         old
-    } as isize))
-    .scale = app.zoom;
+    } as usize]
+        .scale = app.zoom;
     if app.zoom_count == 1 && !app.main.is_null() {
         EnableMenuItem(GetMenu(app.main), ZOOM_BACK as u32, (0 | 0) as u32);
     }
@@ -17594,21 +17251,17 @@ pub unsafe extern "C" fn previous_zoom() -> bool {
     app.wheel_tick = 0u64;
     while app.zoom_count != 0 {
         let i: i32 = {
-            let place = &raw mut app.zoom_count;
-            *place -= 1;
-            *place
+            app.zoom_count -= 1;
+            app.zoom_count
         };
         if i == 0 && !app.main.is_null() {
             EnableMenuItem(GetMenu(app.main), ZOOM_BACK as u32, (0 | 1) as u32);
         }
-        if (*(&raw mut app.zoom_history as *mut AppPart2).offset(i as isize)).scale != app.zoom
-            || dist(
-                (*(&raw mut app.zoom_history as *mut AppPart2).offset(i as isize)).center,
-                app.center,
-            ) != 0.0
+        if app.zoom_history[i as usize].scale != app.zoom
+            || dist(app.zoom_history[i as usize].center, app.center) != 0.0
         {
-            app.zoom = (*(&raw mut app.zoom_history as *mut AppPart2).offset(i as isize)).scale;
-            app.center = (*(&raw mut app.zoom_history as *mut AppPart2).offset(i as isize)).center;
+            app.zoom = app.zoom_history[i as usize].scale;
+            app.center = app.zoom_history[i as usize].center;
             return true;
         }
     }
@@ -17629,4 +17282,24 @@ pub unsafe extern "C" fn zoom_to_selection() {
     }
     remember_zoom();
     fit_region(b, 48.0f64, 24.0f64);
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    #[test]
+    fn marquee_tests_the_closing_edge_only_for_polygons() {
+        let b = Bounds {
+            lo: v(-0.1, -0.1),
+            hi: v(0.1, 0.1),
+            valid: true,
+        };
+        let q = [v(-2.0, 0.0), v(0.0, 2.0), v(2.0, 0.0)];
+        assert!(!touches_box(b, &q, false));
+        assert!(touches_box(b, &q, true));
+        assert!(!touches_box(b, &[], true));
+        let square = footprint_points(v(0.0, 0.0), 0.0, 4.0, 4.0);
+        assert!(touches_box(b, &square, true));
+        assert_eq!(outline_exit(v(0.0, 0.0), v(3.0, 0.0), &square).x, 2.0);
+    }
 }

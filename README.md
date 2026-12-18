@@ -181,12 +181,13 @@ preset is also available in Preferences.
 
 ## Code map
 
-Most of the editor was mechanically translated from C17 to Rust. It still
-uses raw pointers, `unsafe` code, the Windows C runtime and native Win32
-calls. The JSON, file handling and catalog code was written directly in
-Rust. See [Architecture](docs/ARCHITECTURE.md) for ownership and build details.
-The [performance comparison](docs/PERFORMANCE.md) covers runtime, memory,
-executable size and clean builds against the C edition with the same catalog.
+The editor started as a mechanical translation from C17. Plan parsing,
+unit conversions, geometry, terrain, image processing and other calculations
+now use safe Rust. Much of the editor still uses raw pointers and `unsafe`
+code, including shared editing state, Win32, OpenGL and C runtime calls.
+See [Architecture](docs/ARCHITECTURE.md) for ownership and build details.
+The [performance comparison](docs/PERFORMANCE.md) covers the initial Rust
+port and the C edition with the same catalog.
 
 | Path | What it does |
 |---|---|

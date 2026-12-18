@@ -4,7 +4,7 @@ Closing the handle removes the spool, including on a failed export. */
 
 #[no_mangle]
 pub unsafe extern "C" fn scratch_stream() -> *mut c_void {
-    let mut key: _GUID = zeroed::<_GUID>();
+    let mut key: _GUID = _GUID::default();
     let mut temp: [u16; 260] = [0; 260];
     let mut guid: [u16; 48] = [0; 48];
     let mut path: [u16; 260] = [0; 260];
@@ -58,7 +58,7 @@ const MAX_OUTPUT_LAYERS: i32 = 8192;
 const FIRST_LAYER: i32 = 256;
 const FIRST_HANDLE: i32 = 65536;
 const MAX_ENTITIES: i32 = 2000000;
-static mut max_bytes: i64 = unsafe { (512i64 * 1024i64 * 1024i64) };
+static mut max_bytes: i64 = (512i64 * 1024i64 * 1024i64);
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct OutLayer {
@@ -66,6 +66,16 @@ struct OutLayer {
     pub counts: [i32; 256],
     pub aci: i32,
 }
+impl Default for OutLayer {
+    fn default() -> Self {
+        Self {
+            name: [0; 256],
+            counts: [0; 256],
+            aci: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct DxfWriter {
@@ -91,13 +101,13 @@ pub struct DxfWriter {
     pub centerlines: bool,
     pub failed: bool,
 }
-unsafe fn to_rgb(c: u32) -> u32 {
+fn to_rgb(c: u32) -> u32 {
     return (((((((c as u64) & 255u64) as u8) as u32) << 16)
         | ((((((((c as u16) as i32) >> 8) as u64) & 255u64) as u8) as u32) << 8))
         | (((((c >> 16) as u64) & 255u64) as u8) as u32));
 }
 
-unsafe fn from_rgb(c: u32) -> u32 {
+fn from_rgb(c: u32) -> u32 {
     return ((((((c >> 16) as u8) as i32) | (((((c >> 8) as u8) as u16) as i32) << 8)) as u32)
         | (((c as u8) as u32) << 16));
 }
@@ -113,9 +123,9 @@ unsafe fn ascii_layer(out: *mut i8, name: *mut i8) {
     let mut space: bool = false;
     {
         let mut i: i32 = 0;
-        'cycle1: while ((*(&raw mut wide0 as *mut u16).offset(i as isize) as i32) != 0 && p < 250) {
+        'cycle1: while ((wide0[i as usize] as i32) != 0 && p < 250) {
             {
-                let c: u16 = *(&raw mut wide0 as *mut u16).offset(i as isize);
+                let c: u16 = wide0[i as usize];
                 if ((c as i32) <= 32) {
                     space = p > 0;
                     {
@@ -125,9 +135,8 @@ unsafe fn ascii_layer(out: *mut i8, name: *mut i8) {
                 }
                 if ((space as i32) != 0 && p < 249) {
                     (*out.offset({
-                        let place = &raw mut p;
-                        let old = *place;
-                        *place += 1;
+                        let old = p;
+                        p += 1;
                         old
                     } as isize)) = 32 as i8;
                 }
@@ -144,26 +153,23 @@ unsafe fn ascii_layer(out: *mut i8, name: *mut i8) {
                         c as u32,
                     );
                     if ((pair as i32) != 0
-                        && (*(&raw mut wide0 as *mut u16).offset((i + 1) as isize) as i32) >= 56320
-                        && (*(&raw mut wide0 as *mut u16).offset((i + 1) as isize) as i32) <= 57343)
+                        && (wide0[(i + 1) as usize] as i32) >= 56320
+                        && (wide0[(i + 1) as usize] as i32) <= 57343)
                     {
                         p += snprintf(
                             out.offset(p as isize),
                             256usize - (p as usize),
                             c"\\U+%04X".as_ptr().cast_mut(),
-                            *(&raw mut wide0 as *mut u16).offset({
-                                let place = &raw mut i;
-                                *place += 1;
-                                *place
-                            }
-                                as isize) as u32,
+                            wide0[{
+                                i += 1;
+                                i
+                            } as usize] as u32,
                         );
                     }
                 } else {
                     (*out.offset({
-                        let place = &raw mut p;
-                        let old = *place;
-                        *place += 1;
+                        let old = p;
+                        p += 1;
                         old
                     } as isize)) =
                         ((if !strchr(c"<>/\\\":;?*|=,`".as_ptr().cast_mut(), c as i32).is_null() {
@@ -178,9 +184,8 @@ unsafe fn ascii_layer(out: *mut i8, name: *mut i8) {
     }
     if p == 0 {
         (*out.offset({
-            let place = &raw mut p;
-            let old = *place;
-            *place += 1;
+            let old = p;
+            p += 1;
             old
         } as isize)) = 48 as i8;
     }
@@ -231,7 +236,10 @@ unsafe fn output_layer(w: *mut DxfWriter) -> i32 {
         ) as *mut OutLayer);
     }
     let layer: *mut OutLayer = (*w).layers.offset((*w).n as isize);
-    (*layer) = OutLayer { aci: 7, ..zeroed() };
+    (*layer) = OutLayer {
+        aci: 7,
+        ..Default::default()
+    };
     strcpy(
         &raw mut (*layer).name as *mut i8,
         &raw mut (*w).name as *mut i8,
@@ -239,9 +247,8 @@ unsafe fn output_layer(w: *mut DxfWriter) -> i32 {
     (*(*w).hash.offset(key as isize)) = (*w).n + 1;
     return {
         let value = {
-            let place = &raw mut (*w).n;
-            let old = *place;
-            *place += 1;
+            let old = (*w).n;
+            (*w).n += 1;
             old
         };
         (*w).layer = value;
@@ -339,20 +346,18 @@ pub unsafe extern "C" fn dxf_centerlines(w: *mut DxfWriter) -> bool {
 }
 
 unsafe fn weight_code(px: f64) -> i32 {
-    static mut values: [i32; 24] = unsafe {
-        [
-            0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140,
-            158, 200, 211,
-        ]
-    };
+    static mut values: [i32; 24] = [
+        0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158,
+        200, 211,
+    ];
     let mut best: i32 = 0;
     {
         let mut i: i32 = 1;
         while (i < ((size_of::<[i32; 24]>() / size_of::<i32>()) as i32)) {
-            if (fabs(px * 25.0f64 - (*(&raw mut values as *mut i32).offset(i as isize) as f64))
+            if (fabs(px * 25.0f64 - (values[i as usize] as f64))
                 < fabs(px * 25.0f64 - (best as f64)))
             {
-                best = *(&raw mut values as *mut i32).offset(i as isize);
+                best = values[i as usize];
             }
             i += 1;
         }
@@ -381,10 +386,8 @@ unsafe fn begin(
     }
     let layer: *mut OutLayer = (*w).layers.offset(i as isize);
     let aci: i32 = cad_nearest(color0, fill);
-    *(&raw mut (*layer).counts as *mut i32).offset(aci as isize) += 1;
-    if (*(&raw mut (*layer).counts as *mut i32).offset(aci as isize))
-        > (*(&raw mut (*layer).counts as *mut i32).offset((*layer).aci as isize))
-    {
+    (*layer).counts[aci as usize] += 1;
+    if (*layer).counts[aci as usize] > (*layer).counts[(*layer).aci as usize] {
         (*layer).aci = aci;
     }
     let f: *mut c_void = (*w).file;
@@ -395,9 +398,8 @@ unsafe fn begin(
             .cast_mut(),
         type_,
         FIRST_HANDLE + {
-            let place = &raw mut (*w).count;
-            let old = *place;
-            *place += 1;
+            let old = (*w).count;
+            (*w).count += 1;
             old
         },
         &raw mut (*w).name as *mut i8,
@@ -410,20 +412,14 @@ unsafe fn begin(
         fprintf(f, c"370\n%d\n".as_ptr().cast_mut(), weight_code(width));
     }
     if dash >= 1 && dash <= 4 {
-        static mut styles: [*mut i8; 5] = unsafe {
-            [
-                c"".as_ptr().cast_mut(),
-                c"DASHED".as_ptr().cast_mut(),
-                c"DOT".as_ptr().cast_mut(),
-                c"CENTER".as_ptr().cast_mut(),
-                c"HIDDEN".as_ptr().cast_mut(),
-            ]
-        };
-        fprintf(
-            f,
-            c"6\n%s\n".as_ptr().cast_mut(),
-            *(&raw mut styles as *mut *mut i8).offset(dash as isize),
-        );
+        const STYLES: [*mut i8; 5] = [
+            c"".as_ptr().cast_mut(),
+            c"DASHED".as_ptr().cast_mut(),
+            c"DOT".as_ptr().cast_mut(),
+            c"CENTER".as_ptr().cast_mut(),
+            c"HIDDEN".as_ptr().cast_mut(),
+        ];
+        fprintf(f, c"6\n%s\n".as_ptr().cast_mut(), STYLES[dash as usize]);
     }
     if ferror(f) != 0 {
         (*w).failed = true;
@@ -465,7 +461,7 @@ unsafe fn write_xy(w: *mut DxfWriter, index: i32, mut p: V, z: bool) {
     }
 }
 
-unsafe fn degrees_of(rad: f64) -> f64 {
+fn degrees_of(rad: f64) -> f64 {
     let a: f64 = fmod((rad * 180.0f64) / 3.141592653589793f64, 360.0f64);
     return if a < 0.0f64 { (a + 360.0f64) } else { a };
 }
@@ -500,7 +496,7 @@ unsafe fn hatch(
     }
     let f: *mut c_void = (*w).file;
     fprintf(f, c"100\nAcDbHatch\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\n%s\n70\n%d\n71\n0\n91\n1\n92\n3\n72\n%d\n73\n1\n93\n%d\n".as_ptr().cast_mut(),  if  (patterned as i32) != 0  { c"_USER".as_ptr().cast_mut() } else { c"SOLID".as_ptr().cast_mut() } ,  !patterned as i32 ,  circle as i32 , n);
-    let mut sum: V = zeroed::<V>();
+    let mut sum: V = V::default();
     {
         let mut i: i32 = 0;
         while i < n {
@@ -708,7 +704,7 @@ pub unsafe extern "C" fn dxf_circle(
         radius: radius * (*w).scale,
         angle: start,
         sweep: fabs(sweep),
-        ..zeroed()
+        ..Default::default()
     };
     dxf_bounds(&raw mut (*w).box_, &raw mut item);
 }
@@ -788,7 +784,7 @@ pub unsafe extern "C" fn dxf_shape(w: *mut DxfWriter, o: *mut Json) -> bool {
     } else if (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0
         && count(pts) == 3
     {
-        let mut center: V = zeroed::<V>();
+        let mut center: V = V::default();
         let mut sweep: f64 = 0.0;
         if !arc_geometry(
             c,
@@ -1597,7 +1593,7 @@ pub unsafe extern "C" fn dxf_write(out: *mut c_void, options: *mut Json) -> bool
 
 #[no_mangle]
 pub unsafe extern "C" fn save_dxf(path: *mut u16, options: *mut Json) -> bool {
-    let mut out: FileOutput = zeroed::<FileOutput>();
+    let mut out: FileOutput = FileOutput::default();
     let stream: *mut c_void = begin_output(&raw mut out, path);
     return !stream.is_null() && (end_output(&raw mut out, dxf_write(stream, options)) as i32) != 0;
 }
@@ -1613,19 +1609,17 @@ struct DrawingChoice {
     pub patterns: bool,
     pub aci: bool,
 }
-static mut drawing_choice: DrawingChoice = unsafe {
-    DrawingChoice {
-        unit: [0i8, 0, 0, 0, 0, 0, 0, 0],
-        scale: [52i8, 56, 0, 0, 0, 0, 0, 0],
-        version: [65i8, 67, 49, 48, 49, 53, 0, 0, 0, 0],
-        dwg_version: [65i8, 67, 65, 68, 50, 48, 49, 56, 0, 0, 0, 0],
-        fills: true,
-        patterns: true,
-        aci: true,
-    }
+static mut drawing_choice: DrawingChoice = DrawingChoice {
+    unit: [0i8, 0, 0, 0, 0, 0, 0, 0],
+    scale: [52i8, 56, 0, 0, 0, 0, 0, 0],
+    version: [65i8, 67, 49, 48, 49, 53, 0, 0, 0, 0],
+    dwg_version: [65i8, 67, 65, 68, 50, 48, 49, 56, 0, 0, 0, 0],
+    fills: true,
+    patterns: true,
+    aci: true,
 };
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ExportFields {
     pub options: *mut Json,
     pub indexed_version: [i8; 10],
@@ -1710,7 +1704,7 @@ pub unsafe extern "C" fn export_drawing(command: i32) -> bool {
     setstr(
         options,
         c"units".as_ptr().cast_mut(),
-        if (*(&raw mut (*s).unit as *mut i8).offset(0isize) as i32) != 0 {
+        if ((*s).unit[0] as i32) != 0 {
             (&raw mut (*s).unit as *mut i8)
         } else {
             (if units(plan()) >= MM {
@@ -1738,18 +1732,18 @@ pub unsafe extern "C" fn export_drawing(command: i32) -> bool {
     setbool(options, c"fills".as_ptr().cast_mut(), (*s).fills);
     setbool(options, c"patterns".as_ptr().cast_mut(), (*s).patterns);
     setbool(options, c"aci".as_ptr().cast_mut(), (*s).aci);
-    let mut fields: [Setting; 12] = [Setting { page: wide_ptr!("Drawing"), path: c"scope".as_ptr().cast_mut(), label: wide_ptr!("Floors"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"current=Current floor|all=All floors (prefix layers with floor name)".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"layerSetId".as_ptr().cast_mut(), label: wide_ptr!("Layer set"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: get(plan(), c"layerSets".as_ptr().cast_mut()) }, Setting { page: wide_ptr!("Drawing"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Drawing units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"in=Inches|ft=Feet|mm=Millimeters|cm=Centimeters|m=Meters".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Text and symbol scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"96=1/8\" to 1 foot (1:96)|64=3/16\" to 1 foot (1:64)|48=1/4\" to 1 foot (1:48)|24=1/2\" to 1 foot (1:24)|50=1:50|100=1:100|200=1:200".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"fills".as_ptr().cast_mut(), label: wide_ptr!("Export filled areas"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"patterns".as_ptr().cast_mut(), label: wide_ptr!("Export pattern lines"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"aci".as_ptr().cast_mut(), label: wide_ptr!("Use AutoCAD index colors"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Dimensions"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"All objects are exported at full size.".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("File"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("File format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (available as i32) != 0  { c"dxf=DXF (ASCII)|dwg=DWG (ODA File Converter)".as_ptr().cast_mut() } else { c"dxf=DXF (ASCII)|dwg=DWG (requires ODA File Converter)".as_ptr().cast_mut() } , ..zeroed() }, Setting { page: wide_ptr!("File"), path: c"version".as_ptr().cast_mut(), label: wide_ptr!("DXF version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"AC1015=AutoCAD 2000|AC1018=AutoCAD 2004".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("File"), path: c"dwgVersion".as_ptr().cast_mut(), label: wide_ptr!("DWG version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"ACAD2018=AutoCAD 2018|ACAD2013=AutoCAD 2013|ACAD2010=AutoCAD 2010|ACAD2007=AutoCAD 2007|ACAD2004=AutoCAD 2004|ACAD2000=AutoCAD 2000".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("File"), path: c"_rgb".as_ptr().cast_mut(), label: wide_ptr!("RGB colors"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"True color uses DXF 2004.".as_ptr().cast_mut(), ..zeroed() }];
+    let mut fields: [Setting; 12] = [Setting { page: wide_ptr!("Drawing"), path: c"scope".as_ptr().cast_mut(), label: wide_ptr!("Floors"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"current=Current floor|all=All floors (prefix layers with floor name)".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"layerSetId".as_ptr().cast_mut(), label: wide_ptr!("Layer set"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: get(plan(), c"layerSets".as_ptr().cast_mut()) }, Setting { page: wide_ptr!("Drawing"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Drawing units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"in=Inches|ft=Feet|mm=Millimeters|cm=Centimeters|m=Meters".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Text and symbol scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"96=1/8\" to 1 foot (1:96)|64=3/16\" to 1 foot (1:64)|48=1/4\" to 1 foot (1:48)|24=1/2\" to 1 foot (1:24)|50=1:50|100=1:100|200=1:200".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"fills".as_ptr().cast_mut(), label: wide_ptr!("Export filled areas"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"patterns".as_ptr().cast_mut(), label: wide_ptr!("Export pattern lines"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"aci".as_ptr().cast_mut(), label: wide_ptr!("Use AutoCAD index colors"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Dimensions"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"All objects are exported at full size.".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("File"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("File format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:  if  (available as i32) != 0  { c"dxf=DXF (ASCII)|dwg=DWG (ODA File Converter)".as_ptr().cast_mut() } else { c"dxf=DXF (ASCII)|dwg=DWG (requires ODA File Converter)".as_ptr().cast_mut() } , ..Default::default() }, Setting { page: wide_ptr!("File"), path: c"version".as_ptr().cast_mut(), label: wide_ptr!("DXF version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"AC1015=AutoCAD 2000|AC1018=AutoCAD 2004".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("File"), path: c"dwgVersion".as_ptr().cast_mut(), label: wide_ptr!("DWG version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"ACAD2018=AutoCAD 2018|ACAD2013=AutoCAD 2013|ACAD2010=AutoCAD 2010|ACAD2007=AutoCAD 2007|ACAD2004=AutoCAD 2004|ACAD2000=AutoCAD 2000".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("File"), path: c"_rgb".as_ptr().cast_mut(), label: wide_ptr!("RGB colors"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"True color uses DXF 2004.".as_ptr().cast_mut(), ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Export Drawing"),
         target: options,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
         owner: app.main,
-        ..zeroed()
+        ..Default::default()
     };
     let mut context: ExportFields = ExportFields {
         options: options,
-        ..zeroed()
+        ..Default::default()
     };
     snprintf(
         &raw mut context.indexed_version as *mut i8,

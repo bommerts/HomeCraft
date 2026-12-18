@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Piece {
     pub shape: *mut Json,
     pub p: *mut V,
@@ -73,7 +73,7 @@ unsafe extern "C" fn by_order(a: *mut c_void, b: *mut c_void) -> i32 {
     return (*(a as *mut RunGroup)).order - (*(b as *mut RunGroup)).order;
 }
 
-unsafe fn endpoint(p: V, tol: f64) -> V {
+fn endpoint(p: V, tol: f64) -> V {
     return if tol > 0.0f64 {
         v(floor(p.x / tol + 0.5f64), floor(p.y / tol + 0.5f64))
     } else {
@@ -81,7 +81,7 @@ unsafe fn endpoint(p: V, tol: f64) -> V {
     };
 }
 
-unsafe fn equal_v(a: V, b: V) -> bool {
+fn equal_v(a: V, b: V) -> bool {
     return a.x == b.x && a.y == b.y;
 }
 
@@ -139,9 +139,8 @@ unsafe fn extend_run(
             let mut i: i32 = 1;
             while i < (*hit).n {
                 (*out.offset({
-                    let place = &raw mut size;
-                    let old = *place;
-                    *place += 1;
+                    let old = size;
+                    size += 1;
                     old
                 } as isize)) = *(*hit).p.offset(
                     (if (back as i32) != 0 {
@@ -153,7 +152,7 @@ unsafe fn extend_run(
                 i += 1;
             }
         }
-        from = *(&raw mut (*hit).link as *mut i32).offset((!back as i32) as isize);
+        from = (*hit).link[(!back as i32) as usize];
     }
 }
 
@@ -187,9 +186,8 @@ unsafe fn join_pieces(p: *mut Piece, n: i32, tolerance: f64, emit: *mut c_void, 
                         ) != 0)
                 {
                     (*groups.offset({
-                        let place = &raw mut ng;
-                        let old = *place;
-                        *place += 1;
+                        let old = ng;
+                        ng += 1;
                         old
                     } as isize)) = RunGroup {
                         start: i,
@@ -288,23 +286,10 @@ unsafe fn join_pieces(p: *mut Piece, n: i32, tolerance: f64, emit: *mut c_void, 
                                 (*part).p as *mut c_void,
                                 (((*part).n as usize) * size_of::<V>()),
                             );
-                            let mut size: i32 = extend_run(
-                                parts,
-                                ends,
-                                2 * m,
-                                *(&raw mut (*part).link as *mut i32).offset(1isize),
-                                run,
-                                (*part).n,
-                            );
+                            let mut size: i32 =
+                                extend_run(parts, ends, 2 * m, (*part).link[1], run, (*part).n);
                             reverse_coords(run, size);
-                            size = extend_run(
-                                parts,
-                                ends,
-                                2 * m,
-                                *(&raw mut (*part).link as *mut i32).offset(0isize),
-                                run,
-                                size,
-                            );
+                            size = extend_run(parts, ends, 2 * m, (*part).link[0], run, size);
                             if !terrain {
                                 reverse_coords(run, size);
                             }
@@ -402,7 +387,7 @@ unsafe fn chain_lines(a: *mut Json) {
                             p: points.offset((2 * n) as isize),
                             n: 2,
                             index: i,
-                            ..zeroed()
+                            ..Default::default()
                         };
                         n += 1;
                         {
@@ -412,9 +397,8 @@ unsafe fn chain_lines(a: *mut Json) {
                     }
                 }
                 (*(*a).child.offset({
-                    let place = &raw mut keep;
-                    let old = *place;
-                    *place += 1;
+                    let old = keep;
+                    keep += 1;
                     old
                 } as isize)) = o;
             }
@@ -433,11 +417,11 @@ unsafe fn chain_lines(a: *mut Json) {
     free(lines as *mut c_void);
 }
 
-unsafe fn round3(x: f64) -> f64 {
+fn round3(x: f64) -> f64 {
     return floor(x * 1000.0f64 + 0.5f64) / 1000.0f64;
 }
 
-unsafe fn round5(x: f64) -> f64 {
+fn round5(x: f64) -> f64 {
     return floor(x * 100000.0f64 + 0.5f64) / 100000.0f64;
 }
 
@@ -446,7 +430,7 @@ const STORE: i32 = 1;
 const PERIMETER: i32 = 2;
 const ELEVATION: i32 = 3;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Drawing {
     pub file: *mut DxfFile,
     pub options: *mut Json,
@@ -471,7 +455,7 @@ unsafe fn prepare_drawing(job: *mut Drawing, file: *mut DxfFile, options: *mut J
             dxf_guess(file)
         },
         budget: 980000,
-        ..zeroed()
+        ..Default::default()
     };
     let layers: *mut Json = (*file).layers;
     let hidden: *mut Json = get(options, c"hidden".as_ptr().cast_mut());
@@ -707,7 +691,7 @@ unsafe fn pack_item(job: *mut Drawing, out: *mut Json, e: *mut DxfItem) {
                     {
                         let a: DxfVertex = *(*e).v.offset(i as isize);
                         let b: DxfVertex = *(*e).v.offset(((i + 1) % (*e).n) as isize);
-                        let mut c: V = zeroed::<V>();
+                        let mut c: V = V::default();
                         let mut rad: f64 = 0.0;
                         let mut angle: f64 = 0.0;
                         let mut sweep: f64 = 0.0;
@@ -890,7 +874,7 @@ pub unsafe extern "C" fn dxf_data(
     if file.is_null() {
         return null_mut::<Json>();
     }
-    let mut job: Drawing = zeroed::<Drawing>();
+    let mut job: Drawing = Drawing::default();
     prepare_drawing(&raw mut job, file, options);
     if !origin.is_null() {
         (*origin) = job.origin;
@@ -901,7 +885,7 @@ pub unsafe extern "C" fn dxf_data(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Outline {
     pub vertices: *mut V,
     pub n: i32,
@@ -988,7 +972,7 @@ unsafe fn survey_path(job: *mut Drawing, e: *mut DxfItem, size: *mut i32) -> *mu
             {
                 let a: DxfVertex = *(*e).v.offset(i as isize);
                 let b: DxfVertex = *(*e).v.offset(((i + 1) % (*e).n) as isize);
-                let mut c: V = zeroed::<V>();
+                let mut c: V = V::default();
                 let mut radius: f64 = 0.0f64;
                 let mut start: f64 = 0.0f64;
                 let mut sweep: f64 = 0.0f64;
@@ -1018,18 +1002,16 @@ unsafe fn survey_path(job: *mut Drawing, e: *mut DxfItem, size: *mut i32) -> *mu
                         as *mut V);
                 }
                 (*pts.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = plan_pos(job, a.pos);
                 {
                     let mut j: i32 = 1;
                     while j < steps {
                         (*pts.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         } as isize)) = plan_pos(
                             job,
@@ -1087,8 +1069,8 @@ unsafe fn terrain_data(job: *mut Drawing) -> *mut Json {
     let t: *mut Json = node(OBJECT);
     let mut open: *mut Piece = null_mut::<Piece>();
     let mut parts: i32 = 0;
-    let mut best: Outline = zeroed::<Outline>();
-    let mut ext: Bounds = zeroed::<Bounds>();
+    let mut best: Outline = Outline::default();
+    let mut ext: Bounds = Bounds::default();
     let mut perimeter: bool = false;
     {
         let mut i: i32 = 0;
@@ -1118,9 +1100,8 @@ unsafe fn terrain_data(job: *mut Drawing) -> *mut Json {
                         let mut k: i32 = 0;
                         while k < (*e).n {
                             (*mesh.offset({
-                                let place = &raw mut stations;
-                                let old = *place;
-                                *place += 1;
+                                let old = stations;
+                                stations += 1;
                                 old
                             } as isize)) = (*e).v.offset(k as isize);
                             k += 1;
@@ -1188,16 +1169,15 @@ unsafe fn terrain_data(job: *mut Drawing) -> *mut Json {
                             ) as *mut Piece);
                         }
                         (*open.offset({
-                            let place = &raw mut parts;
-                            let old = *place;
-                            *place += 1;
+                            let old = parts;
+                            parts += 1;
                             old
                         } as isize)) = Piece {
                             shape: null_mut::<Json>(),
                             p: pts,
                             n: n,
                             index: i,
-                            ..zeroed()
+                            ..Default::default()
                         };
                         pts = null_mut::<V>();
                     }
@@ -1343,7 +1323,7 @@ unsafe fn apply_survey(t: *mut Json) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Editable {
     pub job: *mut Drawing,
     pub staged: *mut Json,
@@ -1360,9 +1340,8 @@ unsafe fn make_shape(
     let job: *mut Drawing = (*ed).job;
     if vertices > 65536
         || {
-            let place = &raw mut (*ed).objects;
-            *place += 1;
-            *place
+            (*ed).objects += 1;
+            (*ed).objects
         } > 10000
         || {
             let place = &raw mut (*ed).vertices;
@@ -1653,7 +1632,7 @@ unsafe fn apply_drawing(
     if file.is_null() || target.is_null() {
         return false;
     }
-    let mut job: Drawing = zeroed::<Drawing>();
+    let mut job: Drawing = Drawing::default();
     prepare_drawing(&raw mut job, file, options);
     if is(
         options,
@@ -1689,7 +1668,7 @@ unsafe fn apply_drawing(
                 job: &raw mut job,
                 staged: node(OBJECT),
                 level: id(target),
-                ..zeroed()
+                ..Default::default()
             };
             {
                 let mut i: i32 = 0;
@@ -1824,7 +1803,7 @@ struct DxfView {
     pub origin: V,
     pub zoom: f64,
 }
-unsafe fn preview_pos(view: DxfView, p: V) -> tagPOINT {
+fn preview_pos(view: DxfView, p: V) -> tagPOINT {
     let q: V = mul(sub(p, view.center), view.zoom);
     return tagPOINT {
         x: round(view.origin.x + q.x) as i32,
@@ -1866,15 +1845,14 @@ unsafe fn preview_shape(dc: *mut c_void, view: DxfView, e: *mut DxfItem, budget:
                             as *mut tagPOINT);
                     }
                     (*pts.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = preview_pos(view, a.pos);
                     let mut radius: f64 = 0.0;
                     let mut start: f64 = 0.0;
                     let mut span: f64 = 0.0;
-                    let mut center: V = zeroed::<V>();
+                    let mut center: V = V::default();
                     if ((i + 1 < (*e).n || ((*e).closed as i32) != 0)
                         && (dxf_bulge(
                             a.pos,
@@ -1894,9 +1872,8 @@ unsafe fn preview_shape(dc: *mut c_void, view: DxfView, e: *mut DxfItem, budget:
                             let mut k: i32 = 1;
                             while k < segments {
                                 (*pts.offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = n;
+                                    n += 1;
                                     old
                                 } as isize)) = preview_pos(
                                     view,
@@ -1934,9 +1911,8 @@ unsafe fn preview_shape(dc: *mut c_void, view: DxfView, e: *mut DxfItem, budget:
                         }) * (i as f64))
                             / 64.0f64;
                     (*pts.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = preview_pos(
                         view,
@@ -1963,9 +1939,9 @@ unsafe extern "C" fn dxf_preview(
     ctx: *mut c_void,
 ) {
     let s: *mut ImportOptions = ctx as *mut ImportOptions;
-    let mut job: Drawing = zeroed::<Drawing>();
+    let mut job: Drawing = Drawing::default();
     prepare_drawing(&raw mut job, (*s).file, draft);
-    let mut tm: tagTEXTMETRICW = zeroed::<tagTEXTMETRICW>();
+    let mut tm: tagTEXTMETRICW = tagTEXTMETRICW::default();
     GetTextMetricsW(dc, &raw mut tm);
     FillRect(dc, &raw mut r, GetSysColorBrush(5));
     let mut status0: tagRECT = r;
@@ -2235,7 +2211,7 @@ pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
                         c"".as_ptr().cast_mut()
                     },
                     (*u).id,
-                    *(&raw mut unit_names0 as *mut *mut i8).offset(i as isize),
+                    unit_names0[i as usize],
                     if u == dxf_guess(file) {
                         (if (*file).units == (*u).code {
                             c" (file units)".as_ptr().cast_mut()
@@ -2250,7 +2226,7 @@ pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
             i += 1;
         }
     }
-    let mut f: [Setting; 13] = [Setting { page: wide_ptr!("Drawing"), path: c"_file".as_ptr().cast_mut(), label: wide_ptr!("Source file"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut name  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"_contents".as_ptr().cast_mut(), label: wide_ptr!("Contents"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut summary  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Drawing units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut unit_labels  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"levelId".as_ptr().cast_mut(), label: wide_ptr!("Floor"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: get(plan(), c"levels".as_ptr().cast_mut()) }, Setting { page: wide_ptr!("Drawing"), path: c"placement".as_ptr().cast_mut(), label: wide_ptr!("Placement"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"beside=Beside existing plan|origin=Top left at plan origin|keep=Keep source coordinates".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"mode".as_ptr().cast_mut(), label: wide_ptr!("Import as"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"group=One movable drawing|editable=Editable CAD objects".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Drawing"), path: c"_layers".as_ptr().cast_mut(), label: wide_ptr!("Layers and terrain"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Layer Mapping...".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Objects"), path: c"text".as_ptr().cast_mut(), label: wide_ptr!("Text and labels"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Objects"), path: c"fills".as_ptr().cast_mut(), label: wide_ptr!("Fills and hatches"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Objects"), path: c"points".as_ptr().cast_mut(), label: wide_ptr!("Points"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Objects"), path: c"join".as_ptr().cast_mut(), label: wide_ptr!("Join lines in grouped drawing"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Objects"), path: c"_terrain".as_ptr().cast_mut(), label: wide_ptr!("Terrain"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Mapped survey data goes to the first floor.".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Objects"), path: c"_limit".as_ptr().cast_mut(), label: wide_ptr!("Editable objects"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Up to 10,000 objects and 100,000 vertices.".as_ptr().cast_mut(), ..zeroed() }];
+    let mut f: [Setting; 13] = [Setting { page: wide_ptr!("Drawing"), path: c"_file".as_ptr().cast_mut(), label: wide_ptr!("Source file"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut name  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"_contents".as_ptr().cast_mut(), label: wide_ptr!("Contents"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut summary  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("Drawing units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut unit_labels  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"levelId".as_ptr().cast_mut(), label: wide_ptr!("Floor"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: get(plan(), c"levels".as_ptr().cast_mut()) }, Setting { page: wide_ptr!("Drawing"), path: c"placement".as_ptr().cast_mut(), label: wide_ptr!("Placement"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"beside=Beside existing plan|origin=Top left at plan origin|keep=Keep source coordinates".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"mode".as_ptr().cast_mut(), label: wide_ptr!("Import as"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"group=One movable drawing|editable=Editable CAD objects".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing"), path: c"_layers".as_ptr().cast_mut(), label: wide_ptr!("Layers and terrain"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Layer Mapping...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Objects"), path: c"text".as_ptr().cast_mut(), label: wide_ptr!("Text and labels"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Objects"), path: c"fills".as_ptr().cast_mut(), label: wide_ptr!("Fills and hatches"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Objects"), path: c"points".as_ptr().cast_mut(), label: wide_ptr!("Points"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Objects"), path: c"join".as_ptr().cast_mut(), label: wide_ptr!("Join lines in grouped drawing"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Objects"), path: c"_terrain".as_ptr().cast_mut(), label: wide_ptr!("Terrain"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Mapped survey data goes to the first floor.".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Objects"), path: c"_limit".as_ptr().cast_mut(), label: wide_ptr!("Editable objects"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Up to 10,000 objects and 100,000 vertices.".as_ptr().cast_mut(), ..Default::default() }];
     let mut info: ImportOptions = ImportOptions {
         file: file,
         draft: options,
@@ -2262,7 +2238,7 @@ pub unsafe extern "C" fn import_drawing(path: *mut u16, exe: *mut u16) -> i32 {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32),
         owner: app.main,
-        ..zeroed()
+        ..Default::default()
     };
     ui.on_edit = choose_layers as *mut c_void;
     ui.context = &raw mut info as *mut c_void;

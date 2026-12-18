@@ -40,23 +40,11 @@ pub unsafe extern "C" fn cabinet_has_fronts(o: *mut Json) -> bool {
         );
 }
 
-unsafe fn family_of(k: *mut Json) -> *mut i8 {
-    return if (is(
-        k,
-        c"family".as_ptr().cast_mut(),
-        c"wall".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
+fn family_of(k: PlanRef<'_>) -> *mut i8 {
+    return if (k.is(c"family", c"wall") as i32) != 0 {
         c"wall".as_ptr().cast_mut()
     } else {
-        (if (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"tall".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
+        (if (k.is(c"family", c"tall") as i32) != 0 {
             c"tall".as_ptr().cast_mut()
         } else {
             c"base".as_ptr().cast_mut()
@@ -101,7 +89,7 @@ pub unsafe extern "C" fn cabinet_setting(p: *mut Json, o: *mut Json, key: *mut i
         value = property(get(k, c"defaultProps".as_ptr().cast_mut()), key);
     }
     if value.is_null() || (*value).kind == NIL {
-        value = family_value(p, family_of(k), key);
+        value = family_value(p, family_of(PlanRef::from_raw(k)), key);
     }
     return value;
 }
@@ -134,19 +122,13 @@ pub unsafe extern "C" fn cabinet_material(p: *mut Json, o: *mut Json, mut key: *
     }
     let k: *mut Json = cabinet_type(o);
     let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    let family: *mut i8 = family_of(k);
+    let family: *mut i8 = family_of(PlanRef::from_raw(k));
     let mut list: [*mut Json; 3] = [props, get(cfg(p), family), cfg(p)];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
             {
-                name = text(
-                    get(
-                        *(&raw mut list as *mut *mut Json).offset(i as isize),
-                        c"mat".as_ptr().cast_mut(),
-                    ),
-                    key,
-                );
+                name = text(get(list[i as usize], c"mat".as_ptr().cast_mut()), key);
                 if (*name) != 0 {
                     return name;
                 }
@@ -179,7 +161,7 @@ pub unsafe extern "C" fn cabinet_size(p: *mut Json, o: *mut Json) {
     if k.is_null() {
         return;
     }
-    let family: *mut i8 = family_of(k);
+    let family: *mut i8 = family_of(PlanRef::from_raw(k));
     let defaults: *mut Json = preset(family);
     setnum(
         o,
@@ -328,7 +310,7 @@ pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
         props: get(o, c"props".as_ptr().cast_mut()),
         family: text(k, c"family".as_ptr().cast_mut()),
         type_: text(k, c"type".as_ptr().cast_mut()),
-        defaults: family_of(k),
+        defaults: family_of(PlanRef::from_raw(k)),
         center: xy(o),
         u: if (flag(o, c"mirrored".as_ptr().cast_mut()) as i32) != 0 {
             mul(u, -1i32 as f64)
@@ -360,7 +342,7 @@ pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
             c"type".as_ptr().cast_mut(),
             c"filler".as_ptr().cast_mut(),
         ),
-        ..zeroed()
+        ..Default::default()
     };
     if k.is_null() {
         return c;
@@ -423,7 +405,7 @@ pub unsafe extern "C" fn cabinet(p: *mut Json, o: *mut Json) -> Cabinet {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn cabinet_xy(c: Cabinet, x: f64, y: f64) -> V {
+pub extern "C" fn cabinet_xy(c: Cabinet, x: f64, y: f64) -> V {
     return add(c.center, add(mul(c.u, x), mul(c.d, y)));
 }
 
@@ -451,7 +433,7 @@ pub unsafe extern "C" fn cabinet_basins(c: Cabinet, out: *mut Basin) -> i32 {
             w: fmin(30.0f64, w - 8.0f64),
             d: fmin(21.0f64, c.depth - c.seat - 2.0f64),
             cooktop: true,
-            ..zeroed()
+            ..Default::default()
         };
         return ((*out.offset(0isize)).w > 1.0f64 && (*out.offset(0isize)).d > 1.0f64) as i32;
     }
@@ -538,7 +520,7 @@ pub unsafe extern "C" fn cabinet_basins(c: Cabinet, out: *mut Basin) -> i32 {
                         oval: !integrated,
                         show_faucet: faucet,
                         vessel: vessel,
-                        ..zeroed()
+                        ..Default::default()
                     };
                 }
                 i += 1;
@@ -623,7 +605,7 @@ pub unsafe extern "C" fn cabinet_basins(c: Cabinet, out: *mut Basin) -> i32 {
                     depth: (if (apron as i32) != 0 { 10 } else { 9 }) as f64,
                     show_faucet: (faucet as i32) != 0 && i == 0,
                     apron: apron,
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
             i += 1;
@@ -688,7 +670,7 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
     let d: f64 = c.depth * 0.5f64;
     let mut f: Footprint = Footprint {
         pt: {
-            let mut values = [zeroed::<V>(); 16];
+            let mut values = [V::default(); 16];
             values[0] = V { x: -w, y: -d };
             values[1] = V { x: w, y: -d };
             values[2] = V { x: w, y: d };
@@ -717,7 +699,7 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
         let l: f64 = fmin(24.0f64, fmin(c.width, c.depth) - 6.0f64);
         f = Footprint {
             pt: {
-                let mut values = [zeroed::<V>(); 16];
+                let mut values = [V::default(); 16];
                 values[0] = V { x: -w, y: -d };
                 values[1] = V { x: w, y: -d };
                 values[2] = V { x: w, y: l - d };
@@ -742,7 +724,7 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
         let l: f64 = fmin(12.0f64, fmin(w, d));
         f = Footprint {
             pt: {
-                let mut values = [zeroed::<V>(); 16];
+                let mut values = [V::default(); 16];
                 values[0] = V { x: -w, y: -d };
                 values[1] = V { x: w, y: -d };
                 values[2] = V { x: w, y: l - d };
@@ -763,12 +745,12 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
         };
     } else if strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0 {
         let cut: f64 = clamp(c.depth - 3.0f64, 0.1f64, fmin(c.width, c.depth));
-        (*(&raw mut f.pt as *mut V).offset(2isize)) = v(w, d - cut);
-        (*(&raw mut f.pt as *mut V).offset(3isize)) = v(w - cut, d);
+        f.pt[2] = v(w, d - cut);
+        f.pt[3] = v(w - cut, d);
         if c.width > cut + 0.01f64 {
-            (*(&raw mut f.pt as *mut V).offset(4isize)) = v(-w, d);
-            (*(&raw mut f.edge as *mut i32).offset(3isize)) = CAB_FRONT;
-            (*(&raw mut f.edge as *mut i32).offset(4isize)) = CAB_SIDE;
+            f.pt[4] = v(-w, d);
+            f.edge[3] = CAB_FRONT;
+            f.edge[4] = CAB_SIDE;
             f.n += 1;
         }
     } else if strcmp(c.type_, c"shelf-end".as_ptr().cast_mut()) == 0 {
@@ -777,26 +759,23 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
             let mut i: i32 = 0;
             while i <= 10 {
                 {
-                    (*(&raw mut f.pt as *mut V).offset((i + 1) as isize)) = v(
+                    f.pt[(i + 1) as usize] = v(
                         (-w) + c.width * cos(((i as f64) * 3.141592653589793f64) / 20.0f64),
                         (-d) + c.depth * sin(((i as f64) * 3.141592653589793f64) / 20.0f64),
                     );
-                    (*(&raw mut f.edge as *mut i32).offset((i + 1) as isize)) =
-                        if i == 10 { CAB_SIDE } else { CAB_FRONT };
+                    f.edge[(i + 1) as usize] = if i == 10 { CAB_SIDE } else { CAB_FRONT };
                 }
                 i += 1;
             }
         }
     } else if counter {
-        let mut bowls: [Basin; 2] = [zeroed::<Basin>(); 2];
-        if cabinet_basins(c, &raw mut bowls as *mut Basin) != 0
-            && ((*(&raw mut bowls as *mut Basin).offset(0isize)).apron as i32) != 0
-        {
-            let r: f64 = (*(&raw mut bowls as *mut Basin).offset(0isize)).w * 0.5f64;
-            let y: f64 = d - (*(&raw mut bowls as *mut Basin).offset(0isize)).d;
+        let mut bowls: [Basin; 2] = [Basin::default(); 2];
+        if cabinet_basins(c, &raw mut bowls as *mut Basin) != 0 && (bowls[0].apron as i32) != 0 {
+            let r: f64 = bowls[0].w * 0.5f64;
+            let y: f64 = d - bowls[0].d;
             f = Footprint {
                 pt: {
-                    let mut values = [zeroed::<V>(); 16];
+                    let mut values = [V::default(); 16];
                     values[0] = V { x: -w, y: -d };
                     values[1] = V { x: w, y: -d };
                     values[2] = V { x: w, y: d };
@@ -826,11 +805,7 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
     {
         let mut i: i32 = 0;
         while i < f.n {
-            (*(&raw mut f.pt as *mut V).offset(i as isize)) = cabinet_xy(
-                c,
-                (*(&raw mut f.pt as *mut V).offset(i as isize)).x,
-                (*(&raw mut f.pt as *mut V).offset(i as isize)).y,
-            );
+            f.pt[i as usize] = cabinet_xy(c, f.pt[i as usize].x, f.pt[i as usize].y);
             i += 1;
         }
     }
@@ -840,11 +815,8 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
             let mut i: i32 = 0;
             while i < f.n {
                 {
-                    (*(&raw mut f.pt as *mut V).offset(i as isize)) =
-                        *(&raw mut copy0.pt as *mut V).offset((f.n - 1 - i) as isize);
-                    (*(&raw mut f.edge as *mut i32).offset(i as isize)) = *(&raw mut copy0.edge
-                        as *mut i32)
-                        .offset(((2 * f.n - 2 - i) % f.n) as isize);
+                    f.pt[i as usize] = copy0.pt[(f.n - 1 - i) as usize];
+                    f.edge[i as usize] = copy0.edge[((2 * f.n - 2 - i) % f.n) as usize];
                 }
                 i += 1;
             }
@@ -854,7 +826,7 @@ pub unsafe extern "C" fn cabinet_outline(c: Cabinet, counter: bool) -> Footprint
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Contact {
     pub left: f64,
     pub right: f64,
@@ -870,7 +842,7 @@ unsafe fn extent(c: Cabinet, pts: *mut V, n: i32) -> Contact {
         right: -(1e+300f64 as f32) as f64,
         back: f64::INFINITY,
         front: -(1e+300f64 as f32) as f64,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
@@ -890,7 +862,7 @@ unsafe fn extent(c: Cabinet, pts: *mut V, n: i32) -> Contact {
     return b;
 }
 
-unsafe fn tier_matches(a: Cabinet, b: Cabinet) -> bool {
+fn tier_matches(a: Cabinet, b: Cabinet) -> bool {
     return fmin(a.z + a.height + a.thick, b.z + b.height + b.thick) - fmax(a.z, b.z) > 1.0f64;
 }
 
@@ -1011,9 +983,8 @@ unsafe fn contacts(p: *mut Json, c: Cabinet, result: *mut *mut Contact) -> i32 {
                 (*items.offset(n as isize)) = extent(c, &raw mut fp.pt as *mut V, fp.n);
                 (*items.offset(n as isize)).owner = o;
                 (*items.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize))
                 .align = !b.kind.is_null() && fabs(cross(c.u, b.u)) < 0.01f64;
@@ -1042,14 +1013,13 @@ unsafe fn contacts(p: *mut Json, c: Cabinet, result: *mut *mut Contact) -> i32 {
                         continue 'cycle2;
                     }
                 }
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 outline(walls, w, &raw mut q as *mut V);
                 (*items.offset(n as isize)) = extent(c, &raw mut q as *mut V, 4);
                 (*items.offset(n as isize)).owner = w;
                 (*items.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize))
                 .wall = true;
@@ -1061,7 +1031,7 @@ unsafe fn contacts(p: *mut Json, c: Cabinet, result: *mut *mut Contact) -> i32 {
     return n;
 }
 
-unsafe fn band(c: Cabinet, b: Contact) -> bool {
+fn band(c: Cabinet, b: Contact) -> bool {
     return fmin(c.depth * 0.5f64, b.front) - fmax((-c.depth) * 0.5f64, b.back) > 1.0f64;
 }
 
@@ -1169,7 +1139,7 @@ unsafe fn overlaps(c: Cabinet, b: *mut Contact, n: i32, dx: f64) -> bool {
     return false;
 }
 
-unsafe fn rounded_point(pos: V) -> V {
+fn rounded_point(pos: V) -> V {
     return v(
         round(pos.x * 1000.0f64) / 1000.0f64,
         round(pos.y * 1000.0f64) / 1000.0f64,
@@ -1249,7 +1219,7 @@ pub unsafe extern "C" fn cabinet_fit(
                     let mut k: i32 = 0;
                     'cycle4: while k < 2 {
                         {
-                            let x: f64 = *(&raw mut shift as *mut f64).offset(k as isize);
+                            let x: f64 = shift[k as usize];
                             if fabs(x) > limit
                                 || ((along_side as i32) != 0 && fabs(x) >= fabs(dx))
                                 || (overlaps(c, blocks, n, x) as i32) != 0
@@ -1379,17 +1349,15 @@ pub unsafe extern "C" fn cabinet_fit(
                     let mut k: i32 = 0;
                     'cycle7: while (k < (if (b.wall as i32) != 0 { 1 } else { 2 })) {
                         {
-                            if fabs(*(&raw mut options as *mut f64).offset(k as isize)) > tolerance
-                                || ((aligned as i32) != 0
-                                    && fabs(*(&raw mut options as *mut f64).offset(k as isize))
-                                        >= fabs(dy))
+                            if fabs(options[k as usize]) > tolerance
+                                || ((aligned as i32) != 0 && fabs(options[k as usize]) >= fabs(dy))
                             {
                                 {
                                     k += 1;
                                     continue 'cycle7;
                                 }
                             }
-                            dy = *(&raw mut options as *mut f64).offset(k as isize);
+                            dy = options[k as usize];
                             aligned = true;
                         }
                         k += 1;
@@ -1408,7 +1376,7 @@ pub unsafe extern "C" fn cabinet_fit(
 
 #[no_mangle]
 pub unsafe extern "C" fn blind_widths(p: *mut Json, c: Cabinet) -> V {
-    let mut widths: V = zeroed::<V>();
+    let mut widths: V = V::default();
     if !option(cfg(p), c"autoBlind".as_ptr().cast_mut(), true)
         || c.kind.is_null()
         || (c.island as i32) != 0
@@ -1683,7 +1651,7 @@ pub unsafe extern "C" fn cabinet_preview(item: *mut Json, cursor: V, ok: *mut bo
                 );
                 if fits {
                     let c: Cabinet = cabinet(plan(), corner);
-                    let mut pts: [V; 4] = [zeroed::<V>(); 4];
+                    let mut pts: [V; 4] = [V::default(); 4];
                     outline(walls, other, &raw mut pts as *mut V);
                     let edge: Contact = extent(c, &raw mut pts as *mut V, 4);
                     if fabs(edge.left - c.width * 0.5f64) < 0.5f64
@@ -1760,15 +1728,9 @@ unsafe fn migrate_cabinet_settings(p: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let family: *mut Json = get(
-                    options,
-                    *(&raw mut families as *mut *mut i8).offset(i as isize),
-                );
+                let family: *mut Json = get(options, families[i as usize]);
                 if !family.is_null() && (*family).kind != OBJECT {
-                    unset(
-                        options,
-                        *(&raw mut families as *mut *mut i8).offset(i as isize),
-                    );
+                    unset(options, families[i as usize]);
                 }
             }
             i += 1;
@@ -1780,8 +1742,7 @@ unsafe fn migrate_cabinet_settings(p: *mut Json) {
             < ((size_of::<[CabinetsRecord615; 8]>() / size_of::<CabinetsRecord615>()) as i32))
         {
             {
-                let key: *mut i8 =
-                    (*(&raw mut legacy as *mut CabinetsRecord615).offset(j as isize)).key;
+                let key: *mut i8 = legacy[j as usize].key;
                 let value: *mut Json = get(options, key);
                 if value.is_null() {
                     {
@@ -1794,21 +1755,13 @@ unsafe fn migrate_cabinet_settings(p: *mut Json) {
                     'cycle3: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32))
                     {
                         {
-                            if (((*(&raw mut legacy as *mut CabinetsRecord615).offset(j as isize))
-                                .families
-                                & (1u32 << i))
-                                == 0)
-                            {
+                            if ((legacy[j as usize].families & (1u32 << i)) == 0) {
                                 {
                                     i += 1;
                                     continue 'cycle3;
                                 }
                             }
-                            let family: *mut Json = ensure(
-                                options,
-                                *(&raw mut families as *mut *mut i8).offset(i as isize),
-                                OBJECT,
-                            );
+                            let family: *mut Json = ensure(options, families[i as usize], OBJECT);
                             if strcmp(key, c"mat".as_ptr().cast_mut()) == 0
                                 && (*value).kind == OBJECT
                             {
@@ -1865,7 +1818,7 @@ pub unsafe extern "C" fn normalize_cabinets(p: *mut Json) {
         let mut k: i32 = 0;
         while k < 2 {
             {
-                let a: *mut Json = get(p, *(&raw mut groups as *mut *mut i8).offset(k as isize));
+                let a: *mut Json = get(p, groups[k as usize]);
                 {
                     let mut i: i32 = count(a) - 1;
                     while i >= 0 {
@@ -1941,29 +1894,23 @@ unsafe fn add_row(rows: *mut Json, type_: *mut i8, h: f64, n: i32) {
 }
 
 unsafe fn editable_front(c: Cabinet) -> bool {
-    static mut kinds: [*mut i8; 11] = unsafe {
-        [
-            c"base".as_ptr().cast_mut(),
-            c"drawer".as_ptr().cast_mut(),
-            c"sink".as_ptr().cast_mut(),
-            c"wall".as_ptr().cast_mut(),
-            c"wall-glass".as_ptr().cast_mut(),
-            c"pantry".as_ptr().cast_mut(),
-            c"linen".as_ptr().cast_mut(),
-            c"vanity".as_ptr().cast_mut(),
-            c"vanity-double".as_ptr().cast_mut(),
-            c"island".as_ptr().cast_mut(),
-            c"oven".as_ptr().cast_mut(),
-        ]
-    };
+    const KINDS: [*mut i8; 11] = [
+        c"base".as_ptr().cast_mut(),
+        c"drawer".as_ptr().cast_mut(),
+        c"sink".as_ptr().cast_mut(),
+        c"wall".as_ptr().cast_mut(),
+        c"wall-glass".as_ptr().cast_mut(),
+        c"pantry".as_ptr().cast_mut(),
+        c"linen".as_ptr().cast_mut(),
+        c"vanity".as_ptr().cast_mut(),
+        c"vanity-double".as_ptr().cast_mut(),
+        c"island".as_ptr().cast_mut(),
+        c"oven".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 11]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(
-                c.type_,
-                *(&raw mut kinds as *mut *mut i8).offset(i as isize),
-            ) == 0
-            {
+            if strcmp(c.type_, KINDS[i as usize]) == 0 {
                 return true;
             }
             i += 1;
@@ -2151,9 +2098,8 @@ unsafe fn face_item(
         };
     }
     (*(*f).items.offset({
-        let place = &raw mut (*f).n;
-        let old = *place;
-        *place += 1;
+        let old = (*f).n;
+        (*f).n += 1;
         old
     } as isize)) = CabinetFace {
         kind: kind,
@@ -2165,7 +2111,7 @@ unsafe fn face_item(
         row: row,
         left: left,
         low_pull: ((*f).c.wall as i32) != 0 || bottom > 40.0f64,
-        ..zeroed()
+        ..Default::default()
     };
 }
 
@@ -2220,9 +2166,9 @@ unsafe fn row_heights(rows: *mut Json, span: f64, h: *mut f64) -> i32 {
 
 // A 600 inch island can have 17 sections, each with two top drawers.
 
-unsafe fn face_cells(c: Cabinet, r: *mut Json) -> i32 {
+fn face_cells(c: Cabinet, r: PlanRef<'_>) -> i32 {
     return clamp(
-        round(number(r, c"n".as_ptr().cast_mut(), 1.0f64)),
+        round(r.number(c"n", 1.0f64)),
         1.0f64,
         (if (c.island as i32) != 0 { 36 } else { 6 }) as f64,
     ) as i32;
@@ -2238,8 +2184,8 @@ unsafe fn face_rows(f: *mut Fronts, rows: *mut Json, a: V, b: V, bottom: f64, mu
                 let row: *mut Json = at(rows, i);
                 let key: *mut i8 = text(row, c"type".as_ptr().cast_mut());
                 let style: *mut i8 = text(row, c"style".as_ptr().cast_mut());
-                let cells: i32 = face_cells((*f).c, row);
-                let low: f64 = top - (*(&raw mut h as *mut f64).offset(i as isize));
+                let cells: i32 = face_cells((*f).c, PlanRef::from_raw(row));
+                let low: f64 = top - h[i as usize];
                 let step: V = mul(sub(b, a), 1.0f64 / (cells as f64));
                 {
                     let mut j: i32 = 0;
@@ -2432,14 +2378,14 @@ pub unsafe extern "C" fn cabinet_faces(
                     } else {
                         e
                     };
-                    if (*(&raw mut fp.edge as *mut i32).offset(i as isize)) != CAB_FRONT {
+                    if fp.edge[i as usize] != CAB_FRONT {
                         {
                             e += 1;
                             continue 'cycle1;
                         }
                     }
-                    let mut x: V = *(&raw mut fp.pt as *mut V).offset(((i + 1) % fp.n) as isize);
-                    let mut y: V = *(&raw mut fp.pt as *mut V).offset(i as isize);
+                    let mut x: V = fp.pt[((i + 1) % fp.n) as usize];
+                    let mut y: V = fp.pt[i as usize];
                     let row: i32 = if f.n != 0 { (-1i32) } else { 0 };
                     if strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0 {
                         let leg: f64 = fmin(24.0f64, fmin(c.width, c.depth) - 6.0f64);
@@ -2652,11 +2598,9 @@ pub unsafe extern "C" fn cabinet_faces(
             );
             b = x;
         }
-        let mut basins: [Basin; 2] = [zeroed::<Basin>(); 2];
-        if cabinet_basins(c, &raw mut basins as *mut Basin) != 0
-            && ((*(&raw mut basins as *mut Basin).offset(0isize)).apron as i32) != 0
-        {
-            let half: f64 = (*(&raw mut basins as *mut Basin).offset(0isize)).w * 0.5f64;
+        let mut basins: [Basin; 2] = [Basin::default(); 2];
+        if cabinet_basins(c, &raw mut basins as *mut Basin) != 0 && (basins[0].apron as i32) != 0 {
+            let half: f64 = basins[0].w * 0.5f64;
             let x: V = cabinet_xy(c, -half, d);
             let y: V = cabinet_xy(c, half, d);
             face_item(
@@ -2734,8 +2678,7 @@ pub unsafe extern "C" fn cabinet_faces(
             let mut i: i32 = 0;
             'cycle2: while i < 3 {
                 {
-                    let kind: *mut i8 =
-                        text(sides, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                    let kind: *mut i8 = text(sides, keys[i as usize]);
                     if strcmp(kind, c"match-front".as_ptr().cast_mut()) == 0 {
                         {
                             let mut j: i32 = 0;
@@ -2743,24 +2686,20 @@ pub unsafe extern "C" fn cabinet_faces(
                                 {
                                     let mut item: CabinetFace = *out.offset(j as isize);
                                     let step: V = mul(
-                                        sub(
-                                            *(&raw mut ends as *mut V).offset(i as isize),
-                                            *(&raw mut starts as *mut V).offset(i as isize),
-                                        ),
+                                        sub(ends[i as usize], starts[i as usize]),
                                         1.0f64 / c.width,
                                     );
                                     item.a = add(
-                                        *(&raw mut starts as *mut V).offset(i as isize),
+                                        starts[i as usize],
                                         mul(step, dot(sub(item.a, left), c.u)),
                                     );
                                     item.b = add(
-                                        *(&raw mut starts as *mut V).offset(i as isize),
+                                        starts[i as usize],
                                         mul(step, dot(sub(item.b, left), c.u)),
                                     );
                                     (*out.offset({
-                                        let place = &raw mut f.n;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = f.n;
+                                        f.n += 1;
                                         old
                                     } as isize)) = item;
                                 }
@@ -2789,8 +2728,8 @@ pub unsafe extern "C" fn cabinet_faces(
                         face_item(
                             &raw mut f,
                             c"panel".as_ptr().cast_mut(),
-                            *(&raw mut starts as *mut V).offset(i as isize),
-                            *(&raw mut ends as *mut V).offset(i as isize),
+                            starts[i as usize],
+                            ends[i as usize],
                             c.toe,
                             c.height,
                             -1i32,
@@ -2831,7 +2770,7 @@ pub unsafe extern "C" fn all_cabinet_faces(
         {
             let mut i: i32 = 0;
             while i < rows {
-                cap += 2 * face_cells(c, at(face, i));
+                cap += 2 * face_cells(c, PlanRef::from_raw(at(face, i)));
                 i += 1;
             }
         }
@@ -3444,8 +3383,7 @@ pub unsafe extern "C" fn set_cabinet_defaults(p: *mut Json, o: *mut Json) -> boo
         let mut i: i32 = 0;
         while (i < ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)) {
             {
-                let key: *mut i8 =
-                    (*(&raw mut common_fields as *mut Setting).offset(i as isize)).path;
+                let key: *mut i8 = common_fields[i as usize].path;
                 if strncmp(key, c"mat.".as_ptr().cast_mut(), 4usize) == 0 {
                     let name: *mut i8 = cabinet_material(p, o, key.offset(4isize));
                     if (*name) != 0 {
@@ -3474,7 +3412,7 @@ unsafe fn general_defaults() {
             initial: 9.0f64,
             min: 0.25f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Placement"),
@@ -3484,7 +3422,7 @@ unsafe fn general_defaults() {
             initial: 24.0f64,
             min: 0.25f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Placement"),
@@ -3492,7 +3430,7 @@ unsafe fn general_defaults() {
             label: wide_ptr!("Fill narrow gaps"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Placement"),
@@ -3500,14 +3438,14 @@ unsafe fn general_defaults() {
             label: wide_ptr!("Automatic blind corners"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Placement"),
             path: c"useResizeIncrement".as_ptr().cast_mut(),
             label: wide_ptr!("Resize in steps"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Placement"),
@@ -3517,14 +3455,14 @@ unsafe fn general_defaults() {
             initial: 3.0f64,
             min: 0.0625f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor plan"),
             path: c"showClosedFronts".as_ptr().cast_mut(),
             label: wide_ptr!("Show closed fronts"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let values: *mut Json = if !cfg(plan()).is_null() {
@@ -3538,7 +3476,7 @@ unsafe fn general_defaults() {
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
         defaults: get(specs(), c"general".as_ptr().cast_mut()),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         put(settings(plan()), c"cabinets".as_ptr().cast_mut(), values);
@@ -3561,7 +3499,7 @@ unsafe fn prepare_options(
         let mut i: i32 = 0;
         while (i < ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)) {
             {
-                let mut f: Setting = *(&raw mut common_fields as *mut Setting).offset(i as isize);
+                let mut f: Setting = common_fields[i as usize];
                 let key: *mut i8 = f.path;
                 let mat: bool = strncmp(key, c"mat.".as_ptr().cast_mut(), 4usize) == 0;
                 let val: *mut Json = if (mat as i32) != 0 && !o.is_null() {
@@ -3636,7 +3574,7 @@ pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
     let draft: *mut Json = node(OBJECT);
     merge_fields(initial, get(cfg(p), family));
     let mut f: [Setting; 35] = {
-        let mut values = [zeroed::<Setting>(); 35];
+        let mut values = [Setting::default(); 35];
         values[0] = Setting {
             page: wide_ptr!("Size"),
             path: c"width".as_ptr().cast_mut(),
@@ -3645,7 +3583,7 @@ pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
             initial: 24.0f64,
             min: 0.25f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[1] = Setting {
             page: wide_ptr!("Size"),
@@ -3655,7 +3593,7 @@ pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
             initial: 24.0f64,
             min: 1.0f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[2] = Setting {
             page: wide_ptr!("Size"),
@@ -3665,7 +3603,7 @@ pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
             initial: 34.5f64,
             min: 1.0f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[3] = Setting {
             page: wide_ptr!("Size"),
@@ -3675,7 +3613,7 @@ pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
             initial: 54.0f64,
             min: 0.0f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
@@ -3704,7 +3642,7 @@ pub unsafe extern "C" fn cabinet_defaults_for(n: i32) {
         fields: &raw mut f as *mut Setting,
         count: (start + ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)),
         defaults: initial,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         merge_fields(
@@ -3790,48 +3728,17 @@ unsafe fn same_value(a: *mut Json, b: *mut Json) -> bool {
     return (*a).kind == J_BOOL && (*a).number == (*b).number;
 }
 
-unsafe fn may_fill(k: *mut Json) -> bool {
-    return ((is(
-        k,
-        c"family".as_ptr().cast_mut(),
-        c"wall".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"base".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            k,
-            c"family".as_ptr().cast_mut(),
-            c"tall".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        && !is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"corner".as_ptr().cast_mut(),
-        )
-        && !is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"wall-corner".as_ptr().cast_mut(),
-        )
-        && !is(k, c"type".as_ptr().cast_mut(), c"end".as_ptr().cast_mut())
-        && !is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"shelf-end".as_ptr().cast_mut(),
-        )
-        && !is(k, c"type".as_ptr().cast_mut(), c"oven".as_ptr().cast_mut())
-        && !is(
-            k,
-            c"type".as_ptr().cast_mut(),
-            c"fridge".as_ptr().cast_mut(),
-        )
-        && !is(k, c"type".as_ptr().cast_mut(), c"linen".as_ptr().cast_mut());
+fn may_fill(k: PlanRef<'_>) -> bool {
+    return ((k.is(c"family", c"wall") as i32) != 0
+        || (k.is(c"family", c"base") as i32) != 0
+        || (k.is(c"family", c"tall") as i32) != 0)
+        && !k.is(c"type", c"corner")
+        && !k.is(c"type", c"wall-corner")
+        && !k.is(c"type", c"end")
+        && !k.is(c"type", c"shelf-end")
+        && !k.is(c"type", c"oven")
+        && !k.is(c"type", c"fridge")
+        && !k.is(c"type", c"linen");
 }
 
 unsafe fn type_choices(c: Cabinet) -> *mut Json {
@@ -4124,17 +4031,9 @@ unsafe fn copy_cabinet_style(p: *mut Json, src: *mut Json) {
                                     continue 'cycle2;
                                 }
                             }
-                            let value: *mut Json = property(
-                                style,
-                                *(&raw mut keys as *mut *mut i8).offset(j as isize),
-                            );
+                            let value: *mut Json = property(style, keys[j as usize]);
                             let paint: *mut i8 = if j >= 3 {
-                                surface_override(
-                                    p,
-                                    src,
-                                    (*(&raw mut keys as *mut *mut i8).offset(j as isize))
-                                        .offset(4isize),
-                                )
+                                surface_override(p, src, keys[j as usize].offset(4isize))
                             } else {
                                 c"".as_ptr().cast_mut()
                             };
@@ -4147,12 +4046,7 @@ unsafe fn copy_cabinet_style(p: *mut Json, src: *mut Json) {
                                     string_value(c"$default".as_ptr().cast_mut())
                                 })
                             };
-                            set_common_value(
-                                p,
-                                o,
-                                *(&raw mut keys as *mut *mut i8).offset(j as isize),
-                                setting,
-                            );
+                            set_common_value(p, o, keys[j as usize], setting);
                             drop(setting);
                         }
                         j += 1;
@@ -4218,12 +4112,7 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if !property(
-                props,
-                *(&raw mut run_keys as *mut *mut i8).offset(i as isize),
-            )
-            .is_null()
-            {
+            if !property(props, run_keys[i as usize]).is_null() {
                 shared = true;
             }
             i += 1;
@@ -4243,9 +4132,9 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
         unset(draft, c"catalogId".as_ptr().cast_mut());
     }
     if !get(draft, c"_filler".as_ptr().cast_mut()).is_null()
-        && (may_fill(cabinet_type(o)) as i32) != 0
+        && (may_fill(PlanRef::from_raw(cabinet_type(o))) as i32) != 0
     {
-        let family: *mut i8 = family_of(cabinet_type(o));
+        let family: *mut i8 = family_of(PlanRef::from_raw(cabinet_type(o)));
         {
             let mut i: i32 = 0;
             'cycle2: while i < count(types) {
@@ -4279,22 +4168,15 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
             {
-                if !get(draft, *(&raw mut fields as *mut *mut i8).offset(i as isize)).is_null()
-                    && get(draft, *(&raw mut sizes as *mut *mut i8).offset(i as isize)).is_null()
+                if !get(draft, fields[i as usize]).is_null()
+                    && get(draft, sizes[i as usize]).is_null()
                 {
-                    let value: f64 = strtod(
-                        text(draft, *(&raw mut fields as *mut *mut i8).offset(i as isize)),
-                        null_mut::<*mut i8>(),
-                    );
+                    let value: f64 = strtod(text(draft, fields[i as usize]), null_mut::<*mut i8>());
                     if value >= 0.25f64 && value <= 600.0f64 {
-                        setnum(
-                            draft,
-                            *(&raw mut sizes as *mut *mut i8).offset(i as isize),
-                            value,
-                        );
+                        setnum(draft, sizes[i as usize], value);
                     }
                 }
-                unset(draft, *(&raw mut fields as *mut *mut i8).offset(i as isize));
+                unset(draft, fields[i as usize]);
             }
             i += 1;
         }
@@ -4359,12 +4241,8 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                if is(
-                    panels,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                    c"default".as_ptr().cast_mut(),
-                ) {
-                    unset(panels, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                if is(panels, keys[i as usize], c"default".as_ptr().cast_mut()) {
+                    unset(panels, keys[i as usize]);
                 }
                 i += 1;
             }
@@ -4377,8 +4255,7 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)) {
             {
-                let key: *mut i8 =
-                    (*(&raw mut common_fields as *mut Setting).offset(i as isize)).path;
+                let key: *mut i8 = common_fields[i as usize].path;
                 set_common_value(p, o, key, property(props, key));
             }
             i += 1;
@@ -4402,11 +4279,8 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
                         set_common_value(
                             p,
                             other,
-                            *(&raw mut run_keys as *mut *mut i8).offset(i as isize),
-                            property(
-                                props,
-                                *(&raw mut run_keys as *mut *mut i8).offset(i as isize),
-                            ),
+                            run_keys[i as usize],
+                            property(props, run_keys[i as usize]),
                         );
                         i += 1;
                     }
@@ -4436,12 +4310,8 @@ unsafe fn apply_cabinet_options(p: *mut Json, old: Cabinet, draft: *mut Json) {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-                if get(side, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
-                    setnum(
-                        side,
-                        *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                        cabinet(p, o).overhang,
-                    );
+                if get(side, keys[i as usize]).is_null() {
+                    setnum(side, keys[i as usize], cabinet(p, o).overhang);
                 }
                 i += 1;
             }
@@ -4466,8 +4336,8 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         c"Use family default".as_ptr().cast_mut(),
         c"$default".as_ptr().cast_mut(),
     );
-    let mut own: [Setting; 22] = [Setting { page: wide_ptr!("General"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label (blank for automatic)"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial:  c .width, min: 0.25f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"depth".as_ptr().cast_mut(), label: wide_ptr!("Depth"), type_: POSITIVE, initial:  c .depth, min: 0.25f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial:  c .height, min: 0.25f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Bottom above floor"), type_: DISTANCE, initial:  c .z, min:   -600i32  as f64 , max: 6000.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"rotation".as_ptr().cast_mut(), label: wide_ptr!("Rotation in degrees"), type_: DEGREES, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"mirrored".as_ptr().cast_mut(), label: wide_ptr!("Mirror cabinet"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("Center X"), type_: DISTANCE, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Center Y"), type_: DISTANCE, ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.doors".as_ptr().cast_mut(), label: wide_ptr!("Doors (0 for automatic)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 2.0f64, ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.hinge".as_ptr().cast_mut(), label: wide_ptr!("Hinge side"), type_: CHOICE, initial: 1.0f64, min: 0.0f64, max: 0.0f64, options: c"left=Left|right=Right".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.drawers".as_ptr().cast_mut(), label: wide_ptr!("Drawers"), type_: INTEGER, initial:  drawers(c) as f64 , min: 0.0f64, max: 4.0f64, ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.openDoors".as_ptr().cast_mut(), label: wide_ptr!("Open doors"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.openDrawers".as_ptr().cast_mut(), label: wide_ptr!("Open drawers"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.swingAngle".as_ptr().cast_mut(), label: wide_ptr!("Door swing in degrees"), type_: REAL_VALUE, initial: 90.0f64, min: 0.0f64, max: 180.0f64, ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.left".as_ptr().cast_mut(), label: wide_ptr!("Left side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.right".as_ptr().cast_mut(), label: wide_ptr!("Right side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.back".as_ptr().cast_mut(), label: wide_ptr!("Back"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Face Items"), path: c"_editFace".as_ptr().cast_mut(), label: wide_ptr!("Doors, drawers and sides"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Edit face items...".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Options"), path: c"props.flatSides".as_ptr().cast_mut(), label: wide_ptr!("Flat sides"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Options"), path: c"props.noAutoFillers".as_ptr().cast_mut(), label: wide_ptr!("Disable automatic fillers"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Options"), path: c"props.suppressRoomMoldings".as_ptr().cast_mut(), label: wide_ptr!("Stop room molding"), type_: CHECK_BOX, initial:  (! c .wall as i32) as f64 , ..zeroed() }];
-    let mut f: [Setting; 77] = [zeroed::<Setting>(); 77];
+    let mut own: [Setting; 22] = [Setting { page: wide_ptr!("General"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label (blank for automatic)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial:  c .width, min: 0.25f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"depth".as_ptr().cast_mut(), label: wide_ptr!("Depth"), type_: POSITIVE, initial:  c .depth, min: 0.25f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial:  c .height, min: 0.25f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Bottom above floor"), type_: DISTANCE, initial:  c .z, min:   -600i32  as f64 , max: 6000.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"rotation".as_ptr().cast_mut(), label: wide_ptr!("Rotation in degrees"), type_: DEGREES, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"mirrored".as_ptr().cast_mut(), label: wide_ptr!("Mirror cabinet"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"x".as_ptr().cast_mut(), label: wide_ptr!("Center X"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"y".as_ptr().cast_mut(), label: wide_ptr!("Center Y"), type_: DISTANCE, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.doors".as_ptr().cast_mut(), label: wide_ptr!("Doors (0 for automatic)"), type_: INTEGER, initial: 0.0f64, min: 0.0f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.hinge".as_ptr().cast_mut(), label: wide_ptr!("Hinge side"), type_: CHOICE, initial: 1.0f64, min: 0.0f64, max: 0.0f64, options: c"left=Left|right=Right".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.drawers".as_ptr().cast_mut(), label: wide_ptr!("Drawers"), type_: INTEGER, initial:  drawers(c) as f64 , min: 0.0f64, max: 4.0f64, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.openDoors".as_ptr().cast_mut(), label: wide_ptr!("Open doors"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.openDrawers".as_ptr().cast_mut(), label: wide_ptr!("Open drawers"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.swingAngle".as_ptr().cast_mut(), label: wide_ptr!("Door swing in degrees"), type_: REAL_VALUE, initial: 90.0f64, min: 0.0f64, max: 180.0f64, ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.left".as_ptr().cast_mut(), label: wide_ptr!("Left side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.right".as_ptr().cast_mut(), label: wide_ptr!("Right side"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Front"), path: c"props.sides.back".as_ptr().cast_mut(), label: wide_ptr!("Back"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Face Items"), path: c"_editFace".as_ptr().cast_mut(), label: wide_ptr!("Doors, drawers and sides"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Edit face items...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Options"), path: c"props.flatSides".as_ptr().cast_mut(), label: wide_ptr!("Flat sides"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Options"), path: c"props.noAutoFillers".as_ptr().cast_mut(), label: wide_ptr!("Disable automatic fillers"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Options"), path: c"props.suppressRoomMoldings".as_ptr().cast_mut(), label: wide_ptr!("Stop room molding"), type_: CHECK_BOX, initial:  (! c .wall as i32) as f64 , ..Default::default() }];
+    let mut f: [Setting; 77] = [Setting::default(); 77];
     let mut n: i32 = ((size_of::<[Setting; 22]>() / size_of::<Setting>()) as i32);
     memcpy(
         (&raw mut f as *mut Setting) as *mut c_void,
@@ -4500,12 +4370,11 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
     cabinet_label(p, auto_label, &raw mut label as *mut i8);
     drop(auto_label);
     if count(types) > 1 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Cabinet"),
             path: c"catalogId".as_ptr().cast_mut(),
             label: wide_ptr!("Cabinet type"),
@@ -4517,27 +4386,25 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             items: types,
         };
     }
-    if may_fill(c.kind) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+    if may_fill(PlanRef::from_raw(c.kind)) {
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Cabinet"),
             path: c"_filler".as_ptr().cast_mut(),
             label: wide_ptr!("Filler"),
             type_: CHECK_BOX,
             initial: c.filler as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Cabinet"),
         path: c"_width".as_ptr().cast_mut(),
         label: wide_ptr!("Standard width"),
@@ -4549,12 +4416,11 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         items: widths,
     };
     if count(heights) > 1 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Cabinet"),
             path: c"_height".as_ptr().cast_mut(),
             label: wide_ptr!("Standard height"),
@@ -4567,12 +4433,11 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         };
     }
     if c.top {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Cabinet"),
             path: c"_total".as_ptr().cast_mut(),
             label: wide_ptr!("Height with counter"),
@@ -4581,15 +4446,14 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut total as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Cabinet"),
         path: c"_label".as_ptr().cast_mut(),
         label: wide_ptr!("Automatic label"),
@@ -4598,31 +4462,29 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut label as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
     if !(strcmp(c.type_, c"partition".as_ptr().cast_mut()) == 0)
         && !(strcmp(c.type_, c"shelf".as_ptr().cast_mut()) == 0)
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Cabinet"),
             path: c"_styleAll".as_ptr().cast_mut(),
             label: wide_ptr!("Apply style and finish to all"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if strcmp(c.type_, c"corner".as_ptr().cast_mut()) == 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Options"),
             path: c"props.cornerType".as_ptr().cast_mut(),
             label: wide_ptr!("Corner type"),
@@ -4631,16 +4493,15 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"lazy-susan=Lazy Susan|blind=Blind".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     }
     if c.island {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Options"),
             path: c"props.fixture".as_ptr().cast_mut(),
             label: wide_ptr!("Fixture"),
@@ -4649,14 +4510,13 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"none=None|sink=Sink|cooktop=Cooktop".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Options"),
             path: c"props.seating".as_ptr().cast_mut(),
             label: wide_ptr!("Seating overhang"),
@@ -4664,19 +4524,18 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             initial: 12.0f64,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if strcmp(c.type_, c"sink".as_ptr().cast_mut()) == 0 || (c.island as i32) != 0 {
-        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("Options"), path: c"props.sink".as_ptr().cast_mut(), label: wide_ptr!("Sink"), type_: CHOICE, initial:  (if  ( c .island as i32) != 0  { 2 } else { 1 }) as f64 , min: 0.0f64, max: 0.0f64, options: c"single=Single bowl|double=Double bowl|undermount=Undermount|farmhouse=Farmhouse|none=None".as_ptr().cast_mut(), ..zeroed() };
+        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("Options"), path: c"props.sink".as_ptr().cast_mut(), label: wide_ptr!("Sink"), type_: CHOICE, initial:  (if  ( c .island as i32) != 0  { 2 } else { 1 }) as f64 , min: 0.0f64, max: 0.0f64, options: c"single=Single bowl|double=Double bowl|undermount=Undermount|farmhouse=Farmhouse|none=None".as_ptr().cast_mut(), ..Default::default() };
     }
     if c.vanity {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Options"),
             path: c"props.vanitySink".as_ptr().cast_mut(),
             label: wide_ptr!("Vanity bowl"),
@@ -4687,49 +4546,46 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             options: c"undermount=Undermount|vessel=Vessel|integrated=Integrated|none=None"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     }
     if (c.vanity as i32) != 0
         || (c.island as i32) != 0
         || strcmp(c.type_, c"sink".as_ptr().cast_mut()) == 0
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Options"),
             path: c"props.faucet".as_ptr().cast_mut(),
             label: wide_ptr!("Include faucet"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if strcmp(c.type_, c"wall-microwave".as_ptr().cast_mut()) == 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Options"),
             path: c"props.microwave".as_ptr().cast_mut(),
             label: wide_ptr!("Include microwave"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Options"),
             path: c"props.panel".as_ptr().cast_mut(),
             label: wide_ptr!("Panel width"),
@@ -4737,32 +4593,30 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             initial: 1.5f64,
             min: 0.5f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if (c.island as i32) != 0
         || (c.vanity as i32) != 0
         || strcmp(c.family, c"base".as_ptr().cast_mut()) == 0
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Overhangs"),
             path: c"props.countertop".as_ptr().cast_mut(),
             label: wide_ptr!("Include countertop"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Overhangs"),
             path: c"props.overhangSides.front".as_ptr().cast_mut(),
             label: wide_ptr!("Front"),
@@ -4770,14 +4624,13 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             initial: c.overhang,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Overhangs"),
             path: c"props.overhangSides.back".as_ptr().cast_mut(),
             label: wide_ptr!("Back"),
@@ -4785,14 +4638,13 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             initial: c.overhang,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Overhangs"),
             path: c"props.overhangSides.left".as_ptr().cast_mut(),
             label: wide_ptr!("Left"),
@@ -4800,14 +4652,13 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             initial: c.overhang,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Overhangs"),
             path: c"props.overhangSides.right".as_ptr().cast_mut(),
             label: wide_ptr!("Right"),
@@ -4815,20 +4666,19 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
             initial: c.overhang,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Overhangs"),
             path: c"uniform".as_ptr().cast_mut(),
             label: wide_ptr!("Use uniform overhang"),
             type_: CHECK_BOX,
             initial: (get(c.props, c"overhangSides".as_ptr().cast_mut()).is_null() as i32) as f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut paths: [[i8; 80]; 31] = [[0; 80]; 31];
@@ -4847,8 +4697,7 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         while (i < ((size_of::<[Setting; 31]>() / size_of::<Setting>()) as i32)) {
             {
                 let q: *mut Setting = (&raw mut f as *mut Setting).offset((n + i) as isize);
-                let key: *mut i8 =
-                    (*(&raw mut common_fields as *mut Setting).offset(i as isize)).path;
+                let key: *mut i8 = common_fields[i as usize].path;
                 if (*q).type_ == CHOICE && !(*q).options.is_null() && (*q).items.is_null() {
                     snprintf(
                         (&raw mut choices as *mut [i8; 512]).offset(i as isize) as *mut i8,
@@ -4901,7 +4750,7 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
         defaults: initial,
         context: o as *mut c_void,
         on_edit: cabinet_face_action as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         apply_cabinet_options(p, c, draft);
@@ -4917,7 +4766,7 @@ pub unsafe extern "C" fn cabinet_specification(o: *mut Json) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FaceBand {
     pub bottom: f64,
     pub top: f64,
@@ -4955,9 +4804,8 @@ unsafe fn automatic_bands(faces: *mut CabinetFace, n: i32, bands: *mut FaceBand)
                         }
                     }
                     (*bands.offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
+                        let old = used;
+                        used += 1;
                         old
                     } as isize)) = FaceBand {
                         bottom: f.bottom,
@@ -4965,7 +4813,7 @@ unsafe fn automatic_bands(faces: *mut CabinetFace, n: i32, bands: *mut FaceBand)
                         kind: f.kind,
                         left: f.left,
                         doors: true,
-                        ..zeroed()
+                        ..Default::default()
                     };
                 }
                 {
@@ -5031,14 +4879,14 @@ unsafe fn face_layout(p: *mut Json, c: Cabinet, faces: *mut CabinetFace, n: i32)
     if count(custom) != 0 && (*custom).kind == ARRAY {
         return copy(custom);
     }
-    let mut bands: [FaceBand; 32] = [zeroed::<FaceBand>(); 32];
+    let mut bands: [FaceBand; 32] = [FaceBand::default(); 32];
     let used: i32 = automatic_bands(faces, n, &raw mut bands as *mut FaceBand);
     let rows: *mut Json = node(ARRAY);
     {
         let mut i: i32 = 0;
         while i < used {
             {
-                let mut a: FaceBand = *(&raw mut bands as *mut FaceBand).offset(i as isize);
+                let mut a: FaceBand = bands[i as usize];
                 if cross(c.u, c.d) < 0.0f64
                     && (strcmp(c.type_, c"wall-corner".as_ptr().cast_mut()) == 0
                         || strcmp(c.type_, c"end".as_ptr().cast_mut()) == 0
@@ -5113,7 +4961,7 @@ pub unsafe extern "C" fn cabinet_rows(p: *mut Json, o: *mut Json) -> *mut Json {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FaceEditor {
     pub host: *mut c_void,
     pub list: *mut c_void,
@@ -5131,34 +4979,17 @@ struct FaceEditor {
     pub editable: bool,
     pub custom: bool,
 }
-static mut cabinet_sides: [*mut i8; 4] = unsafe {
-    [
-        c"front".as_ptr().cast_mut(),
-        c"back".as_ptr().cast_mut(),
-        c"left".as_ptr().cast_mut(),
-        c"right".as_ptr().cast_mut(),
-    ]
-};
-unsafe fn face_door(r: *mut Json) -> bool {
-    return (is(r, c"type".as_ptr().cast_mut(), c"door".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            r,
-            c"type".as_ptr().cast_mut(),
-            c"double-door".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            r,
-            c"type".as_ptr().cast_mut(),
-            c"door-left".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            r,
-            c"type".as_ptr().cast_mut(),
-            c"door-right".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
+static mut cabinet_sides: [*mut i8; 4] = [
+    c"front".as_ptr().cast_mut(),
+    c"back".as_ptr().cast_mut(),
+    c"left".as_ptr().cast_mut(),
+    c"right".as_ptr().cast_mut(),
+];
+fn face_door(r: PlanRef<'_>) -> bool {
+    return (r.is(c"type", c"door") as i32) != 0
+        || (r.is(c"type", c"double-door") as i32) != 0
+        || (r.is(c"type", c"door-left") as i32) != 0
+        || (r.is(c"type", c"door-right") as i32) != 0;
 }
 
 unsafe fn face_option(
@@ -5169,7 +5000,7 @@ unsafe fn face_option(
 ) -> bool {
     let mut f: Setting = Setting {
         options: options,
-        ..zeroed()
+        ..Default::default()
     };
     let mut value: [i8; 512] = [0; 512];
     let mut name: [u16; 256] = [0; 256];
@@ -5283,9 +5114,7 @@ unsafe fn face_enable(d: *mut FaceEditor) {
         (can as i32) != 0 && k > 0,
         ((can as i32) != 0 && k + 1 < n),
         ((divide as i32) != 0 && cells < 6.0f64 && (*d).c.width / cells > 3.0f64),
-        ((divide as i32) != 0
-            && n < 32
-            && (*(&raw mut (*d).heights as *mut f64).offset(k as isize)) > 3.0f64),
+        ((divide as i32) != 0 && n < 32 && (*d).heights[k as usize] > 3.0f64),
         (can as i32) != 0 && n > 1,
         can,
         (*d).side == 0 && ((*d).custom as i32) != 0,
@@ -5293,10 +5122,7 @@ unsafe fn face_enable(d: *mut FaceEditor) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[bool; 9]>() / size_of::<bool>()) as i32)) {
-            EnableWindow(
-                GetDlgItem((*d).host, 15 + i),
-                *(&raw mut enabled as *mut bool).offset(i as isize) as i32,
-            );
+            EnableWindow(GetDlgItem((*d).host, 15 + i), enabled[i as usize] as i32);
             i += 1;
         }
     }
@@ -5366,10 +5192,8 @@ unsafe fn face_show(d: *mut FaceEditor) {
     (*d).custom = count(get((*d).c.props, c"face".as_ptr().cast_mut())) > 0;
     (*d).editable = editable_front((*d).c);
     (*d).span = (*d).c.height - (*d).c.toe;
-    let mut bowls: [Basin; 2] = [zeroed::<Basin>(); 2];
-    if cabinet_basins((*d).c, &raw mut bowls as *mut Basin) != 0
-        && ((*(&raw mut bowls as *mut Basin).offset(0isize)).apron as i32) != 0
-    {
+    let mut bowls: [Basin; 2] = [Basin::default(); 2];
+    if cabinet_basins((*d).c, &raw mut bowls as *mut Basin) != 0 && (bowls[0].apron as i32) != 0 {
         (*d).span = fmax(0.0f64, (*d).span - 9.0f64);
     }
     free((*d).faces as *mut c_void);
@@ -5419,7 +5243,7 @@ unsafe fn face_show(d: *mut FaceEditor) {
                     let mut length0: [i8; 64] = [0; 64];
                     plan_length(
                         &raw mut length0 as *mut i8,
-                        *(&raw mut (*d).heights as *mut f64).offset(i as isize),
+                        (*d).heights[i as usize],
                         plan(),
                     );
                     let mut label: [u16; 520] = [0; 520];
@@ -5508,7 +5332,7 @@ unsafe extern "C" fn front_row_controls(h: *mut c_void, edits: *mut Json, contex
     } else {
         r
     };
-    let door: bool = face_door(value);
+    let door: bool = face_door(PlanRef::from_raw(value));
     let drawer: bool = (is(
         value,
         c"type".as_ptr().cast_mut(),
@@ -5568,7 +5392,7 @@ unsafe fn front_row(d: *mut FaceEditor) -> bool {
     if r.is_null() {
         return false;
     }
-    let mut f: [Setting; 5] = [Setting { page: wide_ptr!("Face item"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Item type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"drawer=Drawer|false-drawer=False drawer|door=Door (automatic)|door-left=Left door|door-right=Right door|double-door=Double doors|opening=Opening|blank=Blank panel|appliance=Appliance".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Face item"), path: c"h".as_ptr().cast_mut(), label: wide_ptr!("Height (0 to fill)"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: fmax(1.0f64, (*d).span), ..zeroed() }, Setting { page: wide_ptr!("Face item"), path: c"n".as_ptr().cast_mut(), label: wide_ptr!("Items across"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max: fmax(6.0f64,  face_cells((*d).c, r) as f64 ), ..zeroed() }, Setting { page: wide_ptr!("Face item"), path: c"hinge".as_ptr().cast_mut(), label: wide_ptr!("Hinge (single door)"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|left=Left|right=Right".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Face item"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Front style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Use cabinet style|slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass".as_ptr().cast_mut(), ..zeroed() }];
+    let mut f: [Setting; 5] = [Setting { page: wide_ptr!("Face item"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Item type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"drawer=Drawer|false-drawer=False drawer|door=Door (automatic)|door-left=Left door|door-right=Right door|double-door=Double doors|opening=Opening|blank=Blank panel|appliance=Appliance".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Face item"), path: c"h".as_ptr().cast_mut(), label: wide_ptr!("Height (0 to fill)"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: fmax(1.0f64, (*d).span), ..Default::default() }, Setting { page: wide_ptr!("Face item"), path: c"n".as_ptr().cast_mut(), label: wide_ptr!("Items across"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max: fmax(6.0f64,  face_cells((*d).c, PlanRef::from_raw(r)) as f64 ), ..Default::default() }, Setting { page: wide_ptr!("Face item"), path: c"hinge".as_ptr().cast_mut(), label: wide_ptr!("Hinge (single door)"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|left=Left|right=Right".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Face item"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Front style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Use cabinet style|slab=Slab|shaker=Shaker|raised=Raised panel|glass=Glass".as_ptr().cast_mut(), ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Cabinet Face Item"),
         target: r,
@@ -5577,7 +5401,7 @@ unsafe fn front_row(d: *mut FaceEditor) -> bool {
         owner: (*d).host,
         context: r as *mut c_void,
         on_edit: front_row_controls as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let old: f64 = num(r, c"h".as_ptr().cast_mut());
     let stamp: u64 = json_stamp(0u64, (*d).rows);
@@ -5590,7 +5414,7 @@ unsafe fn front_row(d: *mut FaceEditor) -> bool {
     {
         unset(r, c"hinge".as_ptr().cast_mut());
     }
-    if (!face_door(r)
+    if (!face_door(PlanRef::from_raw(r))
         && !is(
             r,
             c"type".as_ptr().cast_mut(),
@@ -5657,7 +5481,7 @@ unsafe fn face_action(d: *mut FaceEditor, cmd: i32) {
                 break 'cases1;
             }
             16 => {
-                if face_door(r) {
+                if face_door(PlanRef::from_raw(r)) {
                     setstr(
                         r,
                         c"type".as_ptr().cast_mut(),
@@ -5694,7 +5518,7 @@ unsafe fn face_action(d: *mut FaceEditor, cmd: i32) {
             }
             20 => {
                 let item: *mut Json = copy(r);
-                let full: f64 = *(&raw mut (*d).heights as *mut f64).offset(k as isize);
+                let full: f64 = (*d).heights[k as usize];
                 let half: f64 = round(full * 8.0f64) / 16.0f64;
                 if num(r, c"h".as_ptr().cast_mut()) > 0.0f64 {
                     setnum(item, c"h".as_ptr().cast_mut(), full - half);
@@ -5759,7 +5583,7 @@ unsafe fn face_finish(d: *mut FaceEditor) {
     if (*d).side == 0 || !(*d).editable || sel < 0 {
         return;
     }
-    let mut f: Setting = Setting { options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..zeroed() };
+    let mut f: Setting = Setting { options: c"default=Default|finished=Finished|auto-paneled=Auto paneled|paneled=Paneled|match-front=Match front|none=No panel".as_ptr().cast_mut(), ..Default::default() };
     let mut label: [u16; 256] = [0; 256];
     let mut value: [i8; 512] = [0; 512];
     if !field_choice(
@@ -5774,14 +5598,11 @@ unsafe fn face_finish(d: *mut FaceEditor) {
     let props: *mut Json = ensure((*d).draft, c"props".as_ptr().cast_mut(), OBJECT);
     let sides: *mut Json = ensure(props, c"sides".as_ptr().cast_mut(), OBJECT);
     if sel == 0 {
-        unset(
-            sides,
-            *(&raw mut cabinet_sides as *mut *mut i8).offset((*d).side as isize),
-        );
+        unset(sides, cabinet_sides[(*d).side as usize]);
     } else {
         setstr(
             sides,
-            *(&raw mut cabinet_sides as *mut *mut i8).offset((*d).side as isize),
+            cabinet_sides[(*d).side as usize],
             &raw mut value as *mut i8,
         );
     }
@@ -5997,7 +5818,7 @@ unsafe extern "C" fn face_input(
         && ((*d).editable as i32) != 0
         && (msg == 513u32 || msg == 515u32)
     {
-        let mut box_: tagRECT = zeroed::<tagRECT>();
+        let mut box_: tagRECT = tagRECT::default();
         GetClientRect(child, &raw mut box_);
         let k: i32 = draw_front(
             d,
@@ -6026,70 +5847,68 @@ unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut FaceEditor);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 15] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_Y,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 21,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 22,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 23,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 24,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 25,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 15] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 21,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 22,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 23,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 24,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 25,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         d = lp as *mut FaceEditor;
         (*d).host = h;
         (*d).list = GetDlgItem(h, 10);
@@ -6113,12 +5932,8 @@ unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
-                ((SendMessageW(
-                    GetDlgItem(h, 11),
-                    323u32,
-                    0u64,
-                    *(&raw mut titles as *mut *mut u16).offset(i as isize) as i64,
-                ) as u32) as i32);
+                ((SendMessageW(GetDlgItem(h, 11), 323u32, 0u64, titles[i as usize] as i64) as u32)
+                    as i32);
                 i += 1;
             }
         }
@@ -6141,7 +5956,7 @@ unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
     }
     if msg == 43u32 && wp == 14u64 {
         let item: *mut tagDRAWITEMSTRUCT = lp as *mut tagDRAWITEMSTRUCT;
-        draw_front(d, (*item).rcItem, (*item).hDC, zeroed::<tagPOINT>());
+        draw_front(d, (*item).rcItem, (*item).hDC, tagPOINT::default());
         return 1i64;
     }
     if msg != 273u32 || ((*d).filling as i32) != 0 {
@@ -6178,7 +5993,7 @@ unsafe extern "C" fn face_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
 unsafe fn edit_faces(owner: *mut c_void, draft: *mut Json) -> bool {
     let mut d: FaceEditor = FaceEditor {
         draft: draft,
-        ..zeroed()
+        ..Default::default()
     };
     let stamp: u64 = json_stamp(0u64, get(draft, c"props".as_ptr().cast_mut()));
     let ok: bool = native_dialog(
@@ -6284,8 +6099,7 @@ unsafe extern "C" fn cabinet_face_action(h: *mut c_void, edits: *mut Json, conte
             let mut i: i32 = 1;
             while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let side: *mut i8 =
-                        *(&raw mut cabinet_sides as *mut *mut i8).offset(i as isize);
+                    let side: *mut i8 = cabinet_sides[i as usize];
                     if !(strcmp(
                         text(get(before, c"sides".as_ptr().cast_mut()), side),
                         text(sides, side),
@@ -6423,9 +6237,7 @@ pub unsafe extern "C" fn cabinet_schedule(p: *mut Json, level: *mut i8) -> *mut 
                         })
                     },
                 );
-                if ((*(&raw mut door_label as *mut i8).offset(0isize) as i32) >= 97
-                    && (*(&raw mut door_label as *mut i8).offset(0isize) as i32) <= 122)
-                {
+                if ((door_label[0] as i32) >= 97 && (door_label[0] as i32) <= 122) {
                     {
                         let place = (&raw mut door_label as *mut i8).offset(0isize);
                         *place = ((*place as i32) + (65 - 97)) as i8;
@@ -6519,21 +6331,19 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
         return false;
     }
     if cmd >= CAB_BASE && cmd <= CAB_PARTITION {
-        static mut items: [*mut i8; 10] = unsafe {
-            [
-                c"cab-base".as_ptr().cast_mut(),
-                c"cab-wall".as_ptr().cast_mut(),
-                c"cab-pantry".as_ptr().cast_mut(),
-                c"cab-island".as_ptr().cast_mut(),
-                c"cab-vanity".as_ptr().cast_mut(),
-                c"cab-filler-base".as_ptr().cast_mut(),
-                c"cab-filler-wall".as_ptr().cast_mut(),
-                c"cab-filler-tall".as_ptr().cast_mut(),
-                c"cab-shelf".as_ptr().cast_mut(),
-                c"cab-partition".as_ptr().cast_mut(),
-            ]
-        };
-        app.item = item_by_id(*(&raw mut items as *mut *mut i8).offset((cmd - CAB_BASE) as isize));
+        const ITEMS: [*mut i8; 10] = [
+            c"cab-base".as_ptr().cast_mut(),
+            c"cab-wall".as_ptr().cast_mut(),
+            c"cab-pantry".as_ptr().cast_mut(),
+            c"cab-island".as_ptr().cast_mut(),
+            c"cab-vanity".as_ptr().cast_mut(),
+            c"cab-filler-base".as_ptr().cast_mut(),
+            c"cab-filler-wall".as_ptr().cast_mut(),
+            c"cab-filler-tall".as_ptr().cast_mut(),
+            c"cab-shelf".as_ptr().cast_mut(),
+            c"cab-partition".as_ptr().cast_mut(),
+        ];
+        app.item = item_by_id(ITEMS[(cmd - CAB_BASE) as usize]);
         start_variant(PLACE, cmd, null_mut::<Json>());
         return true;
     }
@@ -6616,10 +6426,7 @@ pub unsafe extern "C" fn cabinet_command(cmd: i32) -> bool {
                                             as i32))
                                     {
                                         {
-                                            let key: *mut i8 = (*(&raw mut common_fields
-                                                as *mut Setting)
-                                                .offset(j as isize))
-                                            .path;
+                                            let key: *mut i8 = common_fields[j as usize].path;
                                             if strncmp(key, c"mat.".as_ptr().cast_mut(), 4usize)
                                                 == 0
                                             {

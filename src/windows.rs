@@ -1,66 +1,60 @@
 use architect::*;
 #[no_mangle]
 pub static mut app: App = unsafe { zeroed::<App>() };
-static mut filter: [u16; 60] = unsafe {
-    [
-        79u16, 112, 101, 110, 32, 65, 114, 99, 104, 105, 116, 101, 99, 116, 32, 80, 108, 97, 110,
-        32, 40, 42, 46, 104, 111, 117, 115, 101, 41, 0, 42, 46, 104, 111, 117, 115, 101, 0, 74, 83,
-        79, 78, 32, 40, 42, 46, 106, 115, 111, 110, 41, 0, 42, 46, 106, 115, 111, 110, 0, 0,
-    ]
-};
-static mut views: [*mut u16; 8] = unsafe {
-    [
-        wide_ptr!("Floor Plan"),
-        wide_ptr!("3D Overview"),
-        wide_ptr!("Walkthrough"),
-        wide_ptr!("Framing"),
-        wide_ptr!("Front Elevation"),
-        wide_ptr!("Side Elevation"),
-        wide_ptr!("Isometric"),
-        wide_ptr!("Floor Overview"),
-    ]
-};
-static mut tool_names: [*mut u16; 37] = unsafe {
-    [
-        wide_ptr!("Select Objects"),
-        wide_ptr!("Straight Exterior Wall"),
-        wide_ptr!("Straight Interior Wall"),
-        wide_ptr!("Room Divider"),
-        wide_ptr!("Half Wall"),
-        wide_ptr!("Foundation Wall"),
-        wide_ptr!("Rectangular Room"),
-        wide_ptr!("Hinged Door"),
-        wide_ptr!("Window"),
-        wide_ptr!("Cased Opening"),
-        wide_ptr!("Stairs"),
-        wide_ptr!("Beam"),
-        wide_ptr!("Draw Line"),
-        wide_ptr!("Rectangle"),
-        wide_ptr!("Circle"),
-        wide_ptr!("Draw Arc"),
-        wide_ptr!("Text"),
-        wide_ptr!("Manual Dimension"),
-        wide_ptr!("Arrow"),
-        wide_ptr!("Place Library Object"),
-        wide_ptr!("Material Painter"),
-        wide_ptr!("Patio"),
-        wide_ptr!("Driveway"),
-        wide_ptr!("Sidewalk"),
-        wide_ptr!("Deck"),
-        wide_ptr!("Cold Water"),
-        wide_ptr!("Hot Water"),
-        wide_ptr!("Drain"),
-        wide_ptr!("Supply Duct"),
-        wide_ptr!("Connect Electrical"),
-        wide_ptr!("Break Wall"),
-        wide_ptr!("Terrain Perimeter"),
-        wide_ptr!("Elevation Point"),
-        wide_ptr!("Elevation Line"),
-        wide_ptr!("Hill"),
-        wide_ptr!("Valley"),
-        wide_ptr!("Walkthrough Path"),
-    ]
-};
+static mut filter: [u16; 60] = [
+    79u16, 112, 101, 110, 32, 65, 114, 99, 104, 105, 116, 101, 99, 116, 32, 80, 108, 97, 110, 32,
+    40, 42, 46, 104, 111, 117, 115, 101, 41, 0, 42, 46, 104, 111, 117, 115, 101, 0, 74, 83, 79, 78,
+    32, 40, 42, 46, 106, 115, 111, 110, 41, 0, 42, 46, 106, 115, 111, 110, 0, 0,
+];
+const VIEWS: [*mut u16; 8] = [
+    wide_ptr!("Floor Plan"),
+    wide_ptr!("3D Overview"),
+    wide_ptr!("Walkthrough"),
+    wide_ptr!("Framing"),
+    wide_ptr!("Front Elevation"),
+    wide_ptr!("Side Elevation"),
+    wide_ptr!("Isometric"),
+    wide_ptr!("Floor Overview"),
+];
+const TOOL_NAMES: [*mut u16; 37] = [
+    wide_ptr!("Select Objects"),
+    wide_ptr!("Straight Exterior Wall"),
+    wide_ptr!("Straight Interior Wall"),
+    wide_ptr!("Room Divider"),
+    wide_ptr!("Half Wall"),
+    wide_ptr!("Foundation Wall"),
+    wide_ptr!("Rectangular Room"),
+    wide_ptr!("Hinged Door"),
+    wide_ptr!("Window"),
+    wide_ptr!("Cased Opening"),
+    wide_ptr!("Stairs"),
+    wide_ptr!("Beam"),
+    wide_ptr!("Draw Line"),
+    wide_ptr!("Rectangle"),
+    wide_ptr!("Circle"),
+    wide_ptr!("Draw Arc"),
+    wide_ptr!("Text"),
+    wide_ptr!("Manual Dimension"),
+    wide_ptr!("Arrow"),
+    wide_ptr!("Place Library Object"),
+    wide_ptr!("Material Painter"),
+    wide_ptr!("Patio"),
+    wide_ptr!("Driveway"),
+    wide_ptr!("Sidewalk"),
+    wide_ptr!("Deck"),
+    wide_ptr!("Cold Water"),
+    wide_ptr!("Hot Water"),
+    wide_ptr!("Drain"),
+    wide_ptr!("Supply Duct"),
+    wide_ptr!("Connect Electrical"),
+    wide_ptr!("Break Wall"),
+    wide_ptr!("Terrain Perimeter"),
+    wide_ptr!("Elevation Point"),
+    wide_ptr!("Elevation Line"),
+    wide_ptr!("Hill"),
+    wide_ptr!("Valley"),
+    wide_ptr!("Walkthrough Path"),
+];
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct Button {
@@ -254,7 +248,7 @@ unsafe fn toolbar(cmd: i32, buttons: *mut Button, n: i32) -> *mut c_void {
         while i < n {
             {
                 let entry: *mut Button = buttons.offset(i as isize);
-                let mut b: _TBBUTTON = zeroed::<_TBBUTTON>();
+                let mut b: _TBBUTTON = _TBBUTTON::default();
                 if (*entry).cmd == 0 {
                     b.fsStyle = 1u8;
                     b.iBitmap = ui_px(7);
@@ -290,7 +284,7 @@ pub unsafe extern "C" fn arrange_windows() {
     if app.status.is_null() {
         return;
     }
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetClientRect(app.main, &raw mut r);
     let w: i32 = r.right;
     let h: i32 = r.bottom;
@@ -356,7 +350,7 @@ pub unsafe extern "C" fn arrange_windows() {
             c"floor-overview".as_ptr().cast_mut(),
         ) as i32) as i64,
     );
-    let mut camera_size: tagSIZE = zeroed::<tagSIZE>();
+    let mut camera_size: tagSIZE = tagSIZE::default();
     SendMessageW(
         app.camera_bar,
         (1024 + 83) as u32,
@@ -422,51 +416,49 @@ struct WindowsRecord156 {
     pub width: i32,
     pub show: bool,
 }
-static mut status_fields: [WindowsRecord156; 6] = unsafe {
-    [
-        WindowsRecord156 {
-            key: c"floor".as_ptr().cast_mut(),
-            label: wide_ptr!("Floor Level / Layout Page"),
-            width: 102,
-            show: true,
-        },
-        WindowsRecord156 {
-            key: c"layer".as_ptr().cast_mut(),
-            label: wide_ptr!("Object Layer"),
-            width: 205,
-            show: true,
-        },
-        WindowsRecord156 {
-            key: c"group".as_ptr().cast_mut(),
-            label: wide_ptr!("Object Drawing Group"),
-            width: 85,
-            show: false,
-        },
-        WindowsRecord156 {
-            key: c"coords".as_ptr().cast_mut(),
-            label: wide_ptr!("Coordinates"),
-            width: 247,
-            show: true,
-        },
-        WindowsRecord156 {
-            key: c"size".as_ptr().cast_mut(),
-            label: wide_ptr!("View Window Size"),
-            width: 112,
-            show: false,
-        },
-        WindowsRecord156 {
-            key: c"render".as_ptr().cast_mut(),
-            label: wide_ptr!("Render Status"),
-            width: 157,
-            show: true,
-        },
-    ]
-};
+static mut status_fields: [WindowsRecord156; 6] = [
+    WindowsRecord156 {
+        key: c"floor".as_ptr().cast_mut(),
+        label: wide_ptr!("Floor Level / Layout Page"),
+        width: 102,
+        show: true,
+    },
+    WindowsRecord156 {
+        key: c"layer".as_ptr().cast_mut(),
+        label: wide_ptr!("Object Layer"),
+        width: 205,
+        show: true,
+    },
+    WindowsRecord156 {
+        key: c"group".as_ptr().cast_mut(),
+        label: wide_ptr!("Object Drawing Group"),
+        width: 85,
+        show: false,
+    },
+    WindowsRecord156 {
+        key: c"coords".as_ptr().cast_mut(),
+        label: wide_ptr!("Coordinates"),
+        width: 247,
+        show: true,
+    },
+    WindowsRecord156 {
+        key: c"size".as_ptr().cast_mut(),
+        label: wide_ptr!("View Window Size"),
+        width: 112,
+        show: false,
+    },
+    WindowsRecord156 {
+        key: c"render".as_ptr().cast_mut(),
+        label: wide_ptr!("Render Status"),
+        width: 157,
+        show: true,
+    },
+];
 unsafe fn status_shown(i: i32) -> bool {
     return option(
         get(app.prefs, c"statusFields".as_ptr().cast_mut()),
-        (*(&raw mut status_fields as *mut WindowsRecord156).offset(i as isize)).key,
-        (*(&raw mut status_fields as *mut WindowsRecord156).offset(i as isize)).show,
+        status_fields[i as usize].key,
+        status_fields[i as usize].show,
     );
 }
 
@@ -504,7 +496,7 @@ unsafe extern "C" fn status_proc(
                     m,
                     (0 | (if (status_shown(i) as i32) != 0 { 8 } else { 0 })) as u32,
                     (i + 1) as u64,
-                    (*(&raw mut status_fields as *mut WindowsRecord156).offset(i as isize)).label,
+                    status_fields[i as usize].label,
                 );
                 i += 1;
             }
@@ -516,7 +508,7 @@ unsafe extern "C" fn status_proc(
         {
             setbool(
                 ensure(app.prefs, c"statusFields".as_ptr().cast_mut(), OBJECT),
-                (*(&raw mut status_fields as *mut WindowsRecord156).offset(i as isize)).key,
+                status_fields[i as usize].key,
                 !status_shown(i),
             );
             SetTimer(app.main, 8u64, 300u32, null_mut::<c_void>());
@@ -527,10 +519,10 @@ unsafe extern "C" fn status_proc(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-static mut selection_layer: [u16; 192] = unsafe { [0; 192] };
+static mut selection_layer: [u16; 192] = [0; 192];
 unsafe fn status_selection() {
     let mut layer: *mut i8 = null_mut::<i8>();
-    (*(&raw mut selection_layer as *mut u16).offset(0isize)) = 0u16;
+    selection_layer[0] = 0u16;
     {
         let mut i: i32 = 0;
         'cycle1: while i < selection_count() {
@@ -622,7 +614,7 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
             y,
         );
     }
-    let mut pane: tagRECT = zeroed::<tagRECT>();
+    let mut pane: tagRECT = tagRECT::default();
     if !view.is_null() && GetClientRect(view, &raw mut pane) != 0 && pane.right > 0 {
         swprintf(
             &raw mut size as *mut u16,
@@ -677,22 +669,18 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
     let mut positions: [i32; 7] = [0; 7];
     let mut n: i32 = 1;
     let mut total: i32 = 0;
-    let mut bounds: tagRECT = zeroed::<tagRECT>();
+    let mut bounds: tagRECT = tagRECT::default();
     GetClientRect(app.status, &raw mut bounds);
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut u16; 6]>() / size_of::<*mut u16>()) as i32)) {
-            if (status_shown(i) as i32) != 0
-                && (*(*(&raw mut fields as *mut *mut u16).offset(i as isize)) as i32) != 0
-            {
-                (*(&raw mut indexes as *mut i32).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+            if (status_shown(i) as i32) != 0 && (*fields[i as usize] as i32) != 0 {
+                indexes[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = i;
-                total +=
-                    (*(&raw mut status_fields as *mut WindowsRecord156).offset(i as isize)).width;
+                } as usize] = i;
+                total += status_fields[i as usize].width;
             }
             i += 1;
         }
@@ -701,23 +689,19 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
         ui_px(total) as f64,
         fmax(0.0f64, (bounds.right - ui_px(160)) as f64),
     ) as i32;
-    (*(&raw mut positions as *mut i32).offset(0isize)) = bounds.right - width;
+    positions[0] = bounds.right - width;
     let mut offset: i32 = 0;
     {
         let mut i: i32 = 1;
         while i < n {
             {
-                offset += (*(&raw mut status_fields as *mut WindowsRecord156)
-                    .offset(*(&raw mut indexes as *mut i32).offset(i as isize) as isize))
-                .width;
-                (*(&raw mut positions as *mut i32).offset(i as isize)) =
-                    (*(&raw mut positions as *mut i32).offset(0isize))
-                        + MulDiv(width, offset, total);
+                offset += status_fields[indexes[i as usize] as usize].width;
+                positions[i as usize] = positions[0] + MulDiv(width, offset, total);
             }
             i += 1;
         }
     }
-    (*(&raw mut positions as *mut i32).offset((n - 1) as isize)) = -1i32;
+    positions[(n - 1) as usize] = -1i32;
     let mut old: [i32; 7] = [0; 7];
     if (SendMessageW(
         app.status,
@@ -743,18 +727,15 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
         while i < n {
             {
                 let label: *mut u16 = if i != 0 {
-                    (*(&raw mut fields as *mut *mut u16)
-                        .offset(*(&raw mut indexes as *mut i32).offset(i as isize) as isize))
+                    fields[indexes[i as usize] as usize]
                 } else {
                     hint
                 };
                 let tip: *mut u16 = if i != 0 {
-                    (if (*(&raw mut indexes as *mut i32).offset(i as isize)) == 0 && !sheet {
+                    (if indexes[i as usize] == 0 && !sheet {
                         floor_name
                     } else {
-                        (*(&raw mut status_fields as *mut WindowsRecord156)
-                            .offset(*(&raw mut indexes as *mut i32).offset(i as isize) as isize))
-                        .label
+                        status_fields[indexes[i as usize] as usize].label
                     })
                 } else {
                     hint
@@ -765,7 +746,7 @@ unsafe fn status_parts(hint: *mut u16, floor_name: *mut u16, x: *mut u16, y: *mu
                     >= ((size_of::<[u16; 1100]>() / size_of::<u16>()) as i32)
                     || ((((((length0 as u64) >> 16) & 65535u64) as u16) as i32) & 4096) != 0)
                 {
-                    (*(&raw mut previous as *mut u16).offset(0isize)) = 0u16;
+                    previous[0] = 0u16;
                 } else {
                     SendMessageW(
                         app.status,
@@ -823,8 +804,7 @@ pub unsafe extern "C" fn status() {
                         "Click path points. Enter to finish, Backspace to undo, Esc to cancel"
                     )
                 } else {
-                    (*(&raw mut tool_names as *mut *mut u16)
-                        .offset((app.tool - SELECT_TOOL) as isize))
+                    TOOL_NAMES[(app.tool - SELECT_TOOL) as usize]
                 })
             })
         })
@@ -1097,7 +1077,7 @@ pub unsafe extern "C" fn status() {
             &raw mut selection as *mut u16,
             (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
             wide_ptr!("(%hs)"),
-            *(&raw mut stair_types as *mut *mut i8).offset(app.stair_kind as isize),
+            stair_types[app.stair_kind as usize],
         );
     } else if selection_count() > 1 {
         swprintf(
@@ -1368,11 +1348,8 @@ unsafe fn plan_command_checks(menu: *mut c_void) {
         while (i < ((size_of::<[WindowsRecord506; 26]>() / size_of::<WindowsRecord506>()) as i32)) {
             EnableMenuItem(
                 menu,
-                (*(&raw mut items as *mut WindowsRecord506).offset(i as isize)).cmd as u32,
-                (0 | (if ((*(&raw mut items as *mut WindowsRecord506).offset(i as isize)).available
-                    as i32)
-                    != 0
-                {
+                items[i as usize].cmd as u32,
+                (0 | (if (items[i as usize].available as i32) != 0 {
                     0
                 } else {
                     1
@@ -1439,17 +1416,17 @@ pub unsafe extern "C" fn update_ui() {
     );
     if !workspace_active().is_null() {
         let layout: bool = workspace_active() == workspace_find(SHEETS);
-        (*(&raw mut enabled as *mut bool).offset(2isize)) = {
+        enabled[2] = {
             let value = {
                 let value = layout;
-                (*(&raw mut enabled as *mut bool).offset(5isize)) = value;
+                enabled[5] = value;
                 value
             };
-            (*(&raw mut enabled as *mut bool).offset(3isize)) = value;
+            enabled[3] = value;
             value
         };
-        (*(&raw mut enabled as *mut bool).offset(4isize)) = true;
-        (*(&raw mut enabled as *mut bool).offset(8isize)) = false;
+        enabled[4] = true;
+        enabled[8] = false;
     }
     EnableMenuItem(
         m,
@@ -1463,20 +1440,12 @@ pub unsafe extern "C" fn update_ui() {
     EnableMenuItem(
         m,
         DUPLICATE_ITEM as u32,
-        (0 | (if (*(&raw mut enabled as *mut bool).offset(3isize) as i32) != 0 {
-            0
-        } else {
-            1
-        })) as u32,
+        (0 | (if (enabled[3] as i32) != 0 { 0 } else { 1 })) as u32,
     );
     EnableMenuItem(
         m,
         PASTE_HOLD as u32,
-        (0 | (if (*(&raw mut enabled as *mut bool).offset(5isize) as i32) != 0 {
-            0
-        } else {
-            1
-        })) as u32,
+        (0 | (if (enabled[5] as i32) != 0 { 0 } else { 1 })) as u32,
     );
     {
         let mut i: i32 = 0;
@@ -1484,8 +1453,8 @@ pub unsafe extern "C" fn update_ui() {
             {
                 EnableMenuItem(
                     m,
-                    *(&raw mut commands as *mut i32).offset(i as isize) as u32,
-                    (0 | (if (*(&raw mut enabled as *mut bool).offset(i as isize) as i32) != 0 {
+                    commands[i as usize] as u32,
+                    (0 | (if (enabled[i as usize] as i32) != 0 {
                         0
                     } else {
                         1
@@ -1597,11 +1566,8 @@ pub unsafe extern "C" fn update_ui() {
         while (i < ((size_of::<[WindowsRecord581; 21]>() / size_of::<WindowsRecord581>()) as i32)) {
             CheckMenuItem(
                 m,
-                (*(&raw mut checks as *mut WindowsRecord581).offset(i as isize)).cmd as u32,
-                (if ((*(&raw mut checks as *mut WindowsRecord581).offset(i as isize)).checked
-                    as i32)
-                    != 0
-                {
+                checks[i as usize].cmd as u32,
+                (if (checks[i as usize].checked as i32) != 0 {
                     8
                 } else {
                     0
@@ -1731,13 +1697,11 @@ pub unsafe extern "C" fn update_ui() {
     } else {
         wcscpy(
             &raw mut camera_name as *mut u16,
-            (*(&raw mut views as *mut *mut u16).offset(
-                (if active >= PLAN_VIEW && active <= FLOOR_VIEW {
-                    (active - PLAN_VIEW)
-                } else {
-                    0
-                }) as isize,
-            )),
+            VIEWS[(if active >= PLAN_VIEW && active <= FLOOR_VIEW {
+                (active - PLAN_VIEW)
+            } else {
+                0
+            }) as usize],
         );
     }
     SetWindowTextW(app.camera_title, &raw mut camera_name as *mut u16);
@@ -1811,7 +1775,7 @@ pub unsafe extern "C" fn update_ui() {
             CheckMenuItem(
                 m,
                 (MAT_COMPONENT + k) as u32,
-                (if strcmp(*(&raw mut scopes as *mut *mut i8).offset(k as isize), scope) == 0 {
+                (if strcmp(scopes[k as usize], scope) == 0 {
                     8
                 } else {
                     0
@@ -1880,7 +1844,7 @@ pub unsafe extern "C" fn update_ui() {
         while (i < ((size_of::<[i32; 3]>() / size_of::<i32>()) as i32)) {
             EnableMenuItem(
                 m,
-                *(&raw mut commands0 as *mut i32).offset(i as isize) as u32,
+                commands0[i as usize] as u32,
                 (0 | (if (built as i32) != 0 { 0 } else { 1 })) as u32,
             );
             i += 1;
@@ -1995,7 +1959,7 @@ pub unsafe extern "C" fn refresh() {
         )
         .is_null()
     {
-        (*(&raw mut app.reference_level as *mut i8).offset(0isize)) = 0 as i8;
+        app.reference_level[0] = 0 as i8;
     }
     free_faces(&raw mut app.faces);
     app.faces = detect(plan(), level_id());
@@ -2104,18 +2068,11 @@ pub unsafe extern "C" fn changed(ok: bool) {
         {
             let mut j: i32 = app.others_count - 1;
             while j >= 0 {
-                if (*entity_group(
-                    plan(),
-                    *(&raw mut app.others as *mut *mut Json).offset(j as isize),
-                )) == 0
-                {
-                    (*(&raw mut app.others as *mut *mut Json).offset(j as isize)) =
-                        *(&raw mut app.others as *mut *mut Json).offset({
-                            let place = &raw mut app.others_count;
-                            *place -= 1;
-                            *place
-                        }
-                            as isize);
+                if (*entity_group(plan(), app.others[j as usize])) == 0 {
+                    app.others[j as usize] = app.others[{
+                        app.others_count -= 1;
+                        app.others_count
+                    } as usize];
                 }
                 j -= 1;
             }
@@ -2229,7 +2186,7 @@ unsafe fn save(save_as: bool) -> bool {
     }
     let result: i32 = save_with_archive(
         path,
-        (*(&raw mut app.doc.history as *mut Snapshot).offset(app.doc.current as isize)).json,
+        app.doc.history[app.doc.current as usize].json,
         null_mut::<_SYSTEMTIME>(),
     );
     if result == SAVE_ERROR {
@@ -2295,7 +2252,7 @@ unsafe fn replace_plan(p: *mut Json, path: *mut u16, recovered: bool) -> bool {
         return false;
     }
     views_init();
-    (*(&raw mut app.reference_level as *mut i8).offset(0isize)) = 0 as i8;
+    app.reference_level[0] = 0 as i8;
     reset_sheet_selection();
     clear_plan_pictures();
     clear_camera();
@@ -2920,8 +2877,7 @@ unsafe fn shortcut(key: i32, repeat: bool) {
             typed_length();
         }
         if (key == 8 || key == 46) && (*(&raw mut app.typed as *mut i8) as i32) != 0 {
-            (*(&raw mut app.typed as *mut i8)
-                .offset((strlen(&raw mut app.typed as *mut i8) - 1usize) as isize)) = 0 as i8;
+            app.typed[(strlen(&raw mut app.typed as *mut i8) - 1usize) as usize] = 0 as i8;
         }
         if key == 32 && (*(&raw mut app.typed as *mut i8)) == 0 && app.drag == 0 {
             set_tool(SELECT_TOOL);
@@ -3002,7 +2958,7 @@ unsafe fn shortcut(key: i32, repeat: bool) {
 a shortcut using Alt consumes the release along with the press. */
 
 unsafe fn system_key(m: *mut tagMSG) -> bool {
-    static mut used_alt: bool = unsafe { false };
+    static mut used_alt: bool = false;
     let down: bool = (*m).message == 260u32 || (*m).message == 256u32;
     let key: i32 = (*m).wParam as i32;
     if ((*m).message == 261u32 || (*m).message == 257u32) && key == 18 {
@@ -3079,11 +3035,11 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                 return 1i64;
             }
             15 => {
-                let mut paint: tagPAINTSTRUCT = zeroed::<tagPAINTSTRUCT>();
+                let mut paint: tagPAINTSTRUCT = tagPAINTSTRUCT::default();
                 let dest: *mut c_void = BeginPaint(h, &raw mut paint);
                 let width: i32 = app.width;
                 let height: i32 = app.height;
-                let mut viewport: tagRECT = zeroed::<tagRECT>();
+                let mut viewport: tagRECT = tagRECT::default();
                 GetClientRect(h, &raw mut viewport);
                 app.width = viewport.right;
                 app.height = viewport.bottom;
@@ -3121,7 +3077,7 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                         && !app.sel.is_null()
                         && app.edit_mode == 0
                     {
-                        let mut at0: tagPOINT = zeroed::<tagPOINT>();
+                        let mut at0: tagPOINT = tagPOINT::default();
                         if GetCursorPos(&raw mut at0) != 0 && ScreenToClient(h, &raw mut at0) != 0 {
                             let mut grips: PlanGrips = plan_grips();
                             let mut code: i32 = if app.drag != 0 {
@@ -3312,8 +3268,8 @@ unsafe extern "C" fn canvas_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                     && strlen(&raw mut app.typed as *mut i8) < size_of::<[i8; 96]>() - 1usize)
                 {
                     let n: usize = strlen(&raw mut app.typed as *mut i8);
-                    (*(&raw mut app.typed as *mut i8).offset(n as isize)) = wp as i8;
-                    (*(&raw mut app.typed as *mut i8).offset((n + 1usize) as isize)) = 0 as i8;
+                    app.typed[n as usize] = wp as i8;
+                    app.typed[(n + 1usize) as usize] = 0 as i8;
                     status();
                 }
                 return 0i64;
@@ -3390,9 +3346,8 @@ unsafe fn resize_desktop(h: *mut c_void, dpi: i32, suggested: *mut tagRECT) {
         {
             let mut i: i32 = 0;
             while i < app.zoom_count {
-                (*(&raw mut app.zoom_history as *mut AppPart2).offset(i as isize)).scale = clamp(
-                    (*(&raw mut app.zoom_history as *mut AppPart2).offset(i as isize)).scale
-                        * ratio,
+                app.zoom_history[i as usize].scale = clamp(
+                    app.zoom_history[i as usize].scale * ratio,
                     0.002f64,
                     80.0f64,
                 );
@@ -3488,7 +3443,7 @@ unsafe fn controls() {
 unsafe fn save_position(h: *mut c_void) {
     let mut wp: tagWINDOWPLACEMENT = tagWINDOWPLACEMENT {
         length: (size_of::<tagWINDOWPLACEMENT>() as u32),
-        ..zeroed()
+        ..Default::default()
     };
     if GetWindowPlacement(h, &raw mut wp) == 0 {
         return;
@@ -3569,7 +3524,7 @@ unsafe extern "C" fn main_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i6
                 };
                 let mut info: tagMONITORINFO = tagMONITORINFO {
                     cbSize: (size_of::<tagMONITORINFO>() as u32),
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if GetMonitorInfoW(MonitorFromWindow(h, 2u32), &raw mut info) != 0 {
                     minimum.x = fmin(
@@ -3772,7 +3727,7 @@ pub unsafe extern "C" fn desktop_init(
     };
     InitCommonControlsEx(&raw mut init);
     app.lib = embedded_library();
-    (*(&raw mut app.roaming as *mut u16).offset(0isize)) = 0u16;
+    app.roaming[0] = 0u16;
     if (!roaming.is_null()
         && wcslen(roaming) < (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) as usize))
     {
@@ -3810,7 +3765,7 @@ pub unsafe extern "C" fn desktop_init(
             i += 1;
         }
     }
-    let mut cls: tagWNDCLASSW = zeroed::<tagWNDCLASSW>();
+    let mut cls: tagWNDCLASSW = tagWNDCLASSW::default();
     cls.hInstance = instance;
     cls.hCursor = LoadCursorW(null_mut::<c_void>(), (32512u16 as u64) as *mut u16);
     cls.lpszClassName = wide_ptr!("ArchitectCanvas");

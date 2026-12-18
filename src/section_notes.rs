@@ -42,12 +42,11 @@ pub unsafe extern "C" fn section_vertex(p: V3) {
         && edit.count < ((size_of::<[V; 16384]>() / size_of::<V>()) as i32)
         && !get(app.lens, c"section".as_ptr().cast_mut()).is_null())
     {
-        (*(&raw mut edit.vertices as *mut V).offset({
-            let place = &raw mut edit.count;
-            let old = *place;
-            *place += 1;
+        edit.vertices[{
+            let old = edit.count;
+            edit.count += 1;
             old
-        } as isize)) = on_cut(v(p.x, p.z), p.y);
+        } as usize] = on_cut(v(p.x, p.z), p.y);
     }
 }
 
@@ -354,7 +353,7 @@ unsafe fn nearest_point(cam: *mut Json, q: V, free_angle: bool) -> V {
                     {
                         {
                             let p: V = (if i < 0 {
-                                (*(&raw mut edit.vertices as *mut V).offset(((-1i32) - i) as isize))
+                                edit.vertices[((-1i32) - i) as usize]
                             } else {
                                 pt(
                                     o,
@@ -473,6 +472,15 @@ struct NoteEditor {
     pub ui: Inspector,
     pub length: [i8; 64],
 }
+impl Default for NoteEditor {
+    fn default() -> Self {
+        Self {
+            ui: Default::default(),
+            length: [0; 64],
+        }
+    }
+}
+
 unsafe extern "C" fn section_measure(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
     let editor: *mut NoteEditor = context as *mut NoteEditor;
     let ui: *mut Inspector = &raw mut (*editor).ui;
@@ -501,7 +509,7 @@ unsafe fn note_properties(o: *mut Json) {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
@@ -511,7 +519,7 @@ unsafe fn note_properties(o: *mut Json) {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
@@ -521,7 +529,7 @@ unsafe fn note_properties(o: *mut Json) {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Position"),
@@ -531,17 +539,17 @@ unsafe fn note_properties(o: *mut Json) {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
-    let mut fields: [Setting; 5] = [zeroed::<Setting>(); 5];
+    let mut fields: [Setting; 5] = [Setting::default(); 5];
     memcpy(
         (&raw mut fields as *mut Setting) as *mut c_void,
         (&raw mut f as *mut Setting) as *mut c_void,
         size_of::<[Setting; 4]>(),
     );
-    let mut editor: NoteEditor = zeroed::<NoteEditor>();
-    (*(&raw mut fields as *mut Setting).offset(4isize)) = Setting {
+    let mut editor: NoteEditor = NoteEditor::default();
+    fields[4] = Setting {
         page: wide_ptr!("Position"),
         path: c"_length".as_ptr().cast_mut(),
         label: wide_ptr!("Length"),
@@ -550,16 +558,16 @@ unsafe fn note_properties(o: *mut Json) {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut editor.length as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
     let label: bool = is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut());
     if label {
-        (*(&raw mut fields as *mut Setting).offset(2isize)) = Setting {
+        fields[2] = Setting {
             page: wide_ptr!("Position"),
             path: c"_edit".as_ptr().cast_mut(),
             label: wide_ptr!("Edit text after OK"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let draft: *mut Json = copy(o);
@@ -568,7 +576,7 @@ unsafe fn note_properties(o: *mut Json) {
         target: draft,
         fields: &raw mut fields as *mut Setting,
         count: if (label as i32) != 0 { 3 } else { 5 },
-        ..zeroed()
+        ..Default::default()
     };
     editor.ui.context = &raw mut editor as *mut c_void;
     if !label {
@@ -802,7 +810,7 @@ pub unsafe extern "C" fn section_pointer(msg: u32, keys: u64, pixel: V) -> bool 
     return true;
 }
 
-unsafe fn coord(n: f64) -> i32 {
+fn coord(n: f64) -> i32 {
     return clamp(round(n), -8000000i32 as f64, 8000000.0f64) as i32;
 }
 
@@ -944,7 +952,7 @@ pub unsafe extern "C" fn section_overlay() {
     if dc.is_null() {
         return;
     }
-    let mut bi: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
     bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
     bi.bmiHeader.biWidth = app.width;
     bi.bmiHeader.biHeight = app.height;

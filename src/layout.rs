@@ -1,116 +1,112 @@
 use crate::*;
 #[no_mangle]
-pub static mut paper: [PaperSize; 10] = unsafe {
-    [
-        PaperSize {
-            id: c"letter".as_ptr().cast_mut(),
-            w: 8.5f64,
-            h: 11.0f64,
-        },
-        PaperSize {
-            id: c"legal".as_ptr().cast_mut(),
-            w: 8.5f64,
-            h: 14.0f64,
-        },
-        PaperSize {
-            id: c"tabloid".as_ptr().cast_mut(),
-            w: 11.0f64,
-            h: 17.0f64,
-        },
-        PaperSize {
-            id: c"arch-c".as_ptr().cast_mut(),
-            w: 18.0f64,
-            h: 24.0f64,
-        },
-        PaperSize {
-            id: c"arch-d".as_ptr().cast_mut(),
-            w: 24.0f64,
-            h: 36.0f64,
-        },
-        PaperSize {
-            id: c"arch-e".as_ptr().cast_mut(),
-            w: 36.0f64,
-            h: 48.0f64,
-        },
-        PaperSize {
-            id: c"a4".as_ptr().cast_mut(),
-            w: (210.0f64 / 25.4f64),
-            h: (297.0f64 / 25.4f64),
-        },
-        PaperSize {
-            id: c"a3".as_ptr().cast_mut(),
-            w: (297.0f64 / 25.4f64),
-            h: (420.0f64 / 25.4f64),
-        },
-        PaperSize {
-            id: c"a2".as_ptr().cast_mut(),
-            w: (420.0f64 / 25.4f64),
-            h: (594.0f64 / 25.4f64),
-        },
-        PaperSize {
-            id: c"a1".as_ptr().cast_mut(),
-            w: (594.0f64 / 25.4f64),
-            h: (841.0f64 / 25.4f64),
-        },
-    ]
-};
+pub static mut paper: [PaperSize; 10] = [
+    PaperSize {
+        id: c"letter".as_ptr().cast_mut(),
+        w: 8.5f64,
+        h: 11.0f64,
+    },
+    PaperSize {
+        id: c"legal".as_ptr().cast_mut(),
+        w: 8.5f64,
+        h: 14.0f64,
+    },
+    PaperSize {
+        id: c"tabloid".as_ptr().cast_mut(),
+        w: 11.0f64,
+        h: 17.0f64,
+    },
+    PaperSize {
+        id: c"arch-c".as_ptr().cast_mut(),
+        w: 18.0f64,
+        h: 24.0f64,
+    },
+    PaperSize {
+        id: c"arch-d".as_ptr().cast_mut(),
+        w: 24.0f64,
+        h: 36.0f64,
+    },
+    PaperSize {
+        id: c"arch-e".as_ptr().cast_mut(),
+        w: 36.0f64,
+        h: 48.0f64,
+    },
+    PaperSize {
+        id: c"a4".as_ptr().cast_mut(),
+        w: (210.0f64 / 25.4f64),
+        h: (297.0f64 / 25.4f64),
+    },
+    PaperSize {
+        id: c"a3".as_ptr().cast_mut(),
+        w: (297.0f64 / 25.4f64),
+        h: (420.0f64 / 25.4f64),
+    },
+    PaperSize {
+        id: c"a2".as_ptr().cast_mut(),
+        w: (420.0f64 / 25.4f64),
+        h: (594.0f64 / 25.4f64),
+    },
+    PaperSize {
+        id: c"a1".as_ptr().cast_mut(),
+        w: (594.0f64 / 25.4f64),
+        h: (841.0f64 / 25.4f64),
+    },
+];
 #[no_mangle]
-pub static mut scales: [DrawingScale; 13] = unsafe {
-    [
-        DrawingScale {
-            name: c"1/16".as_ptr().cast_mut(),
-            divisor: 192.0f64,
-        },
-        DrawingScale {
-            name: c"3/32".as_ptr().cast_mut(),
-            divisor: 128.0f64,
-        },
-        DrawingScale {
-            name: c"1/8".as_ptr().cast_mut(),
-            divisor: 96.0f64,
-        },
-        DrawingScale {
-            name: c"3/16".as_ptr().cast_mut(),
-            divisor: 64.0f64,
-        },
-        DrawingScale {
-            name: c"1/4".as_ptr().cast_mut(),
-            divisor: 48.0f64,
-        },
-        DrawingScale {
-            name: c"3/8".as_ptr().cast_mut(),
-            divisor: 32.0f64,
-        },
-        DrawingScale {
-            name: c"1/2".as_ptr().cast_mut(),
-            divisor: 24.0f64,
-        },
-        DrawingScale {
-            name: c"3/4".as_ptr().cast_mut(),
-            divisor: 16.0f64,
-        },
-        DrawingScale {
-            name: c"1".as_ptr().cast_mut(),
-            divisor: 12.0f64,
-        },
-        DrawingScale {
-            name: c"1:200".as_ptr().cast_mut(),
-            divisor: 200.0f64,
-        },
-        DrawingScale {
-            name: c"1:100".as_ptr().cast_mut(),
-            divisor: 100.0f64,
-        },
-        DrawingScale {
-            name: c"1:50".as_ptr().cast_mut(),
-            divisor: 50.0f64,
-        },
-        DrawingScale {
-            name: c"1:20".as_ptr().cast_mut(),
-            divisor: 20.0f64,
-        },
-    ]
-};
+pub static mut scales: [DrawingScale; 13] = [
+    DrawingScale {
+        name: c"1/16".as_ptr().cast_mut(),
+        divisor: 192.0f64,
+    },
+    DrawingScale {
+        name: c"3/32".as_ptr().cast_mut(),
+        divisor: 128.0f64,
+    },
+    DrawingScale {
+        name: c"1/8".as_ptr().cast_mut(),
+        divisor: 96.0f64,
+    },
+    DrawingScale {
+        name: c"3/16".as_ptr().cast_mut(),
+        divisor: 64.0f64,
+    },
+    DrawingScale {
+        name: c"1/4".as_ptr().cast_mut(),
+        divisor: 48.0f64,
+    },
+    DrawingScale {
+        name: c"3/8".as_ptr().cast_mut(),
+        divisor: 32.0f64,
+    },
+    DrawingScale {
+        name: c"1/2".as_ptr().cast_mut(),
+        divisor: 24.0f64,
+    },
+    DrawingScale {
+        name: c"3/4".as_ptr().cast_mut(),
+        divisor: 16.0f64,
+    },
+    DrawingScale {
+        name: c"1".as_ptr().cast_mut(),
+        divisor: 12.0f64,
+    },
+    DrawingScale {
+        name: c"1:200".as_ptr().cast_mut(),
+        divisor: 200.0f64,
+    },
+    DrawingScale {
+        name: c"1:100".as_ptr().cast_mut(),
+        divisor: 100.0f64,
+    },
+    DrawingScale {
+        name: c"1:50".as_ptr().cast_mut(),
+        divisor: 50.0f64,
+    },
+    DrawingScale {
+        name: c"1:20".as_ptr().cast_mut(),
+        divisor: 20.0f64,
+    },
+];
 #[no_mangle]
 pub unsafe extern "C" fn scale_index(o: *mut Json) -> i32 {
     {
@@ -199,14 +195,14 @@ pub unsafe extern "C" fn sheet_frame(layout: *mut Json, sheet: *mut Json) -> Pap
     return b;
 }
 
-unsafe fn floor_box(box_: Bounds) -> V {
+fn floor_box(box_: Bounds) -> V {
     return v(
         fmax(12.0f64, (((box_).hi).x - ((box_).lo).x)),
         fmax(12.0f64, (((box_).hi).y - ((box_).lo).y)),
     );
 }
 
-unsafe fn floor_space(b: PaperFrame, title: bool) -> V {
+fn floor_space(b: PaperFrame, title: bool) -> V {
     let x: f64 = ((b).m + (b).pad);
     return v(
         (((b).w - (2.0f64 * x)) - (b).right),
@@ -581,28 +577,27 @@ unsafe fn paper_defaults(s: *mut Json, d: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn two_point_item(o: *mut Json) -> bool {
-    return (((is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0)
-        || ((is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) as i32) != 0));
+    let o = PlanRef::from_raw(o);
+
+    return (((o.is(c"kind", c"line") as i32) != 0) || ((o.is(c"kind", c"dim") as i32) != 0));
 }
 
 unsafe fn known_item(o: *mut Json) -> bool {
-    static mut kinds: [*mut i8; 13] = unsafe {
-        [
-            c"plan".as_ptr().cast_mut(),
-            c"view3d".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
-            c"schedule".as_ptr().cast_mut(),
-            c"text".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
-            c"line".as_ptr().cast_mut(),
-            c"rect".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-            c"cloud".as_ptr().cast_mut(),
-            c"dim".as_ptr().cast_mut(),
-            c"callout".as_ptr().cast_mut(),
-            c"table".as_ptr().cast_mut(),
-        ]
-    };
+    static mut kinds: [*mut i8; 13] = [
+        c"plan".as_ptr().cast_mut(),
+        c"view3d".as_ptr().cast_mut(),
+        c"elevation".as_ptr().cast_mut(),
+        c"schedule".as_ptr().cast_mut(),
+        c"text".as_ptr().cast_mut(),
+        c"image".as_ptr().cast_mut(),
+        c"line".as_ptr().cast_mut(),
+        c"rect".as_ptr().cast_mut(),
+        c"circle".as_ptr().cast_mut(),
+        c"cloud".as_ptr().cast_mut(),
+        c"dim".as_ptr().cast_mut(),
+        c"callout".as_ptr().cast_mut(),
+        c"table".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 13]>() / size_of::<*mut i8>()) as i32)) {
@@ -1465,44 +1460,42 @@ pub unsafe extern "C" fn sheet_hidden(layout: *mut Json, o: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_item_name(o: *mut Json) -> *mut i8 {
-    static mut labels: [[*mut i8; 2]; 13] = unsafe {
+    static mut labels: [[*mut i8; 2]; 13] = [
         [
-            [
-                c"plan".as_ptr().cast_mut(),
-                c"Plan View".as_ptr().cast_mut(),
-            ],
-            [
-                c"view3d".as_ptr().cast_mut(),
-                c"3D View".as_ptr().cast_mut(),
-            ],
-            [
-                c"elevation".as_ptr().cast_mut(),
-                c"Elevation View".as_ptr().cast_mut(),
-            ],
-            [
-                c"schedule".as_ptr().cast_mut(),
-                c"Schedule".as_ptr().cast_mut(),
-            ],
-            [c"text".as_ptr().cast_mut(), c"Text".as_ptr().cast_mut()],
-            [c"image".as_ptr().cast_mut(), c"Picture".as_ptr().cast_mut()],
-            [c"line".as_ptr().cast_mut(), c"Line".as_ptr().cast_mut()],
-            [c"rect".as_ptr().cast_mut(), c"Box".as_ptr().cast_mut()],
-            [c"circle".as_ptr().cast_mut(), c"Circle".as_ptr().cast_mut()],
-            [
-                c"cloud".as_ptr().cast_mut(),
-                c"Revision Cloud".as_ptr().cast_mut(),
-            ],
-            [c"dim".as_ptr().cast_mut(), c"Dimension".as_ptr().cast_mut()],
-            [
-                c"callout".as_ptr().cast_mut(),
-                c"Callout".as_ptr().cast_mut(),
-            ],
-            [
-                c"table".as_ptr().cast_mut(),
-                c"Layout Table".as_ptr().cast_mut(),
-            ],
-        ]
-    };
+            c"plan".as_ptr().cast_mut(),
+            c"Plan View".as_ptr().cast_mut(),
+        ],
+        [
+            c"view3d".as_ptr().cast_mut(),
+            c"3D View".as_ptr().cast_mut(),
+        ],
+        [
+            c"elevation".as_ptr().cast_mut(),
+            c"Elevation View".as_ptr().cast_mut(),
+        ],
+        [
+            c"schedule".as_ptr().cast_mut(),
+            c"Schedule".as_ptr().cast_mut(),
+        ],
+        [c"text".as_ptr().cast_mut(), c"Text".as_ptr().cast_mut()],
+        [c"image".as_ptr().cast_mut(), c"Picture".as_ptr().cast_mut()],
+        [c"line".as_ptr().cast_mut(), c"Line".as_ptr().cast_mut()],
+        [c"rect".as_ptr().cast_mut(), c"Box".as_ptr().cast_mut()],
+        [c"circle".as_ptr().cast_mut(), c"Circle".as_ptr().cast_mut()],
+        [
+            c"cloud".as_ptr().cast_mut(),
+            c"Revision Cloud".as_ptr().cast_mut(),
+        ],
+        [c"dim".as_ptr().cast_mut(), c"Dimension".as_ptr().cast_mut()],
+        [
+            c"callout".as_ptr().cast_mut(),
+            c"Callout".as_ptr().cast_mut(),
+        ],
+        [
+            c"table".as_ptr().cast_mut(),
+            c"Layout Table".as_ptr().cast_mut(),
+        ],
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[*mut i8; 2]; 13]>() / size_of::<[*mut i8; 2]>()) as i32)) {
@@ -1545,7 +1538,7 @@ unsafe fn create_item(layout: *mut Json, s: *mut Json, kind: *mut i8) -> *mut Js
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn sheet_point(pos: V, snap: bool) -> V {
+pub extern "C" fn sheet_point(pos: V, snap: bool) -> V {
     return (if ((snap as i32) != 0) {
         v(
             (round(((pos).x / 0.0625f64)) * 0.0625f64),
@@ -1556,11 +1549,8 @@ pub unsafe extern "C" fn sheet_point(pos: V, snap: bool) -> V {
     });
 }
 
-unsafe fn span(o: *mut Json) -> V {
-    return v(
-        num(o, c"w".as_ptr().cast_mut()),
-        num(o, c"h".as_ptr().cast_mut()),
-    );
+fn span(o: PlanRef<'_>) -> V {
+    return v(o.num(c"w"), o.num(c"h"));
 }
 
 unsafe fn set_span(o: *mut Json, d: V) {
@@ -1581,19 +1571,19 @@ unsafe fn set_box(o: *mut Json, a: V, b: V) {
 
 unsafe fn dimension_shift(o: *mut Json) -> V {
     return mul(
-        perp(unit(span(o))),
+        perp(unit(span(PlanRef::from_raw(o)))),
         (-number(o, c"offset".as_ptr().cast_mut(), 0.375f64)),
     );
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn sheet_bounds(layout: *mut Json, s: *mut Json, o: *mut Json) -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     if (o).is_null() {
         return b;
     }
     let pos: V = xy(o);
-    let mut size: V = span(o);
+    let mut size: V = span(PlanRef::from_raw(o));
     if is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
         (size).y = sheet_text(null_mut::<c_void>(), layout, s, o);
     }
@@ -1647,7 +1637,7 @@ pub unsafe extern "C" fn sheet_hit(layout: *mut Json, s: *mut Json, pos: V, tole
                 }
                 if two_point_item(o) {
                     let mut a: V = xy(o);
-                    let mut z: V = add(a, span(o));
+                    let mut z: V = add(a, span(PlanRef::from_raw(o)));
                     if is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) {
                         let shift: V = dimension_shift(o);
                         if ((dist(pos, closest(pos, a, add(a, shift))) <= tolerance)
@@ -1720,20 +1710,18 @@ pub unsafe extern "C" fn draw_sheet_item(
     from: V,
     to: V,
 ) -> *mut Json {
-    static mut kinds: [*mut i8; 10] = unsafe {
-        [
-            c"text".as_ptr().cast_mut(),
-            c"callout".as_ptr().cast_mut(),
-            c"dim".as_ptr().cast_mut(),
-            c"line".as_ptr().cast_mut(),
-            c"line".as_ptr().cast_mut(),
-            c"rect".as_ptr().cast_mut(),
-            c"circle".as_ptr().cast_mut(),
-            c"cloud".as_ptr().cast_mut(),
-            c"table".as_ptr().cast_mut(),
-            c"table".as_ptr().cast_mut(),
-        ]
-    };
+    static mut kinds: [*mut i8; 10] = [
+        c"text".as_ptr().cast_mut(),
+        c"callout".as_ptr().cast_mut(),
+        c"dim".as_ptr().cast_mut(),
+        c"line".as_ptr().cast_mut(),
+        c"line".as_ptr().cast_mut(),
+        c"rect".as_ptr().cast_mut(),
+        c"circle".as_ptr().cast_mut(),
+        c"cloud".as_ptr().cast_mut(),
+        c"table".as_ptr().cast_mut(),
+        c"table".as_ptr().cast_mut(),
+    ];
     if ((cmd < LY_TEXT) || (cmd > LY_REVISIONS)) {
         return null_mut::<Json>();
     }
@@ -1767,7 +1755,7 @@ pub unsafe extern "C" fn draw_sheet_item(
         );
         setnum(o, c"fontSize".as_ptr().cast_mut(), 10.0f64);
         setnum(o, c"weight".as_ptr().cast_mut(), 0.35f64);
-        setxy(o, sub(from, mul(span(o), 0.5f64)));
+        setxy(o, sub(from, mul(span(PlanRef::from_raw(o)), 0.5f64)));
     } else if ((cmd == LY_PAGES) || (cmd == LY_REVISIONS)) {
         setstr(
             o,
@@ -1852,7 +1840,7 @@ pub unsafe extern "C" fn resize_sheet_item(
     aspect: bool,
 ) {
     let pos: V = xy(original);
-    let size: V = span(original);
+    let size: V = span(PlanRef::from_raw(original));
     let end: V = add(pos, size);
     if two_point_item(original) {
         if ((handle == 2)
@@ -1994,7 +1982,7 @@ pub unsafe extern "C" fn resize_sheet_item(
         ) as i32)
             != 0))
     {
-        let center: V = add(xy(o), mul(span(o), 0.5f64));
+        let center: V = add(xy(o), mul(span(PlanRef::from_raw(o)), 0.5f64));
         let shift: V = mul(
             sub(center, add(pos, mul(size, 0.5f64))),
             (*((&raw mut scales) as *mut DrawingScale).offset(scale_index(original) as isize))
@@ -2032,10 +2020,10 @@ pub unsafe extern "C" fn sheet_dimension(
     out: *mut i8,
 ) {
     let mut divisor: f64 = 1.0f64;
-    let len: f64 = length(span(o));
+    let len: f64 = length(span(PlanRef::from_raw(o)));
     let measure: *mut i8 = text(o, c"measure".as_ptr().cast_mut());
     if (((*measure) == 0) || (strcmp(measure, c"auto".as_ptr().cast_mut()) == 0)) {
-        let pos: V = add(xy(o), mul(span(o), 0.5f64));
+        let pos: V = add(xy(o), mul(span(PlanRef::from_raw(o)), 0.5f64));
         let mut best: f64 = 1.000001f64;
         let items: *mut Json = sheet_items(layout, s);
         {
@@ -2056,7 +2044,7 @@ pub unsafe extern "C" fn sheet_dimension(
                         }
                     }
                     let p: V = xy(a);
-                    let end: V = add(p, span(a));
+                    let end: V = add(p, span(PlanRef::from_raw(a)));
                     let d: f64 = dist(
                         pos,
                         v(
@@ -2287,7 +2275,7 @@ pub unsafe extern "C" fn drawing_setup(p: *mut Json) -> *mut Json {
 
 unsafe fn outline_center(p: *mut Json, level: *mut i8) -> V {
     let a: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut pass: i32 = 0;
         while ((pass < 2) && !(b).valid) {
@@ -2914,20 +2902,18 @@ pub unsafe extern "C" fn elevation_title(side: *mut i8) -> *mut i8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn plan_title(l: *mut Json, buf: *mut i8) {
-    static mut ord: [*mut i8; 10] = unsafe {
-        [
-            c"First".as_ptr().cast_mut(),
-            c"Second".as_ptr().cast_mut(),
-            c"Third".as_ptr().cast_mut(),
-            c"Fourth".as_ptr().cast_mut(),
-            c"Fifth".as_ptr().cast_mut(),
-            c"Sixth".as_ptr().cast_mut(),
-            c"Seventh".as_ptr().cast_mut(),
-            c"Eighth".as_ptr().cast_mut(),
-            c"Ninth".as_ptr().cast_mut(),
-            c"Tenth".as_ptr().cast_mut(),
-        ]
-    };
+    static mut ord: [*mut i8; 10] = [
+        c"First".as_ptr().cast_mut(),
+        c"Second".as_ptr().cast_mut(),
+        c"Third".as_ptr().cast_mut(),
+        c"Fourth".as_ptr().cast_mut(),
+        c"Fifth".as_ptr().cast_mut(),
+        c"Sixth".as_ptr().cast_mut(),
+        c"Seventh".as_ptr().cast_mut(),
+        c"Eighth".as_ptr().cast_mut(),
+        c"Ninth".as_ptr().cast_mut(),
+        c"Tenth".as_ptr().cast_mut(),
+    ];
     let name: *mut i8 = space_after(text(l, c"name".as_ptr().cast_mut()));
     if ((_strnicmp(name, c"floor".as_ptr().cast_mut(), (5usize)) == 0)
         || (_strnicmp(name, c"level".as_ptr().cast_mut(), (5usize)) == 0))
@@ -3076,7 +3062,7 @@ pub unsafe extern "C" fn refit_box(o: *mut Json) {
         c"kind".as_ptr().cast_mut(),
         c"elevation".as_ptr().cast_mut(),
     ) {
-        fit_elevation(o, plot_extent(o), span(o));
+        fit_elevation(o, plot_extent(o), span(PlanRef::from_raw(o)));
         return;
     }
     if !is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) {
@@ -3119,21 +3105,10 @@ pub unsafe extern "C" fn refit_box(o: *mut Json) {
     setnum(o, c"cy".as_ptr().cast_mut(), (c).y);
 }
 
-unsafe fn label_space(o: *mut Json) -> f64 {
-    return (if (((flag(o, c"showTitle".as_ptr().cast_mut()) as i32) != 0)
-        && ((((is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"view3d".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-            || ((is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32) != 0))
-            || ((is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"elevation".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)))
+fn label_space(o: PlanRef<'_>) -> f64 {
+    return (if (((o.flag(c"showTitle") as i32) != 0)
+        && ((((o.is(c"kind", c"view3d") as i32) != 0) || ((o.is(c"kind", c"plan") as i32) != 0))
+            || ((o.is(c"kind", c"elevation") as i32) != 0)))
     {
         0.4f64
     } else {
@@ -3151,8 +3126,8 @@ pub unsafe extern "C" fn adjust_paper(layout: *mut Json, s: *mut Json) {
         while (i < count(items)) {
             {
                 let o: *mut Json = at(items, i);
-                let mut dim: V = span(o);
-                let h: f64 = ((size).y - label_space(o));
+                let mut dim: V = span(PlanRef::from_raw(o));
+                let h: f64 = ((size).y - label_space(PlanRef::from_raw(o)));
                 if (!two_point_item(o) && (((dim).x > (size).x) || ((dim).y > h))) {
                     if (((is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) as i32)
                         != 0)
@@ -3199,7 +3174,7 @@ pub unsafe extern "C" fn adjust_paper(layout: *mut Json, s: *mut Json) {
                         ((area).lo).y,
                         fmax(
                             ((area).lo).y,
-                            ((((area).hi).y - (extent).y) - label_space(o)),
+                            ((((area).hi).y - (extent).y) - label_space(PlanRef::from_raw(o))),
                         ),
                     ),
                 );
@@ -3252,7 +3227,7 @@ pub unsafe extern "C" fn sheet_space(
                     }
                 }
                 (*(taken).offset(n as isize)) = sheet_bounds(layout, s, it);
-                ((*(taken).offset(n as isize)).hi).y += label_space(it);
+                ((*(taken).offset(n as isize)).hi).y += label_space(PlanRef::from_raw(it));
                 n += 1;
             }
             i += 1;
@@ -3351,11 +3326,11 @@ pub unsafe extern "C" fn free_position(layout: *mut Json, s: *mut Json, o: *mut 
         {
             {
                 let dim: V = mul(
-                    span(o),
+                    span(PlanRef::from_raw(o)),
                     (*((&raw mut factors) as *mut f64).offset(pass as isize)),
                 );
-                let size: V = add(dim, v(0.0f64, label_space(o)));
-                let mut p: V = zeroed::<V>();
+                let size: V = add(dim, v(0.0f64, label_space(PlanRef::from_raw(o))));
+                let mut p: V = V::default();
                 if sheet_space(layout, s, o, size, 0.12f64, (&raw mut p)) {
                     setxy(o, p);
                     set_span(o, dim);
@@ -3379,7 +3354,7 @@ pub unsafe extern "C" fn sheet_grips(
     }
     if two_point_item(o) {
         (*(out).offset(0isize)) = xy(o);
-        (*(out).offset(1isize)) = add((*(out).offset(0isize)), span(o));
+        (*(out).offset(1isize)) = add((*(out).offset(0isize)), span(PlanRef::from_raw(o)));
         (*(out).offset(2isize)) = add(
             mul(
                 add((*(out).offset(0isize)), (*(out).offset(1isize))),
@@ -3419,19 +3394,17 @@ notes, image assets and render settings. */
 
 #[no_mangle]
 pub unsafe extern "C" fn link_sheet_camera(o: *mut Json, source: *mut Json) {
-    static mut keys: [*mut i8; 9] = unsafe {
-        [
-            c"kind".as_ptr().cast_mut(),
-            c"view".as_ptr().cast_mut(),
-            c"position".as_ptr().cast_mut(),
-            c"target".as_ptr().cast_mut(),
-            c"fov".as_ptr().cast_mut(),
-            c"clip".as_ptr().cast_mut(),
-            c"section".as_ptr().cast_mut(),
-            c"levelId".as_ptr().cast_mut(),
-            c"showCeilings".as_ptr().cast_mut(),
-        ]
-    };
+    static mut keys: [*mut i8; 9] = [
+        c"kind".as_ptr().cast_mut(),
+        c"view".as_ptr().cast_mut(),
+        c"position".as_ptr().cast_mut(),
+        c"target".as_ptr().cast_mut(),
+        c"fov".as_ptr().cast_mut(),
+        c"clip".as_ptr().cast_mut(),
+        c"section".as_ptr().cast_mut(),
+        c"levelId".as_ptr().cast_mut(),
+        c"showCeilings".as_ptr().cast_mut(),
+    ];
     setstr(o, c"cameraId".as_ptr().cast_mut(), id(source));
     if ((get(source, c"position".as_ptr().cast_mut())).is_null()
         || (get(source, c"target".as_ptr().cast_mut())).is_null())
@@ -3575,10 +3548,10 @@ pub unsafe extern "C" fn sheet_placement(
     snap: bool,
 ) -> V {
     let area: Bounds = content_area(layout, s);
-    let dim: V = span(o);
+    let dim: V = span(PlanRef::from_raw(o));
     let pos: V = sheet_point(sub(center, mul(dim, 0.5f64)), snap);
     let mut last: V = sub((area).hi, dim);
-    (last).y -= label_space(o);
+    (last).y -= label_space(PlanRef::from_raw(o));
     return v(
         clamp((pos).x, ((area).lo).x, fmax(((area).lo).x, (last).x)),
         clamp((pos).y, ((area).lo).y, fmax(((area).lo).y, (last).y)),
@@ -3586,7 +3559,7 @@ pub unsafe extern "C" fn sheet_placement(
 }
 
 unsafe fn static_picture(layout: *mut Json, o: *mut Json, camera: *mut Json) -> bool {
-    let dim: V = span(o);
+    let dim: V = span(PlanRef::from_raw(o));
     let factor: f64 = fmin(160.0f64, (3000.0f64 / fmax((dim).x, (dim).y)));
     let w: i32 = (fmax(1.0f64, round(((dim).x * factor))) as i32);
     let h: i32 = (fmax(1.0f64, round(((dim).y * factor))) as i32);
@@ -3688,7 +3661,7 @@ pub unsafe extern "C" fn send_sheet_view(
                 (*((&raw mut scales) as *mut DrawingScale).offset(scale as isize)).name,
             );
         }
-        let dim: V = span(o);
+        let dim: V = span(PlanRef::from_raw(o));
         let mut size: V = dim;
         if !(source).is_null() {
             let h: f64 = clamp(
@@ -3761,7 +3734,7 @@ pub unsafe extern "C" fn send_sheet_view(
     }
     let mut o: *mut Json = sheet_view(layout, s, LY_3D, source, null_mut::<i8>());
     if !(o).is_null() {
-        let dim: V = span(o);
+        let dim: V = span(PlanRef::from_raw(o));
         let size: V = mul(
             dim,
             fmin(1.0f64, fmax((4.0f64 / fmax((dim).x, 0.05f64)), 0.55f64)),
@@ -3872,8 +3845,8 @@ unsafe fn level_plan_kind(l: *mut Json) -> i32 {
     return 0;
 }
 
-unsafe fn room_for_sheet(layout: *mut Json) -> bool {
-    return (count(get(layout, c"sheets".as_ptr().cast_mut())) < 128);
+fn room_for_sheet(layout: PlanRef<'_>) -> bool {
+    return (layout.field(c"sheets").count() < 128);
 }
 
 unsafe fn default_plan_page(
@@ -3882,7 +3855,7 @@ unsafe fn default_plan_page(
     name: *mut i8,
     layer: *mut i8,
 ) -> bool {
-    if !room_for_sheet(layout) {
+    if !room_for_sheet(PlanRef::from_raw(layout)) {
         return false;
     }
     let s: *mut Json = new_sheet(layout, false);
@@ -3903,7 +3876,7 @@ unsafe fn default_plan_page(
 }
 
 unsafe fn default_elevations(layout: *mut Json) -> bool {
-    if !room_for_sheet(layout) {
+    if !room_for_sheet(PlanRef::from_raw(layout)) {
         return false;
     }
     let s: *mut Json = new_sheet(layout, false);
@@ -3929,7 +3902,7 @@ pub unsafe extern "C" fn sheet_elevations(
         return false;
     }
     let area: Bounds = content_area(layout, s);
-    let mut boxes: [Bounds; 4] = [zeroed::<Bounds>(); 4];
+    let mut boxes: [Bounds; 4] = [Bounds::default(); 4];
     let size: V = mul(sub(sub((area).hi, (area).lo), v(0.5f64, 1.3f64)), 0.5f64);
     let mut sides: [*mut i8; 4] = [
         c"front".as_ptr().cast_mut(),
@@ -4072,7 +4045,7 @@ unsafe fn overview_pose(p: *mut Json, rear: bool) -> *mut Json {
 }
 
 unsafe fn default_3d(layout: *mut Json) -> bool {
-    if !room_for_sheet(layout) {
+    if !room_for_sheet(PlanRef::from_raw(layout)) {
         return false;
     }
     let s: *mut Json = new_sheet(layout, false);

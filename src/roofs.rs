@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Border {
     pub a: V,
     pub b: V,
@@ -19,18 +19,18 @@ struct Boundary {
     pub n: i32,
     pub overflow: bool,
 }
-unsafe fn rounded_point(p: V) -> V {
+fn rounded_point(p: V) -> V {
     return v(
         round(p.x * 10000.0f64) / 10000.0f64,
         round(p.y * 10000.0f64) / 10000.0f64,
     );
 }
 
-unsafe fn center_of(a: V, b: V) -> V {
+fn center_of(a: V, b: V) -> V {
     return mul(add(a, b), 0.5f64);
 }
 
-unsafe fn edge_dir(e: Border) -> V {
+fn edge_dir(e: Border) -> V {
     return unit(sub(e.b, e.a));
 }
 
@@ -51,12 +51,11 @@ unsafe fn add_edge(set: *mut Boundary, edge: Border) {
         (*set).overflow = true;
         return;
     }
-    (*(&raw mut (*set).edge as *mut Border).offset({
-        let place = &raw mut (*set).n;
-        let old = *place;
-        *place += 1;
+    (*set).edge[{
+        let old = (*set).n;
+        (*set).n += 1;
         old
-    } as isize)) = edge;
+    } as usize] = edge;
 }
 
 unsafe fn next_loop(set: *mut Boundary, start: i32, out: *mut Border) -> i32 {
@@ -68,9 +67,8 @@ unsafe fn next_loop(set: *mut Boundary, start: i32, out: *mut Border) -> i32 {
         }
         let e: *mut Border = (&raw mut (*set).edge as *mut Border).offset(current as isize);
         (*out.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = *e;
         (*e).used = true;
@@ -83,7 +81,7 @@ unsafe fn next_loop(set: *mut Boundary, start: i32, out: *mut Border) -> i32 {
             let mut j: i32 = 0;
             'cycle2: while j < (*set).n {
                 {
-                    let t: Border = *(&raw mut (*set).edge as *mut Border).offset(j as isize);
+                    let t: Border = (*set).edge[j as usize];
                     if (t.used as i32) != 0 || dist((*e).b, t.a) > 0.02f64 {
                         {
                             j += 1;
@@ -135,7 +133,7 @@ unsafe fn border_corner(prev: Border, cur: Border) -> V {
             num(cur.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
         ),
     );
-    let mut out: V = zeroed::<V>();
+    let mut out: V = V::default();
     return (if ((line_cross(a, d, b, e, &raw mut out) as i32) != 0 && dist(out, b) < 1200.0f64) {
         out
     } else {
@@ -179,7 +177,7 @@ unsafe fn footprint_borders(
                             wall: e.wall,
                             upper: upper,
                             bearing: round(h * 1000.0f64) / 1000.0f64,
-                            ..zeroed()
+                            ..Default::default()
                         },
                     );
                 }
@@ -196,7 +194,7 @@ unsafe fn footprint_borders(
         let mut i: i32 = 0;
         'cycle2: while i < (*raw).n {
             {
-                if (*(&raw mut (*raw).edge as *mut Border).offset(i as isize)).used {
+                if (*raw).edge[i as usize].used {
                     {
                         i += 1;
                         continue 'cycle2;
@@ -330,13 +328,13 @@ unsafe fn gable_bumps(p: *mut Json, level: *mut Json, all: *mut Boundary) {
                         add_edge(
                             all,
                             Border {
-                                a: *(&raw mut q as *mut V).offset(k as isize),
-                                b: *(&raw mut q as *mut V).offset(((k + 1) % 4) as isize),
+                                a: q[k as usize],
+                                b: q[((k + 1) % 4) as usize],
                                 line: if k == 3 { null_mut::<Json>() } else { line },
                                 gable: k == 1 && !alcove,
                                 line_depth: best,
                                 bearing: h,
-                                ..zeroed()
+                                ..Default::default()
                             },
                         );
                         k += 1;
@@ -354,7 +352,7 @@ unsafe fn region_inside(all: *mut Boundary, q: V) -> bool {
         let mut i: i32 = 0;
         'cycle1: while i < (*all).n {
             {
-                let e: Border = *(&raw mut (*all).edge as *mut Border).offset(i as isize);
+                let e: Border = (*all).edge[i as usize];
                 if ((e.a.y > q.y) as i32) == ((e.b.y > q.y) as i32) {
                     {
                         i += 1;
@@ -362,16 +360,14 @@ unsafe fn region_inside(all: *mut Boundary, q: V) -> bool {
                     }
                 }
                 if e.a.x + ((q.y - e.a.y) * (e.b.x - e.a.x)) / (e.b.y - e.a.y) > q.x {
-                    *(&raw mut winding as *mut i32)
-                        .offset((if (e.upper as i32) != 0 { 1 } else { 0 }) as isize) +=
+                    winding[(if (e.upper as i32) != 0 { 1 } else { 0 }) as usize] +=
                         if e.b.y > e.a.y { 1 } else { (-1i32) };
                 }
             }
             i += 1;
         }
     }
-    return (*(&raw mut winding as *mut i32).offset(0isize)) > 0
-        && (*(&raw mut winding as *mut i32).offset(1isize)) == 0;
+    return winding[0] > 0 && winding[1] == 0;
 }
 
 unsafe extern "C" fn sort_number(a: *mut c_void, b: *mut c_void) -> i32 {
@@ -395,7 +391,7 @@ unsafe fn difference(all: *mut Boundary, result: *mut Boundary) -> bool {
         let mut i: i32 = 0;
         while i < (*all).n {
             {
-                let e: Border = *(&raw mut (*all).edge as *mut Border).offset(i as isize);
+                let e: Border = (*all).edge[i as usize];
                 let axis: V = edge_dir(e);
                 let len: f64 = dist(e.a, e.b);
                 (*cuts.offset(0isize)) = 0.0f64;
@@ -411,8 +407,7 @@ unsafe fn difference(all: *mut Boundary, result: *mut Boundary) -> bool {
                                     continue 'cycle2;
                                 }
                             }
-                            let t: Border =
-                                *(&raw mut (*all).edge as *mut Border).offset(j as isize);
+                            let t: Border = (*all).edge[j as usize];
                             let u: V = sub(t.b, t.a);
                             let delta: V = sub(t.a, e.a);
                             let det: f64 = cross(axis, u);
@@ -424,15 +419,13 @@ unsafe fn difference(all: *mut Boundary, result: *mut Boundary) -> bool {
                                     }
                                 }
                                 (*cuts.offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = n;
+                                    n += 1;
                                     old
                                 } as isize)) = clamp(dot(delta, axis), 0.0f64, len);
                                 (*cuts.offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = n;
+                                    n += 1;
                                     old
                                 } as isize)) = clamp(dot(sub(t.b, e.a), axis), 0.0f64, len);
                             } else {
@@ -440,9 +433,8 @@ unsafe fn difference(all: *mut Boundary, result: *mut Boundary) -> bool {
                                 let y: f64 = cross(delta, axis) / det;
                                 if y >= (-1e-05f64) && y <= 1.00001f64 && x > 0.0f64 && x < len {
                                     (*cuts.offset({
-                                        let place = &raw mut n;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = n;
+                                        n += 1;
                                         old
                                     }
                                         as isize)) = x;
@@ -636,27 +628,18 @@ unsafe fn clean_loop(loop_: *mut Border, mut n: i32, s: *mut Json) -> i32 {
     return n;
 }
 
-unsafe fn rise_allowance(s: *mut Json) -> f64 {
-    return num(s, c"roofRaiseLower".as_ptr().cast_mut())
-        + (if (is(
-            s,
-            c"roofFraming".as_ptr().cast_mut(),
-            c"trusses".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            num(s, c"roofHeelHeight".as_ptr().cast_mut())
+fn rise_allowance(s: PlanRef<'_>) -> f64 {
+    return s.num(c"roofRaiseLower")
+        + (if (s.is(c"roofFraming", c"trusses") as i32) != 0 {
+            s.num(c"roofHeelHeight")
         } else {
-            num(s, c"roofRaiseOffPlate".as_ptr().cast_mut())
+            s.num(c"roofRaiseOffPlate")
         });
 }
 
-unsafe fn square_depth(s: *mut Json, pitch: f64) -> f64 {
-    return clamp(
-        number(s, c"roofThickness".as_ptr().cast_mut(), 8.75f64),
-        0.01f64,
-        1200.0f64,
-    ) * hypot(1.0f64, pitch / 12.0f64);
+fn square_depth(s: PlanRef<'_>, pitch: f64) -> f64 {
+    return clamp(s.number(c"roofThickness", 8.75f64), 0.01f64, 1200.0f64)
+        * hypot(1.0f64, pitch / 12.0f64);
 }
 
 unsafe fn roof_cover(s: *mut Json, pitch: f64) -> *mut i8 {
@@ -689,7 +672,7 @@ unsafe fn set_style(
     }
     let mut high: i32 = 0;
     let mut max: f64 = 0.0f64;
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         'cycle1: while i < n {
@@ -743,7 +726,7 @@ unsafe fn set_style(
                     e.bearing
                 } else {
                     num(wall, c"height".as_ptr().cast_mut())
-                }) + square_depth(s, pitch);
+                }) + square_depth(PlanRef::from_raw(s), pitch);
                 if strcmp(style, c"flat".as_ptr().cast_mut()) == 0 {
                     setnum(r, c"pitch".as_ptr().cast_mut(), 0.0f64);
                 } else if strcmp(style, c"shed".as_ptr().cast_mut()) == 0 {
@@ -814,8 +797,7 @@ unsafe fn set_style(
                     let mut j: i32 = 0;
                     'cycle3: while j < (*source).n {
                         {
-                            let part: Border =
-                                *(&raw mut (*source).edge as *mut Border).offset(j as isize);
+                            let part: Border = (*source).edge[j as usize];
                             if part.wall.is_null()
                                 || (part.upper as i32) != 0
                                 || fabs(cross(edge_dir(part), d)) > 0.002f64
@@ -909,8 +891,8 @@ unsafe fn build_edge(edge: Border, level: *mut Json, s: *mut Json, plain: bool) 
         wall: if !w.is_null() { w } else { edge.line },
         base: num(level, c"elevation".as_ptr().cast_mut())
             + h
-            + square_depth(s, pitch)
-            + rise_allowance(s),
+            + square_depth(PlanRef::from_raw(s), pitch)
+            + rise_allowance(PlanRef::from_raw(s)),
         pitch: clamp(
             number(r, c"pitch".as_ptr().cast_mut(), pitch),
             0.0f64,
@@ -920,7 +902,7 @@ unsafe fn build_edge(edge: Border, level: *mut Json, s: *mut Json, plain: bool) 
             || (gable as i32) != 0
             || (flag(r, c"shedHigh".as_ptr().cast_mut()) as i32) != 0,
         abut: edge.upper,
-        ..zeroed()
+        ..Default::default()
     };
     let eave: f64 = number(s, c"eaveOverhang".as_ptr().cast_mut(), 18.0f64);
     if result.fixed {
@@ -1072,7 +1054,7 @@ unsafe fn roof_data(
     setnum(
         o,
         c"thickness".as_ptr().cast_mut(),
-        round(square_depth(s, pitch) * 10000.0f64) / 10000.0f64,
+        round(square_depth(PlanRef::from_raw(s), pitch) * 10000.0f64) / 10000.0f64,
     );
     setnum(
         o,
@@ -1099,7 +1081,7 @@ unsafe fn roof_data(
     return o;
 }
 
-unsafe fn on_line(a: V, b: V, normal: V, c: f64) -> bool {
+fn on_line(a: V, b: V, normal: V, c: f64) -> bool {
     return fabs(dot(a, normal) - c) < 0.01f64 && fabs(dot(b, normal) - c) < 0.01f64;
 }
 
@@ -1146,7 +1128,7 @@ unsafe fn edge_offset(q: *mut V, n: i32, shift: *mut f64) -> *mut Json {
                     *q.offset(i as isize),
                     mul(perp(b), *shift.offset(i as isize)),
                 );
-                let mut result: V = zeroed::<V>();
+                let mut result: V = V::default();
                 if !line_cross(first, a, second, b, &raw mut result)
                     || dist(result, *q.offset(i as isize)) > 100000.0f64
                 {
@@ -1291,16 +1273,14 @@ unsafe fn flat_region(draft: *mut Draft) -> bool {
             'cycle2: loop {
                 {
                     let edge: RoofEdge = *(*draft).edges.offset({
-                        let place = &raw mut i;
-                        let old = *place;
-                        *place += 1;
+                        let old = i;
+                        i += 1;
                         old
                     } as isize);
                     (*q.offset(n as isize)) = edge.a;
                     (*shift.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = -edge.overhang;
                     if edge.next == start {
@@ -1338,7 +1318,7 @@ unsafe fn flat_region(draft: *mut Draft) -> bool {
         normal,
         (e.base
             - square_depth(
-                (*draft).s,
+                PlanRef::from_raw((*draft).s),
                 number((*draft).s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
             ))
             + number((*draft).s, c"roofThickness".as_ptr().cast_mut(), 8.75f64),
@@ -1468,10 +1448,7 @@ unsafe fn make_returns(d: *mut Draft, n: i32) {
                                             while t < (if k != 0 { 3 } else { 4 }) {
                                                 push(
                                                     ring,
-                                                    point(rounded_point(
-                                                        *(&raw mut corners as *mut V)
-                                                            .offset(t as isize),
-                                                    )),
+                                                    point(rounded_point(corners[t as usize])),
                                                 );
                                                 t += 1;
                                             }
@@ -1577,7 +1554,7 @@ unsafe fn make_returns(d: *mut Draft, n: i32) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Extension {
     pub run: *mut Border,
     pub n: i32,
@@ -1700,16 +1677,14 @@ unsafe fn collapse_bays(ring: *mut Border, mut n: i32, out: *mut Extension, nr: 
                                     while j < 3 {
                                         {
                                             (*temp.offset(m as isize)) = front;
-                                            (*temp.offset(m as isize)).a =
-                                                *(&raw mut q as *mut V).offset(j as isize);
+                                            (*temp.offset(m as isize)).a = q[j as usize];
                                             (*temp.offset({
-                                                let place = &raw mut m;
-                                                let old = *place;
-                                                *place += 1;
+                                                let old = m;
+                                                m += 1;
                                                 old
                                             }
                                                 as isize))
-                                            .b = *(&raw mut q as *mut V).offset((j + 1) as isize);
+                                            .b = q[(j + 1) as usize];
                                         }
                                         j += 1;
                                     }
@@ -1745,9 +1720,8 @@ unsafe fn collapse_bays(ring: *mut Border, mut n: i32, out: *mut Extension, nr: 
                                 (*temp.offset(m as isize)) = before;
                                 (*temp.offset(m as isize)).a = before.b;
                                 (*temp.offset({
-                                    let place = &raw mut m;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = m;
+                                    m += 1;
                                     old
                                 } as isize))
                                 .b = after.a;
@@ -1756,9 +1730,8 @@ unsafe fn collapse_bays(ring: *mut Border, mut n: i32, out: *mut Extension, nr: 
                                 let mut j: i32 = cnt;
                                 while j < n {
                                     (*temp.offset({
-                                        let place = &raw mut m;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = m;
+                                        m += 1;
                                         old
                                     }
                                         as isize)) = *ring.offset(((i + j) % n) as isize);
@@ -1885,7 +1858,7 @@ unsafe fn extend_plane(d: *mut Draft, x: Extension, start: i32) -> bool {
             {
                 let mut line: V = first;
                 let mut next: V = dir;
-                let mut corner: V = zeroed::<V>();
+                let mut corner: V = V::default();
                 if j < x.n {
                     let e: Border = *x.run.offset(j as isize);
                     next = edge_dir(e);
@@ -1939,7 +1912,7 @@ struct Seam {
     pub reverse: bool,
     pub internal: bool,
 }
-unsafe fn roof_point_order(a: V, b: V) -> i32 {
+fn roof_point_order(a: V, b: V) -> i32 {
     return (if a.x != b.x {
         (((a.x > b.x) as i32) - ((a.x < b.x) as i32))
     } else {
@@ -1992,7 +1965,7 @@ unsafe fn same_surface(a: *mut Json, b: *mut Json) -> bool {
         ) < 0.001f64;
 }
 
-unsafe fn seam_point(p: V) -> V {
+fn seam_point(p: V) -> V {
     return v(
         floor(p.x * 100.0f64 + 0.5f64),
         floor(p.y * 100.0f64 + 0.5f64),
@@ -2037,9 +2010,8 @@ unsafe fn merge_slopes(out: *mut Json, start: i32) {
                             let y: V = seam_point(b);
                             let reverse: bool = roof_point_order(x, y) > 0;
                             (*edges.offset({
-                                let place = &raw mut used;
-                                let old = *place;
-                                *place += 1;
+                                let old = used;
+                                used += 1;
                                 old
                             } as isize)) = Seam {
                                 a: a,
@@ -2140,9 +2112,8 @@ unsafe fn merge_slopes(out: *mut Json, start: i32) {
                 let mut joined: bool = false;
                 while (j < total && (*edges.offset(j as isize)).group == group) {
                     let edge: Seam = *edges.offset({
-                        let place = &raw mut j;
-                        let old = *place;
-                        *place += 1;
+                        let old = j;
+                        j += 1;
                         old
                     } as isize);
                     if edge.internal {
@@ -2153,7 +2124,7 @@ unsafe fn merge_slopes(out: *mut Json, start: i32) {
                             Border {
                                 a: edge.a,
                                 b: edge.b,
-                                ..zeroed()
+                                ..Default::default()
                             },
                         );
                     }
@@ -2260,9 +2231,8 @@ unsafe fn generate_region(
                                 ((*d).n + 1)
                             };
                             (*(*d).edges.offset({
-                                let place = &raw mut (*d).n;
-                                let old = *place;
-                                *place += 1;
+                                let old = (*d).n;
+                                (*d).n += 1;
                                 old
                             } as isize)) = edge;
                             if !edge.fixed {
@@ -2346,7 +2316,7 @@ unsafe fn build_level_roofs(
         let mut i: i32 = 0;
         'cycle1: while i < (*result).n {
             {
-                if (*(&raw mut (*result).edge as *mut Border).offset(i as isize)).used {
+                if (*result).edge[i as usize].used {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -2376,9 +2346,8 @@ unsafe fn build_level_roofs(
                     set_style(buf, n, style, s, all);
                 }
                 (*rings.offset({
-                    let place = &raw mut nr;
-                    let old = *place;
-                    *place += 1;
+                    let old = nr;
+                    nr += 1;
                     old
                 } as isize)) = RegionRing {
                     start: total,
@@ -2463,7 +2432,7 @@ unsafe fn build_level_roofs(
                     }
                 }
                 let before: i32 = count(out);
-                let mut ext: [Extension; 24] = [zeroed::<Extension>(); 24];
+                let mut ext: [Extension; 24] = [Extension::default(); 24];
                 let mut ne: i32 = 0;
                 let start: i32 = (*rings.offset(i as isize)).start;
                 let n: i32 = (*rings.offset(i as isize)).n;
@@ -2484,16 +2453,9 @@ unsafe fn build_level_roofs(
                     while t < ne {
                         {
                             if ok {
-                                ok = extend_plane(
-                                    &raw mut d,
-                                    *(&raw mut ext as *mut Extension).offset(t as isize),
-                                    before,
-                                );
+                                ok = extend_plane(&raw mut d, ext[t as usize], before);
                             }
-                            free(
-                                (*(&raw mut ext as *mut Extension).offset(t as isize)).run
-                                    as *mut c_void,
-                            );
+                            free(ext[t as usize].run as *mut c_void);
                         }
                         t += 1;
                     }
@@ -2624,7 +2586,7 @@ unsafe fn retained(s: *mut Json, r: *mut Json) -> bool {
 
 unsafe fn masked(s: *mut Json, r: *mut Json, planes: *mut Json) -> bool {
     let ring: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-    let mut center: V = zeroed::<V>();
+    let mut center: V = V::default();
     {
         let mut i: i32 = 0;
         while i < count(ring) {
@@ -2809,13 +2771,8 @@ pub unsafe extern "C" fn rebuild_roofs(p: *mut Json, style: *mut i8, fallback: *
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        if get(
-                            draft,
-                            *(&raw mut generated as *mut *mut i8).offset(j as isize),
-                        )
-                        .is_null()
-                        {
-                            unset(r, *(&raw mut generated as *mut *mut i8).offset(j as isize));
+                        if get(draft, generated[j as usize]).is_null() {
+                            unset(r, generated[j as usize]);
                         }
                         j += 1;
                     }
@@ -3011,8 +2968,8 @@ unsafe fn joined_ring(plane: *mut Json, pos: V, p: V, d: V) -> *mut Json {
     let before: f64 = ring_area(q, n);
     let a: V = *q.offset((((k + n) - 1) % n) as isize);
     let b: V = *q.offset(((k + 2) % n) as isize);
-    let mut x: V = zeroed::<V>();
-    let mut y: V = zeroed::<V>();
+    let mut x: V = V::default();
+    let mut y: V = V::default();
     let mut result: *mut Json = null_mut::<Json>();
     if (line_cross(a, sub(*q.offset(k as isize), a), p, d, &raw mut x) as i32) != 0
         && (line_cross(
@@ -3261,9 +3218,8 @@ unsafe fn dormer_profile(
     let mut n: i32 = 0;
     if eave > 0.0001f64 {
         (*q.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = v((-hw) - eave, (-k) * eave);
     }
@@ -3271,9 +3227,8 @@ unsafe fn dormer_profile(
         let angle: f64 = atan(k);
         let r: f64 = hw / sin(angle);
         (*q.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = v(-hw, 0.0f64);
         {
@@ -3282,9 +3237,8 @@ unsafe fn dormer_profile(
                 {
                     let phi: f64 = angle * (1.0f64 - (i as f64) / 6.0f64);
                     (*q.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = v((-r) * sin(phi), r * (cos(phi) - cos(angle)));
                 }
@@ -3294,9 +3248,8 @@ unsafe fn dormer_profile(
     } else {
         if n == 0 {
             (*q.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = v(-hw, 0.0f64);
         }
@@ -3304,16 +3257,14 @@ unsafe fn dormer_profile(
             || strcmp(kind, c"gambrel".as_ptr().cast_mut()) == 0;
         if two {
             (*q.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = v((-hw) + inset, k * inset);
         }
         (*q.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = v(
             0.0f64,
@@ -3336,7 +3287,7 @@ unsafe fn ridge_distance(host: *mut Json, origin: V, up: V) -> f64 {
             {
                 let a: V = xy(at(ring, i));
                 let b: V = xy(at(ring, (i + 1) % count(ring)));
-                let mut q: V = zeroed::<V>();
+                let mut q: V = V::default();
                 if !line_cross(origin, up, a, sub(b, a), &raw mut q)
                     || dist(closest(q, a, b), q) > 0.01f64
                 {
@@ -3365,7 +3316,7 @@ pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Js
     }
     let u: V = pt(host, c"up".as_ptr().cast_mut());
     let origin: V = pt(dm, c"at".as_ptr().cast_mut());
-    let mut q: [V; 8] = [zeroed::<V>(); 8];
+    let mut q: [V; 8] = [V::default(); 8];
     let h: f64 = roof_z(host, origin);
     let mut height: f64 = clamp(
         number(dm, c"wallHeight".as_ptr().cast_mut(), 48.0f64),
@@ -3420,8 +3371,9 @@ pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Js
     let s: *mut Json = settings(p);
     let span: f64 = ridge_distance(host, origin, u);
     if shed {
-        let fit: f64 =
-            12.0f64 * (k - (height + square_depth(s, pitch)) / fmax(1.0f64, 0.9f64 * span));
+        let fit: f64 = 12.0f64
+            * (k - (height + square_depth(PlanRef::from_raw(s), pitch))
+                / fmax(1.0f64, 0.9f64 * span));
         pitch = fmax(0.5f64, fmin(fmin(pitch, fit), main_pitch - 1.0f64));
         if k - pitch / 12.0f64 < 0.02f64 {
             return null_mut::<Json>();
@@ -3429,19 +3381,13 @@ pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Js
     } else {
         pitch = fmax(2.0f64, pitch);
         let mut n: i32 = dormer_profile(&raw mut q as *mut V, kind, hw, eave, pitch, upper, inset);
-        let limit: f64 = k * span - 4.0f64 - square_depth(s, pitch);
-        if height + (*(&raw mut q as *mut V).offset((n - 1) as isize)).y > limit {
-            height = fmax(
-                fmin(24.0f64, height),
-                limit - (*(&raw mut q as *mut V).offset((n - 1) as isize)).y,
-            );
+        let limit: f64 = k * span - 4.0f64 - square_depth(PlanRef::from_raw(s), pitch);
+        if height + q[(n - 1) as usize].y > limit {
+            height = fmax(fmin(24.0f64, height), limit - q[(n - 1) as usize].y);
         }
         {
             let mut i: i32 = 0;
-            while (i < 60
-                && (*(&raw mut q as *mut V).offset((n - 1) as isize)).y > limit - height
-                && pitch > 2.0f64)
-            {
+            while (i < 60 && q[(n - 1) as usize].y > limit - height && pitch > 2.0f64) {
                 {
                     pitch = fmax(2.0f64, pitch * 0.95f64 - 0.05f64);
                     upper = if (two as i32) != 0 {
@@ -3457,9 +3403,9 @@ pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Js
     }
     let n: i32 = dormer_profile(&raw mut q as *mut V, kind, hw, eave, pitch, upper, inset);
     let plate: f64 = h + height;
-    let base: f64 = plate + square_depth(s, pitch);
+    let base: f64 = plate + square_depth(PlanRef::from_raw(s), pitch);
     let slope: f64 = pitch / 12.0f64;
-    let end: f64 = ((base + (*(&raw mut q as *mut V).offset((n - 1) as isize)).y) - h) / k;
+    let end: f64 = ((base + q[(n - 1) as usize].y) - h) / k;
     let edge: f64 = (base - slope * eave - h) / k;
     if end <= hw + 1.0f64 {
         if strcmp(kind, c"hip".as_ptr().cast_mut()) == 0 {
@@ -3610,8 +3556,8 @@ pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Js
                 let mut i: i32 = 1;
                 while i < n {
                     {
-                        let prev: V = *(&raw mut q as *mut V).offset((i - 1) as isize);
-                        let cur: V = *(&raw mut q as *mut V).offset(i as isize);
+                        let prev: V = q[(i - 1) as usize];
+                        let cur: V = q[i as usize];
                         let m: f64 = (cur.y - prev.y) / fmax(1e-06f64, cur.x - prev.x);
                         let bx: f64 = if i == 1 { fmin(-hw, cur.x) } else { prev.x };
                         let mut rect: [V; 4] = [
@@ -3650,13 +3596,13 @@ pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Js
         {
             let mut i: i32 = 0;
             while i < n - 1 {
-                if (*(&raw mut q as *mut V).offset(i as isize)).x > (-hw) + 1e-05f64 {
+                if q[i as usize].x > (-hw) + 1e-05f64 {
                     push(
                         hole,
                         point(dormer_point(
                             &raw mut frame,
-                            -(*(&raw mut q as *mut V).offset(i as isize)).x,
-                            ((base + (*(&raw mut q as *mut V).offset(i as isize)).y) - h) / k,
+                            -q[i as usize].x,
+                            ((base + q[i as usize].y) - h) / k,
                         )),
                     );
                 }
@@ -3667,13 +3613,13 @@ pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Js
         {
             let mut i: i32 = n - 2;
             while i >= 0 {
-                if (*(&raw mut q as *mut V).offset(i as isize)).x > (-hw) + 1e-05f64 {
+                if q[i as usize].x > (-hw) + 1e-05f64 {
                     push(
                         hole,
                         point(dormer_point(
                             &raw mut frame,
-                            (*(&raw mut q as *mut V).offset(i as isize)).x,
-                            ((base + (*(&raw mut q as *mut V).offset(i as isize)).y) - h) / k,
+                            q[i as usize].x,
+                            ((base + q[i as usize].y) - h) / k,
                         )),
                     );
                 }
@@ -3697,20 +3643,15 @@ pub unsafe extern "C" fn dormer_model(p: *mut Json, dm: *mut Json, host: *mut Js
         {
             let mut i: i32 = 1;
             while i < n {
-                if (*(&raw mut q as *mut V).offset(i as isize)).x > (-hw) + 1e-05f64 {
-                    let m: f64 = ((*(&raw mut q as *mut V).offset(i as isize)).y
-                        - (*(&raw mut q as *mut V).offset((i - 1) as isize)).y)
-                        / fmax(
-                            1e-06f64,
-                            (*(&raw mut q as *mut V).offset(i as isize)).x
-                                - (*(&raw mut q as *mut V).offset((i - 1) as isize)).x,
-                        );
+                if q[i as usize].x > (-hw) + 1e-05f64 {
+                    let m: f64 = (q[i as usize].y - q[(i - 1) as usize].y)
+                        / fmax(1e-06f64, q[i as usize].x - q[(i - 1) as usize].x);
                     push(
                         front,
                         point(v(
-                            -(*(&raw mut q as *mut V).offset(i as isize)).x,
-                            (base + (*(&raw mut q as *mut V).offset(i as isize)).y)
-                                - square_depth(s, 12.0f64 * m),
+                            -q[i as usize].x,
+                            (base + q[i as usize].y)
+                                - square_depth(PlanRef::from_raw(s), 12.0f64 * m),
                         )),
                     );
                 }
@@ -3882,16 +3823,13 @@ pub unsafe extern "C" fn refresh_children(p: *mut Json) -> bool {
                     }
                 }
                 setstr(o, c"planeId".as_ptr().cast_mut(), id(r));
-                let mut q: [V; 24] = [zeroed::<V>(); 24];
+                let mut q: [V; 24] = [V::default(); 24];
                 let n: i32 = sky_outline(o, r, &raw mut q as *mut V);
                 let ring: *mut Json = node(ARRAY);
                 {
                     let mut j: i32 = 0;
                     while j < n {
-                        push(
-                            ring,
-                            point(rounded_point(*(&raw mut q as *mut V).offset(j as isize))),
-                        );
+                        push(ring, point(rounded_point(q[j as usize])));
                         j += 1;
                     }
                 }
@@ -3923,6 +3861,19 @@ struct BuildRoof {
     pub depth: [i8; 64],
     pub note: [i8; 160],
 }
+impl Default for BuildRoof {
+    fn default() -> Self {
+        Self {
+            draft: null_mut(),
+            fallback: false,
+            valid: false,
+            stamp: 0,
+            depth: [0; 64],
+            note: [0; 160],
+        }
+    }
+}
+
 unsafe extern "C" fn roof_field_state(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
     let e: *mut BuildRoof = context as *mut BuildRoof;
     let s: *mut Json = copy(settings(plan()));
@@ -3962,7 +3913,10 @@ unsafe extern "C" fn roof_field_state(h: *mut c_void, changes: *mut Json, contex
     );
     plan_length(
         &raw mut (*e).depth as *mut i8,
-        square_depth(s, number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64)),
+        square_depth(
+            PlanRef::from_raw(s),
+            number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
+        ),
         plan(),
     );
     refresh_inspector_field(h, c"_verticalDepth".as_ptr().cast_mut());
@@ -4041,14 +3995,9 @@ unsafe extern "C" fn roof_example(
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let items: *mut Json =
-                        get(plan(), *(&raw mut sets as *mut *mut i8).offset(i as isize));
+                    let items: *mut Json = get(plan(), sets[i as usize]);
                     if !items.is_null() {
-                        put(
-                            work,
-                            *(&raw mut sets as *mut *mut i8).offset(i as isize),
-                            copy(items),
-                        );
+                        put(work, sets[i as usize], copy(items));
                     }
                 }
                 i += 1;
@@ -4200,8 +4149,8 @@ unsafe fn build_options() {
     let s: *mut Json = settings(plan());
     let temp: *mut Json = copy(s);
     let m: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
-    let mut e: BuildRoof = zeroed::<BuildRoof>();
-    let mut f: [Setting; 44] = [Setting { page: wide_ptr!("Roof"), path: c"_build".as_ptr().cast_mut(), label: wide_ptr!("Build roof planes now"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"autoRoof".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild roofs"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Roof style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=Use wall settings|hip=Hip|gable=Gable|dutch=Dutch gable|shed=Shed|gambrel=Gambrel|mansard=Mansard|saltbox=Saltbox|flat=Flat".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 48.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitchDegrees".as_ptr().cast_mut(), label: wide_ptr!("Pitch in degrees"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"eaveOverhang".as_ptr().cast_mut(), label: wide_ptr!("Eave overhang"), type_: DISTANCE, initial: 18.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"gableOverhang".as_ptr().cast_mut(), label: wide_ptr!("Gable overhang"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roofRetainManual".as_ptr().cast_mut(), label: wide_ptr!("Retain drawn planes"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof"), path: c"roofRetainEdited".as_ptr().cast_mut(), label: wide_ptr!("Retain edited planes"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof height"), path: c"roofIgnoreTopFloor".as_ptr().cast_mut(), label: wide_ptr!("Ignore top floor"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Roof height"), path: c"roofMinAlcove".as_ptr().cast_mut(), label: wide_ptr!("Minimum alcove size"), type_: DISTANCE, initial: 24.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Roof height"), path: c"_eaveRule".as_ptr().cast_mut(), label: wide_ptr!("Match heights at"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"walls=Exterior walls|eaves=Eaves".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"roofThickness".as_ptr().cast_mut(), label: wide_ptr!("Assembly thickness"), type_: POSITIVE, initial: 8.75f64, min: 0.1f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"roofFraming".as_ptr().cast_mut(), label: wide_ptr!("Framing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"rafterDepth".as_ptr().cast_mut(), label: wide_ptr!("Rafter depth"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"roofRaiseOffPlate".as_ptr().cast_mut(), label: wide_ptr!("Raise off plate"), type_: DISTANCE, initial: 0.0f64, min:   -120i32  as f64 , max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"roofHeelHeight".as_ptr().cast_mut(), label: wide_ptr!("Truss heel height"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"roofRaiseLower".as_ptr().cast_mut(), label: wide_ptr!("Raise or lower all"), type_: DISTANCE, initial: 0.0f64, min:   -1200i32  as f64 , max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Structure"), path: c"_verticalDepth".as_ptr().cast_mut(), label: wide_ptr!("Vertical structure depth"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  e .depth  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Fascia"), path: c"fasciaHeight".as_ptr().cast_mut(), label: wide_ptr!("Fascia height"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Fascia"), path: c"soffit".as_ptr().cast_mut(), label: wide_ptr!("Soffit style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"boxed=Boxed|sloped=Sloped".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Fascia"), path: c"roofCut".as_ptr().cast_mut(), label: wide_ptr!("Rafter cut"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"plumb=Plumb|square=Square".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Fascia"), path: c"roofFlushEave".as_ptr().cast_mut(), label: wide_ptr!("Flush eave"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Fascia"), path: c"gutters".as_ptr().cast_mut(), label: wide_ptr!("Gutters"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Fascia"), path: c"roofGutterStyle".as_ptr().cast_mut(), label: wide_ptr!("Gutter style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"k=K style|half-round=Half round".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Details"), path: c"roofRidgeCaps".as_ptr().cast_mut(), label: wide_ptr!("Ridge caps"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Details"), path: c"roofRafterTails".as_ptr().cast_mut(), label: wide_ptr!("Exposed rafter tails"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Details"), path: c"roofRafterTailLength".as_ptr().cast_mut(), label: wide_ptr!("Tail length"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Details"), path: c"roofFrieze".as_ptr().cast_mut(), label: wide_ptr!("Frieze board"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Details"), path: c"roofFriezeHeight".as_ptr().cast_mut(), label: wide_ptr!("Frieze height"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Details"), path: c"roofShadowBoards".as_ptr().cast_mut(), label: wide_ptr!("Shadow boards"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Details"), path: c"roofShadowBoardHeight".as_ptr().cast_mut(), label: wide_ptr!("Shadow board height"), type_: POSITIVE, initial: 3.5f64, min: 0.1f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Details"), path: c"_tailInfo".as_ptr().cast_mut(), label: wide_ptr!("Rafter tails"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  e .note  as *mut i8 , ..zeroed() }, Setting { page: wide_ptr!("Materials"), path: c"roofMaterial".as_ptr().cast_mut(), label: wide_ptr!("Roof surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"roof-shingle-charcoal".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofLowSlopeMaterial".as_ptr().cast_mut(), label: wide_ptr!("Low-slope surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"roof-membrane-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofFasciaMaterial".as_ptr().cast_mut(), label: wide_ptr!("Fascia"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofSoffitMaterial".as_ptr().cast_mut(), label: wide_ptr!("Soffit"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofGutterMaterial".as_ptr().cast_mut(), label: wide_ptr!("Gutter"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofCeilingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Ceiling and shafts"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"paint-ceiling".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.edgeFlashing".as_ptr().cast_mut(), label: wide_ptr!("Edge flashing"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.ridgeVent".as_ptr().cast_mut(), label: wide_ptr!("Ridge ventilation"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.dripEdgeEave".as_ptr().cast_mut(), label: wide_ptr!("Eave drip edge"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.dripEdgeGable".as_ptr().cast_mut(), label: wide_ptr!("Gable drip edge"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.valleyFlashing".as_ptr().cast_mut(), label: wide_ptr!("Valley flashing"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }];
+    let mut e: BuildRoof = BuildRoof::default();
+    let mut f: [Setting; 44] = [Setting { page: wide_ptr!("Roof"), path: c"_build".as_ptr().cast_mut(), label: wide_ptr!("Build roof planes now"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"autoRoof".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild roofs"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Roof style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"keep=Use wall settings|hip=Hip|gable=Gable|dutch=Dutch gable|shed=Shed|gambrel=Gambrel|mansard=Mansard|saltbox=Saltbox|flat=Flat".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitch".as_ptr().cast_mut(), label: wide_ptr!("Pitch"), type_: ROOF_PITCH, initial: 6.0f64, min: 0.0f64, max: 48.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofPitchDegrees".as_ptr().cast_mut(), label: wide_ptr!("Pitch in degrees"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"eaveOverhang".as_ptr().cast_mut(), label: wide_ptr!("Eave overhang"), type_: DISTANCE, initial: 18.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"gableOverhang".as_ptr().cast_mut(), label: wide_ptr!("Gable overhang"), type_: DISTANCE, initial: 12.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofRetainManual".as_ptr().cast_mut(), label: wide_ptr!("Retain drawn planes"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof"), path: c"roofRetainEdited".as_ptr().cast_mut(), label: wide_ptr!("Retain edited planes"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof height"), path: c"roofIgnoreTopFloor".as_ptr().cast_mut(), label: wide_ptr!("Ignore top floor"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Roof height"), path: c"roofMinAlcove".as_ptr().cast_mut(), label: wide_ptr!("Minimum alcove size"), type_: DISTANCE, initial: 24.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Roof height"), path: c"_eaveRule".as_ptr().cast_mut(), label: wide_ptr!("Match heights at"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"walls=Exterior walls|eaves=Eaves".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofThickness".as_ptr().cast_mut(), label: wide_ptr!("Assembly thickness"), type_: POSITIVE, initial: 8.75f64, min: 0.1f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofFraming".as_ptr().cast_mut(), label: wide_ptr!("Framing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"rafterDepth".as_ptr().cast_mut(), label: wide_ptr!("Rafter depth"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofRaiseOffPlate".as_ptr().cast_mut(), label: wide_ptr!("Raise off plate"), type_: DISTANCE, initial: 0.0f64, min:   -120i32  as f64 , max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofHeelHeight".as_ptr().cast_mut(), label: wide_ptr!("Truss heel height"), type_: DISTANCE, initial: 0.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"roofRaiseLower".as_ptr().cast_mut(), label: wide_ptr!("Raise or lower all"), type_: DISTANCE, initial: 0.0f64, min:   -1200i32  as f64 , max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Structure"), path: c"_verticalDepth".as_ptr().cast_mut(), label: wide_ptr!("Vertical structure depth"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  e .depth  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"fasciaHeight".as_ptr().cast_mut(), label: wide_ptr!("Fascia height"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"soffit".as_ptr().cast_mut(), label: wide_ptr!("Soffit style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"boxed=Boxed|sloped=Sloped".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"roofCut".as_ptr().cast_mut(), label: wide_ptr!("Rafter cut"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"plumb=Plumb|square=Square".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"roofFlushEave".as_ptr().cast_mut(), label: wide_ptr!("Flush eave"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"gutters".as_ptr().cast_mut(), label: wide_ptr!("Gutters"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Fascia"), path: c"roofGutterStyle".as_ptr().cast_mut(), label: wide_ptr!("Gutter style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"k=K style|half-round=Half round".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofRidgeCaps".as_ptr().cast_mut(), label: wide_ptr!("Ridge caps"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofRafterTails".as_ptr().cast_mut(), label: wide_ptr!("Exposed rafter tails"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofRafterTailLength".as_ptr().cast_mut(), label: wide_ptr!("Tail length"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofFrieze".as_ptr().cast_mut(), label: wide_ptr!("Frieze board"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofFriezeHeight".as_ptr().cast_mut(), label: wide_ptr!("Frieze height"), type_: POSITIVE, initial: 7.25f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofShadowBoards".as_ptr().cast_mut(), label: wide_ptr!("Shadow boards"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"roofShadowBoardHeight".as_ptr().cast_mut(), label: wide_ptr!("Shadow board height"), type_: POSITIVE, initial: 3.5f64, min: 0.1f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Details"), path: c"_tailInfo".as_ptr().cast_mut(), label: wide_ptr!("Rafter tails"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options:   &raw mut  e .note  as *mut i8 , ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"roofMaterial".as_ptr().cast_mut(), label: wide_ptr!("Roof surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"roof-shingle-charcoal".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofLowSlopeMaterial".as_ptr().cast_mut(), label: wide_ptr!("Low-slope surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"roof-membrane-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofFasciaMaterial".as_ptr().cast_mut(), label: wide_ptr!("Fascia"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofSoffitMaterial".as_ptr().cast_mut(), label: wide_ptr!("Soffit"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofGutterMaterial".as_ptr().cast_mut(), label: wide_ptr!("Gutter"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"trim-white".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Materials"), path: c"roofCeilingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Ceiling and shafts"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"paint-ceiling".as_ptr().cast_mut(), items: m }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.edgeFlashing".as_ptr().cast_mut(), label: wide_ptr!("Edge flashing"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.ridgeVent".as_ptr().cast_mut(), label: wide_ptr!("Ridge ventilation"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.dripEdgeEave".as_ptr().cast_mut(), label: wide_ptr!("Eave drip edge"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.dripEdgeGable".as_ptr().cast_mut(), label: wide_ptr!("Gable drip edge"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Supply"), path: c"roofSupply.valleyFlashing".as_ptr().cast_mut(), label: wide_ptr!("Valley flashing"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }];
     setstr(
         temp,
         c"style".as_ptr().cast_mut(),
@@ -4218,7 +4167,7 @@ unsafe fn build_options() {
             c"walls".as_ptr().cast_mut()
         },
     );
-    let mut ui: Inspector = Inspector { title: wide_ptr!("Build Roof"), target: temp, fields:   &raw mut f  as *mut Setting , count: ((size_of::<[Setting; 44]>() / size_of::<Setting>()) as i32), diagram:  roof_example as *mut c_void , context:   &raw mut e  as *mut c_void , on_edit:  roof_field_state as *mut c_void , help: wide_ptr!("Build roof planes over a closed exterior wall outline. Choose a roof style here, then use the Roof panel of individual walls to set gables and pitches. Turn on automatic rebuilding to follow wall edits. Use the retain options to keep manual or edited roof planes."), ..zeroed() };
+    let mut ui: Inspector = Inspector { title: wide_ptr!("Build Roof"), target: temp, fields:   &raw mut f  as *mut Setting , count: ((size_of::<[Setting; 44]>() / size_of::<Setting>()) as i32), diagram:  roof_example as *mut c_void , context:   &raw mut e  as *mut c_void , on_edit:  roof_field_state as *mut c_void , help: wide_ptr!("Build roof planes over a closed exterior wall outline. Choose a roof style here, then use the Roof panel of individual walls to set gables and pitches. Turn on automatic rebuilding to follow wall edits. Use the retain options to keep manual or edited roof planes."), ..Default::default() };
     if inspect_settings(&raw mut ui) {
         let mut style: [i8; 48] = [0; 48];
         snprintf(
@@ -4379,28 +4328,24 @@ unsafe fn plate_elevation(plane: *mut Json) -> f64 {
     ) + plate;
 }
 
-static mut roof_dimensions: [*mut i8; 8] = unsafe {
-    [
-        c"pitch".as_ptr().cast_mut(),
-        c"baseHeight".as_ptr().cast_mut(),
-        c"ridge".as_ptr().cast_mut(),
-        c"fascia".as_ptr().cast_mut(),
-        c"overhang".as_ptr().cast_mut(),
-        c"raise".as_ptr().cast_mut(),
-        c"thickness".as_ptr().cast_mut(),
-        c"_squareThickness".as_ptr().cast_mut(),
-    ]
-};
-static mut height_locks: [*mut i8; 4] = unsafe {
-    [
-        c"baseline".as_ptr().cast_mut(),
-        c"ridge".as_ptr().cast_mut(),
-        c"fascia".as_ptr().cast_mut(),
-        c"pitch".as_ptr().cast_mut(),
-    ]
-};
+const ROOF_DIMENSIONS: [*mut i8; 8] = [
+    c"pitch".as_ptr().cast_mut(),
+    c"baseHeight".as_ptr().cast_mut(),
+    c"ridge".as_ptr().cast_mut(),
+    c"fascia".as_ptr().cast_mut(),
+    c"overhang".as_ptr().cast_mut(),
+    c"raise".as_ptr().cast_mut(),
+    c"thickness".as_ptr().cast_mut(),
+    c"_squareThickness".as_ptr().cast_mut(),
+];
+const HEIGHT_LOCKS: [*mut i8; 4] = [
+    c"baseline".as_ptr().cast_mut(),
+    c"ridge".as_ptr().cast_mut(),
+    c"fascia".as_ptr().cast_mut(),
+    c"pitch".as_ptr().cast_mut(),
+];
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct RoofChange {
     pub dimension: i32,
     pub lock: i32,
@@ -4463,7 +4408,7 @@ unsafe fn roof_readings(e: *mut RoofEdit, h: *mut c_void) {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                refresh_inspector_field(h, *(&raw mut names as *mut *mut i8).offset(i as isize));
+                refresh_inspector_field(h, names[i as usize]);
                 i += 1;
             }
         }
@@ -4492,17 +4437,11 @@ unsafe fn slope_values(e: *mut RoofEdit, h: *mut c_void, changes: *mut Json) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[f64; 8]>() / size_of::<f64>()) as i32)) {
             {
-                let key: *mut i8 = *(&raw mut roof_dimensions as *mut *mut i8).offset(i as isize);
+                let key: *mut i8 = ROOF_DIMENSIONS[i as usize];
                 let shown: f64 = number(changes, key, num((*e).values, key));
-                setnum(
-                    (*e).values,
-                    key,
-                    *(&raw mut values as *mut f64).offset(i as isize),
-                );
+                setnum((*e).values, key, values[i as usize]);
                 unset(changes, key);
-                if !h.is_null()
-                    && fabs(shown - (*(&raw mut values as *mut f64).offset(i as isize))) > 1e-07f64
-                {
+                if !h.is_null() && fabs(shown - values[i as usize]) > 1e-07f64 {
                     refresh_inspector_field(h, key);
                 }
             }
@@ -4519,11 +4458,7 @@ unsafe fn slope_change(dim: i32, value: f64, lock: *mut i8) -> RoofChange {
     {
         let mut i: i32 = 1;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(
-                lock,
-                *(&raw mut height_locks as *mut *mut i8).offset(i as isize),
-            ) == 0
-            {
+            if strcmp(lock, HEIGHT_LOCKS[i as usize]) == 0 {
                 index = i;
             }
             i += 1;
@@ -4537,7 +4472,7 @@ unsafe fn slope_change(dim: i32, value: f64, lock: *mut i8) -> RoofChange {
 }
 
 unsafe fn apply_slope(o: *mut Json, c: RoofChange) -> bool {
-    let key: *mut i8 = *(&raw mut roof_dimensions as *mut *mut i8).offset(c.dimension as isize);
+    let key: *mut i8 = ROOF_DIMENSIONS[c.dimension as usize];
     if strcmp(key, c"raise".as_ptr().cast_mut()) == 0 {
         setnum(
             o,
@@ -4552,12 +4487,7 @@ unsafe fn apply_slope(o: *mut Json, c: RoofChange) -> bool {
         );
     } else if strcmp(key, c"thickness".as_ptr().cast_mut()) == 0 {
         setnum(o, c"thickness".as_ptr().cast_mut(), c.value);
-    } else if !change_plane(
-        o,
-        key,
-        c.value,
-        *(&raw mut height_locks as *mut *mut i8).offset(c.lock as isize),
-    ) {
+    } else if !change_plane(o, key, c.value, HEIGHT_LOCKS[c.lock as usize]) {
         return false;
     }
     return (fpclassify(
@@ -4599,13 +4529,13 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
     );
     let mut work: *mut Json = null_mut::<Json>();
     let mut raise: f64 = (*e).raise;
-    let mut batch: [RoofChange; 8] = [zeroed::<RoofChange>(); 8];
+    let mut batch: [RoofChange; 8] = [RoofChange::default(); 8];
     let mut n: i32 = 0;
     {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let key: *mut i8 = *(&raw mut roof_dimensions as *mut *mut i8).offset(i as isize);
+                let key: *mut i8 = ROOF_DIMENSIONS[i as usize];
                 if get(changes, key).is_null() {
                     {
                         i += 1;
@@ -4632,12 +4562,11 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
                     drop(work);
                     return;
                 }
-                (*(&raw mut batch as *mut RoofChange).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                batch[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = c;
+                } as usize] = c;
             }
             i += 1;
         }
@@ -4656,7 +4585,7 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
             let mut i: i32 = 0;
             while i < n {
                 {
-                    let c: RoofChange = *(&raw mut batch as *mut RoofChange).offset(i as isize);
+                    let c: RoofChange = batch[i as usize];
                     let last: *mut RoofChange = (if (*e).n != 0 {
                         (*e).steps.offset((*e).n as isize).offset(-1isize)
                     } else {
@@ -4665,8 +4594,7 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
                     if !last.is_null() && (*last).dimension == c.dimension && (*last).lock == c.lock
                     {
                         if strcmp(
-                            *(&raw mut roof_dimensions as *mut *mut i8)
-                                .offset(c.dimension as isize),
+                            ROOF_DIMENSIONS[c.dimension as usize],
                             c"raise".as_ptr().cast_mut(),
                         ) == 0
                         {
@@ -4676,9 +4604,8 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
                         }
                     } else {
                         (*(*e).steps.offset({
-                            let place = &raw mut (*e).n;
-                            let old = *place;
-                            *place += 1;
+                            let old = (*e).n;
+                            (*e).n += 1;
                             old
                         } as isize)) = c;
                     }
@@ -4704,11 +4631,8 @@ unsafe extern "C" fn roof_changed(h: *mut c_void, changes: *mut Json, context: *
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             put(
                 geometry,
-                *(&raw mut paths as *mut *mut i8).offset(i as isize),
-                copy(get(
-                    work,
-                    *(&raw mut paths as *mut *mut i8).offset(i as isize),
-                )),
+                paths[i as usize],
+                copy(get(work, paths[i as usize])),
             );
             i += 1;
         }
@@ -4746,10 +4670,7 @@ unsafe fn apply_roof_options(plane: *mut Json, changes: *mut Json) {
             let mut i: i32 = 0;
             'cycle1: while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let value: *mut Json = get(
-                        options,
-                        *(&raw mut names as *mut *mut i8).offset(i as isize),
-                    );
+                    let value: *mut Json = get(options, names[i as usize]);
                     if value.is_null() {
                         {
                             i += 1;
@@ -4761,35 +4682,22 @@ unsafe fn apply_roof_options(plane: *mut Json, changes: *mut Json) {
                     } else {
                         c"boxed".as_ptr().cast_mut()
                     };
-                    let base: *mut i8 =
-                        if (*text(s, *(&raw mut keys as *mut *mut i8).offset(i as isize)) as i32)
-                            != 0
-                        {
-                            text(s, *(&raw mut keys as *mut *mut i8).offset(i as isize))
-                        } else {
-                            fallback
-                        };
+                    let base: *mut i8 = if (*text(s, keys[i as usize]) as i32) != 0 {
+                        text(s, keys[i as usize])
+                    } else {
+                        fallback
+                    };
                     let same: bool = ((if i < 2 {
                         ((strcmp(str(value), base) == 0) as i32)
                     } else {
-                        (((flag(
-                            options,
-                            *(&raw mut names as *mut *mut i8).offset(i as isize),
-                        ) as i32)
-                            == (option(
-                                s,
-                                *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                                i == 3 || i == 7,
-                            ) as i32)) as i32)
+                        (((flag(options, names[i as usize]) as i32)
+                            == (option(s, keys[i as usize], i == 3 || i == 7) as i32))
+                            as i32)
                     }) != 0);
                     if same {
-                        unset(result, *(&raw mut names as *mut *mut i8).offset(i as isize));
+                        unset(result, names[i as usize]);
                     } else {
-                        put(
-                            result,
-                            *(&raw mut names as *mut *mut i8).offset(i as isize),
-                            copy(value),
-                        );
+                        put(result, names[i as usize], copy(value));
                     }
                 }
                 i += 1;
@@ -4901,7 +4809,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             options: c"baseline=Baseline|ridge=Ridge|fascia=Fascia|pitch=Pitch"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -4911,7 +4819,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: 6.0f64,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -4921,7 +4829,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -4931,7 +4839,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -4941,7 +4849,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: 0.0f64,
             min: -1000000.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -4951,7 +4859,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -4961,7 +4869,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: 0.0f64,
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -4969,7 +4877,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Pitch in degrees"),
             type_: CHECK_BOX,
             initial: flag(s, c"roofPitchDegrees".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("General"),
@@ -4980,7 +4888,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.angle as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Structure"),
@@ -4990,7 +4898,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: 8.75f64,
             min: 0.1f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Structure"),
@@ -5000,7 +4908,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: number(s, c"rafterDepth".as_ptr().cast_mut(), 7.25f64),
             min: 0.1f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Structure"),
@@ -5011,7 +4919,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"rafters=Rafters|trusses=Trusses".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Structure"),
@@ -5030,7 +4938,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Retain roof framing"),
             type_: CHECK_BOX,
             initial: frame_retained(plan(), FRAME_ROOF, o) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Structure"),
@@ -5040,7 +4948,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             initial: 8.75f64,
             min: 0.5f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Structure"),
@@ -5051,7 +4959,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.plate as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Structure"),
@@ -5059,7 +4967,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Mark as edited"),
             type_: CHECK_BOX,
             initial: flag(o, c"edited".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
@@ -5080,7 +4988,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"boxed=Boxed|sloped=Sloped".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
@@ -5101,7 +5009,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"plumb=Plumb|square=Square".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
@@ -5109,7 +5017,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Flush eave"),
             type_: CHECK_BOX,
             initial: flag(s, c"roofFlushEave".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
@@ -5117,7 +5025,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Gutters"),
             type_: CHECK_BOX,
             initial: option(s, c"gutters".as_ptr().cast_mut(), true) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
@@ -5125,7 +5033,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Frieze"),
             type_: CHECK_BOX,
             initial: flag(s, c"roofFrieze".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
@@ -5133,7 +5041,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Shadow boards"),
             type_: CHECK_BOX,
             initial: flag(s, c"roofShadowBoards".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
@@ -5141,7 +5049,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Rafter tails"),
             type_: CHECK_BOX,
             initial: flag(s, c"roofRafterTails".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
@@ -5149,14 +5057,14 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             label: wide_ptr!("Ridge caps"),
             type_: CHECK_BOX,
             initial: option(s, c"roofRidgeCaps".as_ptr().cast_mut(), true) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Details"),
             path: c"reset".as_ptr().cast_mut(),
             label: wide_ptr!("Use Build Roof defaults"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Measurements"),
@@ -5167,7 +5075,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.perimeter as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Measurements"),
@@ -5178,7 +5086,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.area as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Measurements"),
@@ -5189,7 +5097,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.surface as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Measurements"),
@@ -5200,7 +5108,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.eaves as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Measurements"),
@@ -5211,11 +5119,11 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.eave_surface as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     if !all && !flag(o, c"auto".as_ptr().cast_mut()) && !flag(o, c"edited".as_ptr().cast_mut()) {
-        (*(&raw mut f as *mut Setting).offset(16isize)) = Setting {
+        f[16] = Setting {
             page: wide_ptr!("Structure"),
             path: c"_kind".as_ptr().cast_mut(),
             label: wide_ptr!("Kind"),
@@ -5224,7 +5132,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Manual roof plane".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut ui: Inspector = Inspector {
@@ -5239,7 +5147,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
         defaults: values,
         context: &raw mut e as *mut c_void,
         on_edit: roof_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     e.ui = &raw mut ui;
     let apply: bool = inspect_settings(&raw mut ui);
@@ -5288,8 +5196,7 @@ unsafe fn plane_property(o: *mut Json, all: bool) -> bool {
                                 && (ok as i32) != 0)
                             {
                                 {
-                                    let key: *mut i8 = *(&raw mut roof_dimensions as *mut *mut i8)
-                                        .offset(j as isize);
+                                    let key: *mut i8 = ROOF_DIMENSIONS[j as usize];
                                     if !get(temp, key).is_null() {
                                         ok = apply_slope(
                                             plane,
@@ -5369,6 +5276,20 @@ struct RoofOpening {
     pub roof_text: [i8; 160],
     pub fit: [i8; 256],
 }
+impl Default for RoofOpening {
+    fn default() -> Self {
+        Self {
+            item: null_mut(),
+            roof: null_mut(),
+            defaults: null_mut(),
+            dormer: false,
+            last_pitch: 0.0,
+            roof_text: [0; 160],
+            fit: [0; 256],
+        }
+    }
+}
+
 unsafe fn pitch_summary(out: *mut i8, pitch: f64) {
     if flag(settings(plan()), c"roofPitchDegrees".as_ptr().cast_mut()) {
         snprintf(
@@ -5408,17 +5329,17 @@ unsafe fn dormer_dimensions(
         {
             let mut i: i32 = 0;
             while i < 2 {
-                if get(draft, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
+                if get(draft, keys[i as usize]).is_null() {
                     setnum(
                         (*e).defaults,
-                        *(&raw mut keys as *mut *mut i8).offset(i as isize),
+                        keys[i as usize],
                         (if i != 0 {
                             (if (mansard as i32) != 0 { 14 } else { 18 })
                         } else {
                             (if (mansard as i32) != 0 { 4 } else { 5 })
                         }) as f64,
                     );
-                    refresh_inspector_field(h, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                    refresh_inspector_field(h, keys[i as usize]);
                 }
                 i += 1;
             }
@@ -5571,7 +5492,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
         defaults: values,
         dormer: dormer,
         last_pitch: dp,
-        ..zeroed()
+        ..Default::default()
     };
     if !visiting_specs() {
         e.roof = roof_at(
@@ -5608,17 +5529,12 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
         let mut j: i32 = if (dormer as i32) != 0 { 0 } else { 1 };
         while (j < (if (dormer as i32) != 0 { 1 } else { 3 })) {
             {
-                let slot: *mut i8 =
-                    (*(&raw mut fields as *mut *mut i8).offset(j as isize)).offset(1isize);
+                let slot: *mut i8 = fields[j as usize].offset(1isize);
                 let mut name: *mut i8 = surface_override(p, o, slot);
                 if (*name) == 0 && !dormer {
                     name = surface_default(app.lib, p, o, slot);
                 }
-                setstr(
-                    values,
-                    *(&raw mut fields as *mut *mut i8).offset(j as isize),
-                    name,
-                );
+                setstr(values, fields[j as usize], name);
             }
             j += 1;
         }
@@ -5635,7 +5551,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             options: c"gable=Gable|hip=Hip|shed=Shed|gambrel=Gambrel|mansard=Mansard|barrel=Barrel"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dormer"),
@@ -5645,7 +5561,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: 66.0f64,
             min: 12.0f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dormer"),
@@ -5655,7 +5571,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: 48.0f64,
             min: 12.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dormer"),
@@ -5665,7 +5581,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: dp,
             min: 0.5f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dormer"),
@@ -5675,14 +5591,14 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: 6.0f64,
             min: 0.0f64,
             max: 240.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dormer"),
             path: c"floating".as_ptr().cast_mut(),
             label: wide_ptr!("Floating dormer"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dormer"),
@@ -5693,7 +5609,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.roof_text as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dormer"),
@@ -5704,7 +5620,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.fit as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Dormer"),
@@ -5735,7 +5651,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             }) as f64,
             min: 0.5f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Upper pitch"),
@@ -5755,7 +5671,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             }) as f64,
             min: 1.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Window"),
@@ -5765,7 +5681,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: 36.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Window"),
@@ -5775,7 +5691,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: 30.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut g: [Setting; 9] = [
@@ -5790,7 +5706,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             options: c"rect=Rectangular|circle=Circular|oval=Oval"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Skylight"),
@@ -5800,7 +5716,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: 24.0f64,
             min: 1.0f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Skylight"),
@@ -5810,7 +5726,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: 24.0f64,
             min: 1.0f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Skylight"),
@@ -5820,21 +5736,21 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             initial: 5.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Skylight"),
             path: c"shaft".as_ptr().cast_mut(),
             label: wide_ptr!("Create shaft to room below"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Skylight"),
             path: c"hole".as_ptr().cast_mut(),
             label: wide_ptr!("Roof hole only"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Skylight"),
@@ -5845,7 +5761,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.roof_text as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Materials"),
@@ -5890,7 +5806,7 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
         defaults: values,
         context: &raw mut e as *mut c_void,
         on_edit: roof_opening_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let mut ok: bool = true;
@@ -5898,31 +5814,19 @@ unsafe fn edit_roof_opening(o: *mut Json, dormer: bool) {
             let mut i: i32 = 0;
             'cycle2: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    if get(
-                        changes,
-                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                    )
-                    .is_null()
-                    {
+                    if get(changes, fields[i as usize]).is_null() {
                         {
                             i += 1;
                             continue 'cycle2;
                         }
                     }
-                    let slot: *mut i8 =
-                        (*(&raw mut fields as *mut *mut i8).offset(i as isize)).offset(1isize);
-                    let mut val: *mut i8 = text(
-                        changes,
-                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                    );
+                    let slot: *mut i8 = fields[i as usize].offset(1isize);
+                    let mut val: *mut i8 = text(changes, fields[i as usize]);
                     if !dormer && strcmp(val, surface_default(app.lib, p, o, slot)) == 0 {
                         val = c"".as_ptr().cast_mut();
                     }
                     ok = (assign_surface(p, o, slot, val) as i32) != 0 && (ok as i32) != 0;
-                    unset(
-                        changes,
-                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                    );
+                    unset(changes, fields[i as usize]);
                 }
                 i += 1;
             }
@@ -5990,7 +5894,7 @@ pub unsafe extern "C" fn roof_specification(mut o: *mut Json) -> bool {
                 initial: number(settings(p), c"roofPitch".as_ptr().cast_mut(), 6.0f64),
                 min: 0.5f64,
                 max: 120.0f64,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Gable"),
@@ -6000,7 +5904,7 @@ pub unsafe extern "C" fn roof_specification(mut o: *mut Json) -> bool {
                 initial: number(settings(p), c"gableOverhang".as_ptr().cast_mut(), 12.0f64),
                 min: 0.0f64,
                 max: 1200.0f64,
-                ..zeroed()
+                ..Default::default()
             },
         ];
         let mut ui: Inspector = Inspector {
@@ -6008,7 +5912,7 @@ pub unsafe extern "C" fn roof_specification(mut o: *mut Json) -> bool {
             target: o,
             fields: &raw mut h as *mut Setting,
             count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-            ..zeroed()
+            ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
             changed(true);
@@ -6031,7 +5935,7 @@ unsafe fn plan_border(i: i32, e: *mut Border) -> bool {
         a: if (left as i32) != 0 { s.a } else { s.b },
         b: if (left as i32) != 0 { s.b } else { s.a },
         wall: s.wall,
-        ..zeroed()
+        ..Default::default()
     };
     return true;
 }
@@ -6092,7 +5996,7 @@ pub unsafe extern "C" fn plane_snap(q: V, ceiling: bool, out: *mut V) -> bool {
             let mut i: i32 = 0;
             'cycle3: while i < app.faces.edges {
                 {
-                    let mut e: Border = zeroed::<Border>();
+                    let mut e: Border = Border::default();
                     if !plan_border(i, &raw mut e) {
                         {
                             i += 1;
@@ -6134,7 +6038,7 @@ pub unsafe extern "C" fn plane_snap(q: V, ceiling: bool, out: *mut V) -> bool {
                                         continue 'cycle4;
                                     }
                                 }
-                                let mut other: Border = zeroed::<Border>();
+                                let mut other: Border = Border::default();
                                 if !plan_border(j, &raw mut other) {
                                     {
                                         j += 1;
@@ -6171,7 +6075,7 @@ pub unsafe extern "C" fn gable_target(a: V, b: V, freehand: bool) -> V {
         let mut i: i32 = 0;
         'cycle1: while i < app.faces.edges {
             {
-                let mut e: Border = zeroed::<Border>();
+                let mut e: Border = Border::default();
                 if !plan_border(i, &raw mut e) || dist(e.a, e.b) < 1.0f64 {
                     {
                         i += 1;
@@ -6229,8 +6133,11 @@ unsafe fn manual_plane(a: V, b: V, q: V) -> *mut Json {
     let l: *mut Json = floor_data();
     let mut z: f64 = num(l, c"elevation".as_ptr().cast_mut())
         + num(l, c"height".as_ptr().cast_mut())
-        + square_depth(s, number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64))
-        + rise_allowance(s);
+        + square_depth(
+            PlanRef::from_raw(s),
+            number(s, c"roofPitch".as_ptr().cast_mut(), 6.0f64),
+        )
+        + rise_allowance(PlanRef::from_raw(s));
     let w: *mut Json = nearest_wall(center_of(a, b), 18.0f64, null_mut::<Json>());
     if !w.is_null() {
         z += wall_top(
@@ -6259,34 +6166,18 @@ unsafe fn manual_plane(a: V, b: V, q: V) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn dormer_pitch(o: *mut Json) -> f64 {
-    return (if (is(o, c"type".as_ptr().cast_mut(), c"shed".as_ptr().cast_mut()) as i32) != 0 {
+    let o = PlanRef::from_raw(o);
+
+    return (if (o.is(c"type", c"shed") as i32) != 0 {
         3
     } else {
-        (if (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"gambrel".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
+        (if (o.is(c"type", c"gambrel") as i32) != 0 {
             16
         } else {
-            (if (is(
-                o,
-                c"type".as_ptr().cast_mut(),
-                c"mansard".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
+            (if (o.is(c"type", c"mansard") as i32) != 0 {
                 20
             } else {
-                (if (is(
-                    o,
-                    c"type".as_ptr().cast_mut(),
-                    c"barrel".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
+                (if (o.is(c"type", c"barrel") as i32) != 0 {
                     12
                 } else {
                     8
@@ -6369,7 +6260,7 @@ unsafe fn edit_roof_preset(reset: bool) {
             app.roof_preset.pitch_set = false;
             app.roof_preset.overhang_set = false;
         } else {
-            (*(&raw mut app.roof_preset.shape as *mut i8).offset(0isize)) = 0 as i8;
+            app.roof_preset.shape[0] = 0 as i8;
             app.roof_preset.shaft = false;
         }
     } else {
@@ -6387,7 +6278,7 @@ unsafe fn edit_roof_preset(reset: bool) {
                 } else {
                     120
                 }) as f64,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Plane"),
@@ -6397,7 +6288,7 @@ unsafe fn edit_roof_preset(reset: bool) {
                 initial: plane_overhang(),
                 min: 0.0f64,
                 max: 1200.0f64,
-                ..zeroed()
+                ..Default::default()
             },
         ];
         let mut sf: [Setting; 2] = [
@@ -6412,7 +6303,7 @@ unsafe fn edit_roof_preset(reset: bool) {
                 options: c"rect=Rectangular|circle=Circular|oval=Oval"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Opening"),
@@ -6420,7 +6311,7 @@ unsafe fn edit_roof_preset(reset: bool) {
                 label: wide_ptr!("Create shaft to room below"),
                 type_: CHECK_BOX,
                 initial: app.roof_preset.shaft as i32 as f64,
-                ..zeroed()
+                ..Default::default()
             },
         ];
         if !plane && (*(&raw mut app.roof_preset.shape as *mut i8) as i32) != 0 {
@@ -6459,7 +6350,7 @@ unsafe fn edit_roof_preset(reset: bool) {
             } else {
                 ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32)
             }),
-            ..zeroed()
+            ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
             if !get(o, c"pitch".as_ptr().cast_mut()).is_null() && app.variant == CEILING_PLANE {
@@ -6604,8 +6495,7 @@ pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut J
                 < ((size_of::<[RoofsRecord2531; 8]>() / size_of::<RoofsRecord2531>()) as i32))
             {
                 {
-                    let key: *mut i8 =
-                        (*(&raw mut fields as *mut RoofsRecord2531).offset(i as isize)).name;
+                    let key: *mut i8 = fields[i as usize].name;
                     if i >= 6 && get(defaults, key).is_null() {
                         {
                             i += 1;
@@ -6616,14 +6506,9 @@ pub unsafe extern "C" fn roof_draft(a: V, b: V, plane: *mut *mut Json) -> *mut J
                         o,
                         key,
                         clamp(
-                            number(
-                                defaults,
-                                key,
-                                (*(&raw mut fields as *mut RoofsRecord2531).offset(i as isize))
-                                    .initial,
-                            ),
-                            (*(&raw mut fields as *mut RoofsRecord2531).offset(i as isize)).lo,
-                            (*(&raw mut fields as *mut RoofsRecord2531).offset(i as isize)).hi,
+                            number(defaults, key, fields[i as usize].initial),
+                            fields[i as usize].lo,
+                            fields[i as usize].hi,
                         ),
                     );
                 }
@@ -6943,7 +6828,7 @@ pub unsafe extern "C" fn gable_openings(remove: bool) -> bool {
                         continue 'cycle1;
                     }
                 }
-                let mut normal: V = zeroed::<V>();
+                let mut normal: V = V::default();
                 if (!remove
                     && ((flag(
                         get(w, c"roof".as_ptr().cast_mut()),
@@ -6961,9 +6846,8 @@ pub unsafe extern "C" fn gable_openings(remove: bool) -> bool {
                 let x: f64 = num(o, c"offset".as_ptr().cast_mut());
                 let margin: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64 + 12.0f64;
                 (*spans.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = GableSpan {
                     opening: o,
@@ -7025,9 +6909,8 @@ pub unsafe extern "C" fn gable_openings(remove: bool) -> bool {
             while i < n {
                 if !(*spans.offset(i as isize)).opening.is_null() {
                     (*spans.offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
+                        let old = used;
+                        used += 1;
                         old
                     } as isize)) = *spans.offset(i as isize);
                 }
@@ -7045,9 +6928,8 @@ pub unsafe extern "C" fn gable_openings(remove: bool) -> bool {
             let mut i: i32 = 0;
             while i < n {
                 let mut part: GableSpan = *spans.offset({
-                    let place = &raw mut i;
-                    let old = *place;
-                    *place += 1;
+                    let old = i;
+                    i += 1;
                     old
                 } as isize);
                 let rest: i32 = i;
@@ -7127,9 +7009,8 @@ unsafe fn set_gable_run(gable: bool) -> bool {
                     && (roof_edge(w, -1i32 as f64, null_mut::<V>()) as i32) != 0)
                 {
                     (*list.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = w;
                     (*seen.offset(i as isize)) = 1u8;
@@ -7198,9 +7079,8 @@ unsafe fn set_gable_run(gable: bool) -> bool {
                                 }
                             }
                             (*list.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = t;
                             (*seen.offset(i as isize)) = 1u8;
@@ -7239,12 +7119,9 @@ pub unsafe extern "C" fn editable_roof(deleting: bool) -> *mut Json {
                 }
                 {
                     let mut i: i32 = 0;
-                    'cycle2: while (i < count(
-                        *(&raw mut sets as *mut *mut Json).offset(k as isize),
-                    )) {
+                    'cycle2: while (i < count(sets[k as usize])) {
                         {
-                            let o: *mut Json =
-                                at(*(&raw mut sets as *mut *mut Json).offset(k as isize), i);
+                            let o: *mut Json = at(sets[k as usize], i);
                             if item_locked(o) {
                                 if deleting {
                                     return null_mut::<Json>();
@@ -7578,7 +7455,7 @@ unsafe fn wall_at_line(p: *mut Json, level: *mut Json, line: *mut RoofLine) {
     }
 }
 
-unsafe fn miter_dir(a: V, b: V) -> V {
+fn miter_dir(a: V, b: V) -> V {
     let d: f64 = 1.0f64 + dot(a, b);
     return if d < 0.05f64 {
         b
@@ -7669,16 +7546,14 @@ unsafe fn connect_gutters(edges: *mut RoofLine, n: i32, low: f64) {
                                 (*used.offset(match_ as isize)) = true;
                                 if k != 0 {
                                     (*chain.offset({
-                                        let place = &raw mut start;
-                                        *place -= 1;
-                                        *place
+                                        start -= 1;
+                                        start
                                     }
                                         as isize)) = match_;
                                 } else {
                                     (*chain.offset({
-                                        let place = &raw mut end;
-                                        *place += 1;
-                                        *place
+                                        end += 1;
+                                        end
                                     }
                                         as isize)) = match_;
                                 }
@@ -7739,9 +7614,8 @@ unsafe fn connect_gutters(edges: *mut RoofLine, n: i32, low: f64) {
                                 if cross((*a).out, (*b).out) > 0.5f64
                                     && step != 0
                                     && ({
-                                        let place = &raw mut index;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = index;
+                                        index += 1;
                                         old
                                     } % step)
                                         == 0
@@ -7841,9 +7715,8 @@ pub unsafe extern "C" fn roof_lines(
                             let h: f64 = roof_z(o, a);
                             let z: f64 = roof_z(o, b);
                             (*lines.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = RoofLine {
                                 a: a,
@@ -7853,7 +7726,7 @@ pub unsafe extern "C" fn roof_lines(
                                 hb: z,
                                 span: hypot(dist(a, b), h - z),
                                 plane: o,
-                                ..zeroed()
+                                ..Default::default()
                             };
                         }
                         j += 1;
@@ -7953,9 +7826,8 @@ pub unsafe extern "C" fn roof_lines(
                     }
                 }
                 (*lines.offset({
-                    let place = &raw mut written;
-                    let old = *place;
-                    *place += 1;
+                    let old = written;
+                    written += 1;
                     old
                 } as isize)) = a;
             }
@@ -7970,7 +7842,7 @@ pub unsafe extern "C" fn roof_lines(
                 lowest + 12.0f64,
                 num(level, c"elevation".as_ptr().cast_mut())
                     + num(level, c"height".as_ptr().cast_mut())
-                    + rise_allowance(s)
+                    + rise_allowance(PlanRef::from_raw(s))
                     + 24.0f64,
             ),
         );
@@ -8002,10 +7874,7 @@ pub unsafe extern "C" fn roof_covered(p: *mut Json, index: i32) -> f64 {
         {
             let mut i: i32 = 0;
             while i < (*out).n {
-                sum += cross(
-                    (*(&raw mut (*out).edge as *mut Border).offset(i as isize)).a,
-                    (*(&raw mut (*out).edge as *mut Border).offset(i as isize)).b,
-                );
+                sum += cross((*out).edge[i as usize].a, (*out).edge[i as usize].b);
                 i += 1;
             }
         }

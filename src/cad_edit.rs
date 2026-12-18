@@ -1,18 +1,12 @@
 use crate::*;
-unsafe fn vertex(o: *mut Json, i: i32) -> V {
-    return xy(at(get(o, c"pts".as_ptr().cast_mut()), i));
+fn vertex(o: PlanRef<'_>, i: i32) -> V {
+    return o.field(c"pts").at(i).xy();
 }
 
-unsafe fn open_line(o: *mut Json) -> bool {
-    return ((is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"polyline".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        && !flag(o, c"closed".as_ptr().cast_mut())
-        && count(get(o, c"pts".as_ptr().cast_mut())) >= 2;
+fn open_line(o: PlanRef<'_>) -> bool {
+    return ((o.is(c"kind", c"line") as i32) != 0 || (o.is(c"kind", c"polyline") as i32) != 0)
+        && !o.flag(c"closed")
+        && o.field(c"pts").count() >= 2;
 }
 
 #[no_mangle]
@@ -76,7 +70,7 @@ unsafe fn clear_shape(o: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 12]>() / size_of::<*mut i8>()) as i32)) {
-            unset(o, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+            unset(o, keys[i as usize]);
             i += 1;
         }
     }
@@ -108,31 +102,16 @@ unsafe fn piece(
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
             {
-                if (!first
-                    && strcmp(
-                        *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                        c"arrowStart".as_ptr().cast_mut(),
-                    ) == 0)
-                    || (!last
-                        && strcmp(
-                            *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                            c"arrowEnd".as_ptr().cast_mut(),
-                        ) == 0)
+                if (!first && strcmp(keys[i as usize], c"arrowStart".as_ptr().cast_mut()) == 0)
+                    || (!last && strcmp(keys[i as usize], c"arrowEnd".as_ptr().cast_mut()) == 0)
                 {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
-                if !get(src, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
-                    put(
-                        o,
-                        *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                        copy(get(
-                            src,
-                            *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                        )),
-                    );
+                if !get(src, keys[i as usize]).is_null() {
+                    put(o, keys[i as usize], copy(get(src, keys[i as usize])));
                 }
             }
             i += 1;
@@ -172,7 +151,7 @@ unsafe fn arc_pts(first: V, middle: V, last: V) -> *mut Json {
     return r;
 }
 
-unsafe fn arc_position(start: V, center: V, sweep: f64, q: V) -> f64 {
+fn arc_position(start: V, center: V, sweep: f64, q: V) -> f64 {
     let u: V = sub(start, center);
     let v0: V = sub(q, center);
     let mut a: f64 = atan2(cross(u, v0), dot(u, v0));
@@ -244,7 +223,7 @@ pub unsafe extern "C" fn cad_split(o: *mut Json, q: V) -> bool {
     if n == 0 {
         return false;
     }
-    let a: V = vertex(o, 0);
+    let a: V = vertex(PlanRef::from_raw(o), 0);
     if is(
         o,
         c"kind".as_ptr().cast_mut(),
@@ -270,10 +249,17 @@ pub unsafe extern "C" fn cad_split(o: *mut Json, q: V) -> bool {
         return true;
     }
     if (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0 && n == 3 {
-        let mut c: V = zeroed::<V>();
-        let b: V = vertex(o, 2);
+        let mut c: V = V::default();
+        let b: V = vertex(PlanRef::from_raw(o), 2);
         let mut sweep: f64 = 0.0;
-        if !arc_geometry(a, vertex(o, 1), b, &raw mut c, &raw mut sweep) || dist(q, c) < 1e-06f64 {
+        if !arc_geometry(
+            a,
+            vertex(PlanRef::from_raw(o), 1),
+            b,
+            &raw mut c,
+            &raw mut sweep,
+        ) || dist(q, c) < 1e-06f64
+        {
             return false;
         }
         let t: f64 = arc_position(a, c, sweep, q);
@@ -311,13 +297,13 @@ pub unsafe extern "C" fn cad_split(o: *mut Json, q: V) -> bool {
         return false;
     }
     let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-    let mut split0: V = zeroed::<V>();
+    let mut split0: V = V::default();
     let k: i32 = closest_edge(pts, closed, q, &raw mut split0);
     if k < 0 {
         return false;
     }
     if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-        let fraction: f64 = dist(a, split0) / dist(a, vertex(o, 1));
+        let fraction: f64 = dist(a, split0) / dist(a, vertex(PlanRef::from_raw(o), 1));
         if fraction < 0.01f64 || fraction > 0.99f64 {
             return false;
         }
@@ -344,7 +330,7 @@ pub unsafe extern "C" fn cad_split(o: *mut Json, q: V) -> bool {
         return true;
     }
     if (k == 0 && dist(split0, a) < 0.05f64)
-        || (k == n - 2 && dist(split0, vertex(o, n - 1)) < 0.05f64)
+        || (k == n - 2 && dist(split0, vertex(PlanRef::from_raw(o), n - 1)) < 0.05f64)
     {
         return false;
     }
@@ -352,8 +338,8 @@ pub unsafe extern "C" fn cad_split(o: *mut Json, q: V) -> bool {
 }
 
 unsafe fn keep_end(line: *mut Json, x: V, click: V) -> V {
-    let a: V = vertex(line, 0);
-    let b: V = vertex(line, 1);
+    let a: V = vertex(PlanRef::from_raw(line), 0);
+    let b: V = vertex(PlanRef::from_raw(line), 1);
     let d: V = unit(sub(b, a));
     let p: f64 = dot(sub(a, x), d);
     let q: f64 = dot(sub(b, x), d);
@@ -395,18 +381,18 @@ pub unsafe extern "C" fn cad_edit(
     if a.is_null()
         || b.is_null()
         || a == b
-        || !open_line(a)
-        || !open_line(b)
+        || !open_line(PlanRef::from_raw(a))
+        || !open_line(PlanRef::from_raw(b))
         || count(get(a, c"pts".as_ptr().cast_mut())) != 2
         || count(get(b, c"pts".as_ptr().cast_mut())) != 2
         || amount < 0.0f64
     {
         return false;
     }
-    let p: V = vertex(a, 0);
-    let q: V = vertex(b, 0);
-    let u: V = sub(vertex(a, 1), p);
-    let v0: V = sub(vertex(b, 1), q);
+    let p: V = vertex(PlanRef::from_raw(a), 0);
+    let q: V = vertex(PlanRef::from_raw(b), 0);
+    let u: V = sub(vertex(PlanRef::from_raw(a), 1), p);
+    let v0: V = sub(vertex(PlanRef::from_raw(b), 1), q);
     let mut t: f64 = 0.0;
     let mut s: f64 = 0.0;
     if !intersect(p, u, q, v0, &raw mut t, &raw mut s) {
@@ -523,14 +509,14 @@ pub unsafe extern "C" fn cad_line_hits(
     ) as i32)
         != 0
         && !flag(boundary, c"oval".as_ptr().cast_mut());
-    let mut center: V = vertex(boundary, 0);
+    let mut center: V = vertex(PlanRef::from_raw(boundary), 0);
     let start: V = center;
     let mut sweep: f64 = 0.0f64;
     if ((arc as i32) != 0
         && (arc_geometry(
             start,
-            vertex(boundary, 1),
-            vertex(boundary, 2),
+            vertex(PlanRef::from_raw(boundary), 1),
+            vertex(PlanRef::from_raw(boundary), 2),
             &raw mut center,
             &raw mut sweep,
         ) as i32)
@@ -581,9 +567,8 @@ pub unsafe extern "C" fn cad_line_hits(
                         };
                         if at0 >= (-1e-07f64) && at0 <= 1.0f64 + 1e-07f64 {
                             (*hits.offset({
-                                let place = &raw mut count0;
-                                let old = *place;
-                                *place += 1;
+                                let old = count0;
+                                count0 += 1;
                                 old
                             } as isize)) = hit;
                         }
@@ -620,9 +605,8 @@ pub unsafe extern "C" fn cad_line_hits(
                         || (flag(boundary, c"infinite".as_ptr().cast_mut()) as i32) != 0))
                 {
                     (*hits.offset({
-                        let place = &raw mut count0;
-                        let old = *place;
-                        *place += 1;
+                        let old = count0;
+                        count0 += 1;
                         old
                     } as isize)) = add(a, mul(u, t));
                 }
@@ -641,13 +625,14 @@ pub unsafe extern "C" fn cad_trim(
     boundaries: *mut Json,
     extend: bool,
 ) -> bool {
-    if !open_line(o) || count(boundaries) == 0 {
+    if !open_line(PlanRef::from_raw(o)) || count(boundaries) == 0 {
         return false;
     }
     let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
     let n: i32 = count(pts);
-    let last: bool = dist(pick0, vertex(o, n - 1)) <= dist(pick0, vertex(o, 0));
-    let mut q: V = zeroed::<V>();
+    let last: bool = dist(pick0, vertex(PlanRef::from_raw(o), n - 1))
+        <= dist(pick0, vertex(PlanRef::from_raw(o), 0));
+    let mut q: V = V::default();
     let k: i32 = if (extend as i32) != 0 {
         (if (last as i32) != 0 { (n - 2) } else { 0 })
     } else {
@@ -656,8 +641,8 @@ pub unsafe extern "C" fn cad_trim(
     if k < 0 {
         return false;
     }
-    let mut a: V = vertex(o, k);
-    let mut b: V = vertex(o, k + 1);
+    let mut a: V = vertex(PlanRef::from_raw(o), k);
+    let mut b: V = vertex(PlanRef::from_raw(o), k + 1);
     if (extend as i32) != 0 && !last {
         let tmp: V = a;
         a = b;
@@ -781,9 +766,9 @@ unsafe fn offset_copy(o: *mut Json, mut amount: f64) -> *mut Json {
             let mut i: i32 = 0;
             while i < n {
                 {
-                    let p: V = vertex(o, i);
-                    let u: V = unit(sub(p, vertex(o, ((i + n) - 1) % n)));
-                    let w: V = unit(sub(vertex(o, (i + 1) % n), p));
+                    let p: V = vertex(PlanRef::from_raw(o), i);
+                    let u: V = unit(sub(p, vertex(PlanRef::from_raw(o), ((i + n) - 1) % n)));
+                    let w: V = unit(sub(vertex(PlanRef::from_raw(o), (i + 1) % n), p));
                     let x: V = add(p, mul(perp(u), amount));
                     let y: V = add(p, mul(perp(w), amount));
                     let mut result: V = y;
@@ -816,7 +801,10 @@ unsafe fn offset_copy(o: *mut Json, mut amount: f64) -> *mut Json {
                 let mut j: i32 = 0;
                 while j < n {
                     {
-                        let old: V = sub(vertex(o, (j + 1) % n), vertex(o, j));
+                        let old: V = sub(
+                            vertex(PlanRef::from_raw(o), (j + 1) % n),
+                            vertex(PlanRef::from_raw(o), j),
+                        );
                         let new0: V = sub(xy(at(new_pts, (j + 1) % n)), xy(at(new_pts, j)));
                         if dot(old, new0) <= 0.0f64 {
                             drop(new_pts);
@@ -828,18 +816,18 @@ unsafe fn offset_copy(o: *mut Json, mut amount: f64) -> *mut Json {
             }
         }
     } else if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-        let mut c: V = zeroed::<V>();
+        let mut c: V = V::default();
         let mut sweep: f64 = 0.0;
         if !arc_geometry(
-            vertex(o, 0),
-            vertex(o, 1),
-            vertex(o, 2),
+            vertex(PlanRef::from_raw(o), 0),
+            vertex(PlanRef::from_raw(o), 1),
+            vertex(PlanRef::from_raw(o), 2),
             &raw mut c,
             &raw mut sweep,
         ) {
             return null_mut::<Json>();
         }
-        let r: f64 = dist(c, vertex(o, 0)) + amount;
+        let r: f64 = dist(c, vertex(PlanRef::from_raw(o), 0)) + amount;
         if r < 0.1f64 {
             return null_mut::<Json>();
         }
@@ -847,7 +835,13 @@ unsafe fn offset_copy(o: *mut Json, mut amount: f64) -> *mut Json {
         {
             let mut i: i32 = 0;
             while i < 3 {
-                push(new_pts, point(add(c, mul(unit(sub(vertex(o, i), c)), r))));
+                push(
+                    new_pts,
+                    point(add(
+                        c,
+                        mul(unit(sub(vertex(PlanRef::from_raw(o), i), c)), r),
+                    )),
+                );
                 i += 1;
             }
         }
@@ -933,11 +927,16 @@ unsafe fn simplify(o: *mut Json, duplicates: bool) {
     {
         let mut i: i32 = 0;
         while i < n {
-            if !duplicates || i == 0 || dist(vertex(o, i), vertex(o, i - 1)) > 0.05f64 {
+            if !duplicates
+                || i == 0
+                || dist(
+                    vertex(PlanRef::from_raw(o), i),
+                    vertex(PlanRef::from_raw(o), i - 1),
+                ) > 0.05f64
+            {
                 (*kept.offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
+                    let old = m;
+                    m += 1;
                     old
                 } as isize)) = i;
             }
@@ -948,25 +947,25 @@ unsafe fn simplify(o: *mut Json, duplicates: bool) {
         && (closed as i32) != 0
         && m > minimum
         && dist(
-            vertex(o, *kept.offset(0isize)),
-            vertex(o, *kept.offset((m - 1) as isize)),
+            vertex(PlanRef::from_raw(o), *kept.offset(0isize)),
+            vertex(PlanRef::from_raw(o), *kept.offset((m - 1) as isize)),
         ) <= 0.05f64)
     {
         m -= 1;
     }
     let mut left: i32 = 0;
     if m >= minimum {
-        let first: V = vertex(o, *kept.offset(0isize));
-        let mut prev: V = vertex(o, *kept.offset((m - 1) as isize));
+        let first: V = vertex(PlanRef::from_raw(o), *kept.offset(0isize));
+        let mut prev: V = vertex(PlanRef::from_raw(o), *kept.offset((m - 1) as isize));
         {
             let mut i: i32 = 0;
             while i < m {
                 {
-                    let p: V = vertex(o, *kept.offset(i as isize));
+                    let p: V = vertex(PlanRef::from_raw(o), *kept.offset(i as isize));
                     let next: V = if i + 1 == m {
                         first
                     } else {
-                        vertex(o, *kept.offset((i + 1) as isize))
+                        vertex(PlanRef::from_raw(o), *kept.offset((i + 1) as isize))
                     };
                     let u: V = unit(sub(p, prev));
                     let v0: V = unit(sub(next, p));
@@ -975,9 +974,8 @@ unsafe fn simplify(o: *mut Json, duplicates: bool) {
                         || dot(u, v0) <= 0.0f64
                     {
                         (*kept.offset({
-                            let place = &raw mut left;
-                            let old = *place;
-                            *place += 1;
+                            let old = left;
+                            left += 1;
                             old
                         } as isize)) = *kept.offset(i as isize);
                     }
@@ -995,9 +993,8 @@ unsafe fn simplify(o: *mut Json, duplicates: bool) {
                 {
                     if (to < left && (*kept.offset(to as isize)) == i) {
                         (*(*pts).child.offset({
-                            let place = &raw mut to;
-                            let old = *place;
-                            *place += 1;
+                            let old = to;
+                            to += 1;
                             old
                         } as isize)) = *(*pts).child.offset(i as isize);
                     } else {
@@ -1013,7 +1010,7 @@ unsafe fn simplify(o: *mut Json, duplicates: bool) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct JoinPart {
     pub pts: *mut Json,
     pub start: V,
@@ -1024,7 +1021,7 @@ struct JoinPart {
 pub unsafe extern "C" fn cad_join_selection() -> *mut Json {
     let n: i32 = selection_count();
     if (n < 2
-        || !open_line(app.sel)
+        || !open_line(PlanRef::from_raw(app.sel))
         || !cad_selected(app.sel)
         || (item_locked(app.sel) as i32) != 0)
     {
@@ -1042,12 +1039,15 @@ pub unsafe extern "C" fn cad_join_selection() -> *mut Json {
             {
                 let o: *mut Json = selected_at(i);
                 let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                (*parts.offset(i as isize)) = zeroed::<JoinPart>();
-                if (cad_selected(o) as i32) != 0 && (open_line(o) as i32) != 0 && !item_locked(o) {
+                (*parts.offset(i as isize)) = JoinPart::default();
+                if (cad_selected(o) as i32) != 0
+                    && (open_line(PlanRef::from_raw(o)) as i32) != 0
+                    && !item_locked(o)
+                {
                     (*parts.offset(i as isize)) = JoinPart {
                         pts: pts,
-                        start: vertex(o, 0),
-                        end: vertex(o, count(pts) - 1),
+                        start: vertex(PlanRef::from_raw(o), 0),
+                        end: vertex(PlanRef::from_raw(o), count(pts) - 1),
                         used: i == 0,
                     };
                 }
@@ -1077,32 +1077,28 @@ pub unsafe extern "C" fn cad_join_selection() -> *mut Json {
                     }
                     if dist((*part).start, b) <= 0.5f64 {
                         (*order.offset({
-                            let place = &raw mut tail;
-                            let old = *place;
-                            *place += 1;
+                            let old = tail;
+                            tail += 1;
                             old
                         } as isize)) = j + 1;
                         b = (*part).end;
                     } else if dist((*part).end, b) <= 0.5f64 {
                         (*order.offset({
-                            let place = &raw mut tail;
-                            let old = *place;
-                            *place += 1;
+                            let old = tail;
+                            tail += 1;
                             old
                         } as isize)) = -(j + 1);
                         b = (*part).start;
                     } else if dist((*part).end, a) <= 0.5f64 {
                         (*order.offset({
-                            let place = &raw mut head;
-                            *place -= 1;
-                            *place
+                            head -= 1;
+                            head
                         } as isize)) = j + 1;
                         a = (*part).start;
                     } else if dist((*part).start, a) <= 0.5f64 {
                         (*order.offset({
-                            let place = &raw mut head;
-                            *place -= 1;
-                            *place
+                            head -= 1;
+                            head
                         } as isize)) = -(j + 1);
                         a = (*part).end;
                     } else {
@@ -1210,21 +1206,21 @@ unsafe fn conversion_path(o: *mut Json, detail: i32) -> CadPath {
     }
     let segments: i32 = if detail > 1024 { 1024 } else { detail };
     if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-        let a: V = vertex(o, 0);
-        let mut center: V = zeroed::<V>();
+        let a: V = vertex(PlanRef::from_raw(o), 0);
+        let mut center: V = V::default();
         let mut sweep: f64 = 0.0;
         if !arc_geometry(
             a,
-            vertex(o, 1),
-            vertex(o, 2),
+            vertex(PlanRef::from_raw(o), 1),
+            vertex(PlanRef::from_raw(o), 2),
             &raw mut center,
             &raw mut sweep,
         ) {
-            return zeroed::<CadPath>();
+            return CadPath::default();
         }
         let mut out: CadPath = CadPath {
             n: segments + 1,
-            ..zeroed()
+            ..Default::default()
         };
         out.p = (resize(null_mut::<c_void>(), ((out.n as usize) * size_of::<V>())) as *mut V);
         {
@@ -1238,7 +1234,7 @@ unsafe fn conversion_path(o: *mut Json, detail: i32) -> CadPath {
             }
         }
         (*out.p.offset(0isize)) = a;
-        (*out.p.offset(segments as isize)) = vertex(o, 2);
+        (*out.p.offset(segments as isize)) = vertex(PlanRef::from_raw(o), 2);
         return out;
     }
     if flag(o, c"oval".as_ptr().cast_mut()) {
@@ -1260,7 +1256,7 @@ unsafe fn conversion_path(o: *mut Json, detail: i32) -> CadPath {
         let mut out: CadPath = CadPath {
             n: segments,
             closed: true,
-            ..zeroed()
+            ..Default::default()
         };
         out.p = (resize(null_mut::<c_void>(), ((out.n as usize) * size_of::<V>())) as *mut V);
         let mut start: f64 = 0.0f64;
@@ -1270,8 +1266,8 @@ unsafe fn conversion_path(o: *mut Json, detail: i32) -> CadPath {
             while i < out.n {
                 {
                     let t: f64 = (length0 * (i as f64)) / (segments as f64);
-                    let mut a: V = zeroed::<V>();
-                    let mut b: V = zeroed::<V>();
+                    let mut a: V = V::default();
+                    let mut b: V = V::default();
                     let mut len: f64 = 0.0;
                     'cycle4: loop {
                         a = *outline.p.offset(edge as isize);
@@ -1316,8 +1312,8 @@ pub unsafe extern "C" fn cad_convert(o: *mut Json, target: *mut i8, detail: i32)
         return false;
     }
     if strcmp(target, c"flip".as_ptr().cast_mut()) == 0 {
-        let a: V = vertex(o, 0);
-        let b: V = vertex(o, count(pts) - 1);
+        let a: V = vertex(PlanRef::from_raw(o), 0);
+        let b: V = vertex(PlanRef::from_raw(o), count(pts) - 1);
         if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
             let mut mid: V = sub(mul(add(a, b), 0.5f64), mul(perp(sub(b, a)), 0.2f64));
             mid = v(
@@ -1496,7 +1492,7 @@ pub unsafe extern "C" fn cad_convert(o: *mut Json, target: *mut i8, detail: i32)
     return true;
 }
 
-unsafe fn in_box(p: V, a: V, b: V) -> bool {
+fn in_box(p: V, a: V, b: V) -> bool {
     return p.x >= fmin(a.x, b.x) - 1e-06f64
         && p.x <= fmax(a.x, b.x) + 1e-06f64
         && p.y >= fmin(a.y, b.y) - 1e-06f64
@@ -1528,7 +1524,7 @@ unsafe fn stretchable(o: *mut Json, a: V, b: V) -> bool {
     return (visible(plan(), layer, false) as i32) != 0 && !layer_locked(layer);
 }
 
-unsafe fn shifted(p: V, delta: V) -> V {
+fn shifted(p: V, delta: V) -> V {
     let q: V = add(p, delta);
     return v(
         floor(q.x * 1000.0f64 + 0.5f64) * 0.001f64,
@@ -1572,13 +1568,22 @@ unsafe fn stretch_body(o: *mut Json, a: V, b: V, delta: V) {
         && ((flag(o, c"box".as_ptr().cast_mut()) as i32) != 0
             || (flag(o, c"rect".as_ptr().cast_mut()) as i32) != 0))
     {
-        let u: V = sub(vertex(o, 1), vertex(o, 0));
-        let w: V = sub(vertex(o, 3), vertex(o, 0));
+        let u: V = sub(
+            vertex(PlanRef::from_raw(o), 1),
+            vertex(PlanRef::from_raw(o), 0),
+        );
+        let w: V = sub(
+            vertex(PlanRef::from_raw(o), 3),
+            vertex(PlanRef::from_raw(o), 0),
+        );
         if count(pts) != 4
             || length(u) < 0.05f64
             || length(w) < 0.05f64
             || fabs(dot(unit(u), unit(w))) > 0.0001f64
-            || dist(vertex(o, 2), add(vertex(o, 1), w)) > 0.002f64
+            || dist(
+                vertex(PlanRef::from_raw(o), 2),
+                add(vertex(PlanRef::from_raw(o), 1), w),
+            ) > 0.002f64
         {
             unset(o, c"rect".as_ptr().cast_mut());
             unset(o, c"box".as_ptr().cast_mut());
@@ -1601,10 +1606,7 @@ pub unsafe extern "C" fn cad_stretch(a: V, b: V, delta: V) -> bool {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let items: *mut Json = get(
-                    plan(),
-                    *(&raw mut groups as *mut *mut i8).offset(k as isize),
-                );
+                let items: *mut Json = get(plan(), groups[k as usize]);
                 {
                     let mut i: i32 = 0;
                     'cycle2: while i < count(items) {
@@ -1787,7 +1789,7 @@ pub unsafe extern "C" fn cad_edit_click(p: V) -> bool {
     } else if !o.is_null() {
         let first: *mut Json = find_id(shapes, text(ops, c"first".as_ptr().cast_mut()));
         if first.is_null() {
-            if !open_line(o) || count(get(o, c"pts".as_ptr().cast_mut())) != 2 {
+            if !open_line(PlanRef::from_raw(o)) || count(get(o, c"pts".as_ptr().cast_mut())) != 2 {
                 notice(wide_ptr!("Choose a straight CAD line."));
                 return true;
             }
@@ -1841,7 +1843,7 @@ unsafe fn set_radius() {
             initial: 12.0f64,
             min: 0.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Corner"),
@@ -1851,7 +1853,7 @@ unsafe fn set_radius() {
             initial: 6.0f64,
             min: 0.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let cfg: *mut Json = get(settings(plan()), c"cadDefaults".as_ptr().cast_mut());
@@ -1865,7 +1867,7 @@ unsafe fn set_radius() {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         put(
@@ -1887,6 +1889,18 @@ struct OffsetEdit {
     pub side: i32,
     pub count: [i8; 80],
 }
+impl Default for OffsetEdit {
+    fn default() -> Self {
+        Self {
+            ui: null_mut(),
+            copies: null_mut(),
+            distance: 0.0,
+            side: 0,
+            count: [0; 80],
+        }
+    }
+}
+
 unsafe extern "C" fn offset_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
     let state: *mut OffsetEdit = context as *mut OffsetEdit;
     let side: i32 = if (is(
@@ -1986,7 +2000,7 @@ unsafe extern "C" fn offset_changed(h: *mut c_void, edits: *mut Json, context: *
 unsafe fn make_offset() {
     let opts: *mut Json = node(OBJECT);
     let cfg: *mut Json = get(settings(plan()), c"cadDefaults".as_ptr().cast_mut());
-    let mut state: OffsetEdit = zeroed::<OffsetEdit>();
+    let mut state: OffsetEdit = OffsetEdit::default();
     let mut f: [Setting; 3] = [
         Setting {
             page: wide_ptr!("Offset"),
@@ -1996,7 +2010,7 @@ unsafe fn make_offset() {
             initial: number(cfg, c"offset".as_ptr().cast_mut(), 12.0f64),
             min: 0.1f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Offset"),
@@ -2009,7 +2023,7 @@ unsafe fn make_offset() {
             options: c"out=Outside or left|in=Inside or right|both=Both sides"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Offset"),
@@ -2020,7 +2034,7 @@ unsafe fn make_offset() {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut state.count as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -2030,7 +2044,7 @@ unsafe fn make_offset() {
         count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
         context: &raw mut state as *mut c_void,
         on_edit: offset_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     state.ui = &raw mut ui;
     if (inspect_settings(&raw mut ui) as i32) != 0 && count(state.copies) != 0 {
@@ -2193,7 +2207,7 @@ unsafe fn convert_dialog(o: *mut Json) -> bool {
             initial: 24.0f64,
             min: 3.0f64,
             max: 1024.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -2201,7 +2215,7 @@ unsafe fn convert_dialog(o: *mut Json) -> bool {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: if (curve as i32) != 0 { 2 } else { 1 },
-        ..zeroed()
+        ..Default::default()
     };
     let mut ok: bool = false;
     if inspect_settings(&raw mut ui) {
@@ -2247,11 +2261,11 @@ pub unsafe extern "C" fn cad_edit_command(cmd: i32) -> bool {
         }
         if (cmd == CAD_JOIN || cmd == CAD_FILLET || cmd == CAD_CHAMFER)
             && (cad_selected(app.sel) as i32) != 0
-            && (open_line(app.sel) as i32) != 0
+            && (open_line(PlanRef::from_raw(app.sel)) as i32) != 0
             && count(get(app.sel, c"pts".as_ptr().cast_mut())) == 2
         {
-            let a: V = vertex(app.sel, 0);
-            let b: V = vertex(app.sel, 1);
+            let a: V = vertex(PlanRef::from_raw(app.sel), 0);
+            let b: V = vertex(PlanRef::from_raw(app.sel), 1);
             let q: V = (if ((app.have_click as i32) != 0
                 && dist(closest(app.last_click, a, b), app.last_click) * tool_zoom() < 12.0f64)
             {

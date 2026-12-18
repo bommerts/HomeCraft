@@ -11,9 +11,8 @@ pub unsafe extern "C" fn field(
         return;
     }
     let v0: *mut Field = (&raw mut (*f).fields as *mut Field).offset({
-        let place = &raw mut (*f).n;
-        let old = *place;
-        *place += 1;
+        let old = (*f).n;
+        (*f).n += 1;
         old
     } as isize);
     (*v0).o = o;
@@ -28,7 +27,7 @@ pub unsafe extern "C" fn ask(form: *mut Form) -> bool {
         return false;
     }
     let draft: *mut Json = node(OBJECT);
-    let mut fields: [Setting; 8] = [zeroed::<Setting>(); 8];
+    let mut fields: [Setting; 8] = [Setting::default(); 8];
     let mut keys: [[i8; 16]; 8] = [[0; 16]; 8];
     {
         let mut i: i32 = 0;
@@ -41,12 +40,12 @@ pub unsafe extern "C" fn ask(form: *mut Form) -> bool {
                     c"value%d".as_ptr().cast_mut(),
                     i,
                 );
-                (*(&raw mut fields as *mut Setting).offset(i as isize)) = Setting {
+                fields[i as usize] = Setting {
                     page: wide_ptr!("General"),
                     path: (&raw mut keys as *mut [i8; 16]).offset(i as isize) as *mut i8,
                     label: (*f).label,
                     type_: (*f).type_,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let v0: *mut Json = get((*f).o, (*f).key);
                 if !v0.is_null() {
@@ -67,7 +66,7 @@ pub unsafe extern "C" fn ask(form: *mut Form) -> bool {
         fields: &raw mut fields as *mut Setting,
         count: (*form).n,
         owner: (*form).owner,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -127,14 +126,14 @@ pub unsafe extern "C" fn single_properties(command: i32) {
                 path: c"dx".as_ptr().cast_mut(),
                 label: wide_ptr!("Horizontal offset"),
                 type_: DISTANCE,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Label"),
                 path: c"dy".as_ptr().cast_mut(),
                 label: wide_ptr!("Vertical offset"),
                 type_: DISTANCE,
-                ..zeroed()
+                ..Default::default()
             },
         ];
         let mut ui: Inspector = Inspector {
@@ -143,7 +142,7 @@ pub unsafe extern "C" fn single_properties(command: i32) {
             fields: &raw mut fields as *mut Setting,
             count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
             owner: app.main,
-            ..zeroed()
+            ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
             changed(true);
@@ -180,7 +179,7 @@ pub unsafe extern "C" fn single_properties(command: i32) {
     {
         return;
     }
-    let mut f: Form = zeroed::<Form>();
+    let mut f: Form = Form::default();
     let o: *mut Json = app.sel;
     let temp: *mut Json = node(OBJECT);
     let p: *mut Json = plan();
@@ -745,8 +744,8 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
         }
         o = app.sel;
     }
-    let mut first: V = zeroed::<V>();
-    let mut end: V = zeroed::<V>();
+    let mut first: V = V::default();
+    let mut end: V = V::default();
     if frame_endpoints(o, &raw mut first, &raw mut end) {
         if handle == 0 {
             frame_set_ends(o, add(first, delta), add(end, delta));
@@ -904,7 +903,7 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
             o,
             Transform {
                 delta: delta,
-                ..zeroed()
+                ..Default::default()
             },
         );
     }
@@ -942,11 +941,10 @@ pub unsafe extern "C" fn toggle_selection(o: *mut Json) -> bool {
     }
     if o == app.sel {
         app.sel = (if app.others_count != 0 {
-            (*(&raw mut app.others as *mut *mut Json).offset({
-                let place = &raw mut app.others_count;
-                *place -= 1;
-                *place
-            } as isize))
+            app.others[{
+                app.others_count -= 1;
+                app.others_count
+            } as usize]
         } else {
             null_mut::<Json>()
         });
@@ -955,13 +953,11 @@ pub unsafe extern "C" fn toggle_selection(o: *mut Json) -> bool {
     {
         let mut i: i32 = 0;
         while i < app.others_count {
-            if (*(&raw mut app.others as *mut *mut Json).offset(i as isize)) == o {
-                (*(&raw mut app.others as *mut *mut Json).offset(i as isize)) =
-                    *(&raw mut app.others as *mut *mut Json).offset({
-                        let place = &raw mut app.others_count;
-                        *place -= 1;
-                        *place
-                    } as isize);
+            if app.others[i as usize] == o {
+                app.others[i as usize] = app.others[{
+                    app.others_count -= 1;
+                    app.others_count
+                } as usize];
                 return true;
             }
             i += 1;
@@ -970,12 +966,11 @@ pub unsafe extern "C" fn toggle_selection(o: *mut Json) -> bool {
     if (app.others_count == ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32)) {
         return false;
     }
-    (*(&raw mut app.others as *mut *mut Json).offset({
-        let place = &raw mut app.others_count;
-        let old = *place;
-        *place += 1;
+    app.others[{
+        let old = app.others_count;
+        app.others_count += 1;
         old
-    } as isize)) = o;
+    } as usize] = o;
     return true;
 }
 
@@ -1332,8 +1327,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
                     setstr(
                         get(settings(p), c"unitDisplay".as_ptr().cast_mut()),
                         c"units".as_ptr().cast_mut(),
-                        *(&raw mut unit_names as *mut *mut i8)
-                            .offset((command - UNITS_MENU) as isize),
+                        unit_names[(command - UNITS_MENU) as usize],
                     );
                 } else if command >= 37 && command <= 40 {
                     let step: f64 = if (keydown(16) as i32) != 0 {
@@ -1425,7 +1419,7 @@ pub unsafe extern "C" fn edit_command(command: i32) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SnapPiece {
     pub a: V,
     pub b: V,
@@ -1501,7 +1495,7 @@ unsafe fn snap_candidate(s: *mut Snap, p: V, priority: i32, join: bool) {
     snap_to(s, p, priority, join, SNAP_END);
 }
 
-unsafe fn within_arc(p: SnapPiece, hit: V) -> bool {
+fn within_arc(p: SnapPiece, hit: V) -> bool {
     if fabs(p.sweep) >= 2.0f64 * 3.141592653589793f64 - 1e-09f64 {
         return true;
     }
@@ -1521,7 +1515,7 @@ unsafe fn within_arc(p: SnapPiece, hit: V) -> bool {
 unsafe fn snap_crossings(s: *mut Snap, mut p: SnapPiece, mut other: SnapPiece) {
     if p.radius == 0.0 && other.radius == 0.0 {
         let mut t: f64 = 0.0;
-        let mut hit: V = zeroed::<V>();
+        let mut hit: V = V::default();
         if ((crossing(
             p.a,
             sub(p.b, p.a),
@@ -1542,8 +1536,8 @@ unsafe fn snap_crossings(s: *mut Snap, mut p: SnapPiece, mut other: SnapPiece) {
         p = other;
         other = tmp;
     }
-    let mut mid: V = zeroed::<V>();
-    let mut normal: V = zeroed::<V>();
+    let mut mid: V = V::default();
+    let mut normal: V = V::default();
     if other.radius != 0.0 {
         let d: f64 = dist(other.a, p.a);
         if d < 1e-08f64
@@ -1604,21 +1598,16 @@ unsafe fn near_piece(s: *mut Snap, p: SnapPiece, limit: i32) {
     {
         let mut i: i32 = 0;
         while i < limit {
-            snap_crossings(
-                s,
-                p,
-                *(&raw mut (*s).pieces as *mut SnapPiece).offset(i as isize),
-            );
+            snap_crossings(s, p, (*s).pieces[i as usize]);
             i += 1;
         }
     }
     if ((*s).n < ((size_of::<[SnapPiece; 160]>() / size_of::<SnapPiece>()) as i32)) {
-        (*(&raw mut (*s).pieces as *mut SnapPiece).offset({
-            let place = &raw mut (*s).n;
-            let old = *place;
-            *place += 1;
+        (*s).pieces[{
+            let old = (*s).n;
+            (*s).n += 1;
             old
-        } as isize)) = p;
+        } as usize] = p;
     }
 }
 
@@ -1673,7 +1662,7 @@ unsafe fn snap_segment(s: *mut Snap, a: V, b: V, join: f64, drawing: bool) {
             SnapPiece {
                 a: a,
                 b: b,
-                ..zeroed()
+                ..Default::default()
             },
             (*s).n,
         );
@@ -1686,7 +1675,7 @@ unsafe fn snap_segment(s: *mut Snap, a: V, b: V, join: f64, drawing: bool) {
         || ((meet as i32) != 0 && (drawing as i32) != 0)
     {
         let mut t: f64 = 0.0;
-        let mut p: V = zeroed::<V>();
+        let mut p: V = V::default();
         if crossing(app.start, (*s).dir, a, b, &raw mut t, &raw mut p) {
             snap_to(
                 s,
@@ -1751,7 +1740,7 @@ unsafe fn snap_curve_segments(
                     SnapPiece {
                         a: x,
                         b: y,
-                        ..zeroed()
+                        ..Default::default()
                     },
                     prior,
                 );
@@ -1906,7 +1895,7 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
                     SnapPiece {
                         a: sub(p, span),
                         b: add(p, span),
-                        ..zeroed()
+                        ..Default::default()
                     },
                     (*s).n,
                 );
@@ -2066,14 +2055,14 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
             let mut j: i32 = 0;
             'cycle5: while j < prior {
                 {
-                    let p: SnapPiece = *(&raw mut (*s).pieces as *mut SnapPiece).offset(j as isize);
+                    let p: SnapPiece = (*s).pieces[j as usize];
                     if p.radius != 0.0 {
                         {
                             j += 1;
                             continue 'cycle5;
                         }
                     }
-                    let mut hits: [V; 2] = [zeroed::<V>(); 2];
+                    let mut hits: [V; 2] = [V::default(); 2];
                     let m: i32 = cad_line_hits(
                         o,
                         p.a,
@@ -2085,13 +2074,7 @@ unsafe fn snap_cad(s: *mut Snap, o: *mut Json, drawing: bool, curves: bool) {
                     {
                         let mut k: i32 = 0;
                         while k < m {
-                            snap_to(
-                                s,
-                                *(&raw mut hits as *mut V).offset(k as isize),
-                                1,
-                                false,
-                                SNAP_CROSS,
-                            );
+                            snap_to(s, hits[k as usize], 1, false, SNAP_CROSS);
                             k += 1;
                         }
                     }
@@ -2351,7 +2334,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 12]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let group: *mut i8 = *(&raw mut sets as *mut *mut i8).offset(k as isize);
+                let group: *mut i8 = sets[k as usize];
                 let arr: *mut Json = get(p, group);
                 {
                     let mut i: i32 = 0;
@@ -2390,18 +2373,12 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                 }
                                 snap_segment(
                                     s,
-                                    *(&raw mut flight.bottom as *mut V).offset(0isize),
-                                    *(&raw mut flight.bottom as *mut V).offset(1isize),
+                                    flight.bottom[0],
+                                    flight.bottom[1],
                                     0.0f64,
                                     drawing,
                                 );
-                                snap_segment(
-                                    s,
-                                    *(&raw mut flight.top as *mut V).offset(0isize),
-                                    *(&raw mut flight.top as *mut V).offset(1isize),
-                                    0.0f64,
-                                    drawing,
-                                );
+                                snap_segment(s, flight.top[0], flight.top[1], 0.0f64, drawing);
                                 if is(
                                     o,
                                     c"type".as_ptr().cast_mut(),
@@ -2412,10 +2389,8 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                         while side < 2 {
                                             snap_segment(
                                                 s,
-                                                *(&raw mut flight.bottom as *mut V)
-                                                    .offset(side as isize),
-                                                *(&raw mut flight.top as *mut V)
-                                                    .offset(side as isize),
+                                                flight.bottom[side as usize],
+                                                flight.top[side as usize],
                                                 0.0f64,
                                                 drawing,
                                             );
@@ -2510,7 +2485,7 @@ unsafe fn snap_features(s: *mut Snap, drawing: bool) {
                                 } else {
                                     xy(o)
                                 };
-                                let mut corners: [V; 4] = [zeroed::<V>(); 4];
+                                let mut corners: [V; 4] = [V::default(); 4];
                                 if option(app.prefs, c"centers".as_ptr().cast_mut(), true) {
                                     snap_to(s, center, 1, false, SNAP_CENTER);
                                 }
@@ -2575,7 +2550,7 @@ pub unsafe extern "C" fn snap_position(
                 && !get(app.sel, c"outline".as_ptr().cast_mut()).is_null()
                 && !get(app.sel, c"baseA".as_ptr().cast_mut()).is_null()))
     {
-        let mut edge: V = zeroed::<V>();
+        let mut edge: V = V::default();
         if plane_snap(p, app.variant == CEILING_PLANE, &raw mut edge) {
             app.snapped = edge;
             app.snap_active = option(app.prefs, c"showSnap".as_ptr().cast_mut(), true);
@@ -2781,8 +2756,7 @@ pub unsafe extern "C" fn snap_position(
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let list: *mut Json =
-                        property(plan(), *(&raw mut sets as *mut *mut i8).offset(k as isize));
+                    let list: *mut Json = property(plan(), sets[k as usize]);
                     {
                         let mut i: i32 = 0;
                         'cycle5: while i < count(list) {
@@ -2940,7 +2914,7 @@ pub unsafe extern "C" fn sketch_key(key: i32) -> bool {
         return true;
     }
     app.sketch = null_mut::<Json>();
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     transmute::<*mut c_void, unsafe extern "C" fn(*mut Json)>(app.sketch_done)(pts);
     drop(pts);
     redraw();
@@ -3070,7 +3044,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                             Transform {
                                 center: center,
                                 angle: angle,
-                                ..zeroed()
+                                ..Default::default()
                             },
                             null_mut::<c_void>(),
                             null_mut::<c_void>(),
@@ -3122,7 +3096,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                         1,
                         Transform {
                             delta: sub(b, a),
-                            ..zeroed()
+                            ..Default::default()
                         },
                         null_mut::<c_void>(),
                         null_mut::<c_void>(),
@@ -3210,14 +3184,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
             {
                 let mut i: i32 = 0;
                 while i < 4 {
-                    if draw_wall(
-                        *(&raw mut q as *mut V).offset(i as isize),
-                        *(&raw mut q as *mut V).offset(((i + 1) % 4) as isize),
-                        EXTERIOR,
-                        0,
-                    )
-                    .is_null()
-                    {
+                    if draw_wall(q[i as usize], q[((i + 1) % 4) as usize], EXTERIOR, 0).is_null() {
                         ok = false;
                     }
                     i += 1;
@@ -3249,7 +3216,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                     wide_ptr!("Valley")
                 })
             },
-            ..zeroed()
+            ..Default::default()
         };
         setnum(
             draft,
@@ -3353,13 +3320,7 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
         let pts: *mut Json = node(ARRAY);
         push(pts, point(a));
         push(pts, point(b));
-        o = new_run(
-            p,
-            l,
-            *(&raw mut kinds as *mut *mut i8).offset((t - COLD) as isize),
-            pts,
-            false,
-        );
+        o = new_run(p, l, kinds[(t - COLD) as usize], pts, false);
         drop(pts);
     } else if t >= PATIO && t <= DECK {
         let area: bool = t == PATIO || t == DECK;
@@ -3474,7 +3435,7 @@ pub unsafe extern "C" fn place_at(pos: V) {
         );
         let mut f: Form = Form {
             title: wide_ptr!("Elevation Point"),
-            ..zeroed()
+            ..Default::default()
         };
         field(
             &raw mut f,
@@ -3523,7 +3484,7 @@ pub unsafe extern "C" fn place_at(pos: V) {
         setstr(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut());
         setstr(o, c"text".as_ptr().cast_mut(), c"Text".as_ptr().cast_mut());
         setnum(o, c"size".as_ptr().cast_mut(), 8.0f64);
-        let mut f: Form = zeroed::<Form>();
+        let mut f: Form = Form::default();
         f.title = wide_ptr!("Text Specification");
         field(
             &raw mut f,
@@ -3648,7 +3609,7 @@ pub unsafe extern "C" fn cancel_drag() {
     app.drag = 0;
     app.chain = false;
     reset_wiring();
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     app.handle = 0;
     if GetCapture() == app.canvas || GetCapture() == app.gl {
         ReleaseCapture();
@@ -3997,7 +3958,7 @@ unsafe fn context_click() {
         drop(types);
         AppendMenuW(menu, 16u32, rooms as u64, wide_ptr!("Room Type"));
     }
-    let mut p: tagPOINT = zeroed::<tagPOINT>();
+    let mut p: tagPOINT = tagPOINT::default();
     GetCursorPos(&raw mut p);
     native_popup(menu, 2u32, p.x, p.y, app.main);
     DestroyMenu(menu);
@@ -4183,7 +4144,7 @@ unsafe fn chain_end(mut end: V, exact: bool) {
     let mut a: V = app.start;
     let rooms: i32 = app.faces.n;
     let width: f64 = drawing_width(app.tool, app.variant);
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     if !app.chain_placed {
         a = trim_wall_end(end, a, width);
     }
@@ -4246,7 +4207,7 @@ unsafe fn wall_release(pixel: V, keys: u64, right: bool) {
         if !dragged && dist(app.start, app.end) < 0.01f64 {
             app.chain = false;
             app.chain_placed = false;
-            (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+            app.typed[0] = 0 as i8;
         } else {
             chain_end(app.end, false);
         }
@@ -4295,7 +4256,7 @@ unsafe fn wall_release(pixel: V, keys: u64, right: bool) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn screen_angle(a: V, b: V) -> f64 {
+pub extern "C" fn screen_angle(a: V, b: V) -> f64 {
     let degrees: f64 = (atan2(a.y - b.y, b.x - a.x) * 180.0f64) / 3.141592653589793f64;
     return fmod(
         round((degrees + 360.0f64) * 1000.0f64) / 1000.0f64,
@@ -4306,14 +4267,14 @@ pub unsafe extern "C" fn screen_angle(a: V, b: V) -> f64 {
 unsafe fn release_wall_press() {
     app.drag = 0;
     app.chain_press = false;
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     if GetCapture() == app.canvas {
         ReleaseCapture();
     }
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct LocationEdit {
     pub ui: *mut Inspector,
     pub values: *mut Json,
@@ -4360,14 +4321,13 @@ unsafe fn location_values(e: *mut LocationEdit, h: *mut c_void, edits: *mut Json
         let mut k: i32 = 0;
         while k < 2 {
             {
-                let key: *mut i8 = *(&raw mut keys as *mut *mut i8).offset((2 * was + k) as isize);
+                let key: *mut i8 = keys[(2 * was + k) as usize];
                 let prev: f64 = num((*e).values, key);
-                (*(&raw mut pair as *mut f64).offset(k as isize)) = number(edits, key, prev);
+                pair[k as usize] = number(edits, key, prev);
                 {
                     let place = &raw mut changed0;
                     *place = ((*place as i32)
-                        | ((fabs((*(&raw mut pair as *mut f64).offset(k as isize)) - prev)
-                            > 1e-10f64) as i32))
+                        | ((fabs(pair[k as usize] - prev) > 1e-10f64) as i32))
                         != 0;
                     *place
                 };
@@ -4376,17 +4336,13 @@ unsafe fn location_values(e: *mut LocationEdit, h: *mut c_void, edits: *mut Json
         }
     }
     if changed0 {
-        let mut q: V = v(
-            *(&raw mut pair as *mut f64).offset(0isize),
-            *(&raw mut pair as *mut f64).offset(1isize),
-        );
+        let mut q: V = v(pair[0], pair[1]);
         if was == 0 {
             q = add(
                 start,
                 rotate(
-                    v(*(&raw mut pair as *mut f64).offset(0isize), 0.0f64),
-                    ((-(*(&raw mut pair as *mut f64).offset(1isize))) * 3.141592653589793f64)
-                        / 180.0f64,
+                    v(pair[0], 0.0f64),
+                    ((-pair[1]) * 3.141592653589793f64) / 180.0f64,
                 ),
             );
         }
@@ -4409,12 +4365,12 @@ unsafe fn location_values(e: *mut LocationEdit, h: *mut c_void, edits: *mut Json
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let key: *mut i8 = *(&raw mut keys as *mut *mut i8).offset(k as isize);
+                let key: *mut i8 = keys[k as usize];
                 let active: bool = k / 2 == current;
                 let value: f64 = if !h.is_null() && k / 2 == was {
-                    (*(&raw mut pair as *mut f64).offset((k % 2) as isize))
+                    pair[(k % 2) as usize]
                 } else {
-                    (*(&raw mut next as *mut f64).offset(k as isize))
+                    next[k as usize]
                 };
                 let update: bool = fabs(num((*e).values, key) - value) > 1e-09f64;
                 setnum((*e).values, key, value);
@@ -4481,18 +4437,14 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
         c"relative".as_ptr().cast_mut(),
     ];
     let o: *mut Json = node(OBJECT);
-    setstr(
-        o,
-        c"mode".as_ptr().cast_mut(),
-        *(&raw mut modes as *mut *mut i8).offset(mode as isize),
-    );
+    setstr(o, c"mode".as_ptr().cast_mut(), modes[mode as usize]);
     let mut e: LocationEdit = LocationEdit {
         values: o,
         start: *a,
         end: *b,
         cmd: cmd,
         mode: mode,
-        ..zeroed()
+        ..Default::default()
     };
     location_values(&raw mut e, null_mut::<c_void>(), null_mut::<Json>());
     let mut x: [i8; 64] = [0; 64];
@@ -4511,7 +4463,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             options: c"polar=Distance and angle|absolute=Absolute position|relative=From start"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: page,
@@ -4521,7 +4473,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             initial: 0.0f64,
             min: 0.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: page,
@@ -4531,7 +4483,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: page,
@@ -4541,7 +4493,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: page,
@@ -4551,7 +4503,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: page,
@@ -4561,7 +4513,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: page,
@@ -4571,7 +4523,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: page,
@@ -4594,7 +4546,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             } else {
                 (&raw mut x as *mut i8)
             }),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: page,
@@ -4617,7 +4569,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
             } else {
                 (&raw mut y as *mut i8)
             }),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -4635,7 +4587,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
         context: &raw mut e as *mut c_void,
         on_edit: location_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     e.ui = &raw mut ui;
     let ok: bool = inspect_settings(&raw mut ui);
@@ -4643,7 +4595,7 @@ pub unsafe extern "C" fn enter_location(cmd: i32, a: *mut V, b: *mut V) -> bool 
         setstr(
             app.prefs,
             c"walls.enterCoordinates".as_ptr().cast_mut(),
-            *(&raw mut modes as *mut *mut i8).offset(e.mode as isize),
+            modes[e.mode as usize],
         );
     }
     if ok {
@@ -4690,7 +4642,7 @@ pub unsafe extern "C" fn typed_length() {
         &raw mut len,
     ) || len <= 0.0f64)
     {
-        (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+        app.typed[0] = 0 as i8;
         notice(wide_ptr!("Enter a positive length, such as 12'6 or 3.2m."));
         return;
     }
@@ -5194,7 +5146,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                 app.end = value;
                 value
             };
-            (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+            app.typed[0] = 0 as i8;
         }
         redraw();
         return;
@@ -5211,7 +5163,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
     {
         pointer_motion(app.mouse, keys);
         app.chain = false;
-        (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+        app.typed[0] = 0 as i8;
         finish_line(app.start, app.end);
         status();
         redraw();
@@ -5514,16 +5466,14 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             return;
         }
         if special == GRIP_CURVE_A || special == GRIP_CURVE_B {
-            let mut c: CurveChain = zeroed::<CurveChain>();
+            let mut c: CurveChain = CurveChain::default();
             if !curve_chain(plan(), app.sel, &raw mut c) {
                 return;
             }
             let last: bool = special == GRIP_CURVE_B;
             let part: i32 = if (last as i32) != 0 { (c.count - 1) } else { 0 };
-            select_one(*(&raw mut c.parts as *mut *mut Json).offset(part as isize));
-            special = if (last as i32)
-                != (*(&raw mut c.reverse as *mut bool).offset(part as isize) as i32)
-            {
+            select_one(c.parts[part as usize]);
+            special = if (last as i32) != (c.reverse[part as usize] as i32) {
                 2
             } else {
                 1

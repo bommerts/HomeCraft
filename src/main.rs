@@ -92,7 +92,7 @@ pub unsafe extern "C" fn native_print(
         lStructSize: (size_of::<tagPDW>() as u32),
         hwndOwner: modal_owner(owner),
         Flags: (((256 | 8) | 4) | 262144) as u32,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ok: bool = PrintDlgW(&raw mut dlg) != 0;
     let dc: *mut c_void = dlg.hDC;
@@ -126,7 +126,7 @@ pub unsafe extern "C" fn native_print(
             let mut info: _DOCINFOW = _DOCINFOW {
                 cbSize: (size_of::<_DOCINFOW>() as i32),
                 lpszDocName: name,
-                ..zeroed()
+                ..Default::default()
             };
             ok = StartDocW(dc, &raw mut info) > 0;
             if ok {
@@ -173,7 +173,7 @@ pub unsafe extern "C" fn native_file(
     ext: *mut u16,
     filter: *mut u16,
 ) -> bool {
-    let mut dlg: tagOFNW = zeroed::<tagOFNW>();
+    let mut dlg: tagOFNW = tagOFNW::default();
     dlg.lStructSize = (size_of::<tagOFNW>() as u32);
     dlg.hwndOwner = GetActiveWindow();
     if dlg.hwndOwner.is_null() {
@@ -208,6 +208,15 @@ struct Screens {
     pub bounds: [tagRECT; 64],
     pub count: i32,
 }
+impl Default for Screens {
+    fn default() -> Self {
+        Self {
+            bounds: [Default::default(); 64],
+            count: 0,
+        }
+    }
+}
+
 unsafe extern "C" fn collect_screen(
     monitor: *mut c_void,
     dc: *mut c_void,
@@ -218,19 +227,18 @@ unsafe extern "C" fn collect_screen(
     dc;
     let screens: *mut Screens = arg as *mut Screens;
     if ((*screens).count < ((size_of::<[tagRECT; 64]>() / size_of::<tagRECT>()) as i32)) {
-        (*(&raw mut (*screens).bounds as *mut tagRECT).offset({
-            let place = &raw mut (*screens).count;
-            let old = *place;
-            *place += 1;
+        (*screens).bounds[{
+            let old = (*screens).count;
+            (*screens).count += 1;
             old
-        } as isize)) = *rect;
+        } as usize] = *rect;
     }
     return 1;
 }
 
 #[cfg(not(test))]
 #[no_mangle]
-pub unsafe extern "C" fn wWinMain(
+pub extern "C" fn wWinMain(
     instance: *mut c_void,
     previous: *mut c_void,
     command: *mut u16,
@@ -317,14 +325,14 @@ pub unsafe extern "C" fn wWinMain(
         ));
         return 1;
     }
-    let mut screens: Screens = zeroed::<Screens>();
+    let mut screens: Screens = Screens::default();
     EnumDisplayMonitors(
         null_mut::<c_void>(),
         null_mut::<tagRECT>(),
         collect_screen as *mut c_void,
         &raw mut screens as i64,
     );
-    let mut start: tagRECT = zeroed::<tagRECT>();
+    let mut start: tagRECT = tagRECT::default();
     let place: *mut Json = get(app.prefs, c"mainWindow".as_ptr().cast_mut());
     let restore: bool = window_placement(
         place,
@@ -371,7 +379,7 @@ pub unsafe extern "C" fn wWinMain(
     }
     let mut info: tagMONITORINFO = tagMONITORINFO {
         cbSize: (size_of::<tagMONITORINFO>() as u32),
-        ..zeroed()
+        ..Default::default()
     };
     if GetMonitorInfoW(MonitorFromWindow(h, 2u32), &raw mut info) != 0 {
         if !restore && GetWindowRect(h, &raw mut start) != 0 {
@@ -414,7 +422,7 @@ pub unsafe extern "C" fn wWinMain(
     SetFocus(app.canvas);
     desktop_start(path);
     free(path as *mut c_void);
-    let mut m: tagMSG = zeroed::<tagMSG>();
+    let mut m: tagMSG = tagMSG::default();
     'cycle1: loop {
         desktop_requests();
         if GetMessageW(&raw mut m, null_mut::<c_void>(), 0u32, 0u32) <= 0 {

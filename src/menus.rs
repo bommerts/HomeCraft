@@ -16,45 +16,48 @@ struct MenusRecord9 {
     pub px: i32,
 }
 static mut menus: MenusRecord9 = unsafe { zeroed::<MenusRecord9>() };
+fn menu_label(out: &mut [std::mem::MaybeUninit<u16>], name: &[u16]) {
+    let mut used = 0;
+    for &ch in name {
+        let ampersand = ch == u16::from(b'&');
+        if used + 1 + usize::from(ampersand) >= out.len() {
+            break;
+        }
+        if ampersand {
+            out[used].write(ch);
+            used += 1;
+        }
+        out[used].write(match ch {
+            9 | 10 | 13 => 32,
+            _ => ch,
+        });
+        used += 1;
+    }
+    if let Some(end) = out.get_mut(used) {
+        end.write(0);
+    }
+}
+
+/// # Safety
+/// The output must have room for size units and be separate from the
+/// null-terminated input. The output may be uninitialized.
 #[no_mangle]
 pub unsafe extern "C" fn escape_menu(out: *mut u16, size: i32, name: *mut u16) {
-    let mut j: i32 = 0;
-    if size <= 0 {
-        return;
+    if size > 0 && !out.is_null() {
+        let label = unsafe { crate::files::wide_units(name) };
+        let dest = unsafe { std::slice::from_raw_parts_mut(out.cast(), size as usize) };
+        menu_label(dest, label);
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while ((*name.offset(i as isize) as i32) != 0 && j + 1 < size) {
-            {
-                if (*name.offset(i as isize) as i32) == 38 {
-                    if j + 2 >= size {
-                        break 'cycle1;
-                    }
-                    (*out.offset({
-                        let place = &raw mut j;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = 38u16;
-                }
-                (*out.offset({
-                    let place = &raw mut j;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = (if (*name.offset(i as isize) as i32) == 9
-                    || (*name.offset(i as isize) as i32) == 10
-                    || (*name.offset(i as isize) as i32) == 13
-                {
-                    (32u16 as i32)
-                } else {
-                    (*name.offset(i as isize) as i32)
-                }) as u16;
-            }
-            i += 1;
-        }
-    }
-    (*out.offset(j as isize)) = 0u16;
+}
+
+#[test]
+fn menu_labels_keep_ampersands_together() {
+    let mut out = [99u16; 9];
+    let mut name = utf16::<6>("A&\r\nB");
+    unsafe { escape_menu(out.as_mut_ptr(), 3, name.as_mut_ptr()) };
+    assert_eq!(&out[..4], &[65, 0, 99, 99]);
+    unsafe { escape_menu(out.as_mut_ptr(), 7, name.as_mut_ptr()) };
+    assert_eq!(&out[..8], &[65, 38, 38, 32, 32, 66, 0, 99]);
 }
 
 #[no_mangle]
@@ -139,9 +142,8 @@ unsafe fn build_menu(parent: *mut c_void, list: *mut Json) {
                         (((menus.n + 1) as usize) * size_of::<MenuPane>()),
                     ) as *mut MenuPane);
                     (*menus.panes.offset({
-                        let place = &raw mut menus.n;
-                        let old = *place;
-                        *place += 1;
+                        let old = menus.n;
+                        menus.n += 1;
                         old
                     } as isize)) = MenuPane {
                         handle: sub,
@@ -340,12 +342,7 @@ unsafe fn populate(m: *mut c_void, source: *mut i8) {
             while (i < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
                 {
                     let state: u32 = (if i == units(plan()) { 8 } else { 0 }) as u32;
-                    AppendMenuW(
-                        m,
-                        state,
-                        (UNITS_MENU + i) as u64,
-                        *(&raw mut labels as *mut *mut u16).offset(i as isize),
-                    );
+                    AppendMenuW(m, state, (UNITS_MENU + i) as u64, labels[i as usize]);
                 }
                 i += 1;
             }
@@ -519,7 +516,7 @@ unsafe fn menu_entry(m: *mut c_void, position: i32, entry: *mut Json, view: i32)
     }
     let mut mi: tagMENUITEMINFOW = tagMENUITEMINFOW {
         cbSize: (size_of::<tagMENUITEMINFOW>() as u32),
-        ..zeroed()
+        ..Default::default()
     };
     mi.fMask = (((2 | 64) | 1) | 128) as u32;
     mi.wID = cmd as u32;
@@ -554,7 +551,7 @@ pub unsafe extern "C" fn main_menu_popup(m: *mut c_void, view: i32) -> bool {
         let mut clear: tagMENUITEMINFOW = tagMENUITEMINFOW {
             cbSize: (size_of::<tagMENUITEMINFOW>() as u32),
             fMask: 128u32,
-            ..zeroed()
+            ..Default::default()
         };
         {
             let mut k: i32 = 0;

@@ -1,7 +1,7 @@
 use crate::*;
 /* Same calendar, regional clock rules and solar position as the plan editor. */
 
-unsafe fn julian(mut y: i32, mut m: i32, d: i32) -> f64 {
+fn julian(mut y: i32, mut m: i32, d: i32) -> f64 {
     if m < 3 {
         y -= 1;
         m += 12;
@@ -16,7 +16,7 @@ unsafe fn julian(mut y: i32, mut m: i32, d: i32) -> f64 {
         - 1524.5f64;
 }
 
-unsafe fn sunday(y: i32, m: i32, n: i32) -> i32 {
+fn sunday(y: i32, m: i32, n: i32) -> i32 {
     if n < 0 {
         return ((julian(y, m + 1, 1) - julian(y, m, 1)) as i32)
             - (fmod(julian(y, m + 1, 1) + 0.5f64, 7.0f64) as i32);
@@ -24,7 +24,7 @@ unsafe fn sunday(y: i32, m: i32, n: i32) -> i32 {
     return 1 + ((7 - (fmod(julian(y, m, 1) + 1.5f64, 7.0f64) as i32)) % 7) + 7 * (n - 1);
 }
 
-unsafe fn summer(y: i32, m: i32, d: i32, lat: f64, lon: f64) -> bool {
+fn summer(y: i32, m: i32, d: i32, lat: f64, lon: f64) -> bool {
     let md: i32 = m * 100 + d;
     if lat >= 0.0f64 {
         if (lon < (-30i32 as f64)) {
@@ -44,55 +44,53 @@ unsafe fn summer(y: i32, m: i32, d: i32, lat: f64, lon: f64) -> bool {
     return md >= 1000 + sunday(y, 10, 1);
 }
 
-unsafe fn calendar(date: *mut i8, y: *mut i32, m: *mut i32, d: *mut i32) -> bool {
-    let mut extra: i8 = 0;
-    if date.is_null()
-        || strlen(date) != 10usize
-        || (*date.offset(4isize) as i32) != 45
-        || (*date.offset(7isize) as i32) != 45
-        || strspn(date, c"0123456789-".as_ptr().cast_mut()) != 10usize
-    {
+fn parse_day(date: &[u8]) -> Option<(i32, i32, i32)> {
+    if date.len() != 10 || date[4] != b'-' || date[7] != b'-' {
+        return None;
+    }
+    let digits = |s: &[u8]| {
+        s.iter().try_fold(0, |n, &digit| {
+            digit
+                .is_ascii_digit()
+                .then(|| n * 10 + i32::from(digit - b'0'))
+        })
+    };
+    let y = digits(&date[..4])?;
+    let m = digits(&date[5..7])?;
+    let d = digits(&date[8..])?;
+    (y > 0
+        && (1..=12).contains(&m)
+        && d > 0
+        && f64::from(d) <= julian(y, m + 1, 1) - julian(y, m, 1))
+    .then_some((y, m, d))
+}
+
+unsafe fn calendar(date: *mut i8, y: &mut i32, m: &mut i32, d: &mut i32) -> bool {
+    if date.is_null() {
         return false;
     }
-    if sscanf(
-        date,
-        c"%4d-%2d-%2d%c".as_ptr().cast_mut(),
-        y,
-        m,
-        d,
-        &raw mut extra,
-    ) != 3
-        || (*y) < 1
-        || (*m) < 1
-        || (*m) > 12
-        || (*d) < 1
-    {
+    // SAFETY: the caller passes a terminated date from the plan or date field.
+    let Some(parts) = parse_day(unsafe { std::ffi::CStr::from_ptr(date) }.to_bytes()) else {
         return false;
-    }
-    return ((*d as f64) <= julian(*y, (*m) + 1, 1) - julian(*y, *m, 1));
+    };
+    (*y, *m, *d) = parts;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn solar_date_valid(date: *mut i8) -> bool {
-    let mut y: i32 = 0;
-    let mut m: i32 = 0;
-    let mut d: i32 = 0;
-    return ((calendar(date, &raw mut y, &raw mut m, &raw mut d) as i32) != 0
-        && y >= 1
-        && y <= 9999);
+    !date.is_null() && parse_day(unsafe { std::ffi::CStr::from_ptr(date) }.to_bytes()).is_some()
 }
 
-unsafe fn day_offset(lat: f64, lon: f64, sun: *mut Json, y: i32, m: i32, d: i32) -> i32 {
-    return if (flag(sun, c"dst".as_ptr().cast_mut()) as i32) != 0
-        && (summer(y, m, d, lat, lon) as i32) != 0
-    {
+fn day_offset(lat: f64, lon: f64, sun: PlanRef<'_>, y: i32, m: i32, d: i32) -> i32 {
+    return if (sun.flag(c"dst") as i32) != 0 && (summer(y, m, d, lat, lon) as i32) != 0 {
         60
     } else {
         0
     };
 }
 
-unsafe fn solar_geometry(jd: f64) -> V {
+fn solar_geometry(jd: f64) -> V {
     let t: f64 = (jd - 2451545.0f64) / 36525.0f64;
     let l: f64 = (280.46646f64 + t * (36000.76983f64 + t * 0.0003032f64))
         * (3.141592653589793f64 / 180.0f64);
@@ -128,9 +126,9 @@ pub unsafe extern "C" fn solar_at(s: *mut Json, sun: *mut Json) -> V {
     if !option(sun, c"auto".as_ptr().cast_mut(), true)
         || !calendar(
             text(sun, c"date".as_ptr().cast_mut()),
-            &raw mut y,
-            &raw mut m,
-            &raw mut d,
+            &mut y,
+            &mut m,
+            &mut d,
         )
     {
         return v(
@@ -148,10 +146,14 @@ pub unsafe extern "C" fn solar_at(s: *mut Json, sun: *mut Json) -> V {
         89.9999f64,
     );
     let lon: f64 = num(s, c"longitude".as_ptr().cast_mut());
-    let clock0: f64 =
-        num(sun, c"minutes".as_ptr().cast_mut()) - (day_offset(lat, lon, sun, y, m, d) as f64);
+    let clock0: f64 = num(sun, c"minutes".as_ptr().cast_mut())
+        - (day_offset(lat, lon, PlanRef::from_raw(sun), y, m, d) as f64);
     let utc: f64 = num(sun, c"utcOffset".as_ptr().cast_mut());
-    let g: V = solar_geometry((julian(y, m, d) + clock0 / 1440.0f64) - utc / 24.0f64);
+    sun_position(julian(y, m, d), lat, lon, clock0, utc)
+}
+
+fn sun_position(day: f64, mut lat: f64, lon: f64, clock0: f64, utc: f64) -> V {
+    let g: V = solar_geometry((day + clock0 / 1440.0f64) - utc / 24.0f64);
     let dec: f64 = g.x;
     let eq: f64 = g.y;
     let hour: f64 = (((clock0 + eq + 4.0f64 * lon) - 60.0f64 * utc) / 4.0f64 - 180.0f64)
@@ -189,7 +191,7 @@ pub unsafe extern "C" fn solar_angles(s: *mut Json) -> V {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn sun_vector(angles: V, north: f64) -> V3 {
+pub extern "C" fn sun_vector(angles: V, north: f64) -> V3 {
     let az: f64 = (north + angles.x) * (3.141592653589793f64 / 180.0f64);
     let el: f64 = angles.y * (3.141592653589793f64 / 180.0f64);
     return V3 {
@@ -206,9 +208,9 @@ pub unsafe extern "C" fn solar_day(s: *mut Json, sun: *mut Json) -> SolarDay {
     let mut d: i32 = 0;
     if !calendar(
         text(sun, c"date".as_ptr().cast_mut()),
-        &raw mut y,
-        &raw mut m,
-        &raw mut d,
+        &mut y,
+        &mut m,
+        &mut d,
     ) {
         y = 2000;
         m = 6;
@@ -222,7 +224,11 @@ pub unsafe extern "C" fn solar_day(s: *mut Json, sun: *mut Json) -> SolarDay {
     let lon: f64 = num(s, c"longitude".as_ptr().cast_mut());
     let utc: f64 = num(sun, c"utcOffset".as_ptr().cast_mut());
     let jd: f64 = julian(y, m, d) - utc / 24.0f64;
-    let dst: f64 = day_offset(lat, lon, sun, y, m, d) as f64;
+    let dst: f64 = day_offset(lat, lon, PlanRef::from_raw(sun), y, m, d) as f64;
+    daylight(jd, lat, lon, utc, dst)
+}
+
+fn daylight(jd: f64, lat: f64, lon: f64, utc: f64, dst: f64) -> SolarDay {
     let mid: f64 = (720.0f64 - 4.0f64 * lon) + utc * 60.0f64;
     let mut noon: f64 = 720.0f64;
     {
@@ -234,7 +240,7 @@ pub unsafe extern "C" fn solar_day(s: *mut Json, sun: *mut Json) -> SolarDay {
     }
     let mut day: SolarDay = SolarDay {
         noon: noon + dst,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut sign: i32 = -1i32;
@@ -290,9 +296,8 @@ pub unsafe extern "C" fn solar_hours(s: *mut Json, sun: *mut Json, times: *mut i
         let mut i: i32 = lo;
         while i <= hi {
             (*times.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = 60 * i;
             i += 1;
@@ -321,9 +326,9 @@ pub unsafe extern "C" fn solar_year_day(sun: *mut Json, index: i32) -> bool {
     let mut d: i32 = 0;
     if (!calendar(
         text(sun, c"date".as_ptr().cast_mut()),
-        &raw mut y,
-        &raw mut m,
-        &raw mut d,
+        &mut y,
+        &mut m,
+        &mut d,
     ) || index < 0
         || (index as f64) >= julian(y + 1, 1, 1) - julian(y, 1, 1))
     {
@@ -354,7 +359,7 @@ pub unsafe extern "C" fn solar_date(s: *mut Json, sun: *mut Json, utc: _FILETIME
             14.0f64,
         ) * 36000000000.0f64,
     ) as i64) as u64;
-    let mut t: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+    let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
     let mut local: _FILETIME = _FILETIME {
         dwLowDateTime: value.anon.LowPart,
         dwHighDateTime: value.anon.HighPart,
@@ -365,7 +370,7 @@ pub unsafe extern "C" fn solar_date(s: *mut Json, sun: *mut Json, utc: _FILETIME
     if day_offset(
         num(s, c"latitude".as_ptr().cast_mut()),
         num(s, c"longitude".as_ptr().cast_mut()),
-        sun,
+        PlanRef::from_raw(sun),
         t.wYear as i32,
         t.wMonth as i32,
         t.wDay as i32,
@@ -423,7 +428,7 @@ unsafe fn clean_clock(o: *mut Json, def: *mut Json) {
                 text(def, c"date".as_ptr().cast_mut()),
             );
         } else {
-            let mut t: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+            let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
             GetLocalTime(&raw mut t);
             date_value(o, t.wYear as i32, t.wMonth as i32, t.wDay as i32);
         }
@@ -610,11 +615,7 @@ pub unsafe extern "C" fn normalize_solar(p: *mut Json, loading: bool) {
                 {
                     let mut k: i32 = 0;
                     while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        setbool(
-                            a,
-                            *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                            option(a, *(&raw mut keys as *mut *mut i8).offset(k as isize), true),
-                        );
+                        setbool(a, keys[k as usize], option(a, keys[k as usize], true));
                         k += 1;
                     }
                 }
@@ -632,14 +633,9 @@ pub unsafe extern "C" fn normalize_solar(p: *mut Json, loading: bool) {
                     let mut k: i32 = 0;
                     while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
                         {
-                            let value: *mut i8 =
-                                text(a, *(&raw mut colors as *mut *mut i8).offset(k as isize));
+                            let value: *mut i8 = text(a, colors[k as usize]);
                             if !valid_color(value) {
-                                setstr(
-                                    a,
-                                    *(&raw mut colors as *mut *mut i8).offset(k as isize),
-                                    *(&raw mut defaults as *mut *mut i8).offset(k as isize),
-                                );
+                                setstr(a, colors[k as usize], defaults[k as usize]);
                             }
                         }
                         k += 1;
@@ -889,6 +885,17 @@ struct SiteClock {
     pub lat: f64,
     pub lon: f64,
 }
+impl Default for SiteClock {
+    fn default() -> Self {
+        Self {
+            initial: null_mut(),
+            city: [0; 128],
+            lat: 0.0,
+            lon: 0.0,
+        }
+    }
+}
+
 unsafe fn clock_site(s: *mut Json, o: *mut Json) {
     setnum(
         s,
@@ -1013,7 +1020,7 @@ unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: 
     let today: bool = strcmp(season, c"today".as_ptr().cast_mut()) == 0;
     let now: bool = strcmp(time, c"now".as_ptr().cast_mut()) == 0;
     if (today as i32) != 0 || (now as i32) != 0 {
-        let mut utc: _FILETIME = zeroed::<_FILETIME>();
+        let mut utc: _FILETIME = _FILETIME::default();
         GetSystemTimeAsFileTime(&raw mut utc);
         let automatic: bool = option(o, c"auto".as_ptr().cast_mut(), true);
         solar_date(s, o, utc);
@@ -1026,12 +1033,7 @@ unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: 
         let mut y: i32 = 0;
         let mut m: i32 = 0;
         let mut d: i32 = 0;
-        if calendar(
-            text(o, c"date".as_ptr().cast_mut()),
-            &raw mut y,
-            &raw mut m,
-            &raw mut d,
-        ) {
+        if calendar(text(o, c"date".as_ptr().cast_mut()), &mut y, &mut m, &mut d) {
             let md: i32 = atoi(season);
             date_value(o, y, md / 100, md % 100);
         }
@@ -1121,14 +1123,9 @@ unsafe extern "C" fn clock_preview(h: *mut c_void, changes: *mut Json, context: 
     let mut y: i32 = 0;
     let mut m: i32 = 0;
     let mut d: i32 = 0;
-    let dst: bool = (calendar(
-        text(o, c"date".as_ptr().cast_mut()),
-        &raw mut y,
-        &raw mut m,
-        &raw mut d,
-    ) as i32)
+    let dst: bool = (calendar(text(o, c"date".as_ptr().cast_mut()), &mut y, &mut m, &mut d) as i32)
         != 0
-        && day_offset((*form).lat, (*form).lon, o, y, m, d) != 0;
+        && day_offset((*form).lat, (*form).lon, PlanRef::from_raw(o), y, m, d) != 0;
     snprintf(
         &raw mut details as *mut i8,
         size_of::<[i8; 160]>(),
@@ -1221,12 +1218,12 @@ unsafe fn location_dialog() {
         num(s, c"northAngle".as_ptr().cast_mut()),
     );
     clock_field(o);
-    let mut fields: [Setting; 15] = [Setting { page: wide_ptr!("Sun"), path: c"_city".as_ptr().cast_mut(), label: wide_ptr!("Location preset"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: items }, Setting { page: wide_ptr!("Sun"), path: c"date".as_ptr().cast_mut(), label: wide_ptr!("Date (YYYY-MM-DD)"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Sun"), path: c"_time".as_ptr().cast_mut(), label: wide_ptr!("Time (HH:MM)"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Sun"), path: c"utcOffset".as_ptr().cast_mut(), label: wide_ptr!("Standard UTC offset (hours)"), type_: REAL_VALUE, initial: 0.0f64, min:   -12i32  as f64 , max: 14.0f64, ..zeroed() }, Setting { page: wide_ptr!("Sun"), path: c"dst".as_ptr().cast_mut(), label: wide_ptr!("Observe daylight saving time"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Sun"), path: c"_season".as_ptr().cast_mut(), label: wide_ptr!("Quick date"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"custom=Choose a date|today=Today|320=March 20|621=June 21|922=September 22|1221=December 21".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Sun"), path: c"_hour".as_ptr().cast_mut(), label: wide_ptr!("Quick time"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"custom=Choose a time|rise=Sunrise|540=9 AM|noon=Solar noon|900=3 PM|set=Sunset|now=Now".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Sun"), path: c"_day".as_ptr().cast_mut(), label: wide_ptr!("Current sun"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Sun"), path: c"_details".as_ptr().cast_mut(), label: wide_ptr!("Daylight"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"_lat".as_ptr().cast_mut(), label: wide_ptr!("Latitude (north positive)"), type_: REAL_VALUE, initial: 0.0f64, min:   -90i32  as f64 , max: 90.0f64, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"_lon".as_ptr().cast_mut(), label: wide_ptr!("Longitude (east positive)"), type_: REAL_VALUE, initial: 0.0f64, min:   -180i32  as f64 , max: 180.0f64, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"_north".as_ptr().cast_mut(), label: wide_ptr!("True north (degrees clockwise)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"auto".as_ptr().cast_mut(), label: wide_ptr!("Calculate sunlight from date and time"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"azimuth".as_ptr().cast_mut(), label: wide_ptr!("Manual azimuth (degrees)"), type_: REAL_VALUE, initial: 225.0f64, min: 0.0f64, max: 360.0f64, ..zeroed() }, Setting { page: wide_ptr!("Site"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Manual altitude (degrees)"), type_: REAL_VALUE, initial: 45.0f64, min:   -90i32  as f64 , max: 90.0f64, ..zeroed() }];
+    let mut fields: [Setting; 15] = [Setting { page: wide_ptr!("Sun"), path: c"_city".as_ptr().cast_mut(), label: wide_ptr!("Location preset"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: items }, Setting { page: wide_ptr!("Sun"), path: c"date".as_ptr().cast_mut(), label: wide_ptr!("Date (YYYY-MM-DD)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_time".as_ptr().cast_mut(), label: wide_ptr!("Time (HH:MM)"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"utcOffset".as_ptr().cast_mut(), label: wide_ptr!("Standard UTC offset (hours)"), type_: REAL_VALUE, initial: 0.0f64, min:   -12i32  as f64 , max: 14.0f64, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"dst".as_ptr().cast_mut(), label: wide_ptr!("Observe daylight saving time"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_season".as_ptr().cast_mut(), label: wide_ptr!("Quick date"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"custom=Choose a date|today=Today|320=March 20|621=June 21|922=September 22|1221=December 21".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_hour".as_ptr().cast_mut(), label: wide_ptr!("Quick time"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"custom=Choose a time|rise=Sunrise|540=9 AM|noon=Solar noon|900=3 PM|set=Sunset|now=Now".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_day".as_ptr().cast_mut(), label: wide_ptr!("Current sun"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Sun"), path: c"_details".as_ptr().cast_mut(), label: wide_ptr!("Daylight"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"_lat".as_ptr().cast_mut(), label: wide_ptr!("Latitude (north positive)"), type_: REAL_VALUE, initial: 0.0f64, min:   -90i32  as f64 , max: 90.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"_lon".as_ptr().cast_mut(), label: wide_ptr!("Longitude (east positive)"), type_: REAL_VALUE, initial: 0.0f64, min:   -180i32  as f64 , max: 180.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"_north".as_ptr().cast_mut(), label: wide_ptr!("True north (degrees clockwise)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"auto".as_ptr().cast_mut(), label: wide_ptr!("Calculate sunlight from date and time"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"azimuth".as_ptr().cast_mut(), label: wide_ptr!("Manual azimuth (degrees)"), type_: REAL_VALUE, initial: 225.0f64, min: 0.0f64, max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Site"), path: c"elevation".as_ptr().cast_mut(), label: wide_ptr!("Manual altitude (degrees)"), type_: REAL_VALUE, initial: 45.0f64, min:   -90i32  as f64 , max: 90.0f64, ..Default::default() }];
     let mut form: SiteClock = SiteClock {
         initial: o,
         lat: num(s, c"latitude".as_ptr().cast_mut()),
         lon: num(s, c"longitude".as_ptr().cast_mut()),
-        ..zeroed()
+        ..Default::default()
     };
     snprintf(
         &raw mut form.city as *mut i8,
@@ -1241,7 +1238,7 @@ unsafe fn location_dialog() {
         count: ((size_of::<[Setting; 15]>() / size_of::<Setting>()) as i32),
         context: &raw mut form as *mut c_void,
         on_edit: clock_preview as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let before: *mut Json = app.render_preview;
     app.render_preview = null_mut::<Json>();
@@ -1286,7 +1283,7 @@ unsafe fn location_dialog() {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                unset(o, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                unset(o, keys[i as usize]);
                 i += 1;
             }
         }
@@ -1330,7 +1327,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut label as *mut i8,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Shadow"),
@@ -1343,7 +1340,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
                 options: c"keep=Keep shadow|update=Make Shadow|delete=Delete Shadow"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             },
         ];
         let edit: *mut Json = node(OBJECT);
@@ -1352,7 +1349,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             target: edit,
             fields: &raw mut fields as *mut Setting,
             count: ((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32),
-            ..zeroed()
+            ..Default::default()
         };
         if (inspect_settings(&raw mut ui) as i32) != 0
             && ((is(
@@ -1396,14 +1393,14 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             path: c"date".as_ptr().cast_mut(),
             label: wide_ptr!("Date (YYYY-MM-DD)"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
             path: c"_time".as_ptr().cast_mut(),
             label: wide_ptr!("Time (HH:MM)"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
@@ -1413,14 +1410,14 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -12i32 as f64,
             max: 14.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
             path: c"dst".as_ptr().cast_mut(),
             label: wide_ptr!("Observe daylight saving time"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
@@ -1431,7 +1428,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut info as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
@@ -1441,7 +1438,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             initial: 96.0f64,
             min: 6.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
@@ -1449,21 +1446,21 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Show date and time"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
             path: c"lineColor".as_ptr().cast_mut(),
             label: wide_ptr!("Line color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
             path: c"fillColor".as_ptr().cast_mut(),
             label: wide_ptr!("Shadow color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1471,7 +1468,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Update shadow when the plan changes"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1479,14 +1476,14 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Cast shadows in 3D"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
             path: c"color".as_ptr().cast_mut(),
             label: wide_ptr!("Sunlight color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1496,21 +1493,21 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             initial: 1.0f64,
             min: 0.0f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
             path: c"at.x".as_ptr().cast_mut(),
             label: wide_ptr!("X position"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
             path: c"at.y".as_ptr().cast_mut(),
             label: wide_ptr!("Y position"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1523,7 +1520,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
             options: c"keep=Keep current|make=Make Shadow|clear=Delete Shadow"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1531,7 +1528,7 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
         target: draft,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 16]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     'cycle1: while inspect_settings(&raw mut ui) {
         if !read_clock(draft) {
@@ -1616,7 +1613,7 @@ unsafe fn sunlight_dialog() {
             label: wide_ptr!("Sunlight"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light"),
@@ -1631,7 +1628,7 @@ unsafe fn sunlight_dialog() {
             } else {
                 c"generic=General".as_ptr().cast_mut()
             },
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light"),
@@ -1644,14 +1641,14 @@ unsafe fn sunlight_dialog() {
             options: c"time=Date and time|fixed=Fixed direction"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light"),
             path: c"sunFollowsCamera".as_ptr().cast_mut(),
             label: wide_ptr!("Follow camera"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light"),
@@ -1661,7 +1658,7 @@ unsafe fn sunlight_dialog() {
             initial: 45.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light"),
@@ -1671,7 +1668,7 @@ unsafe fn sunlight_dialog() {
             initial: -45i32 as f64,
             min: -90i32 as f64,
             max: 90.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light"),
@@ -1681,14 +1678,14 @@ unsafe fn sunlight_dialog() {
             initial: 1.0f64,
             min: 0.0f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light"),
             path: c"sunColor".as_ptr().cast_mut(),
             label: wide_ptr!("Sunlight color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Light"),
@@ -1696,7 +1693,7 @@ unsafe fn sunlight_dialog() {
             label: wide_ptr!("Cast shadows"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sky"),
@@ -1706,7 +1703,7 @@ unsafe fn sunlight_dialog() {
             initial: 0.55f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sky"),
@@ -1716,7 +1713,7 @@ unsafe fn sunlight_dialog() {
             initial: -1i32 as f64,
             min: -1i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sky"),
@@ -1726,7 +1723,7 @@ unsafe fn sunlight_dialog() {
             initial: 38.0f64,
             min: 1.0f64,
             max: 90.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sky"),
@@ -1734,7 +1731,7 @@ unsafe fn sunlight_dialog() {
             label: wide_ptr!("Interior lights after sunset"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sky"),
@@ -1744,7 +1741,7 @@ unsafe fn sunlight_dialog() {
             initial: 0.25f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sky"),
@@ -1755,7 +1752,7 @@ unsafe fn sunlight_dialog() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Reset to Defaults".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Sun Angle"),
@@ -1776,7 +1773,7 @@ unsafe fn sunlight_dialog() {
         count: (((size_of::<[Setting; 16]>() / size_of::<Setting>()) as i32)
             - (if count(list) != 0 { 0 } else { 1 })),
         defaults: opts,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_render(&raw mut ui) {
         render_change(draft);
@@ -1805,7 +1802,7 @@ pub unsafe extern "C" fn solar_click(pos: V) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Study {
     pub sun: *mut Json,
     pub first: f64,
@@ -1822,25 +1819,21 @@ struct Study {
     pub date: [i8; 16],
 }
 static mut study: Study = unsafe { zeroed::<Study>() };
-static mut day_speed: [i32; 5] = unsafe { [15, 30, 60, 120, 240] };
-static mut year_speed: [i32; 4] = unsafe { [7, 15, 30, 61] };
-static mut day_names: [*mut u16; 5] = unsafe {
-    [
-        wide_ptr!("15 min / second"),
-        wide_ptr!("30 min / second"),
-        wide_ptr!("1 hour / second"),
-        wide_ptr!("2 hours / second"),
-        wide_ptr!("4 hours / second"),
-    ]
-};
-static mut year_names: [*mut u16; 4] = unsafe {
-    [
-        wide_ptr!("1 week / second"),
-        wide_ptr!("2 weeks / second"),
-        wide_ptr!("1 month / second"),
-        wide_ptr!("2 months / second"),
-    ]
-};
+static DAY_SPEED: [i32; 5] = [15, 30, 60, 120, 240];
+static YEAR_SPEED: [i32; 4] = [7, 15, 30, 61];
+const DAY_NAMES: [*mut u16; 5] = [
+    wide_ptr!("15 min / second"),
+    wide_ptr!("30 min / second"),
+    wide_ptr!("1 hour / second"),
+    wide_ptr!("2 hours / second"),
+    wide_ptr!("4 hours / second"),
+];
+const YEAR_NAMES: [*mut u16; 4] = [
+    wide_ptr!("1 week / second"),
+    wide_ptr!("2 weeks / second"),
+    wide_ptr!("1 month / second"),
+    wide_ptr!("2 months / second"),
+];
 #[no_mangle]
 pub unsafe extern "C" fn study_running() -> bool {
     return (study.sun != (null_mut::<c_void>() as *mut Json));
@@ -1894,17 +1887,16 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
                     if i == 4 || i == 5 {
                         flex = i;
                     }
-                    used += (*(&raw mut size as *mut i32).offset({
-                        let place = &raw mut i;
-                        let old = *place;
-                        *place += 1;
+                    used += size[{
+                        let old = i;
+                        i += 1;
                         old
-                    } as isize))
+                    } as usize]
                         + 3;
                 }
                 if !(i < ((size_of::<[i32; 10]>() / size_of::<i32>()) as i32)
                     && i != 5
-                    && used + (*(&raw mut size as *mut i32).offset(i as isize)) + 3 <= span)
+                    && used + size[i as usize] + 3 <= span)
                 {
                     break;
                 }
@@ -1918,8 +1910,7 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
                             1.0f64,
                             fmin(
                                 (span - left - 3) as f64,
-                                ((*(&raw mut size as *mut i32).offset(j as isize))
-                                    + (if j == flex { (span - used) } else { 0 }))
+                                (size[j as usize] + (if j == flex { (span - used) } else { 0 }))
                                     as f64,
                             ),
                         ) as i32;
@@ -1931,7 +1922,7 @@ pub unsafe extern "C" fn solar_arrange(view: tagRECT) -> i32 {
                         };
                         MapDialogRect(h, &raw mut r);
                         MoveWindow(
-                            GetDlgItem(h, *(&raw mut id0 as *mut i32).offset(j as isize)),
+                            GetDlgItem(h, id0[j as usize]),
                             r.left,
                             r.top,
                             r.right - r.left,
@@ -1965,7 +1956,7 @@ unsafe fn study_close() {
     let bar: *mut c_void = study.bar;
     let focus: bool = !bar.is_null() && (GetFocus() == bar || IsChild(bar, GetFocus()) != 0);
     drop(study.sun);
-    study = zeroed::<Study>();
+    study = Study::default();
     if !bar.is_null() {
         DestroyWindow(bar);
         if focus {
@@ -2119,12 +2110,7 @@ unsafe fn study_range(year: bool, use_date: bool) {
     let mut y: i32 = 0;
     let mut m: i32 = 0;
     let mut d: i32 = 0;
-    if !calendar(
-        &raw mut study.date as *mut i8,
-        &raw mut y,
-        &raw mut m,
-        &raw mut d,
-    ) {
+    if !calendar(&raw mut study.date as *mut i8, &mut y, &mut m, &mut d) {
         return;
     }
     setstr(
@@ -2214,7 +2200,7 @@ pub unsafe extern "C" fn solar_begin(
             0.0f64,
             1439.0f64,
         ) as i32,
-        ..zeroed()
+        ..Default::default()
     };
     strcpy(
         &raw mut study.date as *mut i8,
@@ -2239,12 +2225,7 @@ unsafe fn switch_period(h: *mut c_void, year: bool) {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
-                ((SendMessageW(
-                    speed,
-                    323u32,
-                    0u64,
-                    *(&raw mut year_names as *mut *mut u16).offset(i as isize) as i64,
-                ) as u32) as i32);
+                ((SendMessageW(speed, 323u32, 0u64, YEAR_NAMES[i as usize] as i64) as u32) as i32);
                 i += 1;
             }
         }
@@ -2252,21 +2233,16 @@ unsafe fn switch_period(h: *mut c_void, year: bool) {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut u16; 5]>() / size_of::<*mut u16>()) as i32)) {
-                ((SendMessageW(
-                    speed,
-                    323u32,
-                    0u64,
-                    *(&raw mut day_names as *mut *mut u16).offset(i as isize) as i64,
-                ) as u32) as i32);
+                ((SendMessageW(speed, 323u32, 0u64, DAY_NAMES[i as usize] as i64) as u32) as i32);
                 i += 1;
             }
         }
     }
     ((SendMessageW(speed, 334u32, 2u64, 0i64) as u32) as i32);
     study.speed = (if (year as i32) != 0 {
-        (*(&raw mut year_speed as *mut i32).offset(2isize))
+        YEAR_SPEED[2]
     } else {
-        (*(&raw mut day_speed as *mut i32).offset(2isize))
+        DAY_SPEED[2]
     }) as f64;
     ShowWindow(GetDlgItem(h, 11), if (year as i32) != 0 { 0 } else { 5 });
     ShowWindow(GetDlgItem(h, 12), if (year as i32) != 0 { 5 } else { 0 });
@@ -2305,16 +2281,11 @@ unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
         ((SendMessageW(mode, 323u32, 0u64, wide_ptr!("Sunrise to sunset") as i64) as u32) as i32);
         ((SendMessageW(mode, 323u32, 0u64, wide_ptr!("Year") as i64) as u32) as i32);
         ((SendMessageW(mode, 334u32, 0u64, 0i64) as u32) as i32);
-        let mut t: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+        let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
         let mut y: i32 = 0;
         let mut m: i32 = 0;
         let mut d: i32 = 0;
-        if calendar(
-            &raw mut study.date as *mut i8,
-            &raw mut y,
-            &raw mut m,
-            &raw mut d,
-        ) {
+        if calendar(&raw mut study.date as *mut i8, &mut y, &mut m, &mut d) {
             t.wYear = y as u16;
             t.wMonth = m as u16;
             t.wDay = d as u16;
@@ -2356,7 +2327,7 @@ unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
             KillTimer(app.main, 6u64);
         }
         drop(study.sun);
-        study = zeroed::<Study>();
+        study = Study::default();
         return 0i64;
     }
     if (study.filling as i32) != 0 || study.bar != h || study.sun.is_null() {
@@ -2423,9 +2394,9 @@ unsafe extern "C" fn study_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
             }))
         {
             study.speed = (if (study.year as i32) != 0 {
-                (*(&raw mut year_speed as *mut i32).offset(i as isize))
+                YEAR_SPEED[i as usize]
             } else {
-                (*(&raw mut day_speed as *mut i32).offset(i as isize))
+                DAY_SPEED[i as usize]
             }) as f64;
         }
     } else if cmd == 14 && event == 0 {
@@ -2503,7 +2474,7 @@ unsafe fn hourly_path(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ShadowSheet {
     pub times: [i32; 24],
     pub count: i32,
@@ -2551,13 +2522,7 @@ unsafe fn reserve_frames(
         let mut i: i32 = 0;
         while i < (*s).count {
             {
-                if !hourly_path(
-                    name,
-                    PATH_CHARS as usize,
-                    base,
-                    sun,
-                    *(&raw mut (*s).times as *mut i32).offset(i as isize),
-                ) {
+                if !hourly_path(name, PATH_CHARS as usize, base, sun, (*s).times[i as usize]) {
                     return false;
                 }
                 let file: *mut c_void = CreateFileW(
@@ -2584,7 +2549,7 @@ unsafe fn reserve_frames(
                 }
                 if ({
                     let value = _fdopen(fd, c"wb".as_ptr().cast_mut());
-                    (*(&raw mut (*s).files as *mut *mut c_void).offset(i as isize)) = value;
+                    (*s).files[i as usize] = value;
                     value
                 })
                 .is_null()
@@ -2611,8 +2576,7 @@ unsafe fn finish_sequence(s: *mut ShadowSheet, mut ok: bool) -> bool {
         let mut i: i32 = 0;
         while ((ok as i32) != 0 && i < (*s).count) {
             {
-                let file: *mut c_void =
-                    *(&raw mut (*s).files as *mut *mut c_void).offset(i as isize);
+                let file: *mut c_void = (*s).files[i as usize];
                 ok = !file.is_null()
                     && (keep_frame(_get_osfhandle(_fileno(file)) as *mut c_void, true) as i32) != 0;
             }
@@ -2623,8 +2587,7 @@ unsafe fn finish_sequence(s: *mut ShadowSheet, mut ok: bool) -> bool {
         let mut i: i32 = 0;
         'cycle2: while i < (*s).count {
             {
-                let file: *mut c_void =
-                    *(&raw mut (*s).files as *mut *mut c_void).offset(i as isize);
+                let file: *mut c_void = (*s).files[i as usize];
                 if file.is_null() {
                     {
                         i += 1;
@@ -2643,7 +2606,7 @@ unsafe fn finish_sequence(s: *mut ShadowSheet, mut ok: bool) -> bool {
 }
 
 unsafe fn save_frame(s: *mut ShadowSheet) -> bool {
-    let file: *mut c_void = *(&raw mut (*s).files as *mut *mut c_void).offset((*s).done as isize);
+    let file: *mut c_void = (*s).files[(*s).done as usize];
     if !draw_camera(
         (*s).dc,
         tagRECT {
@@ -2703,7 +2666,7 @@ unsafe fn sheet_header(s: *mut ShadowSheet, sun: *mut Json) -> bool {
     if (*s).dc.is_null() {
         return false;
     }
-    let mut bi: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
     bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
     bi.bmiHeader.biWidth = (*s).width;
     bi.bmiHeader.biHeight = -(*s).height;
@@ -2734,7 +2697,7 @@ unsafe fn sheet_header(s: *mut ShadowSheet, sun: *mut Json) -> bool {
     if (*s).old.is_null() || PatBlt((*s).dc, 0, 0, (*s).width, (*s).height, 16711778u32) == 0 {
         return false;
     }
-    if !(*(&raw mut (*s).files as *mut *mut c_void).offset(0isize)).is_null() {
+    if !(*s).files[0].is_null() {
         return true;
     }
     let old: *mut c_void = SelectObject((*s).dc, (*s).title);
@@ -2806,9 +2769,9 @@ unsafe fn hour_label(time: i32, out: *mut u16) {
 
 unsafe fn sheet_frame(s: *mut ShadowSheet) -> bool {
     let i: i32 = (*s).done;
-    let time: i32 = *(&raw mut (*s).times as *mut i32).offset(i as isize);
+    let time: i32 = (*s).times[i as usize];
     setnum(study.sun, c"minutes".as_ptr().cast_mut(), time as f64);
-    if !(*(&raw mut (*s).files as *mut *mut c_void).offset(0isize)).is_null() {
+    if !(*s).files[0].is_null() {
         return save_frame(s);
     }
     let x: i32 = STUDY_PADDING + (i % (*s).columns) * ((*s).fw + STUDY_PADDING);
@@ -2827,7 +2790,7 @@ unsafe fn sheet_frame(s: *mut ShadowSheet) -> bool {
         let mut label: [u16; 32] = [0; 32];
         hour_label(time, &raw mut label as *mut u16);
         let previous: *mut c_void = SelectObject((*s).dc, (*s).label);
-        let mut size: tagSIZE = zeroed::<tagSIZE>();
+        let mut size: tagSIZE = tagSIZE::default();
         GetTextExtentPoint32W(
             (*s).dc,
             &raw mut label as *mut u16,
@@ -2893,10 +2856,7 @@ unsafe extern "C" fn sheet_progress(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
     if msg == 275u32 && wp == 1u64 && (*s).done < (*s).count {
         let mut label: [u16; 32] = [0; 32];
         let mut title: [u16; 96] = [0; 96];
-        hour_label(
-            *(&raw mut (*s).times as *mut i32).offset((*s).done as isize),
-            &raw mut label as *mut u16,
-        );
+        hour_label((*s).times[(*s).done as usize], &raw mut label as *mut u16);
         swprintf(
             &raw mut title as *mut u16,
             (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
@@ -2948,7 +2908,7 @@ unsafe fn render_study(
         fw: width,
         fh: height,
         labels: labels,
-        ..zeroed()
+        ..Default::default()
     };
     s.count = solar_hours(settings(plan()), sun, &raw mut s.times as *mut i32);
     if s.count < 1 {
@@ -3071,7 +3031,7 @@ unsafe fn save_study_images(current: *mut Json) {
             path: c"date".as_ptr().cast_mut(),
             label: wide_ptr!("Date (YYYY-MM-DD)"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Study"),
@@ -3084,7 +3044,7 @@ unsafe fn save_study_images(current: *mut Json) {
             options: c"sheet=Single PNG sheet|sequence=Separate PNG images"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Study"),
@@ -3094,7 +3054,7 @@ unsafe fn save_study_images(current: *mut Json) {
             initial: 640.0f64,
             min: 160.0f64,
             max: 4096.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Study"),
@@ -3104,7 +3064,7 @@ unsafe fn save_study_images(current: *mut Json) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 4096.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Study"),
@@ -3112,7 +3072,7 @@ unsafe fn save_study_images(current: *mut Json) {
             label: wide_ptr!("Label each frame on the sheet"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Study"),
@@ -3125,7 +3085,7 @@ unsafe fn save_study_images(current: *mut Json) {
             options: c"1920 px per frame, 64 megapixels total"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Study"),
@@ -3136,7 +3096,7 @@ unsafe fn save_study_images(current: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"4096 px per side, 512 MiB total".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -3145,7 +3105,7 @@ unsafe fn save_study_images(current: *mut Json) {
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
         on_edit: study_output_fields as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let path: *mut u16 = file_buffer();
     wcscpy(path, wide_ptr!("Shadow study"));
@@ -3228,7 +3188,7 @@ unsafe fn export_study() {
     let resume: bool = study.playing;
     pause_study();
     let held: Study = study;
-    study = zeroed::<Study>();
+    study = Study::default();
     save_study_images(held.sun);
     study = held;
     if resume {
@@ -3239,7 +3199,7 @@ unsafe fn export_study() {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn solar_drag(cmd: i32) -> bool {
+pub extern "C" fn solar_drag(cmd: i32) -> bool {
     return cmd == SUN_MOVE || cmd == MOON_MOVE || cmd == R_ROTATE;
 }
 
@@ -3247,8 +3207,8 @@ pub unsafe extern "C" fn solar_drag(cmd: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn sky_angles(o: *mut Json, cmd: i32) -> V {
-    let mut dir: V3 = zeroed::<V3>();
-    let mut tint: V3 = zeroed::<V3>();
+    let mut dir: V3 = V3::default();
+    let mut tint: V3 = V3::default();
     render_sun(
         o,
         plan(),
@@ -3278,7 +3238,7 @@ pub unsafe extern "C" fn sky_angles(o: *mut Json, cmd: i32) -> V {
     );
 }
 
-unsafe fn tenth(angle: f64) -> f64 {
+fn tenth(angle: f64) -> f64 {
     return floor(angle * 10.0f64 + 0.5f64) / 10.0f64;
 }
 
@@ -3315,8 +3275,8 @@ unsafe fn sky_direction(patch: *mut Json, cmd: i32, angles: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn place_sky_body(pixel: V) {
-    let mut origin: V3 = zeroed::<V3>();
-    let mut dir: V3 = zeroed::<V3>();
+    let mut origin: V3 = V3::default();
+    let mut dir: V3 = V3::default();
     let cmd: i32 = app.mouse_nav;
     if (cmd != SUN_MOVE && cmd != MOON_MOVE) || !view_ray(pixel, &raw mut origin, &raw mut dir) {
         return;
@@ -3440,9 +3400,8 @@ unsafe fn selected_shadows(make: bool) {
                     null_mut::<Json>()
                 });
                 (*items.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = Pending {
                     source: o,
@@ -3532,7 +3491,7 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
     } else if cmd == SUN_NOW {
         solar_stop();
         let s: *mut Json = settings(plan());
-        let mut utc: _FILETIME = zeroed::<_FILETIME>();
+        let mut utc: _FILETIME = _FILETIME::default();
         GetSystemTimeAsFileTime(&raw mut utc);
         solar_date(s, get(s, c"sun".as_ptr().cast_mut()), utc);
         let patch: *mut Json = node(OBJECT);
@@ -3585,4 +3544,22 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
         return false;
     }
     return true;
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+    #[test]
+    fn dates_are_complete_and_include_only_real_days() {
+        assert_eq!(parse_day(b"2000-02-29"), Some((2000, 2, 29)));
+        for s in [
+            b"1900-02-29",
+            b"2024-04-31",
+            b"2025-00-01",
+            b"0000-01-01",
+            b"2023-0--12",
+        ] {
+            assert_eq!(parse_day(s), None);
+        }
+    }
 }

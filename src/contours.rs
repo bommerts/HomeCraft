@@ -1,820 +1,636 @@
+//! Contour lines of the ground surface and their labels.
+//!
+//! Each level is traced through the elevation grid, clipped to the terrain
+//! outline and smoothed. The field keeps the result until the settings change.
+use crate::terrain::{ascending, outline_points, terrain_heights, TerrainGrid};
 use crate::*;
-const POINT_LIMIT: i32 = 524288;
-const PATH_LIMIT: i32 = 65536;
+use std::ffi::CStr;
+
+const POINT_LIMIT: usize = 524288;
+const PATH_LIMIT: usize = 65536;
 const BOUNDARY_LIMIT: i32 = 8192;
-#[repr(C)]
+/// Every caller of `contour_label` provides a buffer of this size.
+const LABEL_BYTES: usize = 64;
+
+type PathVisitor = unsafe extern "C" fn(*mut c_void, *mut V, i32, f64, bool);
+
 #[derive(Copy, Clone)]
 struct IsoLine {
-    pub first: i32,
-    pub n: i32,
-    pub z: f64,
-    pub major: bool,
+    first: usize,
+    n: usize,
+    z: f64,
+    major: bool,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct ContourMap {
-    pub points: *mut V,
-    paths: *mut IsoLine,
-    pub count: i32,
-    pub cap: i32,
-    pub n: i32,
-    pub capacity: i32,
-    pub primary: i32,
-    pub passes: i32,
-    pub base: f64,
-    pub offset: f64,
+
+/// The finished contours and the settings they were made with. Each path is a
+/// range of the shared points.
+struct ContourMap {
+    points: Vec<V>,
+    paths: Vec<IsoLine>,
+    primary: i32,
+    passes: i32,
+    base: f64,
+    offset: f64,
 }
+
 #[no_mangle]
-pub unsafe extern "C" fn free_contours(map: *mut ContourMap) {
-    if map.is_null() {
-        return;
+pub unsafe extern "C" fn free_contours(map: *mut c_void) {
+    if !map.is_null() {
+        // SAFETY: `visit_contours` took the map from a box, and the field that
+        // owns it is being released.
+        std::mem::drop(Box::from_raw(map.cast::<ContourMap>()));
     }
-    free((*map).paths as *mut c_void);
-    free((*map).points as *mut c_void);
-    free(map as *mut c_void);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn contour_interval(terrain: *mut Json, u: i32) -> f64 {
-    return clamp(
-        number(
-            terrain,
-            c"contourInterval".as_ptr().cast_mut(),
-            if u >= MM {
-                (250.0f64 / 25.4f64)
-            } else {
-                12.0f64
-            },
-        ),
-        0.1f64,
-        1000000.0f64,
-    );
+    let usual = if u >= MM { 250.0 / 25.4 } else { 12.0 };
+    let interval = number(terrain, c"contourInterval".as_ptr().cast_mut(), usual);
+    clamp(interval, 0.1, 1000000.0)
 }
 
-unsafe fn decimals_for(mut step: f64) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            if fabs(step - round(step)) < 1e-06f64 {
-                return i;
-            }
-            {
-                i += 1;
-                step *= 10.0f64
-            };
+/// How many decimals it takes to write multiples of `step`, up to four.
+fn decimals_for(mut step: f64) -> usize {
+    for i in 0..4 {
+        if fabs(step - round(step)) < 1e-06 {
+            return i;
         }
+        step *= 10.0;
     }
-    return 4;
+    4
+}
+
+fn metric_or_feet(z: f64, interval: f64, metric: bool) -> String {
+    let (factor, most, name) = if metric {
+        (0.0254, 3, " m")
+    } else {
+        (1.0 / 12.0, 4, "'")
+    };
+    let places = decimals_for(interval * factor).min(most);
+    let value = z * factor;
+    let digits = format!("{value:.places$}");
+    let digits = if places == 0 {
+        digits.as_str()
+    } else {
+        digits.trim_end_matches('0').trim_end_matches('.')
+    };
+    let digits = if digits == "-0" { "0" } else { digits };
+    format!("{digits}{name}")
+}
+
+/// # Safety
+/// `out` must be writable for 64 bytes.
+unsafe fn write_label(out: *mut i8, label: &str) {
+    let n = label.len().min(LABEL_BYTES - 1);
+    out.copy_from_nonoverlapping(label.as_ptr().cast(), n);
+    out.add(n).write(0);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn contour_label(out: *mut i8, terrain: *mut Json, u: i32, z: f64) {
-    let mut key: *mut i8 = text(terrain, c"labelUnits".as_ptr().cast_mut());
-    if (*key) == 0 || strcmp(key, c"auto".as_ptr().cast_mut()) == 0 {
-        key = if u == MM {
-            c"mm".as_ptr().cast_mut()
-        } else {
-            (if u >= MM {
-                c"m".as_ptr().cast_mut()
-            } else {
-                c"in".as_ptr().cast_mut()
-            })
-        };
-    }
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, z as f64) <= 0) || fabs(z) > 100000000.0f64) {
-        strcpy(out, c"?".as_ptr().cast_mut());
+    if !z.is_finite() || fabs(z) > 100000000.0 {
+        write_label(out, "?");
         return;
     }
-    if strcmp(key, c"mm".as_ptr().cast_mut()) == 0 {
-        snprintf(
-            out,
-            64usize,
-            c"%.0f mm".as_ptr().cast_mut(),
-            floor(z * 25.4f64 + 0.5f64),
-        );
-    } else if strcmp(key, c"ft".as_ptr().cast_mut()) == 0
-        || strcmp(key, c"m".as_ptr().cast_mut()) == 0
-    {
-        let metric: bool = strcmp(key, c"m".as_ptr().cast_mut()) == 0;
-        let factor: f64 = if (metric as i32) != 0 {
-            0.0254f64
-        } else {
-            (1.0f64 / 12.0f64)
-        };
-        let mut digits: i32 = decimals_for(contour_interval(terrain, u) * factor);
-        if (metric as i32) != 0 && digits > 3 {
-            digits = 3;
+    let chosen = CStr::from_ptr(text(terrain, c"labelUnits".as_ptr().cast_mut())).to_bytes();
+    let name: &[u8] = match chosen {
+        b"" | b"auto" if u == MM => b"mm",
+        b"" | b"auto" if u >= MM => b"m",
+        b"" | b"auto" => b"in",
+        name => name,
+    };
+    match name {
+        b"mm" => write_label(out, &format!("{:.0} mm", floor(z * 25.4 + 0.5))),
+        b"ft" | b"m" => {
+            let interval = contour_interval(terrain, u);
+            write_label(out, &metric_or_feet(z, interval, name == b"m"));
         }
-        let mut a: [i8; 48] = [0; 48];
-        snprintf(
-            &raw mut a as *mut i8,
-            size_of::<[i8; 48]>(),
-            c"%.*f".as_ptr().cast_mut(),
-            digits,
-            z * factor,
-        );
-        let mut n: usize = strlen(&raw mut a as *mut i8);
-        if digits != 0 {
-            while n != 0 && (*(&raw mut a as *mut i8).offset((n - 1usize) as isize) as i32) == 48 {
-                (*(&raw mut a as *mut i8).offset({
-                    let place = &raw mut n;
-                    *place -= 1;
-                    *place
-                } as isize)) = 0 as i8;
+        _ => {
+            format_length(out, floor(z + 0.5), FEET, 1);
+            // Whole feet read better without the inches.
+            let label = CStr::from_ptr(out).to_bytes();
+            if let Some(feet) = label.strip_suffix(b" 0\"").filter(|s| !s.is_empty()) {
+                let n = feet.len();
+                out.add(n).write(0);
             }
-            if n != 0 && (*(&raw mut a as *mut i8).offset((n - 1usize) as isize) as i32) == 46 {
-                (*(&raw mut a as *mut i8).offset({
-                    let place = &raw mut n;
-                    *place -= 1;
-                    *place
-                } as isize)) = 0 as i8;
-            }
-        }
-        snprintf(
-            out,
-            64usize,
-            c"%s%s".as_ptr().cast_mut(),
-            if strcmp(&raw mut a as *mut i8, c"-0".as_ptr().cast_mut()) == 0 {
-                c"0".as_ptr().cast_mut()
-            } else {
-                (&raw mut a as *mut i8)
-            },
-            if (metric as i32) != 0 {
-                c" m".as_ptr().cast_mut()
-            } else {
-                c"'".as_ptr().cast_mut()
-            },
-        );
-    } else {
-        format_length(out, floor(z + 0.5f64), FEET, 1);
-        let n: usize = strlen(out);
-        if n > 3usize
-            && strcmp(
-                out.offset(n as isize).offset(-3isize),
-                c" 0\"".as_ptr().cast_mut(),
-            ) == 0
-        {
-            (*out.offset((n - 3usize) as isize)) = 0 as i8;
         }
     }
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct CutEdge {
-    pub a: V,
-    pub b: V,
+    a: V,
+    b: V,
 }
-#[repr(C)]
+
+impl CutEdge {
+    /// Where the edge crosses a horizontal line, if it does.
+    fn crossing(&self, y: f64) -> Option<f64> {
+        let (a, b) = (self.a, self.b);
+        ((a.y > y) != (b.y > y)).then(|| a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y))
+    }
+}
+
+/// The one or two grid edges that a contour continues to from this one.
 #[derive(Copy, Clone)]
 struct TraceEdge {
-    pub next: [i32; 2],
-    pub n: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Tracer {
-    pub f: *mut TerrainField,
-    pub map: *mut ContourMap,
-    pub trace: *mut TraceEdge,
-    pub clip: *mut CutEdge,
-    pub count: i32,
-    pub edges: i32,
-    pub passes: i32,
-    pub cuts: *mut f64,
-    pub level: f64,
-    pub major: bool,
-    pub zones: *mut u8,
-    pub piece: *mut V,
-    pub smooth: *mut V,
-    pub part: i32,
-    pub capacity: i32,
-    pub allocated: i32,
-}
-unsafe extern "C" fn sort_cuts(pa: *mut c_void, pb: *mut c_void) -> i32 {
-    let a: f64 = *(pa as *mut f64);
-    let b: f64 = *(pb as *mut f64);
-    return (((a > b) as i32) - ((a < b) as i32));
+    next: [u32; 2],
+    n: u32,
 }
 
-unsafe fn cell_at(pos: f64, start: f64, step: f64, count0: i32) -> i32 {
-    return clamp(floor((pos - start) / step), 0.0f64, (count0 - 1) as f64) as i32;
+const UNUSED: TraceEdge = TraceEdge { next: [0; 2], n: 0 };
+
+/// A cell is clear of the terrain, covered by it, or crossed by its outline.
+#[derive(Copy, Clone, PartialEq, Debug)]
+enum Zone {
+    Outside,
+    Inside,
+    Boundary,
 }
 
-// Classify the field just once. Only cells crossed by a perimeter or hole
-// need full segment clipping for each level.
+fn cell_at(pos: f64, start: f64, step: f64, count: usize) -> usize {
+    clamp(floor((pos - start) / step), 0.0, (count - 1) as f64) as usize
+}
 
-unsafe fn clip_setup(c: *mut Tracer) -> bool {
-    let f: *mut TerrainField = (*c).f;
-    {
-        let mut k: i32 = 0;
-        while k < count((*f).rings) {
-            {
-                let n: i32 = count(at((*f).rings, k));
-                if n > BOUNDARY_LIMIT - (*c).count {
-                    return false;
-                }
-                (*c).count += n;
+/// Read the outlines as separate edges. There are none when the outlines are
+/// empty or too detailed to clip.
+///
+/// # Safety
+/// `rings` must be null or a live JSON node.
+unsafe fn ring_edges(rings: *mut Json) -> Vec<CutEdge> {
+    let mut total = 0;
+    for k in 0..count(rings) {
+        let n = count(at(rings, k));
+        if n > BOUNDARY_LIMIT - total {
+            return Vec::new();
+        }
+        total += n;
+    }
+    let mut edges = Vec::with_capacity(total as usize);
+    for k in 0..count(rings) {
+        let ring = outline_points(at(rings, k));
+        edges.extend(ring.iter().enumerate().map(|(i, &a)| CutEdge {
+            a,
+            b: ring[(i + 1) % ring.len()],
+        }));
+    }
+    edges
+}
+
+/// Classify the field just once. Only cells crossed by a perimeter or hole
+/// need full segment clipping for each level.
+fn classify(grid: &TerrainGrid, clip: &[CutEdge]) -> Vec<Zone> {
+    let mut zones = vec![Zone::Outside; grid.nx * grid.ny];
+    let row = |y| cell_at(y, grid.lo.y, grid.dy, grid.ny);
+    let column = |x| cell_at(x, grid.lo.x, grid.dx, grid.nx);
+    for &CutEdge { a, b } in clip {
+        for j in row(fmin(a.y, b.y) - 1e-07)..=row(fmax(a.y, b.y) + 1e-07) {
+            let lo = grid.lo.y + j as f64 * grid.dy;
+            let hi = lo + grid.dy;
+            let (t0, t1) = if fabs(b.y - a.y) < 1e-10 {
+                (0.0, 1.0)
+            } else {
+                (
+                    clamp((lo - a.y) / (b.y - a.y), 0.0, 1.0),
+                    clamp((hi - a.y) / (b.y - a.y), 0.0, 1.0),
+                )
+            };
+            let x0 = a.x + t0 * (b.x - a.x);
+            let x1 = a.x + t1 * (b.x - a.x);
+            let (left, right) = (column(fmin(x0, x1) - 1e-07), column(fmax(x0, x1) + 1e-07));
+            if left <= right {
+                zones[j * grid.nx + left..=j * grid.nx + right].fill(Zone::Boundary);
             }
-            k += 1;
         }
     }
-    if (*c).count == 0 {
-        return false;
-    }
-    (*c).clip = (resize(
-        null_mut::<c_void>(),
-        (((*c).count as usize) * size_of::<CutEdge>()),
-    ) as *mut CutEdge);
-    (*c).cuts = (resize(
-        null_mut::<c_void>(),
-        ((((*c).count + 2) as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    (*c).zones = (resize(
-        null_mut::<c_void>(),
-        ((*f).nx as usize) * ((*f).ny as usize),
-    ) as *mut u8);
-    memset(
-        (*c).zones as *mut c_void,
-        0,
-        ((*f).nx as usize) * ((*f).ny as usize),
-    );
-    let mut n: i32 = 0;
-    {
-        let mut k: i32 = 0;
-        while k < count((*f).rings) {
-            {
-                let ring: *mut Json = at((*f).rings, k);
-                {
-                    let mut i: i32 = 0;
-                    while i < count(ring) {
-                        {
-                            let a: V = xy(at(ring, i));
-                            let b: V = xy(at(ring, (i + 1) % count(ring)));
-                            (*(*c).clip.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
-                                old
-                            } as isize)) = CutEdge { a: a, b: b };
-                            let start: i32 = cell_at(
-                                fmin(a.y, b.y) - 1e-07f64,
-                                (*f).box_.lo.y,
-                                (*f).dy,
-                                (*f).ny,
-                            );
-                            let end: i32 = cell_at(
-                                fmax(a.y, b.y) + 1e-07f64,
-                                (*f).box_.lo.y,
-                                (*f).dy,
-                                (*f).ny,
-                            );
-                            {
-                                let mut j: i32 = start;
-                                while j <= end {
-                                    {
-                                        let lo: f64 = (*f).box_.lo.y + (j as f64) * (*f).dy;
-                                        let hi: f64 = lo + (*f).dy;
-                                        let t0: f64 = if fabs(b.y - a.y) < 1e-10f64 {
-                                            0.0f64
-                                        } else {
-                                            clamp((lo - a.y) / (b.y - a.y), 0.0f64, 1.0f64)
-                                        };
-                                        let t1: f64 = if fabs(b.y - a.y) < 1e-10f64 {
-                                            1.0f64
-                                        } else {
-                                            clamp((hi - a.y) / (b.y - a.y), 0.0f64, 1.0f64)
-                                        };
-                                        let x0: f64 = a.x + t0 * (b.x - a.x);
-                                        let x1: f64 = a.x + t1 * (b.x - a.x);
-                                        let mut x: i32 = cell_at(
-                                            fmin(x0, x1) - 1e-07f64,
-                                            (*f).box_.lo.x,
-                                            (*f).dx,
-                                            (*f).nx,
-                                        );
-                                        let right: i32 = cell_at(
-                                            fmax(x0, x1) + 1e-07f64,
-                                            (*f).box_.lo.x,
-                                            (*f).dx,
-                                            (*f).nx,
-                                        );
-                                        while x <= right {
-                                            (*(*c).zones.offset((j * (*f).nx + x) as isize)) = 2u8;
-                                            x += 1;
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+    let mut hits = Vec::new();
+    for (j, cells) in zones.chunks_exact_mut(grid.nx).enumerate() {
+        let y = grid.lo.y + (j as f64 + 0.5) * grid.dy;
+        hits.clear();
+        hits.extend(clip.iter().filter_map(|e| e.crossing(y)));
+        hits.sort_by(|a, b| ascending(*a, *b));
+        let mut k = 0;
+        for (i, zone) in cells.iter_mut().enumerate() {
+            let x = grid.lo.x + (i as f64 + 0.5) * grid.dx;
+            while k < hits.len() && hits[k] <= x {
+                k += 1;
             }
-            k += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        while j < (*f).ny {
-            {
-                let y: f64 = (*f).box_.lo.y + ((j as f64) + 0.5f64) * (*f).dy;
-                let mut hits: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    while i < (*c).count {
-                        {
-                            let e: CutEdge = *(*c).clip.offset(i as isize);
-                            if ((e.a.y > y) as i32) != ((e.b.y > y) as i32) {
-                                (*(*c).cuts.offset({
-                                    let place = &raw mut hits;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                } as isize)) =
-                                    e.a.x + ((y - e.a.y) * (e.b.x - e.a.x)) / (e.b.y - e.a.y);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                qsort(
-                    (*c).cuts as *mut c_void,
-                    hits as usize,
-                    size_of::<f64>(),
-                    sort_cuts as *mut c_void,
-                );
-                let mut k: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    while i < (*f).nx {
-                        {
-                            let x: f64 = (*f).box_.lo.x + ((i as f64) + 0.5f64) * (*f).dx;
-                            while (k < hits && (*(*c).cuts.offset(k as isize)) <= x) {
-                                k += 1;
-                            }
-                            if (k & 1) != 0 && (*(*c).zones.offset((j * (*f).nx + i) as isize)) == 0
-                            {
-                                (*(*c).zones.offset((j * (*f).nx + i) as isize)) = 1u8;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+            if k % 2 != 0 && *zone == Zone::Outside {
+                *zone = Zone::Inside;
             }
-            j += 1;
         }
     }
-    return true;
+    zones
 }
 
-unsafe fn finish_piece(c: *mut Tracer) -> bool {
-    let m: *mut ContourMap = (*c).map;
-    let mut n: i32 = (*c).part;
-    (*c).part = 0;
-    if n < 2 {
-        return true;
-    }
-    let mut target: i32 = n;
-    let closed: bool = (dist(
-        *(*c).piece.offset(0isize),
-        *(*c).piece.offset((n - 1) as isize),
-    ) < 1e-06f64);
-    {
-        let mut i: i32 = 0;
-        while n >= 3 && i < (*c).passes {
-            target = target * 2 - (closed as i32);
-            i += 1;
+/// Too many points or paths. The caller retries with less detail.
+#[derive(Debug)]
+struct TooDetailed;
+
+type Traced = Result<(), TooDetailed>;
+
+struct Tracer<'a> {
+    grid: TerrainGrid,
+    heights: &'a [f64],
+    clip: Vec<CutEdge>,
+    zones: Vec<Zone>,
+    trace: Vec<TraceEdge>,
+    cuts: Vec<f64>,
+    /// The path in progress, and a spare buffer to smooth it with.
+    piece: Vec<V>,
+    spare: Vec<V>,
+    passes: i32,
+    level: f64,
+    major: bool,
+    points: Vec<V>,
+    paths: Vec<IsoLine>,
+}
+
+impl<'a> Tracer<'a> {
+    fn new(grid: TerrainGrid, heights: &'a [f64], clip: Vec<CutEdge>, passes: i32) -> Self {
+        let edges = grid.nx * (grid.ny + 1) + grid.ny * (grid.nx + 1);
+        Self {
+            grid,
+            heights,
+            zones: classify(&grid, &clip),
+            clip,
+            trace: vec![UNUSED; edges],
+            cuts: Vec::new(),
+            piece: Vec::new(),
+            spare: Vec::new(),
+            passes,
+            level: 0.0,
+            major: false,
+            points: Vec::new(),
+            paths: Vec::new(),
         }
     }
-    if (*m).n >= PATH_LIMIT || target > POINT_LIMIT - (*m).count {
-        return false;
+
+    fn reset(&mut self) {
+        self.piece.clear();
+        self.points.clear();
+        self.paths.clear();
     }
-    if (*m).n == (*m).capacity {
-        (*m).capacity = if (*m).capacity != 0 {
-            ((*m).capacity * 2)
-        } else {
-            64
+
+    /// Smooth the path in progress, add it to the result and start over.
+    fn finish_piece(&mut self) -> Traced {
+        let result = self.store_piece();
+        self.piece.clear();
+        result
+    }
+
+    fn store_piece(&mut self) -> Traced {
+        let (first, last, n) = match self.piece.as_slice() {
+            &[first, .., last] => (first, last, self.piece.len()),
+            _ => return Ok(()),
         };
-        (*m).paths = (resize(
-            (*m).paths as *mut c_void,
-            (((*m).capacity as usize) * size_of::<IsoLine>()),
-        ) as *mut IsoLine);
-    }
-    while (*m).cap < (*m).count + target {
-        (*m).cap = if (*m).cap != 0 { ((*m).cap * 2) } else { 1024 };
-        (*m).points = (resize(
-            (*m).points as *mut c_void,
-            (((*m).cap as usize) * size_of::<V>()),
-        ) as *mut V);
-    }
-    let out: *mut V = (*m).points.offset((*m).count as isize);
-    if n >= 3 && (*c).passes != 0 {
-        if (*c).allocated < target {
-            (*c).allocated = target;
-            (*c).smooth = (resize(
-                (*c).smooth as *mut c_void,
-                ((target as usize) * size_of::<V>()),
-            ) as *mut V);
+        let closed = dist(first, last) < 1e-06;
+        let passes = if n >= 3 { self.passes } else { 0 };
+        let mut target = n;
+        for _ in 0..passes {
+            target = target * 2 - usize::from(closed);
         }
-        let mut current: *mut V = (*c).piece;
-        {
-            let mut i: i32 = 0;
-            while i < (*c).passes {
-                {
-                    let next: *mut V = if (((*c).passes - i) % 2) != 0 {
-                        out
-                    } else {
-                        (*c).smooth
-                    };
-                    let mut j: i32 = 0;
-                    if !closed {
-                        (*next.offset({
-                            let place = &raw mut j;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        } as isize)) = *current.offset(0isize);
-                    }
-                    {
-                        let mut k: i32 = 1;
-                        while k < n {
-                            {
-                                let a: V = *current.offset((k - 1) as isize);
-                                let d: V = sub(*current.offset(k as isize), a);
-                                (*next.offset({
-                                    let place = &raw mut j;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                } as isize)) = add(a, mul(d, 0.25f64));
-                                (*next.offset({
-                                    let place = &raw mut j;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                } as isize)) = add(a, mul(d, 0.75f64));
-                            }
-                            k += 1;
-                        }
-                    }
-                    (*next.offset(j as isize)) = if (closed as i32) != 0 {
-                        (*next.offset(0isize))
-                    } else {
-                        (*current.offset((n - 1) as isize))
-                    };
-                    current = next;
-                    n = j + 1;
-                }
-                i += 1;
+        if self.paths.len() >= PATH_LIMIT || target > POINT_LIMIT - self.points.len() {
+            return Err(TooDetailed);
+        }
+        for _ in 0..passes {
+            smooth_path(&self.piece, closed, &mut self.spare);
+            std::mem::swap(&mut self.piece, &mut self.spare);
+        }
+        self.paths.push(IsoLine {
+            first: self.points.len(),
+            n: self.piece.len(),
+            z: self.level,
+            major: self.major,
+        });
+        self.points.extend_from_slice(&self.piece);
+        Ok(())
+    }
+
+    fn add_segment(&mut self, a: V, b: V) -> Traced {
+        if dist(a, b) < 1e-08 {
+            return Ok(());
+        }
+        if self.piece.last().is_some_and(|&last| dist(last, a) > 1e-05) {
+            self.finish_piece()?;
+        }
+        if self.piece.len() + 2 > POINT_LIMIT {
+            return Err(TooDetailed);
+        }
+        if self.piece.is_empty() {
+            self.piece.push(a);
+        }
+        self.piece.push(b);
+        Ok(())
+    }
+
+    fn inside(&self, q: V) -> bool {
+        let passed = |e: &&CutEdge| e.crossing(q.y).is_some_and(|x| q.x < x);
+        self.clip.iter().filter(passed).count() % 2 != 0
+    }
+
+    /// Add the parts of a segment that lie on the terrain.
+    fn clipped(&mut self, a: V, b: V) -> Traced {
+        let mid = mul(add(a, b), 0.5);
+        let x = cell_at(mid.x, self.grid.lo.x, self.grid.dx, self.grid.nx);
+        let y = cell_at(mid.y, self.grid.lo.y, self.grid.dy, self.grid.ny);
+        match self.zones[y * self.grid.nx + x] {
+            Zone::Outside => return self.finish_piece(),
+            Zone::Inside => return self.add_segment(a, b),
+            Zone::Boundary => {}
+        }
+        let d = sub(b, a);
+        self.cuts.clear();
+        self.cuts.extend([0.0, 1.0]);
+        for e in &self.clip {
+            let g = sub(e.b, e.a);
+            let h = sub(e.a, a);
+            let den = cross(d, g);
+            if fabs(den) < 1e-12 {
+                continue;
+            }
+            let t = cross(h, g) / den;
+            let u = cross(h, d) / den;
+            if t > 1e-09 && t < 1.0 - 1e-09 && u >= -1e-09 && u <= 1.0 + 1e-09 {
+                self.cuts.push(t);
             }
         }
-    } else {
-        memcpy(
-            out as *mut c_void,
-            (*c).piece as *mut c_void,
-            ((n as usize) * size_of::<V>()),
-        );
-    }
-    (*(*m).paths.offset({
-        let place = &raw mut (*m).n;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = IsoLine {
-        first: (*m).count,
-        n: n,
-        z: (*c).level,
-        major: (*c).major,
-    };
-    (*m).count += n;
-    return true;
-}
-
-unsafe fn add_segment(c: *mut Tracer, a: V, b: V) -> bool {
-    if dist(a, b) < 1e-08f64 {
-        return true;
-    }
-    if (*c).part != 0
-        && dist(*(*c).piece.offset(((*c).part - 1) as isize), a) > 1e-05f64
-        && !finish_piece(c)
-    {
-        return false;
-    }
-    if (*c).part + 2 > (*c).capacity {
-        if (*c).capacity >= POINT_LIMIT {
-            return false;
+        self.cuts.sort_by(|a, b| ascending(*a, *b));
+        for j in 1..self.cuts.len() {
+            let (t, u) = (self.cuts[j - 1], self.cuts[j]);
+            if u - t < 1e-09 {
+                continue;
+            }
+            if self.inside(add(a, mul(d, (t + u) * 0.5))) {
+                self.add_segment(add(a, mul(d, t)), add(a, mul(d, u)))?;
+            } else {
+                self.finish_piece()?;
+            }
         }
-        (*c).capacity = if (*c).capacity != 0 {
-            ((*c).capacity * 2)
+        Ok(())
+    }
+
+    fn connect(&mut self, a: usize, b: usize) {
+        for (from, to) in [(a, b), (b, a)] {
+            let edge = &mut self.trace[from];
+            edge.next[edge.n as usize] = to as u32;
+            edge.n += 1;
+        }
+    }
+
+    /// Where the level crosses a grid edge. Edges along the rows are numbered
+    /// first, then the edges between them.
+    fn crossing(&self, edge: usize) -> V {
+        let grid = &self.grid;
+        let horizontal = grid.nx * (grid.ny + 1);
+        let vertical = edge >= horizontal;
+        let (e, w) = if vertical {
+            (edge - horizontal, grid.stride())
         } else {
-            256
+            (edge, grid.nx)
         };
-        (*c).piece = (resize(
-            (*c).piece as *mut c_void,
-            (((*c).capacity as usize) * size_of::<V>()),
-        ) as *mut V);
-    }
-    if (*c).part == 0 {
-        (*(*c).piece.offset({
-            let place = &raw mut (*c).part;
-            let old = *place;
-            *place += 1;
-            old
-        } as isize)) = a;
-    }
-    (*(*c).piece.offset({
-        let place = &raw mut (*c).part;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = b;
-    return true;
-}
-
-unsafe fn clipped(c: *mut Tracer, a: V, b: V) -> bool {
-    let f: *mut TerrainField = (*c).f;
-    let mid: V = mul(add(a, b), 0.5f64);
-    let x: i32 = cell_at(mid.x, (*f).box_.lo.x, (*f).dx, (*f).nx);
-    let y: i32 = cell_at(mid.y, (*f).box_.lo.y, (*f).dy, (*f).ny);
-    let zone: i32 = *(*c).zones.offset((y * (*f).nx + x) as isize) as i32;
-    if zone == 0 {
-        return finish_piece(c);
-    }
-    if zone == 1 {
-        return add_segment(c, a, b);
-    }
-    let d: V = sub(b, a);
-    let mut n: i32 = 2;
-    (*(*c).cuts.offset(0isize)) = 0.0f64;
-    (*(*c).cuts.offset(1isize)) = 1.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*c).count {
-            {
-                let e: CutEdge = *(*c).clip.offset(i as isize);
-                let g: V = sub(e.b, e.a);
-                let h: V = sub(e.a, a);
-                let den: f64 = cross(d, g);
-                if fabs(den) < 1e-12f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = cross(h, g) / den;
-                let u: f64 = cross(h, d) / den;
-                if t > 1e-09f64
-                    && t < 1.0f64 - 1e-09f64
-                    && u >= (-1e-09f64)
-                    && u <= 1.0f64 + 1e-09f64
-                {
-                    (*(*c).cuts.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = t;
-                }
-            }
-            i += 1;
-        }
-    }
-    if n > 2 {
-        qsort(
-            (*c).cuts as *mut c_void,
-            n as usize,
-            size_of::<f64>(),
-            sort_cuts as *mut c_void,
-        );
-    }
-    {
-        let mut j: i32 = 1;
-        'cycle2: while j < n {
-            {
-                let t: f64 = *(*c).cuts.offset((j - 1) as isize);
-                let u: f64 = *(*c).cuts.offset(j as isize);
-                if u - t < 1e-09f64 {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let q: V = add(a, mul(d, (t + u) * 0.5f64));
-                let mut inside0: bool = false;
-                {
-                    let mut k: i32 = 0;
-                    while k < (*c).count {
-                        {
-                            let e: CutEdge = *(*c).clip.offset(k as isize);
-                            if (((e.a.y > q.y) as i32) != ((e.b.y > q.y) as i32)
-                                && q.x
-                                    < e.a.x + ((q.y - e.a.y) * (e.b.x - e.a.x)) / (e.b.y - e.a.y))
-                            {
-                                inside0 = !inside0;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                if inside0 {
-                    if !add_segment(c, add(a, mul(d, t)), add(a, mul(d, u))) {
-                        return false;
-                    }
-                } else if !finish_piece(c) {
-                    return false;
-                }
-            }
-            j += 1;
-        }
-    }
-    return true;
-}
-
-unsafe fn connect_edges(edges: *mut TraceEdge, a: i32, b: i32) {
-    (*(&raw mut (*edges.offset(a as isize)).next as *mut i32).offset({
-        let place = &raw mut (*edges.offset(a as isize)).n;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = b;
-    (*(&raw mut (*edges.offset(b as isize)).next as *mut i32).offset({
-        let place = &raw mut (*edges.offset(b as isize)).n;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = a;
-}
-
-unsafe fn crossing(c: *mut Tracer, edge: i32) -> V {
-    let f: *mut TerrainField = (*c).f;
-    let horizontal: i32 = (*f).nx * ((*f).ny + 1);
-    let vertical: bool = edge >= horizontal;
-    let e: i32 = if (vertical as i32) != 0 {
-        (edge - horizontal)
-    } else {
-        edge
-    };
-    let w: i32 = (*f).nx + (vertical as i32);
-    let i: i32 = e % w;
-    let j: i32 = e / w;
-    let k: i32 = j * ((*f).nx + 1) + i;
-    let za: f64 = *(*f).z.offset(k as isize);
-    let zb: f64 = *(*f).z.offset(
-        (k + (if (vertical as i32) != 0 {
-            ((*f).nx + 1)
+        let (i, j) = (e % w, e / w);
+        let k = j * grid.stride() + i;
+        let za = self.heights[k];
+        let zb = self.heights[k + if vertical { grid.stride() } else { 1 }];
+        let t = if za == zb {
+            0.5
         } else {
-            1
-        })) as isize,
-    );
-    let t: f64 = if za == zb {
-        0.5f64
-    } else {
-        clamp(((*c).level - za) / (zb - za), 0.0f64, 1.0f64)
-    };
-    return add(
-        (*f).box_.lo,
-        v(
-            ((i as f64) + (if (vertical as i32) != 0 { 0.0f64 } else { t })) * (*f).dx,
-            ((j as f64) + (if (vertical as i32) != 0 { t } else { 0.0f64 })) * (*f).dy,
-        ),
-    );
+            clamp((self.level - za) / (zb - za), 0.0, 1.0)
+        };
+        let (x, y) = if vertical { (0.0, t) } else { (t, 0.0) };
+        add(
+            grid.lo,
+            v((i as f64 + x) * grid.dx, (j as f64 + y) * grid.dy),
+        )
+    }
+
+    /// Join the two sides of every cell that the level passes through.
+    fn connect_cells(&mut self) {
+        self.trace.fill(UNUSED);
+        let TerrainGrid { nx, ny, .. } = self.grid;
+        let w = self.grid.stride();
+        let vertical = nx * (ny + 1);
+        let heights = self.heights;
+        for j in 0..ny {
+            for i in 0..nx {
+                let k = j * w + i;
+                // Counterclockwise from the lower left.
+                let z = [
+                    heights[k],
+                    heights[k + 1],
+                    heights[k + w + 1],
+                    heights[k + w],
+                ];
+                let above = z.map(|z| z >= self.level);
+                let mask = above
+                    .iter()
+                    .rev()
+                    .fold(0, |mask, &up| mask << 1 | i32::from(up));
+                if mask == 0 || mask == 15 {
+                    continue;
+                }
+                let bottom = j * nx + i;
+                let top = bottom + nx;
+                let left = vertical + j * w + i;
+                let right = left + 1;
+                match mask {
+                    1 | 14 => self.connect(left, bottom),
+                    2 | 13 => self.connect(bottom, right),
+                    3 | 12 => self.connect(left, right),
+                    4 | 11 => self.connect(right, top),
+                    6 | 9 => self.connect(bottom, top),
+                    7 | 8 => self.connect(left, top),
+                    // Opposite corners match, so the center decides which of
+                    // them are joined.
+                    _ => {
+                        let center = (z[0] + z[1] + z[3] + z[2]) * 0.25;
+                        if (mask == 5) == (center >= self.level) {
+                            self.connect(left, top);
+                            self.connect(bottom, right);
+                        } else {
+                            self.connect(left, bottom);
+                            self.connect(right, top);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn trace_level(&mut self) -> Traced {
+        self.connect_cells();
+        // Follow the open contours from their ends, then the closed ones.
+        for degree in 1..=2 {
+            for i in 0..self.trace.len() {
+                if self.trace[i].n != degree {
+                    continue;
+                }
+                let mut prev = u32::MAX;
+                let mut id = i;
+                let mut a = self.crossing(id);
+                while self.trace[id].n != 0 {
+                    self.trace[id].n = 0;
+                    let [first, second] = self.trace[id].next;
+                    let next = if first != prev { first } else { second };
+                    let b = self.crossing(next as usize);
+                    self.clipped(a, b)?;
+                    prev = id as u32;
+                    id = next as usize;
+                    a = b;
+                    if id == i || self.trace[id].n == 1 {
+                        self.trace[id].n = 0;
+                        break;
+                    }
+                }
+                self.finish_piece()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn trace_levels(
+        &mut self,
+        (low, high): (f64, f64),
+        (offset, step): (f64, f64),
+        (base, primary): (f64, i32),
+    ) -> Traced {
+        let last = floor((high - offset) / step + 1e-09);
+        let mut k = ceil((low - offset) / step - 1e-09);
+        while k <= last {
+            self.level = offset + k * step;
+            self.major = fmod(round((k * step) / base), primary as f64) == 0.0;
+            self.trace_level()?;
+            k += 1.0;
+        }
+        Ok(())
+    }
 }
 
-unsafe fn trace_level(c: *mut Tracer) -> bool {
-    let f: *mut TerrainField = (*c).f;
-    let edges: *mut TraceEdge = (*c).trace;
-    memset(
-        edges as *mut c_void,
-        0,
-        (((*c).edges as usize) * size_of::<TraceEdge>()),
+/// Cut each corner of a path a quarter of the way along its sides. An open path
+/// keeps its ends and a closed one returns to its new start.
+fn smooth_path(path: &[V], closed: bool, out: &mut Vec<V>) {
+    out.clear();
+    if !closed {
+        out.extend(path.first());
+    }
+    for pair in path.windows(2) {
+        let d = sub(pair[1], pair[0]);
+        out.push(add(pair[0], mul(d, 0.25)));
+        out.push(add(pair[0], mul(d, 0.75)));
+    }
+    let end = if closed { out.first() } else { path.last() };
+    if let Some(&end) = end {
+        out.push(end);
+    }
+}
+
+/// Trace every level, first with less smoothing and then with fewer levels
+/// when the result would grow too large.
+fn trace_contours(
+    tracer: &mut Tracer,
+    (low, high): (f64, f64),
+    offset: f64,
+    base: f64,
+    primary: i32,
+) {
+    let mut step = base;
+    while (high - low) / step > 250.0 {
+        step *= 2.0;
+    }
+    for _ in 0..20 {
+        tracer.reset();
+        let traced = tracer.trace_levels((low, high), (offset, step), (base, primary));
+        if traced.is_ok() {
+            return;
+        }
+        if tracer.passes != 0 {
+            tracer.passes -= 1;
+        } else {
+            step *= 2.0;
+        }
+    }
+    tracer.reset();
+}
+
+/// Trace the contours of a field, unless it already has them, and visit each
+/// path. Returns the number of paths.
+///
+/// # Safety
+/// `f` must be null or a live field from `terrain_compute`, and `terrain` null
+/// or a live JSON node. The visitor must neither release the field nor change
+/// the points it is given.
+pub(crate) unsafe fn visit_contours(
+    f: *mut TerrainField,
+    terrain: *mut Json,
+    u: i32,
+    mut visit: impl FnMut(*mut V, i32, f64, bool),
+) -> i32 {
+    if f.is_null()
+        || (*f).nx < 1
+        || (*f).ny < 1
+        || (*f).nx > 250
+        || (*f).ny > 250
+        || (*f).high - (*f).low < 1e-09
+    {
+        return 0;
+    }
+    let base = contour_interval(terrain, u);
+    let offset = clamp(
+        num(terrain, c"contourOffset".as_ptr().cast_mut()),
+        -10000000.0,
+        10000000.0,
     );
-    let w: i32 = (*f).nx + 1;
-    let vertical: i32 = (*f).nx * ((*f).ny + 1);
-    {
-        let mut j: i32 = 0;
-        while j < (*f).ny {
-            {
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < (*f).nx {
-                        {
-                            let z: *mut f64 = (*f).z.offset((j * w) as isize).offset(i as isize);
-                            let mask: i32 = ((((((*z.offset(0isize)) >= (*c).level) as i32)
-                                | ((((*z.offset(1isize)) >= (*c).level) as i32) << 1))
-                                | ((((*z.offset((w + 1) as isize)) >= (*c).level) as i32) << 2))
-                                | ((((*z.offset(w as isize)) >= (*c).level) as i32) << 3));
-                            if mask == 0 || mask == 15 {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let bottom: i32 = j * (*f).nx + i;
-                            let top: i32 = bottom + (*f).nx;
-                            let left: i32 = vertical + j * w + i;
-                            let right: i32 = left + 1;
-                            'cases3: {
-                                match mask {
-                                    1 | 14 => {
-                                        connect_edges(edges, left, bottom);
-                                    }
-                                    2 | 13 => {
-                                        connect_edges(edges, bottom, right);
-                                    }
-                                    3 | 12 => {
-                                        connect_edges(edges, left, right);
-                                    }
-                                    4 | 11 => {
-                                        connect_edges(edges, right, top);
-                                    }
-                                    6 | 9 => {
-                                        connect_edges(edges, bottom, top);
-                                    }
-                                    7 | 8 => {
-                                        connect_edges(edges, left, top);
-                                    }
-                                    5 | 10 => {
-                                        if ((mask == 5) as i32)
-                                            == ((((*z.offset(0isize))
-                                                + (*z.offset(1isize))
-                                                + (*z.offset(w as isize))
-                                                + (*z.offset((w + 1) as isize)))
-                                                * 0.25f64
-                                                >= (*c).level)
-                                                as i32)
-                                        {
-                                            connect_edges(edges, left, top);
-                                            connect_edges(edges, bottom, right);
-                                        } else {
-                                            connect_edges(edges, left, bottom);
-                                            connect_edges(edges, right, top);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
+    let every = number(
+        terrain,
+        c"primaryEvery".as_ptr().cast_mut(),
+        if u >= MM { 4.0 } else { 5.0 },
+    );
+    let primary = clamp(round(every), 1.0, 1000.0) as i32;
+    let smoothing = number(terrain, c"contourSmoothing".as_ptr().cast_mut(), 1.0);
+    let passes = clamp(round(smoothing), 0.0, 6.0) as i32;
+    let current = (*f)
+        .contours
+        .cast::<ContourMap>()
+        .as_ref()
+        .is_some_and(|map| {
+            map.base == base
+                && map.offset == offset
+                && map.passes == passes
+                && map.primary == primary
+        });
+    if !current {
+        let clip = ring_edges((*f).rings);
+        let (mut points, mut paths) = (Vec::new(), Vec::new());
+        if !clip.is_empty() {
+            let mut tracer = Tracer::new(TerrainGrid::of(f), terrain_heights(f), clip, passes);
+            trace_contours(&mut tracer, ((*f).low, (*f).high), offset, base, primary);
+            (points, paths) = (tracer.points, tracer.paths);
         }
+        let map = ContourMap {
+            points,
+            paths,
+            primary,
+            passes,
+            base,
+            offset,
+        };
+        // The field keeps these for as long as it lives, so drop the slack.
+        let mut map = Box::new(map);
+        map.points.shrink_to_fit();
+        map.paths.shrink_to_fit();
+        free_contours((*f).contours);
+        (*f).contours = Box::into_raw(map).cast();
     }
-    {
-        let mut degree: i32 = 1;
-        while degree <= 2 {
-            {
-                {
-                    let mut i: i32 = 0;
-                    'cycle5: while i < (*c).edges {
-                        {
-                            if (*edges.offset(i as isize)).n != degree {
-                                {
-                                    i += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let mut prev: i32 = -1i32;
-                            let mut id0: i32 = i;
-                            let mut a: V = crossing(c, id0);
-                            'cycle6: while (*edges.offset(id0 as isize)).n != 0 {
-                                let edge: *mut TraceEdge = edges.offset(id0 as isize);
-                                (*edge).n = 0;
-                                let next: i32 = if (*(&raw mut (*edge).next as *mut i32)
-                                    .offset(0isize))
-                                    != prev
-                                {
-                                    (*(&raw mut (*edge).next as *mut i32).offset(0isize))
-                                } else {
-                                    (*(&raw mut (*edge).next as *mut i32).offset(1isize))
-                                };
-                                let b: V = crossing(c, next);
-                                if !clipped(c, a, b) {
-                                    return false;
-                                }
-                                prev = id0;
-                                id0 = next;
-                                a = b;
-                                if id0 == i || (*edges.offset(id0 as isize)).n == 1 {
-                                    (*edges.offset(id0 as isize)).n = 0;
-                                    break 'cycle6;
-                                }
-                            }
-                            if !finish_piece(c) {
-                                return false;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            degree += 1;
-        }
+    // Do not hold a borrow while the visitor runs. It may read the field.
+    let map = (*f).contours.cast::<ContourMap>();
+    let points = (*map).points.as_mut_ptr();
+    let n = (*map).paths.len();
+    for i in 0..n {
+        let line = (&(*map).paths)[i];
+        visit(points.add(line.first), line.n as i32, line.z, line.major);
     }
-    return true;
+    n as i32
 }
 
 #[no_mangle]
@@ -825,154 +641,157 @@ pub unsafe extern "C" fn terrain_contours(
     visit: *mut c_void,
     context: *mut c_void,
 ) -> i32 {
-    if f.is_null()
-        || visit.is_null()
-        || (*f).nx < 1
-        || (*f).ny < 1
-        || (*f).nx > 250
-        || (*f).ny > 250
-        || (*f).high - (*f).low < 1e-09f64
-    {
+    if visit.is_null() {
         return 0;
     }
-    let base: f64 = contour_interval(terrain, u);
-    let offset: f64 = clamp(
-        num(terrain, c"contourOffset".as_ptr().cast_mut()),
-        -10000000.0f64,
-        10000000.0f64,
-    );
-    let primary: i32 = clamp(
-        round(number(
-            terrain,
-            c"primaryEvery".as_ptr().cast_mut(),
-            (if u >= MM { 4 } else { 5 }) as f64,
-        )),
-        1.0f64,
-        1000.0f64,
-    ) as i32;
-    let passes: i32 = clamp(
-        round(number(
-            terrain,
-            c"contourSmoothing".as_ptr().cast_mut(),
-            1.0f64,
-        )),
-        0.0f64,
-        6.0f64,
-    ) as i32;
-    let mut map: *mut ContourMap = (*f).contours;
-    if map.is_null()
-        || base != (*map).base
-        || offset != (*map).offset
-        || passes != (*map).passes
-        || primary != (*map).primary
-    {
-        if map.is_null() {
-            (*f).contours = {
-                let value =
-                    (resize(null_mut::<c_void>(), size_of::<ContourMap>()) as *mut ContourMap);
-                map = value;
-                value
+    // SAFETY: callers pass a visitor with this signature and its context.
+    let visit = transmute::<*mut c_void, PathVisitor>(visit);
+    visit_contours(f, terrain, u, |path, n, z, major| {
+        visit(context, path, n, z, major)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ORIGIN: V = V { x: 0.0, y: 0.0 };
+
+    fn grid(nx: usize, ny: usize) -> TerrainGrid {
+        TerrainGrid {
+            lo: ORIGIN,
+            dx: 10.0,
+            dy: 10.0,
+            nx,
+            ny,
+        }
+    }
+
+    fn outline(ring: &[V]) -> Vec<CutEdge> {
+        (0..ring.len())
+            .map(|i| CutEdge {
+                a: ring[i],
+                b: ring[(i + 1) % ring.len()],
+            })
+            .collect()
+    }
+
+    fn rectangle(lo: V, hi: V) -> Vec<CutEdge> {
+        outline(&[lo, v(hi.x, lo.y), hi, v(lo.x, hi.y)])
+    }
+
+    fn heights(grid: &TerrainGrid, z: impl Fn(V) -> f64) -> Vec<f64> {
+        (0..grid.nodes()).map(|i| z(grid.point(i))).collect()
+    }
+
+    #[test]
+    fn classifies_cells_around_the_outline() {
+        let g = grid(5, 5);
+        let zones = classify(&g, &rectangle(v(12.0, 12.0), v(38.0, 38.0)));
+        for (k, zone) in zones.into_iter().enumerate() {
+            let (i, j) = (k % 5, k / 5);
+            let expected = match (i.min(j), i.max(j)) {
+                (0, _) | (_, 4) => Zone::Outside,
+                (2, 2) => Zone::Inside,
+                _ => Zone::Boundary,
             };
-            (*map) = zeroed::<ContourMap>();
-        }
-        (*map).base = base;
-        (*map).offset = offset;
-        (*map).passes = passes;
-        (*map).primary = primary;
-        (*map).n = {
-            let value = 0;
-            (*map).count = value;
-            value
-        };
-        let mut c: Tracer = Tracer {
-            f: f,
-            map: map,
-            passes: passes,
-            ..zeroed()
-        };
-        if !clip_setup(&raw mut c) {
-            return 0;
-        }
-        c.edges = (*f).nx * ((*f).ny + 1) + (*f).ny * ((*f).nx + 1);
-        c.trace = (resize(
-            null_mut::<c_void>(),
-            ((c.edges as usize) * size_of::<TraceEdge>()),
-        ) as *mut TraceEdge);
-        let mut step: f64 = base;
-        while ((*f).high - (*f).low) / step > 250.0f64 {
-            step *= 2.0f64;
-        }
-        {
-            let mut attempt: i32 = 0;
-            'cycle2: while attempt < 20 {
-                {
-                    c.part = {
-                        let value = {
-                            let value = 0;
-                            (*map).count = value;
-                            value
-                        };
-                        (*map).n = value;
-                        value
-                    };
-                    let first: f64 = ceil(((*f).low - offset) / step - 1e-09f64);
-                    let last: f64 = floor(((*f).high - offset) / step + 1e-09f64);
-                    let mut complete: bool = true;
-                    {
-                        let mut k: f64 = first;
-                        'cycle3: while k <= last {
-                            {
-                                c.level = offset + k * step;
-                                c.major = fmod(round((k * step) / base), primary as f64) == 0.0f64;
-                                if !trace_level(&raw mut c) {
-                                    complete = false;
-                                    break 'cycle3;
-                                }
-                            }
-                            k += 1.0;
-                        }
-                    }
-                    if complete {
-                        break 'cycle2;
-                    }
-                    (*map).n = {
-                        let value = 0;
-                        (*map).count = value;
-                        value
-                    };
-                    if c.passes != 0 {
-                        c.passes -= 1;
-                    } else {
-                        step *= 2.0f64;
-                    }
-                }
-                attempt += 1;
-            }
-        }
-        free(c.trace as *mut c_void);
-        free(c.clip as *mut c_void);
-        free(c.cuts as *mut c_void);
-        free(c.zones as *mut c_void);
-        free(c.piece as *mut c_void);
-        free(c.smooth as *mut c_void);
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*map).n {
-            {
-                let line: IsoLine = *(*map).paths.offset(i as isize);
-                transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut V, i32, f64, bool)>(
-                    visit,
-                )(
-                    context,
-                    (*map).points.offset(line.first as isize),
-                    line.n,
-                    line.z,
-                    line.major,
-                );
-            }
-            i += 1;
+            assert_eq!(zone, expected);
         }
     }
-    return (*map).n;
+
+    #[test]
+    fn traces_and_clips_a_slope() {
+        let g = grid(6, 6);
+        let z = heights(&g, |p| p.x);
+        let clip = rectangle(v(5.0, 15.0), v(55.0, 45.0));
+        let mut tracer = Tracer::new(g, &z, clip, 0);
+        trace_contours(&mut tracer, (0.0, 60.0), 0.0, 12.0, 2);
+        // The levels at 0 and 60 lie outside the outline.
+        let levels: Vec<_> = tracer.paths.iter().map(|p| (p.z, p.major)).collect();
+        assert_eq!(
+            levels,
+            [(12.0, false), (24.0, true), (36.0, false), (48.0, true)]
+        );
+        for path in &tracer.paths {
+            let points = &tracer.points[path.first..path.first + path.n];
+            let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in points {
+                assert!((p.x - path.z).abs() < 1e-9);
+                low = low.min(p.y);
+                high = high.max(p.y);
+            }
+            assert!((low - 15.0).abs() < 1e-9 && (high - 45.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn closes_contours_around_a_hill() {
+        let g = grid(10, 10);
+        let z = heights(&g, |p| 50.0 - dist(p, v(50.0, 50.0)));
+        let clip = rectangle(ORIGIN, v(100.0, 100.0));
+        for passes in 0..=3 {
+            let mut tracer = Tracer::new(g, &z, clip.clone(), passes);
+            trace_contours(&mut tracer, (20.0, 30.0), 0.0, 25.0, 1);
+            assert_eq!(tracer.paths.len(), 1);
+            assert_eq!(tracer.points.len(), tracer.paths[0].n);
+            let (first, last) = (tracer.points[0], tracer.points[tracer.points.len() - 1]);
+            assert!(dist(first, last) < 1e-9);
+        }
+    }
+
+    #[test]
+    fn smoothing_keeps_ends_and_closes_rings() {
+        let path = [ORIGIN, v(8.0, 0.0), v(8.0, 8.0), ORIGIN];
+        let mut out = Vec::new();
+        let points = |out: &[V]| out.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>();
+        smooth_path(&path[..3], false, &mut out);
+        assert_eq!(
+            points(&out),
+            [
+                (0.0, 0.0),
+                (2.0, 0.0),
+                (6.0, 0.0),
+                (8.0, 2.0),
+                (8.0, 6.0),
+                (8.0, 8.0)
+            ]
+        );
+        smooth_path(&path, true, &mut out);
+        assert_eq!(out.len(), 2 * path.len() - 1);
+        assert_eq!(points(&out[..1]), points(&out[6..]));
+    }
+
+    #[test]
+    fn labels_contours_in_each_unit() {
+        assert_eq!(decimals_for(1.0), 0);
+        assert_eq!(decimals_for(0.25), 2);
+        assert_eq!(decimals_for(1.0 / 3.0), 4);
+        assert_eq!(metric_or_feet(30.0, 6.0, false), "2.5'");
+        assert_eq!(metric_or_feet(24.0, 6.0, false), "2'");
+        assert_eq!(metric_or_feet(-0.001, 6.0, false), "0'");
+        assert_eq!(metric_or_feet(500.0 / 25.4, 250.0 / 25.4, true), "0.5 m");
+        let label = |unit, z| unsafe {
+            let mut out = [0x55i8; LABEL_BYTES];
+            contour_label(out.as_mut_ptr(), null_mut(), unit, z);
+            CStr::from_ptr(out.as_ptr()).to_str().unwrap().to_owned()
+        };
+        assert_eq!(label(FEET, 36.0), "3'");
+        assert_eq!(label(FEET, 42.0), "3' 6\"");
+        assert_eq!(label(FEET, 0.0), "0\"");
+        assert_eq!(label(MM, 10.0), "254 mm");
+        assert_eq!(label(FEET, f64::NAN), "?");
+        assert_eq!(label(MM, 2e8), "?");
+    }
+
+    #[test]
+    fn c_interface_accepts_missing_fields() {
+        unsafe {
+            free_contours(null_mut());
+            let visit = null_mut();
+            assert_eq!(
+                terrain_contours(null_mut(), null_mut(), FEET, visit, visit),
+                0
+            );
+        }
+    }
 }

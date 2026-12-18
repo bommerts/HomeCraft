@@ -1,14 +1,10 @@
 use crate::*;
 #[no_mangle]
 pub unsafe extern "C" fn block_point(b: *mut Json, p: V) -> V {
-    let scaled: V = v(
-        p.x * number(b, c"sx".as_ptr().cast_mut(), 1.0f64),
-        p.y * number(b, c"sy".as_ptr().cast_mut(), 1.0f64),
-    );
-    return add(
-        pt(b, c"at".as_ptr().cast_mut()),
-        rotate(scaled, num(b, c"angle".as_ptr().cast_mut())),
-    );
+    let b = PlanRef::from_raw(b);
+
+    let scaled: V = v(p.x * b.number(c"sx", 1.0f64), p.y * b.number(c"sy", 1.0f64));
+    return add(b.point(c"at"), rotate(scaled, b.num(c"angle")));
 }
 
 unsafe fn map_path(b: *mut Json, pts: *mut Json) {
@@ -63,18 +59,12 @@ unsafe fn scaled_ellipse(out: *mut Json, s: *mut Json, x: f64, y: f64, angle: f6
 
 #[no_mangle]
 pub unsafe extern "C" fn stretched_curve(b: *mut Json, s: *mut Json) -> bool {
-    return ((is(s, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0
-        || ((is(
-            s,
-            c"kind".as_ptr().cast_mut(),
-            c"ellipse".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && (flag(s, c"oval".as_ptr().cast_mut()) as i32) != 0))
-        && fabs(
-            fabs(number(b, c"sx".as_ptr().cast_mut(), 1.0f64))
-                - fabs(number(b, c"sy".as_ptr().cast_mut(), 1.0f64)),
-        ) > 1e-06f64;
+    let b = PlanRef::from_raw(b);
+    let s = PlanRef::from_raw(s);
+
+    return ((s.is(c"kind", c"arc") as i32) != 0
+        || ((s.is(c"kind", c"ellipse") as i32) != 0 && (s.flag(c"oval") as i32) != 0))
+        && fabs(fabs(b.number(c"sx", 1.0f64)) - fabs(b.number(c"sy", 1.0f64))) > 1e-06f64;
 }
 
 unsafe fn stretch_curve(out: *mut Json, b: *mut Json, s: *mut Json) {
@@ -104,7 +94,7 @@ unsafe fn stretch_curve(out: *mut Json, b: *mut Json, s: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            unset(out, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+            unset(out, keys[i as usize]);
             i += 1;
         }
     }
@@ -278,7 +268,7 @@ unsafe fn member_bounds(box_: *mut Bounds, p: *mut Json, o: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_block_bounds(p: *mut Json, b: *mut Json) -> Bounds {
-    let mut bounds0: Bounds = zeroed::<Bounds>();
+    let mut bounds0: Bounds = Bounds::default();
     let def: *mut Json = find_id(
         get(p, c"cadBlockDefs".as_ptr().cast_mut()),
         text(b, c"def".as_ptr().cast_mut()),
@@ -328,9 +318,8 @@ unsafe fn block_name(p: *mut Json, def: *mut Json) {
             size_of::<[i8; 80]>(),
             c"Block %d".as_ptr().cast_mut(),
             {
-                let place = &raw mut number0;
-                let old = *place;
-                *place += 1;
+                let old = number0;
+                number0 += 1;
                 old
             },
         );
@@ -362,7 +351,7 @@ pub unsafe extern "C" fn cad_make_block() -> *mut Json {
     if n < 2 {
         return null_mut::<Json>();
     }
-    let mut box_: Bounds = zeroed::<Bounds>();
+    let mut box_: Bounds = Bounds::default();
     let p: *mut Json = plan();
     {
         let mut i: i32 = 0;
@@ -533,7 +522,7 @@ unsafe fn explode_selection() -> bool {
                     ));
                     return true;
                 }
-                (*(&raw mut blocks as *mut *mut Json).offset(i as isize)) = b;
+                blocks[i as usize] = b;
                 total += parts;
             }
             i += 1;
@@ -543,7 +532,7 @@ unsafe fn explode_selection() -> bool {
     {
         let mut i: i32 = 0;
         while i < n {
-            if !explode_parts(*(&raw mut blocks as *mut *mut Json).offset(i as isize)) {
+            if !explode_parts(blocks[i as usize]) {
                 changed(false);
                 return true;
             }
@@ -555,7 +544,7 @@ unsafe fn explode_selection() -> bool {
 }
 
 unsafe fn definition_bounds(def: *mut Json) -> Bounds {
-    let mut local: Bounds = zeroed::<Bounds>();
+    let mut local: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < 2 {
@@ -600,7 +589,7 @@ pub unsafe extern "C" fn cad_block_outline(b: *mut Json, q: *mut V) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct BlockEdit {
     pub ui: *mut Inspector,
     pub span: [f64; 2],
@@ -631,7 +620,7 @@ unsafe fn save_block_name(def: *mut Json, mut name: *mut i8) -> bool {
         name as *mut c_void,
         n,
     );
-    (*(&raw mut buf as *mut i8).offset(n as isize)) = 0 as i8;
+    buf[n as usize] = 0 as i8;
     setstr(def, c"name".as_ptr().cast_mut(), &raw mut buf as *mut i8);
     return true;
 }
@@ -661,8 +650,8 @@ unsafe extern "C" fn resize_block(h: *mut c_void, edits: *mut Json, context: *mu
                 } else {
                     c"_width".as_ptr().cast_mut()
                 };
-                let before: f64 = *(&raw mut (*e).scale as *mut f64).offset(i as isize);
-                let span: f64 = *(&raw mut (*e).span as *mut f64).offset(i as isize);
+                let before: f64 = (*e).scale[i as usize];
+                let span: f64 = (*e).span[i as usize];
                 let displayed: f64 = span * fabs(before);
                 let mut next: f64 = number(edits, key, before);
                 let length0: f64 = number(edits, size, displayed);
@@ -686,7 +675,7 @@ unsafe extern "C" fn resize_block(h: *mut c_void, edits: *mut Json, context: *mu
                         continue 'cycle1;
                     }
                 }
-                (*(&raw mut (*e).scale as *mut f64).offset(i as isize)) = next;
+                (*e).scale[i as usize] = next;
                 setnum(edits, key, next);
                 if (resized as i32) != 0 || (restore as i32) != 0 {
                     refresh_inspector_field(h, key);
@@ -736,13 +725,13 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
         text(def, c"name".as_ptr().cast_mut()),
     );
     let mut f: [Setting; 14] = {
-        let mut values = [zeroed::<Setting>(); 14];
+        let mut values = [Setting::default(); 14];
         values[0] = Setting {
             page: wide_ptr!("Block"),
             path: c"definitionName".as_ptr().cast_mut(),
             label: wide_ptr!("Name for all instances"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         values[1] = Setting {
             page: wide_ptr!("Block"),
@@ -753,21 +742,21 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut info as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
         values[2] = Setting {
             page: wide_ptr!("Block"),
             path: c"at.x".as_ptr().cast_mut(),
             label: wide_ptr!("Insertion X"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
         values[3] = Setting {
             page: wide_ptr!("Block"),
             path: c"at.y".as_ptr().cast_mut(),
             label: wide_ptr!("Insertion Y"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
         values[4] = Setting {
             page: wide_ptr!("Block"),
@@ -775,18 +764,17 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
             label: wide_ptr!("Angle (degrees)"),
             type_: DEGREES,
             initial: -num(o, c"angle".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
     let mut n: i32 = 5;
     if !visiting_specs() {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Block"),
             path: c"_displayLayer".as_ptr().cast_mut(),
             label: wide_ptr!("Layer"),
@@ -799,12 +787,11 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
         };
     }
     if w > 0.0001f64 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Size"),
             path: c"_width".as_ptr().cast_mut(),
             label: wide_ptr!("Width"),
@@ -812,16 +799,15 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
             initial: w * fabs(sx),
             min: 0.1f64,
             max: 1000.0f64 * w,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if h > 0.0001f64 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Size"),
             path: c"_height".as_ptr().cast_mut(),
             label: wide_ptr!("Height"),
@@ -829,15 +815,14 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
             initial: h * fabs(sy),
             min: 0.1f64,
             max: 1000.0f64 * h,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Size"),
         path: c"sx".as_ptr().cast_mut(),
         label: wide_ptr!("X scale"),
@@ -845,14 +830,13 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
         initial: 1.0f64,
         min: -1000i32 as f64,
         max: 1000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Size"),
         path: c"sy".as_ptr().cast_mut(),
         label: wide_ptr!("Y scale"),
@@ -860,14 +844,13 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
         initial: 1.0f64,
         min: -1000i32 as f64,
         max: 1000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Size"),
         path: c"_original".as_ptr().cast_mut(),
         label: wide_ptr!("Restore original size"),
@@ -876,12 +859,12 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
         } else {
             ACTION_FIELD
         },
-        ..zeroed()
+        ..Default::default()
     };
     let mut edit: BlockEdit = BlockEdit {
         span: [w, h],
         scale: [sx, sy],
-        ..zeroed()
+        ..Default::default()
     };
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("CAD Block Specification"),
@@ -890,7 +873,7 @@ pub unsafe extern "C" fn cad_block_spec(o: *mut Json) -> bool {
         count: n,
         context: &raw mut edit as *mut c_void,
         on_edit: resize_block as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     edit.ui = &raw mut ui;
     if inspect_settings(&raw mut ui) {
@@ -1082,7 +1065,7 @@ unsafe fn block_manager(insert: bool) {
             let draft: *mut Json = copy(d);
             let mut form: Form = Form {
                 title: wide_ptr!("Rename CAD Block"),
-                ..zeroed()
+                ..Default::default()
             };
             field(
                 &raw mut form,

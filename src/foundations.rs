@@ -2,7 +2,7 @@ use crate::*;
 const BASE_SEGMENTS: i32 = 8192;
 const BASE_PIERS: i32 = 8192;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Support {
     pub a: V,
     pub b: V,
@@ -15,11 +15,11 @@ struct Support {
     pub used: bool,
     pub through: [bool; 2],
 }
-unsafe fn rounded(x: f64) -> f64 {
+fn rounded(x: f64) -> f64 {
     return round(x * 1000.0f64) / 1000.0f64;
 }
 
-unsafe fn precise(p: V) -> V {
+fn precise(p: V) -> V {
     return v(rounded(p.x), rounded(p.y));
 }
 
@@ -44,12 +44,12 @@ unsafe fn root_segment(lines: *mut Support, mut i: i32) -> i32 {
     return i;
 }
 
-unsafe fn touch(a: V, b: V) -> bool {
+fn touch(a: V, b: V) -> bool {
     return dist(a, b) < 0.05f64;
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Endpoints {
     pub heads: *mut i32,
     pub next: *mut i32,
@@ -58,7 +58,7 @@ struct Endpoints {
     pub mask: i32,
     pub count: i32,
 }
-unsafe fn endpoint_cell(value: f64) -> i32 {
+fn endpoint_cell(value: f64) -> i32 {
     return floor(clamp(value, -1000000000.0f64, 1000000000.0f64)) as i32;
 }
 
@@ -89,11 +89,11 @@ unsafe fn move_endpoint(e: *mut Endpoints, slot: i32, old: V, q: V) {
 
 unsafe fn index_ends(lines: *mut Support, n: i32) -> Endpoints {
     if n <= 0 {
-        return zeroed::<Endpoints>();
+        return Endpoints::default();
     }
     let mut e: Endpoints = Endpoints {
         items: (resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>())) as *mut i32),
-        ..zeroed()
+        ..Default::default()
     };
     if n < 32 {
         {
@@ -185,9 +185,8 @@ unsafe fn near_end(e: *mut Endpoints, p: V, other: *mut V) {
                                             if !(*(*e).seen.offset(i as isize)) {
                                                 (*(*e).seen.offset(i as isize)) = true;
                                                 (*(*e).items.offset({
-                                                    let place = &raw mut (*e).count;
-                                                    let old = *place;
-                                                    *place += 1;
+                                                    let old = (*e).count;
+                                                    (*e).count += 1;
                                                     old
                                                 }
                                                     as isize)) = i;
@@ -232,9 +231,8 @@ unsafe fn compact_lines(lines: *mut Support, n: i32) -> i32 {
                 && dist((*lines.offset(i as isize)).a, (*lines.offset(i as isize)).b) >= 1.0f64
             {
                 (*lines.offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
+                    let old = m;
+                    m += 1;
                     old
                 } as isize)) = *lines.offset(i as isize);
             }
@@ -287,7 +285,7 @@ unsafe fn join_lines(p: *mut Json, level: *mut Json, lines: *mut Support, n: i32
                     while end < 2 {
                         'cycle3: loop {
                             let q: V = if end != 0 { (*s).b } else { (*s).a };
-                            let mut other_end: V = zeroed::<V>();
+                            let mut other_end: V = V::default();
                             let mut continuation: i32 = -1i32;
                             let mut sides: i32 = 0;
                             near_end(&raw mut ends, q, null_mut::<V>());
@@ -431,7 +429,7 @@ unsafe fn support_lines(
                     group: n,
                     exterior: outside,
                     garage: left == 2 || right == 2,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 n += 1;
             }
@@ -465,16 +463,12 @@ unsafe fn support_lines(
                                     continue 'cycle3;
                                 }
                             }
-                            (*(&raw mut (*s).through as *mut bool).offset(
-                                (((touch((*s).b, (*t).a) as i32) != 0
-                                    || (touch((*s).b, (*t).b) as i32) != 0)
-                                    as i32) as isize,
-                            )) = true;
-                            (*(&raw mut (*t).through as *mut bool).offset(
-                                (((touch((*t).b, (*s).a) as i32) != 0
-                                    || (touch((*t).b, (*s).b) as i32) != 0)
-                                    as i32) as isize,
-                            )) = true;
+                            (*s).through[(((touch((*s).b, (*t).a) as i32) != 0
+                                || (touch((*s).b, (*t).b) as i32) != 0)
+                                as i32) as usize] = true;
+                            (*t).through[(((touch((*t).b, (*s).a) as i32) != 0
+                                || (touch((*t).b, (*s).b) as i32) != 0)
+                                as i32) as usize] = true;
                             let a: i32 = root_segment(lines, i);
                             let b: i32 = root_segment(lines, j);
                             if a == b {
@@ -559,11 +553,8 @@ unsafe fn support_lines(
                                         let d: f64 =
                                             cross(sub(add(q, (*t).shift), origin), (*t).dir) / det;
                                         let score: f64 = fabs(det)
-                                            + ((if !(*(&raw mut (*s).through as *mut bool)
-                                                .offset(end as isize))
-                                                && (*(&raw mut (*t).through as *mut bool)
-                                                    .offset(touch(q, (*t).b) as isize)
-                                                    as i32)
+                                            + ((if !(*s).through[end as usize]
+                                                && ((*t).through[touch(q, (*t).b) as usize] as i32)
                                                     != 0
                                             {
                                                 2
@@ -587,7 +578,7 @@ unsafe fn support_lines(
                                     k += 1;
                                 }
                             }
-                            (*(&raw mut (*s).ends as *mut V).offset(end as isize)) = precise(best);
+                            (*s).ends[end as usize] = precise(best);
                         }
                         end += 1;
                     }
@@ -601,10 +592,8 @@ unsafe fn support_lines(
         let mut i: i32 = 0;
         while i < n {
             {
-                (*lines.offset(i as isize)).a =
-                    *(&raw mut (*lines.offset(i as isize)).ends as *mut V).offset(0isize);
-                (*lines.offset(i as isize)).b =
-                    *(&raw mut (*lines.offset(i as isize)).ends as *mut V).offset(1isize);
+                (*lines.offset(i as isize)).a = (*lines.offset(i as isize)).ends[0];
+                (*lines.offset(i as isize)).b = (*lines.offset(i as isize)).ends[1];
             }
             i += 1;
         }
@@ -754,9 +743,8 @@ unsafe fn pier_girders(
                                             }
                                         }
                                         (*cuts.offset({
-                                            let place = &raw mut m;
-                                            let old = *place;
-                                            *place += 1;
+                                            let old = m;
+                                            m += 1;
                                             old
                                         }
                                             as isize)) =
@@ -976,17 +964,11 @@ pub unsafe extern "C" fn grade_height(p: *mut Json) -> f64 {
         - 6.0f64;
 }
 
-unsafe fn height_key(f: *mut Json) -> *mut i8 {
-    return if (is(
-        f,
-        c"type".as_ptr().cast_mut(),
-        c"basement".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
+fn height_key(f: PlanRef<'_>) -> *mut i8 {
+    return if (f.is(c"type", c"basement") as i32) != 0 {
         c"basementHeight".as_ptr().cast_mut()
     } else {
-        (if (is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut()) as i32) != 0 {
+        (if (f.is(c"type", c"piers") as i32) != 0 {
             c"pierHeight".as_ptr().cast_mut()
         } else {
             c"stemHeight".as_ptr().cast_mut()
@@ -997,7 +979,7 @@ unsafe fn height_key(f: *mut Json) -> *mut i8 {
 unsafe fn foundation_height(f: *mut Json) -> f64 {
     return number(
         f,
-        height_key(f),
+        height_key(PlanRef::from_raw(f)),
         if (is(
             f,
             c"type".as_ptr().cast_mut(),
@@ -1227,19 +1209,17 @@ struct SupportedOpening {
     pub axis: V,
 }
 unsafe fn inherit_footing(w: *mut Json, old: *mut OldSupport, n: i32, axis: V, mid: V) {
-    static mut keys: [*mut i8; 9] = unsafe {
-        [
-            c"footing".as_ptr().cast_mut(),
-            c"footingWidth".as_ptr().cast_mut(),
-            c"footingDepth".as_ptr().cast_mut(),
-            c"footingOffset".as_ptr().cast_mut(),
-            c"footingAlign".as_ptr().cast_mut(),
-            c"sillPlate".as_ptr().cast_mut(),
-            c"sillWidth".as_ptr().cast_mut(),
-            c"sillHeight".as_ptr().cast_mut(),
-            c"sillCount".as_ptr().cast_mut(),
-        ]
-    };
+    const KEYS: [*mut i8; 9] = [
+        c"footing".as_ptr().cast_mut(),
+        c"footingWidth".as_ptr().cast_mut(),
+        c"footingDepth".as_ptr().cast_mut(),
+        c"footingOffset".as_ptr().cast_mut(),
+        c"footingAlign".as_ptr().cast_mut(),
+        c"sillPlate".as_ptr().cast_mut(),
+        c"sillWidth".as_ptr().cast_mut(),
+        c"sillHeight".as_ptr().cast_mut(),
+        c"sillCount".as_ptr().cast_mut(),
+    ];
     let mut best: f64 = 60.0f64;
     let mut src: *mut Json = null_mut::<Json>();
     {
@@ -1272,14 +1252,9 @@ unsafe fn inherit_footing(w: *mut Json, old: *mut OldSupport, n: i32, axis: V, m
             let mut j: i32 = 0;
             while (j < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let value: *mut Json =
-                        get(src, *(&raw mut keys as *mut *mut i8).offset(j as isize));
+                    let value: *mut Json = get(src, KEYS[j as usize]);
                     if !value.is_null() {
-                        put(
-                            w,
-                            *(&raw mut keys as *mut *mut i8).offset(j as isize),
-                            copy(value),
-                        );
+                        put(w, KEYS[j as usize], copy(value));
                     }
                 }
                 j += 1;
@@ -1430,9 +1405,8 @@ unsafe fn match_supports(p: *mut Json, level: *mut Json, lines: *mut Support, mu
                     && (flag(w, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
                 {
                     (*old.offset({
-                        let place = &raw mut old_count;
-                        let old = *place;
-                        *place += 1;
+                        let old = old_count;
+                        old_count += 1;
                         old
                     } as isize)) = OldSupport {
                         wall: w,
@@ -1494,9 +1468,8 @@ unsafe fn match_supports(p: *mut Json, level: *mut Json, lines: *mut Support, mu
                         && (flag(w, c"foundationAuto".as_ptr().cast_mut()) as i32) != 0
                     {
                         (*pending.offset({
-                            let place = &raw mut op_count;
-                            let old = *place;
-                            *place += 1;
+                            let old = op_count;
+                            op_count += 1;
                             old
                         } as isize)) = SupportedOpening {
                             opening: o,
@@ -1616,94 +1589,92 @@ unsafe fn foundation_defaults(f: *mut Json) {
         pub lo: f64,
         pub hi: f64,
     }
-    static mut values: [FoundationsRecord687; 14] = unsafe {
-        [
-            FoundationsRecord687 {
-                name: c"stemHeight".as_ptr().cast_mut(),
-                def: 30.0f64,
-                lo: 6.0f64,
-                hi: 12000.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"basementHeight".as_ptr().cast_mut(),
-                def: 97.125f64,
-                lo: 24.0f64,
-                hi: 12000.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"pierHeight".as_ptr().cast_mut(),
-                def: 36.0f64,
-                lo: 12.0f64,
-                hi: 12000.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"wallThickness".as_ptr().cast_mut(),
-                def: 8.0f64,
-                lo: 2.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"footingWidth".as_ptr().cast_mut(),
-                def: 16.0f64,
-                lo: 2.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"footingDepth".as_ptr().cast_mut(),
-                def: 8.0f64,
-                lo: 1.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"slabThickness".as_ptr().cast_mut(),
-                def: 4.0f64,
-                lo: 1.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"slabEdgeDepth".as_ptr().cast_mut(),
-                def: 20.0f64,
-                lo: 2.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"chamferWidth".as_ptr().cast_mut(),
-                def: 8.0f64,
-                lo: 0.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"chamferHeight".as_ptr().cast_mut(),
-                def: 8.0f64,
-                lo: 0.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"garageDrop".as_ptr().cast_mut(),
-                def: 4.0f64,
-                lo: 0.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"pierSpacing".as_ptr().cast_mut(),
-                def: 96.0f64,
-                lo: 24.0f64,
-                hi: 12000.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"pierDiameter".as_ptr().cast_mut(),
-                def: 12.0f64,
-                lo: 4.0f64,
-                hi: 1200.0f64,
-            },
-            FoundationsRecord687 {
-                name: c"grade".as_ptr().cast_mut(),
-                def: -19.5f64,
-                lo: -120000i32 as f64,
-                hi: 120000.0f64,
-            },
-        ]
-    };
+    const VALUES: [FoundationsRecord687; 14] = [
+        FoundationsRecord687 {
+            name: c"stemHeight".as_ptr().cast_mut(),
+            def: 30.0f64,
+            lo: 6.0f64,
+            hi: 12000.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"basementHeight".as_ptr().cast_mut(),
+            def: 97.125f64,
+            lo: 24.0f64,
+            hi: 12000.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"pierHeight".as_ptr().cast_mut(),
+            def: 36.0f64,
+            lo: 12.0f64,
+            hi: 12000.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"wallThickness".as_ptr().cast_mut(),
+            def: 8.0f64,
+            lo: 2.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"footingWidth".as_ptr().cast_mut(),
+            def: 16.0f64,
+            lo: 2.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"footingDepth".as_ptr().cast_mut(),
+            def: 8.0f64,
+            lo: 1.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"slabThickness".as_ptr().cast_mut(),
+            def: 4.0f64,
+            lo: 1.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"slabEdgeDepth".as_ptr().cast_mut(),
+            def: 20.0f64,
+            lo: 2.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"chamferWidth".as_ptr().cast_mut(),
+            def: 8.0f64,
+            lo: 0.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"chamferHeight".as_ptr().cast_mut(),
+            def: 8.0f64,
+            lo: 0.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"garageDrop".as_ptr().cast_mut(),
+            def: 4.0f64,
+            lo: 0.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"pierSpacing".as_ptr().cast_mut(),
+            def: 96.0f64,
+            lo: 24.0f64,
+            hi: 12000.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"pierDiameter".as_ptr().cast_mut(),
+            def: 12.0f64,
+            lo: 4.0f64,
+            hi: 1200.0f64,
+        },
+        FoundationsRecord687 {
+            name: c"grade".as_ptr().cast_mut(),
+            def: -19.5f64,
+            lo: -120000i32 as f64,
+            hi: 120000.0f64,
+        },
+    ];
     let mut flags: [*mut i8; 6] = [
         c"auto".as_ptr().cast_mut(),
         c"built".as_ptr().cast_mut(),
@@ -1737,19 +1708,11 @@ unsafe fn foundation_defaults(f: *mut Json) {
                 as i32))
         {
             {
-                let x: f64 = number(
-                    f,
-                    (*(&raw mut values as *mut FoundationsRecord687).offset(i as isize)).name,
-                    (*(&raw mut values as *mut FoundationsRecord687).offset(i as isize)).def,
-                );
+                let x: f64 = number(f, VALUES[i as usize].name, VALUES[i as usize].def);
                 setnum(
                     f,
-                    (*(&raw mut values as *mut FoundationsRecord687).offset(i as isize)).name,
-                    clamp(
-                        x,
-                        (*(&raw mut values as *mut FoundationsRecord687).offset(i as isize)).lo,
-                        (*(&raw mut values as *mut FoundationsRecord687).offset(i as isize)).hi,
-                    ),
+                    VALUES[i as usize].name,
+                    clamp(x, VALUES[i as usize].lo, VALUES[i as usize].hi),
                 );
             }
             i += 1;
@@ -1758,15 +1721,7 @@ unsafe fn foundation_defaults(f: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            setbool(
-                f,
-                *(&raw mut flags as *mut *mut i8).offset(i as isize),
-                option(
-                    f,
-                    *(&raw mut flags as *mut *mut i8).offset(i as isize),
-                    true,
-                ),
-            );
+            setbool(f, flags[i as usize], option(f, flags[i as usize], true));
             i += 1;
         }
     }
@@ -1792,17 +1747,14 @@ pub unsafe extern "C" fn normalize_foundation(p: *mut Json, old: bool) {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let items: *mut Json = get(p, *(&raw mut keys as *mut *mut i8).offset(k as isize));
+                let items: *mut Json = get(p, keys[k as usize]);
                 {
                     let mut i: i32 = 0;
                     while i < count(items) {
                         {
                             let o: *mut Json = at(items, i);
                             if (*id(o)) == 0 {
-                                assign_entity_id(
-                                    o,
-                                    *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                                );
+                                assign_entity_id(o, keys[k as usize]);
                             }
                             if find_id(levels, text(o, c"levelId".as_ptr().cast_mut())).is_null() {
                                 setstr(o, c"levelId".as_ptr().cast_mut(), id(l));
@@ -1974,7 +1926,11 @@ pub unsafe extern "C" fn sync_foundation(p: *mut Json, mut force: bool) -> bool 
             force = true;
         }
         if !force && num(level, c"height".as_ptr().cast_mut()) > 0.0f64 {
-            setnum(f, height_key(f), num(level, c"height".as_ptr().cast_mut()));
+            setnum(
+                f,
+                height_key(PlanRef::from_raw(f)),
+                num(level, c"height".as_ptr().cast_mut()),
+            );
         }
         setnum(level, c"height".as_ptr().cast_mut(), foundation_height(f));
         setnum(
@@ -2199,28 +2155,18 @@ pub unsafe extern "C" fn footing_offset(p: *mut Json, w: *mut Json) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn has_footing(p: *mut Json, w: *mut Json) -> bool {
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    return (is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"foundation".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && (option(w, c"footing".as_ptr().cast_mut(), true) as i32) != 0
-        && number(
-            w,
-            c"footingWidth".as_ptr().cast_mut(),
-            number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64),
-        ) > 0.0f64
-        && number(
-            w,
-            c"footingDepth".as_ptr().cast_mut(),
-            number(f, c"footingDepth".as_ptr().cast_mut(), 8.0f64),
-        ) > 0.0f64;
+    let p = PlanRef::from_raw(p);
+    let w = PlanRef::from_raw(w);
+
+    let f: PlanRef<'_> = p.field(c"foundation");
+    return (w.is(c"kind", c"foundation") as i32) != 0
+        && (w.option(c"footing", true) as i32) != 0
+        && w.number(c"footingWidth", f.number(c"footingWidth", 16.0f64)) > 0.0f64
+        && w.number(c"footingDepth", f.number(c"footingDepth", 8.0f64)) > 0.0f64;
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn outside_span(e: Stretch) -> i32 {
+pub extern "C" fn outside_span(e: Stretch) -> i32 {
     return (if (((e.left < 0) as i32) == ((e.right < 0) as i32)) {
         0
     } else {
@@ -2378,10 +2324,9 @@ pub unsafe extern "C" fn foundation_vents(
 
 #[no_mangle]
 pub unsafe extern "C" fn pier_pad(f: *mut Json) -> f64 {
-    return fmax(
-        24.0f64,
-        round(number(f, c"pierDiameter".as_ptr().cast_mut(), 12.0f64) * 2.0f64),
-    );
+    let f = PlanRef::from_raw(f);
+
+    return fmax(24.0f64, round(f.number(c"pierDiameter", 12.0f64) * 2.0f64));
 }
 
 #[no_mangle]
@@ -2815,7 +2760,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 4.0f64,
             min: 0.1f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Slab"),
@@ -2825,14 +2770,14 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Slab"),
             path: c"hole".as_ptr().cast_mut(),
             label: wide_ptr!("Cut a hole in slabs"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Slab"),
@@ -2850,7 +2795,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             path: c"edge".as_ptr().cast_mut(),
             label: wide_ptr!("Thickened edge"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Footing"),
@@ -2860,7 +2805,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 16.0f64,
             min: 0.1f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Footing"),
@@ -2870,7 +2815,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 12.0f64,
             min: 0.1f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Footing"),
@@ -2880,7 +2825,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -1200i32 as f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Footing"),
@@ -2890,7 +2835,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Footing"),
@@ -2900,7 +2845,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut g: [Setting; 6] = [
@@ -2913,7 +2858,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"round=Round pier|square=Square pad".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Pier"),
@@ -2923,7 +2868,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 12.0f64,
             min: 0.1f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Pier"),
@@ -2933,7 +2878,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -12000i32 as f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Pier"),
@@ -2943,7 +2888,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 24.0f64,
             min: 0.1f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Pier"),
@@ -2953,7 +2898,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Pier"),
@@ -2984,7 +2929,7 @@ pub unsafe extern "C" fn foundation_specification(o: *mut Json) -> bool {
         } else {
             ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)
         }),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         if (slab as i32) != 0
@@ -3037,7 +2982,7 @@ unsafe fn foundation_options(build: bool) {
     if option(prior, c"gradeAuto".as_ptr().cast_mut(), true) {
         setnum(temp, c"grade".as_ptr().cast_mut(), grade_height(p));
     }
-    let mut f: [Setting; 20] = [Setting { page: wide_ptr!("Foundation"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"crawlspace=Crawlspace|basement=Basement|slab=Monolithic slab|piers=Piers and beams".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"auto".as_ptr().cast_mut(), label: wide_ptr!("Rebuild with first floor"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"stemHeight".as_ptr().cast_mut(), label: wide_ptr!("Crawlspace height"), type_: POSITIVE, initial: 30.0f64, min: 6.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"basementHeight".as_ptr().cast_mut(), label: wide_ptr!("Basement height"), type_: POSITIVE, initial: 97.125f64, min: 24.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"wallThickness".as_ptr().cast_mut(), label: wide_ptr!("Wall thickness"), type_: POSITIVE, initial: 8.0f64, min: 2.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"sillPlate".as_ptr().cast_mut(), label: wide_ptr!("Treated sill plate"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"vents".as_ptr().cast_mut(), label: wide_ptr!("Crawlspace vents"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"garageDrop".as_ptr().cast_mut(), label: wide_ptr!("Garage floor drop"), type_: DISTANCE, initial: 4.0f64, min: 0.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"gradeAuto".as_ptr().cast_mut(), label: wide_ptr!("Automatic finished grade"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Foundation"), path: c"grade".as_ptr().cast_mut(), label: wide_ptr!("Finished grade"), type_: DISTANCE, initial:  -19.5f64 , min:   -12000i32  as f64 , max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Footings and slab"), path: c"footingWidth".as_ptr().cast_mut(), label: wide_ptr!("Footing width"), type_: POSITIVE, initial: 16.0f64, min: 2.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Footings and slab"), path: c"footingDepth".as_ptr().cast_mut(), label: wide_ptr!("Footing depth"), type_: POSITIVE, initial: 8.0f64, min: 1.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabThickness".as_ptr().cast_mut(), label: wide_ptr!("Slab thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabEdgeDepth".as_ptr().cast_mut(), label: wide_ptr!("Slab edge depth"), type_: POSITIVE, initial: 20.0f64, min: 2.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabChamfer".as_ptr().cast_mut(), label: wide_ptr!("Chamfer slab edge"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Footings and slab"), path: c"chamferWidth".as_ptr().cast_mut(), label: wide_ptr!("Chamfer width"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Footings and slab"), path: c"chamferHeight".as_ptr().cast_mut(), label: wide_ptr!("Chamfer height"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Piers"), path: c"pierHeight".as_ptr().cast_mut(), label: wide_ptr!("Height to floor"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Piers"), path: c"pierSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum spacing"), type_: POSITIVE, initial: 96.0f64, min: 24.0f64, max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Piers"), path: c"pierDiameter".as_ptr().cast_mut(), label: wide_ptr!("Diameter"), type_: POSITIVE, initial: 12.0f64, min: 4.0f64, max: 1200.0f64, ..zeroed() }];
+    let mut f: [Setting; 20] = [Setting { page: wide_ptr!("Foundation"), path: c"type".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"crawlspace=Crawlspace|basement=Basement|slab=Monolithic slab|piers=Piers and beams".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"auto".as_ptr().cast_mut(), label: wide_ptr!("Rebuild with first floor"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"stemHeight".as_ptr().cast_mut(), label: wide_ptr!("Crawlspace height"), type_: POSITIVE, initial: 30.0f64, min: 6.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"basementHeight".as_ptr().cast_mut(), label: wide_ptr!("Basement height"), type_: POSITIVE, initial: 97.125f64, min: 24.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"wallThickness".as_ptr().cast_mut(), label: wide_ptr!("Wall thickness"), type_: POSITIVE, initial: 8.0f64, min: 2.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"sillPlate".as_ptr().cast_mut(), label: wide_ptr!("Treated sill plate"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"vents".as_ptr().cast_mut(), label: wide_ptr!("Crawlspace vents"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"garageDrop".as_ptr().cast_mut(), label: wide_ptr!("Garage floor drop"), type_: DISTANCE, initial: 4.0f64, min: 0.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"gradeAuto".as_ptr().cast_mut(), label: wide_ptr!("Automatic finished grade"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Foundation"), path: c"grade".as_ptr().cast_mut(), label: wide_ptr!("Finished grade"), type_: DISTANCE, initial:  -19.5f64 , min:   -12000i32  as f64 , max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"footingWidth".as_ptr().cast_mut(), label: wide_ptr!("Footing width"), type_: POSITIVE, initial: 16.0f64, min: 2.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"footingDepth".as_ptr().cast_mut(), label: wide_ptr!("Footing depth"), type_: POSITIVE, initial: 8.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabThickness".as_ptr().cast_mut(), label: wide_ptr!("Slab thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabEdgeDepth".as_ptr().cast_mut(), label: wide_ptr!("Slab edge depth"), type_: POSITIVE, initial: 20.0f64, min: 2.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"slabChamfer".as_ptr().cast_mut(), label: wide_ptr!("Chamfer slab edge"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"chamferWidth".as_ptr().cast_mut(), label: wide_ptr!("Chamfer width"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Footings and slab"), path: c"chamferHeight".as_ptr().cast_mut(), label: wide_ptr!("Chamfer height"), type_: DISTANCE, initial: 8.0f64, min: 0.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Piers"), path: c"pierHeight".as_ptr().cast_mut(), label: wide_ptr!("Height to floor"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Piers"), path: c"pierSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum spacing"), type_: POSITIVE, initial: 96.0f64, min: 24.0f64, max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Piers"), path: c"pierDiameter".as_ptr().cast_mut(), label: wide_ptr!("Diameter"), type_: POSITIVE, initial: 12.0f64, min: 4.0f64, max: 1200.0f64, ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: if (build as i32) != 0 {
             wide_ptr!("Build Foundation")
@@ -3047,7 +2992,7 @@ unsafe fn foundation_options(build: bool) {
         target: temp,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 20]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         if build {

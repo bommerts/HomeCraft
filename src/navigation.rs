@@ -52,7 +52,7 @@ unsafe fn nav_spin(speed: f64) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Walker {
     pub time: u64,
     pub keys: u32,
@@ -71,7 +71,7 @@ pub unsafe extern "C" fn walker_stop() {
         KillTimer(app.main, 10u64);
     }
     let lock: bool = walker.locked;
-    walker = zeroed::<Walker>();
+    walker = Walker::default();
     if !lock {
         return;
     }
@@ -178,8 +178,7 @@ pub unsafe extern "C" fn clear_walk_world() {
 }
 
 unsafe fn motion_world() -> *mut WalkWorld {
-    let revision: u64 =
-        (*(&raw mut app.doc.history as *mut Snapshot).offset(app.doc.current as isize)).revision;
+    let revision: u64 = app.doc.history[app.doc.current as usize].revision;
     if motion.world.is_null() || motion.source != plan() || motion.revision != revision {
         clear_walk_world();
         motion.source = plan();
@@ -417,12 +416,12 @@ pub unsafe extern "C" fn walker_key(key: i32, pressed: bool, now: u64) -> bool {
         walker.shift = pressed;
         return true;
     }
-    static mut directions: [i32; 8] = unsafe { [87, 83, 68, 65, 38, 40, 39, 37] };
+    static DIRECTIONS: [i32; 8] = [87, 83, 68, 65, 38, 40, 39, 37];
     {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[i32; 8]>() / size_of::<i32>()) as i32)) {
             {
-                if (*(&raw mut directions as *mut i32).offset(i as isize)) != key {
+                if DIRECTIONS[i as usize] != key {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -595,7 +594,7 @@ pub unsafe extern "C" fn nav_to(q: V, y: f64) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Focus {
     pub book: *mut MaterialBook,
     pub bounds: Bounds,
@@ -618,15 +617,9 @@ unsafe extern "C" fn focus_face(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u32)
         let mut i: i32 = 0;
         while i < 3 {
             {
-                include(
-                    &raw mut (*f).bounds,
-                    v(
-                        (*(&raw mut q as *mut V3).offset(i as isize)).x,
-                        (*(&raw mut q as *mut V3).offset(i as isize)).z,
-                    ),
-                );
-                (*f).lo = fmin((*f).lo, (*(&raw mut q as *mut V3).offset(i as isize)).y);
-                (*f).hi = fmax((*f).hi, (*(&raw mut q as *mut V3).offset(i as isize)).y);
+                include(&raw mut (*f).bounds, v(q[i as usize].x, q[i as usize].z));
+                (*f).lo = fmin((*f).lo, q[i as usize].y);
+                (*f).hi = fmax((*f).hi, q[i as usize].y);
             }
             i += 1;
         }
@@ -638,22 +631,22 @@ pub unsafe extern "C" fn nav_focus() -> bool {
     if app.sel.is_null() {
         return false;
     }
-    let mut book: MaterialBook = zeroed::<MaterialBook>();
+    let mut book: MaterialBook = MaterialBook::default();
     let mut f: Focus = Focus {
         book: &raw mut book,
         lo: 10000000000.0f64,
         hi: -10000000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     let mut scene: Scene = Scene {
         lib: app.lib,
         plan: plan(),
-        triangle: focus_face as *mut c_void,
+        triangle: Triangle::new(focus_face),
         user: &raw mut f as *mut c_void,
         ceilings: true,
-        glass: focus_face as *mut c_void,
+        glass: Triangle::new(focus_face),
         book: &raw mut book,
-        ..zeroed()
+        ..Default::default()
     };
     build_view(&raw mut scene, app.lens);
     free_material_book(&raw mut book);
@@ -843,12 +836,12 @@ unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
         let mut s: Scene = Scene {
             lib: app.lib,
             plan: p,
-            triangle: ghost_face as *mut c_void,
-            glass: ghost_face as *mut c_void,
+            triangle: Triangle::new(ghost_face),
+            glass: Triangle::new(ghost_face),
             level: l,
             faces: &raw mut f,
             room: -1i32,
-            ..zeroed()
+            ..Default::default()
         };
         if !get(app.item, c"plant".as_ptr().cast_mut()).is_null() {
             s.ground = terrain_field(p);
@@ -1286,7 +1279,7 @@ pub unsafe extern "C" fn capture_dib(w: i32, h: i32) -> *mut c_void {
     if (plan_view as i32) != 0 && dc.is_null() {
         return null_mut::<c_void>();
     }
-    let mut bi: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+    let mut bi: tagBITMAPINFO = tagBITMAPINFO::default();
     bi.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
     bi.bmiHeader.biWidth = w;
     bi.bmiHeader.biHeight = h;

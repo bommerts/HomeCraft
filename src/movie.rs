@@ -387,7 +387,7 @@ pub unsafe extern "C" fn movie_end(m: *mut Movie, save: bool) -> bool {
         CoUninitialize();
     }
     if (*m).created {
-        let mut data: _WIN32_FILE_ATTRIBUTE_DATA = zeroed::<_WIN32_FILE_ATTRIBUTE_DATA>();
+        let mut data: _WIN32_FILE_ATTRIBUTE_DATA = _WIN32_FILE_ATTRIBUTE_DATA::default();
         ok = ((ok as i32) != 0
             && GetFileAttributesExW(
                 &raw mut (*m).temp as *mut u16,
@@ -411,7 +411,7 @@ pub unsafe extern "C" fn movie_end(m: *mut Movie, save: bool) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct LiveVideo {
     pub movie: *mut Movie,
     pub frame: *mut u32,
@@ -466,7 +466,7 @@ unsafe fn record_quality(
         width: width,
         height: height,
         fps: fps,
-        ..zeroed()
+        ..Default::default()
     };
     recording.frame = (calloc((width as usize) * (height as usize), size_of::<u32>()) as *mut u32);
     if (recording.frame.is_null()
@@ -508,7 +508,7 @@ pub unsafe extern "C" fn recording_end(save: bool) -> bool {
     let failed: bool = (*r).failed;
     free((*r).frame as *mut c_void);
     free((*r).readback as *mut c_void);
-    (*r) = zeroed::<LiveVideo>();
+    (*r) = LiveVideo::default();
     return movie_end(m, (save as i32) != 0 && !failed);
 }
 
@@ -631,9 +631,8 @@ pub unsafe extern "C" fn recording_frame(
         }
     }
     while {
-        let place = &raw mut pending;
-        let old = *place;
-        *place -= 1;
+        let old = pending;
+        pending -= 1;
         old
     } > 0
         && !(*r).full
@@ -842,7 +841,7 @@ pub unsafe extern "C" fn video_path(path: *mut u16, opt: *mut Json, title: *mut 
     );
 }
 
-unsafe fn valid_custom(n: f64) -> bool {
+fn valid_custom(n: f64) -> bool {
     return (n >= 64.0f64 && n <= 4096.0f64 && n == floor(n) && ((n as i32) & 1) == 0);
 }
 
@@ -907,8 +906,8 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
     let vp9: bool = webm_available();
     video_defaults(opt, vp9);
     let mut fields: [Setting; 12] = {
-        let mut values = [zeroed::<Setting>(); 12];
-        values[0] = Setting { page: wide_ptr!("Video"), path: c"size".as_ptr().cast_mut(), label: wide_ptr!("Frame size"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"view=Same as 3D view|720p=HD 1280 x 720|1080p=Full HD 1920 x 1080|2160p=4K UHD 3840 x 2160|custom=Custom size".as_ptr().cast_mut(), ..zeroed() };
+        let mut values = [Setting::default(); 12];
+        values[0] = Setting { page: wide_ptr!("Video"), path: c"size".as_ptr().cast_mut(), label: wide_ptr!("Frame size"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"view=Same as 3D view|720p=HD 1280 x 720|1080p=Full HD 1920 x 1080|2160p=4K UHD 3840 x 2160|custom=Custom size".as_ptr().cast_mut(), ..Default::default() };
         values[1] = Setting {
             page: wide_ptr!("Video"),
             path: c"fps".as_ptr().cast_mut(),
@@ -917,7 +916,7 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
             initial: 30.0f64,
             min: 1.0f64,
             max: 60.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[2] = Setting {
             page: wide_ptr!("Video"),
@@ -930,7 +929,7 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
             options: c"low=Low (small file)|medium=Medium|high=High|max=Maximum"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
         values[3] = Setting {
             page: wide_ptr!("Video"),
@@ -949,7 +948,7 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
             } else {
                 c"MP4 (H.264)".as_ptr().cast_mut()
             },
-            ..zeroed()
+            ..Default::default()
         };
         values[4] = Setting {
             page: wide_ptr!("Video"),
@@ -960,18 +959,17 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"5 minutes or 512 MB".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
     let mut n: i32 = 5;
     if cmd == ORBIT_FILE {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Video"),
             path: c"duration".as_ptr().cast_mut(),
             label: wide_ptr!("Duration (seconds)"),
@@ -979,16 +977,15 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
             initial: 10.0f64,
             min: 0.1f64,
             max: 300.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if cmd != WALK_RECORD {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Video"),
             path: c"exposure".as_ptr().cast_mut(),
             label: wide_ptr!("Exposure"),
@@ -996,15 +993,14 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
             initial: 0.0f64,
             min: -10i32 as f64,
             max: 10.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Custom size"),
         path: c"_help".as_ptr().cast_mut(),
         label: wide_ptr!("Frame size"),
@@ -1013,14 +1009,13 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
         min: 0.0f64,
         max: 0.0f64,
         options: c"Choose Custom size on the Video page".as_ptr().cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Custom size"),
         path: c"width".as_ptr().cast_mut(),
         label: wide_ptr!("Width in pixels (even)"),
@@ -1028,14 +1023,13 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
         initial: 1920.0f64,
         min: 64.0f64,
         max: 4096.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Custom size"),
         path: c"height".as_ptr().cast_mut(),
         label: wide_ptr!("Height in pixels (even)"),
@@ -1043,7 +1037,7 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
         initial: 1080.0f64,
         min: 64.0f64,
         max: 4096.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ui: Inspector = Inspector {
         title: if cmd == ORBIT_FILE {
@@ -1054,7 +1048,7 @@ pub unsafe extern "C" fn video_options(opt: *mut Json, cmd: i32) -> bool {
         target: opt,
         fields: &raw mut fields as *mut Setting,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
     let mut width: f64 = 0.0;
     let mut height: f64 = 0.0;

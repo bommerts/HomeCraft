@@ -14,7 +14,7 @@ struct Corner {
     pub exterior: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Corners {
     pub a: *mut Corner,
     pub n: i32,
@@ -45,7 +45,7 @@ unsafe fn intersect(a: V, u: V, b: V, v0: V, point0: *mut V) -> bool {
 neighbour gives one distinct corner, including joints within a whole wall. */
 
 unsafe fn corners_in_range(f: *mut Faces, nearby: *mut V, radius: f64) -> Corners {
-    let mut list: Corners = zeroed::<Corners>();
+    let mut list: Corners = Corners::default();
     {
         let mut i: i32 = 0;
         'cycle1: while i < (*f).edges {
@@ -69,7 +69,7 @@ unsafe fn corners_in_range(f: *mut Faces, nearby: *mut V, radius: f64) -> Corner
                                 }
                             }
                             let u: V = unit(sub(if end != 0 { e.a } else { e.b }, p));
-                            let mut v0: V = zeroed::<V>();
+                            let mut v0: V = V::default();
                             let mut w: *mut Json = null_mut::<Json>();
                             let mut angle: f64 = 2.0f64 * 3.141592653589793f64;
                             {
@@ -83,7 +83,7 @@ unsafe fn corners_in_range(f: *mut Faces, nearby: *mut V, radius: f64) -> Corner
                                             }
                                         }
                                         let t: Stretch = *(*f).edge.offset(j as isize);
-                                        let mut d: V = zeroed::<V>();
+                                        let mut d: V = V::default();
                                         if dist(t.a, p) < 0.05f64 {
                                             d = unit(sub(t.b, p));
                                         } else if dist(t.b, p) < 0.05f64 {
@@ -126,7 +126,7 @@ unsafe fn corners_in_range(f: *mut Faces, nearby: *mut V, radius: f64) -> Corner
                             }
                             let n1: V = perp(u);
                             let n2: V = mul(perp(v0), -1i32 as f64);
-                            let mut pos: V = zeroed::<V>();
+                            let mut pos: V = V::default();
                             let t1: f64 = num(e.wall, c"thickness".as_ptr().cast_mut());
                             let t2: f64 = num(w, c"thickness".as_ptr().cast_mut());
                             if !intersect(
@@ -152,9 +152,8 @@ unsafe fn corners_in_range(f: *mut Faces, nearby: *mut V, radius: f64) -> Corner
                                 ) as *mut Corner);
                             }
                             (*list.a.offset({
-                                let place = &raw mut list.n;
-                                let old = *place;
-                                *place += 1;
+                                let old = list.n;
+                                list.n += 1;
                                 old
                             } as isize)) = Corner {
                                 joint: p,
@@ -213,15 +212,13 @@ unsafe fn side(w: *mut Json, normal: V) -> *mut i8 {
     };
 }
 
-unsafe fn is_end(w: *mut Json, q: V) -> bool {
-    return fmin(
-        dist(q, pt(w, c"a".as_ptr().cast_mut())),
-        dist(q, pt(w, c"b".as_ptr().cast_mut())),
-    ) <= 1.0f64;
+fn is_end(w: PlanRef<'_>, q: V) -> bool {
+    return fmin(dist(q, w.point(c"a")), dist(q, w.point(c"b"))) <= 1.0f64;
 }
 
 unsafe fn attach(o: *mut Json, c: Corner) {
-    let first: bool = (is_end(c.w1, c.joint) as i32) != 0 || !is_end(c.w2, c.joint);
+    let first: bool = (is_end(PlanRef::from_raw(c.w1), c.joint) as i32) != 0
+        || !is_end(PlanRef::from_raw(c.w2), c.joint);
     let w: *mut Json = if (first as i32) != 0 { c.w1 } else { c.w2 };
     setpt(
         o,
@@ -346,7 +343,7 @@ unsafe fn section_points(c: Corner, a: f64, b: f64, t: f64, q: *mut V) -> bool {
     if a <= 0.0f64 || b <= 0.0f64 || t <= 0.0f64 {
         return false;
     }
-    let mut miter: V = zeroed::<V>();
+    let mut miter: V = V::default();
     if !intersect(
         add(c.p, mul(c.na, t)),
         c.a,
@@ -432,8 +429,8 @@ pub unsafe extern "C" fn normalize_trim(p: *mut Json, migration: bool) {
         while i < count(levels) {
             {
                 let l: *mut Json = at(levels, i);
-                let mut f: Faces = zeroed::<Faces>();
-                let mut list: Corners = zeroed::<Corners>();
+                let mut f: Faces = Faces::default();
+                let mut list: Corners = Corners::default();
                 let mut ready: bool = false;
                 {
                     let mut j: i32 = count(trim) - 1;
@@ -651,7 +648,7 @@ unsafe fn board_model(
     hi: f64,
     rgb: u32,
 ) {
-    let mut q: [V; 6] = [zeroed::<V>(); 6];
+    let mut q: [V; 6] = [V::default(); 6];
     if !section_points(c, a, b, t, &raw mut q as *mut V) {
         return;
     }
@@ -659,7 +656,7 @@ unsafe fn board_model(
     {
         let mut k: i32 = 0;
         while k < 6 {
-            push(pts, point(*(&raw mut q as *mut V).offset(k as isize)));
+            push(pts, point(q[k as usize]));
             k += 1;
         }
     }
@@ -934,7 +931,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             initial: if (quoin as i32) != 0 { 12.0f64 } else { 3.5f64 },
             min: 0.5f64,
             max: 96.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size and position"),
@@ -944,7 +941,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             initial: if (quoin as i32) != 0 { 1.0f64 } else { 0.75f64 },
             min: 0.01f64,
             max: 24.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size and position"),
@@ -952,7 +949,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Follow wall height"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size and position"),
@@ -962,7 +959,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             initial: hi,
             min: -1200i32 as f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size and position"),
@@ -970,7 +967,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             label: wide_ptr!("Follow floor"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size and position"),
@@ -980,7 +977,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             initial: lo,
             min: -1200i32 as f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Size and position"),
@@ -998,7 +995,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             path: c"reset".as_ptr().cast_mut(),
             label: wide_ptr!("Use plan defaults"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Quoins"),
@@ -1008,7 +1005,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             initial: 8.0f64,
             min: 0.5f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Quoins"),
@@ -1018,7 +1015,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             initial: 1.0f64,
             min: 0.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Quoins"),
@@ -1031,14 +1028,14 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             options: c"uniform=Uniform|staggered=Staggered|mirrored=Mirrored"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Quoins"),
             path: c"swap".as_ptr().cast_mut(),
             label: wide_ptr!("Swap sides"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1055,7 +1052,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
             8
         }),
         defaults: def,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let reset: bool = flag(draft, c"reset".as_ptr().cast_mut());
@@ -1083,7 +1080,7 @@ pub unsafe extern "C" fn corner_specification(o: *mut Json) -> bool {
                 {
                     let mut i: i32 = 0;
                     while (i < ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32)) {
-                        unset(o, (*(&raw mut f as *mut Setting).offset(i as isize)).path);
+                        unset(o, f[i as usize].path);
                         i += 1;
                     }
                 }

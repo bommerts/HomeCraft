@@ -1,14 +1,197 @@
+//! Plan geometry: polygons, wall joints and finishes, room detection.
+//!
+//! Exported functions keep the C ABI and read plan nodes through raw pointers.
+//! They copy or borrow what they need, then pass it to safe functions that use
+//! slices and owned buffers. Only blocks a caller releases with `free` come
+//! from the CRT allocator.
+
 use crate::*;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::f64::consts::TAU;
+use std::ffi::CStr;
+use std::mem::MaybeUninit;
+
+const fn key(name: &CStr) -> *mut i8 {
+    name.as_ptr().cast_mut()
+}
+
+fn end_key(second: bool) -> *mut i8 {
+    if second {
+        key(c"b")
+    } else {
+        key(c"a")
+    }
+}
+
+/// Borrow `n` initialized values. Null and empty C arrays become empty slices.
+/// The caller must not write to the array while the slice is in use.
+unsafe fn view<'a, T>(p: *const T, n: i32) -> &'a [T] {
+    if p.is_null() || n <= 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(p, n as usize)
+    }
+}
+
+/// Borrow a writable C array that may still hold uninitialized memory.
+unsafe fn output<'a, T>(p: *mut T, n: i32) -> &'a mut [MaybeUninit<T>] {
+    if p.is_null() || n <= 0 {
+        &mut []
+    } else {
+        std::slice::from_raw_parts_mut(p.cast(), n as usize)
+    }
+}
+
+/// A caller could pass overlapping buffers. Snapshot the points in that case,
+/// because a shared and a mutable slice must never cover the same memory.
+unsafe fn input<'a>(p: *const V, n: i32, out: *const V, capacity: i32) -> Cow<'a, [V]> {
+    let points = view(p, n);
+    let range = points.as_ptr_range();
+    let start = out as usize;
+    let end = start + capacity.max(0) as usize * size_of::<V>();
+    if (range.start as usize) < end && start < range.end as usize {
+        Cow::Owned(points.to_vec())
+    } else {
+        Cow::Borrowed(points)
+    }
+}
+
+/// Copy results to a CRT block. The caller releases it with `free`.
+unsafe fn export<T: Copy>(values: &[T]) -> *mut T {
+    let p = resize(null_mut(), size_of_val(values)).cast::<T>();
+    std::ptr::copy_nonoverlapping(values.as_ptr(), p, values.len());
+    p
+}
+
+/// Borrow the children of a node. The list must not grow or shrink meanwhile.
+unsafe fn items<'a>(j: *mut Json) -> &'a [*mut Json] {
+    if j.is_null() {
+        &[]
+    } else {
+        view((*j).child, (*j).n)
+    }
+}
+
+unsafe fn ring_points<'a>(ring: *mut Json) -> impl Iterator<Item = V> + 'a {
+    items(ring).iter().map(|&p| unsafe { xy(p) })
+}
+
+/// Numeric order with equal zeros. NaN has a fixed place, since the standard
+/// sorts may panic when a comparison is inconsistent.
+fn order(a: f64, b: f64) -> Ordering {
+    (a + 0.0).total_cmp(&(b + 0.0))
+}
+
+/// The order of equal elements decides which branch wins at a through junction,
+/// and is visible in saved wall regions. Follow the Windows CRT `qsort` exactly
+/// so existing plans keep their joints. Indices stay in bounds even when a
+/// comparison is inconsistent.
+fn crt_sort<T>(items: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
+    if items.len() < 2 {
+        return;
+    }
+    let above = |items: &[T], a: usize, b: usize| compare(&items[a], &items[b]).is_gt();
+    let same = |items: &[T], a: usize, b: usize| compare(&items[a], &items[b]).is_eq();
+    let mut ranges = vec![items];
+    while let Some(items) = ranges.pop() {
+        if items.len() <= 8 {
+            for hi in (1..items.len()).rev() {
+                let mut max = 0;
+                for i in 1..=hi {
+                    if above(items, i, max) {
+                        max = i;
+                    }
+                }
+                items.swap(max, hi);
+            }
+            continue;
+        }
+        let hi = items.len() - 1;
+        let mut mid = items.len() / 2;
+        for (a, b) in [(0, mid), (0, hi), (mid, hi)] {
+            if above(items, a, b) {
+                items.swap(a, b);
+            }
+        }
+        let mut left = 0;
+        let mut right = hi;
+        loop {
+            if mid > left {
+                left += 1;
+                while left < mid && !above(items, left, mid) {
+                    left += 1;
+                }
+            }
+            if mid <= left {
+                left += 1;
+                while left <= hi && !above(items, left, mid) {
+                    left += 1;
+                }
+            }
+            right -= 1;
+            while right > mid && above(items, right, mid) {
+                right -= 1;
+            }
+            if right < left {
+                break;
+            }
+            items.swap(left, right);
+            if mid == right {
+                mid = left;
+            }
+        }
+        // Elements equal to the pivot are already in place.
+        right += 1;
+        if mid < right {
+            right -= 1;
+            while right > mid && same(items, right, mid) {
+                right -= 1;
+            }
+        }
+        if mid >= right {
+            right -= 1;
+            while right > 0 && same(items, right, mid) {
+                right -= 1;
+            }
+        }
+        let (low, high) = items.split_at_mut(left);
+        ranges.push(&mut low[..=right]);
+        ranges.push(high);
+    }
+}
+
+/// Each side of a closed ring, starting with the first two points.
+fn sides(mut points: impl Iterator<Item = V>) -> impl Iterator<Item = (V, V)> {
+    let first = points.next();
+    let mut start = first;
+    points
+        .chain(first)
+        .filter_map(move |end| start.replace(end).map(|start| (start, end)))
+}
+
+fn doubled_area(points: impl Iterator<Item = V>) -> f64 {
+    sides(points).fold(0.0, |area, (a, b)| area + cross(a, b))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn point(p: V) -> *mut Json {
-    let j: *mut Json = node(OBJECT);
+    let j = node(OBJECT);
     setxy(j, p);
-    return j;
+    j
+}
+
+unsafe fn ring_node(points: impl Iterator<Item = V>) -> *mut Json {
+    let ring = node(ARRAY);
+    for p in points {
+        push(ring, point(p));
+    }
+    ring
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn setpt(j: *mut Json, key: *mut i8, p: V) {
-    let c: *mut Json = get(j, key);
+    let c = get(j, key);
     if c.is_null() || (*c).kind != OBJECT {
         put(j, key, point(p));
     } else {
@@ -17,62 +200,90 @@ pub unsafe extern "C" fn setpt(j: *mut Json, key: *mut i8, p: V) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn closest(p: V, a: V, b: V) -> V {
-    let d: V = sub(b, a);
-    let n: f64 = dot(d, d);
-    return if n < 1e-12f64 {
+pub extern "C" fn closest(p: V, a: V, b: V) -> V {
+    let d = sub(b, a);
+    let n = dot(d, d);
+    if n < 1e-12 {
         a
     } else {
-        add(a, mul(d, clamp(dot(sub(p, a), d) / n, 0.0f64, 1.0f64)))
+        add(a, mul(d, clamp(dot(sub(p, a), d) / n, 0.0, 1.0)))
+    }
+}
+
+pub(crate) fn contains(ring: &[V], p: V) -> bool {
+    let Some(mut b) = ring.last().copied() else {
+        return false;
     };
+    let mut hit = false;
+    for &a in ring {
+        if (a.y > p.y) != (b.y > p.y) && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x {
+            hit = !hit;
+        }
+        b = a;
+    }
+    hit
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn inside(p: V, poly: *mut V, n: i32) -> bool {
-    let mut in_: bool = false;
-    {
-        let mut i: i32 = 0;
-        let mut j: i32 = n - 1;
-        while i < n {
-            {
-                let a: V = *poly.offset(i as isize);
-                let b: V = *poly.offset(j as isize);
-                if (((a.y > p.y) as i32) != ((b.y > p.y) as i32)
-                    && p.x < ((b.x - a.x) * (p.y - a.y)) / (b.y - a.y) + a.x)
-                {
-                    in_ = !in_;
-                }
-            }
-            j = {
-                let place = &raw mut i;
-                let old = *place;
-                *place += 1;
-                old
-            };
-        }
+    contains(view(poly, n), p)
+}
+
+const EMPTY: Bounds = Bounds {
+    lo: V { x: 0.0, y: 0.0 },
+    hi: V { x: 0.0, y: 0.0 },
+    valid: false,
+};
+
+pub(crate) fn grow(b: &mut Bounds, p: V) {
+    // NaN fails this comparison as well.
+    if !(fabs(p.x) <= 1e8 && fabs(p.y) <= 1e8) {
+        return;
     }
-    return in_;
+    if !b.valid {
+        *b = Bounds {
+            lo: p,
+            hi: p,
+            valid: true,
+        };
+    }
+    b.lo = v(fmin(b.lo.x, p.x), fmin(b.lo.y, p.y));
+    b.hi = v(fmax(b.hi.x, p.x), fmax(b.hi.y, p.y));
+}
+
+fn bounds_of(points: &[V]) -> Bounds {
+    let mut b = EMPTY;
+    for &p in points {
+        grow(&mut b, p);
+    }
+    b
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn include(b: *mut Bounds, p: V) {
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, p.x as f64) <= 0)
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, p.y as f64) <= 0)
-        || fabs(p.x) > 100000000.0f64
-        || fabs(p.y) > 100000000.0f64)
-    {
-        return;
+    grow(&mut *b, p);
+}
+
+/// Keep the part of a polygon at or beyond `threshold` along `normal`. Returns
+/// None when the result does not fit.
+fn clip(points: &[V], normal: V, threshold: f64, out: &mut [MaybeUninit<V>]) -> Option<usize> {
+    let mut n = 0;
+    let mut keep = |p: V| {
+        out.get_mut(n)?.write(p);
+        n += 1;
+        Some(())
+    };
+    for (a, b) in sides(points.iter().copied()) {
+        let da = dot(a, normal) - threshold;
+        let db = dot(b, normal) - threshold;
+        if da >= -1e-7 {
+            keep(a)?;
+        }
+        if (da > 1e-7 && db < -1e-7) || (db > 1e-7 && da < -1e-7) {
+            keep(add(a, mul(sub(b, a), da / (da - db))))?;
+        }
     }
-    if !(*b).valid {
-        (*b).lo = {
-            let value = p;
-            (*b).hi = value;
-            value
-        };
-        (*b).valid = true;
-    }
-    (*b).lo = v(fmin((*b).lo.x, p.x), fmin((*b).lo.y, p.y));
-    (*b).hi = v(fmax((*b).hi.x, p.x), fmax((*b).hi.y, p.y));
+    Some(n)
 }
 
 #[no_mangle]
@@ -84,42 +295,29 @@ pub unsafe extern "C" fn clip_polygon(
     out: *mut V,
     capacity: i32,
 ) -> i32 {
-    let mut m: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: V = *points.offset(i as isize);
-                let b: V = *points.offset(((i + 1) % n) as isize);
-                let da: f64 = dot(a, normal) - threshold;
-                let db: f64 = dot(b, normal) - threshold;
-                if da >= (-1e-07f64) {
-                    if m >= capacity {
-                        return 0;
-                    }
-                    (*out.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = a;
-                }
-                if (da > 1e-07f64 && db < (-1e-07f64)) || (db > 1e-07f64 && da < (-1e-07f64)) {
-                    if m >= capacity {
-                        return 0;
-                    }
-                    (*out.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = add(a, mul(sub(b, a), da / (da - db)));
-                }
-            }
-            i += 1;
-        }
+    let points = input(points, n, out, capacity);
+    clip(&points, normal, threshold, output(out, capacity)).map_or(0, |n| n as i32)
+}
+
+/// Center and signed sweep of the circular arc through three points.
+fn arc_through(start: V, mid: V, end: V) -> Option<(V, f64)> {
+    let a = sub(mid, start);
+    let b = sub(end, start);
+    let det = cross(a, b) * 2.0;
+    if fabs(det) <= 1e-8 {
+        return None;
     }
-    return m;
+    let center = add(
+        start,
+        mul(perp(sub(mul(a, dot(b, b)), mul(b, dot(a, a)))), 1.0 / det),
+    );
+    let u = sub(start, center);
+    let t = sub(end, center);
+    let mut sweep = cross(u, t).atan2(dot(u, t));
+    if sweep * det < 0.0 {
+        sweep += if det > 0.0 { TAU } else { -TAU };
+    }
+    Some((center, sweep))
 }
 
 #[no_mangle]
@@ -130,803 +328,495 @@ pub unsafe extern "C" fn arc_geometry(
     center: *mut V,
     sweep: *mut f64,
 ) -> bool {
-    let a: V = sub(mid, start);
-    let b: V = sub(end, start);
-    let det: f64 = cross(a, b) * 2.0f64;
-    if fabs(det) <= 1e-08f64 {
+    let Some((c, angle)) = arc_through(start, mid, end) else {
         return false;
+    };
+    *center = c;
+    *sweep = angle;
+    true
+}
+
+const BOUNDED: [&CStr; 25] = [
+    c"walls",
+    c"objects",
+    c"annotations",
+    c"dimensions",
+    c"cadShapes",
+    c"roofPlanes",
+    c"stairs",
+    c"decks",
+    c"paved",
+    c"beams",
+    c"mepRuns",
+    c"fences",
+    c"terrainWalls",
+    c"propertyLines",
+    c"cadBlocks",
+    c"cadImports",
+    c"framingLines",
+    c"framingMembers",
+    c"countertops",
+    c"backsplashes",
+    c"moldingPolylines",
+    c"gableLines",
+    c"ceilingPlanes",
+    c"slabs",
+    c"piers",
+];
+
+fn grow_box(b: &mut Bounds, other: Bounds) {
+    if other.valid {
+        grow(b, other.lo);
+        grow(b, other.hi);
     }
-    (*center) = add(
-        start,
-        mul(
-            perp(sub(mul(a, dot(b, b)), mul(b, dot(a, a)))),
-            1.0f64 / det,
-        ),
-    );
-    let u: V = sub(start, *center);
-    let t: V = sub(end, *center);
-    (*sweep) = atan2(cross(u, t), dot(u, t));
-    if (*sweep) * det < 0.0f64 {
-        *sweep += if det > 0.0f64 {
-            (2.0f64 * 3.141592653589793f64)
+}
+
+unsafe fn grow_item(b: &mut Bounds, plan: *mut Json, level: *mut i8, group: &CStr, x: *mut Json) {
+    let group = group.to_bytes();
+    if group == b"framingMembers" {
+        let mut floor = text(x, key(c"planLevelId"));
+        if *floor == 0 {
+            floor = text(x, key(c"levelId"));
+        }
+        let mut start = v(0.0, 0.0);
+        let mut end = v(0.0, 0.0);
+        if (level.is_null() || strcmp(level, floor) == 0)
+            && frame_endpoints(x, &raw mut start, &raw mut end)
+        {
+            grow(b, start);
+            grow(b, end);
+        }
+        return;
+    }
+    if !level.is_null()
+        && !get(x, key(c"levelId")).is_null()
+        && !is(x, key(c"levelId"), level)
+        && !is(x, key(c"kind"), key(c"north"))
+    {
+        return;
+    }
+    match group {
+        b"dimensions" => return grow_box(b, dim_bounds(plan, x)),
+        b"cadImports" => return grow_box(b, imported_bounds(plan, x)),
+        b"cadBlocks" => return grow_box(b, cad_block_bounds(plan, x)),
+        b"cadShapes" => return include_cad(b, x),
+        b"ceilingPlanes" | b"piers" => {
+            let mut q = [v(0.0, 0.0); 32];
+            let n = if group == b"piers" {
+                pier_outline(x, q.as_mut_ptr()).max(0) as usize
+            } else {
+                ceiling_corners(x, q.as_mut_ptr());
+                4
+            };
+            for &p in &q[..n] {
+                grow(b, p);
+            }
+            return;
+        }
+        _ => {}
+    }
+    if !get(x, key(c"a")).is_null() {
+        let ends = [pt(x, key(c"a")), pt(x, key(c"b"))];
+        for p in ends {
+            grow(b, p);
+        }
+        if !get(x, key(c"offset")).is_null() {
+            let d = mul(perp(unit(vec(x))), num(x, key(c"offset")));
+            for p in ends {
+                grow(b, add(p, d));
+            }
+        }
+    }
+    if !get(x, key(c"at")).is_null() {
+        grow(b, pt(x, key(c"at")));
+    }
+    if !get(x, key(c"x")).is_null() {
+        if group == b"stairs" {
+            let layout = stair_layout(plan, x, null_mut(), null_mut());
+            grow(b, layout.box_.lo);
+            grow(b, layout.box_.hi);
+            return;
+        }
+        let mut corners = [v(0.0, 0.0); 4];
+        footprint(
+            xy(x),
+            num(x, key(c"rotation")),
+            num(x, key(c"width")),
+            num(x, key(c"depth")),
+            corners.as_mut_ptr(),
+        );
+        for p in corners {
+            grow(b, p);
+        }
+    }
+    let mut pts = get(x, key(c"pts"));
+    if pts.is_null() {
+        pts = get(x, key(c"outline"));
+    }
+    if count(pts) > 0 {
+        let r = if is(x, key(c"shape"), key(c"line")) {
+            num(x, key(c"width")) / 2.0
         } else {
-            ((-2i32 as f64) * 3.141592653589793f64)
+            fmax(
+                num(x, key(c"r")),
+                fmax(num(x, key(c"rx")), num(x, key(c"ry"))),
+            )
         };
+        for q in ring_points(pts) {
+            grow(b, sub(q, v(r, r)));
+            grow(b, add(q, v(r, r)));
+        }
     }
-    return true;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn bounds(plan: *mut Json, level: *mut i8) -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
-    let terrain: *mut Json = get(plan, c"terrain".as_ptr().cast_mut());
+    let mut b = EMPTY;
+    let terrain = get(plan, key(c"terrain"));
     if !terrain.is_null()
-        && !flag(terrain, c"cleared".as_ptr().cast_mut())
+        && !flag(terrain, key(c"cleared"))
         && (level.is_null() || strcmp(level, id(site_floor(plan))) == 0)
     {
         b = site_bounds(plan);
     }
-    let mut names: [*mut i8; 25] = [
-        c"walls".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"cadShapes".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"paved".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-        c"terrainWalls".as_ptr().cast_mut(),
-        c"propertyLines".as_ptr().cast_mut(),
-        c"cadBlocks".as_ptr().cast_mut(),
-        c"cadImports".as_ptr().cast_mut(),
-        c"framingLines".as_ptr().cast_mut(),
-        c"framingMembers".as_ptr().cast_mut(),
-        c"countertops".as_ptr().cast_mut(),
-        c"backsplashes".as_ptr().cast_mut(),
-        c"moldingPolylines".as_ptr().cast_mut(),
-        c"gableLines".as_ptr().cast_mut(),
-        c"ceilingPlanes".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-        c"piers".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 25]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let a: *mut Json = get(plan, *(&raw mut names as *mut *mut i8).offset(i as isize));
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < count(a) {
-                        {
-                            let x: *mut Json = at(a, k);
-                            if strcmp(
-                                *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                c"framingMembers".as_ptr().cast_mut(),
-                            ) == 0
-                            {
-                                let floor_id: *mut i8 =
-                                    if (*text(x, c"planLevelId".as_ptr().cast_mut()) as i32) != 0 {
-                                        text(x, c"planLevelId".as_ptr().cast_mut())
-                                    } else {
-                                        text(x, c"levelId".as_ptr().cast_mut())
-                                    };
-                                let mut start: V = zeroed::<V>();
-                                let mut end: V = zeroed::<V>();
-                                if (level.is_null() || strcmp(level, floor_id) == 0)
-                                    && (frame_endpoints(x, &raw mut start, &raw mut end) as i32)
-                                        != 0
-                                {
-                                    include(&raw mut b, start);
-                                    include(&raw mut b, end);
-                                }
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !level.is_null()
-                                && !get(x, c"levelId".as_ptr().cast_mut()).is_null()
-                                && !is(x, c"levelId".as_ptr().cast_mut(), level)
-                                && !is(x, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut())
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if strcmp(
-                                *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                c"cadBlocks".as_ptr().cast_mut(),
-                            ) == 0
-                                || strcmp(
-                                    *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                    c"dimensions".as_ptr().cast_mut(),
-                                ) == 0
-                                || strcmp(
-                                    *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                    c"cadImports".as_ptr().cast_mut(),
-                                ) == 0
-                            {
-                                let bb: Bounds = if strcmp(
-                                    *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                    c"dimensions".as_ptr().cast_mut(),
-                                ) == 0
-                                {
-                                    dim_bounds(plan, x)
-                                } else {
-                                    (if strcmp(
-                                        *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                        c"cadImports".as_ptr().cast_mut(),
-                                    ) == 0
-                                    {
-                                        imported_bounds(plan, x)
-                                    } else {
-                                        cad_block_bounds(plan, x)
-                                    })
-                                };
-                                if bb.valid {
-                                    include(&raw mut b, bb.lo);
-                                    include(&raw mut b, bb.hi);
-                                }
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if strcmp(
-                                *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                c"cadShapes".as_ptr().cast_mut(),
-                            ) == 0
-                            {
-                                include_cad(&raw mut b, x);
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if strcmp(
-                                *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                c"ceilingPlanes".as_ptr().cast_mut(),
-                            ) == 0
-                                || strcmp(
-                                    *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                    c"piers".as_ptr().cast_mut(),
-                                ) == 0
-                            {
-                                let mut q: [V; 32] = [zeroed::<V>(); 32];
-                                let mut n: i32 = 4;
-                                if strcmp(
-                                    *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                    c"piers".as_ptr().cast_mut(),
-                                ) == 0
-                                {
-                                    n = pier_outline(x, &raw mut q as *mut V);
-                                } else {
-                                    ceiling_corners(x, &raw mut q as *mut V);
-                                }
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < n {
-                                        include(
-                                            &raw mut b,
-                                            *(&raw mut q as *mut V).offset(j as isize),
-                                        );
-                                        j += 1;
-                                    }
-                                }
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if !get(x, c"a".as_ptr().cast_mut()).is_null() {
-                                include(&raw mut b, pt(x, c"a".as_ptr().cast_mut()));
-                                include(&raw mut b, pt(x, c"b".as_ptr().cast_mut()));
-                                if !get(x, c"offset".as_ptr().cast_mut()).is_null() {
-                                    let d: V = mul(
-                                        perp(unit(vec(x))),
-                                        num(x, c"offset".as_ptr().cast_mut()),
-                                    );
-                                    include(&raw mut b, add(pt(x, c"a".as_ptr().cast_mut()), d));
-                                    include(&raw mut b, add(pt(x, c"b".as_ptr().cast_mut()), d));
-                                }
-                            }
-                            if !get(x, c"at".as_ptr().cast_mut()).is_null() {
-                                include(&raw mut b, pt(x, c"at".as_ptr().cast_mut()));
-                            }
-                            if !get(x, c"x".as_ptr().cast_mut()).is_null() {
-                                let q: V = xy(x);
-                                let mut corners: [V; 4] = [zeroed::<V>(); 4];
-                                let angle: f64 = num(x, c"rotation".as_ptr().cast_mut());
-                                let depth: f64 = num(x, c"depth".as_ptr().cast_mut());
-                                if strcmp(
-                                    *(&raw mut names as *mut *mut i8).offset(i as isize),
-                                    c"stairs".as_ptr().cast_mut(),
-                                ) == 0
-                                {
-                                    let layout: StairLayout = stair_layout(
-                                        plan,
-                                        x,
-                                        null_mut::<c_void>(),
-                                        null_mut::<c_void>(),
-                                    );
-                                    include(&raw mut b, layout.box_.lo);
-                                    include(&raw mut b, layout.box_.hi);
-                                    {
-                                        k += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                footprint(
-                                    q,
-                                    angle,
-                                    num(x, c"width".as_ptr().cast_mut()),
-                                    depth,
-                                    &raw mut corners as *mut V,
-                                );
-                                {
-                                    let mut j: i32 = 0;
-                                    while j < 4 {
-                                        include(
-                                            &raw mut b,
-                                            *(&raw mut corners as *mut V).offset(j as isize),
-                                        );
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            let mut pts: *mut Json = get(x, c"pts".as_ptr().cast_mut());
-                            if pts.is_null() {
-                                pts = get(x, c"outline".as_ptr().cast_mut());
-                            }
-                            {
-                                let mut t: i32 = 0;
-                                while t < count(pts) {
-                                    {
-                                        let q: V = xy(at(pts, t));
-                                        let r: f64 = if (is(
-                                            x,
-                                            c"shape".as_ptr().cast_mut(),
-                                            c"line".as_ptr().cast_mut(),
-                                        )
-                                            as i32)
-                                            != 0
-                                        {
-                                            (num(x, c"width".as_ptr().cast_mut()) / 2.0f64)
-                                        } else {
-                                            fmax(
-                                                num(x, c"r".as_ptr().cast_mut()),
-                                                fmax(
-                                                    num(x, c"rx".as_ptr().cast_mut()),
-                                                    num(x, c"ry".as_ptr().cast_mut()),
-                                                ),
-                                            )
-                                        };
-                                        include(&raw mut b, sub(q, v(r, r)));
-                                        include(&raw mut b, add(q, v(r, r)));
-                                    }
-                                    t += 1;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
+    for group in BOUNDED {
+        let list = get(plan, key(group));
+        for i in 0..count(list) {
+            grow_item(&mut b, plan, level, group, at(list, i));
         }
     }
-    return b;
+    b
 }
 
 /* Intersect two offset wall faces. Limit the spike at nearly parallel joins. */
 
-unsafe fn join(p: V, u: V, h: f64, q: V, d: V, k: f64) -> V {
-    let a: V = add(p, mul(perp(u), h));
-    let b: V = add(q, mul(perp(d), k));
-    let det: f64 = cross(u, d);
-    if fabs(det) < 1e-07f64 {
+fn join(p: V, u: V, h: f64, q: V, d: V, k: f64) -> V {
+    let a = add(p, mul(perp(u), h));
+    let b = add(q, mul(perp(d), k));
+    let det = cross(u, d);
+    if fabs(det) < 1e-7 {
         return a;
     }
-    let s: f64 = cross(sub(b, a), d) / det;
-    return if fabs(s) > 8.0f64 * (fabs(h) + fabs(k)) {
+    let s = cross(sub(b, a), d) / det;
+    if fabs(s) > 8.0 * (fabs(h) + fabs(k)) {
         a
     } else {
         add(a, mul(u, s))
-    };
+    }
+}
+
+fn offset_corners(points: &[V], amount: f64) -> impl Iterator<Item = V> + '_ {
+    let n = points.len();
+    (0..n).map(move |i| {
+        let p = points[i];
+        let u = unit(sub(p, points[(i + n - 1) % n]));
+        let d = unit(sub(points[(i + 1) % n], p));
+        join(p, u, amount, p, d, amount)
+    })
+}
+
+/// An offset is usable while every side keeps its direction and, for an inset,
+/// every corner stays inside the original ring.
+fn offset_fits(points: &[V], moved: &[V], inset: f64) -> bool {
+    let reversed = |(a, b), (from, to)| dot(sub(to, from), sub(b, a)) <= 1e-6;
+    sides(points.iter().copied())
+        .zip(sides(moved.iter().copied()))
+        .all(|(side, new)| !reversed(side, new) && !(inset > 0.0 && !contains(points, new.0)))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn offset_ring(points: *mut V, n: i32, inset: f64, out: *mut V) -> bool {
-    if n < 3 || n > 8192 {
+    if !(3..=8192).contains(&n) {
         return false;
     }
-    let mut signed_area: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            signed_area += cross(
-                *points.offset(i as isize),
-                *points.offset(((i + 1) % n) as isize),
-            );
-            i += 1;
-        }
-    }
-    if fabs(signed_area) < 0.001f64 {
+    let points = input(points, n, out, n);
+    let area = doubled_area(points.iter().copied());
+    if fabs(area) < 0.001 {
         return false;
     }
-    let amount: f64 = if signed_area < 0.0f64 {
-        (-inset)
-    } else {
-        inset
-    };
+    let amount = if area < 0.0 { -inset } else { inset };
+    for (slot, p) in output(out, n)
+        .iter_mut()
+        .zip(offset_corners(&points, amount))
     {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let p: V = *points.offset(i as isize);
-                let u: V = unit(sub(p, *points.offset((((i + n) - 1) % n) as isize)));
-                let d: V = unit(sub(*points.offset(((i + 1) % n) as isize), p));
-                (*out.offset(i as isize)) = join(p, u, amount, p, d, amount);
-            }
-            i += 1;
-        }
+        slot.write(p);
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let next: i32 = (i + 1) % n;
-                if (dot(
-                    sub(*out.offset(next as isize), *out.offset(i as isize)),
-                    sub(*points.offset(next as isize), *points.offset(i as isize)),
-                ) <= 1e-06f64)
-                {
-                    return false;
-                }
-                if inset > 0.0f64 && !inside(*out.offset(i as isize), points, n) {
-                    return false;
-                }
-            }
-            i += 1;
-        }
-    }
-    return true;
+    offset_fits(&points, view(out, n), inset)
 }
 
 /* All offsets are signed distances to the left of the directed wall. */
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_band(p: *mut Json, w: *mut Json, section: i32) -> Range1 {
-    let mut half: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
     if section == WALL_FOOTING {
-        half = number(
-            w,
-            c"footingWidth".as_ptr().cast_mut(),
-            number(
-                get(p, c"foundation".as_ptr().cast_mut()),
-                c"footingWidth".as_ptr().cast_mut(),
-                16.0f64,
-            ),
-        ) * 0.5f64;
+        let standard = number(get(p, key(c"foundation")), key(c"footingWidth"), 16.0);
+        let half = number(w, key(c"footingWidth"), standard) * 0.5;
         return Range1 {
             lo: -half,
             hi: half,
         };
     }
-    let pony: *mut Json = get(w, c"pony".as_ptr().cast_mut());
-    let plain: Range1 = Range1 {
+    let half = num(w, key(c"thickness")) * 0.5;
+    let plain = Range1 {
         lo: -half,
         hi: half,
     };
-    if section == WALL_UPPER
-        || pony.is_null()
-        || (section == WALL_CAP && !flag(pony, c"cap".as_ptr().cast_mut()))
+    let pony = get(w, key(c"pony"));
+    if section == WALL_UPPER || pony.is_null() || (section == WALL_CAP && !flag(pony, key(c"cap")))
     {
         return plain;
     }
-    let lower: *mut Json = find_id(
-        get(p, c"wallTypes".as_ptr().cast_mut()),
-        text(pony, c"lowerTypeId".as_ptr().cast_mut()),
-    );
-    let lo: f64 = type_width(lower) * 0.5f64;
-    if lo <= 0.0f64 {
+    let lower = find_id(get(p, key(c"wallTypes")), text(pony, key(c"lowerTypeId")));
+    let lo = type_width(lower) * 0.5;
+    if lo <= 0.0 {
         return plain;
     }
-    let shift: f64 = pony_offset(p, w, lower);
+    let shift = pony_offset(p, w, lower);
     if section == WALL_LOWER {
         return Range1 {
             lo: shift - lo,
             hi: shift + lo,
         };
     }
-    let sign: f64 = (if (flag(w, c"reverseLayers".as_ptr().cast_mut()) as i32) != 0 {
-        (-1i32)
+    let sign = if flag(w, key(c"reverseLayers")) {
+        -1.0
     } else {
-        1
-    }) as f64;
-    let inner: f64 = sign * (half - 0.25f64);
-    let outer: f64 = sign * (fmax(half, lo + sign * shift) + 1.0f64);
-    return Range1 {
+        1.0
+    };
+    let inner = sign * (half - 0.25);
+    let outer = sign * (fmax(half, lo + sign * shift) + 1.0);
+    Range1 {
         lo: fmin(inner, outer),
         hi: fmax(inner, outer),
-    };
+    }
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct WallBox {
-    pub lo: V,
-    pub hi: V,
-    pub index: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct WallIndex {
-    pub all: *mut Json,
-    pub nearby: Json,
-    boxes: *mut WallBox,
-    pub matches: *mut i32,
-}
-unsafe extern "C" fn wall_x(left: *mut c_void, right: *mut c_void) -> i32 {
-    let a: *mut WallBox = left as *mut WallBox;
-    let b: *mut WallBox = right as *mut WallBox;
-    let x: f64 = (*a).lo.x + (*a).hi.x;
-    let y: f64 = (*b).lo.x + (*b).hi.x;
-    return (((x > y) as i32) - ((x < y) as i32));
+    lo: V,
+    hi: V,
+    index: usize,
 }
 
-unsafe extern "C" fn wall_y(left: *mut c_void, right: *mut c_void) -> i32 {
-    let a: *mut WallBox = left as *mut WallBox;
-    let b: *mut WallBox = right as *mut WallBox;
-    let x: f64 = (*a).lo.y + (*a).hi.y;
-    let y: f64 = (*b).lo.y + (*b).hi.y;
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-unsafe extern "C" fn wall_sequence(left: *mut c_void, right: *mut c_void) -> i32 {
-    return (*(left as *mut i32)) - (*(right as *mut i32));
-}
-
-unsafe fn wall_box(w: *mut Json, index: i32) -> WallBox {
-    let a: V = pt(w, c"a".as_ptr().cast_mut());
-    let b: V = pt(w, c"b".as_ptr().cast_mut());
-    return WallBox {
-        lo: v(fmin(a.x, b.x), fmin(a.y, b.y)),
-        hi: v(fmax(a.x, b.x), fmax(a.y, b.y)),
-        index: index,
-    };
-}
-
-// Interior boxes use the second half of the same allocation. A subtree of
-// n leaves occupies n-1 interior slots, so neither links nor pointers are needed.
-
-unsafe fn group_walls(leaf: *mut WallBox, tree: *mut WallBox, n: i32) {
-    if n < 2 {
-        return;
-    }
-    (*tree) = *leaf;
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                (*tree).lo.x = fmin((*tree).lo.x, (*leaf.offset(i as isize)).lo.x);
-                (*tree).lo.y = fmin((*tree).lo.y, (*leaf.offset(i as isize)).lo.y);
-                (*tree).hi.x = fmax((*tree).hi.x, (*leaf.offset(i as isize)).hi.x);
-                (*tree).hi.y = fmax((*tree).hi.y, (*leaf.offset(i as isize)).hi.y);
-            }
-            i += 1;
+impl WallBox {
+    fn around(a: V, b: V, index: usize) -> Self {
+        Self {
+            lo: v(fmin(a.x, b.x), fmin(a.y, b.y)),
+            hi: v(fmax(a.x, b.x), fmax(a.y, b.y)),
+            index,
         }
     }
-    if n <= 8 {
+
+    fn touches(&self, other: &Self) -> bool {
+        self.lo.x <= other.hi.x
+            && self.hi.x >= other.lo.x
+            && self.lo.y <= other.hi.y
+            && self.hi.y >= other.lo.y
+    }
+}
+
+/// A bounding tree over wall centerlines. C code only holds a pointer to it.
+pub struct WallIndex {
+    all: *mut Json,
+    /// The last query. Its children point into `found`.
+    nearby: Json,
+    found: Vec<*mut Json>,
+    leaves: Vec<WallBox>,
+    groups: Vec<WallBox>,
+    matches: Vec<usize>,
+}
+
+// A subtree of n leaves occupies n-1 slots in the group list: its own box, then
+// its left and right halves. Neither links nor pointers are needed.
+
+fn group_walls(leaves: &mut [WallBox], groups: &mut [WallBox]) {
+    let Some((group, rest)) = groups.split_first_mut() else {
+        return;
+    };
+    *group = leaves[0];
+    for leaf in &leaves[1..] {
+        group.lo = v(fmin(group.lo.x, leaf.lo.x), fmin(group.lo.y, leaf.lo.y));
+        group.hi = v(fmax(group.hi.x, leaf.hi.x), fmax(group.hi.y, leaf.hi.y));
+    }
+    if leaves.len() <= 8 {
         return;
     }
-    qsort(
-        leaf as *mut c_void,
-        n as usize,
-        size_of::<WallBox>(),
-        if (*tree).hi.x - (*tree).lo.x >= (*tree).hi.y - (*tree).lo.y {
-            (wall_x as *mut c_void)
-        } else {
-            (wall_y as *mut c_void)
-        },
-    );
-    let left: i32 = n / 2;
-    group_walls(leaf, tree.offset(1isize), left);
-    group_walls(
-        leaf.offset(left as isize),
-        tree.offset(left as isize),
-        n - left,
-    );
+    if group.hi.x - group.lo.x >= group.hi.y - group.lo.y {
+        leaves.sort_unstable_by(|a, b| order(a.lo.x + a.hi.x, b.lo.x + b.hi.x));
+    } else {
+        leaves.sort_unstable_by(|a, b| order(a.lo.y + a.hi.y, b.lo.y + b.hi.y));
+    }
+    let left = leaves.len() / 2;
+    let (near, far) = leaves.split_at_mut(left);
+    let (near_groups, far_groups) = rest.split_at_mut(left - 1);
+    group_walls(near, near_groups);
+    group_walls(far, far_groups);
+}
+
+fn scan_walls(leaves: &[WallBox], groups: &[WallBox], query: &WallBox, matches: &mut Vec<usize>) {
+    let Some((group, rest)) = groups.split_first() else {
+        return;
+    };
+    if !group.touches(query) {
+        return;
+    }
+    if leaves.len() <= 8 {
+        let hits = leaves.iter().filter(|leaf| leaf.touches(query));
+        matches.extend(hits.map(|leaf| leaf.index));
+        return;
+    }
+    let left = leaves.len() / 2;
+    let (near, far) = leaves.split_at(left);
+    let (near_groups, far_groups) = rest.split_at(left - 1);
+    scan_walls(near, near_groups, query, matches);
+    scan_walls(far, far_groups, query, matches);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_index(walls: *mut Json) -> *mut WallIndex {
-    let index: *mut WallIndex =
-        (resize(null_mut::<c_void>(), size_of::<WallIndex>()) as *mut WallIndex);
-    (*index) = WallIndex {
+    let mut index = Box::new(WallIndex {
         all: walls,
-        ..zeroed()
-    };
-    let n: i32 = count(walls);
-    if n < 32 {
-        return index;
+        nearby: Json {
+            kind: ARRAY,
+            ..zeroed()
+        },
+        found: Vec::new(),
+        leaves: Vec::new(),
+        groups: Vec::new(),
+        matches: Vec::new(),
+    });
+    // Small plans are faster to scan directly.
+    let n = items(walls).len();
+    if n >= 32 {
+        let boxes = items(walls).iter().enumerate();
+        index.leaves = boxes
+            .map(|(i, &w)| WallBox::around(pt(w, key(c"a")), pt(w, key(c"b")), i))
+            .collect();
+        index.groups = vec![index.leaves[0]; n - 1];
+        index.nearby.cap = n as i32;
+        let WallIndex { leaves, groups, .. } = &mut *index;
+        group_walls(leaves, groups);
     }
-    (*index).nearby = Json {
-        kind: ARRAY,
-        cap: n,
-        child: (resize(
-            null_mut::<c_void>(),
-            ((n as usize) * size_of::<*mut Json>()),
-        ) as *mut *mut Json),
-        ..zeroed()
-    };
-    (*index).boxes = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * 2usize * size_of::<WallBox>()),
-    ) as *mut WallBox);
-    (*index).matches =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>())) as *mut i32);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*(*index).boxes.offset(i as isize)) = wall_box(at(walls, i), i);
-            i += 1;
-        }
-    }
-    group_walls((*index).boxes, (*index).boxes.offset(n as isize), n);
-    return index;
+    Box::into_raw(index)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn free_wall_index(index: *mut WallIndex) {
-    if index.is_null() {
-        return;
+    if !index.is_null() {
+        std::mem::drop(Box::from_raw(index));
     }
-    free((*index).boxes as *mut c_void);
-    free((*index).matches as *mut c_void);
-    free((*index).nearby.child as *mut c_void);
-    free(index as *mut c_void);
 }
 
-unsafe fn intersects_wall(a: *mut WallBox, b: *mut WallBox) -> bool {
-    return (*a).lo.x <= (*b).hi.x
-        && (*a).hi.x >= (*b).lo.x
-        && (*a).lo.y <= (*b).hi.y
-        && (*a).hi.y >= (*b).lo.y;
-}
-
-unsafe fn scan_walls(
-    index: *mut WallIndex,
-    leaf: *mut WallBox,
-    tree: *mut WallBox,
-    n: i32,
-    query: *mut WallBox,
-) {
-    if !intersects_wall(tree, query) {
-        return;
-    }
-    if n <= 8 {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                if intersects_wall(leaf.offset(i as isize), query) {
-                    (*(*index).matches.offset({
-                        let place = &raw mut (*index).nearby.n;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = (*leaf.offset(i as isize)).index;
-                }
-                i += 1;
-            }
-        }
-        return;
-    }
-    let left: i32 = n / 2;
-    scan_walls(index, leaf, tree.offset(1isize), left, query);
-    scan_walls(
-        index,
-        leaf.offset(left as isize),
-        tree.offset(left as isize),
-        n - left,
-        query,
-    );
-}
-
+/// The result belongs to the index and lasts until its next query.
 #[no_mangle]
 pub unsafe extern "C" fn nearby_walls(index: *mut WallIndex, wall: *mut Json) -> *mut Json {
-    if (*index).boxes.is_null() {
-        return (*index).all;
+    let state = &mut *index;
+    if state.leaves.is_empty() {
+        return state.all;
     }
-    let mut query: WallBox = wall_box(wall, 0);
-    query.lo = sub(query.lo, v(0.52f64, 0.52f64));
-    query.hi = add(query.hi, v(0.52f64, 0.52f64));
-    (*index).nearby.n = 0;
-    let size: i32 = (*index).nearby.cap;
-    scan_walls(
-        index,
-        (*index).boxes,
-        (*index).boxes.offset(size as isize),
-        size,
-        &raw mut query,
-    );
-    let n: i32 = (*index).nearby.n;
-    if n > size / 2 {
-        return (*index).all;
+    let mut query = WallBox::around(pt(wall, key(c"a")), pt(wall, key(c"b")), 0);
+    query.lo = sub(query.lo, v(0.52, 0.52));
+    query.hi = add(query.hi, v(0.52, 0.52));
+    state.matches.clear();
+    scan_walls(&state.leaves, &state.groups, &query, &mut state.matches);
+    if state.matches.len() > state.leaves.len() / 2 {
+        return state.all;
     }
-    if n > 1 {
-        qsort(
-            (*index).matches as *mut c_void,
-            n as usize,
-            size_of::<i32>(),
-            wall_sequence as *mut c_void,
-        );
+    // Joints depend on the order of the walls in the plan.
+    state.matches.sort_unstable();
+    state.found.clear();
+    for &i in &state.matches {
+        state.found.push(at(state.all, i as i32));
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*(*index).nearby.child.offset(i as isize)) =
-                at((*index).all, *(*index).matches.offset(i as isize));
-            i += 1;
+    state.nearby.n = state.found.len() as i32;
+    state.nearby.child = state.found.as_mut_ptr();
+    &raw mut (*index).nearby
+}
+
+fn wall_distance(band: Range1, reverse: bool, side: usize) -> f64 {
+    match (reverse, side) {
+        (true, 0) => -band.lo,
+        (true, _) => -band.hi,
+        (false, 0) => band.hi,
+        (false, _) => band.lo,
+    }
+}
+
+/// One wall end. Each face stops at the nearest arm when turning around the
+/// joint, so keep the smallest angle found on either side.
+struct EndJoint {
+    p: V,
+    u: V,
+    reach: [f64; 2],
+    best: [f64; 2],
+    tips: [V; 2],
+}
+
+impl EndJoint {
+    fn new(p: V, u: V, reach: [f64; 2]) -> Self {
+        Self {
+            p,
+            u,
+            reach,
+            best: [TAU; 2],
+            tips: reach.map(|h| add(p, mul(perp(u), h))),
         }
     }
-    return &raw mut (*index).nearby;
-}
 
-unsafe fn wall_distance(band: Range1, reverse: bool, side: i32) -> f64 {
-    if reverse {
-        return if side != 0 { (-band.hi) } else { (-band.lo) };
-    }
-    return if side != 0 { band.lo } else { band.hi };
-}
-
-unsafe fn joined_outline(
-    plan0: *mut Json,
-    walls: *mut Json,
-    w: *mut Json,
-    section: i32,
-    corners: *mut V,
-) {
-    let band: Range1 = wall_band(plan0, w, section);
-    {
-        let mut end: i32 = 0;
-        while end < 2 {
-            {
-                let p: V = pt(
-                    w,
-                    if end != 0 {
-                        c"b".as_ptr().cast_mut()
-                    } else {
-                        c"a".as_ptr().cast_mut()
-                    },
-                );
-                let u: V = mul(unit(vec(w)), (if end != 0 { (-1i32) } else { 1 }) as f64);
-                let mut best: [f64; 2] =
-                    [2.0f64 * 3.141592653589793f64, 2.0f64 * 3.141592653589793f64];
-                let mut tips: [V; 2] = [zeroed::<V>(); 2];
-                {
-                    let mut side: i32 = 0;
-                    while side < 2 {
-                        (*(&raw mut tips as *mut V).offset(side as isize)) =
-                            add(p, mul(perp(u), wall_distance(band, end != 0, side)));
-                        side += 1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle3: while i < count(walls) {
-                        {
-                            let other: *mut Json = at(walls, i);
-                            if other == w
-                                || !is(
-                                    other,
-                                    c"levelId".as_ptr().cast_mut(),
-                                    text(w, c"levelId".as_ptr().cast_mut()),
-                                )
-                                || (is(
-                                    other,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"divider".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            if section == WALL_FOOTING && !has_footing(plan0, other) {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let a: V = pt(other, c"a".as_ptr().cast_mut());
-                            let b: V = pt(other, c"b".as_ptr().cast_mut());
-                            let q: V = closest(p, a, b);
-                            if dist(p, q) > 0.51f64 {
-                                {
-                                    i += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let adjacent: Range1 = wall_band(plan0, other, section);
-                            {
-                                let mut j: i32 = 0;
-                                'cycle4: while j < 2 {
-                                    {
-                                        let t: V = sub(if j != 0 { b } else { a }, q);
-                                        if length(t) < 0.51f64 {
-                                            {
-                                                j += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        let d: V = unit(t);
-                                        let mut angle: f64 = atan2(cross(u, d), dot(u, d));
-                                        if angle < 0.0f64 {
-                                            angle += 2.0f64 * 3.141592653589793f64;
-                                        }
-                                        {
-                                            let mut side: i32 = 0;
-                                            'cycle5: while side < 2 {
-                                                {
-                                                    let delta: f64 = if side != 0 {
-                                                        (2.0f64 * 3.141592653589793f64 - angle)
-                                                    } else {
-                                                        angle
-                                                    };
-                                                    if (delta < 0.001f64
-                                                        || delta
-                                                            >= (*(&raw mut best as *mut f64)
-                                                                .offset(side as isize)))
-                                                    {
-                                                        {
-                                                            side += 1;
-                                                            continue 'cycle5;
-                                                        }
-                                                    }
-                                                    (*(&raw mut best as *mut f64)
-                                                        .offset(side as isize)) = delta;
-                                                    (*(&raw mut tips as *mut V)
-                                                        .offset(side as isize)) = join(
-                                                        p,
-                                                        u,
-                                                        wall_distance(band, end != 0, side),
-                                                        q,
-                                                        d,
-                                                        wall_distance(adjacent, j == 0, 1 - side),
-                                                    );
-                                                }
-                                                side += 1;
-                                            }
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                (*corners.offset((if end != 0 { 2 } else { 0 }) as isize)) =
-                    *(&raw mut tips as *mut V).offset(0isize);
-                (*corners.offset((if end != 0 { 1 } else { 3 }) as isize)) =
-                    *(&raw mut tips as *mut V).offset(1isize);
+    /// Add an arm leaving `q` in direction `d`. Its opposite faces meet ours.
+    fn meet(&mut self, q: V, d: V, reach: [f64; 2]) {
+        let mut angle = cross(self.u, d).atan2(dot(self.u, d));
+        if angle < 0.0 {
+            angle += TAU;
+        }
+        for (side, delta) in [angle, TAU - angle].into_iter().enumerate() {
+            if !(delta < 0.001 || delta >= self.best[side]) {
+                self.best[side] = delta;
+                self.tips[side] = join(self.p, self.u, self.reach[side], q, d, reach[1 - side]);
             }
-            end += 1;
         }
     }
+}
+
+unsafe fn joined_outline(p: *mut Json, walls: *mut Json, w: *mut Json, section: i32) -> [V; 4] {
+    let band = wall_band(p, w, section);
+    let level = text(w, key(c"levelId"));
+    let [head, tail] = [false, true].map(|end| {
+        let u = mul(unit(vec(w)), if end { -1.0 } else { 1.0 });
+        let reach = [0, 1].map(|side| wall_distance(band, end, side));
+        let mut joint = EndJoint::new(pt(w, end_key(end)), u, reach);
+        for &other in items(walls) {
+            if other == w
+                || !is(other, key(c"levelId"), level)
+                || is(other, key(c"kind"), key(c"divider"))
+                || (section == WALL_FOOTING && !has_footing(p, other))
+            {
+                continue;
+            }
+            let ends = [pt(other, key(c"a")), pt(other, key(c"b"))];
+            let q = closest(joint.p, ends[0], ends[1]);
+            if dist(joint.p, q) > 0.51 {
+                continue;
+            }
+            let adjacent = wall_band(p, other, section);
+            for (j, far) in ends.into_iter().enumerate() {
+                let arm = sub(far, q);
+                if length(arm) < 0.51 {
+                    continue;
+                }
+                let reach = [0, 1].map(|side| wall_distance(adjacent, j == 0, side));
+                joint.meet(q, unit(arm), reach);
+            }
+        }
+        joint.tips
+    });
+    [head[0], tail[1], tail[0], head[1]]
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn outline(walls: *mut Json, w: *mut Json, corners: *mut V) {
-    joined_outline(null_mut::<Json>(), walls, w, WALL_UPPER, corners);
+    let q = joined_outline(null_mut(), walls, w, WALL_UPPER);
+    corners.cast::<[V; 4]>().write(q);
 }
 
 #[no_mangle]
@@ -938,15 +828,7 @@ pub unsafe extern "C" fn section_corners(
     end: f64,
     out: *mut V,
 ) {
-    section_outline(
-        p,
-        get(p, c"walls".as_ptr().cast_mut()),
-        w,
-        section,
-        start,
-        end,
-        out,
-    );
+    section_outline(p, get(p, key(c"walls")), w, section, start, end, out);
 }
 
 #[no_mangle]
@@ -959,213 +841,204 @@ pub unsafe extern "C" fn section_outline(
     end: f64,
     out: *mut V,
 ) {
-    let band: Range1 = wall_band(p, w, section);
-    let u: V = unit(vec(w));
-    let n: V = perp(u);
-    let full: f64 = length(vec(w));
-    if start < 1e-05f64 || end >= full - 1e-05f64 {
-        joined_outline(p, walls, w, section, out);
-    }
-    if start >= 1e-05f64 {
-        let a: V = along(w, start);
-        (*out.offset(0isize)) = add(a, mul(n, band.hi));
-        (*out.offset(3isize)) = add(a, mul(n, band.lo));
-    }
-    if end < full - 1e-05f64 {
-        let b: V = along(w, end);
-        (*out.offset(1isize)) = add(b, mul(n, band.hi));
-        (*out.offset(2isize)) = add(b, mul(n, band.lo));
-    }
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Line {
-    pub a: V,
-    pub b: V,
-    pub u: V,
-    pub len: f64,
-    pub w: *mut Json,
-    pub n: i32,
-    pub cap: i32,
-    pub cuts: *mut f64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Vertex {
-    pub p: V,
-    pub first: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Half {
-    pub start: i32,
-    pub end: i32,
-    pub sibling: i32,
-    pub next: i32,
-    pub seen: bool,
-    pub dir: V,
-    pub half: f64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct FaceTee {
-    pub stem: *mut Json,
-    pub end: i32,
-    pub side: i32,
-    pub s: f64,
-    pub lo: f64,
-    pub hi: f64,
-}
-#[no_mangle]
-pub unsafe extern "C" fn carries_region(w: *mut Json) -> bool {
-    return !w.is_null()
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        )
-        && length(vec(w)) > 0.01f64;
-}
-
-unsafe extern "C" fn tee_order(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut FaceTee = x as *mut FaceTee;
-    let b: *mut FaceTee = y as *mut FaceTee;
-    return (if (*a).lo < (*b).lo {
-        (-1i32)
-    } else {
-        (((*a).lo > (*b).lo) as i32)
-    });
-}
-
-unsafe fn find_tees(walls: *mut Json, w: *mut Json, count0: *mut i32, all: bool) -> *mut FaceTee {
-    let mut list: *mut FaceTee = null_mut::<FaceTee>();
-    let mut n: i32 = 0;
-    let mut cap: i32 = 0;
-    let origin: V = pt(w, c"a".as_ptr().cast_mut());
-    let u: V = unit(vec(w));
-    let normal: V = perp(u);
-    let len: f64 = length(vec(w));
-    let half: f64 = num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let other: *mut Json = at(walls, i);
-                if other == w
-                    || !is(
-                        other,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(w, c"levelId".as_ptr().cast_mut()),
-                    )
-                    || (!all && !carries_region(other))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut end: i32 = 0;
-                    'cycle2: while end < 2 {
-                        {
-                            let q: V = pt(
-                                other,
-                                if end != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            );
-                            let arm: V = unit(sub(
-                                pt(
-                                    other,
-                                    if end != 0 {
-                                        c"a".as_ptr().cast_mut()
-                                    } else {
-                                        c"b".as_ptr().cast_mut()
-                                    },
-                                ),
-                                q,
-                            ));
-                            let rel: V = sub(q, origin);
-                            let s: f64 = dot(rel, u);
-                            let off: f64 = dot(rel, normal);
-                            let mut det: f64 = dot(arm, normal);
-                            if s <= 0.01f64
-                                || s >= len - 0.01f64
-                                || fabs(off) > 0.5f64
-                                || fabs(det) < 1e-06f64
-                            {
-                                {
-                                    end += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let side: i32 = if det > 0.0f64 { 1 } else { (-1i32) };
-                            if ((all as i32) != 0 && fabs(det) < 0.1f64) {
-                                det = (side as f64) * 0.1f64;
-                            }
-                            let mid: f64 = s + (dot(arm, u) * ((side as f64) * half - off)) / det;
-                            let reach: f64 =
-                                fabs((num(other, c"thickness".as_ptr().cast_mut()) * 0.5f64) / det);
-                            if n == cap {
-                                cap = if cap != 0 { (cap * 2) } else { 8 };
-                                list = (resize(
-                                    list as *mut c_void,
-                                    ((cap as usize) * size_of::<FaceTee>()),
-                                ) as *mut FaceTee);
-                            }
-                            (*list.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
-                                old
-                            } as isize)) = FaceTee {
-                                stem: other,
-                                end: end,
-                                side: side,
-                                s: s,
-                                lo: mid - reach,
-                                hi: mid + reach,
-                            };
-                            break 'cycle2;
-                        }
-                        end += 1;
-                    }
-                }
-            }
-            i += 1;
+    let out = output(out, 4);
+    let full = length(vec(w));
+    if start < 1e-5 || end >= full - 1e-5 {
+        let q = joined_outline(p, walls, w, section);
+        for (slot, p) in out.iter_mut().zip(q) {
+            slot.write(p);
         }
     }
-    if n > 1 {
-        qsort(
-            list as *mut c_void,
-            n as usize,
-            size_of::<FaceTee>(),
-            tee_order as *mut c_void,
-        );
+    let band = wall_band(p, w, section);
+    let n = perp(unit(vec(w)));
+    if start >= 1e-5 {
+        let a = along(w, start);
+        out[0].write(add(a, mul(n, band.hi)));
+        out[3].write(add(a, mul(n, band.lo)));
     }
-    (*count0) = n;
-    return list;
+    if end < full - 1e-5 {
+        let b = along(w, end);
+        out[1].write(add(b, mul(n, band.hi)));
+        out[2].write(add(b, mul(n, band.lo)));
+    }
 }
 
-unsafe fn wall_tees(p: *mut Json, w: *mut Json, n: *mut i32) -> *mut FaceTee {
-    return find_tees(get(p, c"walls".as_ptr().cast_mut()), w, n, false);
+/// A branch touching one face of a wall. `side` is 1 on the left, -1 on the right.
+#[derive(Copy, Clone)]
+struct FaceTee {
+    stem: *mut Json,
+    at_b: bool,
+    side: i32,
+    s: f64,
+    lo: f64,
+    hi: f64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn carries_region(w: *mut Json) -> bool {
+    !w.is_null()
+        && !is(w, key(c"kind"), key(c"divider"))
+        && !is(w, key(c"kind"), key(c"railing"))
+        && !is(w, key(c"kind"), key(c"deck-railing"))
+        && length(vec(w)) > 0.01
+}
+
+/// The wall that branches are measured against.
+struct Host {
+    origin: V,
+    u: V,
+    normal: V,
+    len: f64,
+    half: f64,
+}
+
+struct Branch {
+    side: i32,
+    s: f64,
+    mid: f64,
+    det: f64,
+}
+
+impl Host {
+    unsafe fn read(w: *mut Json) -> Self {
+        let d = vec(w);
+        let u = unit(d);
+        Self {
+            origin: pt(w, key(c"a")),
+            u,
+            normal: perp(u),
+            len: length(d),
+            half: num(w, key(c"thickness")) * 0.5,
+        }
+    }
+
+    fn position(&self, p: V) -> f64 {
+        dot(sub(p, self.origin), self.u)
+    }
+
+    /// Find where a branch from `q` toward `far` crosses the nearer face.
+    /// Finishes include nearly parallel branches, with a limited reach.
+    fn branch(&self, q: V, far: V, all: bool) -> Option<Branch> {
+        let arm = unit(sub(far, q));
+        let rel = sub(q, self.origin);
+        let s = dot(rel, self.u);
+        let off = dot(rel, self.normal);
+        let mut det = dot(arm, self.normal);
+        if s <= 0.01 || s >= self.len - 0.01 || fabs(off) > 0.5 || fabs(det) < 1e-6 {
+            return None;
+        }
+        let side = if det > 0.0 { 1 } else { -1 };
+        if all && fabs(det) < 0.1 {
+            det = side as f64 * 0.1;
+        }
+        let mid = s + (dot(arm, self.u) * (side as f64 * self.half - off)) / det;
+        Some(Branch { side, s, mid, det })
+    }
+}
+
+unsafe fn find_tees(walls: *mut Json, w: *mut Json, all: bool) -> Vec<FaceTee> {
+    let host = Host::read(w);
+    let level = text(w, key(c"levelId"));
+    let mut list = Vec::new();
+    for &stem in items(walls) {
+        if stem == w || !is(stem, key(c"levelId"), level) || (!all && !carries_region(stem)) {
+            continue;
+        }
+        let a = pt(stem, key(c"a"));
+        let b = pt(stem, key(c"b"));
+        let (at_b, tee) = match host.branch(a, b, all) {
+            Some(tee) => (false, tee),
+            None => match host.branch(b, a, all) {
+                Some(tee) => (true, tee),
+                None => continue,
+            },
+        };
+        let reach = fabs((num(stem, key(c"thickness")) * 0.5) / tee.det);
+        list.push(FaceTee {
+            stem,
+            at_b,
+            side: tee.side,
+            s: tee.s,
+            lo: tee.mid - reach,
+            hi: tee.mid + reach,
+        });
+    }
+    crt_sort(&mut list, |a, b| {
+        a.lo.partial_cmp(&b.lo).unwrap_or(Ordering::Equal)
+    });
+    list
+}
+
+unsafe fn wall_tees(p: *mut Json, w: *mut Json) -> Vec<FaceTee> {
+    find_tees(get(p, key(c"walls")), w, false)
 }
 
 /* The finish plane starts at the miter, not at the centerline junction.
 T branches hide only the face they approach, including oblique joints. */
+
+fn finish_spans(
+    run: &[Stretch],
+    first: i32,
+    host: &Host,
+    corners: &[V; 4],
+    tees: &[FaceTee],
+) -> Vec<WallFinishSpan> {
+    let mut out = Vec::new();
+    for (left, sign, ends) in [(true, 1, [0, 1]), (false, -1, [3, 2])] {
+        let [a, b] = ends.map(|i: usize| host.position(corners[i]));
+        let end = fmax(a, b);
+        let mut from = fmin(a, b);
+        let branches = || tees.iter().filter(move |t| t.side == sign);
+        for (i, e) in run.iter().enumerate() {
+            let last = i + 1 == run.len();
+            let start = fmax(0.0, host.position(e.a));
+            let stop = host.position(e.b);
+            let mut to = if last { end } else { stop };
+            let mut next = to;
+            let mut joint = false;
+            for t in branches() {
+                if last || fabs(t.s - stop) >= 0.5 {
+                    continue;
+                }
+                to = if joint { fmin(to, t.lo) } else { t.lo };
+                next = if joint { fmax(next, t.hi) } else { t.hi };
+                joint = true;
+            }
+            let mut show = |from: f64, to: f64| {
+                if to > from + 0.01 {
+                    out.push(WallFinishSpan {
+                        from,
+                        to,
+                        start,
+                        stop,
+                        edge: first + i as i32,
+                        room: if left { e.left } else { e.right },
+                        left,
+                    });
+                }
+            };
+            let mut x = from;
+            for t in branches() {
+                if !(to > x + 0.01) {
+                    break;
+                }
+                if t.hi <= x {
+                    continue;
+                }
+                let y = fmin(to, t.lo);
+                show(x, y);
+                if y >= to {
+                    x = to;
+                    break;
+                }
+                x = fmax(x, t.hi);
+            }
+            show(x, to);
+            from = next;
+        }
+    }
+    out
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn wall_face_spans(
@@ -1174,186 +1047,68 @@ pub unsafe extern "C" fn wall_face_spans(
     faces: *mut Faces,
     out: *mut *mut WallFinishSpan,
 ) -> i32 {
-    (*out) = null_mut::<WallFinishSpan>();
-    let mut first: i32 = -1i32;
-    let mut last: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*faces).edges {
-            {
-                if (*(*faces).edge.offset(i as isize)).wall == wall {
-                    if first < 0 {
-                        first = i;
-                    }
-                    last = i;
-                } else if first >= 0 {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
+    let host = Host::read(wall);
+    let edges = view((*faces).edge, (*faces).edges);
+    // A wall outside the room network still has one uninterrupted stretch.
+    let whole = [Stretch {
+        a: host.origin,
+        b: pt(wall, key(c"b")),
+        wall,
+        left: -1,
+        right: -1,
+    }];
+    let (first, run) = match edges.iter().position(|e| e.wall == wall) {
+        Some(i) => {
+            let rest = &edges[i..];
+            let n = rest.iter().take_while(|e| e.wall == wall).count();
+            (i as i32, &rest[..n])
         }
-    }
-    let origin: V = pt(wall, c"a".as_ptr().cast_mut());
-    let dir: V = unit(vec(wall));
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
-    outline(walls, wall, &raw mut q as *mut V);
-    let mut count0: i32 = 0;
-    let mut n: i32 = 0;
-    let mut cap: i32 = 0;
-    let tees: *mut FaceTee = find_tees(walls, wall, &raw mut count0, true);
-    {
-        let mut side: i32 = 0;
-        while side < 2 {
-            {
-                let a: f64 = dot(
-                    sub(
-                        *(&raw mut q as *mut V).offset((if side != 0 { 3 } else { 0 }) as isize),
-                        origin,
-                    ),
-                    dir,
-                );
-                let b: f64 = dot(
-                    sub(
-                        *(&raw mut q as *mut V).offset((if side != 0 { 2 } else { 1 }) as isize),
-                        origin,
-                    ),
-                    dir,
-                );
-                let mut from: f64 = fmin(a, b);
-                let end: f64 = fmax(a, b);
-                let sign: i32 = if side != 0 { (-1i32) } else { 1 };
-                {
-                    let mut i: i32 = first;
-                    while i <= last {
-                        {
-                            let e: Stretch = (if i < 0 {
-                                Stretch {
-                                    a: origin,
-                                    b: pt(wall, c"b".as_ptr().cast_mut()),
-                                    wall: wall,
-                                    left: -1i32,
-                                    right: -1i32,
-                                }
-                            } else {
-                                (*(*faces).edge.offset(i as isize))
-                            });
-                            let start: f64 = fmax(0.0f64, dot(sub(e.a, origin), dir));
-                            let stop: f64 = dot(sub(e.b, origin), dir);
-                            let mut to: f64 = if i == last { end } else { stop };
-                            let mut next: f64 = to;
-                            let mut joint: bool = false;
-                            {
-                                let mut k: i32 = 0;
-                                'cycle4: while k < count0 && i != last {
-                                    {
-                                        let t: FaceTee = *tees.offset(k as isize);
-                                        if t.side != sign || fabs(t.s - stop) >= 0.5f64 {
-                                            {
-                                                k += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        to = if (joint as i32) != 0 {
-                                            fmin(to, t.lo)
-                                        } else {
-                                            t.lo
-                                        };
-                                        next = if (joint as i32) != 0 {
-                                            fmax(next, t.hi)
-                                        } else {
-                                            t.hi
-                                        };
-                                        joint = true;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            let mut x: f64 = from;
-                            {
-                                let mut k: i32 = 0;
-                                'cycle5: while k <= count0 && to > x + 0.01f64 {
-                                    {
-                                        if (k < count0
-                                            && ((*tees.offset(k as isize)).side != sign
-                                                || (*tees.offset(k as isize)).hi <= x))
-                                        {
-                                            {
-                                                k += 1;
-                                                continue 'cycle5;
-                                            }
-                                        }
-                                        let y: f64 = (if k < count0 {
-                                            fmin(to, (*tees.offset(k as isize)).lo)
-                                        } else {
-                                            to
-                                        });
-                                        if y > x + 0.01f64 {
-                                            if n == cap {
-                                                cap = if cap != 0 { (2 * cap) } else { 8 };
-                                                (*out) = (resize(
-                                                    *out as *mut c_void,
-                                                    ((cap as usize) * size_of::<WallFinishSpan>()),
-                                                )
-                                                    as *mut WallFinishSpan);
-                                            }
-                                            (*(*out).offset({
-                                                let place = &raw mut n;
-                                                let old = *place;
-                                                *place += 1;
-                                                old
-                                            }
-                                                as isize)) = WallFinishSpan {
-                                                from: x,
-                                                to: y,
-                                                start: start,
-                                                stop: stop,
-                                                edge: i,
-                                                room: if side != 0 { e.right } else { e.left },
-                                                left: side == 0,
-                                            };
-                                        }
-                                        if k == count0 || y >= to {
-                                            break 'cycle5;
-                                        }
-                                        x = fmax(x, (*tees.offset(k as isize)).hi);
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            from = next;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            side += 1;
-        }
-    }
-    free(tees as *mut c_void);
-    return n;
+        None => (-1, &whole[..]),
+    };
+    let corners = joined_outline(null_mut(), walls, wall, WALL_UPPER);
+    let tees = find_tees(walls, wall, true);
+    let spans = finish_spans(run, first, &host, &corners, &tees);
+    *out = if spans.is_empty() {
+        null_mut()
+    } else {
+        export(&spans)
+    };
+    spans.len() as i32
 }
 
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct JointGap {
-    pub position: f64,
-    pub left: Range1,
-    pub right: Range1,
-}
-unsafe extern "C" fn by_gap(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut JointGap)).position - (*(b as *mut JointGap)).position;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+    position: f64,
+    left: Range1,
+    right: Range1,
 }
 
-unsafe fn add_cover(side: *mut Range1, cut: Range1) {
-    if (*side).hi <= (*side).lo {
-        (*side) = cut;
+fn add_cover(side: &mut Range1, cut: Range1) {
+    *side = if side.hi <= side.lo {
+        cut
     } else {
-        (*side) = Range1 {
-            lo: fmin(cut.lo, (*side).lo),
-            hi: fmax(cut.hi, (*side).hi),
-        };
-    }
+        Range1 {
+            lo: fmin(cut.lo, side.lo),
+            hi: fmax(cut.hi, side.hi),
+        }
+    };
+}
+
+fn merge_gaps(gaps: &mut Vec<JointGap>) {
+    crt_sort(gaps, |a, b| {
+        a.position
+            .partial_cmp(&b.position)
+            .unwrap_or(Ordering::Equal)
+    });
+    // The second argument is the last gap that was kept.
+    gaps.dedup_by(|gap, last| {
+        let same = fabs(last.position - gap.position) < 0.01;
+        if same {
+            add_cover(&mut last.left, gap.left);
+            add_cover(&mut last.right, gap.right);
+        }
+        same
+    });
 }
 
 /* Join edges run from each branch face to the centre of the tee.
@@ -1365,157 +1120,70 @@ unsafe fn layer_gaps(
     w: *mut Json,
     section: i32,
     band: Range1,
-    out: *mut i32,
-) -> *mut JointGap {
-    let mut n: i32 = 0;
-    let tee: *mut FaceTee = find_tees(walls, w, &raw mut n, false);
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    let mut cap: i32 = n + 8;
-    let mut gaps: *mut JointGap = (resize(
-        null_mut::<c_void>(),
-        ((cap as usize) * size_of::<JointGap>()),
-    ) as *mut JointGap);
-    let u: V = unit(vec(w));
-    let normal: V = perp(u);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let t: FaceTee = *tee.offset(i as isize);
-                let a: V = pt(
-                    t.stem,
-                    if t.end != 0 {
-                        c"b".as_ptr().cast_mut()
-                    } else {
-                        c"a".as_ptr().cast_mut()
-                    },
-                );
-                let arm: V = mul(
-                    unit(vec(t.stem)),
-                    (if t.end != 0 { (-1i32) } else { 1 }) as f64,
-                );
-                let det: f64 = dot(arm, normal);
-                let offset: f64 = dot(sub(a, pt(w, c"a".as_ptr().cast_mut())), normal);
-                let middle: f64 = t.s
-                    + (dot(arm, u) * ((if t.side > 0 { band.hi } else { band.lo }) - offset)) / det;
-                let side: Range1 = wall_band(p, t.stem, section);
-                let x: f64 = middle - wall_distance(side, t.end != 0, 0) / det;
-                let y: f64 = middle - wall_distance(side, t.end != 0, 1) / det;
-                let cut: Range1 = Range1 {
-                    lo: fmin(x, y),
-                    hi: fmax(x, y),
-                };
-                let point0: Range1 = Range1 { lo: t.s, hi: t.s };
-                (*gaps.offset(i as isize)) = JointGap {
-                    position: t.s,
-                    left: if t.side > 0 { cut } else { point0 },
-                    right: if t.side < 0 { cut } else { point0 },
-                };
-            }
-            i += 1;
+) -> Vec<JointGap> {
+    let host = Host::read(w);
+    let mut gaps = Vec::new();
+    for t in find_tees(walls, w, false) {
+        let a = pt(t.stem, end_key(t.at_b));
+        let arm = mul(unit(vec(t.stem)), if t.at_b { -1.0 } else { 1.0 });
+        let det = dot(arm, host.normal);
+        let offset = dot(sub(a, host.origin), host.normal);
+        let face = if t.side > 0 { band.hi } else { band.lo };
+        let middle = t.s + (dot(arm, host.u) * (face - offset)) / det;
+        let side = wall_band(p, t.stem, section);
+        let [x, y] = [0, 1].map(|i| middle - wall_distance(side, t.at_b, i) / det);
+        let cut = Range1 {
+            lo: fmin(x, y),
+            hi: fmax(x, y),
+        };
+        let center = Range1 { lo: t.s, hi: t.s };
+        gaps.push(JointGap {
+            position: t.s,
+            left: if t.side > 0 { cut } else { center },
+            right: if t.side < 0 { cut } else { center },
+        });
+    }
+    for &o in items(get(p, key(c"openings"))) {
+        if !is(o, key(c"wallId"), id(w))
+            || (section == WALL_LOWER
+                && num(o, key(c"sill")) >= num(get(w, key(c"pony")), key(c"height")))
+        {
+            continue;
         }
-    }
-    free(tee as *mut c_void);
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w))
-                    || (section == WALL_LOWER
-                        && num(o, c"sill".as_ptr().cast_mut())
-                            >= num(
-                                get(w, c"pony".as_ptr().cast_mut()),
-                                c"height".as_ptr().cast_mut(),
-                            ))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let s: f64 = num(o, c"offset".as_ptr().cast_mut());
-                let h: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-                if h <= 0.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if n == cap {
-                    cap *= 2;
-                    gaps = (resize(
-                        gaps as *mut c_void,
-                        ((cap as usize) * size_of::<JointGap>()),
-                    ) as *mut JointGap);
-                }
-                (*gaps.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = JointGap {
-                    position: s,
-                    left: Range1 {
-                        lo: s - h,
-                        hi: s + h,
-                    },
-                    right: Range1 {
-                        lo: s - h,
-                        hi: s + h,
-                    },
-                };
-            }
-            i += 1;
+        let s = num(o, key(c"offset"));
+        let h = num(o, key(c"width")) * 0.5;
+        if h <= 0.0 {
+            continue;
         }
+        let span = Range1 {
+            lo: s - h,
+            hi: s + h,
+        };
+        gaps.push(JointGap {
+            position: s,
+            left: span,
+            right: span,
+        });
     }
-    if n > 1 {
-        qsort(
-            gaps as *mut c_void,
-            n as usize,
-            size_of::<JointGap>(),
-            by_gap as *mut c_void,
-        );
-    }
-    let mut j: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                if (j != 0
-                    && fabs(
-                        (*gaps.offset((j - 1) as isize)).position
-                            - (*gaps.offset(i as isize)).position,
-                    ) < 0.01f64)
-                {
-                    add_cover(
-                        &raw mut (*gaps.offset((j - 1) as isize)).left,
-                        (*gaps.offset(i as isize)).left,
-                    );
-                    add_cover(
-                        &raw mut (*gaps.offset((j - 1) as isize)).right,
-                        (*gaps.offset(i as isize)).right,
-                    );
-                } else {
-                    (*gaps.offset({
-                        let place = &raw mut j;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = *gaps.offset(i as isize);
-                }
-            }
-            i += 1;
-        }
-    }
-    (*out) = j;
-    return gaps;
+    merge_gaps(&mut gaps);
+    gaps
 }
 
-unsafe extern "C" fn range_start(x: *mut c_void, y: *mut c_void) -> i32 {
-    let a: *mut Range1 = x as *mut Range1;
-    let b: *mut Range1 = y as *mut Range1;
-    return ((((*a).lo > (*b).lo) as i32) - (((*a).lo < (*b).lo) as i32));
+/// Report the parts of [a, b] outside the given spans.
+fn uncovered(mut a: f64, b: f64, spans: &mut [Range1], mut visit: impl FnMut(f64, f64)) {
+    spans.sort_unstable_by(|a, b| order(a.lo, b.lo));
+    for span in spans {
+        if !(a < b) {
+            break;
+        }
+        if span.lo > a + 0.01 {
+            visit(a, fmin(span.lo, b));
+        }
+        a = fmax(a, span.hi);
+    }
+    if a < b - 0.01 {
+        visit(a, b);
+    }
 }
 
 /* At a T only the face touching the branch is interrupted. A wall end
@@ -1533,320 +1201,118 @@ pub unsafe extern "C" fn framing_edges(
     if emit.is_null() || !framed_wall(p, w) {
         return;
     }
-    let u: V = unit(vec(w));
-    let normal: V = perp(u);
-    let origin: V = pt(w, c"a".as_ptr().cast_mut());
-    let width: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    let gaps: *mut JointGap = layer_gaps(
-        p,
-        walls,
-        w,
-        WALL_UPPER,
-        wall_band(p, w, WALL_UPPER),
-        &raw mut n,
-    );
-    let ranges: *mut Range1 = ((if n != 0 {
-        resize(null_mut::<c_void>(), ((n as usize) * size_of::<Range1>()))
-    } else {
-        null_mut::<c_void>()
-    }) as *mut Range1);
-    {
-        let mut side: i32 = 0;
-        while side < 2 {
-            {
-                let start: V = add(
-                    origin,
-                    mul(
-                        normal,
-                        if side != 0 {
-                            ((-width) * 0.5f64)
-                        } else {
-                            (width * 0.5f64)
-                        },
-                    ),
-                );
-                let mut a: f64 = dot(
-                    sub(
-                        *corners.offset((if side != 0 { 3 } else { 0 }) as isize),
-                        origin,
-                    ),
-                    u,
-                );
-                let b: f64 = dot(
-                    sub(
-                        *corners.offset((if side != 0 { 2 } else { 1 }) as isize),
-                        origin,
-                    ),
-                    u,
-                );
-                let mut used: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let span: Range1 = if side != 0 {
-                                (*gaps.offset(i as isize)).right
-                            } else {
-                                (*gaps.offset(i as isize)).left
-                            };
-                            if span.hi > span.lo + 0.01f64 {
-                                (*ranges.offset({
-                                    let place = &raw mut used;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                } as isize)) = span;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if used > 1 {
-                    qsort(
-                        ranges as *mut c_void,
-                        used as usize,
-                        size_of::<Range1>(),
-                        range_start as *mut c_void,
-                    );
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < used && a < b {
-                        {
-                            let span: Range1 = *ranges.offset(i as isize);
-                            if span.lo > a + 0.01f64 {
-                                transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V, V)>(
-                                    emit,
-                                )(
-                                    context,
-                                    add(start, mul(u, a)),
-                                    add(start, mul(u, fmin(span.lo, b))),
-                                );
-                            }
-                            a = fmax(a, span.hi);
-                        }
-                        i += 1;
-                    }
-                }
-                if a < b - 0.01f64 {
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V, V)>(emit)(
-                        context,
-                        add(start, mul(u, a)),
-                        add(start, mul(u, b)),
-                    );
-                }
-            }
-            side += 1;
+    let emit: unsafe extern "C" fn(*mut c_void, V, V) = transmute(emit);
+    let corners = corners.cast::<[V; 4]>().read();
+    let host = Host::read(w);
+    let width = num(w, key(c"thickness"));
+    let gaps = layer_gaps(p, walls, w, WALL_UPPER, wall_band(p, w, WALL_UPPER));
+    let mut spans = Vec::with_capacity(gaps.len());
+    for (left, ends) in [(true, [0, 1]), (false, [3, 2])] {
+        let face = if left { width * 0.5 } else { -width * 0.5 };
+        let start = add(host.origin, mul(host.normal, face));
+        let [a, b] = ends.map(|i: usize| host.position(corners[i]));
+        spans.clear();
+        spans.extend(
+            gaps.iter()
+                .map(|gap| if left { gap.left } else { gap.right })
+                .filter(|span| span.hi > span.lo + 0.01),
+        );
+        uncovered(a, b, &mut spans, |from, to| {
+            emit(
+                context,
+                add(start, mul(host.u, from)),
+                add(start, mul(host.u, to)),
+            );
+        });
+    }
+    let level = text(w, key(c"levelId"));
+    for (end, cap) in [(false, [0, 3]), (true, [1, 2])] {
+        let q = pt(w, end_key(end));
+        let joined = items(walls).iter().any(|&other| {
+            other != w
+                && is(other, key(c"levelId"), level)
+                && carries_region(other)
+                && dist(q, closest(q, pt(other, key(c"a")), pt(other, key(c"b")))) < 0.51
+        });
+        if !joined {
+            emit(context, corners[cap[0]], corners[cap[1]]);
         }
     }
-    free(ranges as *mut c_void);
-    free(gaps as *mut c_void);
-    {
-        let mut end: i32 = 0;
-        while end < 2 {
-            {
-                let q: V = pt(
-                    w,
-                    if end != 0 {
-                        c"b".as_ptr().cast_mut()
-                    } else {
-                        c"a".as_ptr().cast_mut()
-                    },
-                );
-                let mut joined: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle5: while i < count(walls) {
-                        {
-                            let other: *mut Json = at(walls, i);
-                            if other == w
-                                || !is(
-                                    other,
-                                    c"levelId".as_ptr().cast_mut(),
-                                    text(w, c"levelId".as_ptr().cast_mut()),
-                                )
-                                || !carries_region(other)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            if dist(
-                                q,
-                                closest(
-                                    q,
-                                    pt(other, c"a".as_ptr().cast_mut()),
-                                    pt(other, c"b".as_ptr().cast_mut()),
-                                ),
-                            ) < 0.51f64
-                            {
-                                joined = true;
-                                break 'cycle5;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if !joined {
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V, V)>(emit)(
-                        context,
-                        *corners.offset(end as isize),
-                        *corners.offset((3 - end) as isize),
-                    );
-                }
-            }
-            end += 1;
+    let openings = get(p, key(c"openings"));
+    for i in 0..count(openings) {
+        let o = at(openings, i);
+        if !is(o, key(c"wallId"), id(w)) {
+            continue;
         }
-    }
-    let openings: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle6: while i < count(openings) {
-            {
-                let o: *mut Json = at(openings, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                {
-                    let mut k: i32 = -1i32;
-                    while k <= 1 {
-                        {
-                            let c: V = along(
-                                w,
-                                num(o, c"offset".as_ptr().cast_mut())
-                                    + (k as f64) * num(o, c"width".as_ptr().cast_mut()) * 0.5f64,
-                            );
-                            let half: V = mul(normal, width * 0.5f64);
-                            transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V, V)>(emit)(
-                                context,
-                                sub(c, half),
-                                add(c, half),
-                            );
-                        }
-                        k += 2;
-                    }
-                }
-            }
-            i += 1;
+        for k in [-1.0, 1.0] {
+            let c = along(w, num(o, key(c"offset")) + k * num(o, key(c"width")) * 0.5);
+            let half = mul(host.normal, width * 0.5);
+            emit(context, sub(c, half), add(c, half));
         }
     }
 }
 
-unsafe fn across(g: JointGap, t: f64) -> Range1 {
-    return Range1 {
+fn across(g: &JointGap, t: f64) -> Range1 {
+    Range1 {
         lo: g.left.lo + (g.right.lo - g.left.lo) * t,
         hi: g.left.hi + (g.right.hi - g.left.hi) * t,
-    };
+    }
 }
 
-unsafe fn edge_at(corners: *mut V, origin: V, u: V, t: f64, end: i32) -> f64 {
-    let a: V = *corners.offset(end as isize);
-    return dot(
-        sub(
-            add(a, mul(sub(*corners.offset((3 - end) as isize), a), t)),
-            origin,
-        ),
-        u,
-    );
+fn edge_at(corners: &[V; 4], host: &Host, t: f64, end: usize) -> f64 {
+    let a = corners[end];
+    host.position(add(a, mul(sub(corners[3 - end], a), t)))
 }
 
-unsafe fn same_boundary(w: *mut Json, type_: *mut Json, off: f64) -> bool {
-    let sign: f64 = (if (flag(w, c"reverseLayers".as_ptr().cast_mut()) as i32) != 0 {
-        (-1i32)
-    } else {
-        1
-    }) as f64;
-    let width: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    let mut cursor: f64 = width * 0.5f64;
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    let total: f64 = type_width(type_);
-    if fabs(cursor - sign * off) < 0.02f64 {
+unsafe fn thicknesses(type_: *mut Json) -> Vec<f64> {
+    items(get(type_, key(c"layers")))
+        .iter()
+        .map(|&layer| num(layer, key(c"thickness")))
+        .collect()
+}
+
+/// Whether the upper wall already draws a layer line at this offset.
+fn same_boundary(layers: &[f64], total: f64, width: f64, off: f64) -> bool {
+    let mut cursor = width * 0.5;
+    if fabs(cursor - off) < 0.02 {
         return true;
     }
-    if total > 0.0f64 {
-        {
-            let mut i: i32 = 0;
-            while i < count(layers) {
-                {
-                    cursor -=
-                        (width * num(at(layers, i), c"thickness".as_ptr().cast_mut())) / total;
-                    if fabs(cursor - sign * off) < 0.02f64 {
-                        return true;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    return false;
+    total > 0.0
+        && layers.iter().any(|thickness| {
+            cursor -= (width * thickness) / total;
+            fabs(cursor - off) < 0.02
+        })
 }
 
 // Give both faces of the main structural layer first choice when finishes
 // are too close together to show at this zoom. Walk in exterior order on
 // both sides of a reversed wall so flipping it mirrors the same lines.
 
-unsafe fn layer_lines(type_: *mut Json, total: f64, width: f64, spacing: f64, show: *mut bool) {
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    let main_layer: i32 = clamp(
-        num(type_, c"main".as_ptr().cast_mut()),
-        0.0f64,
-        (count(layers) - 1) as f64,
-    ) as i32;
-    let mut priority: [f64; 2] = [-(1e+300f64 as f32) as f64, -(1e+300f64 as f32) as f64];
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                let mut pos: f64 = 0.0f64;
-                let mut last: f64 = 0.0f64;
-                {
-                    let mut k: i32 = 1;
-                    'cycle2: while k < count(layers) {
-                        {
-                            pos += (width
-                                * fmax(
-                                    0.0f64,
-                                    num(at(layers, k - 1), c"thickness".as_ptr().cast_mut()),
-                                ))
-                                / total;
-                            let main_face: bool = k == main_layer || k == main_layer + 1;
-                            if (main_face as i32) != ((pass == 0) as i32) {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            (*show.offset(k as isize)) =
-                                pos - last >= spacing && width - pos >= spacing;
-                            if (!main_face
-                                && (fabs(pos - (*(&raw mut priority as *mut f64).offset(0isize)))
-                                    < spacing
-                                    || fabs(
-                                        pos - (*(&raw mut priority as *mut f64).offset(1isize)),
-                                    ) < spacing))
-                            {
-                                (*show.offset(k as isize)) = false;
-                            }
-                            if *show.offset(k as isize) {
-                                last = pos;
-                                if main_face {
-                                    (*(&raw mut priority as *mut f64)
-                                        .offset((k - main_layer) as isize)) = pos;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
+fn layer_lines(layers: &[f64], main: f64, total: f64, width: f64, spacing: f64) -> Vec<bool> {
+    let mut show = vec![false; layers.len()];
+    let main_layer = clamp(main, 0.0, layers.len() as f64 - 1.0) as usize;
+    let mut priority = [f64::NEG_INFINITY; 2];
+    for main_pass in [true, false] {
+        let mut pos = 0.0;
+        let mut last = 0.0;
+        for k in 1..layers.len() {
+            pos += (width * fmax(0.0, layers[k - 1])) / total;
+            let main_face = k == main_layer || k == main_layer + 1;
+            if main_face != main_pass {
+                continue;
+            }
+            show[k] = pos - last >= spacing
+                && width - pos >= spacing
+                && (main_face || !priority.iter().any(|main| fabs(pos - main) < spacing));
+            if show[k] {
+                last = pos;
+                if main_face {
+                    priority[k - main_layer] = pos;
                 }
             }
-            pass += 1;
         }
     }
+    show
 }
 
 #[no_mangle]
@@ -1859,201 +1325,157 @@ pub unsafe extern "C" fn wall_strips(
     visit: *mut c_void,
     ctx: *mut c_void,
 ) {
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let top: *mut Json = find_id(types, text(w, c"typeId".as_ptr().cast_mut()));
-    let lower: bool = section == WALL_LOWER;
-    let type_: *mut Json = if (lower as i32) != 0 {
-        find_id(
-            types,
-            text(
-                get(w, c"pony".as_ptr().cast_mut()),
-                c"lowerTypeId".as_ptr().cast_mut(),
-            ),
-        )
+    let types = get(p, key(c"wallTypes"));
+    let top = find_id(types, text(w, key(c"typeId")));
+    let lower = section == WALL_LOWER;
+    let type_ = if lower {
+        find_id(types, text(get(w, key(c"pony")), key(c"lowerTypeId")))
     } else {
         top
     };
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    let band: Range1 = wall_band(p, w, section);
-    let full: f64 = band.hi - band.lo;
-    let total: f64 = type_width(type_);
-    let len: f64 = length(vec(w));
-    if visit.is_null() || total <= 0.0f64 || full <= 0.0f64 || len <= 0.0f64 || section == WALL_CAP
-    {
+    let layers = get(type_, key(c"layers"));
+    let band = wall_band(p, w, section);
+    let full = band.hi - band.lo;
+    let total = type_width(type_);
+    let host = Host::read(w);
+    if visit.is_null() || total <= 0.0 || full <= 0.0 || host.len <= 0.0 || section == WALL_CAP {
         return;
     }
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
-    let origin: V = pt(w, c"a".as_ptr().cast_mut());
-    let u: V = unit(vec(w));
-    let normal: V = perp(u);
-    section_outline(p, walls, w, section, 0.0f64, len, &raw mut q as *mut V);
-    let mut n: i32 = 0;
-    let gap: *mut JointGap = layer_gaps(p, walls, w, section, band, &raw mut n);
-    let reverse: bool = flag(w, c"reverseLayers".as_ptr().cast_mut());
-    let mut small: [bool; 32] = [false; 32];
-    let show: *mut bool =
-        ((if (!lower && count(layers) > ((size_of::<[bool; 32]>() / size_of::<bool>()) as i32)) {
-            resize(
-                null_mut::<c_void>(),
-                ((count(layers) as usize) * size_of::<bool>()),
-            )
+    let visit: unsafe extern "C" fn(*mut c_void, *mut V, *mut Json, bool) = transmute(visit);
+    let mut q = [v(0.0, 0.0); 4];
+    section_outline(p, walls, w, section, 0.0, host.len, q.as_mut_ptr());
+    let gaps = layer_gaps(p, walls, w, section, band);
+    let reverse = flag(w, key(c"reverseLayers"));
+    let sign = if reverse { -1.0 } else { 1.0 };
+    let n = count(layers);
+    let (show, upper, upper_total) = if lower {
+        (Vec::new(), thicknesses(top), type_width(top))
+    } else {
+        let main = num(type_, key(c"main"));
+        let show = layer_lines(&thicknesses(type_), main, total, full, spacing);
+        (show, Vec::new(), 0.0)
+    };
+    let mut t = 0.0;
+    let mut last = f64::INFINITY;
+    for j in 0..n + lower as i32 {
+        let layer = at(layers, if reverse { n - j - 1 } else { j });
+        let next = fmin(1.0, t + num(layer, key(c"thickness")) / total);
+        let ya = band.hi - full * t;
+        let yb = band.hi - full * next;
+        let line = if lower {
+            fabs(last - ya) >= spacing
+                && !same_boundary(&upper, upper_total, wall_width(w), sign * ya)
         } else {
-            ((&raw mut small as *mut bool) as *mut c_void)
-        }) as *mut bool);
-    if !lower {
-        layer_lines(type_, total, full, spacing, show);
-    }
-    let mut t: f64 = 0.0f64;
-    let mut last: f64 = f64::INFINITY;
-    {
-        let mut j: i32 = 0;
-        while (j < count(layers) + (lower as i32)) {
-            {
-                let k: i32 = if (reverse as i32) != 0 {
-                    (count(layers) - j - 1)
-                } else {
-                    j
-                };
-                let l: *mut Json = at(layers, k);
-                let next: f64 = fmin(1.0f64, t + num(l, c"thickness".as_ptr().cast_mut()) / total);
-                let ya: f64 = band.hi - full * t;
-                let yb: f64 = band.hi - full * next;
-                let line: bool = (if (lower as i32) != 0 {
-                    ((fabs(last - ya) >= spacing && !same_boundary(w, top, ya)) as i32)
-                } else {
-                    ((j > 0
-                        && (*show.offset(
-                            (if (reverse as i32) != 0 {
-                                (count(layers) - j)
-                            } else {
-                                j
-                            }) as isize,
-                        ) as i32)
-                            != 0) as i32)
-                }) != 0;
-                if line {
-                    last = ya;
-                }
-                if (!lower && next > t) || (line as i32) != 0 {
-                    let mut a: f64 = edge_at(&raw mut q as *mut V, origin, u, t, 0);
-                    let mut b: f64 = edge_at(&raw mut q as *mut V, origin, u, next, 0);
-                    let stopa: f64 = edge_at(&raw mut q as *mut V, origin, u, t, 1);
-                    let stopb: f64 = edge_at(&raw mut q as *mut V, origin, u, next, 1);
-                    let head: V = add(origin, mul(normal, ya));
-                    let tail: V = add(origin, mul(normal, yb));
-                    {
-                        let mut i: i32 = 0;
-                        while i <= n {
-                            {
-                                let mut x: f64 = stopa;
-                                let mut y: f64 = stopb;
-                                let mut cut_a: Range1 = zeroed::<Range1>();
-                                let mut cut_b: Range1 = zeroed::<Range1>();
-                                if i < n {
-                                    cut_a = across(*gap.offset(i as isize), t);
-                                    cut_b = across(*gap.offset(i as isize), next);
-                                    x = fmin(x, cut_a.lo);
-                                    y = fmin(y, cut_b.lo);
-                                }
-                                if x > a + 0.001f64 || (!lower && y > b + 0.001f64) {
-                                    let mut corners: [V; 4] = [
-                                        add(head, mul(u, a)),
-                                        add(head, mul(u, fmax(x, a))),
-                                        add(tail, mul(u, fmax(y, b))),
-                                        add(tail, mul(u, b)),
-                                    ];
-                                    transmute::<
-                                        *mut c_void,
-                                        unsafe extern "C" fn(*mut c_void, *mut V, *mut Json, bool),
-                                    >(visit)(
-                                        ctx,
-                                        &raw mut corners as *mut V,
-                                        (if (lower as i32) != 0 {
-                                            null_mut::<Json>()
-                                        } else {
-                                            l
-                                        }),
-                                        (line as i32) != 0 && x > a + 0.001f64,
-                                    );
-                                }
-                                if i < n {
-                                    a = fmin(stopa, fmax(a, cut_a.hi));
-                                    b = fmin(stopb, fmax(b, cut_b.hi));
-                                }
-                            }
-                            i += 1;
-                        }
-                    }
-                }
-                t = next;
-            }
-            j += 1;
+            j > 0 && show[(if reverse { n - j } else { j }) as usize]
+        };
+        if line {
+            last = ya;
         }
+        if (!lower && next > t) || line {
+            let mut a = edge_at(&q, &host, t, 0);
+            let mut b = edge_at(&q, &host, next, 0);
+            let stop_a = edge_at(&q, &host, t, 1);
+            let stop_b = edge_at(&q, &host, next, 1);
+            let head = add(host.origin, mul(host.normal, ya));
+            let tail = add(host.origin, mul(host.normal, yb));
+            let strip = |a: f64, b: f64, x: f64, y: f64| {
+                if x > a + 0.001 || (!lower && y > b + 0.001) {
+                    let mut corners = [
+                        add(head, mul(host.u, a)),
+                        add(head, mul(host.u, fmax(x, a))),
+                        add(tail, mul(host.u, fmax(y, b))),
+                        add(tail, mul(host.u, b)),
+                    ];
+                    visit(
+                        ctx,
+                        corners.as_mut_ptr(),
+                        if lower { null_mut() } else { layer },
+                        line && x > a + 0.001,
+                    );
+                }
+            };
+            for gap in &gaps {
+                let cut_a = across(gap, t);
+                let cut_b = across(gap, next);
+                strip(a, b, fmin(stop_a, cut_a.lo), fmin(stop_b, cut_b.lo));
+                a = fmin(stop_a, fmax(a, cut_a.hi));
+                b = fmin(stop_b, fmax(b, cut_b.hi));
+            }
+            strip(a, b, stop_a, stop_b);
+        }
+        t = next;
     }
-    if show != (&raw mut small as *mut bool) {
-        free(show as *mut c_void);
-    }
-    free(gap as *mut c_void);
+}
+
+unsafe fn wall_width(w: *mut Json) -> f64 {
+    num(w, key(c"thickness"))
 }
 
 /* Area under a sloped wall top, clipped to a horizontal strip. The triangle
 term handles a slope that crosses the split height or an opening head. */
 
-unsafe fn above_height(a: f64, b: f64, h: f64) -> f64 {
-    let lo: f64 = fmin(a, b) - h;
-    let hi: f64 = fmax(a, b) - h;
-    if hi <= 0.0f64 {
-        return 0.0f64;
+fn above_height(a: f64, b: f64, h: f64) -> f64 {
+    let lo = fmin(a, b) - h;
+    let hi = fmax(a, b) - h;
+    if hi <= 0.0 {
+        return 0.0;
     }
-    if lo >= 0.0f64 {
-        return (lo + hi) * 0.5f64;
+    if lo >= 0.0 {
+        return (lo + hi) * 0.5;
     }
-    return (0.5f64 * hi * hi) / (hi - lo);
+    (0.5 * hi * hi) / (hi - lo)
 }
 
-unsafe fn vertical_strip(w: *mut Json, x: f64, y: f64, bottom: f64, top: f64) -> f64 {
-    if x >= y || bottom >= top {
-        return 0.0f64;
-    }
-    let rise: f64 = (number(
-        w,
-        c"heightB".as_ptr().cast_mut(),
-        num(w, c"height".as_ptr().cast_mut()),
-    ) - num(w, c"height".as_ptr().cast_mut()))
-        / fmax(0.001f64, length(vec(w)));
-    let a: f64 = num(w, c"height".as_ptr().cast_mut()) + x * rise;
-    let b: f64 = num(w, c"height".as_ptr().cast_mut()) + y * rise;
-    return (above_height(a, b, bottom) - above_height(a, b, top)) * (y - x);
+/// A straight wall top: its height at the start and rise per unit of length.
+struct Slope {
+    height: f64,
+    rise: f64,
 }
 
-unsafe fn wall_voids(w: *mut Json, ops: *mut Json, x: f64, y: f64, low: f64, high: f64) -> f64 {
-    let mut holes: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(ops) {
-            {
-                let o: *mut Json = at(ops, i);
-                if !is(o, c"wallId".as_ptr().cast_mut(), id(w)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let s: f64 = num(o, c"offset".as_ptr().cast_mut());
-                let r: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-                let b: f64 = num(o, c"sill".as_ptr().cast_mut());
-                holes += vertical_strip(
-                    w,
-                    fmax(x, s - r),
-                    fmin(y, s + r),
-                    fmax(low, b),
-                    fmin(high, b + num(o, c"height".as_ptr().cast_mut())),
-                );
-            }
-            i += 1;
+impl Slope {
+    unsafe fn read(w: *mut Json) -> Self {
+        let height = num(w, key(c"height"));
+        Self {
+            height,
+            rise: (number(w, key(c"heightB"), height) - height) / fmax(0.001, length(vec(w))),
         }
     }
-    return holes;
+
+    fn strip(&self, x: f64, y: f64, bottom: f64, top: f64) -> f64 {
+        if x >= y || bottom >= top {
+            return 0.0;
+        }
+        let a = self.height + x * self.rise;
+        let b = self.height + y * self.rise;
+        (above_height(a, b, bottom) - above_height(a, b, top)) * (y - x)
+    }
+
+    unsafe fn voids(
+        &self,
+        w: *mut Json,
+        ops: *mut Json,
+        x: f64,
+        y: f64,
+        low: f64,
+        high: f64,
+    ) -> f64 {
+        let mut holes = 0.0;
+        for &o in items(ops) {
+            if !is(o, key(c"wallId"), id(w)) {
+                continue;
+            }
+            let s = num(o, key(c"offset"));
+            let r = num(o, key(c"width")) * 0.5;
+            let b = num(o, key(c"sill"));
+            holes += self.strip(
+                fmax(x, s - r),
+                fmin(y, s + r),
+                fmax(low, b),
+                fmin(high, b + num(o, key(c"height"))),
+            );
+        }
+        holes
+    }
 }
 
 #[no_mangle]
@@ -2065,10 +1487,9 @@ pub unsafe extern "C" fn wall_net_area(
     low: f64,
     high: f64,
 ) -> f64 {
-    return fmax(
-        0.0f64,
-        vertical_strip(w, x, y, low, high) - wall_voids(w, ops, x, y, low, high),
-    ) / 144.0f64;
+    let slope = Slope::read(w);
+    let gross = slope.strip(x, y, low, high);
+    fmax(0.0, gross - slope.voids(w, ops, x, y, low, high)) / 144.0
 }
 
 #[no_mangle]
@@ -2079,365 +1500,221 @@ pub unsafe extern "C" fn measure_wall_layers(
     visit: *mut c_void,
     context: *mut c_void,
 ) {
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let upper: *mut Json = find_id(types, text(w, c"typeId".as_ptr().cast_mut()));
-    let pony: *mut Json = get(w, c"pony".as_ptr().cast_mut());
-    let lower: *mut Json = find_id(types, text(pony, c"lowerTypeId".as_ptr().cast_mut()));
-    let len: f64 = length(vec(w));
-    let width: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    if visit.is_null() || upper.is_null() || len < 0.001f64 || width < 0.001f64 {
+    let types = get(p, key(c"wallTypes"));
+    let upper = find_id(types, text(w, key(c"typeId")));
+    let pony = get(w, key(c"pony"));
+    let lower = find_id(types, text(pony, key(c"lowerTypeId")));
+    let host = Host::read(w);
+    let width = wall_width(w);
+    if visit.is_null() || upper.is_null() || host.len < 0.001 || width < 0.001 {
         return;
     }
-    let split: f64 = if !lower.is_null() {
-        num(pony, c"height".as_ptr().cast_mut())
+    let visit: unsafe extern "C" fn(*mut c_void, *mut Json, i32, f64) = transmute(visit);
+    let slope = Slope::read(w);
+    let q = joined_outline(null_mut(), walls, w, WALL_UPPER);
+    let tees = find_tees(walls, w, true);
+    let ops = get(p, key(c"openings"));
+    let split = if lower.is_null() {
+        0.0
     } else {
-        0.0f64
+        num(pony, key(c"height"))
     };
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
-    let u: V = unit(vec(w));
-    let origin: V = pt(w, c"a".as_ptr().cast_mut());
-    outline(walls, w, &raw mut q as *mut V);
-    let mut n: i32 = 0;
-    let tees: *mut FaceTee = find_tees(walls, w, &raw mut n, true);
-    let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
-    {
-        let mut pass: i32 = if !lower.is_null() { 0 } else { 1 };
-        'cycle1: while pass < 2 {
-            {
-                let bottom: f64 = if pass != 0 { split } else { 0.0f64 };
-                let top: f64 = if pass != 0 { f64::INFINITY } else { split };
-                let type_: *mut Json = if pass != 0 { upper } else { lower };
-                let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-                let holes: f64 = wall_voids(w, ops, 0.0f64, len, bottom, top);
-                let mut covered: [f64; 2] = [0.0; 2];
-                {
-                    let mut k: i32 = 0;
-                    while k < n {
-                        {
-                            let t: FaceTee = *tees.offset(k as isize);
-                            let mid: f64 = t.s;
-                            let half: f64 = fmin(
-                                (t.hi - t.lo) * 0.5f64,
-                                5.0f64 * num(t.stem, c"thickness".as_ptr().cast_mut()),
-                            );
-                            (*(&raw mut covered as *mut f64)
-                                .offset(((t.side < 0) as i32) as isize)) +=
-                                vertical_strip(w, mid - half, mid + half, bottom, top);
-                        }
-                        k += 1;
-                    }
-                }
-                let band: Range1 = wall_band(p, w, if pass != 0 { WALL_UPPER } else { WALL_LOWER });
-                let reverse: bool = flag(w, c"reverseLayers".as_ptr().cast_mut());
-                let mut cursor: f64 = if (reverse as i32) != 0 {
-                    band.lo
-                } else {
-                    band.hi
-                };
-                let full: f64 = type_width(type_);
-                if full <= 0.0f64 {
-                    {
-                        pass += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < count(layers) {
-                        {
-                            let delta: f64 =
-                                ((num(at(layers, i), c"thickness".as_ptr().cast_mut())
-                                    * (band.hi - band.lo))
-                                    / full)
-                                    * ((if (reverse as i32) != 0 { 1 } else { (-1i32) }) as f64);
-                            let t: f64 =
-                                clamp(0.5f64 - (cursor + delta * 0.5f64) / width, -0.5f64, 1.5f64);
-                            let a: f64 = edge_at(&raw mut q as *mut V, origin, u, t, 0);
-                            let b: f64 = edge_at(&raw mut q as *mut V, origin, u, t, 1);
-                            let loss: f64 = fmax(
-                                0.0f64,
-                                (*(&raw mut covered as *mut f64).offset(0isize))
-                                    + t * ((*(&raw mut covered as *mut f64).offset(1isize))
-                                        - (*(&raw mut covered as *mut f64).offset(0isize))),
-                            );
-                            let area: f64 =
-                                fmax(0.0f64, vertical_strip(w, a, b, bottom, top) - holes - loss);
-                            transmute::<
-                                *mut c_void,
-                                unsafe extern "C" fn(*mut c_void, *mut Json, i32, f64),
-                            >(visit)(context, type_, i, area / 144.0f64);
-                            cursor += delta;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            pass += 1;
+    for (type_, section, bottom, top) in [
+        (lower, WALL_LOWER, 0.0, split),
+        (upper, WALL_UPPER, split, f64::INFINITY),
+    ] {
+        if type_.is_null() {
+            continue;
+        }
+        let holes = slope.voids(w, ops, 0.0, host.len, bottom, top);
+        let mut covered = [0.0; 2];
+        for t in &tees {
+            let half = fmin((t.hi - t.lo) * 0.5, 5.0 * wall_width(t.stem));
+            covered[usize::from(t.side < 0)] += slope.strip(t.s - half, t.s + half, bottom, top);
+        }
+        let band = wall_band(p, w, section);
+        let (mut cursor, sign) = if flag(w, key(c"reverseLayers")) {
+            (band.lo, 1.0)
+        } else {
+            (band.hi, -1.0)
+        };
+        let full = type_width(type_);
+        if full <= 0.0 {
+            continue;
+        }
+        for (i, thickness) in thicknesses(type_).into_iter().enumerate() {
+            let delta = ((thickness * (band.hi - band.lo)) / full) * sign;
+            let t = clamp(0.5 - (cursor + delta * 0.5) / width, -0.5, 1.5);
+            let a = edge_at(&q, &host, t, 0);
+            let b = edge_at(&q, &host, t, 1);
+            let loss = fmax(0.0, covered[0] + t * (covered[1] - covered[0]));
+            let area = fmax(0.0, slope.strip(a, b, bottom, top) - holes - loss);
+            visit(context, type_, i as i32, area / 144.0);
+            cursor += delta;
         }
     }
-    free(tees as *mut c_void);
 }
 
-unsafe fn set_stop(r: *mut Json, key: *mut i8, t: *mut FaceTee) {
-    let stop: *mut Json = put(r, key, node(OBJECT));
-    if t.is_null() {
-        return;
+unsafe fn region_side(r: *mut Json) -> i32 {
+    if is(r, key(c"side"), key(c"right")) {
+        -1
+    } else {
+        1
     }
-    setstr(stop, c"stem".as_ptr().cast_mut(), id((*t).stem));
-    setstr(
-        stop,
-        c"end".as_ptr().cast_mut(),
-        if (*t).end != 0 {
-            c"b".as_ptr().cast_mut()
-        } else {
-            c"a".as_ptr().cast_mut()
-        },
-    );
 }
 
-unsafe fn round_stop(s: f64) -> f64 {
-    return round(s * 1000.0f64) / 1000.0f64;
+unsafe fn set_stop(r: *mut Json, name: *mut i8, t: Option<&FaceTee>) {
+    let stop = put(r, name, node(OBJECT));
+    if let Some(t) = t {
+        setstr(stop, key(c"stem"), id(t.stem));
+        setstr(stop, key(c"end"), end_key(t.at_b));
+    }
+}
+
+fn round_stop(s: f64) -> f64 {
+    round(s * 1000.0) / 1000.0
+}
+
+/// The branches on one face that bound the stretch containing `x`. The first of
+/// several branches at the same position wins.
+fn stops_around(tees: &[FaceTee], side: i32, x: f64) -> (Option<&FaceTee>, Option<&FaceTee>) {
+    let mut before: Option<&FaceTee> = None;
+    let mut after: Option<&FaceTee> = None;
+    for t in tees.iter().filter(|t| t.side == side) {
+        if t.s <= x && before.map_or(true, |old| old.s < t.s) {
+            before = Some(t);
+        }
+        if t.s > x && after.map_or(true, |old| t.s < old.s) {
+            after = Some(t);
+        }
+    }
+    (before, after)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn full_region(p: *mut Json, w: *mut Json, r: *mut Json, x: f64) {
-    let mut n: i32 = 0;
-    let side: i32 =
-        if (is(r, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()) as i32) != 0 {
-            (-1i32)
+    let tees = wall_tees(p, w);
+    let (a, b) = stops_around(&tees, region_side(r), x);
+    setnum(r, key(c"s0"), a.map_or(0.0, |t| round_stop(t.s)));
+    setnum(
+        r,
+        key(c"s1"),
+        round_stop(b.map_or_else(|| length(vec(w)), |t| t.s)),
+    );
+    for (name, stop) in [(key(c"from"), a), (key(c"to"), b)] {
+        if stop.is_some() {
+            set_stop(r, name, stop);
         } else {
-            1
-        };
-    let tees: *mut FaceTee = wall_tees(p, w, &raw mut n);
-    let mut a: *mut FaceTee = null_mut::<FaceTee>();
-    let mut b: *mut FaceTee = null_mut::<FaceTee>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let t: *mut FaceTee = tees.offset(i as isize);
-                if (*t).side != side {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (*t).s <= x && (a.is_null() || (*a).s < (*t).s) {
-                    a = t;
-                }
-                if (*t).s > x && (b.is_null() || (*t).s < (*b).s) {
-                    b = t;
-                }
-            }
-            i += 1;
+            unset(r, name);
         }
     }
-    setnum(
-        r,
-        c"s0".as_ptr().cast_mut(),
-        if !a.is_null() {
-            round_stop((*a).s)
-        } else {
-            0.0f64
-        },
-    );
-    setnum(
-        r,
-        c"s1".as_ptr().cast_mut(),
-        round_stop(if !b.is_null() { (*b).s } else { length(vec(w)) }),
-    );
-    if !a.is_null() {
-        set_stop(r, c"from".as_ptr().cast_mut(), a);
-    } else {
-        unset(r, c"from".as_ptr().cast_mut());
-    }
-    if !b.is_null() {
-        set_stop(r, c"to".as_ptr().cast_mut(), b);
-    } else {
-        unset(r, c"to".as_ptr().cast_mut());
-    }
-    free(tees as *mut c_void);
 }
 
-unsafe fn find_stop(
-    list: *mut FaceTee,
-    n: i32,
-    stop: *mut Json,
-    x: f64,
-    side: i32,
-) -> *mut FaceTee {
-    let mut fallback: *mut FaceTee = null_mut::<FaceTee>();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let t: *mut FaceTee = list.offset(i as isize);
-                if (is(stop, c"stem".as_ptr().cast_mut(), id((*t).stem)) as i32) != 0
-                    && (*t).end
-                        == (is(stop, c"end".as_ptr().cast_mut(), c"b".as_ptr().cast_mut()) as i32)
-                {
-                    return t;
-                }
-                if fabs((*t).s - x) < 0.01f64 && (fallback.is_null() || (*t).side == side) {
-                    fallback = t;
-                }
-            }
-            i += 1;
+/// Match a saved stop by wall and end. Otherwise use a branch at its position,
+/// with the last one on the same face taking priority.
+unsafe fn find_stop(list: &[FaceTee], stop: *mut Json, x: f64, side: i32) -> Option<&FaceTee> {
+    let at_b = is(stop, key(c"end"), key(c"b"));
+    let mut fallback = None;
+    for t in list {
+        if t.at_b == at_b && is(stop, key(c"stem"), id(t.stem)) {
+            return Some(t);
+        }
+        if fabs(t.s - x) < 0.01 && (fallback.is_none() || t.side == side) {
+            fallback = Some(t);
         }
     }
-    return fallback;
+    fallback
 }
 
 unsafe fn settle_region(p: *mut Json, w: *mut Json, r: *mut Json) -> bool {
-    if !carries_region(w) || (*id(r)) == 0 {
+    let (s0, s1) = (key(c"s0"), key(c"s1"));
+    if !carries_region(w) || *id(r) == 0 {
         return false;
     }
-    let len: f64 = length(vec(w));
-    let h: f64 = num(w, c"thickness".as_ptr().cast_mut());
-    if !flag(r, c"full".as_ptr().cast_mut()) {
-        let a: f64 = fmax(
-            -h,
-            fmin(
-                num(r, c"s0".as_ptr().cast_mut()),
-                num(r, c"s1".as_ptr().cast_mut()),
-            ),
-        );
-        let b: f64 = fmin(
-            len + h,
-            fmax(
-                num(r, c"s0".as_ptr().cast_mut()),
-                num(r, c"s1".as_ptr().cast_mut()),
-            ),
-        );
-        if b - a < 0.5f64
-            || fabs(num(r, c"y0".as_ptr().cast_mut()) - num(r, c"y1".as_ptr().cast_mut())) < 0.5f64
-        {
+    let len = length(vec(w));
+    if !flag(r, key(c"full")) {
+        let h = num(w, key(c"thickness"));
+        let a = fmax(-h, fmin(num(r, s0), num(r, s1)));
+        let b = fmin(len + h, fmax(num(r, s0), num(r, s1)));
+        if b - a < 0.5 || fabs(num(r, key(c"y0")) - num(r, key(c"y1"))) < 0.5 {
             return false;
         }
-        if a != num(r, c"s0".as_ptr().cast_mut()) {
-            setnum(r, c"s0".as_ptr().cast_mut(), a);
+        if a != num(r, s0) {
+            setnum(r, s0, a);
         }
-        if b != num(r, c"s1".as_ptr().cast_mut()) {
-            setnum(r, c"s1".as_ptr().cast_mut(), b);
+        if b != num(r, s1) {
+            setnum(r, s1, b);
         }
         return true;
     }
-    let mut n: i32 = 0;
-    let side: i32 =
-        if (is(r, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()) as i32) != 0 {
-            (-1i32)
-        } else {
-            1
-        };
-    let tees: *mut FaceTee = if !get(r, c"from".as_ptr().cast_mut()).is_null()
-        || !get(r, c"to".as_ptr().cast_mut()).is_null()
-    {
-        wall_tees(p, w, &raw mut n)
+    let side = region_side(r);
+    let tees = if get(r, key(c"from")).is_null() && get(r, key(c"to")).is_null() {
+        Vec::new()
     } else {
-        null_mut::<FaceTee>()
+        wall_tees(p, w)
     };
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let key: *mut i8 = if k != 0 {
-                    c"to".as_ptr().cast_mut()
-                } else {
-                    c"from".as_ptr().cast_mut()
-                };
-                let offset: *mut i8 = if k != 0 {
-                    c"s1".as_ptr().cast_mut()
-                } else {
-                    c"s0".as_ptr().cast_mut()
-                };
-                let stop: *mut Json = get(r, key);
-                let mut x: f64 = num(r, offset);
-                if !stop.is_null() {
-                    let stem: *mut Json = find_id(
-                        get(p, c"walls".as_ptr().cast_mut()),
-                        text(stop, c"stem".as_ptr().cast_mut()),
-                    );
-                    let t: *mut FaceTee = find_stop(tees, n, stop, x, side);
-                    if (!stem.is_null()
-                        && dist(
-                            pt(
-                                stem,
-                                if (is(stop, c"end".as_ptr().cast_mut(), c"b".as_ptr().cast_mut())
-                                    as i32)
-                                    != 0
-                                {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            ),
-                            pt(
-                                w,
-                                if k != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            ),
-                        ) < 0.01f64)
-                    {
-                        unset(r, key);
-                    } else if !t.is_null() {
-                        x = (*t).s;
-                        if !is(stop, c"stem".as_ptr().cast_mut(), id((*t).stem))
-                            || !is(
-                                stop,
-                                c"end".as_ptr().cast_mut(),
-                                if (*t).end != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            )
-                        {
-                            set_stop(r, key, t);
-                        }
-                    } else if (*text(stop, c"stem".as_ptr().cast_mut())) != 0 {
-                        set_stop(r, key, null_mut::<FaceTee>());
-                    }
-                    if ((if k != 0 {
-                        ((x >= len - 0.01f64) as i32)
-                    } else {
-                        ((x <= 0.01f64) as i32)
-                    }) != 0)
-                    {
-                        unset(r, key);
-                    }
+    for (last, name, offset) in [(false, key(c"from"), s0), (true, key(c"to"), s1)] {
+        let stop = get(r, name);
+        let mut x = num(r, offset);
+        if !stop.is_null() {
+            let stem = find_id(get(p, key(c"walls")), text(stop, key(c"stem")));
+            let stem_end = end_key(is(stop, key(c"end"), key(c"b")));
+            // The stop node is replaced or removed below. Do not read it later.
+            if !stem.is_null() && dist(pt(stem, stem_end), pt(w, end_key(last))) < 0.01 {
+                unset(r, name);
+            } else if let Some(t) = find_stop(&tees, stop, x, side) {
+                x = t.s;
+                if !is(stop, key(c"stem"), id(t.stem)) || !is(stop, key(c"end"), end_key(t.at_b)) {
+                    set_stop(r, name, Some(t));
                 }
-                if get(r, key).is_null() {
-                    x = if k != 0 { len } else { 0.0f64 };
-                }
-                if round_stop(x) != num(r, offset) {
-                    setnum(r, offset, round_stop(x));
-                }
+            } else if *text(stop, key(c"stem")) != 0 {
+                set_stop(r, name, None);
             }
-            k += 1;
+            if if last { x >= len - 0.01 } else { x <= 0.01 } {
+                unset(r, name);
+            }
+        }
+        if get(r, name).is_null() {
+            x = if last { len } else { 0.0 };
+        }
+        if round_stop(x) != num(r, offset) {
+            setnum(r, offset, round_stop(x));
         }
     }
-    free(tees as *mut c_void);
-    return num(r, c"s1".as_ptr().cast_mut()) - num(r, c"s0".as_ptr().cast_mut()) >= 0.5f64;
+    num(r, s1) - num(r, s0) >= 0.5
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn normalize_regions(p: *mut Json) {
-    let regions: *mut Json = get(p, c"wallRegions".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(regions) - 1;
-        while i >= 0 {
-            {
-                let r: *mut Json = at(regions, i);
-                if !settle_region(p, host(p, r), r) {
-                    erase(p, r);
-                }
-            }
-            i -= 1;
+    let regions = get(p, key(c"wallRegions"));
+    // Erasing shortens the list, so look every region up again.
+    for i in (0..count(regions)).rev() {
+        let r = at(regions, i);
+        if !settle_region(p, host(p, r), r) {
+            erase(p, r);
         }
     }
+}
+
+/// The parts of [lo, hi] on one face that no branch covers.
+fn exposed_spans(mut lo: f64, hi: f64, side: i32, tees: &[FaceTee]) -> Vec<Range1> {
+    let mut spans = Vec::new();
+    for t in tees.iter().filter(|t| t.side == side) {
+        if !(hi - lo >= 0.01) {
+            break;
+        }
+        if t.hi <= lo || t.lo >= hi {
+            continue;
+        }
+        if t.lo - lo >= 0.01 {
+            spans.push(Range1 { lo, hi: t.lo });
+        }
+        lo = fmax(lo, t.hi);
+    }
+    if hi - lo >= 0.01 {
+        spans.push(Range1 { lo, hi });
+    }
+    spans
 }
 
 #[no_mangle]
@@ -2448,592 +1725,448 @@ pub unsafe extern "C" fn region_spans(
     q: *mut V,
     out: *mut *mut Range1,
 ) -> i32 {
-    (*out) = null_mut::<Range1>();
+    *out = null_mut();
     if !carries_region(w) {
         return 0;
     }
-    let mut n: i32 = 0;
-    let side: i32 =
-        if (is(r, c"side".as_ptr().cast_mut(), c"right".as_ptr().cast_mut()) as i32) != 0 {
-            (-1i32)
-        } else {
-            1
-        };
-    let tees: *mut FaceTee = wall_tees(p, w, &raw mut n);
-    let mut a: f64 = num(r, c"s0".as_ptr().cast_mut());
-    let mut b: f64 = num(r, c"s1".as_ptr().cast_mut());
-    let mut lo: f64 = fmin(a, b);
-    let mut hi: f64 = fmax(a, b);
-    if flag(r, c"full".as_ptr().cast_mut()) {
-        let start: *mut Json = get(r, c"from".as_ptr().cast_mut());
-        let end: *mut Json = get(r, c"to".as_ptr().cast_mut());
-        let first: *mut FaceTee = if !start.is_null() {
-            find_stop(tees, n, start, a, side)
-        } else {
-            null_mut::<FaceTee>()
-        };
-        let last: *mut FaceTee = if !end.is_null() {
-            find_stop(tees, n, end, b, side)
-        } else {
-            null_mut::<FaceTee>()
-        };
+    let side = region_side(r);
+    let tees = wall_tees(p, w);
+    let a = num(r, key(c"s0"));
+    let b = num(r, key(c"s1"));
+    let mut lo = fmin(a, b);
+    let mut hi = fmax(a, b);
+    if flag(r, key(c"full")) {
+        let start = get(r, key(c"from"));
+        let end = get(r, key(c"to"));
+        // A stop on the opposite face ends the region at its centerline.
         lo = if start.is_null() {
-            (-(1e+300f64 as f32) as f64)
+            f64::NEG_INFINITY
         } else {
-            (if first.is_null() {
-                a
-            } else {
-                (if (*first).side == side {
-                    (*first).lo
-                } else {
-                    (*first).s
-                })
-            })
+            find_stop(&tees, start, a, side).map_or(a, |t| if t.side == side { t.lo } else { t.s })
         };
         hi = if end.is_null() {
             f64::INFINITY
         } else {
-            (if last.is_null() {
-                b
-            } else {
-                (if (*last).side == side {
-                    (*last).hi
-                } else {
-                    (*last).s
-                })
-            })
+            find_stop(&tees, end, b, side).map_or(b, |t| if t.side == side { t.hi } else { t.s })
         };
     }
-    let u: V = unit(vec(w));
-    let o: V = pt(w, c"a".as_ptr().cast_mut());
-    a = dot(
-        sub(*q.offset((if side == 1 { 0 } else { 3 }) as isize), o),
-        u,
-    );
-    b = dot(
-        sub(*q.offset((if side == 1 { 1 } else { 2 }) as isize), o),
-        u,
-    );
+    let wall = Host::read(w);
+    let ends = if side == 1 { [0, 1] } else { [3, 2] };
+    let [a, b] = ends.map(|i| wall.position(*q.add(i)));
     lo = fmax(lo, fmin(a, b));
     hi = fmin(hi, fmax(a, b));
-    let spans: *mut Range1 = (resize(
-        null_mut::<c_void>(),
-        (((n as usize) + 1usize) * size_of::<Range1>()),
-    ) as *mut Range1);
-    let mut count0: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n && hi - lo >= 0.01f64 {
-            {
-                let t: FaceTee = *tees.offset(i as isize);
-                if t.side != side || t.hi <= lo || t.lo >= hi {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if t.lo - lo >= 0.01f64 {
-                    (*spans.offset({
-                        let place = &raw mut count0;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = Range1 { lo: lo, hi: t.lo };
-                }
-                lo = fmax(lo, t.hi);
-            }
-            i += 1;
-        }
-    }
-    if hi - lo >= 0.01f64 {
-        (*spans.offset({
-            let place = &raw mut count0;
-            let old = *place;
-            *place += 1;
-            old
-        } as isize)) = Range1 { lo: lo, hi: hi };
-    }
-    free(tees as *mut c_void);
-    (*out) = spans;
-    return count0;
+    let spans = exposed_spans(lo, hi, side, &tees);
+    *out = export(&spans);
+    spans.len() as i32
 }
 
-unsafe extern "C" fn cmp_double(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-unsafe fn cut(l: *mut Line, x: f64) {
-    if (*l).n == (*l).cap {
-        (*l).cap = if (*l).cap != 0 { (2 * (*l).cap) } else { 4 };
-        (*l).cuts = (resize(
-            (*l).cuts as *mut c_void,
-            (((*l).cap as usize) * size_of::<f64>()),
-        ) as *mut f64);
-    }
-    (*(*l).cuts.offset({
-        let place = &raw mut (*l).n;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = x;
-}
-
-unsafe fn vertex(nodes: *mut Vertex, n: *mut i32, p: V) -> i32 {
-    {
-        let mut i: i32 = (*n) - 1;
-        while i >= 0 {
-            {
-                let d: V = sub((*nodes.offset(i as isize)).p, p);
-                if dot(d, d) <= 0.25f64 {
-                    return i;
-                }
-            }
-            i -= 1;
-        }
-    }
-    (*nodes.offset(*n as isize)).p = p;
-    (*nodes.offset(*n as isize)).first = -1i32;
-    return {
-        let place = n;
-        let old = *place;
-        *place += 1;
-        old
+fn label_point(ring: &[V], area: f64) -> V {
+    let Some(&first) = ring.first() else {
+        return v(0.0, 0.0);
     };
+    if fabs(area) < 1e-9 {
+        return first;
+    }
+    let mut c = v(0.0, 0.0);
+    for (a, b) in sides(ring.iter().copied()) {
+        c = add(c, mul(add(a, b), cross(a, b)));
+    }
+    c = mul(c, 1.0 / (6.0 * area));
+    if contains(ring, c) {
+        return c;
+    }
+    // The centroid can fall outside. Use the middle of the widest inside run.
+    let mut xs = Vec::with_capacity(ring.len());
+    let mut best = 0.0;
+    let b = bounds_of(ring);
+    for row in 1..12 {
+        let y = b.lo.y + ((b.hi.y - b.lo.y) * row as f64) / 12.0;
+        xs.clear();
+        for (a, z) in sides(ring.iter().copied()) {
+            if (a.y > y) != (z.y > y) {
+                xs.push(a.x + ((z.x - a.x) * (y - a.y)) / (z.y - a.y));
+            }
+        }
+        xs.sort_unstable_by(|a, b| order(*a, *b));
+        for run in xs.chunks_exact(2) {
+            if run[1] - run[0] > best {
+                best = run[1] - run[0];
+                c = v((run[1] + run[0]) * 0.5, y);
+            }
+        }
+    }
+    c
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn polygon_label(p: *mut V, n: i32, area: f64) -> V {
-    if n <= 0 || fabs(area) < 1e-09f64 {
-        return if n > 0 {
-            (*p.offset(0isize))
-        } else {
-            v(0.0f64, 0.0f64)
-        };
-    }
-    let mut c: V = zeroed::<V>();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: V = *p.offset(i as isize);
-                let b: V = *p.offset(((i + 1) % n) as isize);
-                c = add(c, mul(add(a, b), cross(a, b)));
-            }
-            i += 1;
+    label_point(view(p, n), area)
+}
+
+/// The smallest ring containing a point, or -1.
+fn smallest_ring<'a>(rings: impl Iterator<Item = (Bounds, f64, &'a [V])>, p: V) -> i32 {
+    let mut best = -1;
+    let mut best_area = 0.0;
+    for (i, (b, area, ring)) in rings.enumerate() {
+        if b.valid && (p.x < b.lo.x || p.x > b.hi.x || p.y < b.lo.y || p.y > b.hi.y) {
+            continue;
+        }
+        if (best < 0 || area < best_area) && contains(ring, p) {
+            best = i as i32;
+            best_area = area;
         }
     }
-    c = mul(c, 1.0f64 / (6.0f64 * area));
-    if inside(c, p, n) {
-        return c;
-    }
-    let xs: *mut f64 =
-        (resize(null_mut::<c_void>(), (size_of::<f64>() * (n as usize))) as *mut f64);
-    let mut best: f64 = 0.0f64;
-    let mut b: Bounds = zeroed::<Bounds>();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            include(&raw mut b, *p.offset(i as isize));
-            i += 1;
-        }
-    }
-    {
-        let mut row: i32 = 1;
-        while row < 12 {
-            {
-                let y: f64 = b.lo.y + ((b.hi.y - b.lo.y) * (row as f64)) / 12.0f64;
-                let mut m: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let a: V = *p.offset(i as isize);
-                            let z: V = *p.offset(((i + 1) % n) as isize);
-                            if ((a.y > y) as i32) != ((z.y > y) as i32) {
-                                (*xs.offset({
-                                    let place = &raw mut m;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                } as isize)) = a.x + ((z.x - a.x) * (y - a.y)) / (z.y - a.y);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                qsort(
-                    xs as *mut c_void,
-                    m as usize,
-                    size_of::<f64>(),
-                    cmp_double as *mut c_void,
-                );
-                {
-                    let mut j: i32 = 1;
-                    while j < m {
-                        if (*xs.offset(j as isize)) - (*xs.offset((j - 1) as isize)) > best {
-                            best = (*xs.offset(j as isize)) - (*xs.offset((j - 1) as isize));
-                            c = v(
-                                ((*xs.offset(j as isize)) + (*xs.offset((j - 1) as isize)))
-                                    * 0.5f64,
-                                y,
-                            );
-                        }
-                        j += 2;
-                    }
-                }
-            }
-            row += 1;
-        }
-    }
-    free(xs as *mut c_void);
-    return c;
+    best
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn room_at(f: *mut Faces, p: V) -> i32 {
-    let mut best: i32 = -1i32;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*f).n {
-            {
-                let r: *mut Room = (*f).room.offset(i as isize);
-                if (((*r).bounds.valid as i32) != 0
-                    && (p.x < (*r).bounds.lo.x
-                        || p.x > (*r).bounds.hi.x
-                        || p.y < (*r).bounds.lo.y
-                        || p.y > (*r).bounds.hi.y))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((best < 0 || (*r).area < (*(*f).room.offset(best as isize)).area)
-                    && (inside(p, (*r).p, (*r).n) as i32) != 0)
-                {
-                    best = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    return best;
+    let rooms = view((*f).room, (*f).n).iter();
+    smallest_ring(rooms.map(|r| (r.bounds, r.area, view(r.p, r.n))), p)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn free_faces(f: *mut Faces) {
-    {
-        let mut i: i32 = 0;
-        while i < (*f).n {
-            {
-                free((*(*f).room.offset(i as isize)).p as *mut c_void);
-                free((*(*f).room.offset(i as isize)).edges as *mut c_void);
-            }
-            i += 1;
-        }
+    for r in view((*f).room, (*f).n) {
+        free(r.p as *mut c_void);
+        free(r.edges as *mut c_void);
     }
     free((*f).room as *mut c_void);
     free((*f).edge as *mut c_void);
-    memset(f as *mut c_void, 0, size_of::<Faces>());
+    f.write(zeroed());
 }
 
-unsafe extern "C" fn smaller_room(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Room = *(a as *mut *mut Room);
-    let y: *mut Room = *(b as *mut *mut Room);
-    return (if (*x).area != (*y).area {
-        (if (*x).area > (*y).area { 1 } else { (-1i32) })
-    } else {
-        (((x > y) as i32) - ((x < y) as i32))
+/// A wall centerline and the distances where other walls cross it.
+struct Line {
+    a: V,
+    b: V,
+    u: V,
+    len: f64,
+    half: f64,
+    wall: *mut Json,
+    cuts: Vec<f64>,
+}
+
+struct Vertex {
+    p: V,
+    first: Option<usize>,
+}
+
+/// One direction of a stretch. The opposite direction has index `i ^ 1`.
+struct Half {
+    start: usize,
+    end: usize,
+    sibling: Option<usize>,
+    next: Option<usize>,
+    seen: bool,
+    dir: V,
+    half: f64,
+}
+
+/// A traced room in owned memory. Edge k is stretch k/2, reversed when odd.
+struct Face {
+    ring: Vec<V>,
+    edges: Vec<i32>,
+    area: f64,
+    standard_area: f64,
+    bounds: Bounds,
+    tag: *mut Json,
+}
+
+const CUT_LIMIT: usize = 32768;
+
+/// Split lines where they meet. Returns false for a plan over the limit.
+fn cut_lines(lines: &mut [Line]) -> bool {
+    let mut cuts = 2 * lines.len();
+    for i in 0..lines.len() {
+        let (head, rest) = lines.split_at_mut(i + 1);
+        let a = &mut head[i];
+        for b in rest {
+            let det = cross(a.u, b.u);
+            if fabs(det) < 1e-8 {
+                continue;
+            }
+            let diff = sub(b.a, a.a);
+            let s = cross(diff, b.u) / det;
+            let t = cross(diff, a.u) / det;
+            if s < -0.5 || s > a.len + 0.5 || t < -0.5 || t > b.len + 0.5 {
+                continue;
+            }
+            if s > 0.5 && s < a.len - 0.5 {
+                a.cuts.push(s);
+                cuts += 1;
+            }
+            if t > 0.5 && t < b.len - 0.5 {
+                b.cuts.push(t);
+                cuts += 1;
+            }
+            if cuts > CUT_LIMIT {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Points within half an inch share a vertex. The latest match wins.
+fn vertex(nodes: &mut Vec<Vertex>, p: V) -> usize {
+    let near = nodes.iter().rposition(|node| {
+        let d = sub(node.p, p);
+        dot(d, d) <= 0.25
     });
+    near.unwrap_or_else(|| {
+        nodes.push(Vertex { p, first: None });
+        nodes.len() - 1
+    })
 }
 
-// Use wall centerlines so a tag still belongs to its room when a new
-// finish covers the anchor. An enclosed room gets first choice of tags.
-
-unsafe fn match_rooms(f: *mut Faces, tags: *mut Json, level: *mut i8) {
-    if count(tags) == 0 || (*f).n == 0 {
-        return;
-    }
-    let left: *mut *mut Json = (resize(
-        null_mut::<c_void>(),
-        (size_of::<*mut Json>() * (count(tags) as usize)),
-    ) as *mut *mut Json);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(tags) {
-            if is(at(tags, i), c"levelId".as_ptr().cast_mut(), level) {
-                (*left.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = at(tags, i);
+/// Build the stretches between cuts, with a half-edge for each direction.
+fn link_lines(lines: &mut [Line]) -> (Vec<Vertex>, Vec<Half>, Vec<Stretch>) {
+    let mut nodes = Vec::new();
+    let mut halves: Vec<Half> = Vec::new();
+    let mut edges = Vec::new();
+    for l in lines {
+        l.cuts.sort_unstable_by(|a, b| order(*a, *b));
+        let last = l.cuts.len() - 1;
+        let mut ia = vertex(&mut nodes, l.a);
+        for (j, &s) in l.cuts.iter().enumerate().skip(1) {
+            let end = if j == last {
+                l.b
+            } else {
+                add(l.a, mul(l.u, s))
+            };
+            let ib = vertex(&mut nodes, end);
+            if ia == ib {
+                continue;
             }
-            i += 1;
+            let (a, b) = (nodes[ia].p, nodes[ib].p);
+            edges.push(Stretch {
+                a,
+                b,
+                wall: l.wall,
+                left: -1,
+                right: -1,
+            });
+            for (start, end, sign) in [(ia, ib, 1.0), (ib, ia, -1.0)] {
+                let index = halves.len();
+                halves.push(Half {
+                    start,
+                    end,
+                    sibling: nodes[start].first.replace(index),
+                    next: None,
+                    seen: false,
+                    dir: mul(unit(sub(b, a)), sign),
+                    half: l.half,
+                });
+            }
+            ia = ib;
         }
     }
-    if n != 0 {
-        let order: *mut *mut Room = (resize(
-            null_mut::<c_void>(),
-            (size_of::<*mut Room>() * ((*f).n as usize)),
-        ) as *mut *mut Room);
-        let mut max_edges: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < (*f).n {
-                {
-                    (*order.offset(i as isize)) = (*f).room.offset(i as isize);
-                    if (*(*order.offset(i as isize))).n > max_edges {
-                        max_edges = (*(*order.offset(i as isize))).n;
-                    }
-                }
-                i += 1;
-            }
-        }
-        qsort(
-            order as *mut c_void,
-            (*f).n as usize,
-            size_of::<*mut Room>(),
-            smaller_room as *mut c_void,
-        );
-        let center: *mut V = (resize(
-            null_mut::<c_void>(),
-            (size_of::<V>() * (max_edges as usize)),
-        ) as *mut V);
-        {
-            let mut i: i32 = 0;
-            while i < (*f).n {
-                {
-                    let r: *mut Room = *order.offset(i as isize);
-                    {
-                        let mut j: i32 = 0;
-                        while j < (*r).n {
-                            {
-                                let k: i32 = *(*r).edges.offset(j as isize);
-                                let e: Stretch = *(*f).edge.offset((k / 2) as isize);
-                                (*center.offset(j as isize)) = if (k & 1) != 0 { e.b } else { e.a };
-                            }
-                            j += 1;
-                        }
-                    }
-                    {
-                        let mut j: i32 = 0;
-                        'cycle5: while j < n {
-                            if !(*left.offset(j as isize)).is_null()
-                                && (inside(
-                                    pt(*left.offset(j as isize), c"at".as_ptr().cast_mut()),
-                                    center,
-                                    (*r).n,
-                                ) as i32)
-                                    != 0
-                            {
-                                (*r).tag = *left.offset(j as isize);
-                                (*left.offset(j as isize)) = null_mut::<Json>();
-                                break 'cycle5;
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        free(center as *mut c_void);
-        free(order as *mut c_void);
-    }
-    free(left as *mut c_void);
+    (nodes, halves, edges)
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Direction {
-    pub angle: f64,
-    pub half: i32,
-}
-unsafe extern "C" fn by_heading(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Direction = a as *mut Direction;
-    let y: *mut Direction = b as *mut Direction;
-    return if (*x).angle < (*y).angle {
-        (-1i32)
-    } else {
-        (if (*x).angle > (*y).angle {
-            1
-        } else {
-            ((*x).half - (*y).half)
-        })
-    };
+/// The half-edges leaving a vertex, newest first.
+fn leaving<'a>(node: &Vertex, halves: &'a [Half]) -> impl Iterator<Item = usize> + 'a {
+    std::iter::successors(node.first, move |&i| halves[i].sibling)
 }
 
 /* A dead-end partition changes neither the outline nor the measured room.
 Keep it as a stretch for picking, materials and temporary dimensions. */
 
-unsafe fn order_faces(nodes: *mut Vertex, nn: i32, h: *mut Half, m: i32, order: *mut i32) -> i32 {
-    let degree: *mut i32 =
-        (resize(null_mut::<c_void>(), (size_of::<i32>() * (nn as usize))) as *mut i32);
-    let queue: *mut i32 =
-        (resize(null_mut::<c_void>(), (size_of::<i32>() * (nn as usize))) as *mut i32);
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < nn {
-            {
-                (*degree.offset(i as isize)) = 0;
-                {
-                    let mut j: i32 = (*nodes.offset(i as isize)).first;
-                    while j >= 0 {
-                        *degree.offset(i as isize) += 1;
-                        j = (*h.offset(j as isize)).sibling;
-                    }
-                }
-                if (*degree.offset(i as isize)) == 1 {
-                    (*queue.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = i;
-                }
+/// Prune dead ends, then link each half-edge to the next one around its face.
+/// Returns the remaining half-edges in the order to trace them.
+fn order_faces(nodes: &[Vertex], halves: &mut [Half]) -> Vec<usize> {
+    let mut degree: Vec<usize> = nodes
+        .iter()
+        .map(|node| leaving(node, halves).count())
+        .collect();
+    let mut queue: Vec<usize> = (0..nodes.len()).filter(|&i| degree[i] == 1).collect();
+    let mut head = 0;
+    while let Some(&i) = queue.get(head) {
+        head += 1;
+        if degree[i] != 1 {
+            continue;
+        }
+        let only = leaving(&nodes[i], halves).find(|&j| !halves[j].seen);
+        if let Some(j) = only {
+            halves[j].seen = true;
+            halves[j ^ 1].seen = true;
+            degree[i] = 0;
+            let end = halves[j].end;
+            degree[end] -= 1;
+            if degree[end] == 1 {
+                queue.push(end);
             }
-            i += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < n {
-            {
-                let node_index: i32 = *queue.offset(i as isize);
-                if (*degree.offset(node_index as isize)) != 1 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                {
-                    let mut j: i32 = (*nodes.offset(node_index as isize)).first;
-                    'cycle4: while j >= 0 {
-                        {
-                            if (*h.offset(j as isize)).seen {
-                                {
-                                    j = (*h.offset(j as isize)).sibling;
-                                    continue 'cycle4;
-                                }
-                            }
-                            (*h.offset(j as isize)).seen = {
-                                let value = true;
-                                (*h.offset((j ^ 1) as isize)).seen = value;
-                                value
-                            };
-                            (*degree.offset(node_index as isize)) = 0;
-                            if {
-                                let place = degree.offset((*h.offset(j as isize)).end as isize);
-                                *place -= 1;
-                                *place
-                            } == 1
-                            {
-                                (*queue.offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                } as isize)) = (*h.offset(j as isize)).end;
-                            }
-                            break 'cycle4;
-                        }
-                        j = (*h.offset(j as isize)).sibling;
-                    }
-                }
-            }
-            i += 1;
+    let mut order_ = Vec::with_capacity(halves.len());
+    let mut dirs = Vec::new();
+    for (node, &degree) in nodes.iter().zip(&degree) {
+        if degree < 2 {
+            continue;
+        }
+        dirs.clear();
+        dirs.extend(
+            leaving(node, halves)
+                .filter(|&j| !halves[j].seen)
+                .map(|j| (halves[j].dir.y.atan2(halves[j].dir.x), j)),
+        );
+        dirs.sort_unstable_by(|a, b| order(a.0, b.0).then(a.1.cmp(&b.1)));
+        let mut previous = dirs.last().map(|dir| dir.1);
+        for &(_, j) in &dirs {
+            halves[j ^ 1].next = previous.replace(j);
+            order_.push(j);
         }
     }
-    free(queue as *mut c_void);
-    let dirs: *mut Direction = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Direction>() * (m as usize)),
-    ) as *mut Direction);
-    let mut out: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle5: while i < nn {
-            {
-                if ((*degree.offset(i as isize)) < 2) {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                n = 0;
-                {
-                    let mut j: i32 = (*nodes.offset(i as isize)).first;
-                    while j >= 0 {
-                        if !(*h.offset(j as isize)).seen {
-                            (*dirs.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
-                                old
-                            } as isize)) = Direction {
-                                angle: atan2(
-                                    (*h.offset(j as isize)).dir.y,
-                                    (*h.offset(j as isize)).dir.x,
-                                ),
-                                half: j,
-                            };
-                        }
-                        j = (*h.offset(j as isize)).sibling;
-                    }
-                }
-                qsort(
-                    dirs as *mut c_void,
-                    n as usize,
-                    size_of::<Direction>(),
-                    by_heading as *mut c_void,
-                );
-                {
-                    let mut k: i32 = 0;
-                    while k < n {
-                        {
-                            let half: i32 = (*dirs.offset(k as isize)).half;
-                            (*h.offset((half ^ 1) as isize)).next = (*dirs
-                                .offset((if k != 0 { (k - 1) } else { (n - 1) }) as isize))
-                            .half;
-                            (*order.offset({
-                                let place = &raw mut out;
-                                let old = *place;
-                                *place += 1;
-                                old
-                            } as isize)) = half;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    free(dirs as *mut c_void);
-    free(degree as *mut c_void);
-    return out;
+    order_
 }
 
-unsafe fn room_corner(prev: V, p: V, a: Half, b: Half) -> V {
-    let x: V = add(prev, mul(perp(a.dir), a.half));
-    let y: V = add(p, mul(perp(b.dir), b.half));
-    let det: f64 = cross(a.dir, b.dir);
-    if fabs(det) < 1e-08f64 {
+/// Offset a room corner to the finished faces. Keep sharp joints from spiking.
+fn room_corner(prev: V, p: V, a: &Half, b: &Half) -> V {
+    let x = add(prev, mul(perp(a.dir), a.half));
+    let y = add(p, mul(perp(b.dir), b.half));
+    let det = cross(a.dir, b.dir);
+    if fabs(det) < 1e-8 {
         return y;
     }
-    let q: V = add(x, mul(a.dir, cross(sub(y, x), b.dir) / det));
-    let miter: f64 = 6.0f64 * fmax(fabs(a.half), fabs(b.half));
-    return if dist(q, p) <= miter { q } else { y };
+    let q = add(x, mul(a.dir, cross(sub(y, x), b.dir) / det));
+    let miter = 6.0 * fmax(fabs(a.half), fabs(b.half));
+    if dist(q, p) <= miter {
+        q
+    } else {
+        y
+    }
+}
+
+/// Walk every closed loop once. Counterclockwise loops are rooms, clockwise
+/// loops are the outer boundaries, returned here as counterclockwise rings.
+fn trace_faces(
+    nodes: &[Vertex],
+    halves: &mut [Half],
+    edges: &mut [Stretch],
+) -> (Vec<Face>, Vec<Vec<V>>) {
+    let mut faces: Vec<Face> = Vec::new();
+    let mut outer = Vec::new();
+    let mut walk = Vec::new();
+    for first in order_faces(nodes, halves) {
+        if halves[first].seen {
+            continue;
+        }
+        walk.clear();
+        let mut signed_area = 0.0;
+        let mut current = Some(first);
+        while let Some(j) = current.filter(|&j| !halves[j].seen) {
+            let h = &mut halves[j];
+            h.seen = true;
+            walk.push(j);
+            signed_area += cross(nodes[h.start].p, nodes[h.end].p);
+            current = h.next;
+        }
+        if current != Some(first) || walk.len() < 3 || fabs(signed_area) <= 1.0 {
+            continue;
+        }
+        let mut a = &halves[walk[walk.len() - 1]];
+        let mut ring = Vec::with_capacity(walk.len());
+        for &j in &walk {
+            let b = &halves[j];
+            ring.push(room_corner(nodes[a.start].p, nodes[b.start].p, a, b));
+            a = b;
+        }
+        if signed_area < 0.0 {
+            ring.reverse();
+            outer.push(ring);
+            continue;
+        }
+        let area = sides(ring.iter().copied()).fold(0.0, |sum, (a, b)| sum + cross(a, b) / 2.0);
+        if area <= 1.0 {
+            continue;
+        }
+        for &j in &walk {
+            let edge = &mut edges[j / 2];
+            if j % 2 != 0 {
+                edge.right = faces.len() as i32;
+            } else {
+                edge.left = faces.len() as i32;
+            }
+        }
+        faces.push(Face {
+            edges: walk.iter().map(|&j| j as i32).collect(),
+            area,
+            standard_area: 0.0,
+            bounds: bounds_of(&ring),
+            ring,
+            tag: null_mut(),
+        });
+    }
+    (faces, outer)
+}
+
+fn directed(edges: &[Stretch], k: i32) -> (V, V) {
+    let e = &edges[k as usize / 2];
+    if k & 1 != 0 {
+        (e.b, e.a)
+    } else {
+        (e.a, e.b)
+    }
+}
+
+// Use wall centerlines so a tag still belongs to its room when a new
+// finish covers the anchor. An enclosed room gets first choice of tags.
+
+fn match_rooms(faces: &mut [Face], edges: &[Stretch], mut tags: Vec<(V, *mut Json)>) {
+    let mut by_size: Vec<&mut Face> = faces.iter_mut().collect();
+    by_size.sort_by(|a, b| order(a.area, b.area));
+    let mut centers = Vec::new();
+    for face in by_size {
+        centers.clear();
+        centers.extend(face.edges.iter().map(|&k| directed(edges, k).0));
+        if let Some(i) = tags.iter().position(|tag| contains(&centers, tag.0)) {
+            face.tag = tags.remove(i).1;
+        }
+    }
+}
+
+/// Give a stretch outside every loop the room it stands in.
+fn fill_sides(faces: &[Face], edges: &mut [Stretch], halves: &[Half]) {
+    let room_of = |p| smallest_ring(faces.iter().map(|f| (f.bounds, f.area, &f.ring[..])), p);
+    for (i, s) in edges.iter_mut().enumerate() {
+        let center = mul(add(s.a, s.b), 0.5);
+        let off = mul(perp(unit(sub(s.b, s.a))), halves[2 * i].half + 1.0);
+        if s.left < 0 {
+            s.left = room_of(add(center, off));
+        }
+        if s.right < 0 {
+            s.right = room_of(sub(center, off));
+        }
+    }
+}
+
+/// Measure to interior centerlines and to the outside of exterior walls.
+fn standard_area(face: &Face, edges: &[Stretch], halves: &[Half]) -> f64 {
+    let reach = |k: i32| {
+        let e = &edges[k as usize / 2];
+        if e.left < 0 || e.right < 0 {
+            -halves[k as usize].half
+        } else {
+            0.0
+        }
+    };
+    let Some(&(mut ia)) = face.edges.last() else {
+        return 0.0;
+    };
+    let mut corners = face.edges.iter().map(|&ib| {
+        let x = directed(edges, ia).0;
+        let (y, z) = directed(edges, ib);
+        let q = join(y, unit(sub(y, x)), reach(ia), y, unit(sub(z, y)), reach(ib));
+        ia = ib;
+        q
+    });
+    fabs(doubled_area(&mut corners)) * 0.5
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn detect(plan: *mut Json, level: *mut i8) -> Faces {
-    return detect_boundaries(plan, level, null_mut::<Json>());
+    detect_boundaries(plan, level, null_mut())
 }
 
 #[no_mangle]
@@ -3042,465 +2175,152 @@ pub unsafe extern "C" fn detect_boundaries(
     level: *mut i8,
     outer: *mut Json,
 ) -> Faces {
-    let mut f: Faces = zeroed::<Faces>();
-    let walls: *mut Json = get(plan, c"walls".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    let lines: *mut Line = (resize(
-        null_mut::<c_void>(),
-        ((count(walls) as usize) * size_of::<Line>()),
-    ) as *mut Line);
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if (!is(w, c"levelId".as_ptr().cast_mut(), level)
-                    || (flag(w, c"noRoomDef".as_ptr().cast_mut()) as i32) != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"slab-footing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || length(vec(w)) < 0.51f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if n == 8192 {
-                    f.limited = true;
-                    break 'cycle1;
-                }
-                let mut l: Line = Line {
-                    a: pt(w, c"a".as_ptr().cast_mut()),
-                    b: pt(w, c"b".as_ptr().cast_mut()),
-                    u: unit(vec(w)),
-                    len: length(vec(w)),
-                    w: w,
-                    n: 0,
-                    cap: 0,
-                    cuts: null_mut::<f64>(),
-                };
-                cut(&raw mut l, 0.0f64);
-                cut(&raw mut l, l.len);
-                (*lines.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = l;
-            }
-            i += 1;
+    let mut limited = false;
+    let mut lines = Vec::new();
+    for &w in items(get(plan, key(c"walls"))) {
+        let d = vec(w);
+        if !is(w, key(c"levelId"), level)
+            || flag(w, key(c"noRoomDef"))
+            || is(w, key(c"kind"), key(c"slab-footing"))
+            || length(d) < 0.51
+        {
+            continue;
+        }
+        if lines.len() == 8192 {
+            limited = true;
+            break;
+        }
+        let len = length(d);
+        lines.push(Line {
+            a: pt(w, key(c"a")),
+            b: pt(w, key(c"b")),
+            u: unit(d),
+            len,
+            half: num(w, key(c"thickness")) / 2.0,
+            wall: w,
+            cuts: vec![0.0, len],
+        });
+    }
+    if limited || !cut_lines(&mut lines) {
+        return Faces {
+            edge: export(&[]),
+            limited: true,
+            ..zeroed()
+        };
+    }
+    let (nodes, mut halves, mut edges) = link_lines(&mut lines);
+    let (mut faces, boundaries) = trace_faces(&nodes, &mut halves, &mut edges);
+    if !outer.is_null() {
+        for ring in boundaries {
+            push(outer, ring_node(ring.into_iter()));
         }
     }
-    let mut cuts: i32 = 2 * n;
-    {
-        let mut i: i32 = 0;
-        while i < n && !f.limited {
-            {
-                let mut j: i32 = i + 1;
-                'cycle3: while j < n {
-                    {
-                        let a: *mut Line = lines.offset(i as isize);
-                        let b: *mut Line = lines.offset(j as isize);
-                        let det: f64 = cross((*a).u, (*b).u);
-                        if fabs(det) < 1e-08f64 {
-                            {
-                                j += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        let diff: V = sub((*b).a, (*a).a);
-                        let s: f64 = cross(diff, (*b).u) / det;
-                        let t: f64 = cross(diff, (*a).u) / det;
-                        if s < (-0.5f64)
-                            || s > (*a).len + 0.5f64
-                            || t < (-0.5f64)
-                            || t > (*b).len + 0.5f64
-                        {
-                            {
-                                j += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        if s > 0.5f64 && s < (*a).len - 0.5f64 {
-                            cut(a, s);
-                            cuts += 1;
-                        }
-                        if t > 0.5f64 && t < (*b).len - 0.5f64 {
-                            cut(b, t);
-                            cuts += 1;
-                        }
-                        if cuts > 32768 {
-                            f.limited = true;
-                            break 'cycle3;
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            i += 1;
+    let tags = items(get(plan, key(c"roomTags"))).iter();
+    let tags = tags
+        .filter(|&&tag| is(tag, key(c"levelId"), level))
+        .map(|&tag| (pt(tag, key(c"at")), tag))
+        .collect();
+    match_rooms(&mut faces, &edges, tags);
+    fill_sides(&faces, &mut edges, &halves);
+    for i in 0..faces.len() {
+        faces[i].standard_area = standard_area(&faces[i], &edges, &halves);
+    }
+    let rooms: Vec<Room> = faces
+        .iter()
+        .map(|face| Room {
+            p: export(&face.ring),
+            label: label_point(&face.ring, face.area),
+            n: face.ring.len() as i32,
+            area: face.area,
+            tag: face.tag,
+            edges: export(&face.edges),
+            standard_area: face.standard_area,
+            bounds: face.bounds,
+        })
+        .collect();
+    Faces {
+        room: if rooms.is_empty() {
+            null_mut()
+        } else {
+            export(&rooms)
+        },
+        n: rooms.len() as i32,
+        edge: export(&edges),
+        edges: edges.len() as i32,
+        ..zeroed()
+    }
+}
+
+/// Whether a point is inside a ring or within .01 of its border.
+fn touches_ring(points: impl Iterator<Item = V>, q: V) -> bool {
+    let mut hit = false;
+    for (a, b) in sides(points) {
+        if dist(q, closest(q, a, b)) < 0.01 {
+            return true;
+        }
+        if (a.y > q.y) != (b.y > q.y) && a.x + ((q.y - a.y) * (b.x - a.x)) / (b.y - a.y) > q.x {
+            hit = !hit;
         }
     }
-    let nodes: *mut Vertex = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Vertex>() * (cuts as usize) * (2u64 as usize)),
-    ) as *mut Vertex);
-    let h: *mut Half = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Half>() * (cuts as usize) * (2u64 as usize)),
-    ) as *mut Half);
-    f.edge = (resize(
-        null_mut::<c_void>(),
-        (size_of::<Stretch>() * (cuts as usize)),
-    ) as *mut Stretch);
-    let mut nn: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let l: Line = *lines.offset(i as isize);
-                qsort(
-                    l.cuts as *mut c_void,
-                    l.n as usize,
-                    size_of::<f64>(),
-                    cmp_double as *mut c_void,
-                );
-                let mut ia: i32 = vertex(nodes, &raw mut nn, l.a);
-                {
-                    let mut j: i32 = 1;
-                    'cycle5: while j < l.n && !f.limited {
-                        {
-                            let ib: i32 = vertex(
-                                nodes,
-                                &raw mut nn,
-                                if j == l.n - 1 {
-                                    l.b
-                                } else {
-                                    add(l.a, mul(l.u, *l.cuts.offset(j as isize)))
-                                },
-                            );
-                            if ia == ib {
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let e: i32 = {
-                                let place = &raw mut f.edges;
-                                let old = *place;
-                                *place += 1;
-                                old
-                            };
-                            let a: V = (*nodes.offset(ia as isize)).p;
-                            let b: V = (*nodes.offset(ib as isize)).p;
-                            (*f.edge.offset(e as isize)) = Stretch {
-                                a: a,
-                                b: b,
-                                wall: l.w,
-                                left: -1i32,
-                                right: -1i32,
-                            };
-                            {
-                                let mut k: i32 = 0;
-                                while k < 2 {
-                                    {
-                                        let s: i32 = if k != 0 { ib } else { ia };
-                                        (*h.offset((e * 2 + k) as isize)) = Half {
-                                            start: s,
-                                            end: if k != 0 { ia } else { ib },
-                                            sibling: (*nodes.offset(s as isize)).first,
-                                            next: -1i32,
-                                            seen: false,
-                                            dir: mul(
-                                                unit(sub(b, a)),
-                                                (if k != 0 { (-1i32) } else { 1 }) as f64,
-                                            ),
-                                            half: num(l.w, c"thickness".as_ptr().cast_mut())
-                                                / 2.0f64,
-                                        };
-                                        (*nodes.offset(s as isize)).first = e * 2 + k;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            ia = ib;
-                        }
-                        j += 1;
-                    }
-                }
-                free(l.cuts as *mut c_void);
-            }
-            i += 1;
-        }
-    }
-    free(lines as *mut c_void);
-    let m: i32 = f.edges * 2;
-    let order: *mut i32 =
-        (resize(null_mut::<c_void>(), (size_of::<i32>() * (m as usize))) as *mut i32);
-    let total: i32 = order_faces(nodes, nn, h, m, order);
-    let loop_: *mut i32 =
-        (resize(null_mut::<c_void>(), (size_of::<i32>() * (m as usize))) as *mut i32);
-    {
-        let mut step: i32 = 0;
-        'cycle7: while step < total {
-            {
-                let i: i32 = *order.offset(step as isize);
-                if (*h.offset(i as isize)).seen {
-                    {
-                        step += 1;
-                        continue 'cycle7;
-                    }
-                }
-                let mut j: i32 = i;
-                let mut k: i32 = 0;
-                let mut signed_area: f64 = 0.0f64;
-                while !(*h.offset(j as isize)).seen {
-                    (*h.offset(j as isize)).seen = true;
-                    (*loop_.offset({
-                        let place = &raw mut k;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = j;
-                    signed_area += cross(
-                        (*nodes.offset((*h.offset(j as isize)).start as isize)).p,
-                        (*nodes.offset((*h.offset(j as isize)).end as isize)).p,
-                    );
-                    j = (*h.offset(j as isize)).next;
-                }
-                if j != i
-                    || k < 3
-                    || fabs(signed_area) <= 1.0f64
-                    || (signed_area < 0.0f64 && outer.is_null())
-                {
-                    {
-                        step += 1;
-                        continue 'cycle7;
-                    }
-                }
-                let poly: *mut V =
-                    (resize(null_mut::<c_void>(), ((k as usize) * size_of::<V>())) as *mut V);
-                let mut area: f64 = 0.0f64;
-                {
-                    let mut t: i32 = 0;
-                    while t < k {
-                        {
-                            let a: Half =
-                                *h.offset(*loop_.offset((((t + k) - 1) % k) as isize) as isize);
-                            let b: Half = *h.offset(*loop_.offset(t as isize) as isize);
-                            let p: V = (*nodes.offset(b.start as isize)).p;
-                            (*poly.offset(t as isize)) =
-                                room_corner((*nodes.offset(a.start as isize)).p, p, a, b);
-                        }
-                        t += 1;
-                    }
-                }
-                {
-                    let mut t: i32 = 0;
-                    while t < k {
-                        area += cross(
-                            *poly.offset(t as isize),
-                            *poly.offset(((t + 1) % k) as isize),
-                        ) / 2.0f64;
-                        t += 1;
-                    }
-                }
-                if signed_area < 0.0f64 {
-                    let ring: *mut Json = node(ARRAY);
-                    {
-                        let mut t: i32 = k - 1;
-                        while t >= 0 {
-                            push(ring, point(*poly.offset(t as isize)));
-                            t -= 1;
-                        }
-                    }
-                    push(outer, ring);
-                    free(poly as *mut c_void);
-                    {
-                        step += 1;
-                        continue 'cycle7;
-                    }
-                }
-                if area <= 1.0f64 {
-                    free(poly as *mut c_void);
-                    {
-                        step += 1;
-                        continue 'cycle7;
-                    }
-                }
-                {
-                    let mut t: i32 = 0;
-                    while t < k {
-                        {
-                            let s: *mut Stretch =
-                                f.edge.offset(((*loop_.offset(t as isize)) / 2) as isize);
-                            if ((*loop_.offset(t as isize)) & 1) != 0 {
-                                (*s).right = f.n;
-                            } else {
-                                (*s).left = f.n;
-                            }
-                        }
-                        t += 1;
-                    }
-                }
-                f.room = (resize(
-                    f.room as *mut c_void,
-                    (size_of::<Room>() * ((f.n + 1) as usize)),
-                ) as *mut Room);
-                let edges: *mut i32 =
-                    (resize(null_mut::<c_void>(), ((k as usize) * size_of::<i32>())) as *mut i32);
-                memcpy(
-                    edges as *mut c_void,
-                    loop_ as *mut c_void,
-                    ((k as usize) * size_of::<i32>()),
-                );
-                let room: *mut Room = f.room.offset({
-                    let place = &raw mut f.n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize);
-                (*room) = Room {
-                    p: poly,
-                    label: polygon_label(poly, k, area),
-                    n: k,
-                    area: area,
-                    tag: null_mut::<Json>(),
-                    edges: edges,
-                    ..zeroed()
-                };
-                {
-                    let mut t: i32 = 0;
-                    while t < k {
-                        include(&raw mut (*room).bounds, *poly.offset(t as isize));
-                        t += 1;
-                    }
-                }
-            }
-            step += 1;
-        }
-    }
-    free(order as *mut c_void);
-    free(nodes as *mut c_void);
-    free(loop_ as *mut c_void);
-    free(h as *mut c_void);
-    match_rooms(
-        &raw mut f,
-        get(plan, c"roomTags".as_ptr().cast_mut()),
-        level,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < f.edges {
-            {
-                let s: *mut Stretch = f.edge.offset(i as isize);
-                let center: V = mul(add((*s).a, (*s).b), 0.5f64);
-                let off: V = mul(
-                    perp(unit(sub((*s).b, (*s).a))),
-                    num((*s).wall, c"thickness".as_ptr().cast_mut()) / 2.0f64 + 1.0f64,
-                );
-                if (*s).left < 0 {
-                    (*s).left = room_at(&raw mut f, add(center, off));
-                }
-                if (*s).right < 0 {
-                    (*s).right = room_at(&raw mut f, sub(center, off));
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < f.n {
-            {
-                let r: *mut Room = f.room.offset(i as isize);
-                let mut first: V = zeroed::<V>();
-                let mut prev: V = zeroed::<V>();
-                let mut standard: f64 = 0.0f64;
-                {
-                    let mut j: i32 = 0;
-                    while j < (*r).n {
-                        {
-                            let ia: i32 =
-                                *(*r).edges.offset((((j + (*r).n) - 1) % (*r).n) as isize);
-                            let ib: i32 = *(*r).edges.offset(j as isize);
-                            let a: Stretch = *f.edge.offset((ia / 2) as isize);
-                            let b: Stretch = *f.edge.offset((ib / 2) as isize);
-                            let x: V = if (ia & 1) != 0 { a.b } else { a.a };
-                            let y: V = if (ib & 1) != 0 { b.b } else { b.a };
-                            let z: V = if (ib & 1) != 0 { b.a } else { b.b };
-                            let ha: f64 = if a.left < 0 || a.right < 0 {
-                                ((-num(a.wall, c"thickness".as_ptr().cast_mut())) * 0.5f64)
-                            } else {
-                                0.0f64
-                            };
-                            let hb: f64 = if b.left < 0 || b.right < 0 {
-                                ((-num(b.wall, c"thickness".as_ptr().cast_mut())) * 0.5f64)
-                            } else {
-                                0.0f64
-                            };
-                            let q: V = join(y, unit(sub(y, x)), ha, y, unit(sub(z, y)), hb);
-                            if j == 0 {
-                                first = q;
-                            } else {
-                                standard += cross(prev, q);
-                            }
-                            prev = q;
-                        }
-                        j += 1;
-                    }
-                }
-                (*r).standard_area = fabs(standard + cross(prev, first)) * 0.5f64;
-            }
-            i += 1;
-        }
-    }
-    return f;
+    hit
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn in_outline(ring: *mut Json, q: V) -> bool {
-    if count(ring) < 3 || count(ring) > 8192 {
-        return false;
-    }
-    let mut hit: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            {
-                let a: V = xy(at(ring, i));
-                let b: V = xy(at(ring, (i + 1) % count(ring)));
-                if dist(q, closest(q, a, b)) < 0.01f64 {
-                    return true;
-                }
-                if ((a.y > q.y) as i32) != ((b.y > q.y) as i32)
-                    && a.x + ((q.y - a.y) * (b.x - a.x)) / (b.y - a.y) > q.x
-                {
-                    hit = !hit;
-                }
-            }
-            i += 1;
-        }
-    }
-    return hit;
-}
-
-unsafe extern "C" fn by_span_start(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = (*(a as *mut Range1)).lo;
-    let y: f64 = (*(b as *mut Range1)).lo;
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-unsafe extern "C" fn by_cut(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
+    (3..=8192).contains(&count(ring)) && touches_ring(ring_points(ring), q)
 }
 
 /* Intersection with an infinite line, including collinear boundary edges. */
+
+/// Project the ring on the line, pair the crossings, then merge what overlaps.
+fn line_spans(
+    points: impl Iterator<Item = V>,
+    origin: V,
+    u: V,
+    limit: Range1,
+    cap: usize,
+) -> Vec<Range1> {
+    let mut hits = Vec::new();
+    let mut spans = Vec::new();
+    let projected = points.map(|p| {
+        let p = sub(p, origin);
+        let y = cross(u, p);
+        v(dot(p, u), if fabs(y) < 1e-7 { 0.0 } else { y })
+    });
+    for (p, q) in sides(projected) {
+        if (p.y > 0.0) != (q.y > 0.0) {
+            hits.push(p.x + ((q.x - p.x) * p.y) / (p.y - q.y));
+        } else if p.y == 0.0 && q.y == 0.0 {
+            spans.push(Range1 {
+                lo: fmin(p.x, q.x),
+                hi: fmax(p.x, q.x),
+            });
+        }
+    }
+    hits.sort_unstable_by(|a, b| order(*a, *b));
+    spans.extend(hits.chunks_exact(2).map(|hit| Range1 {
+        lo: hit[0],
+        hi: hit[1],
+    }));
+    spans.sort_unstable_by(|a, b| order(a.lo, b.lo));
+    let mut out: Vec<Range1> = Vec::with_capacity(spans.len().min(cap));
+    for span in spans {
+        let r = Range1 {
+            lo: fmax(limit.lo, span.lo),
+            hi: fmin(limit.hi, span.hi),
+        };
+        if r.hi <= r.lo + 1e-6 {
+            continue;
+        }
+        let room = out.len() < cap;
+        match out.last_mut() {
+            Some(last) if r.lo <= last.hi + 1e-6 => last.hi = fmax(last.hi, r.hi),
+            _ if room => out.push(r),
+            _ => {}
+        }
+    }
+    out
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn ring_spans(
@@ -3512,313 +2332,199 @@ pub unsafe extern "C" fn ring_spans(
     out: *mut Range1,
     cap: i32,
 ) -> i32 {
-    let n: i32 = count(ring);
-    if n < 3 || n > 8192 || hi <= lo || cap < 1 {
+    if !(3..=8192).contains(&count(ring)) || hi <= lo || cap < 1 {
         return 0;
     }
-    let mut local: [f64; 128] = [0.0; 128];
-    let x: *mut f64 = ((if (n <= ((size_of::<[f64; 128]>() / size_of::<f64>()) as i32)) {
-        ((&raw mut local as *mut f64) as *mut c_void)
-    } else {
-        resize(null_mut::<c_void>(), (size_of::<f64>() * (n as usize)))
-    }) as *mut f64);
-    let mut small: [Range1; 192] = [zeroed::<Range1>(); 192];
-    let a: *mut Range1 = ((if n <= 128 {
-        ((&raw mut small as *mut Range1) as *mut c_void)
-    } else {
-        resize(
-            null_mut::<c_void>(),
-            (size_of::<Range1>() * 2usize * (n as usize)),
-        )
-    }) as *mut Range1);
-    let mut hits: i32 = 0;
-    let mut m: i32 = 0;
-    let mut k: i32 = 0;
-    let u: V = unit(dir);
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            {
-                let p: V = sub(xy(at(ring, i)), origin);
-                let q: V = sub(xy(at(ring, (i + 1) % n)), origin);
-                let x0: f64 = dot(p, u);
-                let x1: f64 = dot(q, u);
-                let mut y0: f64 = cross(u, p);
-                let mut y1: f64 = cross(u, q);
-                if fabs(y0) < 1e-07f64 {
-                    y0 = 0.0f64;
-                }
-                if fabs(y1) < 1e-07f64 {
-                    y1 = 0.0f64;
-                }
-                if ((y0 > 0.0f64) as i32) != ((y1 > 0.0f64) as i32) {
-                    (*x.offset({
-                        let place = &raw mut hits;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = x0 + ((x1 - x0) * y0) / (y0 - y1);
-                } else if y0 == 0.0 && y1 == 0.0 {
-                    (*a.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = Range1 {
-                        lo: fmin(x0, x1),
-                        hi: fmax(x0, x1),
-                    };
-                }
-            }
-            i += 1;
-        }
+    let limit = Range1 { lo, hi };
+    let spans = line_spans(ring_points(ring), origin, unit(dir), limit, cap as usize);
+    for (slot, &span) in output(out, cap).iter_mut().zip(&spans) {
+        slot.write(span);
     }
-    qsort(
-        x as *mut c_void,
-        hits as usize,
-        size_of::<f64>(),
-        by_cut as *mut c_void,
-    );
-    {
-        let mut i: i32 = 1;
-        while i < hits {
-            (*a.offset({
-                let place = &raw mut m;
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = Range1 {
-                lo: *x.offset((i - 1) as isize),
-                hi: *x.offset(i as isize),
-            };
-            i += 2;
-        }
-    }
-    qsort(
-        a as *mut c_void,
-        m as usize,
-        size_of::<Range1>(),
-        by_span_start as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < m {
-            {
-                let r: Range1 = Range1 {
-                    lo: fmax(lo, (*a.offset(i as isize)).lo),
-                    hi: fmin(hi, (*a.offset(i as isize)).hi),
-                };
-                if r.hi <= r.lo + 1e-06f64 {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if (k != 0 && r.lo <= (*out.offset((k - 1) as isize)).hi + 1e-06f64) {
-                    (*out.offset((k - 1) as isize)).hi =
-                        fmax((*out.offset((k - 1) as isize)).hi, r.hi);
-                } else if k < cap {
-                    (*out.offset({
-                        let place = &raw mut k;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = r;
-                }
-            }
-            i += 1;
-        }
-    }
-    if a != (&raw mut small as *mut Range1) {
-        free(a as *mut c_void);
-    }
-    if x != (&raw mut local as *mut f64) {
-        free(x as *mut c_void);
-    }
-    return k;
+    spans.len() as i32
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
 struct AreaRing {
-    pub q: *mut V,
-    pub n: i32,
-    pub box_: Bounds,
-    pub second: bool,
+    q: Vec<V>,
+    box_: Bounds,
+    second: bool,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Areas {
-    pub rings: *mut AreaRing,
-    pub n: i32,
-    pub operation: i32,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
+
 struct OutlineEdge {
-    pub a: V,
-    pub b: V,
-    pub used: bool,
-}
-unsafe fn area_test(set: *mut Areas, p: V) -> bool {
-    let mut in_: [bool; 2] = [false; 2];
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*set).n {
-            {
-                let a: *mut AreaRing = (*set).rings.offset(i as isize);
-                if ((*(&raw mut in_ as *mut bool).offset((*a).second as isize) as i32) != 0
-                    || p.x < (*a).box_.lo.x
-                    || p.y < (*a).box_.lo.y
-                    || p.x > (*a).box_.hi.x
-                    || p.y > (*a).box_.hi.y)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if inside(p, (*a).q, (*a).n) {
-                    if (*set).operation == SHAPE_UNION {
-                        return true;
-                    }
-                    if (*set).operation == SHAPE_DIFFERENCE && ((*a).second as i32) != 0 {
-                        return false;
-                    }
-                    (*(&raw mut in_ as *mut bool).offset((*a).second as isize)) = true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return (if (*set).operation == SHAPE_INTERSECTION {
-        (((*(&raw mut in_ as *mut bool).offset(0isize) as i32) != 0
-            && (*(&raw mut in_ as *mut bool).offset(1isize) as i32) != 0) as i32)
-    } else {
-        (*(&raw mut in_ as *mut bool).offset(0isize) as i32)
-    }) != 0;
+    a: V,
+    b: V,
+    used: bool,
 }
 
-unsafe fn push_edge(edges: *mut OutlineEdge, n: *mut i32, a: V, b: V) -> bool {
-    if dist(a, b) < 1e-06f64 {
-        return true;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*n) {
-            if (fabs((*edges.offset(i as isize)).a.x - a.x) < 1e-06f64
-                && dist((*edges.offset(i as isize)).a, a) < 1e-06f64
-                && dist((*edges.offset(i as isize)).b, b) < 1e-06f64)
-            {
-                return true;
-            }
-            i += 1;
+fn area_test(rings: &[AreaRing], operation: i32, p: V) -> bool {
+    let mut hit = [false; 2];
+    for r in rings {
+        let b = &r.box_;
+        if hit[usize::from(r.second)]
+            || p.x < b.lo.x
+            || p.y < b.lo.y
+            || p.x > b.hi.x
+            || p.y > b.hi.y
+            || !contains(&r.q, p)
+        {
+            continue;
         }
+        if operation == SHAPE_UNION {
+            return true;
+        }
+        if operation == SHAPE_DIFFERENCE && r.second {
+            return false;
+        }
+        hit[usize::from(r.second)] = true;
     }
-    if (*n) >= 8192 {
-        return false;
-    }
-    (*edges.offset({
-        let place = n;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = OutlineEdge {
-        a: a,
-        b: b,
-        used: false,
-    };
-    return true;
+    hit[0] && (operation != SHAPE_INTERSECTION || hit[1])
 }
 
-unsafe fn trace_borders(e: *mut OutlineEdge, n: i32) -> *mut Json {
-    let points: *mut V =
-        (resize(null_mut::<c_void>(), (((n + 1) as usize) * size_of::<V>())) as *mut V);
-    let out: *mut Json = node(ARRAY);
+/// Add a border once. Returns None when the result is too complex.
+fn push_edge(edges: &mut Vec<OutlineEdge>, a: V, b: V) -> Option<()> {
+    if dist(a, b) < 1e-6
+        || edges
+            .iter()
+            .any(|e| fabs(e.a.x - a.x) < 1e-6 && dist(e.a, a) < 1e-6 && dist(e.b, b) < 1e-6)
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                if (*e.offset(i as isize)).used {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+        return Some(());
+    }
+    if edges.len() >= 8192 {
+        return None;
+    }
+    edges.push(OutlineEdge { a, b, used: false });
+    Some(())
+}
+
+/// Distances along a side, starting at `start`, where other rings meet it.
+fn side_cuts(rings: &[AreaRing], own: usize, start: V, end: V, axis: V, cuts: &mut Vec<f64>) {
+    let len = dist(start, end);
+    cuts.clear();
+    cuts.extend([0.0, len]);
+    for (k, s) in rings.iter().enumerate() {
+        if k == own
+            || s.box_.lo.x > fmax(start.x, end.x) + 1e-6
+            || s.box_.hi.x < fmin(start.x, end.x) - 1e-6
+            || s.box_.lo.y > fmax(start.y, end.y) + 1e-6
+            || s.box_.hi.y < fmin(start.y, end.y) - 1e-6
+        {
+            continue;
+        }
+        for (a, b) in sides(s.q.iter().copied()) {
+            let p = sub(a, start);
+            let d = sub(b, a);
+            let det = cross(axis, d);
+            if fabs(det) < 1e-9 {
+                if fabs(cross(axis, p)) > 1e-7 {
+                    continue;
                 }
-                let mut m: i32 = 0;
-                let mut k: i32 = i;
-                'cycle2: loop {
-                    if k < 0 || m >= n {
-                        free(points as *mut c_void);
-                        drop(out);
-                        return null_mut::<Json>();
-                    }
-                    let a: V = (*e.offset(k as isize)).a;
-                    let b: V = (*e.offset(k as isize)).b;
-                    (*points.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = a;
-                    (*e.offset(k as isize)).used = true;
-                    if (dist(b, (*e.offset(i as isize)).a) < 1e-05f64) {
-                        break 'cycle2;
-                    }
-                    let mut best: i32 = -1i32;
-                    let mut angle: f64 = -10i32 as f64;
-                    {
-                        let mut j: i32 = 0;
-                        while j < n {
-                            if (!(*e.offset(j as isize)).used
-                                && fabs((*e.offset(j as isize)).a.x - b.x) < 1e-05f64
-                                && dist((*e.offset(j as isize)).a, b) < 1e-05f64)
-                            {
-                                let x: V = sub(b, a);
-                                let y: V = sub((*e.offset(j as isize)).b, b);
-                                let turn: f64 = atan2(cross(x, y), dot(x, y));
-                                if turn > angle {
-                                    angle = turn;
-                                    best = j;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    k = best;
-                }
-                if m < 3 || fabs(ring_area(points, m)) < 1e-05f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ring: *mut Json = node(ARRAY);
-                {
-                    let mut j: i32 = 0;
-                    while j < m {
-                        {
-                            let a: V = *points.offset((((j + m) - 1) % m) as isize);
-                            let b: V = *points.offset(j as isize);
-                            let c: V = *points.offset(((j + 1) % m) as isize);
-                            if dist(b, closest(b, a, c)) > 1e-06f64 {
-                                push(ring, point(b));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if count(ring) >= 3 {
-                    push(out, ring);
-                } else {
-                    drop(ring);
+                cuts.push(clamp(dot(p, axis), 0.0, len));
+                cuts.push(clamp(dot(add(p, d), axis), 0.0, len));
+            } else {
+                let x = cross(p, d) / det;
+                let y = cross(p, axis) / det;
+                if y >= -1e-8 && y <= 1.0 + 1e-8 && x > 0.0 && x < len {
+                    cuts.push(x);
                 }
             }
-            i += 1;
         }
     }
-    free(points as *mut c_void);
-    return out;
+    cuts.sort_unstable_by(|a, b| order(*a, *b));
+}
+
+/// Cut every side at the other rings and keep the pieces with the result on one
+/// side only. Returns None when the work or the result would be excessive.
+fn boolean_borders(rings: &[AreaRing], operation: i32) -> Option<Vec<OutlineEdge>> {
+    let total: usize = rings.iter().map(|r| r.q.len()).sum();
+    let mut edges = Vec::new();
+    let mut cuts = Vec::new();
+    let mut work = 0;
+    for (i, r) in rings.iter().enumerate() {
+        for (start, end) in sides(r.q.iter().copied()) {
+            let axis = unit(sub(end, start));
+            if dist(start, end) < 1e-6 {
+                continue;
+            }
+            side_cuts(rings, i, start, end, axis, &mut cuts);
+            for piece in cuts.windows(2) {
+                let (x, y) = (piece[0], piece[1]);
+                if y - x < 1e-6 {
+                    continue;
+                }
+                work += total;
+                if work > 64_000_000 {
+                    return None;
+                }
+                let mid = add(start, mul(axis, (x + y) / 2.0));
+                let offset = mul(perp(axis), fmin(0.0001, (y - x) * 0.01));
+                let before = area_test(rings, operation, add(mid, offset));
+                let after = area_test(rings, operation, sub(mid, offset));
+                if before == after {
+                    continue;
+                }
+                let from = add(start, mul(axis, x));
+                let to = add(start, mul(axis, y));
+                // Keep the result on the left of each border.
+                let (a, b) = if before { (from, to) } else { (to, from) };
+                push_edge(&mut edges, a, b)?;
+            }
+        }
+    }
+    Some(edges)
+}
+
+/// Join borders into rings, taking the leftmost turn where several meet.
+/// Returns None if a ring stays open.
+fn trace_borders(edges: &mut [OutlineEdge]) -> Option<Vec<Vec<V>>> {
+    let n = edges.len();
+    let mut out = Vec::new();
+    let mut points: Vec<V> = Vec::new();
+    for i in 0..n {
+        if edges[i].used {
+            continue;
+        }
+        points.clear();
+        let mut k = i;
+        loop {
+            if points.len() >= n {
+                return None;
+            }
+            let (a, b) = (edges[k].a, edges[k].b);
+            points.push(a);
+            edges[k].used = true;
+            if dist(b, edges[i].a) < 1e-5 {
+                break;
+            }
+            let mut best = None;
+            let mut angle = -10.0;
+            for (j, e) in edges.iter().enumerate() {
+                if !e.used && fabs(e.a.x - b.x) < 1e-5 && dist(e.a, b) < 1e-5 {
+                    let x = sub(b, a);
+                    let y = sub(e.b, b);
+                    let turn = cross(x, y).atan2(dot(x, y));
+                    if turn > angle {
+                        angle = turn;
+                        best = Some(j);
+                    }
+                }
+            }
+            k = best?;
+        }
+        let m = points.len();
+        if m < 3 || fabs(doubled_area(points.iter().copied()) * 0.5) < 1e-5 {
+            continue;
+        }
+        let ring: Vec<V> = (0..m)
+            .filter(|&j| {
+                let (a, b, c) = (points[(j + m - 1) % m], points[j], points[(j + 1) % m]);
+                dist(b, closest(b, a, c)) > 1e-6
+            })
+            .map(|j| points[j])
+            .collect();
+        if ring.len() >= 3 {
+            out.push(ring);
+        }
+    }
+    Some(out)
 }
 
 #[no_mangle]
@@ -3827,284 +2533,391 @@ pub unsafe extern "C" fn shape_boolean(
     right: *mut Json,
     operation: i32,
 ) -> *mut Json {
-    let mut sets: [*mut Json; 2] = [left, right];
-    let mut total: i32 = 0;
-    let mut loops: i32 = 0;
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let mut i: i32 = 0;
-                while (i < count(*(&raw mut sets as *mut *mut Json).offset(k as isize))) {
-                    {
-                        let n: i32 =
-                            count(at(*(&raw mut sets as *mut *mut Json).offset(k as isize), i));
-                        if n >= 3 {
-                            if n > 4096 - total {
-                                return null_mut::<Json>();
-                            }
-                            total += n;
-                            loops += 1;
-                        }
-                    }
-                    i += 1;
-                }
+    let mut total = 0;
+    let mut rings = Vec::new();
+    for (set, second) in [(left, false), (right, true)] {
+        for &ring in items(set) {
+            let n = items(ring).len();
+            if n < 3 {
+                continue;
             }
-            k += 1;
+            total += n;
+            if total > 4096 {
+                return null_mut();
+            }
+            let q: Vec<V> = ring_points(ring).collect();
+            rings.push(AreaRing {
+                box_: bounds_of(&q),
+                q,
+                second,
+            });
         }
     }
-    if total == 0 {
-        return node(ARRAY);
-    }
-    let mut a: Areas = Areas {
-        rings: (calloc(loops as usize, size_of::<AreaRing>()) as *mut AreaRing),
-        n: 0,
-        operation: operation,
+    let Some(traced) =
+        boolean_borders(&rings, operation).and_then(|mut edges| trace_borders(&mut edges))
+    else {
+        return null_mut();
     };
-    if a.rings.is_null() {
-        return null_mut::<Json>();
+    let out = node(ARRAY);
+    for ring in traced {
+        push(out, ring_node(ring.into_iter()));
     }
-    let q: *mut V = (resize(null_mut::<c_void>(), (size_of::<V>() * (total as usize))) as *mut V);
-    let mut idx: i32 = 0;
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let mut i: i32 = 0;
-                'cycle4: while (i < count(*(&raw mut sets as *mut *mut Json).offset(k as isize))) {
-                    {
-                        let ring: *mut Json =
-                            at(*(&raw mut sets as *mut *mut Json).offset(k as isize), i);
-                        let n: i32 = count(ring);
-                        if n < 3 {
-                            {
-                                i += 1;
-                                continue 'cycle4;
-                            }
-                        }
-                        let r: *mut AreaRing = a.rings.offset({
-                            let place = &raw mut a.n;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        } as isize);
-                        (*r).n = n;
-                        (*r).q = q.offset(idx as isize);
-                        (*r).second = k != 0;
-                        {
-                            let mut j: i32 = 0;
-                            while j < count(ring) {
-                                {
-                                    (*q.offset(idx as isize)) = xy(at(ring, j));
-                                    include(
-                                        &raw mut (*r).box_,
-                                        *q.offset({
-                                            let place = &raw mut idx;
-                                            let old = *place;
-                                            *place += 1;
-                                            old
-                                        }
-                                            as isize),
-                                    );
-                                }
-                                j += 1;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            k += 1;
-        }
-    }
-    let mut count0: i32 = 0;
-    let edges: *mut OutlineEdge =
-        (resize(null_mut::<c_void>(), size_of::<OutlineEdge>() * 8192usize) as *mut OutlineEdge);
-    let cuts: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (size_of::<f64>() * ((2 * total + 2) as usize)),
-    ) as *mut f64);
-    let mut result: *mut Json = null_mut::<Json>();
-    let mut work: usize = 0usize;
-    'to_done: {
-        {
-            let mut i: i32 = 0;
-            while i < a.n {
-                {
-                    let r: AreaRing = *a.rings.offset(i as isize);
-                    {
-                        let mut j: i32 = 0;
-                        'cycle7: while j < r.n {
-                            {
-                                let start: V = *r.q.offset(j as isize);
-                                let end: V = *r.q.offset(((j + 1) % r.n) as isize);
-                                let axis: V = unit(sub(end, start));
-                                let length0: f64 = dist(start, end);
-                                if length0 < 1e-06f64 {
-                                    {
-                                        j += 1;
-                                        continue 'cycle7;
-                                    }
-                                }
-                                (*cuts.offset(0isize)) = 0.0f64;
-                                (*cuts.offset(1isize)) = length0;
-                                let mut n: i32 = 2;
-                                {
-                                    let mut k: i32 = 0;
-                                    'cycle8: while k < a.n {
-                                        {
-                                            let s: AreaRing = *a.rings.offset(k as isize);
-                                            if k == i
-                                                || s.box_.lo.x > fmax(start.x, end.x) + 1e-06f64
-                                                || s.box_.hi.x < fmin(start.x, end.x) - 1e-06f64
-                                                || s.box_.lo.y > fmax(start.y, end.y) + 1e-06f64
-                                                || s.box_.hi.y < fmin(start.y, end.y) - 1e-06f64
-                                            {
-                                                {
-                                                    k += 1;
-                                                    continue 'cycle8;
-                                                }
-                                            }
-                                            {
-                                                let mut t: i32 = 0;
-                                                'cycle9: while t < s.n {
-                                                    {
-                                                        let p: V =
-                                                            sub(*s.q.offset(t as isize), start);
-                                                        let d: V = sub(
-                                                            *s.q.offset(((t + 1) % s.n) as isize),
-                                                            *s.q.offset(t as isize),
-                                                        );
-                                                        let det: f64 = cross(axis, d);
-                                                        if fabs(det) < 1e-09f64 {
-                                                            if fabs(cross(axis, p)) > 1e-07f64 {
-                                                                {
-                                                                    t += 1;
-                                                                    continue 'cycle9;
-                                                                }
-                                                            }
-                                                            (*cuts.offset({
-                                                                let place = &raw mut n;
-                                                                let old = *place;
-                                                                *place += 1;
-                                                                old
-                                                            }
-                                                                as isize)) = clamp(
-                                                                dot(p, axis),
-                                                                0.0f64,
-                                                                length0,
-                                                            );
-                                                            (*cuts.offset({
-                                                                let place = &raw mut n;
-                                                                let old = *place;
-                                                                *place += 1;
-                                                                old
-                                                            }
-                                                                as isize)) = clamp(
-                                                                dot(add(p, d), axis),
-                                                                0.0f64,
-                                                                length0,
-                                                            );
-                                                        } else {
-                                                            let x: f64 = cross(p, d) / det;
-                                                            let y: f64 = cross(p, axis) / det;
-                                                            if y >= (-1e-08f64)
-                                                                && y <= 1.0f64 + 1e-08f64
-                                                                && x > 0.0f64
-                                                                && x < length0
-                                                            {
-                                                                (*cuts.offset({
-                                                                    let place = &raw mut n;
-                                                                    let old = *place;
-                                                                    *place += 1;
-                                                                    old
-                                                                }
-                                                                    as isize)) = x;
-                                                            }
-                                                        }
-                                                    }
-                                                    t += 1;
-                                                }
-                                            }
-                                        }
-                                        k += 1;
-                                    }
-                                }
-                                qsort(
-                                    cuts as *mut c_void,
-                                    n as usize,
-                                    size_of::<f64>(),
-                                    by_cut as *mut c_void,
-                                );
-                                {
-                                    let mut k: i32 = 1;
-                                    'cycle10: while k < n {
-                                        {
-                                            let x: f64 = *cuts.offset((k - 1) as isize);
-                                            let y: f64 = *cuts.offset(k as isize);
-                                            if y - x < 1e-06f64 {
-                                                {
-                                                    k += 1;
-                                                    continue 'cycle10;
-                                                }
-                                            }
-                                            work += total as usize;
-                                            if work > (64000000u32 as usize) {
-                                                break 'to_done;
-                                            }
-                                            let mid: V = add(start, mul(axis, (x + y) / 2.0f64));
-                                            let offset: V =
-                                                mul(perp(axis), fmin(0.0001f64, (y - x) * 0.01f64));
-                                            let before: bool =
-                                                area_test(&raw mut a, add(mid, offset));
-                                            let after: bool =
-                                                area_test(&raw mut a, sub(mid, offset));
-                                            if (before as i32) == (after as i32) {
-                                                {
-                                                    k += 1;
-                                                    continue 'cycle10;
-                                                }
-                                            }
-                                            let from: V = add(start, mul(axis, x));
-                                            let to: V = add(start, mul(axis, y));
-                                            if !push_edge(
-                                                edges,
-                                                &raw mut count0,
-                                                if (before as i32) != 0 { from } else { to },
-                                                if (before as i32) != 0 { to } else { from },
-                                            ) {
-                                                break 'to_done;
-                                            }
-                                        }
-                                        k += 1;
-                                    }
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        result = trace_borders(edges, count0);
-    }
-    free(edges as *mut c_void);
-    free(cuts as *mut c_void);
-    free(q as *mut c_void);
-    free(a.rings as *mut c_void);
-    return result;
+    out
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn polygon_signed_area(ring: *mut Json) -> f64 {
-    let mut area: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            area += cross(xy(at(ring, i)), xy(at(ring, (i + 1) % count(ring))));
-            i += 1;
+    doubled_area(ring_points(ring)) * 0.5
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plan(*mut Json);
+
+    impl Plan {
+        fn new(source: &str) -> Self {
+            let root = unsafe { parse(source.as_ptr().cast_mut().cast(), source.len()) };
+            assert!(!root.is_null());
+            Self(root)
+        }
+
+        fn get(&self, name: &CStr) -> *mut Json {
+            unsafe { get(self.0, key(name)) }
         }
     }
-    return area * 0.5f64;
+
+    impl Drop for Plan {
+        fn drop(&mut self) {
+            unsafe { crate::drop(self.0) }
+        }
+    }
+
+    const SQUARE: [V; 4] = [
+        V { x: 0.0, y: 0.0 },
+        V { x: 10.0, y: 0.0 },
+        V { x: 10.0, y: 10.0 },
+        V { x: 0.0, y: 10.0 },
+    ];
+
+    fn near(a: V, b: V) -> bool {
+        dist(a, b) < 1e-9
+    }
+
+    fn wall(id: &str, a: (f64, f64), b: (f64, f64)) -> String {
+        format!(
+            r#"{{"id":"{id}","levelId":"L","thickness":6,"a":{{"x":{},"y":{}}},"b":{{"x":{},"y":{}}}}}"#,
+            a.0, a.1, b.0, b.1
+        )
+    }
+
+    fn box_walls() -> Vec<String> {
+        vec![
+            wall("s", (0.0, 0.0), (200.0, 0.0)),
+            wall("e", (200.0, 0.0), (200.0, 100.0)),
+            wall("n", (200.0, 100.0), (0.0, 100.0)),
+            wall("w", (0.0, 100.0), (0.0, 0.0)),
+        ]
+    }
+
+    #[test]
+    fn sort_places_equal_elements_like_the_windows_runtime() {
+        unsafe extern "C" fn by_key(a: *const c_void, b: *const c_void) -> i32 {
+            let (a, b) = (*a.cast::<(i32, i32)>(), *b.cast::<(i32, i32)>());
+            a.0.cmp(&b.0) as i32
+        }
+        let mut seed = 12345u32;
+        for n in 0..200 {
+            for spread in [1, 3, 10, 1000] {
+                let mut expected: Vec<(i32, i32)> = (0..n)
+                    .map(|i| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((seed >> 8) as i32 % spread, i)
+                    })
+                    .collect();
+                let mut actual = expected.clone();
+                unsafe {
+                    qsort(
+                        expected.as_mut_ptr().cast(),
+                        expected.len(),
+                        size_of::<(i32, i32)>(),
+                        by_key as *mut c_void,
+                    );
+                }
+                crt_sort(&mut actual, |a, b| a.0.cmp(&b.0));
+                assert_eq!(actual, expected);
+            }
+        }
+        // An inconsistent order must neither panic nor lose an element.
+        let mut odd: Vec<i32> = (0..100).collect();
+        crt_sort(&mut odd, |_, _| Ordering::Greater);
+        crt_sort(&mut odd, |_, _| Ordering::Less);
+        odd.sort_unstable();
+        assert!(odd.iter().copied().eq(0..100));
+    }
+
+    #[test]
+    fn empty_and_null_rings_are_safe() {
+        unsafe {
+            assert!(!inside(v(0.0, 0.0), null_mut(), 0));
+            assert!(near(polygon_label(null_mut(), 0, 1.0), v(0.0, 0.0)));
+            assert_eq!(
+                clip_polygon(null_mut(), 0, v(1.0, 0.0), 0.0, null_mut(), 0),
+                0
+            );
+            assert!(!in_outline(null_mut(), v(0.0, 0.0)));
+            assert_eq!(polygon_signed_area(null_mut()), 0.0);
+        }
+        assert_eq!(sides(std::iter::empty()).count(), 0);
+    }
+
+    #[test]
+    fn clipping_respects_capacity() {
+        let mut out = [MaybeUninit::uninit(); 4];
+        let right = v(1.0, 0.0);
+        assert_eq!(clip(&SQUARE, right, 4.0, &mut out), Some(4));
+        let q = out.map(|p| unsafe { p.assume_init() });
+        assert!(near(q[0], v(4.0, 0.0)) && near(q[3], v(4.0, 10.0)));
+        assert_eq!(clip(&SQUARE, right, 4.0, &mut out[..3]), None);
+        assert_eq!(clip(&SQUARE, right, 11.0, &mut []), Some(0));
+    }
+
+    #[test]
+    fn offsets_follow_winding_and_allow_an_overlapping_output() {
+        unsafe {
+            let mut q = SQUARE;
+            let mut out = [v(0.0, 0.0); 4];
+            assert!(offset_ring(q.as_mut_ptr(), 4, 1.0, out.as_mut_ptr()));
+            assert!(near(out[0], v(1.0, 1.0)) && near(out[2], v(9.0, 9.0)));
+            assert!(!offset_ring(q.as_mut_ptr(), 4, 6.0, out.as_mut_ptr()));
+            let p = q.as_mut_ptr();
+            assert!(offset_ring(p, 4, 1.0, p));
+            assert!(near(q[0], v(1.0, 1.0)) && near(q[2], v(9.0, 9.0)));
+            q = SQUARE;
+            q.reverse();
+            assert!(offset_ring(q.as_mut_ptr(), 4, -1.0, out.as_mut_ptr()));
+            assert!(near(out[3], v(-1.0, -1.0)));
+        }
+    }
+
+    #[test]
+    fn arcs_keep_the_direction_through_the_middle_point() {
+        let (c, sweep) = arc_through(v(1.0, 0.0), v(0.0, 1.0), v(0.0, -1.0)).unwrap();
+        assert!(near(c, v(0.0, 0.0)) && (sweep - 0.75 * TAU).abs() < 1e-12);
+        let (_, sweep) = arc_through(v(1.0, 0.0), v(0.0, -1.0), v(0.0, 1.0)).unwrap();
+        assert!((sweep + 0.75 * TAU).abs() < 1e-12);
+        assert!(arc_through(v(0.0, 0.0), v(1.0, 0.0), v(2.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn a_label_stays_inside_a_concave_room() {
+        let ring = [
+            v(0.0, 0.0),
+            v(30.0, 0.0),
+            v(30.0, 30.0),
+            v(27.0, 30.0),
+            v(27.0, 3.0),
+            v(0.0, 3.0),
+        ];
+        let area = doubled_area(ring.iter().copied()) * 0.5;
+        assert!(contains(&ring, label_point(&ring, area)));
+    }
+
+    #[test]
+    fn line_spans_merge_borders_and_respect_capacity() {
+        let comb = [
+            v(0.0, 0.0),
+            v(50.0, 0.0),
+            v(50.0, 10.0),
+            v(40.0, 10.0),
+            v(40.0, 5.0),
+            v(10.0, 5.0),
+            v(10.0, 10.0),
+            v(0.0, 10.0),
+        ];
+        let limit = Range1 { lo: 2.0, hi: 100.0 };
+        let spans = |y: f64, cap| {
+            line_spans(comb.into_iter(), v(0.0, y), v(1.0, 0.0), limit, cap)
+                .iter()
+                .map(|r| (r.lo, r.hi))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spans(7.0, 8), [(2.0, 10.0), (40.0, 50.0)]);
+        assert_eq!(spans(7.0, 1), [(2.0, 10.0)]);
+        assert_eq!(spans(5.0, 8), [(2.0, 50.0)]);
+        assert!(spans(20.0, 8).is_empty());
+    }
+
+    #[test]
+    fn rooms_ignore_dead_ends_and_claim_tags_and_sides() {
+        let mut walls = box_walls();
+        walls.push(wall("mid", (80.0, 0.0), (80.0, 100.0)));
+        walls.push(wall("stub", (80.0, 50.0), (120.0, 50.0)));
+        let plan = Plan::new(&format!(
+            r#"{{"walls":[{}],"roomTags":[
+                {{"id":"x","levelId":"M","at":{{"x":40,"y":50}}}},
+                {{"id":"b","levelId":"L","at":{{"x":150,"y":50}}}},
+                {{"id":"a","levelId":"L","at":{{"x":40,"y":50}}}}]}}"#,
+            walls.join(",")
+        ));
+        unsafe {
+            let outer = node(ARRAY);
+            let mut f = detect_boundaries(plan.0, key(c"L"), outer);
+            assert_eq!((f.n, f.limited, count(outer)), (2, false, 1));
+            assert!((polygon_signed_area(at(outer, 0)) - 206.0 * 106.0).abs() < 1e-6);
+            crate::drop(outer);
+            let tags = get(plan.0, key(c"roomTags"));
+            let left = room_at(&raw mut f, v(40.0, 50.0));
+            let right = room_at(&raw mut f, v(150.0, 50.0));
+            let rooms = view(f.room, f.n);
+            let (a, b) = (&rooms[left as usize], &rooms[right as usize]);
+            assert_eq!((a.tag, b.tag), (at(tags, 2), at(tags, 1)));
+            assert!((a.area - 74.0 * 94.0).abs() < 1e-6);
+            assert!((b.area - 114.0 * 94.0).abs() < 1e-6);
+            assert!((a.standard_area - 83.0 * 106.0).abs() < 1e-6);
+            // The dead end is kept as a stretch with the same room on each side.
+            let walls = get(plan.0, key(c"walls"));
+            let stub = view(f.edge, f.edges)
+                .iter()
+                .find(|e| e.wall == at(walls, 5))
+                .unwrap();
+            assert_eq!((stub.left, stub.right), (right, right));
+            assert_eq!(room_at(&raw mut f, v(-50.0, 0.0)), -1);
+
+            let mut spans = null_mut();
+            let mid = at(walls, 4);
+            let n = wall_face_spans(walls, mid, &raw mut f, &raw mut spans);
+            let finish = view(spans, n);
+            let found: Vec<_> = finish
+                .iter()
+                .map(|s| (s.left, s.room, s.from.round(), s.to.round()))
+                .collect();
+            let expected = [
+                (true, left, 3.0, 50.0),
+                (true, left, 50.0, 97.0),
+                (false, right, 3.0, 47.0),
+                (false, right, 53.0, 97.0),
+            ];
+            assert_eq!(found, expected);
+            free(spans.cast());
+            free_faces(&raw mut f);
+            assert!(f.room.is_null() && f.edge.is_null() && f.n == 0);
+        }
+    }
+
+    #[test]
+    fn the_index_finds_every_joint_in_plan_order() {
+        let mut walls = Vec::new();
+        for i in 0..60 {
+            let x = ((i * 37) % 60) as f64 * 100.0;
+            walls.push(wall(&format!("a{i}"), (x, 0.0), (x + 100.0, 0.0)));
+            walls.push(wall(&format!("b{i}"), (x, 0.0), (x, 80.0)));
+        }
+        let plan = Plan::new(&format!(r#"{{"walls":[{}]}}"#, walls.join(",")));
+        unsafe {
+            let walls = plan.get(c"walls");
+            let index = wall_index(walls);
+            for &w in items(walls) {
+                let nearby = nearby_walls(index, w);
+                assert!(nearby != walls && count(nearby) < 10);
+                let places: Vec<_> = items(nearby)
+                    .iter()
+                    .map(|w| items(walls).iter().position(|other| other == w).unwrap())
+                    .collect();
+                assert!(places.windows(2).all(|pair| pair[0] < pair[1]));
+                let full = joined_outline(null_mut(), walls, w, WALL_UPPER);
+                let local = joined_outline(null_mut(), nearby, w, WALL_UPPER);
+                for (a, b) in full.into_iter().zip(local) {
+                    assert!(a.x == b.x && a.y == b.y);
+                }
+            }
+            free_wall_index(index);
+            free_wall_index(null_mut());
+            // A short list is returned unchanged.
+            let small = Plan::new("[]");
+            let index = wall_index(small.0);
+            assert_eq!(nearby_walls(index, at(walls, 0)), small.0);
+            free_wall_index(index);
+        }
+    }
+
+    #[test]
+    fn regions_follow_branches() {
+        let mut walls = box_walls();
+        walls.push(wall("mid", (80.0, 0.0), (80.0, 100.0)));
+        let plan = Plan::new(&format!(
+            r#"{{"walls":[{}],"wallRegions":[
+                {{"id":"r","wallId":"s","side":"left","full":true}},
+                {{"id":"gone","wallId":"s","side":"left","s0":5,"s1":5.1,"y0":0,"y1":50}}]}}"#,
+            walls.join(",")
+        ));
+        unsafe {
+            let w = at(plan.get(c"walls"), 0);
+            let r = at(plan.get(c"wallRegions"), 0);
+            full_region(plan.0, w, r, 100.0);
+            assert_eq!((num(r, key(c"s0")), num(r, key(c"s1"))), (80.0, 200.0));
+            assert!(is(get(r, key(c"from")), key(c"stem"), key(c"mid")));
+            assert!(is(get(r, key(c"from")), key(c"end"), key(c"a")));
+            let mut q = joined_outline(plan.0, plan.get(c"walls"), w, WALL_UPPER);
+            let mut spans = null_mut();
+            let n = region_spans(plan.0, w, r, q.as_mut_ptr(), &raw mut spans);
+            let found = view(spans, n);
+            assert_eq!(found.len(), 1);
+            assert!((found[0].lo - 83.0).abs() < 1e-9 && (found[0].hi - 197.0).abs() < 1e-9);
+            free(spans.cast());
+            assert!(settle_region(plan.0, w, r));
+            assert!(!settle_region(plan.0, w, at(plan.get(c"wallRegions"), 1)));
+        }
+    }
+
+    #[test]
+    fn booleans_combine_and_reject_oversized_rings() {
+        let a = Plan::new(r#"[[{"x":0,"y":0},{"x":8,"y":0},{"x":8,"y":8},{"x":0,"y":8}]]"#);
+        let b = Plan::new(r#"[[{"x":4,"y":0},{"x":16,"y":0},{"x":16,"y":4},{"x":4,"y":4}]]"#);
+        let hole = Plan::new(r#"[[{"x":2,"y":2},{"x":4,"y":2},{"x":4,"y":4},{"x":2,"y":4}]]"#);
+        for (other, operation, areas) in [
+            (&b, SHAPE_UNION, vec![96.0]),
+            (&b, SHAPE_INTERSECTION, vec![16.0]),
+            (&b, SHAPE_DIFFERENCE, vec![48.0]),
+            (&hole, SHAPE_DIFFERENCE, vec![64.0, -4.0]),
+        ] {
+            let result = Plan(unsafe { shape_boolean(a.0, other.0, operation) });
+            let rings = unsafe { items(result.0) };
+            assert_eq!(rings.len(), areas.len());
+            for (&ring, area) in rings.iter().zip(areas) {
+                assert!((unsafe { polygon_signed_area(ring) } - area).abs() < 1e-9);
+            }
+        }
+        let many = vec![r#"{"x":1,"y":1}"#; 4097].join(",");
+        let large = Plan::new(&format!("[[{many}]]"));
+        unsafe {
+            assert!(shape_boolean(large.0, null_mut(), SHAPE_UNION).is_null());
+            let empty = Plan(shape_boolean(null_mut(), null_mut(), SHAPE_UNION));
+            assert!(!empty.0.is_null() && count(empty.0) == 0);
+        }
+    }
+
+    #[test]
+    fn finishes_keep_priority_for_the_structural_layer() {
+        let show = layer_lines(&[0.5, 0.5, 4.0, 0.5], 2.0, 5.5, 5.5, 1.0);
+        assert_eq!(show, [false, false, true, false]);
+        assert_eq!(
+            layer_lines(&[0.5, 0.5, 4.0, 0.5], 2.0, 5.5, 5.5, 0.1),
+            [false, true, true, true]
+        );
+        assert!(layer_lines(&[], 0.0, 1.0, 1.0, 1.0).is_empty());
+    }
+
+    #[test]
+    fn framing_shows_only_exposed_faces() {
+        let mut spans = [
+            Range1 { lo: 20.0, hi: 30.0 },
+            Range1 { lo: -5.0, hi: 2.0 },
+            Range1 { lo: 25.0, hi: 40.0 },
+        ];
+        let mut found = Vec::new();
+        uncovered(0.0, 50.0, &mut spans, |a, b| found.push((a, b)));
+        assert_eq!(found, [(2.0, 20.0), (40.0, 50.0)]);
+    }
 }

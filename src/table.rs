@@ -65,12 +65,11 @@ unsafe fn sheet_title(file: *mut c_void, title: *mut i8) {
             }
         }
         if space {
-            (*(&raw mut name as *mut i8).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            name[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = 32 as i8;
+            } as usize] = 32 as i8;
             chars += 1;
             space = false;
         }
@@ -87,7 +86,7 @@ unsafe fn sheet_title(file: *mut c_void, title: *mut i8) {
         };
         chars += used;
     }
-    (*(&raw mut name as *mut i8).offset(n as isize)) = 0 as i8;
+    name[n as usize] = 0 as i8;
     escaped(
         file,
         if n != 0 {
@@ -289,12 +288,12 @@ pub unsafe extern "C" fn start_table(
         excel: strcmp(format, c"xls".as_ptr().cast_mut()) == 0,
         html: strcmp(format, c"html".as_ptr().cast_mut()) == 0,
         tab: strcmp(format, c"txt".as_ptr().cast_mut()) == 0,
-        ..zeroed()
+        ..Default::default()
     };
     if (*t).excel {
         fputs(c"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<?mso-application progid=\"Excel.Sheet\"?><Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\"><DocumentProperties xmlns=\"urn:schemas-microsoft-com:office:office\"><Title>".as_ptr().cast_mut(), f);
         escaped(f, title);
-        let mut now: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+        let mut now: _SYSTEMTIME = _SYSTEMTIME::default();
         GetSystemTime(&raw mut now);
         fprintf(f, c"</Title><Created>%04u-%02u-%02uT%02u:%02u:%02uZ</Created></DocumentProperties><Styles>".as_ptr().cast_mut(),   now .wYear as i32 ,   now .wMonth as i32 ,   now .wDay as i32 ,   now .wHour as i32 ,   now .wMinute as i32 ,   now .wSecond as i32 );
         fputs(c"<Style ss:ID=\"Default\" ss:Name=\"Normal\"><Font ss:FontName=\"Calibri\" ss:Size=\"11\"/></Style><Style ss:ID=\"Group\"><Font ss:Bold=\"1\"/><Interior ss:Pattern=\"Solid\" ss:Color=\"#EFEDE6\"/></Style><Style ss:ID=\"Head\"><Font ss:Bold=\"1\" ss:Color=\"#FFFFFF\"/><Interior ss:Pattern=\"Solid\" ss:Color=\"#3B3A36\"/></Style><Style ss:ID=\"Qty\"><NumberFormat ss:Format=\"#,##0.###\"/></Style><Style ss:ID=\"Money\"><NumberFormat ss:Format=\"$#,##0.00\"/></Style></Styles><Worksheet ss:Name=\"".as_ptr().cast_mut(), f);
@@ -400,7 +399,7 @@ unsafe fn print_cell(dc: *mut c_void, x: i32, y: i32, width: i32, height: i32, s
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ReportPrint {
     pub title: *mut u16,
     pub headers: *mut Json,
@@ -574,7 +573,7 @@ pub unsafe extern "C" fn print_table(
         title: name,
         headers: headers,
         lines: lines,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = native_print(
         owner,

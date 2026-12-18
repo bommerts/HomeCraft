@@ -9,51 +9,44 @@ const MAX_NESTING: i32 = 16;
 const MAX_LABEL: i32 = 1048576;
 const MAX_LABEL_BYTES: i32 = 8388608;
 #[no_mangle]
-pub static mut dxf_units: [DxfUnit; 6] = unsafe {
-    [
-        DxfUnit {
-            id: c"in".as_ptr().cast_mut(),
-            code: 1,
-            scale: 1.0f64,
-        },
-        DxfUnit {
-            id: c"ft".as_ptr().cast_mut(),
-            code: 2,
-            scale: 12.0f64,
-        },
-        DxfUnit {
-            id: c"mm".as_ptr().cast_mut(),
-            code: 4,
-            scale: 1.0f64 / 25.4f64,
-        },
-        DxfUnit {
-            id: c"cm".as_ptr().cast_mut(),
-            code: 5,
-            scale: 1.0f64 / 2.54f64,
-        },
-        DxfUnit {
-            id: c"m".as_ptr().cast_mut(),
-            code: 6,
-            scale: 1.0f64 / 0.0254f64,
-        },
-        DxfUnit {
-            id: c"yd".as_ptr().cast_mut(),
-            code: 10,
-            scale: 36.0f64,
-        },
-    ]
-};
+pub static mut dxf_units: [DxfUnit; 6] = [
+    DxfUnit {
+        id: c"in".as_ptr().cast_mut(),
+        code: 1,
+        scale: 1.0f64,
+    },
+    DxfUnit {
+        id: c"ft".as_ptr().cast_mut(),
+        code: 2,
+        scale: 12.0f64,
+    },
+    DxfUnit {
+        id: c"mm".as_ptr().cast_mut(),
+        code: 4,
+        scale: 1.0f64 / 25.4f64,
+    },
+    DxfUnit {
+        id: c"cm".as_ptr().cast_mut(),
+        code: 5,
+        scale: 1.0f64 / 2.54f64,
+    },
+    DxfUnit {
+        id: c"m".as_ptr().cast_mut(),
+        code: 6,
+        scale: 1.0f64 / 0.0254f64,
+    },
+    DxfUnit {
+        id: c"yd".as_ptr().cast_mut(),
+        code: 10,
+        scale: 36.0f64,
+    },
+];
 #[no_mangle]
 pub unsafe extern "C" fn dxf_unit(name: *mut i8) -> *mut DxfUnit {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[DxfUnit; 6]>() / size_of::<DxfUnit>()) as i32)) {
-            if !name.is_null()
-                && strcmp(
-                    name,
-                    (*(&raw mut dxf_units as *mut DxfUnit).offset(i as isize)).id,
-                ) == 0
-            {
+            if !name.is_null() && strcmp(name, dxf_units[i as usize].id) == 0 {
                 return (&raw mut dxf_units as *mut DxfUnit).offset(i as isize);
             }
             i += 1;
@@ -67,7 +60,7 @@ pub unsafe extern "C" fn dxf_guess(d: *mut DxfFile) -> *mut DxfUnit {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[DxfUnit; 6]>() / size_of::<DxfUnit>()) as i32)) {
-            if (*d).units == (*(&raw mut dxf_units as *mut DxfUnit).offset(i as isize)).code {
+            if (*d).units == dxf_units[i as usize].code {
                 return (&raw mut dxf_units as *mut DxfUnit).offset(i as isize);
             }
             i += 1;
@@ -111,7 +104,7 @@ struct Rec {
     pub n: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Block {
     pub name: *mut i8,
     pub base: V,
@@ -119,7 +112,7 @@ struct Block {
     pub end: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Map2 {
     pub u: V,
     pub v: V,
@@ -139,7 +132,7 @@ static mut identity: Map2 = unsafe {
     }
 };
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Instance {
     pub map: Map2,
     pub layer: i32,
@@ -500,9 +493,8 @@ unsafe fn read_records(d: *mut Decoder, source: *mut i8) -> bool {
             ) as *mut Pair);
         }
         (*(*d).pairs.offset({
-            let place = &raw mut (*d).np;
-            let old = *place;
-            *place += 1;
+            let old = (*d).np;
+            (*d).np += 1;
             old
         } as isize)) = Pair {
             code: key,
@@ -510,9 +502,8 @@ unsafe fn read_records(d: *mut Decoder, source: *mut i8) -> bool {
         };
         if key == 0 {
             if {
-                let place = &raw mut records;
-                *place += 1;
-                *place
+                records += 1;
+                records
             } > MAX_RECORDS
             {
                 return false;
@@ -536,9 +527,8 @@ unsafe fn read_records(d: *mut Decoder, source: *mut i8) -> bool {
                 let pair: *mut Pair = (*d).pairs.offset(i as isize);
                 if (*pair).code == 0 {
                     (*(*d).rec.offset({
-                        let place = &raw mut (*d).nr;
-                        let old = *place;
-                        *place += 1;
+                        let old = (*d).nr;
+                        (*d).nr += 1;
                         old
                     } as isize)) = Rec {
                         name: (*pair).value,
@@ -601,15 +591,15 @@ unsafe fn entity(r: Rec, name: *mut i8) -> bool {
     return _stricmp(r.name, name) == 0;
 }
 
-unsafe fn map_dir(m: Map2, p: V) -> V {
+fn map_dir(m: Map2, p: V) -> V {
     return add(mul(m.u, p.x), mul(m.v, p.y));
 }
 
-unsafe fn map_pos(m: Map2, p: V) -> V {
+fn map_pos(m: Map2, p: V) -> V {
     return add(m.origin, map_dir(m, p));
 }
 
-unsafe fn composition(outer: Map2, inner: Map2) -> Map2 {
+fn composition(outer: Map2, inner: Map2) -> Map2 {
     return Map2 {
         u: map_dir(outer, inner.u),
         v: map_dir(outer, inner.v),
@@ -617,7 +607,7 @@ unsafe fn composition(outer: Map2, inner: Map2) -> Map2 {
     };
 }
 
-unsafe fn similarity(m: Map2) -> f64 {
+fn similarity(m: Map2) -> f64 {
     let x: f64 = length(m.u);
     let y: f64 = length(m.v);
     return if x >= 1e-12f64
@@ -653,11 +643,11 @@ unsafe fn extrusion(r: Rec) -> Map2 {
     return Map2 {
         u: v(ax, ay),
         v: v(y * az - z * ay, z * ax - x * az),
-        origin: zeroed::<V>(),
+        origin: V::default(),
     };
 }
 
-unsafe fn positive_sweep(mut d: f64) -> f64 {
+fn positive_sweep(mut d: f64) -> f64 {
     d = fmod(d, 2.0f64 * 3.141592653589793f64);
     if d < 0.0f64 {
         d += 2.0f64 * 3.141592653589793f64;
@@ -738,7 +728,7 @@ pub unsafe extern "C" fn dxf_bounds(out: *mut Bounds, item: *mut DxfItem) {
                     include(out, vertex.pos);
                     if (vertex.bulge != 0.0 && (((*item).closed as i32) != 0 || i + 1 < (*item).n))
                     {
-                        let mut c: V = zeroed::<V>();
+                        let mut c: V = V::default();
                         let mut r: f64 = 0.0;
                         let mut a: f64 = 0.0;
                         let mut s: f64 = 0.0;
@@ -792,8 +782,8 @@ unsafe fn layer_index(d: *mut Decoder, mut name: *mut i8) -> i32 {
         }
     }
     h %= (((size_of::<[i32; 8192]>() / size_of::<i32>()) as i32) as u32);
-    while (*(&raw mut (*d).layer_hash as *mut i32).offset(h as isize)) != 0 {
-        let index: i32 = (*(&raw mut (*d).layer_hash as *mut i32).offset(h as isize)) - 1;
+    while (*d).layer_hash[h as usize] != 0 {
+        let index: i32 = (*d).layer_hash[h as usize] - 1;
         if is(at(a, index), c"name".as_ptr().cast_mut(), name) {
             return index;
         }
@@ -811,7 +801,7 @@ unsafe fn layer_index(d: *mut Decoder, mut name: *mut i8) -> i32 {
         c"#1f1f1f".as_ptr().cast_mut(),
     );
     setbool(l, c"on".as_ptr().cast_mut(), true);
-    (*(&raw mut (*d).layer_hash as *mut i32).offset(h as isize)) = count(a);
+    (*d).layer_hash[h as usize] = count(a);
     return count(a) - 1;
 }
 
@@ -821,11 +811,10 @@ unsafe fn dash_style(d: *mut Decoder, name: *mut i8) -> *mut i8 {
     while ((*name.offset(n as isize) as i32) != 0
         && n < ((size_of::<[i8; 256]>() / size_of::<i8>()) as i32) - 1)
     {
-        (*(&raw mut key as *mut i8).offset(n as isize)) =
-            toupper((*name.offset(n as isize) as u8) as i32) as i8;
+        key[n as usize] = toupper((*name.offset(n as isize) as u8) as i32) as i8;
         n += 1;
     }
-    (*(&raw mut key as *mut i8).offset(n as isize)) = 0 as i8;
+    key[n as usize] = 0 as i8;
     if n == 0
         || strcmp(&raw mut key as *mut i8, c"CONTINUOUS".as_ptr().cast_mut()) == 0
         || strcmp(&raw mut key as *mut i8, c"BYLAYER".as_ptr().cast_mut()) == 0
@@ -906,9 +895,9 @@ unsafe fn table_entry(d: *mut Decoder, r: Rec) {
                         let mut j: i32 = 0;
                         'cycle2: loop {
                             {
-                                (*(&raw mut key as *mut i8).offset(j as isize)) =
+                                key[j as usize] =
                                     toupper((*name.offset(j as isize) as u8) as i32) as i8;
-                                if (*(&raw mut key as *mut i8).offset(j as isize)) == 0 {
+                                if key[j as usize] == 0 {
                                     break 'cycle2;
                                 }
                             }
@@ -1089,9 +1078,8 @@ unsafe fn scan_file(d: *mut Decoder, first: *mut i32, end: *mut i32) -> bool {
                                         as *mut Block);
                                 }
                                 (*(*d).blocks.offset({
-                                    let place = &raw mut (*d).nb;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = (*d).nb;
+                                    (*d).nb += 1;
                                     old
                                 } as isize)) = Block {
                                     name: key,
@@ -1170,7 +1158,7 @@ unsafe fn style_item(d: *mut Decoder, r: Rec, ctx: Instance) -> DxfItem {
         } else {
             c"".as_ptr().cast_mut()
         },
-        ..zeroed()
+        ..Default::default()
     };
 }
 
@@ -1209,7 +1197,7 @@ unsafe fn emit_item(d: *mut Decoder, mut e: DxfItem) {
         dispose_item(&raw mut e);
         return;
     }
-    let mut box_: Bounds = zeroed::<Bounds>();
+    let mut box_: Bounds = Bounds::default();
     dxf_bounds(&raw mut box_, &raw mut e);
     if (((*d).failed as i32) != 0
         || !box_.valid
@@ -1246,9 +1234,8 @@ unsafe fn emit_item(d: *mut Decoder, mut e: DxfItem) {
         ) as *mut DxfItem);
     }
     (*(*f).items.offset({
-        let place = &raw mut (*f).count;
-        let old = *place;
-        *place += 1;
+        let old = (*f).count;
+        (*f).count += 1;
         old
     } as isize)) = e;
     (*f).points += e.n as usize;
@@ -1273,7 +1260,7 @@ unsafe fn spend(d: *mut Decoder, n: i32) -> bool {
     return !(*d).failed;
 }
 
-unsafe fn norm_angle(mut a: f64) -> f64 {
+fn norm_angle(mut a: f64) -> f64 {
     a = fmod(a, 2.0f64 * 3.141592653589793f64);
     if a < 0.0f64 {
         a += 2.0f64 * 3.141592653589793f64;
@@ -1285,11 +1272,11 @@ unsafe fn norm_angle(mut a: f64) -> f64 {
     };
 }
 
-unsafe fn direction_of(p: V) -> f64 {
+fn direction_of(p: V) -> f64 {
     return norm_angle(atan2(p.y, p.x));
 }
 
-unsafe fn same_pos(a: V, b: V) -> bool {
+fn same_pos(a: V, b: V) -> bool {
     return fabs(a.x - b.x) < 1e-09f64 && fabs(a.y - b.y) < 1e-09f64;
 }
 
@@ -1315,9 +1302,8 @@ unsafe fn append_vertex(d: *mut Decoder, e: *mut DxfItem, vertex: DxfVertex, uni
         ) as *mut DxfVertex);
     }
     (*(*e).v.offset({
-        let place = &raw mut (*e).n;
-        let old = *place;
-        *place += 1;
+        let old = (*e).n;
+        (*e).n += 1;
         old
     } as isize)) = vertex;
 }
@@ -1328,14 +1314,14 @@ unsafe fn add_pos(d: *mut Decoder, e: *mut DxfItem, pos: V) {
         e,
         DxfVertex {
             pos: pos,
-            ..zeroed()
+            ..Default::default()
         },
         true,
     );
 }
 
 unsafe fn flatten_path(d: *mut Decoder, e: *mut DxfItem) {
-    let mut flat: DxfItem = zeroed::<DxfItem>();
+    let mut flat: DxfItem = DxfItem::default();
     {
         let mut i: i32 = 0;
         while i < (*e).n && !(*d).failed {
@@ -1352,7 +1338,7 @@ unsafe fn flatten_path(d: *mut Decoder, e: *mut DxfItem) {
                     },
                     false,
                 );
-                let mut c: V = zeroed::<V>();
+                let mut c: V = V::default();
                 let mut rad: f64 = 0.0;
                 let mut start: f64 = 0.0;
                 let mut sweep: f64 = 0.0;
@@ -1522,7 +1508,7 @@ unsafe fn conic(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
                     let point: V = add(c, add(mul(major, cos(a)), mul(minor, sin(a))));
                     (*e.v.offset(k as isize)) = DxfVertex {
                         pos: map_pos(m, point),
-                        ..zeroed()
+                        ..Default::default()
                     };
                 }
                 k += 1;
@@ -1540,7 +1526,7 @@ unsafe fn upright(r: Rec) -> bool {
 
 unsafe fn lightweight_path(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance, leader: bool) {
     e.closed = !leader && (integer(r, 70, 0) & 1) != 0;
-    let mut a: DxfVertex = zeroed::<DxfVertex>();
+    let mut a: DxfVertex = DxfVertex::default();
     let mut pending: bool = false;
     let z: f64 = if ctx.depth == 0 && !leader && (upright(r) as i32) != 0 {
         value_at(r, 38)
@@ -1600,7 +1586,7 @@ unsafe fn poly_mesh(
     start: i32,
     end: i32,
 ) {
-    let mut verts: DxfItem = zeroed::<DxfItem>();
+    let mut verts: DxfItem = DxfItem::default();
     style.mesh = ctx.depth == 0;
     {
         let mut i: i32 = start;
@@ -1618,7 +1604,7 @@ unsafe fn poly_mesh(
                             } else {
                                 value_at(vtx, 30)
                             },
-                            ..zeroed()
+                            ..Default::default()
                         },
                         false,
                     );
@@ -1789,13 +1775,13 @@ unsafe fn solid_face(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance) {
                 d,
                 &raw mut e,
                 DxfVertex {
-                    pos: position(r, *(&raw mut keys as *mut i32).offset(i as isize)),
+                    pos: position(r, keys[i as usize]),
                     z: if (e.mesh as i32) != 0 {
-                        value_at(r, (*(&raw mut keys as *mut i32).offset(i as isize)) + 20)
+                        value_at(r, keys[i as usize] + 20)
                     } else {
                         0.0f64
                     },
-                    ..zeroed()
+                    ..Default::default()
                 },
                 false,
             );
@@ -1816,7 +1802,7 @@ unsafe fn solid_face(d: *mut Decoder, mut e: DxfItem, r: Rec, ctx: Instance) {
 
 /* Work in UTF-16 so pairs of DXF Unicode escapes survive as one character. */
 
-unsafe fn hex_digit(c: u16) -> i32 {
+fn hex_digit(c: u16) -> i32 {
     if ((c as i32) >= (48u16 as i32) && (c as i32) <= (57u16 as i32)) {
         return (c as i32) - (48u16 as i32);
     }
@@ -1951,7 +1937,7 @@ unsafe fn decode_codes(mut s: *mut u16, label: bool) {
     (*out) = 0u16;
 }
 
-unsafe fn white(c: u16) -> bool {
+fn white(c: u16) -> bool {
     return (c as i32) == 32 || (c as i32) == 9 || (c as i32) == 13;
 }
 
@@ -2328,7 +2314,7 @@ unsafe fn sample_spline(
                     out,
                     DxfVertex {
                         pos: (*ctrl.v.offset(i as isize)).pos,
-                        ..zeroed()
+                        ..Default::default()
                     },
                     unique,
                 );
@@ -2359,16 +2345,15 @@ unsafe fn sample_spline(
                 {
                     k += 1;
                 }
-                let mut coords: [V; 33] = [zeroed::<V>(); 33];
+                let mut coords: [V; 33] = [V::default(); 33];
                 let mut w: [f64; 33] = [0.0; 33];
                 {
                     let mut j: i32 = 0;
                     while j <= degree {
                         {
                             let vertex: DxfVertex = *ctrl.v.offset(((k - degree) + j) as isize);
-                            (*(&raw mut w as *mut f64).offset(j as isize)) = vertex.z;
-                            (*(&raw mut coords as *mut V).offset(j as isize)) =
-                                mul(vertex.pos, *(&raw mut w as *mut f64).offset(j as isize));
+                            w[j as usize] = vertex.z;
+                            coords[j as usize] = mul(vertex.pos, w[j as usize]);
                         }
                         j += 1;
                     }
@@ -2390,18 +2375,12 @@ unsafe fn sample_spline(
                                         } else {
                                             0.0f64
                                         };
-                                        (*(&raw mut coords as *mut V).offset(j as isize)) = add(
-                                            mul(
-                                                *(&raw mut coords as *mut V)
-                                                    .offset((j - 1) as isize),
-                                                1.0f64 - u,
-                                            ),
-                                            mul(*(&raw mut coords as *mut V).offset(j as isize), u),
+                                        coords[j as usize] = add(
+                                            mul(coords[(j - 1) as usize], 1.0f64 - u),
+                                            mul(coords[j as usize], u),
                                         );
-                                        (*(&raw mut w as *mut f64).offset(j as isize)) = (1.0f64
-                                            - u)
-                                            * (*(&raw mut w as *mut f64).offset((j - 1) as isize))
-                                            + u * (*(&raw mut w as *mut f64).offset(j as isize));
+                                        w[j as usize] =
+                                            (1.0f64 - u) * w[(j - 1) as usize] + u * w[j as usize];
                                     }
                                     j -= 1;
                                 }
@@ -2411,9 +2390,9 @@ unsafe fn sample_spline(
                     }
                 }
                 let point: V = mul(
-                    *(&raw mut coords as *mut V).offset(degree as isize),
-                    if (*(&raw mut w as *mut f64).offset(degree as isize)) != 0.0 {
-                        (1.0f64 / (*(&raw mut w as *mut f64).offset(degree as isize)))
+                    coords[degree as usize],
+                    if w[degree as usize] != 0.0 {
+                        (1.0f64 / w[degree as usize])
                     } else {
                         1.0f64
                     },
@@ -2423,7 +2402,7 @@ unsafe fn sample_spline(
                     out,
                     DxfVertex {
                         pos: point,
-                        ..zeroed()
+                        ..Default::default()
                     },
                     unique,
                 );
@@ -2478,7 +2457,7 @@ unsafe fn sample_fit_points(d: *mut Decoder, out: *mut DxfItem, fit: DxfItem) {
                                 out,
                                 DxfVertex {
                                     pos: mul(pos, 0.5f64),
-                                    ..zeroed()
+                                    ..Default::default()
                                 },
                                 false,
                             );
@@ -2493,8 +2472,8 @@ unsafe fn sample_fit_points(d: *mut Decoder, out: *mut DxfItem, fit: DxfItem) {
 }
 
 unsafe fn spline_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
-    let mut ctrl: DxfItem = zeroed::<DxfItem>();
-    let mut fit: DxfItem = zeroed::<DxfItem>();
+    let mut ctrl: DxfItem = DxfItem::default();
+    let mut fit: DxfItem = DxfItem::default();
     let degree: i32 = integer(r, 71, 3);
     let mut nk: i32 = 0;
     let mut nw: i32 = 0;
@@ -2528,17 +2507,15 @@ unsafe fn spline_entity(d: *mut Decoder, mut e: DxfItem, r: Rec, m: Map2) {
                     (*fit.v.offset((fit.n - 1) as isize)).pos.y = real_value(p.value, 0.0f64);
                 } else if p.code == 40 {
                     (*values.offset({
-                        let place = &raw mut nk;
-                        let old = *place;
-                        *place += 1;
+                        let old = nk;
+                        nk += 1;
                         old
                     } as isize)) = real_value(p.value, 0.0f64);
                 } else if p.code == 41 {
                     (*values.offset(
                         (r.n - 1 - {
-                            let place = &raw mut nw;
-                            let old = *place;
-                            *place += 1;
+                            let old = nw;
+                            nw += 1;
                             old
                         }) as isize,
                     )) = real_value(p.value, 1.0f64);
@@ -2627,7 +2604,7 @@ unsafe fn boundary_spline(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
     let nc: i32 = qty(s, 96);
     let mut used: i32 = 0;
     let mut knots: *mut f64 = null_mut::<f64>();
-    let mut ctrl: DxfItem = zeroed::<DxfItem>();
+    let mut ctrl: DxfItem = DxfItem::default();
     while (used < nk && (next_key(s, 40) as i32) != 0) {
         if used == 0 || (used & (used - 1)) == 0 {
             knots = (resize(
@@ -2636,9 +2613,8 @@ unsafe fn boundary_spline(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
             ) as *mut f64);
         }
         (*knots.offset({
-            let place = &raw mut used;
-            let old = *place;
-            *place += 1;
+            let old = used;
+            used += 1;
             old
         } as isize)) = consume(s, 40, 0.0f64);
     }
@@ -2665,7 +2641,7 @@ unsafe fn boundary_spline(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
             i += 1;
         }
     }
-    let mut fit: DxfItem = zeroed::<DxfItem>();
+    let mut fit: DxfItem = DxfItem::default();
     if (next_key(s, 97) as i32) != 0
         && (real_value((*(*s).p).value, -1i32 as f64) == 0.0f64
             || ((*s).n > 1 && (*(*s).p.offset(1isize)).code == 11))
@@ -2679,7 +2655,7 @@ unsafe fn boundary_spline(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
                     &raw mut fit,
                     DxfVertex {
                         pos: pair_pos(s, 11),
-                        ..zeroed()
+                        ..Default::default()
                     },
                     false,
                 );
@@ -2822,7 +2798,7 @@ unsafe fn boundary(d: *mut Decoder, s: *mut Cursor, e: *mut DxfItem) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct DxfLoop {
     pub path: DxfItem,
     pub box_: Bounds,
@@ -2847,9 +2823,8 @@ unsafe fn in_loop(p: V, loop_: *mut DxfLoop) -> bool {
                 }
             }
             j = {
-                let place = &raw mut i;
-                let old = *place;
-                *place += 1;
+                let old = i;
+                i += 1;
                 old
             };
         }
@@ -3055,14 +3030,13 @@ unsafe fn hatch_entity(d: *mut Decoder, style: DxfItem, r: Rec, m: Map2) {
                     ) as *mut DxfLoop);
                 }
                 let loop_: *mut DxfLoop = loops.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize);
                 (*loop_) = DxfLoop {
                     path: path,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 {
                     let mut j: i32 = 0;
@@ -3128,7 +3102,7 @@ unsafe fn hatch_entity(d: *mut Decoder, style: DxfItem, r: Rec, m: Map2) {
 unsafe fn insert_block(d: *mut Decoder, e: DxfItem, r: Rec, ctx: Instance) {
     let mut key: Block = Block {
         name: token(r, 2),
-        ..zeroed()
+        ..Default::default()
     };
     let block: *mut Block = ((if (*d).nb != 0 {
         bsearch(
@@ -3148,14 +3122,14 @@ unsafe fn insert_block(d: *mut Decoder, e: DxfItem, r: Rec, ctx: Instance) {
     {
         let mut i: i32 = 0;
         while i < ctx.depth {
-            if (*(&raw mut (*d).chain as *mut *mut Block).offset(i as isize)) == block {
+            if (*d).chain[i as usize] == block {
                 (*(*d).file).skipped += 1;
                 return;
             }
             i += 1;
         }
     }
-    (*(&raw mut (*d).chain as *mut *mut Block).offset(ctx.depth as isize)) = block;
+    (*d).chain[ctx.depth as usize] = block;
     let mut child: Instance = Instance {
         map: ctx.map,
         layer: e.layer,
@@ -3231,9 +3205,8 @@ unsafe fn expand(d: *mut Decoder, first: i32, end: i32, ctx: Instance) {
             {
                 let r: Rec = *(*d).rec.offset(i as isize);
                 if {
-                    let place = &raw mut (*d).visits;
-                    *place += 1;
-                    *place
+                    (*d).visits += 1;
+                    (*d).visits
                 } > MAX_VISITS
                     || !spend(d, r.n + 1)
                 {
@@ -3253,9 +3226,8 @@ unsafe fn expand(d: *mut Decoder, first: i32, end: i32, ctx: Instance) {
                         if !spend(
                             d,
                             (*(*d).rec.offset({
-                                let place = &raw mut i;
-                                *place += 1;
-                                *place
+                                i += 1;
+                                i
                             } as isize))
                             .n + 1,
                         ) {
@@ -3385,7 +3357,7 @@ pub unsafe extern "C" fn parse_dxf(data: *mut i8, size: usize) -> *mut DxfFile {
                 map: identity,
                 layer: base,
                 weight: -1i32,
-                ..zeroed()
+                ..Default::default()
             },
         );
     } else {

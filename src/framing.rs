@@ -1,99 +1,93 @@
 use crate::*;
-static mut sizes: [Lumber; 10] = unsafe {
-    [
-        Lumber {
-            size: c"2x3".as_ptr().cast_mut(),
-            depth: 2.5f64,
-            width: 1.5f64,
-            floor_span: 0.0f64,
-            ceiling_span: 0.0f64,
-            nominal: 3,
-        },
-        Lumber {
-            size: c"2x4".as_ptr().cast_mut(),
-            depth: 3.5f64,
-            width: 1.5f64,
-            floor_span: 0.0f64,
-            ceiling_span: 138.0f64,
-            nominal: 4,
-        },
-        Lumber {
-            size: c"2x6".as_ptr().cast_mut(),
-            depth: 5.5f64,
-            width: 1.5f64,
-            floor_span: 129.0f64,
-            ceiling_span: 217.0f64,
-            nominal: 6,
-        },
-        Lumber {
-            size: c"2x8".as_ptr().cast_mut(),
-            depth: 7.25f64,
-            width: 1.5f64,
-            floor_span: 170.0f64,
-            ceiling_span: 286.0f64,
-            nominal: 8,
-        },
-        Lumber {
-            size: c"2x10".as_ptr().cast_mut(),
-            depth: 9.25f64,
-            width: 1.5f64,
-            floor_span: 216.0f64,
-            ceiling_span: 360.0f64,
-            nominal: 10,
-        },
-        Lumber {
-            size: c"2x12".as_ptr().cast_mut(),
-            depth: 11.25f64,
-            width: 1.5f64,
-            floor_span: 263.0f64,
-            ceiling_span: 420.0f64,
-            nominal: 12,
-        },
-        Lumber {
-            size: c"I-9.5".as_ptr().cast_mut(),
-            depth: 9.5f64,
-            width: 2.5f64,
-            floor_span: 192.0f64,
-            ceiling_span: 300.0f64,
-            nominal: 0,
-        },
-        Lumber {
-            size: c"I-11.875".as_ptr().cast_mut(),
-            depth: 11.875f64,
-            width: 2.5f64,
-            floor_span: 234.0f64,
-            ceiling_span: 360.0f64,
-            nominal: 0,
-        },
-        Lumber {
-            size: c"I-14".as_ptr().cast_mut(),
-            depth: 14.0f64,
-            width: 2.5f64,
-            floor_span: 264.0f64,
-            ceiling_span: 400.0f64,
-            nominal: 0,
-        },
-        Lumber {
-            size: c"I-16".as_ptr().cast_mut(),
-            depth: 16.0f64,
-            width: 2.5f64,
-            floor_span: 288.0f64,
-            ceiling_span: 440.0f64,
-            nominal: 0,
-        },
-    ]
-};
+static mut sizes: [Lumber; 10] = [
+    Lumber {
+        size: c"2x3".as_ptr().cast_mut(),
+        depth: 2.5f64,
+        width: 1.5f64,
+        floor_span: 0.0f64,
+        ceiling_span: 0.0f64,
+        nominal: 3,
+    },
+    Lumber {
+        size: c"2x4".as_ptr().cast_mut(),
+        depth: 3.5f64,
+        width: 1.5f64,
+        floor_span: 0.0f64,
+        ceiling_span: 138.0f64,
+        nominal: 4,
+    },
+    Lumber {
+        size: c"2x6".as_ptr().cast_mut(),
+        depth: 5.5f64,
+        width: 1.5f64,
+        floor_span: 129.0f64,
+        ceiling_span: 217.0f64,
+        nominal: 6,
+    },
+    Lumber {
+        size: c"2x8".as_ptr().cast_mut(),
+        depth: 7.25f64,
+        width: 1.5f64,
+        floor_span: 170.0f64,
+        ceiling_span: 286.0f64,
+        nominal: 8,
+    },
+    Lumber {
+        size: c"2x10".as_ptr().cast_mut(),
+        depth: 9.25f64,
+        width: 1.5f64,
+        floor_span: 216.0f64,
+        ceiling_span: 360.0f64,
+        nominal: 10,
+    },
+    Lumber {
+        size: c"2x12".as_ptr().cast_mut(),
+        depth: 11.25f64,
+        width: 1.5f64,
+        floor_span: 263.0f64,
+        ceiling_span: 420.0f64,
+        nominal: 12,
+    },
+    Lumber {
+        size: c"I-9.5".as_ptr().cast_mut(),
+        depth: 9.5f64,
+        width: 2.5f64,
+        floor_span: 192.0f64,
+        ceiling_span: 300.0f64,
+        nominal: 0,
+    },
+    Lumber {
+        size: c"I-11.875".as_ptr().cast_mut(),
+        depth: 11.875f64,
+        width: 2.5f64,
+        floor_span: 234.0f64,
+        ceiling_span: 360.0f64,
+        nominal: 0,
+    },
+    Lumber {
+        size: c"I-14".as_ptr().cast_mut(),
+        depth: 14.0f64,
+        width: 2.5f64,
+        floor_span: 264.0f64,
+        ceiling_span: 400.0f64,
+        nominal: 0,
+    },
+    Lumber {
+        size: c"I-16".as_ptr().cast_mut(),
+        depth: 16.0f64,
+        width: 2.5f64,
+        floor_span: 288.0f64,
+        ceiling_span: 440.0f64,
+        nominal: 0,
+    },
+];
 #[no_mangle]
 pub unsafe extern "C" fn lumber(name: *mut i8) -> *mut Lumber {
     if !name.is_null() {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32)) {
-                if strcmp(
-                    name,
-                    (*(&raw mut sizes as *mut Lumber).offset(i as isize)).size,
-                ) == 0
-                {
+                if strcmp(name, sizes[i as usize].size) == 0 {
                     return (&raw mut sizes as *mut Lumber).offset(i as isize);
                 }
                 i += 1;
@@ -128,16 +122,12 @@ pub unsafe extern "C" fn stock_depth(depth: f64) -> *mut Lumber {
         let mut i: i32 = 0;
         while (i < ((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32)) {
             {
-                if (fabs((*(&raw mut sizes as *mut Lumber).offset(i as isize)).depth - depth)
-                    < 0.06f64)
-                {
+                if (fabs(sizes[i as usize].depth - depth) < 0.06f64) {
                     return (&raw mut sizes as *mut Lumber).offset(i as isize);
                 }
                 if (i < 6
-                    && fabs((*(&raw mut sizes as *mut Lumber).offset(i as isize)).depth - depth)
-                        < fabs(
-                            (*(&raw mut sizes as *mut Lumber).offset(best as isize)).depth - depth,
-                        ))
+                    && fabs(sizes[i as usize].depth - depth)
+                        < fabs(sizes[best as usize].depth - depth))
                 {
                     best = i;
                 }
@@ -153,7 +143,7 @@ unsafe fn automatic_joist(level: *mut Json) -> *mut Lumber {
     {
         let mut i: i32 = (((size_of::<[Lumber; 10]>() / size_of::<Lumber>()) as i32) - 1);
         while i >= 7 {
-            if ((*(&raw mut sizes as *mut Lumber).offset(i as isize)).depth <= depth + 1e-06f64) {
+            if (sizes[i as usize].depth <= depth + 1e-06f64) {
                 return (&raw mut sizes as *mut Lumber).offset(i as isize);
             }
             i -= 1;
@@ -162,9 +152,7 @@ unsafe fn automatic_joist(level: *mut Json) -> *mut Lumber {
     {
         let mut i: i32 = 5;
         while i >= 0 {
-            if ((*(&raw mut sizes as *mut Lumber).offset(i as isize)).depth
-                <= (depth - 0.75f64) + 1e-06f64)
-            {
+            if (sizes[i as usize].depth <= (depth - 0.75f64) + 1e-06f64) {
                 return (&raw mut sizes as *mut Lumber).offset(i as isize);
             }
             i -= 1;
@@ -266,7 +254,7 @@ pub unsafe extern "C" fn header_stock(p: *mut Json, width: f64) -> *mut Lumber {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn frame_group(group: i32) -> *mut i8 {
+pub extern "C" fn frame_group(group: i32) -> *mut i8 {
     'cases1: {
         match group {
             FRAME_FLOOR => {
@@ -425,9 +413,8 @@ pub unsafe extern "C" fn frame_add(f: *mut HouseFrame, mut m: Timber) -> bool {
         };
     }
     (*(*f).items.offset({
-        let place = &raw mut (*f).n;
-        let old = *place;
-        *place += 1;
+        let old = (*f).n;
+        (*f).n += 1;
         old
     } as isize)) = m;
     return true;
@@ -466,9 +453,8 @@ pub unsafe extern "C" fn frame_note(f: *mut HouseFrame, mut note: FrameNote, reg
         (*f).note_points += note.points;
     }
     (*(*f).notes.offset({
-        let place = &raw mut (*f).count;
-        let old = *place;
-        *place += 1;
+        let old = (*f).count;
+        (*f).count += 1;
         old
     } as isize)) = note;
 }
@@ -642,10 +628,7 @@ pub unsafe extern "C" fn write_timber(
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[f64; 11]>() / size_of::<f64>()) as i32)) {
-            push_number(
-                g,
-                round((*(&raw mut values as *mut f64).offset(i as isize)) * 1000.0f64) / 1000.0f64,
-            );
+            push_number(g, round(values[i as usize] * 1000.0f64) / 1000.0f64);
             i += 1;
         }
     }
@@ -666,7 +649,7 @@ pub unsafe extern "C" fn write_timber(
     } else {
         unset(target, c"chord".as_ptr().cast_mut());
     }
-    if (*(&raw mut (*m).label as *mut i8).offset(0isize)) != 0 {
+    if (*m).label[0] != 0 {
         setstr(
             target,
             c"label".as_ptr().cast_mut(),
@@ -876,8 +859,8 @@ pub unsafe extern "C" fn frame_transfer(p: *mut Json, from: *mut Json, to: *mut 
                     }
                 }
                 if split {
-                    let mut a: V = zeroed::<V>();
-                    let mut b: V = zeroed::<V>();
+                    let mut a: V = V::default();
+                    let mut b: V = V::default();
                     if !frame_endpoints(o, &raw mut a, &raw mut b) {
                         {
                             i += 1;
@@ -941,10 +924,8 @@ pub unsafe extern "C" fn build_frame(
                         < ((size_of::<[HouseFramePart0; 256]>() / size_of::<HouseFramePart0>())
                             as i32))
                     {
-                        (*(&raw mut f.areas as *mut HouseFramePart0).offset(i as isize)).subfloor =
-                            f.subfloor - base;
-                        (*(&raw mut f.areas as *mut HouseFramePart0).offset(i as isize))
-                            .sheathing = f.sheathing - top;
+                        f.areas[i as usize].subfloor = f.subfloor - base;
+                        f.areas[i as usize].sheathing = f.sheathing - top;
                     }
                 }
                 free_faces(&raw mut faces);
@@ -964,9 +945,8 @@ pub unsafe extern "C" fn build_frame(
                     let m: Timber = *f.items.offset(i as isize);
                     if live_member(p, m.group, m.parent) {
                         (*f.items.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         } as isize)) = m;
                     }
@@ -1025,9 +1005,8 @@ pub unsafe extern "C" fn build_frame(
                     && (level.is_null() || strcmp(level, id(m.level)) == 0)
                 {
                     (*f.items.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = m;
                 }
@@ -1046,9 +1025,8 @@ pub unsafe extern "C" fn build_frame(
                     && (level.is_null() || strcmp(level, id(t.level)) == 0)
                 {
                     (*f.notes.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = t;
                 } else {
@@ -1063,7 +1041,7 @@ pub unsafe extern "C" fn build_frame(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FrameTarget {
     pub parent: *mut Json,
     pub mask: u32,
@@ -1071,7 +1049,7 @@ struct FrameTarget {
     pub build: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FrameSelection {
     pub items: *mut FrameTarget,
     pub n: i32,
@@ -1088,7 +1066,7 @@ unsafe fn find_target(selection: *mut FrameSelection, parent: *mut Json) -> *mut
     }
     let mut key: FrameTarget = FrameTarget {
         parent: parent,
-        ..zeroed()
+        ..Default::default()
     };
     return (bsearch(
         &raw mut key as *mut c_void,
@@ -1145,9 +1123,8 @@ unsafe fn discard_members(p: *mut Json, removed: *mut bool) {
                     drop(item);
                 } else {
                     (*(*members).child.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = item;
                 }
@@ -1186,9 +1163,8 @@ unsafe fn store_targets(
                 let m: Timber = *f.items.offset(j as isize);
                 if replace_member(p, m.group, m.parent, mask, parent, force, selection) {
                     (*f.items.offset({
-                        let place = &raw mut fresh;
-                        let old = *place;
-                        *place += 1;
+                        let old = fresh;
+                        fresh += 1;
                         old
                     } as isize)) = m;
                 }
@@ -1458,17 +1434,14 @@ unsafe extern "C" fn compare_vec(lhs: *mut c_void, rhs: *mut c_void) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn timber_outline(m: *mut Timber, q: *mut V) -> i32 {
-    let mut corners: [V3; 8] = [zeroed::<V3>(); 8];
-    let mut pts: [V; 8] = [zeroed::<V>(); 8];
-    let mut hull: [V; 18] = [zeroed::<V>(); 18];
+    let mut corners: [V3; 8] = [V3::default(); 8];
+    let mut pts: [V; 8] = [V::default(); 8];
+    let mut hull: [V; 18] = [V::default(); 18];
     timber_corners(m, &raw mut corners as *mut V3);
     {
         let mut i: i32 = 0;
         while i < 8 {
-            (*(&raw mut pts as *mut V).offset(i as isize)) = v(
-                (*(&raw mut corners as *mut V3).offset(i as isize)).x,
-                (*(&raw mut corners as *mut V3).offset(i as isize)).z,
-            );
+            pts[i as usize] = v(corners[i as usize].x, corners[i as usize].z);
             i += 1;
         }
     }
@@ -1488,26 +1461,20 @@ pub unsafe extern "C" fn timber_outline(m: *mut Timber, q: *mut V) -> i32 {
                     let mut j: i32 = 0;
                     while j < 8 {
                         {
-                            let x: V = *(&raw mut pts as *mut V)
-                                .offset((if k != 0 { (7 - j) } else { j }) as isize);
+                            let x: V = pts[(if k != 0 { (7 - j) } else { j }) as usize];
                             while (n >= start + 2
                                 && cross(
-                                    sub(
-                                        *(&raw mut hull as *mut V).offset((n - 1) as isize),
-                                        *(&raw mut hull as *mut V).offset((n - 2) as isize),
-                                    ),
-                                    sub(x, *(&raw mut hull as *mut V).offset((n - 2) as isize)),
+                                    sub(hull[(n - 1) as usize], hull[(n - 2) as usize]),
+                                    sub(x, hull[(n - 2) as usize]),
                                 ) < 1e-09f64)
                             {
                                 n -= 1;
                             }
-                            (*(&raw mut hull as *mut V).offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                            hull[{
+                                let old = n;
+                                n += 1;
                                 old
-                            }
-                                as isize)) = x;
+                            } as usize] = x;
                         }
                         j += 1;
                     }
@@ -1559,39 +1526,33 @@ pub unsafe extern "C" fn frame_visible(p: *mut Json, m: *mut Timber, plan_view: 
 
 unsafe fn wood_block(s: *mut Scene, m: *mut Timber, color0: u32) {
     (*s).cut_index += 1;
-    static mut faces: [[i32; 4]; 6] = unsafe {
-        [
-            [0, 2, 3, 1],
-            [4, 5, 7, 6],
-            [0, 1, 5, 4],
-            [2, 6, 7, 3],
-            [1, 3, 7, 5],
-            [0, 4, 6, 2],
-        ]
-    };
-    let mut q: [V3; 8] = [zeroed::<V3>(); 8];
+    static mut faces: [[i32; 4]; 6] = [
+        [0, 2, 3, 1],
+        [4, 5, 7, 6],
+        [0, 1, 5, 4],
+        [2, 6, 7, 3],
+        [1, 3, 7, 5],
+        [0, 4, 6, 2],
+    ];
+    let mut q: [V3; 8] = [V3::default(); 8];
     timber_corners(m, &raw mut q as *mut V3);
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[i32; 4]; 6]>() / size_of::<[i32; 4]>()) as i32)) {
             {
                 let r: *mut i32 = (&raw mut faces as *mut [i32; 4]).offset(i as isize) as *mut i32;
-                transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                    (*s).triangle,
-                )(
+                (*s).triangle.emit(
                     (*s).user,
-                    *(&raw mut q as *mut V3).offset(*r.offset(0isize) as isize),
-                    *(&raw mut q as *mut V3).offset(*r.offset(1isize) as isize),
-                    *(&raw mut q as *mut V3).offset(*r.offset(2isize) as isize),
+                    q[*r.offset(0isize) as usize],
+                    q[*r.offset(1isize) as usize],
+                    q[*r.offset(2isize) as usize],
                     color0,
                 );
-                transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                    (*s).triangle,
-                )(
+                (*s).triangle.emit(
                     (*s).user,
-                    *(&raw mut q as *mut V3).offset(*r.offset(2isize) as isize),
-                    *(&raw mut q as *mut V3).offset(*r.offset(3isize) as isize),
-                    *(&raw mut q as *mut V3).offset(*r.offset(0isize) as isize),
+                    q[*r.offset(2isize) as usize],
+                    q[*r.offset(3isize) as usize],
+                    q[*r.offset(0isize) as usize],
                     color0,
                 );
             }
@@ -1707,7 +1668,7 @@ pub unsafe extern "C" fn framing_model(s: *mut Scene) {
 
 #[no_mangle]
 pub unsafe extern "C" fn frame_overlay(enable: bool) {
-    static mut previous: [i8; 512] = unsafe { [0; 512] };
+    static mut previous: [i8; 512] = [0; 512];
     let p: *mut Json = plan();
     if (enable as i32)
         == (is(
@@ -1762,7 +1723,7 @@ unsafe fn show_framing_layer() {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn frame_line_kind(cmd: i32) -> *mut i8 {
+pub extern "C" fn frame_line_kind(cmd: i32) -> *mut i8 {
     'cases1: {
         match cmd {
             FRAME_BLOCK => {
@@ -1795,24 +1756,11 @@ pub unsafe extern "C" fn frame_line_kind(cmd: i32) -> *mut i8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn framing_line_layer(line: *mut Json) -> *mut i8 {
-    return if (is(
-        line,
-        c"kind".as_ptr().cast_mut(),
-        c"bearing-line".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            line,
-            c"kind".as_ptr().cast_mut(),
-            c"joist-direction".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(
-            line,
-            c"kind".as_ptr().cast_mut(),
-            c"reference-marker".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+    let line = PlanRef::from_raw(line);
+
+    return if (line.is(c"kind", c"bearing-line") as i32) != 0
+        || (line.is(c"kind", c"joist-direction") as i32) != 0
+        || (line.is(c"kind", c"reference-marker") as i32) != 0
     {
         c"framing-lines".as_ptr().cast_mut()
     } else {
@@ -1964,6 +1912,16 @@ struct FrameEdit {
     pub member_count: [i8; 96],
     pub stored: [i8; 112],
 }
+impl Default for FrameEdit {
+    fn default() -> Self {
+        Self {
+            levels: null_mut(),
+            member_count: [0; 96],
+            stored: [0; 112],
+        }
+    }
+}
+
 unsafe extern "C" fn edit_framing(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
     let d: *mut FrameEdit = context as *mut FrameEdit;
     let s: *mut Json = settings(plan());
@@ -1984,26 +1942,26 @@ unsafe extern "C" fn edit_framing(h: *mut c_void, changes: *mut Json, context: *
                     &raw mut automatic as *mut i8,
                     size_of::<[i8; 64]>(),
                     c"framingAuto.%s".as_ptr().cast_mut(),
-                    *(&raw mut groups as *mut *mut i8).offset(i as isize),
+                    groups[i as usize],
                 );
                 snprintf(
                     &raw mut once as *mut i8,
                     size_of::<[i8; 64]>(),
                     c"_once.%s".as_ptr().cast_mut(),
-                    *(&raw mut groups as *mut *mut i8).offset(i as isize),
+                    groups[i as usize],
                 );
                 snprintf(
                     &raw mut level as *mut i8,
                     size_of::<[i8; 64]>(),
                     c"_once.%sLevel".as_ptr().cast_mut(),
-                    *(&raw mut groups as *mut *mut i8).offset(i as isize),
+                    groups[i as usize],
                 );
                 let enabled: bool = !option(
                     changes,
                     &raw mut automatic as *mut i8,
                     option(
                         get(s, c"framingAuto".as_ptr().cast_mut()),
-                        *(&raw mut groups as *mut *mut i8).offset(i as isize),
+                        groups[i as usize],
                         true,
                     ),
                 );
@@ -2103,7 +2061,7 @@ unsafe fn framing_defaults() {
     let floors: *mut Json = node(ARRAY);
     let mut d: FrameEdit = FrameEdit {
         levels: node(OBJECT),
-        ..zeroed()
+        ..Default::default()
     };
     setstr(
         list_row(choices, c"All floors".as_ptr().cast_mut(), null_mut::<i8>()),
@@ -2183,7 +2141,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Wall framing"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Automatic rebuild"),
@@ -2191,7 +2149,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Floor framing"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Automatic rebuild"),
@@ -2199,7 +2157,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Ceiling framing"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Automatic rebuild"),
@@ -2207,7 +2165,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Roof framing"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Automatic rebuild"),
@@ -2218,7 +2176,7 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut d.member_count as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Automatic rebuild"),
@@ -2229,7 +2187,7 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut d.stored as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Automatic rebuild"),
@@ -2251,7 +2209,7 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Edit Framing...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Build framing once"),
@@ -2262,21 +2220,21 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Framing with automatic rebuild off".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Build framing once"),
             path: c"_once.wall".as_ptr().cast_mut(),
             label: wide_ptr!("Wall framing"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Build framing once"),
             path: c"_once.floor".as_ptr().cast_mut(),
             label: wide_ptr!("Floor framing"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Build framing once"),
@@ -2294,7 +2252,7 @@ unsafe fn framing_defaults() {
             path: c"_once.ceiling".as_ptr().cast_mut(),
             label: wide_ptr!("Ceiling framing"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Build framing once"),
@@ -2312,7 +2270,7 @@ unsafe fn framing_defaults() {
             path: c"_once.roof".as_ptr().cast_mut(),
             label: wide_ptr!("Roof framing"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walls"),
@@ -2322,7 +2280,7 @@ unsafe fn framing_defaults() {
             initial: 16.0f64,
             min: 8.0f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walls"),
@@ -2335,7 +2293,7 @@ unsafe fn framing_defaults() {
             options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walls"),
@@ -2348,7 +2306,7 @@ unsafe fn framing_defaults() {
             options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walls"),
@@ -2358,7 +2316,7 @@ unsafe fn framing_defaults() {
             initial: 2.0f64,
             min: 1.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walls"),
@@ -2368,7 +2326,7 @@ unsafe fn framing_defaults() {
             initial: 1.0f64,
             min: 1.0f64,
             max: 2.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walls"),
@@ -2378,7 +2336,7 @@ unsafe fn framing_defaults() {
             initial: 2.0f64,
             min: 1.0f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Walls"),
@@ -2389,7 +2347,7 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Header Sizes...".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Connections"),
@@ -2402,7 +2360,7 @@ unsafe fn framing_defaults() {
             options: c"standard=Standard (3 studs)|reduced=Reduced (2 studs)"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Connections"),
@@ -2415,21 +2373,21 @@ unsafe fn framing_defaults() {
             options: c"standard=Standard (3 studs)|reduced=Reduced (2 studs)"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Connections"),
             path: c"wallBlockingExt".as_ptr().cast_mut(),
             label: wide_ptr!("Exterior blocking"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Connections"),
             path: c"wallBlockingInt".as_ptr().cast_mut(),
             label: wide_ptr!("Interior blocking"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floors and ceilings"),
@@ -2440,7 +2398,7 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"auto=Automatic|yes=Yes|no=No".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floors and ceilings"),
@@ -2453,7 +2411,7 @@ unsafe fn framing_defaults() {
             options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floors and ceilings"),
@@ -2466,7 +2424,7 @@ unsafe fn framing_defaults() {
             options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floors and ceilings"),
@@ -2476,7 +2434,7 @@ unsafe fn framing_defaults() {
             initial: 16.0f64,
             min: 8.0f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floors and ceilings"),
@@ -2487,14 +2445,14 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"lap=Lap 8 inches|butt=Butt ends".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floors and ceilings"),
             path: c"floorFramingRef".as_ptr().cast_mut(),
             label: wide_ptr!("Use reference marker"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floors and ceilings"),
@@ -2502,7 +2460,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Rim joists"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floors and ceilings"),
@@ -2510,7 +2468,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Midspan blocking"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Roof"),
@@ -2520,7 +2478,7 @@ unsafe fn framing_defaults() {
             initial: 24.0f64,
             min: 8.0f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Roof"),
@@ -2531,14 +2489,14 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"2x3|2x4|2x6|2x8|2x10|2x12".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Roof"),
             path: c"roofFramingRef".as_ptr().cast_mut(),
             label: wide_ptr!("Use reference marker"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Roof"),
@@ -2546,7 +2504,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Collar ties"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Roof"),
@@ -2554,7 +2512,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Ridge board"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Roof"),
@@ -2562,7 +2520,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Subfascia"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Roof"),
@@ -2570,7 +2528,7 @@ unsafe fn framing_defaults() {
             label: wide_ptr!("Lookouts"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Roof"),
@@ -2580,7 +2538,7 @@ unsafe fn framing_defaults() {
             initial: 24.0f64,
             min: 12.0f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawn members"),
@@ -2593,7 +2551,7 @@ unsafe fn framing_defaults() {
             options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawn members"),
@@ -2604,7 +2562,7 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"2x3|2x4|2x6|2x8|2x10|2x12".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawn members"),
@@ -2614,7 +2572,7 @@ unsafe fn framing_defaults() {
             initial: 2.0f64,
             min: 1.0f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Drawn members"),
@@ -2625,10 +2583,10 @@ unsafe fn framing_defaults() {
             min: 0.0f64,
             max: 0.0f64,
             options: c"inline=In line|stagger=Staggered".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
-    let mut ui: Inspector = Inspector { title: wide_ptr!("Build Framing"), target: draft, fields:   &raw mut fields  as *mut Setting , count: ((size_of::<[Setting; 46]>() / size_of::<Setting>()) as i32), context:   &raw mut d  as *mut c_void , on_edit:  edit_framing as *mut c_void , help: wide_ptr!("Choose which parts to rebuild automatically as you work. Use a one-time build to replace framing on demand. Retain Framing protects edited assemblies.\n\nJoists normally span the shorter distance between supports. Draw a Joist Direction line to set their direction."), ..zeroed() };
+    let mut ui: Inspector = Inspector { title: wide_ptr!("Build Framing"), target: draft, fields:   &raw mut fields  as *mut Setting , count: ((size_of::<[Setting; 46]>() / size_of::<Setting>()) as i32), context:   &raw mut d  as *mut c_void , on_edit:  edit_framing as *mut c_void , help: wide_ptr!("Choose which parts to rebuild automatically as you work. Use a one-time build to replace framing on demand. Retain Framing protects edited assemblies.\n\nJoists normally span the shorter distance between supports. Draw a Joist Direction line to set their direction."), ..Default::default() };
     if inspect_settings(&raw mut ui) {
         let once: *mut Json = copy(get(draft, c"_once".as_ptr().cast_mut()));
         unset(draft, c"_once".as_ptr().cast_mut());
@@ -2751,11 +2709,11 @@ unsafe fn level_settings(
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             setstr(
                 defaults,
-                *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                if (*text(s, *(&raw mut source as *mut *mut i8).offset(i as isize)) as i32) != 0 {
-                    text(s, *(&raw mut source as *mut *mut i8).offset(i as isize))
+                keys[i as usize],
+                if (*text(s, source[i as usize]) as i32) != 0 {
+                    text(s, source[i as usize])
                 } else {
-                    (*(&raw mut fallback as *mut *mut i8).offset(i as isize))
+                    fallback[i as usize]
                 },
             );
             i += 1;
@@ -2788,7 +2746,7 @@ unsafe fn level_settings(
             options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -2798,7 +2756,7 @@ unsafe fn level_settings(
             initial: number(s, c"joistSpacing".as_ptr().cast_mut(), 16.0f64),
             min: 8.0f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -2809,7 +2767,7 @@ unsafe fn level_settings(
             min: 0.0f64,
             max: 0.0f64,
             options: c"lap=Lap 8 inches|butt=Butt ends".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -2817,7 +2775,7 @@ unsafe fn level_settings(
             label: wide_ptr!("Use reference marker"),
             type_: CHECK_BOX,
             initial: flag(s, c"floorFramingRef".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -2825,7 +2783,7 @@ unsafe fn level_settings(
             label: wide_ptr!("Rim joists"),
             type_: CHECK_BOX,
             initial: option(s, c"rimJoists".as_ptr().cast_mut(), true) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -2833,7 +2791,7 @@ unsafe fn level_settings(
             label: wide_ptr!("Midspan blocking"),
             type_: CHECK_BOX,
             initial: option(s, c"midspanBlocking".as_ptr().cast_mut(), true) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -2844,7 +2802,7 @@ unsafe fn level_settings(
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut description as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ceiling"),
@@ -2857,7 +2815,7 @@ unsafe fn level_settings(
             options: c"auto=Automatic|2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ceiling"),
@@ -2867,7 +2825,7 @@ unsafe fn level_settings(
             initial: number(s, c"joistSpacing".as_ptr().cast_mut(), 16.0f64),
             min: 8.0f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ceiling"),
@@ -2878,7 +2836,7 @@ unsafe fn level_settings(
             min: 0.0f64,
             max: 0.0f64,
             options: c"lap=Lap 8 inches|butt=Butt ends".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ceiling"),
@@ -2886,14 +2844,14 @@ unsafe fn level_settings(
             label: wide_ptr!("Use reference marker"),
             type_: CHECK_BOX,
             initial: flag(s, c"floorFramingRef".as_ptr().cast_mut()) as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Reset"),
             path: c"reset".as_ptr().cast_mut(),
             label: wide_ptr!("Use plan defaults"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut caption: [u16; 256] = [0; 256];
@@ -2916,7 +2874,7 @@ unsafe fn level_settings(
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
         owner: owner,
         defaults: defaults,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if !ok || (flag(draft, c"reset".as_ptr().cast_mut()) as i32) != 0 {
@@ -2980,16 +2938,8 @@ unsafe fn default_headers() -> *mut Json {
         while (i < ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
             {
                 let r: *mut Json = push(rows, node(OBJECT));
-                setnum(
-                    r,
-                    c"upTo".as_ptr().cast_mut(),
-                    *(&raw mut limits as *mut i32).offset(i as isize) as f64,
-                );
-                setstr(
-                    r,
-                    c"size".as_ptr().cast_mut(),
-                    (*(&raw mut sizes as *mut Lumber).offset((i + 2) as isize)).size,
-                );
+                setnum(r, c"upTo".as_ptr().cast_mut(), limits[i as usize] as f64);
+                setstr(r, c"size".as_ptr().cast_mut(), sizes[(i + 2) as usize].size);
             }
             i += 1;
         }
@@ -2999,7 +2949,7 @@ unsafe fn default_headers() -> *mut Json {
 
 const HEADER_ROWS: i32 = 512;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct HeaderEdit {
     pub table: *mut Json,
     pub h: *mut c_void,
@@ -3072,7 +3022,7 @@ unsafe fn header_fill(d: *mut HeaderEdit, focus: i32) {
                         lo = mid + 1;
                     }
                 }
-                *(&raw mut totals as *mut i32).offset(lo as isize) += 1;
+                totals[lo as usize] += 1;
             }
             i += 1;
         }
@@ -3123,7 +3073,7 @@ unsafe fn header_fill(d: *mut HeaderEdit, focus: i32) {
                     &raw mut qty as *mut u16,
                     (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),
                     wide_ptr!("%d"),
-                    *(&raw mut totals as *mut i32).offset(i as isize),
+                    totals[i as usize],
                 );
                 let mut cells: [*mut u16; 3] = [
                     &raw mut span as *mut u16,
@@ -3149,7 +3099,7 @@ unsafe fn header_fill(d: *mut HeaderEdit, focus: i32) {
     );
     SetDlgItemTextW((*d).h, 16, &raw mut info as *mut u16);
     {
-        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
         _macro_lvi.stateMask = (2 | 1) as u32;
         _macro_lvi.state = (2 | 1) as u32;
         SendMessageW(
@@ -3249,7 +3199,7 @@ unsafe fn header_action(d: *mut HeaderEdit, cmd: i32) {
             initial: 96.0f64,
             min: 1.0f64,
             max: 9998.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Header"),
@@ -3266,7 +3216,7 @@ unsafe fn header_action(d: *mut HeaderEdit, cmd: i32) {
             options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -3275,7 +3225,7 @@ unsafe fn header_action(d: *mut HeaderEdit, cmd: i32) {
         fields: (&raw mut f as *mut Setting).offset((wide_row as i32) as isize),
         count: (((size_of::<[Setting; 2]>() / size_of::<Setting>()) as i32) - (wide_row as i32)),
         owner: (*d).h,
-        ..zeroed()
+        ..Default::default()
     };
     'cycle1: while inspect_settings(&raw mut ui) {
         let mut conflict: bool = false;
@@ -3321,42 +3271,40 @@ unsafe extern "C" fn header_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut HeaderEdit);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 8] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 8] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         d = lp as *mut HeaderEdit;
         SetWindowLongPtrW(
             h,
@@ -3437,7 +3385,7 @@ unsafe fn header_table(h: *mut c_void, initial: *mut Json) -> *mut Json {
         );
         return null_mut::<Json>();
     }
-    let mut d: HeaderEdit = zeroed::<HeaderEdit>();
+    let mut d: HeaderEdit = HeaderEdit::default();
     if count(initial) == 0 || (*initial).kind != ARRAY {
         d.table = default_headers();
     } else {
@@ -3547,7 +3495,7 @@ unsafe fn selected_frame(cmd: i32) {
         } else {
             null_mut::<c_void>()
         }) as *mut FrameTarget),
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
@@ -3569,14 +3517,13 @@ unsafe fn selected_frame(cmd: i32) {
                     }
                 }
                 (*selection.items.offset({
-                    let place = &raw mut selection.n;
-                    let old = *place;
-                    *place += 1;
+                    let old = selection.n;
+                    selection.n += 1;
                     old
                 } as isize)) = FrameTarget {
                     parent: parent,
                     mask: mask as u32,
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
             i += 1;
@@ -3609,9 +3556,8 @@ unsafe fn selected_frame(cmd: i32) {
                     (*selection.items.offset((unique - 1) as isize)).mask |= t.mask;
                 } else {
                     (*selection.items.offset({
-                        let place = &raw mut unique;
-                        let old = *place;
-                        *place += 1;
+                        let old = unique;
+                        unique += 1;
                         old
                     } as isize)) = t;
                 }
@@ -3970,7 +3916,7 @@ pub unsafe extern "C" fn pick_frame_member(pos: V, mut fallback: *mut Json) -> *
                         continue 'cycle1;
                     }
                 }
-                let mut q: [V; 8] = [zeroed::<V>(); 8];
+                let mut q: [V; 8] = [V::default(); 8];
                 let n: i32 = timber_outline(m, &raw mut q as *mut V);
                 let within: bool = inside(pos, &raw mut q as *mut V, n);
                 if !within && distance * tool_zoom() > 3.0f64 {
@@ -4023,8 +3969,8 @@ pub unsafe extern "C" fn resolve_frame_edit() -> bool {
     {
         let mut i: i32 = 0;
         while i < app.others_count {
-            if (*(&raw mut app.others as *mut *mut Json).offset(i as isize)) == o {
-                (*(&raw mut app.others as *mut *mut Json).offset(i as isize)) = stored;
+            if app.others[i as usize] == o {
+                app.others[i as usize] = stored;
             }
             i += 1;
         }
@@ -4115,6 +4061,19 @@ struct FrameLineEdit {
     pub stamp: u64,
     pub info: [i8; 160],
 }
+impl Default for FrameLineEdit {
+    fn default() -> Self {
+        Self {
+            ui: null_mut(),
+            previous: null_mut(),
+            model: null_mut(),
+            line: null_mut(),
+            stamp: 0,
+            info: [0; 160],
+        }
+    }
+}
+
 unsafe fn frame_line_values(t: *mut Json, previous: *mut Json) {
     if is(
         t,
@@ -4204,7 +4163,7 @@ unsafe extern "C" fn framing_example(
         plan: (*e).model,
         scale: 1.0f64,
         technique: 3,
-        ..zeroed()
+        ..Default::default()
     };
     pv.flat = bounds((*e).model, level_id());
     include(&raw mut pv.flat, pt(draft, c"a".as_ptr().cast_mut()));
@@ -4333,13 +4292,7 @@ unsafe extern "C" fn framing_line_edits(h: *mut c_void, edits: *mut Json, ctx: *
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                sync_inspector_field(
-                    h,
-                    (*(*e).ui).target,
-                    edits,
-                    t,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                );
+                sync_inspector_field(h, (*(*e).ui).target, edits, t, keys[i as usize]);
                 i += 1;
             }
         }
@@ -4381,15 +4334,14 @@ unsafe fn line_specification(o: *mut Json) -> bool {
         c"blocking".as_ptr().cast_mut(),
     );
     let draft: *mut Json = copy(o);
-    let mut e: FrameLineEdit = zeroed::<FrameLineEdit>();
+    let mut e: FrameLineEdit = FrameLineEdit::default();
     let mut n: i32 = 0;
-    let mut fields: [Setting; 14] = [zeroed::<Setting>(); 14];
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    let mut fields: [Setting; 14] = [Setting::default(); 14];
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Line"),
         path: c"a.x".as_ptr().cast_mut(),
         label: if (marker as i32) != 0 {
@@ -4401,14 +4353,13 @@ unsafe fn line_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: -10000000.0f64,
         max: 10000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Line"),
         path: c"a.y".as_ptr().cast_mut(),
         label: if (marker as i32) != 0 {
@@ -4420,7 +4371,7 @@ unsafe fn line_specification(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: -10000000.0f64,
         max: 10000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if !marker {
         setnum(draft, c"_length".as_ptr().cast_mut(), length(vec(o)));
@@ -4429,12 +4380,11 @@ unsafe fn line_specification(o: *mut Json) -> bool {
             c"_angle".as_ptr().cast_mut(),
             -atan2(vec(o).y, vec(o).x),
         );
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line"),
             path: c"b.x".as_ptr().cast_mut(),
             label: wide_ptr!("End X"),
@@ -4442,14 +4392,13 @@ unsafe fn line_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line"),
             path: c"b.y".as_ptr().cast_mut(),
             label: wide_ptr!("End Y"),
@@ -4457,14 +4406,13 @@ unsafe fn line_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line"),
             path: c"_length".as_ptr().cast_mut(),
             label: wide_ptr!("Length"),
@@ -4472,14 +4420,13 @@ unsafe fn line_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 1.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line"),
             path: c"_angle".as_ptr().cast_mut(),
             label: wide_ptr!("Angle (degrees)"),
@@ -4487,16 +4434,15 @@ unsafe fn line_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if (marker as i32) != 0 || (bearing as i32) != 0 {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line"),
             path: c"_guide".as_ptr().cast_mut(),
             label: wide_ptr!("Effect"),
@@ -4509,15 +4455,14 @@ unsafe fn line_specification(o: *mut Json) -> bool {
             } else {
                 c"Joists lap or butt at this line.".as_ptr().cast_mut()
             },
-            ..zeroed()
+            ..Default::default()
         };
     } else {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Framing"),
             path: c"size".as_ptr().cast_mut(),
             label: if (joist as i32) != 0 {
@@ -4546,7 +4491,7 @@ unsafe fn line_specification(o: *mut Json) -> bool {
                     c"=Use defaults|2x4|2x6".as_ptr().cast_mut()
                 })
             },
-            ..zeroed()
+            ..Default::default()
         };
         if joist {
             setbool(
@@ -4555,24 +4500,22 @@ unsafe fn line_specification(o: *mut Json) -> bool {
                 (get(o, c"spacing".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
             );
             setnum(draft, c"spacing".as_ptr().cast_mut(), line_spacing(o));
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Framing"),
                 path: c"_custom".as_ptr().cast_mut(),
                 label: wide_ptr!("Custom spacing"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Framing"),
                 path: c"spacing".as_ptr().cast_mut(),
                 label: wide_ptr!("Spacing on center"),
@@ -4580,7 +4523,7 @@ unsafe fn line_specification(o: *mut Json) -> bool {
                 initial: 0.0f64,
                 min: 8.0f64,
                 max: 48.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if is(
@@ -4588,12 +4531,11 @@ unsafe fn line_specification(o: *mut Json) -> bool {
             c"kind".as_ptr().cast_mut(),
             c"girder-truss".as_ptr().cast_mut(),
         ) {
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Framing"),
                 path: c"plies".as_ptr().cast_mut(),
                 label: wide_ptr!("Plies"),
@@ -4601,16 +4543,15 @@ unsafe fn line_specification(o: *mut Json) -> bool {
                 initial: 2.0f64,
                 min: 1.0f64,
                 max: 4.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if block {
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Framing"),
                 path: c"style".as_ptr().cast_mut(),
                 label: wide_ptr!("Pattern"),
@@ -4621,15 +4562,14 @@ unsafe fn line_specification(o: *mut Json) -> bool {
                 options: c"=Use defaults|inline=In line|stagger=Staggered"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             };
         }
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Framing"),
             path: c"_info".as_ptr().cast_mut(),
             label: if (joist as i32) != 0 {
@@ -4646,15 +4586,14 @@ unsafe fn line_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut e.info as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
         if joist {
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Framing"),
                 path: c"_effect".as_ptr().cast_mut(),
                 label: wide_ptr!("Effect"),
@@ -4663,7 +4602,7 @@ unsafe fn line_specification(o: *mut Json) -> bool {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: c"Joists run parallel to the line.".as_ptr().cast_mut(),
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
@@ -4676,7 +4615,7 @@ unsafe fn line_specification(o: *mut Json) -> bool {
         diagram: framing_example as *mut c_void,
         context: &raw mut e as *mut c_void,
         on_edit: framing_line_edits as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     e.ui = &raw mut ui;
     if !visiting_specs() {
@@ -4707,19 +4646,11 @@ unsafe fn line_specification(o: *mut Json) -> bool {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 21]>() / size_of::<*mut i8>()) as i32)) {
-                if !get(
-                    plan(),
-                    *(&raw mut groups as *mut *mut i8).offset(i as isize),
-                )
-                .is_null()
-                {
+                if !get(plan(), groups[i as usize]).is_null() {
                     put(
                         e.model,
-                        *(&raw mut groups as *mut *mut i8).offset(i as isize),
-                        copy(get(
-                            plan(),
-                            *(&raw mut groups as *mut *mut i8).offset(i as isize),
-                        )),
+                        groups[i as usize],
+                        copy(get(plan(), groups[i as usize])),
                     );
                 }
                 i += 1;
@@ -4949,13 +4880,7 @@ unsafe extern "C" fn member_edited(h: *mut c_void, changes: *mut Json, ctx: *mut
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            sync_inspector_field(
-                h,
-                (*(*edit).ui).target,
-                changes,
-                t,
-                *(&raw mut keys as *mut *mut i8).offset(i as isize),
-            );
+            sync_inspector_field(h, (*(*edit).ui).target, changes, t, keys[i as usize]);
             i += 1;
         }
     }
@@ -5046,16 +4971,12 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            setnum(
-                draft,
-                *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                *(&raw mut values as *mut f64).offset(i as isize),
-            );
+            setnum(draft, keys[i as usize], values[i as usize]);
             i += 1;
         }
     }
     let mut fields: [Setting; 18] = {
-        let mut values = [zeroed::<Setting>(); 18];
+        let mut values = [Setting::default(); 18];
         values[0] = Setting {
             page: wide_ptr!("Member"),
             path: c"role".as_ptr().cast_mut(),
@@ -5078,7 +4999,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             options: c"2x3|2x4|2x6|2x8|2x10|2x12|I-9.5|I-11.875|I-14|I-16"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
         values[2] = Setting {
             page: wide_ptr!("Member"),
@@ -5088,7 +5009,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             initial: m.width,
             min: 0.01f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[3] = Setting {
             page: wide_ptr!("Member"),
@@ -5098,7 +5019,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             initial: m.depth,
             min: 0.01f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[4] = Setting {
             page: wide_ptr!("Member"),
@@ -5108,7 +5029,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             initial: fmax(1.0f64, m.plies as f64),
             min: 1.0f64,
             max: 12.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[5] = Setting {
             page: wide_ptr!("Member"),
@@ -5116,14 +5037,14 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             label: wide_ptr!("Plumb cuts"),
             type_: CHECK_BOX,
             initial: m.plumb as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[6] = Setting {
             page: wide_ptr!("Member"),
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Plan label"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
@@ -5154,12 +5075,11 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             );
         }
         setbool(draft, c"_retainAssembly".as_ptr().cast_mut(), keep);
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Member"),
             path: c"_source".as_ptr().cast_mut(),
             label: wide_ptr!("Built from"),
@@ -5168,27 +5088,25 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut owner as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Member"),
             path: c"_retainAssembly".as_ptr().cast_mut(),
             label: wide_ptr!("Retain Framing"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Position"),
         path: c"ax".as_ptr().cast_mut(),
         label: if (vertical as i32) != 0 {
@@ -5197,14 +5115,13 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             wide_ptr!("Start X")
         },
         type_: DISTANCE,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Position"),
         path: c"az".as_ptr().cast_mut(),
         label: if (vertical as i32) != 0 {
@@ -5213,7 +5130,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             wide_ptr!("Start Y")
         },
         type_: DISTANCE,
-        ..zeroed()
+        ..Default::default()
     };
     if vertical {
         setnum(
@@ -5222,24 +5139,22 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             fmin(m.a.y, m.b.y) - base,
         );
         setnum(draft, c"_height".as_ptr().cast_mut(), fabs(m.b.y - m.a.y));
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"bottom".as_ptr().cast_mut(),
             label: wide_ptr!("Bottom above floor"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"_height".as_ptr().cast_mut(),
             label: wide_ptr!("Height"),
@@ -5247,64 +5162,59 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.1f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     } else {
         setnum(draft, c"_length".as_ptr().cast_mut(), run0);
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"ay".as_ptr().cast_mut(),
             label: wide_ptr!("Start top above floor"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"bx".as_ptr().cast_mut(),
             label: wide_ptr!("End X"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"bz".as_ptr().cast_mut(),
             label: wide_ptr!("End Y"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"by".as_ptr().cast_mut(),
             label: wide_ptr!("End top above floor"),
             type_: DISTANCE,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"_length".as_ptr().cast_mut(),
             label: wide_ptr!("Plan length"),
@@ -5312,15 +5222,14 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 1.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         if m.parent.is_null() {
-            (*(&raw mut fields as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            fields[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Position"),
                 path: c"follow".as_ptr().cast_mut(),
                 label: wide_ptr!("Follow"),
@@ -5331,7 +5240,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
                 options: c"=Fixed|platform=Floor or ceiling|roof=Roof"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
@@ -5353,12 +5262,11 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
                 })
             })
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Position"),
             path: c"_state".as_ptr().cast_mut(),
             label: wide_ptr!("Framing"),
@@ -5367,7 +5275,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: note,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut ui: Inspector = Inspector {
@@ -5376,7 +5284,7 @@ pub unsafe extern "C" fn frame_specification(mut o: *mut Json) -> bool {
         fields: &raw mut fields as *mut Setting,
         count: n,
         on_edit: member_edited as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let mut edit: MemberEdit = MemberEdit {
         ui: &raw mut ui,

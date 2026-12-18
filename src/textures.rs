@@ -1,6 +1,6 @@
 use crate::*;
 #[no_mangle]
-pub unsafe extern "C" fn picture_filter() -> *mut u16 {
+pub extern "C" fn picture_filter() -> *mut u16 {
     return wide_ptr!("Images (*.png, *.jpg, *.gif, *.bmp, *.tif, *.webp, *.svg)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.tif;*.tiff;*.webp;*.svg\0All files\0*.*\0");
 }
 
@@ -10,7 +10,7 @@ unsafe fn image_quality(bag: *mut IPropertyBag2, quality: f64) -> bool {
     }
     let mut key: tagPROPBAG2 = tagPROPBAG2 {
         pstrName: wide_ptr!("ImageQuality"),
-        ..zeroed()
+        ..Default::default()
     };
     let mut value: tagVARIANT = zeroed::<tagVARIANT>();
     (*(&raw mut value)).anon.anon.vt = VT_R4 as u16;
@@ -298,7 +298,7 @@ pub unsafe extern "C" fn save_image_rows(
         c"format".as_ptr().cast_mut(),
         c"webp".as_ptr().cast_mut(),
     ) {
-        let mut output: FileOutput = zeroed::<FileOutput>();
+        let mut output: FileOutput = FileOutput::default();
         let f: *mut c_void = begin_output(&raw mut output, path);
         let quality: i32 = clamp(
             number(options, c"quality".as_ptr().cast_mut(), 92.0f64),
@@ -651,7 +651,7 @@ pub unsafe extern "C" fn import_picture(
     limit: i32,
     average: *mut u32,
 ) -> bool {
-    let mut info: _WIN32_FILE_ATTRIBUTE_DATA = zeroed::<_WIN32_FILE_ATTRIBUTE_DATA>();
+    let mut info: _WIN32_FILE_ATTRIBUTE_DATA = _WIN32_FILE_ATTRIBUTE_DATA::default();
     if GetFileAttributesExW(path, GetFileExInfoStandard, &raw mut info as *mut c_void) == 0
         || info.nFileSizeHigh != 0
         || info.nFileSizeLow > 64u32 * 1024u32 * 1024u32
@@ -900,7 +900,7 @@ pub unsafe extern "C" fn decode_picture(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PictureTile {
     pub key: u64,
     pub age: u64,
@@ -913,14 +913,14 @@ struct PictureTile {
 }
 const TILE_BYTES: i32 = 33554432;
 static mut tiles: [PictureTile; 32] = unsafe { [zeroed::<PictureTile>(); 32] };
-static mut picture_age: u64 = unsafe { 0 };
-static mut tile_total: usize = unsafe { 0 };
+static mut picture_age: u64 = 0;
+static mut tile_total: usize = 0;
 unsafe fn release_tile(tile: *mut PictureTile) {
     if !(*tile).bitmap.is_null() {
         DeleteObject((*tile).bitmap);
     }
     tile_total -= ((*tile).width as usize) * ((*tile).height as usize) * 4usize;
-    (*tile) = zeroed::<PictureTile>();
+    (*tile) = PictureTile::default();
 }
 
 #[no_mangle]
@@ -1034,9 +1034,8 @@ unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> *mut Pi
                     && dist(axis, (*t).v) < 1e-08f64)
                 {
                     (*t).age = {
-                        let place = &raw mut picture_age;
-                        *place += 1;
-                        *place
+                        picture_age += 1;
+                        picture_age
                     };
                     return t;
                 }
@@ -1053,14 +1052,13 @@ unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> *mut Pi
             (*bad) = PictureTile {
                 key: key,
                 age: {
-                    let place = &raw mut picture_age;
-                    *place += 1;
-                    *place
+                    picture_age += 1;
+                    picture_age
                 },
                 u: u,
                 v: axis,
                 mono: mono,
-                ..zeroed()
+                ..Default::default()
             };
         }
         return null_mut::<PictureTile>();
@@ -1075,14 +1073,14 @@ unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> *mut Pi
     let th: i32 = clamp(round(height * density), 1.0f64, 2048.0f64) as i32;
     let bytes: usize = (tw as usize) * (th as usize) * 4usize;
     let tile: *mut PictureTile = tile_slot(bytes);
-    let mut info: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+    let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
     info.bmiHeader = tagBITMAPINFOHEADER {
         biSize: (size_of::<tagBITMAPINFOHEADER>() as u32),
         biWidth: tw,
         biHeight: -th,
         biPlanes: 1u16,
         biBitCount: 32u16,
-        ..zeroed()
+        ..Default::default()
     };
     let mut dst: *mut c_void = null_mut::<c_void>();
     let bitmap: *mut c_void = if !tile.is_null() {
@@ -1171,9 +1169,8 @@ unsafe fn picture_tile(picture: *mut Json, u: V, axis: V, mono: bool) -> *mut Pi
     (*tile) = PictureTile {
         key: key,
         age: {
-            let place = &raw mut picture_age;
-            *place += 1;
-            *place
+            picture_age += 1;
+            picture_age
         },
         u: u,
         v: axis,
@@ -1265,11 +1262,11 @@ pub unsafe extern "C" fn draw_plan_picture(
 /* Texture coordinates are inches before rotation and repeat. A shared origin
 keeps the bond aligned where two pieces of the same wall meet. */
 
-unsafe fn frac(x: f64) -> f64 {
+fn frac(x: f64) -> f64 {
     return x - floor(x);
 }
 
-unsafe fn modulus(x: f64, period: f64) -> f64 {
+fn modulus(x: f64, period: f64) -> f64 {
     return frac(x / period) * period;
 }
 
@@ -1495,7 +1492,7 @@ pub unsafe extern "C" fn material_pattern(m: *mut Json) -> *mut Json {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn hash3(x: i32, y: i32, seed: u32) -> f64 {
+pub extern "C" fn hash3(x: i32, y: i32, seed: u32) -> f64 {
     let mut h: u32 = (((x as u32) * 668265261u32) ^ ((y as u32) * 374761393u32))
         ^ ((seed + 1013904242u32) * 2654435761u32);
     h = (h ^ (h >> 15)) * 2246822507u32;
@@ -1503,26 +1500,26 @@ pub unsafe extern "C" fn hash3(x: i32, y: i32, seed: u32) -> f64 {
     return ((h ^ (h >> 16)) as f64) / 4294967296.0f64;
 }
 
-unsafe fn wrap_index(i: i32, d: i32) -> i32 {
+fn wrap_index(i: i32, d: i32) -> i32 {
     let j: i32 = i % d;
     return if j < 0 { (j + d) } else { j };
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Cell {
     pub point: V,
     pub edge: f64,
     pub r: f64,
 }
-unsafe fn sample_cells(u: f64, t: f64, cols: i32, rows: i32, seed: u32, jitter: f64) -> Cell {
+fn sample_cells(u: f64, t: f64, cols: i32, rows: i32, seed: u32, jitter: f64) -> Cell {
     let x: f64 = frac(u) * (cols as f64);
     let y: f64 = frac(t) * (rows as f64);
     let mut best: f64 = f64::INFINITY;
     let mut b: i32 = 0;
     let mut k: i32 = 0;
-    let mut offset: [V; 9] = [zeroed::<V>(); 9];
-    let mut result: Cell = zeroed::<Cell>();
+    let mut offset: [V; 9] = [V::default(); 9];
+    let mut result: Cell = Cell::default();
     {
         let mut j: i32 = (y as i32) - 1;
         while (j <= (y as i32) + 1) {
@@ -1537,7 +1534,7 @@ unsafe fn sample_cells(u: f64, t: f64, cols: i32, rows: i32, seed: u32, jitter: 
                             y - (j as f64) - 0.5f64 - (hash3(a, c, seed + 1u32) - 0.5f64) * jitter,
                         );
                         let d: f64 = dot(delta, delta);
-                        (*(&raw mut offset as *mut V).offset(k as isize)) = delta;
+                        offset[k as usize] = delta;
                         if d < best {
                             best = d;
                             b = k;
@@ -1557,18 +1554,11 @@ unsafe fn sample_cells(u: f64, t: f64, cols: i32, rows: i32, seed: u32, jitter: 
         let mut i: i32 = 0;
         while i < k {
             if i != b {
-                let len: f64 = dist(
-                    *(&raw mut offset as *mut V).offset(i as isize),
-                    *(&raw mut offset as *mut V).offset(b as isize),
-                );
+                let len: f64 = dist(offset[i as usize], offset[b as usize]);
                 if len > 1e-10f64 {
                     result.edge = fmin(
                         result.edge,
-                        (dot(
-                            *(&raw mut offset as *mut V).offset(i as isize),
-                            *(&raw mut offset as *mut V).offset(i as isize),
-                        ) - best)
-                            / (2.0f64 * len),
+                        (dot(offset[i as usize], offset[i as usize]) - best) / (2.0f64 * len),
                     );
                 }
             }
@@ -1579,7 +1569,7 @@ unsafe fn sample_cells(u: f64, t: f64, cols: i32, rows: i32, seed: u32, jitter: 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn herringbone(x: f64, y: f64, mut rows: i32, ratio: i32) -> Plank {
+pub extern "C" fn herringbone(x: f64, y: f64, mut rows: i32, ratio: i32) -> Plank {
     rows = (((rows + ratio) - 1) / ratio) * ratio;
     let w: f64 = 1.0f64 / ((rows as f64) * sqrt(2.0f64));
     let l: f64 = w * (ratio as f64);
@@ -1592,7 +1582,7 @@ pub unsafe extern "C" fn herringbone(x: f64, y: f64, mut rows: i32, ratio: i32) 
         let mut i: i32 = 0;
         while i < 4 {
             {
-                let m: i32 = m0 + (*(&raw mut tries as *mut i32).offset(i as isize));
+                let m: i32 = m0 + tries[i as usize];
                 {
                     let mut flip: i32 = 0;
                     while flip < 2 {
@@ -1628,11 +1618,11 @@ pub unsafe extern "C" fn herringbone(x: f64, y: f64, mut rows: i32, ratio: i32) 
             i += 1;
         }
     }
-    return zeroed::<Plank>();
+    return Plank::default();
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Pattern {
     pub type_: *mut i8,
     pub tile: V,
@@ -1801,15 +1791,15 @@ pub unsafe extern "C" fn pattern_distance(pat: *mut Json, pos: V) -> f64 {
     return line_distance(pattern_info(pat), pos);
 }
 
-unsafe fn interpolate(a: f64, b: f64, t: f64) -> f64 {
+fn interpolate(a: f64, b: f64, t: f64) -> f64 {
     return a + (b - a) * t;
 }
 
-unsafe fn ease(t: f64) -> f64 {
+fn ease(t: f64) -> f64 {
     return t * t * (3.0f64 - 2.0f64 * t);
 }
 
-unsafe fn noise(u: f64, t: f64, w: i32, h: i32, seed: u32) -> f64 {
+fn noise(u: f64, t: f64, w: i32, h: i32, seed: u32) -> f64 {
     let x: f64 = frac(u) * (w as f64);
     let y: f64 = frac(t) * (h as f64);
     let fx: f64 = ease(frac(x));
@@ -1825,14 +1815,14 @@ unsafe fn noise(u: f64, t: f64, w: i32, h: i32, seed: u32) -> f64 {
     );
 }
 
-unsafe fn mix_rgba(a: u32, b: u32, t: f64) -> u32 {
+fn mix_rgba(a: u32, b: u32, t: f64) -> u32 {
     let weight: u32 = clamp(256.0f64 * t + 0.5f64, 0.0f64, 256.0f64) as u32;
     let other: u32 = 256u32 - weight;
     return ((((a & 16711935u32) * other + (b & 16711935u32) * weight) >> 8) & 16711935u32)
         | ((((a >> 8) & 16711935u32) * other + ((b >> 8) & 16711935u32) * weight) & 4278255360u32);
 }
 
-unsafe fn scale_color(c: u32, scale: f64) -> u32 {
+fn scale_color(c: u32, scale: f64) -> u32 {
     return (((clamp(((c & 255u32) as f64) * scale + 0.5f64, 0.0f64, 255.0f64) as u32)
         | ((clamp(
             (((c >> 8) & 255u32) as f64) * scale + 0.5f64,
@@ -1853,7 +1843,7 @@ const AREA_RUG: i32 = 1;
 const FLAMES: i32 = 2;
 const WIRE_MESH: i32 = 3;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Generator {
     pub kind: i32,
     pub seed: u32,
@@ -1862,21 +1852,15 @@ struct Generator {
     pub core: bool,
 }
 unsafe fn generator_init(m: *mut Json, g: *mut Generator) -> bool {
-    static mut ids: [*mut i8; 4] = unsafe {
-        [
-            c"furn-art".as_ptr().cast_mut(),
-            c"furn-rug".as_ptr().cast_mut(),
-            c"fx-flame".as_ptr().cast_mut(),
-            c"chain-link".as_ptr().cast_mut(),
-        ]
-    };
+    const IDS: [*mut i8; 4] = [
+        c"furn-art".as_ptr().cast_mut(),
+        c"furn-rug".as_ptr().cast_mut(),
+        c"fx-flame".as_ptr().cast_mut(),
+        c"chain-link".as_ptr().cast_mut(),
+    ];
     let mut k: i32 = 0;
     while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)
-        && !is(
-            m,
-            c"texture".as_ptr().cast_mut(),
-            *(&raw mut ids as *mut *mut i8).offset(k as isize),
-        ))
+        && !is(m, c"texture".as_ptr().cast_mut(), IDS[k as usize]))
     {
         k += 1;
     }
@@ -1911,7 +1895,7 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
         if hypot(x - 360.0f64, y - 170.0f64) < 34.0f64 {
             c = mix_rgba(c, 16773330u32, 0.9f64);
         }
-        static mut hills: [u32; 4] = unsafe { [8231562u32, 6258536u32, 4679248u32, 3428413u32] };
+        static mut hills: [u32; 4] = [8231562u32, 6258536u32, 4679248u32, 3428413u32];
         {
             let mut i: i32 = 0;
             while i < 4 {
@@ -1919,7 +1903,7 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
                     - sin(x / ((70 + i * 25) as f64) + (i as f64) * 1.7f64) * ((30 - i * 4) as f64)
                     - noise(x / 512.0f64, 0.1f64, 32, 1, (*g).seed + (i as u32)) * 6.0f64
                 {
-                    c = *(&raw mut hills as *mut u32).offset(i as isize);
+                    c = hills[i as usize];
                 }
                 i += 1;
             }
@@ -1928,15 +1912,13 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
     }
     if strcmp((*g).style, c"geometric".as_ptr().cast_mut()) == 0 {
         let mut c: u32 = 15986662u32;
-        static mut colors: [u32; 5] = unsafe {
-            [
-                2046559u32,
-                13129021u32,
-                15902017u32,
-                2792847u32,
-                15328213u32,
-            ]
-        };
+        static mut colors: [u32; 5] = [
+            2046559u32,
+            13129021u32,
+            15902017u32,
+            2792847u32,
+            15328213u32,
+        ];
         {
             let mut i: i32 = 0;
             'cycle2: while i < 9 {
@@ -1960,7 +1942,7 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
                         })
                     }) != 0);
                     if inside0 {
-                        c = *(&raw mut colors as *mut u32).offset((i % 5) as isize);
+                        c = colors[(i % 5) as usize];
                     }
                 }
                 i += 1;
@@ -1968,16 +1950,14 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
         }
         return c;
     }
-    static mut colors: [u32; 6] = unsafe {
-        [
-            14257779u32,
-            4152948u32,
-            13218428u32,
-            9085851u32,
-            3025704u32,
-            15190453u32,
-        ]
-    };
+    static mut colors: [u32; 6] = [
+        14257779u32,
+        4152948u32,
+        13218428u32,
+        9085851u32,
+        3025704u32,
+        15190453u32,
+    ];
     let mut c: u32 = 15722973u32;
     {
         let mut i: i32 = 0;
@@ -1994,7 +1974,7 @@ unsafe fn art_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
                     (-next_sample(&raw mut seed)) * 3.141592653589793f64,
                 );
                 if (q.x * q.x) / (w * w) + (q.y * q.y) / (h * h) < 1.0f64 {
-                    c = mix_rgba(c, *(&raw mut colors as *mut u32).offset(k as isize), alpha);
+                    c = mix_rgba(c, colors[k as usize], alpha);
                 }
             }
             i += 1;
@@ -2027,33 +2007,30 @@ unsafe fn rug_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
     let dy: f64 = y - 256.0f64;
     let d: f64 = hypot(dx, dy);
     if strcmp((*g).style, c"round".as_ptr().cast_mut()) == 0 {
-        static mut rings: [u32; 7] = unsafe {
-            [
-                6122098u32,
-                14998731u32,
-                10182218u32,
-                14998731u32,
-                8161926u32,
-                15722454u32,
-                10182218u32,
-            ]
-        };
+        static RINGS: [u32; 7] = [
+            6122098u32,
+            14998731u32,
+            10182218u32,
+            14998731u32,
+            8161926u32,
+            15722454u32,
+            10182218u32,
+        ];
         let a: f64 = remainder(atan2(dy, dx), 3.141592653589793f64 / 6.0f64);
         if hypot((d * cos(a) - 60.0f64) / 22.0f64, (d * sin(a)) / 9.0f64) < 1.0f64 {
             return 13212234u32;
         }
-        return *(&raw mut rings as *mut u32)
-            .offset((clamp((256.0f64 - d) / 34.0f64, 0.0f64, 6.0f64) as i32) as isize);
+        return RINGS[(clamp((256.0f64 - d) / 34.0f64, 0.0f64, 6.0f64) as i32) as usize];
     }
     if strcmp((*g).style, c"modern".as_ptr().cast_mut()) == 0 {
-        static mut colors: [u32; 4] = unsafe { [3885658u32, 12167308u32, 9280143u32, 3885658u32] };
+        static COLORS: [u32; 4] = [3885658u32, 12167308u32, 9280143u32, 3885658u32];
         {
             let mut i: i32 = 0;
             while i < 4 {
                 if (y >= ((70 + i * 110) as f64)
                     && y < ((70 + i * 110 + (if (i % 2) != 0 { 18 } else { 42 })) as f64))
                 {
-                    return *(&raw mut colors as *mut u32).offset(i as isize);
+                    return COLORS[i as usize];
                 }
                 i += 1;
             }
@@ -2101,24 +2078,20 @@ unsafe fn rug_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
 }
 
 unsafe fn flame_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
-    static mut outer: [[f64; 3]; 7] = unsafe {
-        [
-            [0.5f64, 0.9f64, 0.26f64],
-            [0.3f64, 0.66f64, 0.2f64],
-            [0.7f64, 0.72f64, 0.2f64],
-            [0.4f64, 0.5f64, 0.16f64],
-            [0.6f64, 0.44f64, 0.16f64],
-            [0.16f64, 0.36f64, 0.12f64],
-            [0.84f64, 0.4f64, 0.12f64],
-        ]
-    };
-    static mut inner: [[f64; 3]; 3] = unsafe {
-        [
-            [0.5f64, 0.62f64, 0.3f64],
-            [0.38f64, 0.4f64, 0.18f64],
-            [0.62f64, 0.45f64, 0.18f64],
-        ]
-    };
+    static mut outer: [[f64; 3]; 7] = [
+        [0.5f64, 0.9f64, 0.26f64],
+        [0.3f64, 0.66f64, 0.2f64],
+        [0.7f64, 0.72f64, 0.2f64],
+        [0.4f64, 0.5f64, 0.16f64],
+        [0.6f64, 0.44f64, 0.16f64],
+        [0.16f64, 0.36f64, 0.12f64],
+        [0.84f64, 0.4f64, 0.12f64],
+    ];
+    static mut inner: [[f64; 3]; 3] = [
+        [0.5f64, 0.62f64, 0.3f64],
+        [0.38f64, 0.4f64, 0.18f64],
+        [0.62f64, 0.45f64, 0.18f64],
+    ];
     let mut a: f64 = 0.0f64;
     let mut rgb: u32 = 0u32;
     let points: *mut [f64; 3] = if ((*g).core as i32) != 0 {
@@ -2178,7 +2151,7 @@ unsafe fn flame_pixel(g: *mut Generator, x: f64, y: f64) -> u32 {
 // Each triangle of an upright rectangular card spans the entire texture.
 
 #[no_mangle]
-pub unsafe extern "C" fn card_uv(p: V3, normal: V3, a: V3, b: V3, c: V3) -> V {
+pub extern "C" fn card_uv(p: V3, normal: V3, a: V3, b: V3, c: V3) -> V {
     let axis: V3 = V3 {
         x: normal.z,
         y: 0.0f64,
@@ -2193,11 +2166,11 @@ pub unsafe extern "C" fn card_uv(p: V3, normal: V3, a: V3, b: V3, c: V3) -> V {
         let mut i: i32 = 0;
         while (i < ((size_of::<[V3; 3]>() / size_of::<V3>()) as i32)) {
             {
-                let x: f64 = dot3(*(&raw mut q as *mut V3).offset(i as isize), axis);
+                let x: f64 = dot3(q[i as usize], axis);
                 left = fmin(left, x);
                 right = fmax(right, x);
-                low = fmin(low, (*(&raw mut q as *mut V3).offset(i as isize)).y);
-                high = fmax(high, (*(&raw mut q as *mut V3).offset(i as isize)).y);
+                low = fmin(low, q[i as usize].y);
+                high = fmax(high, q[i as usize].y);
             }
             i += 1;
         }
@@ -2344,8 +2317,8 @@ pub unsafe extern "C" fn material_pixels(
     if !linework && (generate_texture(map, pixels) as i32) != 0 {
         return true;
     }
-    let mut g: Generator = zeroed::<Generator>();
-    let mut pat: Pattern = zeroed::<Pattern>();
+    let mut g: Generator = Generator::default();
+    let mut pat: Pattern = Pattern::default();
     let mut info: *mut Json = null_mut::<Json>();
     let mut weight: f64 = 0.0f64;
     let mut ink: u32 = 0u32;
@@ -2485,7 +2458,7 @@ pub unsafe extern "C" fn prepare_map(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Studio {
     pub map: *mut MaterialMap,
     pub right: V3,
@@ -2504,7 +2477,7 @@ struct Studio {
     pub mono: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SwatchVertex {
     pub point: V,
     pub uv: V,
@@ -2520,7 +2493,7 @@ unsafe fn sample_uv(s: *mut Studio, mut pos: V) -> V {
     );
 }
 
-unsafe fn luminance(c: u32) -> f64 {
+fn luminance(c: u32) -> f64 {
     return (0.2126f64 * (((c >> 16) & 255u32) as f64)
         + 0.7152f64 * (((c >> 8) & 255u32) as f64)
         + 0.0722f64 * ((c & 255u32) as f64))
@@ -2741,14 +2714,14 @@ unsafe fn sample_face(s: *mut Studio, normal: V3, length0: f64, d: f64) {
         }
     };
     let up: V3 = normal3(normal, u);
-    let mut verts: [SwatchVertex; 4] = [zeroed::<SwatchVertex>(); 4];
+    let mut verts: [SwatchVertex; 4] = [SwatchVertex::default(); 4];
     {
         let mut i: i32 = 0;
         while i < 4 {
             {
                 let x: f64 = (if (i & 1) != 0 { 0.5f64 } else { (-0.5f64) }) * length0;
                 let y: f64 = (if (i & 2) != 0 { 0.5f64 } else { (-0.5f64) }) * length0;
-                (*(&raw mut verts as *mut SwatchVertex).offset(i as isize)) = studio_vertex(
+                verts[i as usize] = studio_vertex(
                     s,
                     plus(center, plus(times(u, x), times(up, y))),
                     normal,
@@ -2758,18 +2731,8 @@ unsafe fn sample_face(s: *mut Studio, normal: V3, length0: f64, d: f64) {
             i += 1;
         }
     }
-    swatch_triangle(
-        s,
-        *(&raw mut verts as *mut SwatchVertex).offset(0isize),
-        *(&raw mut verts as *mut SwatchVertex).offset(1isize),
-        *(&raw mut verts as *mut SwatchVertex).offset(2isize),
-    );
-    swatch_triangle(
-        s,
-        *(&raw mut verts as *mut SwatchVertex).offset(2isize),
-        *(&raw mut verts as *mut SwatchVertex).offset(1isize),
-        *(&raw mut verts as *mut SwatchVertex).offset(3isize),
-    );
+    swatch_triangle(s, verts[0], verts[1], verts[2]);
+    swatch_triangle(s, verts[2], verts[1], verts[3]);
 }
 
 // A curved profile revolved about the vertical axis forms the pot, lid and sphere.
@@ -2787,7 +2750,7 @@ unsafe fn studio_row(
     h: f64,
     tube: bool,
 ) {
-    let mut cur: [SwatchVertex; 81] = [zeroed::<SwatchVertex>(); 81];
+    let mut cur: [SwatchVertex; 81] = [SwatchVertex::default(); 81];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[SwatchVertex; 81]>() / size_of::<SwatchVertex>()) as i32)) {
@@ -2830,7 +2793,7 @@ unsafe fn studio_row(
                         },
                     )
                 };
-                (*(&raw mut cur as *mut SwatchVertex).offset(i as isize)) = studio_vertex(
+                cur[i as usize] = studio_vertex(
                     s,
                     plus(center, times(outward, radius)),
                     n,
@@ -2841,13 +2804,13 @@ unsafe fn studio_row(
                         s,
                         *prev.offset((i - 1) as isize),
                         *prev.offset(i as isize),
-                        *(&raw mut cur as *mut SwatchVertex).offset((i - 1) as isize),
+                        cur[(i - 1) as usize],
                     );
                     swatch_triangle(
                         s,
-                        *(&raw mut cur as *mut SwatchVertex).offset((i - 1) as isize),
+                        cur[(i - 1) as usize],
                         *prev.offset(i as isize),
-                        *(&raw mut cur as *mut SwatchVertex).offset(i as isize),
+                        cur[i as usize],
                     );
                 }
             }
@@ -2862,7 +2825,7 @@ unsafe fn studio_row(
 }
 
 unsafe fn sample_sphere(s: *mut Studio) {
-    let mut row: [SwatchVertex; 81] = [zeroed::<SwatchVertex>(); 81];
+    let mut row: [SwatchVertex; 81] = [SwatchVertex::default(); 81];
     {
         let mut j: i32 = 0;
         while j <= 40 {
@@ -2912,9 +2875,9 @@ unsafe fn profile_point(path: *mut V3, n: i32, u: f64) -> V3 {
 }
 
 unsafe fn sample_curve(s: *mut Studio, path: *mut V3, n: i32, tube: bool) {
-    let mut row: [SwatchVertex; 81] = [zeroed::<SwatchVertex>(); 81];
+    let mut row: [SwatchVertex; 81] = [SwatchVertex::default(); 81];
     let mut length0: f64 = 0.0f64;
-    let mut prev: V = zeroed::<V>();
+    let mut prev: V = V::default();
     {
         let mut i: i32 = 0;
         while i <= (n - 1) * 5 {
@@ -3075,94 +3038,90 @@ unsafe fn sample_teapot(s: *mut Studio) {
             },
         ]
     };
-    static mut grip: [V3; 7] = unsafe {
-        [
-            V3 {
-                x: -7.5f64,
-                y: 3.2f64,
-                z: 0.92f64,
-            },
-            V3 {
-                x: -10.9f64,
-                y: 4.1f64,
-                z: 1.12f64,
-            },
-            V3 {
-                x: -14.4f64,
-                y: 3.6f64,
-                z: 0.95f64,
-            },
-            V3 {
-                x: -15.5f64,
-                y: 1.7f64,
-                z: 0.92f64,
-            },
-            V3 {
-                x: -14.2f64,
-                y: -1.5f64,
-                z: 0.9f64,
-            },
-            V3 {
-                x: -11.5f64,
-                y: -3.8f64,
-                z: 1.08f64,
-            },
-            V3 {
-                x: -8.55f64,
-                y: -4.8f64,
-                z: 1.27f64,
-            },
-        ]
-    };
-    static mut spout: [V3; 9] = unsafe {
-        [
-            V3 {
-                x: 7.4f64,
-                y: -2i32 as f64,
-                z: 3.05f64,
-            },
-            V3 {
-                x: 10.8f64,
-                y: -1.22f64,
-                z: 2.55f64,
-            },
-            V3 {
-                x: 12.5f64,
-                y: 1.1f64,
-                z: 1.77f64,
-            },
-            V3 {
-                x: 13.65f64,
-                y: 4.0f64,
-                z: 1.15f64,
-            },
-            V3 {
-                x: 15.55f64,
-                y: 5.48f64,
-                z: 1.2f64,
-            },
-            V3 {
-                x: 16.35f64,
-                y: 5.95f64,
-                z: 1.68f64,
-            },
-            V3 {
-                x: 16.32f64,
-                y: 6.1f64,
-                z: 1.46f64,
-            },
-            V3 {
-                x: 15.48f64,
-                y: 5.6f64,
-                z: 0.94f64,
-            },
-            V3 {
-                x: 14.1f64,
-                y: 4.6f64,
-                z: 0.85f64,
-            },
-        ]
-    };
+    static mut grip: [V3; 7] = [
+        V3 {
+            x: -7.5f64,
+            y: 3.2f64,
+            z: 0.92f64,
+        },
+        V3 {
+            x: -10.9f64,
+            y: 4.1f64,
+            z: 1.12f64,
+        },
+        V3 {
+            x: -14.4f64,
+            y: 3.6f64,
+            z: 0.95f64,
+        },
+        V3 {
+            x: -15.5f64,
+            y: 1.7f64,
+            z: 0.92f64,
+        },
+        V3 {
+            x: -14.2f64,
+            y: -1.5f64,
+            z: 0.9f64,
+        },
+        V3 {
+            x: -11.5f64,
+            y: -3.8f64,
+            z: 1.08f64,
+        },
+        V3 {
+            x: -8.55f64,
+            y: -4.8f64,
+            z: 1.27f64,
+        },
+    ];
+    static mut spout: [V3; 9] = [
+        V3 {
+            x: 7.4f64,
+            y: -2i32 as f64,
+            z: 3.05f64,
+        },
+        V3 {
+            x: 10.8f64,
+            y: -1.22f64,
+            z: 2.55f64,
+        },
+        V3 {
+            x: 12.5f64,
+            y: 1.1f64,
+            z: 1.77f64,
+        },
+        V3 {
+            x: 13.65f64,
+            y: 4.0f64,
+            z: 1.15f64,
+        },
+        V3 {
+            x: 15.55f64,
+            y: 5.48f64,
+            z: 1.2f64,
+        },
+        V3 {
+            x: 16.35f64,
+            y: 5.95f64,
+            z: 1.68f64,
+        },
+        V3 {
+            x: 16.32f64,
+            y: 6.1f64,
+            z: 1.46f64,
+        },
+        V3 {
+            x: 15.48f64,
+            y: 5.6f64,
+            z: 0.94f64,
+        },
+        V3 {
+            x: 14.1f64,
+            y: 4.6f64,
+            z: 0.85f64,
+        },
+    ];
     sample_curve(
         s,
         &raw mut body as *mut V3,
@@ -3253,13 +3212,13 @@ pub unsafe extern "C" fn sample_preview(
         w: w,
         h: h,
         center: add(v((w as f64) * 0.5f64, (h as f64) * 0.5f64), (*p).pan),
-        scale: (fmin(w as f64, h as f64) / (*(&raw mut span as *mut f64).offset(shape as isize)))
+        scale: (fmin(w as f64, h as f64) / span[shape as usize])
             * clamp((*p).scale, 0.1f64, 30.0f64),
         sa: sin((*map).angle),
         ca: cos((*map).angle),
         vector: vector,
         mono: (*p).monochrome,
-        ..zeroed()
+        ..Default::default()
     };
     s.up = normal3(s.eye, s.right);
     if vector {
@@ -3388,13 +3347,8 @@ pub unsafe extern "C" fn sample_preview(
             {
                 let mut k: i32 = 0;
                 while (k < ((size_of::<[V3; 6]>() / size_of::<V3>()) as i32)) {
-                    if dot3(s.eye, *(&raw mut normals as *mut V3).offset(k as isize)) > 0.0f64 {
-                        sample_face(
-                            &raw mut s,
-                            *(&raw mut normals as *mut V3).offset(k as isize),
-                            24.0f64,
-                            12.0f64,
-                        );
+                    if dot3(s.eye, normals[k as usize]) > 0.0f64 {
+                        sample_face(&raw mut s, normals[k as usize], 24.0f64, 12.0f64);
                     }
                     k += 1;
                 }
@@ -3487,9 +3441,9 @@ pub unsafe extern "C" fn sample_preview(
             biPlanes: 1u16,
             biBitCount: 32u16,
             biCompression: 0u32,
-            ..zeroed()
+            ..Default::default()
         },
-        ..zeroed()
+        ..Default::default()
     };
     let done: i32 = SetDIBitsToDevice(
         dc,
@@ -3754,9 +3708,8 @@ unsafe fn hdr_row(in_: *mut HdrInput, row: *mut u8, count0: i32) -> bool {
                     memcpy(
                         row.offset(
                             (4 * {
-                                let place = &raw mut i;
-                                let old = *place;
-                                *place += 1;
+                                let old = i;
+                                i += 1;
                                 old
                             }) as isize,
                         ) as *mut c_void,
@@ -3904,7 +3857,7 @@ pub unsafe extern "C" fn read_hdr(
 
 #[no_mangle]
 pub unsafe extern "C" fn import_hdr(path: *mut u16, img: *mut Json) -> bool {
-    let mut attr: _WIN32_FILE_ATTRIBUTE_DATA = zeroed::<_WIN32_FILE_ATTRIBUTE_DATA>();
+    let mut attr: _WIN32_FILE_ATTRIBUTE_DATA = _WIN32_FILE_ATTRIBUTE_DATA::default();
     if (GetFileAttributesExW(path, GetFileExInfoStandard, &raw mut attr as *mut c_void) == 0
         || attr.nFileSizeHigh != 0
         || attr.nFileSizeLow < 16u32
@@ -4023,7 +3976,7 @@ struct Backdrop {
     pub w: i32,
     pub h: i32,
 }
-static mut active_backdrop: *mut Backdrop = unsafe { null_mut::<Backdrop>() };
+static mut active_backdrop: *mut Backdrop = null_mut::<Backdrop>();
 unsafe fn release_backdrop(b: *mut Backdrop) {
     if !b.is_null() && _InterlockedDecrement(&raw mut (*b).refs) == 0 {
         free((*b).src as *mut c_void);
@@ -4041,7 +3994,7 @@ pub unsafe extern "C" fn clear_backdrop() {
 #[no_mangle]
 pub unsafe extern "C" fn sky_free(s: *mut Sky) {
     release_backdrop((*s).image as *mut Backdrop);
-    (*s) = zeroed::<Sky>();
+    (*s) = Sky::default();
 }
 
 #[no_mangle]

@@ -4,7 +4,7 @@ const MAX_WALLS: i32 = 5000;
 const MAX_ITEMS: i32 = 16000;
 const MAX_VERTICES: i32 = 100000;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Record {
     pub p: *mut u8,
     pub len: i32,
@@ -95,15 +95,15 @@ unsafe fn pair_at(c: *mut Record, pos: i32) -> V {
     return v(real_at(c, pos), -real_at(c, pos + 8));
 }
 
-unsafe fn within(p: V, range: f64) -> bool {
+fn within(p: V, range: f64) -> bool {
     return fabs(p.x) <= range && fabs(p.y) <= range;
 }
 
-unsafe fn between(n: f64, lo: f64, hi: f64) -> bool {
+fn between(n: f64, lo: f64, hi: f64) -> bool {
     return n >= lo && n <= hi;
 }
 
-unsafe fn fraction(x: f64, denom: i32, tolerance: f64) -> bool {
+fn fraction(x: f64, denom: i32, tolerance: f64) -> bool {
     return (fabs(x * (denom as f64) - round(x * (denom as f64))) < tolerance);
 }
 
@@ -153,7 +153,7 @@ unsafe fn matches(s: *mut i8, mut choices: *mut i8) -> bool {
                 choices as *mut c_void,
                 len,
             );
-            (*(&raw mut pattern as *mut i8).offset(len as isize)) = 0 as i8;
+            pattern[len as usize] = 0 as i8;
             let mut single: *mut i8 = strchr(&raw mut pattern as *mut i8, 63);
             let mut tail: *mut i8 = strchr(&raw mut pattern as *mut i8, 42);
             if !single.is_null() {
@@ -199,11 +199,11 @@ unsafe fn matches(s: *mut i8, mut choices: *mut i8) -> bool {
                         p = p.add(1);
                     }
                 }
-            } else if (*(&raw mut pattern as *mut i8).offset(0isize) as i32) == 126
+            } else if (pattern[0] as i32) == 126
                 && len >= 3usize
-                && (*(&raw mut pattern as *mut i8).offset((len - 1usize) as isize) as i32) == 126
+                && (pattern[(len - 1usize) as usize] as i32) == 126
             {
-                (*(&raw mut pattern as *mut i8).offset((len - 1usize) as isize)) = 0 as i8;
+                pattern[(len - 1usize) as usize] = 0 as i8;
                 {
                     let mut p: *mut i8 = s;
                     while (*p) != 0 {
@@ -273,7 +273,7 @@ unsafe fn boilerplate(s: *mut i8) -> bool {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(s, *(&raw mut skip as *mut *mut i8).offset(i as isize)) == 0 {
+            if strcmp(s, skip[i as usize]) == 0 {
                 return true;
             }
             i += 1;
@@ -307,9 +307,8 @@ unsafe fn labels(r: *mut Record, start: i32, out: *mut i8) -> *mut i8 {
                 }
                 if used != 0 {
                     (*out.offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
+                        let old = used;
+                        used += 1;
                         old
                     } as isize)) = 32 as i8;
                 }
@@ -340,7 +339,7 @@ unsafe fn labels(r: *mut Record, start: i32, out: *mut i8) -> *mut i8 {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct WallType {
     pub ref_: u32,
     pub count: u32,
@@ -353,7 +352,7 @@ struct WallType {
     pub stride: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Wall {
     pub record: *mut Record,
     pub a: V,
@@ -364,7 +363,7 @@ struct Wall {
     pub type_: *mut WallType,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Storey {
     pub record: *mut Record,
     pub level: *mut Json,
@@ -399,7 +398,7 @@ struct Chief {
     pub sheet: bool,
 }
 static mut too_large: *mut u16 =
-    unsafe { wide_ptr!("This plan exceeds the import limits. Use a smaller .plan file.") };
+    wide_ptr!("This plan exceeds the import limits. Use a smaller .plan file.");
 unsafe fn index_records(c: *mut Chief, file: *mut Record, start: i32) -> bool {
     let mut capacity: i32 = (*file).len / 8 + 1;
     if capacity > MAX_RECORDS {
@@ -454,9 +453,8 @@ unsafe fn index_records(c: *mut Chief, file: *mut Record, start: i32) -> bool {
                     return false;
                 }
                 let r: *mut Record = (*c).records.offset({
-                    let place = &raw mut (*c).count;
-                    let old = *place;
-                    *place += 1;
+                    let old = (*c).count;
+                    (*c).count += 1;
                     old
                 } as isize);
                 (*r) = Record {
@@ -464,7 +462,7 @@ unsafe fn index_records(c: *mut Chief, file: *mut Record, start: i32) -> bool {
                     len: len,
                     type_: type_,
                     parent: parent,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if !(*parent).last.is_null() {
                     (*(*parent).last).next = r;
@@ -491,110 +489,108 @@ struct ChiefRecord251 {
     pub code: i32,
     pub label: *mut u16,
 }
-static mut categories: [ChiefRecord251; 23] = unsafe {
-    [
-        ChiefRecord251 {
-            code: 6,
-            label: wide_ptr!("walls"),
-        },
-        ChiefRecord251 {
-            code: 9,
-            label: wide_ptr!("doors"),
-        },
-        ChiefRecord251 {
-            code: 10,
-            label: wide_ptr!("windows"),
-        },
-        ChiefRecord251 {
-            code: 15,
-            label: wide_ptr!("cabinets"),
-        },
-        ChiefRecord251 {
-            code: 21,
-            label: wide_ptr!("electrical"),
-        },
-        ChiefRecord251 {
-            code: 24,
-            label: wide_ptr!("dimensions"),
-        },
-        ChiefRecord251 {
-            code: 25,
-            label: wide_ptr!("labels"),
-        },
-        ChiefRecord251 {
-            code: 31,
-            label: wide_ptr!("lines"),
-        },
-        ChiefRecord251 {
-            code: 33,
-            label: wide_ptr!("boxes"),
-        },
-        ChiefRecord251 {
-            code: 38,
-            label: wide_ptr!("page boundaries"),
-        },
-        ChiefRecord251 {
-            code: 46,
-            label: wide_ptr!("stair flights"),
-        },
-        ChiefRecord251 {
-            code: 47,
-            label: wide_ptr!("landings"),
-        },
-        ChiefRecord251 {
-            code: 48,
-            label: wide_ptr!("leaders"),
-        },
-        ChiefRecord251 {
-            code: 50,
-            label: wide_ptr!("roof planes"),
-        },
-        ChiefRecord251 {
-            code: 52,
-            label: wide_ptr!("CAD outlines"),
-        },
-        ChiefRecord251 {
-            code: 55,
-            label: wide_ptr!("mulled windows"),
-        },
-        ChiefRecord251 {
-            code: 67,
-            label: wide_ptr!("markers"),
-        },
-        ChiefRecord251 {
-            code: 75,
-            label: wide_ptr!("pictures"),
-        },
-        ChiefRecord251 {
-            code: 79,
-            label: wide_ptr!("sheet details"),
-        },
-        ChiefRecord251 {
-            code: 93,
-            label: wide_ptr!("moldings"),
-        },
-        ChiefRecord251 {
-            code: 123,
-            label: wide_ptr!("fixtures"),
-        },
-        ChiefRecord251 {
-            code: 320,
-            label: wide_ptr!("notes"),
-        },
-        ChiefRecord251 {
-            code: -1i32,
-            label: wide_ptr!("other records"),
-        },
-    ]
-};
+static mut categories: [ChiefRecord251; 23] = [
+    ChiefRecord251 {
+        code: 6,
+        label: wide_ptr!("walls"),
+    },
+    ChiefRecord251 {
+        code: 9,
+        label: wide_ptr!("doors"),
+    },
+    ChiefRecord251 {
+        code: 10,
+        label: wide_ptr!("windows"),
+    },
+    ChiefRecord251 {
+        code: 15,
+        label: wide_ptr!("cabinets"),
+    },
+    ChiefRecord251 {
+        code: 21,
+        label: wide_ptr!("electrical"),
+    },
+    ChiefRecord251 {
+        code: 24,
+        label: wide_ptr!("dimensions"),
+    },
+    ChiefRecord251 {
+        code: 25,
+        label: wide_ptr!("labels"),
+    },
+    ChiefRecord251 {
+        code: 31,
+        label: wide_ptr!("lines"),
+    },
+    ChiefRecord251 {
+        code: 33,
+        label: wide_ptr!("boxes"),
+    },
+    ChiefRecord251 {
+        code: 38,
+        label: wide_ptr!("page boundaries"),
+    },
+    ChiefRecord251 {
+        code: 46,
+        label: wide_ptr!("stair flights"),
+    },
+    ChiefRecord251 {
+        code: 47,
+        label: wide_ptr!("landings"),
+    },
+    ChiefRecord251 {
+        code: 48,
+        label: wide_ptr!("leaders"),
+    },
+    ChiefRecord251 {
+        code: 50,
+        label: wide_ptr!("roof planes"),
+    },
+    ChiefRecord251 {
+        code: 52,
+        label: wide_ptr!("CAD outlines"),
+    },
+    ChiefRecord251 {
+        code: 55,
+        label: wide_ptr!("mulled windows"),
+    },
+    ChiefRecord251 {
+        code: 67,
+        label: wide_ptr!("markers"),
+    },
+    ChiefRecord251 {
+        code: 75,
+        label: wide_ptr!("pictures"),
+    },
+    ChiefRecord251 {
+        code: 79,
+        label: wide_ptr!("sheet details"),
+    },
+    ChiefRecord251 {
+        code: 93,
+        label: wide_ptr!("moldings"),
+    },
+    ChiefRecord251 {
+        code: 123,
+        label: wide_ptr!("fixtures"),
+    },
+    ChiefRecord251 {
+        code: 320,
+        label: wide_ptr!("notes"),
+    },
+    ChiefRecord251 {
+        code: -1i32,
+        label: wide_ptr!("other records"),
+    },
+];
 unsafe fn skipped(c: *mut Chief, code: i32) {
     let mut i: i32 = 0;
     while (i < ((size_of::<[ChiefRecord251; 23]>() / size_of::<ChiefRecord251>()) as i32) - 1
-        && (*(&raw mut categories as *mut ChiefRecord251).offset(i as isize)).code != code)
+        && categories[i as usize].code != code)
     {
         i += 1;
     }
-    *(&raw mut (*(*c).report).omitted as *mut i32).offset(i as isize) += 1;
+    (*(*c).report).omitted[i as usize] += 1;
     (*(*c).report).skipped += 1;
 }
 
@@ -623,12 +619,7 @@ unsafe fn guess_width(name: *mut i8) -> f64 {
                     let mut s: *mut i8 = name;
                     'cycle2: while (*s) != 0 {
                         {
-                            if _strnicmp(
-                                s,
-                                *(&raw mut sizes as *mut *mut i8).offset(i as isize),
-                                strlen(*(&raw mut sizes as *mut *mut i8).offset(i as isize)),
-                            ) != 0
-                            {
+                            if _strnicmp(s, sizes[i as usize], strlen(sizes[i as usize])) != 0 {
                                 {
                                     s = s.add(1);
                                     continue 'cycle2;
@@ -718,7 +709,7 @@ unsafe fn wall_types(c: *mut Chief, file: *mut Record) {
                     width: f32::NAN as f64,
                     record: r,
                     data: pos + 4,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if (n >= 2u32 && n <= 32u32 && ((bytes - 55) % (n as i32)) == 0) {
                     let stride: i32 = (bytes - 55) / (n as i32);
@@ -778,9 +769,8 @@ unsafe fn wall_types(c: *mut Chief, file: *mut Record) {
                     ) as *mut WallType);
                 }
                 (*(*c).definitions.offset({
-                    let place = &raw mut (*c).types;
-                    let old = *place;
-                    *place += 1;
+                    let old = (*c).types;
+                    (*c).types += 1;
                     old
                 } as isize)) = t;
             }
@@ -800,7 +790,7 @@ unsafe fn wall_types(c: *mut Chief, file: *mut Record) {
 unsafe fn lookup(c: *mut Chief, ref_: u32) -> *mut WallType {
     let mut key: WallType = WallType {
         ref_: ref_,
-        ..zeroed()
+        ..Default::default()
     };
     return ((if (*c).types != 0 {
         bsearch(
@@ -2314,7 +2304,7 @@ unsafe fn box_item(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
     return false;
 }
 
-unsafe fn device_position(a: V) -> bool {
+fn device_position(a: V) -> bool {
     return (within(a, 50000.0f64) as i32) != 0
         && (a.x == 0.0f64 || fabs(a.x) >= 1e-06f64)
         && (a.y == 0.0f64 || fabs(a.y) >= 1e-06f64)
@@ -2335,7 +2325,7 @@ unsafe fn electrical(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool
     {
         return false;
     }
-    let mut pos: V = zeroed::<V>();
+    let mut pos: V = V::default();
     {
         let mut s: Span = span(r, null_mut::<Record>());
         'cycle1: while s.lo < (*r).len {
@@ -2433,7 +2423,7 @@ unsafe fn electrical(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct RoomInfo {
     pub name: *mut i8,
     pub center: V,
@@ -2445,7 +2435,7 @@ unsafe fn room_info(r: *mut Record, x12: bool) -> RoomInfo {
             x: f32::NAN as f64,
             y: f32::NAN as f64,
         },
-        ..zeroed()
+        ..Default::default()
     };
     let mut name: *mut i8 = string_at(r, 50, 80u32);
     if name.is_null() {
@@ -2479,7 +2469,7 @@ unsafe fn room_info(r: *mut Record, x12: bool) -> RoomInfo {
         let at0: i32 = start + 19 + (*(*r).p.offset((start + 18) as isize) as i32) * 16;
         if at0 + 192 <= (*r).len {
             if real_at(r, at0) < 0.0f64 && real_at(r, at0 + 8) < 0.0f64 {
-                return zeroed::<RoomInfo>();
+                return RoomInfo::default();
             }
             let q: V = pair_at(r, at0 + 32);
             if (between(real_at(r, at0 + 16), 0.001f64, 5000.0f64) as i32) != 0
@@ -2641,13 +2631,11 @@ unsafe fn rich_text(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool 
                             }
                             let before: i32 = n;
                             if n != 0 {
-                                (*(&raw mut text0 as *mut u16).offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                text0[{
+                                    let old = n;
+                                    n += 1;
                                     old
-                                }
-                                    as isize)) = 10u16;
+                                } as usize] = 10u16;
                             }
                             {
                                 let mut j: u32 = 1u32;
@@ -2663,22 +2651,19 @@ unsafe fn rich_text(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool 
                                         }
                                         if cp > 65535u32 {
                                             cp -= 65536u32;
-                                            (*(&raw mut text0 as *mut u16).offset({
-                                                let place = &raw mut n;
-                                                let old = *place;
-                                                *place += 1;
+                                            text0[{
+                                                let old = n;
+                                                n += 1;
                                                 old
                                             }
-                                                as isize)) = (55296u32 + (cp >> 10)) as u16;
+                                                as usize] = (55296u32 + (cp >> 10)) as u16;
                                             cp = 56320u32 + (cp & 1023u32);
                                         }
-                                        (*(&raw mut text0 as *mut u16).offset({
-                                            let place = &raw mut n;
-                                            let old = *place;
-                                            *place += 1;
+                                        text0[{
+                                            let old = n;
+                                            n += 1;
                                             old
-                                        }
-                                            as isize)) = cp as u16;
+                                        } as usize] = cp as u16;
                                     }
                                     j += 1;
                                 }
@@ -2697,7 +2682,7 @@ unsafe fn rich_text(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool 
     if n == 0 {
         return false;
     }
-    (*(&raw mut text0 as *mut u16).offset(n as isize)) = 0u16;
+    text0[n as usize] = 0u16;
     let mut buf: [i8; 32768] = [0; 32768];
     if (WideCharToMultiByte(
         65001u32,
@@ -2728,7 +2713,7 @@ unsafe fn dimension(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool 
         return false;
     }
     let dir: V = unit(axis);
-    let mut points: [V; 1024] = [zeroed::<V>(); 1024];
+    let mut points: [V; 1024] = [V::default(); 1024];
     let mut prev: f64 = -1i32 as f64;
     {
         let mut i: u32 = 0u32;
@@ -2741,12 +2726,8 @@ unsafe fn dimension(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool 
                     {
                         j = 0;
                         'cycle2: while j < 3 {
-                            if (fabs(
-                                real_at(r, p - (*(&raw mut adjust as *mut i32).offset(j as isize)))
-                                    - len,
-                            ) < 0.001f64)
-                            {
-                                p -= *(&raw mut adjust as *mut i32).offset(j as isize);
+                            if (fabs(real_at(r, p - adjust[j as usize]) - len) < 0.001f64) {
+                                p -= adjust[j as usize];
                                 break 'cycle2;
                             }
                             j += 1;
@@ -2764,12 +2745,9 @@ unsafe fn dimension(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool 
                 {
                     return false;
                 }
-                (*(&raw mut points as *mut V).offset(i as isize)) =
+                points[i as usize] =
                     sub(add(start, add(mul(dir, s), mul(perp(dir), d))), (*c).shift);
-                if !within(
-                    *(&raw mut points as *mut V).offset(i as isize),
-                    10000000.0f64,
-                ) {
+                if !within(points[i as usize], 10000000.0f64) {
                     return false;
                 }
                 prev = s;
@@ -2798,21 +2776,13 @@ unsafe fn dimension(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool 
     );
     setnum(o, c"dir".as_ptr().cast_mut(), atan2(dir.y, dir.x));
     setnum(o, c"offset".as_ptr().cast_mut(), -real_at(r, 454));
-    setpt(
-        o,
-        c"a".as_ptr().cast_mut(),
-        *(&raw mut points as *mut V).offset(0isize),
-    );
-    setpt(
-        o,
-        c"b".as_ptr().cast_mut(),
-        *(&raw mut points as *mut V).offset((n - 1u32) as isize),
-    );
+    setpt(o, c"a".as_ptr().cast_mut(), points[0]);
+    setpt(o, c"b".as_ptr().cast_mut(), points[(n - 1u32) as usize]);
     let mid: *mut Json = put(o, c"mid".as_ptr().cast_mut(), node(ARRAY));
     {
         let mut i: u32 = 1u32;
         while i < n - 1u32 {
-            push(mid, point(*(&raw mut points as *mut V).offset(i as isize)));
+            push(mid, point(points[i as usize]));
             i += 1;
         }
     }
@@ -2909,9 +2879,9 @@ unsafe fn cad(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
             }
             push(pts, point(sub(q, (*c).shift)));
         } else if (*r).type_ == 33 || (*r).type_ == 75 {
-            let mut pos: V = zeroed::<V>();
-            let mut dir: V = zeroed::<V>();
-            let mut q: [V; 4] = [zeroed::<V>(); 4];
+            let mut pos: V = V::default();
+            let mut dir: V = V::default();
+            let mut q: [V; 4] = [V::default(); 4];
             let mut h: f64 = 0.0;
             let w: f64 = real_at(r, 90);
             if !segment(r, 50, &raw mut pos, &raw mut dir, &raw mut h)
@@ -2931,7 +2901,7 @@ unsafe fn cad(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
             {
                 let mut i: i32 = 0;
                 while i < 4 {
-                    push(pts, point(*(&raw mut q as *mut V).offset(i as isize)));
+                    push(pts, point(q[i as usize]));
                     i += 1;
                 }
             }
@@ -2941,7 +2911,7 @@ unsafe fn cad(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
                 break 'to_invalid;
             }
             let mut start: i32 = 276;
-            let mut last: V = zeroed::<V>();
+            let mut last: V = V::default();
             let mut style: *mut Record = (*r).first;
             {
                 let mut i: u32 = 0u32;
@@ -2956,8 +2926,8 @@ unsafe fn cad(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
                         } else {
                             (start + 44)
                         };
-                        let mut p: V = zeroed::<V>();
-                        let mut u: V = zeroed::<V>();
+                        let mut p: V = V::default();
+                        let mut u: V = V::default();
                         let mut len: f64 = 0.0;
                         if !segment(r, pos, &raw mut p, &raw mut u, &raw mut len)
                             || len <= 0.0f64
@@ -3062,7 +3032,7 @@ unsafe fn outlines(c: *mut Chief, r: *mut Record, end: i32) -> *mut Json {
     let mut ring: *mut Json = null_mut::<Json>();
     let mut child: *mut Record = (*r).first;
     let mut left: i32 = 0;
-    let mut last: V = zeroed::<V>();
+    let mut last: V = V::default();
     'to_invalid: {
         {
             let mut i: i32 = 12;
@@ -3097,8 +3067,8 @@ unsafe fn outlines(c: *mut Chief, r: *mut Record, end: i32) -> *mut Json {
                             44
                         }))
                     };
-                    let mut q: V = zeroed::<V>();
-                    let mut d: V = zeroed::<V>();
+                    let mut q: V = V::default();
+                    let mut d: V = V::default();
                     let mut len: f64 = 0.0;
                     if pos + 40 > end
                         || (*(*r).p.offset((pos - 21) as isize) as i32) != 254
@@ -3124,9 +3094,8 @@ unsafe fn outlines(c: *mut Chief, r: *mut Record, end: i32) -> *mut Json {
                     }
                     last = add(q, mul(d, len));
                     if {
-                        let place = &raw mut (*c).vertices;
-                        *place += 1;
-                        *place
+                        (*c).vertices += 1;
+                        (*c).vertices
                     } > MAX_VERTICES
                     {
                         break 'to_invalid;
@@ -3135,9 +3104,8 @@ unsafe fn outlines(c: *mut Chief, r: *mut Record, end: i32) -> *mut Json {
                         push(ring, point(sub(q, (*c).shift)));
                     }
                     if {
-                        let place = &raw mut left;
-                        *place -= 1;
-                        *place
+                        left -= 1;
+                        left
                     } == 0
                         && (count(ring) < 3
                             || dist(sub(last, (*c).shift), xy(at(ring, 0))) > 0.01f64)
@@ -3184,8 +3152,8 @@ unsafe fn roof(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
                         continue 'cycle2;
                     }
                 }
-                let mut a: V = zeroed::<V>();
-                let mut dir: V = zeroed::<V>();
+                let mut a: V = V::default();
+                let mut dir: V = V::default();
                 let mut len: f64 = 0.0;
                 let angle: f64 = real_at(r, pos + delta);
                 if !segment(r, pos, &raw mut a, &raw mut dir, &raw mut len)
@@ -3400,8 +3368,8 @@ unsafe fn landing(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
 
 unsafe fn flight(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
     let mut steps: i32 = 0;
-    let mut a: V = zeroed::<V>();
-    let mut dir: V = zeroed::<V>();
+    let mut a: V = V::default();
+    let mut dir: V = V::default();
     let mut run: f64 = 0.0f64;
     {
         let mut s: Span = span(r, null_mut::<Record>());
@@ -3424,8 +3392,8 @@ unsafe fn flight(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
                                 }
                             }
                             let n: i32 = word_at(r, i + 45) as i32;
-                            let mut p: V = zeroed::<V>();
-                            let mut u: V = zeroed::<V>();
+                            let mut p: V = V::default();
+                            let mut u: V = V::default();
                             let mut len: f64 = 0.0;
                             if (n < 1
                                 || n > 79
@@ -3563,7 +3531,7 @@ unsafe fn flight(c: *mut Chief, floor0: *mut Storey, r: *mut Record) -> bool {
 
 unsafe fn collect_floors(c: *mut Chief, file: *mut Record) -> bool {
     let x12: bool = (*(*c).report).version == 2994u32;
-    let mut limits: Bounds = zeroed::<Bounds>();
+    let mut limits: Bounds = Bounds::default();
     (*c).bounds = &raw mut limits;
     {
         let mut fl: *mut Record = (*file).first;
@@ -3584,7 +3552,7 @@ unsafe fn collect_floors(c: *mut Chief, file: *mut Record) -> bool {
                     record: fl,
                     z: f32::NAN as f64,
                     begin: (*c).nwalls,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let header: i32 = if (x12 as i32) != 0 {
                     295
@@ -3613,9 +3581,8 @@ unsafe fn collect_floors(c: *mut Chief, file: *mut Record) -> bool {
                     'cycle2: while !r.is_null() {
                         {
                             if {
-                                let place = &raw mut (*c).items;
-                                *place += 1;
-                                *place
+                                (*c).items += 1;
+                                (*c).items
                             } > MAX_ITEMS
                             {
                                 return false;
@@ -3624,7 +3591,7 @@ unsafe fn collect_floors(c: *mut Chief, file: *mut Record) -> bool {
                                 let line: *mut Record = child_of(r, 31);
                                 let mut w: Wall = Wall {
                                     record: r,
-                                    ..zeroed()
+                                    ..Default::default()
                                 };
                                 if line.is_null()
                                     || !segment(
@@ -3651,9 +3618,8 @@ unsafe fn collect_floors(c: *mut Chief, file: *mut Record) -> bool {
                                 include(&raw mut limits, w.a);
                                 include(&raw mut limits, w.b);
                                 (*(*c).walls.offset({
-                                    let place = &raw mut (*c).nwalls;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = (*c).nwalls;
+                                    (*c).nwalls += 1;
                                     old
                                 } as isize)) = w;
                                 populated = true;
@@ -3666,7 +3632,7 @@ unsafe fn collect_floors(c: *mut Chief, file: *mut Record) -> bool {
                                             (&raw mut heights as *mut i32).offset(h as isize);
                                         *place += 1;
                                         *place
-                                    } > (*(&raw mut heights as *mut i32).offset(best as isize)))
+                                    } > heights[best as usize])
                                 {
                                     best = h;
                                 }
@@ -3726,12 +3692,11 @@ unsafe fn collect_floors(c: *mut Chief, file: *mut Record) -> bool {
                         108.0f64
                     };
                 }
-                (*(&raw mut (*c).floors as *mut Storey).offset({
-                    let place = &raw mut (*c).nfloors;
-                    let old = *place;
-                    *place += 1;
+                (*c).floors[{
+                    let old = (*c).nfloors;
+                    (*c).nfloors += 1;
                     old
-                } as isize)) = floor0;
+                } as usize] = floor0;
             }
             fl = (*fl).next;
         }
@@ -3894,12 +3859,11 @@ unsafe fn stair_mark(mut s: *mut i8) -> i32 {
             if n >= 4 {
                 return 0;
             }
-            (*(&raw mut label as *mut i8).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            label[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = toupper((*s as u8) as i32) as i8;
+            } as usize] = toupper((*s as u8) as i32) as i8;
         }
         s = s.add(1);
     }
@@ -3948,7 +3912,7 @@ unsafe fn room_labels(c: *mut Chief, l: *mut Storey, faces: *mut Faces) {
                 'cycle2: while !r.is_null() {
                     {
                         let mut name: *mut i8 = null_mut::<i8>();
-                        let mut pos: V = zeroed::<V>();
+                        let mut pos: V = V::default();
                         let mut plain: bool = false;
                         if priority == 2 && (*r).type_ == 23 {
                             let info: RoomInfo = room_info(r, (*(*c).report).version == 2994u32);
@@ -4095,9 +4059,8 @@ unsafe fn furnishings(c: *mut Chief, l: *mut Storey) -> bool {
                                 }
                             }
                             if {
-                                let place = &raw mut (*c).items;
-                                *place += 1;
-                                *place
+                                (*c).items += 1;
+                                (*c).items
                             } > MAX_ITEMS
                             {
                                 return false;
@@ -4181,7 +4144,7 @@ unsafe fn furnishings(c: *mut Chief, l: *mut Storey) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ExitWall {
     pub wall: *mut Json,
     pub offset: f64,
@@ -4204,7 +4167,7 @@ unsafe fn passages(c: *mut Chief, upper: *mut Faces, room: i32, top: V, dir: V, 
     {
         return;
     }
-    let mut ends: [ExitWall; 2] = [zeroed::<ExitWall>(); 2];
+    let mut ends: [ExitWall; 2] = [ExitWall::default(); 2];
     let mut n: i32 = 0;
     let mut clear: f64 = width;
     let ops: *mut Json = get((*c).p, c"openings".as_ptr().cast_mut());
@@ -4332,12 +4295,11 @@ unsafe fn passages(c: *mut Chief, upper: *mut Faces, room: i32, top: V, dir: V, 
                             - 2.0f64,
                     );
                 }
-                (*(&raw mut ends as *mut ExitWall).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                ends[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = ExitWall {
+                } as usize] = ExitWall {
                     wall: w,
                     offset: off,
                     distance: dot(sub(along(w, off), top), dir),
@@ -4351,26 +4313,15 @@ unsafe fn passages(c: *mut Chief, upper: *mut Faces, room: i32, top: V, dir: V, 
     if n != 2 || clear < 32.0f64 - 1e-06f64 {
         return;
     }
-    if (*(&raw mut ends as *mut ExitWall).offset(0isize)).distance
-        > (*(&raw mut ends as *mut ExitWall).offset(1isize)).distance
-    {
-        let t: ExitWall = *(&raw mut ends as *mut ExitWall).offset(0isize);
-        (*(&raw mut ends as *mut ExitWall).offset(0isize)) =
-            *(&raw mut ends as *mut ExitWall).offset(1isize);
-        (*(&raw mut ends as *mut ExitWall).offset(1isize)) = t;
+    if ends[0].distance > ends[1].distance {
+        let t: ExitWall = ends[0];
+        ends[0] = ends[1];
+        ends[1] = t;
     }
-    let other: i32 = (*(&raw mut ends as *mut ExitWall).offset(1isize)).beyond;
-    if (fabs((*(&raw mut ends as *mut ExitWall).offset(0isize)).distance)
-        > num(
-            (*(&raw mut ends as *mut ExitWall).offset(0isize)).wall,
-            c"thickness".as_ptr().cast_mut(),
-        ) / 2.0f64
-            + 6.0f64
-        || !between(
-            (*(&raw mut ends as *mut ExitWall).offset(1isize)).distance,
-            30.0f64,
-            fmin(120.0f64, width * 2.5f64),
-        )
+    let other: i32 = ends[1].beyond;
+    if (fabs(ends[0].distance)
+        > num(ends[0].wall, c"thickness".as_ptr().cast_mut()) / 2.0f64 + 6.0f64
+        || !between(ends[1].distance, 30.0f64, fmin(120.0f64, width * 2.5f64))
         || other < 0
         || other == room
         || (is(
@@ -4385,14 +4336,10 @@ unsafe fn passages(c: *mut Chief, upper: *mut Faces, room: i32, top: V, dir: V, 
     {
         let mut i: i32 = 0;
         while i < 2 {
-            if !(*(&raw mut ends as *mut ExitWall).offset(i as isize)).filled {
+            if !ends[i as usize].filled {
                 let o: *mut Json =
                     create((*c).p, c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-                setstr(
-                    o,
-                    c"wallId".as_ptr().cast_mut(),
-                    id((*(&raw mut ends as *mut ExitWall).offset(i as isize)).wall),
-                );
+                setstr(o, c"wallId".as_ptr().cast_mut(), id(ends[i as usize].wall));
                 setstr(
                     o,
                     c"kind".as_ptr().cast_mut(),
@@ -4403,21 +4350,14 @@ unsafe fn passages(c: *mut Chief, upper: *mut Faces, room: i32, top: V, dir: V, 
                     c"style".as_ptr().cast_mut(),
                     c"opening-wrapped".as_ptr().cast_mut(),
                 );
-                setnum(
-                    o,
-                    c"offset".as_ptr().cast_mut(),
-                    (*(&raw mut ends as *mut ExitWall).offset(i as isize)).offset,
-                );
+                setnum(o, c"offset".as_ptr().cast_mut(), ends[i as usize].offset);
                 setnum(o, c"width".as_ptr().cast_mut(), floor(clear + 1e-06f64));
                 setnum(
                     o,
                     c"height".as_ptr().cast_mut(),
                     fmin(
                         84.0f64,
-                        num(
-                            (*(&raw mut ends as *mut ExitWall).offset(i as isize)).wall,
-                            c"height".as_ptr().cast_mut(),
-                        ),
+                        num(ends[i as usize].wall, c"height".as_ptr().cast_mut()),
                     ),
                 );
                 setnum(o, c"sill".as_ptr().cast_mut(), 0.0f64);
@@ -4467,7 +4407,7 @@ unsafe fn marked_stair(
     if (*r).n != 4 {
         return;
     }
-    let mut axis: V = zeroed::<V>();
+    let mut axis: V = V::default();
     {
         let mut i: i32 = 0;
         while i < 4 {
@@ -4806,32 +4746,26 @@ unsafe fn convert_plan(c: *mut Chief, file: *mut Record, start: i32) -> bool {
         }
     }
     chief_defaults(c);
-    static mut contents: [*mut i8; 7] = unsafe {
-        [
-            c"walls".as_ptr().cast_mut(),
-            c"objects".as_ptr().cast_mut(),
-            c"stairs".as_ptr().cast_mut(),
-            c"annotations".as_ptr().cast_mut(),
-            c"cadShapes".as_ptr().cast_mut(),
-            c"dimensions".as_ptr().cast_mut(),
-            c"roofPlanes".as_ptr().cast_mut(),
-        ]
-    };
+    const CONTENTS: [*mut i8; 7] = [
+        c"walls".as_ptr().cast_mut(),
+        c"objects".as_ptr().cast_mut(),
+        c"stairs".as_ptr().cast_mut(),
+        c"annotations".as_ptr().cast_mut(),
+        c"cadShapes".as_ptr().cast_mut(),
+        c"dimensions".as_ptr().cast_mut(),
+        c"roofPlanes".as_ptr().cast_mut(),
+    ];
     let mut any: bool = false;
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            if count(get(
-                (*c).p,
-                *(&raw mut contents as *mut *mut i8).offset(i as isize),
-            )) != 0
-            {
+            if count(get((*c).p, CONTENTS[i as usize])) != 0 {
                 any = true;
             }
             i += 1;
         }
     }
-    let mut previous: Faces = zeroed::<Faces>();
+    let mut previous: Faces = Faces::default();
     {
         let mut i: i32 = 0;
         while i < (*c).nfloors {
@@ -4941,16 +4875,11 @@ unsafe fn metadata(
                 {
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                        if ((last as i32) != 0
-                            || (*(&raw mut values as *mut *mut i8).offset(j as isize)).is_null())
-                            && strlen(*(&raw mut names as *mut *mut i8).offset(j as isize)) == n
-                            && _strnicmp(
-                                *(&raw mut names as *mut *mut i8).offset(j as isize),
-                                key,
-                                n,
-                            ) == 0
+                        if ((last as i32) != 0 || values[j as usize].is_null())
+                            && strlen(names[j as usize]) == n
+                            && _strnicmp(names[j as usize], key, n) == 0
                         {
-                            (*(&raw mut values as *mut *mut i8).offset(j as isize)) = value;
+                            values[j as usize] = value;
                         }
                         j += 1;
                     }
@@ -4959,24 +4888,24 @@ unsafe fn metadata(
             i += 1;
         }
     }
-    if !(*(&raw mut values as *mut *mut i8).offset(0isize)).is_null() {
-        let ext: *mut i8 = strrchr(*(&raw mut values as *mut *mut i8).offset(0isize), 46);
+    if !values[0].is_null() {
+        let ext: *mut i8 = strrchr(values[0], 46);
         (*sheet) = !ext.is_null()
             && _strnicmp(ext, c".layout".as_ptr().cast_mut(), 7usize) == 0
             && (*ext.offset(
                 (7usize + strspn(ext.offset(7isize), c" \r\t\n".as_ptr().cast_mut())) as isize,
             )) == 0;
     }
-    if !(*(&raw mut values as *mut *mut i8).offset(1isize)).is_null() {
+    if !values[1].is_null() {
         header_value(
-            *(&raw mut values as *mut *mut i8).offset(1isize),
+            values[1],
             &raw mut (*report).product as *mut u16,
             ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
         );
     }
-    if !(*(&raw mut values as *mut *mut i8).offset(2isize)).is_null() {
+    if !values[2].is_null() {
         header_value(
-            *(&raw mut values as *mut *mut i8).offset(2isize),
+            values[2],
             &raw mut (*report).build as *mut u16,
             ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
         );
@@ -5008,7 +4937,7 @@ pub unsafe extern "C" fn parse_chief(
     let mut file: Record = Record {
         p: bytes,
         len: size as i32,
-        ..zeroed()
+        ..Default::default()
     };
     (*report).version = u32(&raw mut file, 2);
     let thumbnail: u32 = u32(&raw mut file, 6);
@@ -5166,7 +5095,7 @@ pub unsafe extern "C" fn chief_summary(r: *mut ChiefReport, p: *mut Json, out: *
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[ChiefRecord251; 23]>() / size_of::<ChiefRecord251>()) as i32)) {
-                if (*(&raw mut (*r).omitted as *mut i32).offset(i as isize)) != 0 {
+                if (*r).omitted[i as usize] != 0 {
                     report_line!(
                         out,
                         (if ((n % 4) != 0) {

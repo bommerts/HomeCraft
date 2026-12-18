@@ -87,15 +87,10 @@ unsafe fn sanitize_material(m: *mut Json) {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(m, *(&raw mut colors as *mut *mut i8).offset(i as isize)).is_null()
-                && !valid_color(text(
-                    m,
-                    *(&raw mut colors as *mut *mut i8).offset(i as isize),
-                ))
-            {
+            if !get(m, colors[i as usize]).is_null() && !valid_color(text(m, colors[i as usize])) {
                 setstr(
                     m,
-                    *(&raw mut colors as *mut *mut i8).offset(i as isize),
+                    colors[i as usize],
                     if i == 1 {
                         c"#ffffff".as_ptr().cast_mut()
                     } else {
@@ -221,7 +216,7 @@ pub unsafe extern "C" fn catalog_material(p: *mut Json, name: *mut i8) -> *mut J
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rgb_times(rgb: u32, tint: u32) -> u32 {
+pub extern "C" fn rgb_times(rgb: u32, tint: u32) -> u32 {
     let mut out: u32 = 0u32;
     {
         let mut i: i32 = 0;
@@ -305,7 +300,7 @@ pub unsafe extern "C" fn material_properties(map: *mut MaterialMap, p: *mut Json
             read_pair(g, c"tile".as_ptr().cast_mut(), v(48.0f64, 48.0f64)),
         ),
         offset: read_pair(def, c"offset".as_ptr().cast_mut(), v(0.0f64, 0.0f64)),
-        ..zeroed()
+        ..Default::default()
     };
     (*map).tile.x = clamp((*map).tile.x, 0.1f64, 100000.0f64);
     (*map).tile.y = clamp((*map).tile.y, 0.1f64, 100000.0f64);
@@ -369,7 +364,7 @@ pub unsafe extern "C" fn material_properties(map: *mut MaterialMap, p: *mut Json
 pub unsafe extern "C" fn free_material_map(map: *mut MaterialMap) {
     free((*map).pixels as *mut c_void);
     free((*map).relief as *mut c_void);
-    (*map) = zeroed::<MaterialMap>();
+    (*map) = MaterialMap::default();
 }
 
 #[no_mangle]
@@ -383,7 +378,7 @@ pub unsafe extern "C" fn free_material_book(book: *mut MaterialBook) {
     }
     free((*book).maps as *mut c_void);
     free((*book).refs as *mut c_void);
-    (*book) = zeroed::<MaterialBook>();
+    (*book) = MaterialBook::default();
 }
 
 unsafe fn map_index(
@@ -439,14 +434,13 @@ unsafe fn map_index(
         (*(*book).maps.offset((*book).n as isize)).glow = glow;
     }
     return {
-        let place = &raw mut (*book).n;
-        let old = *place;
-        *place += 1;
+        let old = (*book).n;
+        (*book).n += 1;
         old
     };
 }
 
-unsafe fn adjacent(e: Stretch, left: bool) -> i32 {
+fn adjacent(e: Stretch, left: bool) -> i32 {
     return if (left as i32) != 0 { e.left } else { e.right };
 }
 
@@ -1011,7 +1005,7 @@ pub unsafe extern "C" fn surface_override(
     }
     let at0: *mut i8 = strchr(slot, 64);
     if (*name) == 0 && !at0.is_null() {
-        (*(&raw mut key as *mut i8).offset(((n as usize) - strlen(at0)) as isize)) = 0 as i8;
+        key[((n as usize) - strlen(at0)) as usize] = 0 as i8;
         name = text(
             get(p, c"materials".as_ptr().cast_mut()),
             &raw mut key as *mut i8,
@@ -1101,7 +1095,7 @@ pub unsafe extern "C" fn surface_finish(
         room: (*s).room,
         rgb: rgb,
         molding: (*s).molding,
-        ..zeroed()
+        ..Default::default()
     };
     snprintf(
         &raw mut (*ref_).slot as *mut i8,
@@ -1111,9 +1105,8 @@ pub unsafe extern "C" fn surface_finish(
     );
     return 1073741824u32
         | ({
-            let place = &raw mut (*book).count;
-            let old = *place;
-            *place += 1;
+            let old = (*book).count;
+            (*book).count += 1;
             old
         } as u32);
 }
@@ -1846,10 +1839,9 @@ unsafe fn texture_options(draft: *mut Json) -> *mut Json {
         while (j < ((size_of::<[*mut Json; 2]>() / size_of::<*mut Json>()) as i32)) {
             {
                 let mut i: i32 = 0;
-                while (i < count(*(&raw mut sources as *mut *mut Json).offset(j as isize))) {
+                while (i < count(sources[j as usize])) {
                     {
-                        let asset: *mut Json =
-                            at(*(&raw mut sources as *mut *mut Json).offset(j as isize), i);
+                        let asset: *mut Json = at(sources[j as usize], i);
                         let mut key: [i8; 256] = [0; 256];
                         snprintf(
                             &raw mut key as *mut i8,
@@ -1932,7 +1924,7 @@ unsafe fn pattern_height(p: *mut Json) -> bool {
     );
 }
 
-unsafe fn finish_size(x: V, min: f64, max: f64) -> V {
+fn finish_size(x: V, min: f64, max: f64) -> V {
     return v(
         clamp(round(x.x * 1000.0f64) / 1000.0f64, min, max),
         clamp(round(x.y * 1000.0f64) / 1000.0f64, min, max),
@@ -2012,7 +2004,7 @@ unsafe fn init_texture(m: *mut Json, edit: *mut Json) {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                unset(m, *(&raw mut clear as *mut *mut i8).offset(i as isize));
+                unset(m, clear[i as usize]);
                 i += 1;
             }
         }
@@ -2346,9 +2338,8 @@ pub unsafe extern "C" fn texture_fields(work: *mut Json, fields: *mut Setting) -
         return 0;
     }
     (*fields.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = Setting {
         page: wide_ptr!("Texture details"),
@@ -2358,7 +2349,7 @@ pub unsafe extern "C" fn texture_fields(work: *mut Json, fields: *mut Setting) -
         initial: seed as f64,
         min: 1.0f64,
         max: 10000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -2376,12 +2367,8 @@ pub unsafe extern "C" fn texture_fields(work: *mut Json, fields: *mut Setting) -
             < ((size_of::<[MaterialsRecord996; 133]>() / size_of::<MaterialsRecord996>()) as i32)
             && n < MAX_TEXTURE_FIELDS)
         {
-            if allowed(
-                (*(&raw mut params as *mut MaterialsRecord996).offset(i as isize)).kinds,
-                key,
-            ) {
-                let mut f: Setting =
-                    (*(&raw mut params as *mut MaterialsRecord996).offset(i as isize)).field;
+            if allowed(params[i as usize].kinds, key) {
+                let mut f: Setting = params[i as usize].field;
                 if strcmp(key, c"checker".as_ptr().cast_mut()) == 0
                     && strcmp(f.path, c"textureParams.color2".as_ptr().cast_mut()) == 0
                 {
@@ -2427,9 +2414,8 @@ pub unsafe extern "C" fn texture_fields(work: *mut Json, fields: *mut Setting) -
                     }
                 }
                 (*fields.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = f;
             }
@@ -2440,7 +2426,7 @@ pub unsafe extern "C" fn texture_fields(work: *mut Json, fields: *mut Setting) -
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FinishEdit {
     pub work: *mut Json,
     pub textures: *mut Json,
@@ -2792,14 +2778,14 @@ unsafe fn edit_finish(
         textures: textures,
         data: data,
         catalog: catalog,
-        ..zeroed()
+        ..Default::default()
     };
     if (importing as i32) != 0 && !browse_finish(&raw mut context) {
         drop(work);
         drop(textures);
         return false;
     }
-    let mut f: [Setting; 39] = [Setting { page: wide_ptr!("General"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"category".as_ptr().cast_mut(), label: wide_ptr!("Category"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"color".as_ptr().cast_mut(), label: wide_ptr!("Main color"), type_: HEX_COLOR, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"accent".as_ptr().cast_mut(), label: wide_ptr!("Accent or joint color"), type_: HEX_COLOR, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"_edit.blend".as_ptr().cast_mut(), label: wide_ptr!("Blend with texture"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"tint".as_ptr().cast_mut(), label: wide_ptr!("Texture tint"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#ffffff".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"materialClass".as_ptr().cast_mut(), label: wide_ptr!("Material class"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"general=General Material|matte=Matte|plastic=Plastic|polished=Polished|mirror=Mirror|metal=Shiny Metal|translucent=Translucent|transparent=Transparent|water=Water".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"doubleSided".as_ptr().cast_mut(), label: wide_ptr!("Show both sides"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Texture"), path: c"texture".as_ptr().cast_mut(), label: wide_ptr!("Texture"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: textures }, Setting { page: wide_ptr!("Texture"), path: c"_edit.width".as_ptr().cast_mut(), label: wide_ptr!("Repeat width"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 100000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.height".as_ptr().cast_mut(), label: wide_ptr!("Repeat height"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 100000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.retain".as_ptr().cast_mut(), label: wide_ptr!("Retain aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Texture"), path: c"patternSync".as_ptr().cast_mut(), label: wide_ptr!("Sync pattern and texture"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Texture"), path: c"angle".as_ptr().cast_mut(), label: wide_ptr!("Angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..zeroed() }, Setting { page: wide_ptr!("Texture"), path: c"bump".as_ptr().cast_mut(), label: wide_ptr!("Relief"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 10.0f64, ..zeroed() }, Setting { page: wide_ptr!("Finish"), path: c"roughness".as_ptr().cast_mut(), label: wide_ptr!("Roughness"), type_: REAL_VALUE, initial: 0.8f64, min: 0.0f64, max: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Finish"), path: c"metalness".as_ptr().cast_mut(), label: wide_ptr!("Metallic"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Finish"), path: c"opacity".as_ptr().cast_mut(), label: wide_ptr!("Opacity"), type_: REAL_VALUE, initial: 1.0f64, min: 0.02f64, max: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Finish"), path: c"transmission".as_ptr().cast_mut(), label: wide_ptr!("Light transmission"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Finish"), path: c"emissive".as_ptr().cast_mut(), label: wide_ptr!("Emitted light color"), type_: HEX_COLOR, ..zeroed() }, Setting { page: wide_ptr!("Finish"), path: c"glow".as_ptr().cast_mut(), label: wide_ptr!("Glow"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 100.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.automatic".as_ptr().cast_mut(), label: wide_ptr!("Follow texture layout"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.type".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=No pattern|lines=Parallel lines|crosshatch=Crosshatch|grid=Grid|grid-offset=Offset grid|grid-step=Step grid|brick=Brick|tile=Tile|shingles=Shingles|siding=Siding|herringbone=Herringbone|stone=Stone|concrete=Concrete|sand=Sand".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 12.0f64, min: 0.05f64, max: 10000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 12.0f64, min: 0.05f64, max: 10000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.retainPattern".as_ptr().cast_mut(), label: wide_ptr!("Retain aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.rowOffset".as_ptr().cast_mut(), label: wide_ptr!("Row offset (fraction)"), type_: REAL_VALUE, initial: 0.5f64, min: 0.0f64, max: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.angle".as_ptr().cast_mut(), label: wide_ptr!("Angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.patternX".as_ptr().cast_mut(), label: wide_ptr!("Horizontal offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.patternY".as_ptr().cast_mut(), label: wide_ptr!("Vertical offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.lineColor".as_ptr().cast_mut(), label: wide_ptr!("Line color"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#000000".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: REAL_VALUE, initial: 1.0f64, min: 0.25f64, max: 20.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.shading".as_ptr().cast_mut(), label: wide_ptr!("Shading (%)"), type_: REAL_VALUE, initial: 50.0f64, min: 0.0f64, max: 100.0f64, ..zeroed() }, Setting { page: wide_ptr!("Pattern lines"), path: c"patternSync".as_ptr().cast_mut(), label: wide_ptr!("Sync pattern and texture"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Image"), path: c"_browse".as_ptr().cast_mut(), label: wide_ptr!("Texture image"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Browse...".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Image"), path: c"_edit.useImage".as_ptr().cast_mut(), label: wide_ptr!("Restore image color"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Image"), path: c"_library".as_ptr().cast_mut(), label: wide_ptr!("User Catalog"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Add to Library".as_ptr().cast_mut(), ..zeroed() }];
+    let mut f: [Setting; 39] = [Setting { page: wide_ptr!("General"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Name"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"category".as_ptr().cast_mut(), label: wide_ptr!("Category"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"color".as_ptr().cast_mut(), label: wide_ptr!("Main color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"accent".as_ptr().cast_mut(), label: wide_ptr!("Accent or joint color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"_edit.blend".as_ptr().cast_mut(), label: wide_ptr!("Blend with texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"tint".as_ptr().cast_mut(), label: wide_ptr!("Texture tint"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#ffffff".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"materialClass".as_ptr().cast_mut(), label: wide_ptr!("Material class"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"general=General Material|matte=Matte|plastic=Plastic|polished=Polished|mirror=Mirror|metal=Shiny Metal|translucent=Translucent|transparent=Transparent|water=Water".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"doubleSided".as_ptr().cast_mut(), label: wide_ptr!("Show both sides"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"texture".as_ptr().cast_mut(), label: wide_ptr!("Texture"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: textures }, Setting { page: wide_ptr!("Texture"), path: c"_edit.width".as_ptr().cast_mut(), label: wide_ptr!("Repeat width"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.height".as_ptr().cast_mut(), label: wide_ptr!("Repeat height"), type_: POSITIVE, initial: 48.0f64, min: 0.1f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.retain".as_ptr().cast_mut(), label: wide_ptr!("Retain aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"patternSync".as_ptr().cast_mut(), label: wide_ptr!("Sync pattern and texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.x".as_ptr().cast_mut(), label: wide_ptr!("Horizontal offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"_edit.y".as_ptr().cast_mut(), label: wide_ptr!("Vertical offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"angle".as_ptr().cast_mut(), label: wide_ptr!("Angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Texture"), path: c"bump".as_ptr().cast_mut(), label: wide_ptr!("Relief"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 10.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"roughness".as_ptr().cast_mut(), label: wide_ptr!("Roughness"), type_: REAL_VALUE, initial: 0.8f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"metalness".as_ptr().cast_mut(), label: wide_ptr!("Metallic"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"opacity".as_ptr().cast_mut(), label: wide_ptr!("Opacity"), type_: REAL_VALUE, initial: 1.0f64, min: 0.02f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"transmission".as_ptr().cast_mut(), label: wide_ptr!("Light transmission"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"emissive".as_ptr().cast_mut(), label: wide_ptr!("Emitted light color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Finish"), path: c"glow".as_ptr().cast_mut(), label: wide_ptr!("Glow"), type_: REAL_VALUE, initial: 0.0f64, min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.automatic".as_ptr().cast_mut(), label: wide_ptr!("Follow texture layout"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.type".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"none=No pattern|lines=Parallel lines|crosshatch=Crosshatch|grid=Grid|grid-offset=Offset grid|grid-step=Step grid|brick=Brick|tile=Tile|shingles=Shingles|siding=Siding|herringbone=Herringbone|stone=Stone|concrete=Concrete|sand=Sand".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial: 12.0f64, min: 0.05f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.height".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 12.0f64, min: 0.05f64, max: 10000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.retainPattern".as_ptr().cast_mut(), label: wide_ptr!("Retain aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.rowOffset".as_ptr().cast_mut(), label: wide_ptr!("Row offset (fraction)"), type_: REAL_VALUE, initial: 0.5f64, min: 0.0f64, max: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.pattern.angle".as_ptr().cast_mut(), label: wide_ptr!("Angle (degrees)"), type_: REAL_VALUE, initial: 0.0f64, min:   -360i32  as f64 , max: 360.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.patternX".as_ptr().cast_mut(), label: wide_ptr!("Horizontal offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern"), path: c"_edit.patternY".as_ptr().cast_mut(), label: wide_ptr!("Vertical offset"), type_: DISTANCE, initial: 0.0f64, min:  -100000.0f64 , max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.lineColor".as_ptr().cast_mut(), label: wide_ptr!("Line color"), type_: HEX_COLOR, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"#000000".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: REAL_VALUE, initial: 1.0f64, min: 0.25f64, max: 20.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"_edit.pattern.shading".as_ptr().cast_mut(), label: wide_ptr!("Shading (%)"), type_: REAL_VALUE, initial: 50.0f64, min: 0.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Pattern lines"), path: c"patternSync".as_ptr().cast_mut(), label: wide_ptr!("Sync pattern and texture"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_browse".as_ptr().cast_mut(), label: wide_ptr!("Texture image"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Browse...".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_edit.useImage".as_ptr().cast_mut(), label: wide_ptr!("Restore image color"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Image"), path: c"_library".as_ptr().cast_mut(), label: wide_ptr!("User Catalog"), type_: ACTION_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Add to Library".as_ptr().cast_mut(), ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Define Material"),
         target: work,
@@ -2811,7 +2797,7 @@ unsafe fn edit_finish(
         image: finish_picture(data, draft),
         context: &raw mut context as *mut c_void,
         on_edit: finish_action as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ok: bool = inspect_settings(&raw mut ui);
     if context.saved {
@@ -2856,7 +2842,7 @@ pub unsafe extern "C" fn define_material(draft: *mut Json) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct MaterialUse {
     pub key: *mut i8,
     pub definition: *mut Json,
@@ -2979,9 +2965,8 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
                 }
                 usage_key(
                     items.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize),
                     owner,
@@ -3001,9 +2986,8 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
     if !gm.is_null() {
         usage_key(
             items.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize),
             c"ground".as_ptr().cast_mut(),
@@ -3058,7 +3042,7 @@ pub unsafe extern "C" fn used_materials(p: *mut Json) -> *mut Json {
                 setbool(entry, c"assigned".as_ptr().cast_mut(), true);
                 let mut key: MaterialUse = MaterialUse {
                     key: (*item).key,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let hit: *mut MaterialUse = (bsearch(
                     &raw mut key as *mut c_void,
@@ -3180,14 +3164,14 @@ unsafe fn save_to_catalog(m: *mut Json, all: bool) {
         path: c"folder".as_ptr().cast_mut(),
         label: wide_ptr!("Catalog folder"),
         type_: LABEL,
-        ..zeroed()
+        ..Default::default()
     }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Add to User Catalog"),
         target: values,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 1]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let backup: *mut Json = copy(app.catalog);
@@ -3255,15 +3239,10 @@ unsafe fn materials_for(p: *mut Json) -> *mut Json {
         while (k < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32)) {
             {
                 let mut i: i32 = 0;
-                'cycle2: while (i < count(*(&raw mut sources as *mut *mut Json).offset(k as isize)))
-                {
+                'cycle2: while (i < count(sources[k as usize])) {
                     {
-                        let o: *mut Json =
-                            at(*(&raw mut sources as *mut *mut Json).offset(k as isize), i);
-                        if k != 0
-                            && !find_id(*(&raw mut sources as *mut *mut Json).offset(0isize), id(o))
-                                .is_null()
-                        {
+                        let o: *mut Json = at(sources[k as usize], i);
+                        if k != 0 && !find_id(sources[0], id(o)).is_null() {
                             {
                                 i += 1;
                                 continue 'cycle2;
@@ -3466,7 +3445,7 @@ pub unsafe extern "C" fn material_command(cmd: i32) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FinishManager {
     pub data: *mut Json,
     pub catalog: *mut Json,
@@ -3508,7 +3487,7 @@ unsafe fn row_item(list: *mut c_void, index: i32) -> *mut Json {
     let mut item: tagLVITEMW = tagLVITEMW {
         mask: 4u32,
         iItem: index,
-        ..zeroed()
+        ..Default::default()
     };
     if (index < 0
         || (SendMessageW(list, (4096 + 75) as u32, 0u64, &raw mut item as i64) as i32) == 0)
@@ -3518,17 +3497,18 @@ unsafe fn row_item(list: *mut c_void, index: i32) -> *mut Json {
     return item.lParam as *mut Json;
 }
 
-unsafe fn in_use(row: *mut Json) -> bool {
-    return num(row, c"uses".as_ptr().cast_mut()) > 0.0f64
-        || (flag(row, c"assigned".as_ptr().cast_mut()) as i32) != 0
-        || (flag(row, c"linked".as_ptr().cast_mut()) as i32) != 0
-        || (flag(row, c"limited".as_ptr().cast_mut()) as i32) != 0;
+fn in_use(row: PlanRef<'_>) -> bool {
+    return row.num(c"uses") > 0.0f64
+        || (row.flag(c"assigned") as i32) != 0
+        || (row.flag(c"linked") as i32) != 0
+        || (row.flag(c"limited") as i32) != 0;
 }
 
 unsafe fn removable(e: *mut FinishManager, row: *mut Json) -> bool {
     return !row.is_null()
         && (((*e).user as i32) != 0
-            || ((flag(row, c"custom".as_ptr().cast_mut()) as i32) != 0 && !in_use(row)));
+            || ((flag(row, c"custom".as_ptr().cast_mut()) as i32) != 0
+                && !in_use(PlanRef::from_raw(row))));
 }
 
 unsafe fn material_search(name: *mut u16, words: *mut u16) -> bool {
@@ -3754,7 +3734,7 @@ unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, 
         'cycle2: while i < count((*e).rows) {
             {
                 let row: *mut Json = at((*e).rows, i);
-                if in_use(row) {
+                if in_use(PlanRef::from_raw(row)) {
                     active += 1;
                 }
                 if removable(e, row) {
@@ -3794,7 +3774,7 @@ unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, 
                     iItem: SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32,
                     pszText: &raw mut title as *mut u16,
                     lParam: row as i64,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let j: i32 =
                     SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
@@ -3811,7 +3791,7 @@ unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, 
                     num(row, c"uses".as_ptr().cast_mut()) as i32,
                 );
                 if !(*e).user {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 1;
                     _macro_lvi.pszText = &raw mut uses as *mut u16;
                     SendMessageW(
@@ -3822,7 +3802,7 @@ unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, 
                     );
                 }
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 2;
                     _macro_lvi.pszText = &raw mut source as *mut u16;
                     SendMessageW(
@@ -3833,7 +3813,7 @@ unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, 
                     );
                 }
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 3;
                     _macro_lvi.pszText = &raw mut hint as *mut u16;
                     SendMessageW(
@@ -3844,7 +3824,7 @@ unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, 
                     );
                 }
                 if !select.is_null() && (is(row, c"id".as_ptr().cast_mut(), select) as i32) != 0 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = (2 | 1) as u32;
                     _macro_lvi.state = (2 | 1) as u32;
                     SendMessageW(
@@ -3874,7 +3854,7 @@ unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, 
     if (j < 0 && (SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32) > 0) {
         j = 0;
         {
-            let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+            let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
             _macro_lvi.stateMask = (2 | 1) as u32;
             _macro_lvi.state = (2 | 1) as u32;
             SendMessageW(
@@ -4180,14 +4160,8 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 let mut j: i32 = 0;
                 while (j < ((size_of::<[i32; 5]>() / size_of::<i32>()) as i32)) {
                     {
-                        EnableWindow(
-                            GetDlgItem(h, *(&raw mut hide as *mut i32).offset(j as isize)),
-                            0,
-                        );
-                        ShowWindow(
-                            GetDlgItem(h, *(&raw mut hide as *mut i32).offset(j as isize)),
-                            0,
-                        );
+                        EnableWindow(GetDlgItem(h, hide[j as usize]), 0);
+                        ShowWindow(GetDlgItem(h, hide[j as usize]), 0);
                     }
                     j += 1;
                 }
@@ -4203,102 +4177,100 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             SetDlgItemTextW(h, 24, wide_ptr!("Select several materials with Ctrl or Shift. Merge keeps the first one listed. Purge removes unused definitions and images."));
         }
         (*e).pane = attach_sample(h, 402, 8, 196, 177);
-        static mut anchors: [DialogAnchor; 23] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X,
-                },
-                DialogAnchor {
-                    id: 11,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 21,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 22,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 23,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 24,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 30,
-                    flags: MOVE_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 31,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 32,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 33,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 34,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 35,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 23] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X,
+            },
+            DialogAnchor {
+                id: 11,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 21,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 22,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 23,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 24,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 30,
+                flags: MOVE_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 31,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 32,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 33,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 34,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 35,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         init_dialog_layout(
             h,
             &raw mut (*e).layout,
@@ -4319,26 +4291,24 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             pub label: *mut u16,
             pub width: i32,
         }
-        static mut cols: [MaterialsRecord1975; 4] = unsafe {
-            [
-                MaterialsRecord1975 {
-                    label: wide_ptr!("Material"),
-                    width: 153,
-                },
-                MaterialsRecord1975 {
-                    label: wide_ptr!("Uses"),
-                    width: 38,
-                },
-                MaterialsRecord1975 {
-                    label: wide_ptr!("Source"),
-                    width: 73,
-                },
-                MaterialsRecord1975 {
-                    label: wide_ptr!("Category"),
-                    width: 109,
-                },
-            ]
-        };
+        const COLS: [MaterialsRecord1975; 4] = [
+            MaterialsRecord1975 {
+                label: wide_ptr!("Material"),
+                width: 153,
+            },
+            MaterialsRecord1975 {
+                label: wide_ptr!("Uses"),
+                width: 38,
+            },
+            MaterialsRecord1975 {
+                label: wide_ptr!("Source"),
+                width: 73,
+            },
+            MaterialsRecord1975 {
+                label: wide_ptr!("Category"),
+                width: 109,
+            },
+        ];
         {
             let mut j: i32 = 0;
             while (j
@@ -4349,8 +4319,7 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                     let mut r: tagRECT = tagRECT {
                         left: 0,
                         top: 0,
-                        right: (*(&raw mut cols as *mut MaterialsRecord1975).offset(j as isize))
-                            .width,
+                        right: COLS[j as usize].width,
                         bottom: 0,
                     };
                     if ((*e).user as i32) != 0 && j == 1 {
@@ -4364,9 +4333,8 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                         mask: ((4 | 2) | 1) as u32,
                         fmt: if j == 1 { 1 } else { 0 },
                         cx: r.right,
-                        pszText: (*(&raw mut cols as *mut MaterialsRecord1975).offset(j as isize))
-                            .label,
-                        ..zeroed()
+                        pszText: COLS[j as usize].label,
+                        ..Default::default()
                     };
                     (SendMessageW(list, (4096 + 97) as u32, j as u64, &raw mut c as i64) as i32);
                 }
@@ -4411,7 +4379,7 @@ unsafe extern "C" fn manager_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             if key == 65 && (keydown(17) as i32) != 0 {
                 (*e).updating = true;
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = 2u32;
                     _macro_lvi.state = 2u32;
                     SendMessageW(
@@ -4504,7 +4472,7 @@ pub unsafe extern "C" fn catalog_item_action(id0: *mut i8, remove: bool) {
     let mut e: FinishManager = FinishManager {
         data: copy(app.catalog),
         user: true,
-        ..zeroed()
+        ..Default::default()
     };
     let items: *mut Json = get(e.data, c"customMaterials".as_ptr().cast_mut());
     let mut ok: bool = false;
@@ -4546,7 +4514,7 @@ pub unsafe extern "C" fn show_materials(user: bool) {
             plan()
         }),
         user: user,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ok: bool = native_dialog(
         app.instance,
@@ -4583,14 +4551,9 @@ pub unsafe extern "C" fn show_materials(user: bool) {
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let value: *mut Json =
-                        get(e.data, *(&raw mut parts as *mut *mut i8).offset(k as isize));
+                    let value: *mut Json = get(e.data, parts[k as usize]);
                     if !value.is_null() {
-                        put(
-                            p,
-                            *(&raw mut parts as *mut *mut i8).offset(k as isize),
-                            copy(value),
-                        );
+                        put(p, parts[k as usize], copy(value));
                     }
                 }
                 k += 1;

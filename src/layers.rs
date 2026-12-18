@@ -101,111 +101,109 @@ pub unsafe extern "C" fn group_layer(mut group: *mut i8, o: *mut Json) -> *mut i
             })
         };
     }
-    static mut layers: [[*mut i8; 2]; 29] = unsafe {
+    static mut layers: [[*mut i8; 2]; 29] = [
         [
-            [
-                c"roomTags".as_ptr().cast_mut(),
-                c"room-labels".as_ptr().cast_mut(),
-            ],
-            [
-                c"livingAreaLabels".as_ptr().cast_mut(),
-                c"living-area".as_ptr().cast_mut(),
-            ],
-            [
-                c"planSchedules".as_ptr().cast_mut(),
-                c"schedules".as_ptr().cast_mut(),
-            ],
-            [
-                c"countertops".as_ptr().cast_mut(),
-                c"cabinets".as_ptr().cast_mut(),
-            ],
-            [
-                c"backsplashes".as_ptr().cast_mut(),
-                c"cabinets".as_ptr().cast_mut(),
-            ],
-            [
-                c"roofPlanes".as_ptr().cast_mut(),
-                c"roof".as_ptr().cast_mut(),
-            ],
-            [c"dormers".as_ptr().cast_mut(), c"roof".as_ptr().cast_mut()],
-            [
-                c"skylights".as_ptr().cast_mut(),
-                c"roof".as_ptr().cast_mut(),
-            ],
-            [
-                c"gableLines".as_ptr().cast_mut(),
-                c"roof-gable-lines".as_ptr().cast_mut(),
-            ],
-            [c"paved".as_ptr().cast_mut(), c"site".as_ptr().cast_mut()],
-            [c"fences".as_ptr().cast_mut(), c"site".as_ptr().cast_mut()],
-            [
-                c"propertyLines".as_ptr().cast_mut(),
-                c"site".as_ptr().cast_mut(),
-            ],
-            [
-                c"terrainWalls".as_ptr().cast_mut(),
-                c"site".as_ptr().cast_mut(),
-            ],
-            [
-                c"terrain".as_ptr().cast_mut(),
-                c"terrain".as_ptr().cast_mut(),
-            ],
-            [
-                c"points".as_ptr().cast_mut(),
-                c"terrain".as_ptr().cast_mut(),
-            ],
-            [c"lines".as_ptr().cast_mut(), c"terrain".as_ptr().cast_mut()],
-            [
-                c"breaks".as_ptr().cast_mut(),
-                c"terrain".as_ptr().cast_mut(),
-            ],
-            [
-                c"modifiers".as_ptr().cast_mut(),
-                c"terrain".as_ptr().cast_mut(),
-            ],
-            [
-                c"wires".as_ptr().cast_mut(),
-                c"electrical-wiring".as_ptr().cast_mut(),
-            ],
-            [
-                c"walkPaths".as_ptr().cast_mut(),
-                c"walk-paths".as_ptr().cast_mut(),
-            ],
-            [
-                c"sunAngles".as_ptr().cast_mut(),
-                c"sun-angles".as_ptr().cast_mut(),
-            ],
-            [
-                c"sunShadows".as_ptr().cast_mut(),
-                c"sun-angles".as_ptr().cast_mut(),
-            ],
-            [
-                c"framingMembers".as_ptr().cast_mut(),
-                c"framing".as_ptr().cast_mut(),
-            ],
-            [
-                c"wallRegions".as_ptr().cast_mut(),
-                c"wall-regions".as_ptr().cast_mut(),
-            ],
-            [
-                c"moldingPolylines".as_ptr().cast_mut(),
-                c"moldings".as_ptr().cast_mut(),
-            ],
-            [
-                c"cornerTrims".as_ptr().cast_mut(),
-                c"corner-trim".as_ptr().cast_mut(),
-            ],
-            [
-                c"ceilingPlanes".as_ptr().cast_mut(),
-                c"ceiling-planes".as_ptr().cast_mut(),
-            ],
-            [
-                c"piers".as_ptr().cast_mut(),
-                c"footings".as_ptr().cast_mut(),
-            ],
-            [c"slabs".as_ptr().cast_mut(), c"slabs".as_ptr().cast_mut()],
-        ]
-    };
+            c"roomTags".as_ptr().cast_mut(),
+            c"room-labels".as_ptr().cast_mut(),
+        ],
+        [
+            c"livingAreaLabels".as_ptr().cast_mut(),
+            c"living-area".as_ptr().cast_mut(),
+        ],
+        [
+            c"planSchedules".as_ptr().cast_mut(),
+            c"schedules".as_ptr().cast_mut(),
+        ],
+        [
+            c"countertops".as_ptr().cast_mut(),
+            c"cabinets".as_ptr().cast_mut(),
+        ],
+        [
+            c"backsplashes".as_ptr().cast_mut(),
+            c"cabinets".as_ptr().cast_mut(),
+        ],
+        [
+            c"roofPlanes".as_ptr().cast_mut(),
+            c"roof".as_ptr().cast_mut(),
+        ],
+        [c"dormers".as_ptr().cast_mut(), c"roof".as_ptr().cast_mut()],
+        [
+            c"skylights".as_ptr().cast_mut(),
+            c"roof".as_ptr().cast_mut(),
+        ],
+        [
+            c"gableLines".as_ptr().cast_mut(),
+            c"roof-gable-lines".as_ptr().cast_mut(),
+        ],
+        [c"paved".as_ptr().cast_mut(), c"site".as_ptr().cast_mut()],
+        [c"fences".as_ptr().cast_mut(), c"site".as_ptr().cast_mut()],
+        [
+            c"propertyLines".as_ptr().cast_mut(),
+            c"site".as_ptr().cast_mut(),
+        ],
+        [
+            c"terrainWalls".as_ptr().cast_mut(),
+            c"site".as_ptr().cast_mut(),
+        ],
+        [
+            c"terrain".as_ptr().cast_mut(),
+            c"terrain".as_ptr().cast_mut(),
+        ],
+        [
+            c"points".as_ptr().cast_mut(),
+            c"terrain".as_ptr().cast_mut(),
+        ],
+        [c"lines".as_ptr().cast_mut(), c"terrain".as_ptr().cast_mut()],
+        [
+            c"breaks".as_ptr().cast_mut(),
+            c"terrain".as_ptr().cast_mut(),
+        ],
+        [
+            c"modifiers".as_ptr().cast_mut(),
+            c"terrain".as_ptr().cast_mut(),
+        ],
+        [
+            c"wires".as_ptr().cast_mut(),
+            c"electrical-wiring".as_ptr().cast_mut(),
+        ],
+        [
+            c"walkPaths".as_ptr().cast_mut(),
+            c"walk-paths".as_ptr().cast_mut(),
+        ],
+        [
+            c"sunAngles".as_ptr().cast_mut(),
+            c"sun-angles".as_ptr().cast_mut(),
+        ],
+        [
+            c"sunShadows".as_ptr().cast_mut(),
+            c"sun-angles".as_ptr().cast_mut(),
+        ],
+        [
+            c"framingMembers".as_ptr().cast_mut(),
+            c"framing".as_ptr().cast_mut(),
+        ],
+        [
+            c"wallRegions".as_ptr().cast_mut(),
+            c"wall-regions".as_ptr().cast_mut(),
+        ],
+        [
+            c"moldingPolylines".as_ptr().cast_mut(),
+            c"moldings".as_ptr().cast_mut(),
+        ],
+        [
+            c"cornerTrims".as_ptr().cast_mut(),
+            c"corner-trim".as_ptr().cast_mut(),
+        ],
+        [
+            c"ceilingPlanes".as_ptr().cast_mut(),
+            c"ceiling-planes".as_ptr().cast_mut(),
+        ],
+        [
+            c"piers".as_ptr().cast_mut(),
+            c"footings".as_ptr().cast_mut(),
+        ],
+        [c"slabs".as_ptr().cast_mut(), c"slabs".as_ptr().cast_mut()],
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[[*mut i8; 2]; 29]>() / size_of::<[*mut i8; 2]>()) as i32)) {
@@ -483,7 +481,7 @@ pub unsafe extern "C" fn remove_layer(mut key: *mut i8) -> bool {
                     unset(defaults, c"layer".as_ptr().cast_mut());
                 }
                 if strcmp(key, &raw mut app.picked_layer as *mut i8) == 0 {
-                    (*(&raw mut app.picked_layer as *mut i8).offset(0isize)) = 0 as i8;
+                    app.picked_layer[0] = 0 as i8;
                     if app.edit_mode == LAYER_PAINT {
                         app.edit_mode = 0;
                     }
@@ -526,12 +524,9 @@ pub unsafe extern "C" fn layer_choices(items: *mut Json, grouped: bool) {
             {
                 {
                     let mut j: i32 = 0;
-                    'cycle2: while (j < count(
-                        *(&raw mut groups as *mut *mut Json).offset(k as isize),
-                    )) {
+                    'cycle2: while (j < count(groups[k as usize])) {
                         {
-                            let o: *mut Json =
-                                at(*(&raw mut groups as *mut *mut Json).offset(k as isize), j);
+                            let o: *mut Json = at(groups[k as usize], j);
                             if (is(o, c"id".as_ptr().cast_mut(), c"overlay".as_ptr().cast_mut())
                                 as i32)
                                 != 0
@@ -611,7 +606,7 @@ unsafe fn new_layer(paint: bool) {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Layer"),
@@ -619,7 +614,7 @@ unsafe fn new_layer(paint: bool) {
             label: wide_ptr!("Show in plan"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Layer"),
@@ -627,7 +622,7 @@ unsafe fn new_layer(paint: bool) {
             label: wide_ptr!("Show in 3D"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Layer"),
@@ -635,7 +630,7 @@ unsafe fn new_layer(paint: bool) {
             label: wide_ptr!("Move selection to layer"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -647,7 +642,7 @@ unsafe fn new_layer(paint: bool) {
         } else {
             ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32)
         }),
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         if count(get(plan(), c"userLayers".as_ptr().cast_mut())) >= 256 {
@@ -738,35 +733,35 @@ pub unsafe extern "C" fn layer_properties(source: *mut i8) {
             path: c"plan".as_ptr().cast_mut(),
             label: wide_ptr!("Active plan view"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Display"),
             path: c"3d".as_ptr().cast_mut(),
             label: wide_ptr!("3D views"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Display"),
             path: c"locked".as_ptr().cast_mut(),
             label: wide_ptr!("Lock selection"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Display"),
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Layer name"),
             type_: if !entry.is_null() { LABEL } else { READ_FIELD },
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Display"),
             path: c"delete".as_ptr().cast_mut(),
             label: wide_ptr!("Delete user layer"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -774,7 +769,7 @@ pub unsafe extern "C" fn layer_properties(source: *mut i8) {
         target: values,
         fields: &raw mut f as *mut Setting,
         count: if !entry.is_null() { 5 } else { 4 },
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         if !entry.is_null() && (flag(values, c"delete".as_ptr().cast_mut()) as i32) != 0 {
@@ -1009,14 +1004,14 @@ unsafe fn change_set(which: i32, copy_name: bool, key: *mut i8) {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         }];
         let mut ui: Inspector = Inspector {
             title: wide_ptr!("Saved Plan View"),
             target: values,
             fields: &raw mut fields as *mut Setting,
             count: 1,
-            ..zeroed()
+            ..Default::default()
         };
         if (inspect_settings(&raw mut ui) as i32) != 0
             && (*text(values, c"name".as_ptr().cast_mut()) as i32) != 0
@@ -1193,7 +1188,7 @@ struct LayerHit {
     pub room: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct LayerQuery {
     pub stats: *mut Json,
     pub keys: *mut Json,
@@ -1325,9 +1320,8 @@ unsafe fn inventory_item(
     }
     if ((*q).n < ((size_of::<[*mut Json; 4095]>() / size_of::<*mut Json>()) as i32) + 1) {
         (*(*q).matches.offset({
-            let place = &raw mut (*q).n;
-            let old = *place;
-            *place += 1;
+            let old = (*q).n;
+            (*q).n += 1;
             old
         } as isize)) = LayerHit {
             object: o,
@@ -1447,35 +1441,30 @@ unsafe fn inventory_rooms(q: *mut LayerQuery, index: i32, faces: *mut Faces) {
                 };
                 let mut n: i32 = 1;
                 if is_platform(p, tag) {
-                    (*(&raw mut keys as *mut *mut i8).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                    keys[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize)) = object_layer(p, tag, c"decks".as_ptr().cast_mut());
+                    } as usize] = object_layer(p, tag, c"decks".as_ptr().cast_mut());
                 }
                 if (*r).area >= 288.0f64 {
-                    let mut caption: RoomCaption = zeroed::<RoomCaption>();
+                    let mut caption: RoomCaption = RoomCaption::default();
                     room_caption_lines(r, true, &raw mut caption);
                     if (*(&raw mut caption.name as *mut i8) as i32) != 0
                         || (*(&raw mut caption.area as *mut i8) as i32) != 0
                     {
-                        (*(&raw mut keys as *mut *mut i8).offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                        keys[{
+                            let old = n;
+                            n += 1;
                             old
-                        }
-                            as isize)) = object_layer(p, tag, c"room-labels".as_ptr().cast_mut());
+                        } as usize] = object_layer(p, tag, c"room-labels".as_ptr().cast_mut());
                     }
                     if (*(&raw mut caption.measure as *mut i8)) != 0 {
-                        (*(&raw mut keys as *mut *mut i8).offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                        keys[{
+                            let old = n;
+                            n += 1;
                             old
-                        }
-                            as isize)) = object_layer(p, tag, c"room-dims".as_ptr().cast_mut());
+                        } as usize] = object_layer(p, tag, c"room-dims".as_ptr().cast_mut());
                     }
                 }
                 inventory_item(
@@ -1505,7 +1494,7 @@ unsafe fn inventory_rooms(q: *mut LayerQuery, index: i32, faces: *mut Faces) {
 pub unsafe extern "C" fn floor_room_layers() -> *mut Json {
     let mut q: LayerQuery = LayerQuery {
         stats: node(OBJECT),
-        ..zeroed()
+        ..Default::default()
     };
     inventory_rooms(&raw mut q, app.level, &raw mut app.faces);
     return q.stats;
@@ -1545,8 +1534,7 @@ unsafe fn inventory_plan(q: *mut LayerQuery, other_floors: *mut Json) {
                             let mut map: *mut Json = null_mut::<Json>();
                             let label: *mut i8 = symbol_label(group, o);
                             if !label.is_null() {
-                                (*(&raw mut keys as *mut *mut i8).offset(1isize)) =
-                                    object_layer(p, o, label);
+                                keys[1] = object_layer(p, o, label);
                             }
                             if strcmp(group, c"cadImports".as_ptr().cast_mut()) == 0
                                 && (*object_layer(p, o, c"".as_ptr().cast_mut())) == 0
@@ -1695,7 +1683,7 @@ unsafe fn inventory_plan(q: *mut LayerQuery, other_floors: *mut Json) {
 unsafe fn layer_counts(room_uses: *mut Json) -> *mut Json {
     let mut q: LayerQuery = LayerQuery {
         stats: node(OBJECT),
-        ..zeroed()
+        ..Default::default()
     };
     inventory_plan(&raw mut q, room_uses);
     return q.stats;
@@ -1716,7 +1704,7 @@ unsafe fn find_layers(keys: *mut Json) -> i32 {
         keys: keys,
         matches: matches,
         best: count(get(plan(), c"levels".as_ptr().cast_mut())),
-        ..zeroed()
+        ..Default::default()
     };
     inventory_plan(&raw mut q, null_mut::<Json>());
     if q.n == 0 || q.n > capacity {
@@ -1749,13 +1737,11 @@ unsafe fn find_layers(keys: *mut Json) -> i32 {
                 if app.sel.is_null() {
                     select_one(o);
                 } else {
-                    (*(&raw mut app.others as *mut *mut Json).offset({
-                        let place = &raw mut app.others_count;
-                        let old = *place;
-                        *place += 1;
+                    app.others[{
+                        let old = app.others_count;
+                        app.others_count += 1;
                         old
-                    }
-                        as isize)) = o;
+                    } as usize] = o;
                 }
             }
             i += 1;
@@ -1832,19 +1818,13 @@ pub unsafe extern "C" fn protected_hosts() -> *mut Json {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let items: *mut Json = get(
-                    plan(),
-                    *(&raw mut groups as *mut *mut i8).offset(k as isize),
-                );
+                let items: *mut Json = get(plan(), groups[k as usize]);
                 {
                     let mut i: i32 = 0;
                     'cycle3: while i < count(items) {
                         {
                             let o: *mut Json = at(items, i);
-                            if !layer_locked(layer_of(
-                                *(&raw mut groups as *mut *mut i8).offset(k as isize),
-                                o,
-                            )) && !flag(keep, id(o))
+                            if !layer_locked(layer_of(groups[k as usize], o)) && !flag(keep, id(o))
                             {
                                 {
                                     i += 1;
@@ -1870,13 +1850,8 @@ pub unsafe extern "C" fn protected_hosts() -> *mut Json {
                                 while (j
                                     < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32))
                                 {
-                                    if (*(*(&raw mut ids as *mut *mut i8).offset(j as isize))) != 0
-                                    {
-                                        setbool(
-                                            keep,
-                                            *(&raw mut ids as *mut *mut i8).offset(j as isize),
-                                            true,
-                                        );
+                                    if (*ids[j as usize]) != 0 {
+                                        setbool(keep, ids[j as usize], true);
                                     }
                                     j += 1;
                                 }
@@ -2018,9 +1993,8 @@ pub unsafe extern "C" fn delete_categories_apply(scope: i32, keys: *mut Json) ->
         n += 1;
     }
     while {
-        let place = &raw mut n;
-        let old = *place;
-        *place -= 1;
+        let old = n;
+        n -= 1;
         old
     } > 0
     {
@@ -2065,7 +2039,7 @@ pub unsafe extern "C" fn delete_categories_apply(scope: i32, keys: *mut Json) ->
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct DeleteDialog {
     pub scope: i32,
     pub rows: *mut Json,
@@ -2073,40 +2047,38 @@ struct DeleteDialog {
     pub updating: bool,
     pub layout: DialogLayout,
 }
-static mut delete_controls: [DialogAnchor; 7] = unsafe {
-    [
-        DialogAnchor {
-            id: 19,
-            flags: GROW_X,
-        },
-        DialogAnchor {
-            id: 13,
-            flags: MOVE_X,
-        },
-        DialogAnchor {
-            id: 14,
-            flags: MOVE_X,
-        },
-        DialogAnchor {
-            id: 15,
-            flags: GROW_X | GROW_Y,
-        },
-        DialogAnchor {
-            id: 16,
-            flags: GROW_X | MOVE_Y,
-        },
-        DialogAnchor {
-            id: 1,
-            flags: MOVE_X | MOVE_Y,
-        },
-        DialogAnchor {
-            id: 2,
-            flags: MOVE_X | MOVE_Y,
-        },
-    ]
-};
+static mut delete_controls: [DialogAnchor; 7] = [
+    DialogAnchor {
+        id: 19,
+        flags: GROW_X,
+    },
+    DialogAnchor {
+        id: 13,
+        flags: MOVE_X,
+    },
+    DialogAnchor {
+        id: 14,
+        flags: MOVE_X,
+    },
+    DialogAnchor {
+        id: 15,
+        flags: GROW_X | GROW_Y,
+    },
+    DialogAnchor {
+        id: 16,
+        flags: GROW_X | MOVE_Y,
+    },
+    DialogAnchor {
+        id: 1,
+        flags: MOVE_X | MOVE_Y,
+    },
+    DialogAnchor {
+        id: 2,
+        flags: MOVE_X | MOVE_Y,
+    },
+];
 unsafe fn delete_columns(h: *mut c_void, d: *mut DeleteDialog) {
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     let list: *mut c_void = GetDlgItem(h, 15);
     GetClientRect(list, &raw mut r);
     let col: i32 = fmax(60.0f64, ((*d).layout.size.cx / 5) as f64) as i32;
@@ -2146,7 +2118,7 @@ unsafe fn delete_totals(h: *mut c_void, d: *mut DeleteDialog) {
                 }
                 all += 1;
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = 61440u32;
                     _macro_lvi.state =
                         (((if (selected0 as i32) != 0 { 2 } else { 1 }) << 12) as u32);
@@ -2177,7 +2149,7 @@ unsafe fn delete_totals(h: *mut c_void, d: *mut DeleteDialog) {
                         all,
                     );
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 0;
                         _macro_lvi.pszText = &raw mut label as *mut u16;
                         SendMessageW(
@@ -2188,7 +2160,7 @@ unsafe fn delete_totals(h: *mut c_void, d: *mut DeleteDialog) {
                         );
                     }
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.stateMask = 61440u32;
                         _macro_lvi.state = (((if checked == all { 2 } else { 1 }) << 12) as u32);
                         SendMessageW(
@@ -2265,7 +2237,7 @@ unsafe fn delete_fill(h: *mut c_void, d: *mut DeleteDialog) {
                 let mut item: tagLVITEMW = tagLVITEMW {
                     mask: (1 | 4) as u32,
                     pszText: &raw mut label as *mut u16,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if last.is_null() || !(strcmp(last, text(row, c"group".as_ptr().cast_mut())) == 0) {
                     last = text(row, c"group".as_ptr().cast_mut());
@@ -2301,7 +2273,7 @@ unsafe fn delete_fill(h: *mut c_void, d: *mut DeleteDialog) {
                     num(row, c"total".as_ptr().cast_mut()) as i32,
                 );
                 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 1;
                     _macro_lvi.pszText = &raw mut qty as *mut u16;
                     SendMessageW(
@@ -2358,7 +2330,7 @@ unsafe extern "C" fn delete_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
             mask: ((4 | 2) | 1) as u32,
             cx: 200,
             pszText: wide_ptr!("Category"),
-            ..zeroed()
+            ..Default::default()
         };
         (SendMessageW(list, (4096 + 97) as u32, 0u64, &raw mut c as i64) as i32);
         c.pszText = wide_ptr!("Objects");
@@ -2467,7 +2439,7 @@ pub unsafe extern "C" fn layer_command(cmd: i32) -> bool {
                 }
                 let mut d: DeleteDialog = DeleteDialog {
                     keys: node(OBJECT),
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if native_dialog(
                     app.instance,
@@ -2513,70 +2485,68 @@ struct LayersRecord1003 {
     pub label: *mut u16,
     pub width: i32,
 }
-static mut layer_fields: [LayersRecord1003; 12] = unsafe {
-    [
-        LayersRecord1003 {
-            key: c"name".as_ptr().cast_mut(),
-            label: wide_ptr!("Name"),
-            width: 170,
-        },
-        LayersRecord1003 {
-            key: c"used".as_ptr().cast_mut(),
-            label: wide_ptr!("Used"),
-            width: 52,
-        },
-        LayersRecord1003 {
-            key: c"plan".as_ptr().cast_mut(),
-            label: wide_ptr!("Plan"),
-            width: 49,
-        },
-        LayersRecord1003 {
-            key: c"locked".as_ptr().cast_mut(),
-            label: wide_ptr!("Lock"),
-            width: 49,
-        },
-        LayersRecord1003 {
-            key: c"color".as_ptr().cast_mut(),
-            label: wide_ptr!("Color"),
-            width: 112,
-        },
-        LayersRecord1003 {
-            key: c"fill".as_ptr().cast_mut(),
-            label: wide_ptr!("Fill"),
-            width: 138,
-        },
-        LayersRecord1003 {
-            key: c"lineStyle".as_ptr().cast_mut(),
-            label: wide_ptr!("Line Style"),
-            width: 82,
-        },
-        LayersRecord1003 {
-            key: c"weight".as_ptr().cast_mut(),
-            label: wide_ptr!("Line Wt"),
-            width: 72,
-        },
-        LayersRecord1003 {
-            key: c"textSize".as_ptr().cast_mut(),
-            label: wide_ptr!("Text Style"),
-            width: 91,
-        },
-        LayersRecord1003 {
-            key: c"d3".as_ptr().cast_mut(),
-            label: wide_ptr!("3D"),
-            width: 48,
-        },
-        LayersRecord1003 {
-            key: c"type".as_ptr().cast_mut(),
-            label: wide_ptr!("Type"),
-            width: 100,
-        },
-        LayersRecord1003 {
-            key: c"set".as_ptr().cast_mut(),
-            label: wide_ptr!("Layer Set"),
-            width: 156,
-        },
-    ]
-};
+const LAYER_FIELDS: [LayersRecord1003; 12] = [
+    LayersRecord1003 {
+        key: c"name".as_ptr().cast_mut(),
+        label: wide_ptr!("Name"),
+        width: 170,
+    },
+    LayersRecord1003 {
+        key: c"used".as_ptr().cast_mut(),
+        label: wide_ptr!("Used"),
+        width: 52,
+    },
+    LayersRecord1003 {
+        key: c"plan".as_ptr().cast_mut(),
+        label: wide_ptr!("Plan"),
+        width: 49,
+    },
+    LayersRecord1003 {
+        key: c"locked".as_ptr().cast_mut(),
+        label: wide_ptr!("Lock"),
+        width: 49,
+    },
+    LayersRecord1003 {
+        key: c"color".as_ptr().cast_mut(),
+        label: wide_ptr!("Color"),
+        width: 112,
+    },
+    LayersRecord1003 {
+        key: c"fill".as_ptr().cast_mut(),
+        label: wide_ptr!("Fill"),
+        width: 138,
+    },
+    LayersRecord1003 {
+        key: c"lineStyle".as_ptr().cast_mut(),
+        label: wide_ptr!("Line Style"),
+        width: 82,
+    },
+    LayersRecord1003 {
+        key: c"weight".as_ptr().cast_mut(),
+        label: wide_ptr!("Line Wt"),
+        width: 72,
+    },
+    LayersRecord1003 {
+        key: c"textSize".as_ptr().cast_mut(),
+        label: wide_ptr!("Text Style"),
+        width: 91,
+    },
+    LayersRecord1003 {
+        key: c"d3".as_ptr().cast_mut(),
+        label: wide_ptr!("3D"),
+        width: 48,
+    },
+    LayersRecord1003 {
+        key: c"type".as_ptr().cast_mut(),
+        label: wide_ptr!("Type"),
+        width: 100,
+    },
+    LayersRecord1003 {
+        key: c"set".as_ptr().cast_mut(),
+        label: wide_ptr!("Layer Set"),
+        width: 156,
+    },
+];
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct LayerPanel {
@@ -2605,7 +2575,7 @@ unsafe fn layer_column(k: i32) -> bool {
                 if k == LC_TEXT {
                     c"textStyle".as_ptr().cast_mut()
                 } else {
-                    (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize)).key
+                    LAYER_FIELDS[k as usize].key
                 },
             ) == 0
             {
@@ -2622,7 +2592,7 @@ unsafe fn toggle_column(k: i32) {
     let key: *mut i8 = if k == LC_TEXT {
         c"textStyle".as_ptr().cast_mut()
     } else {
-        (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize)).key
+        LAYER_FIELDS[k as usize].key
     };
     {
         let mut i: i32 = 0;
@@ -2641,35 +2611,31 @@ unsafe fn layer_columns(list: *mut c_void, p: *mut LayerPanel) {
     let mut cols: [i32; 12] = [0; 12];
     let mut n: i32 = 0;
     if (*p).layout {
-        (*(&raw mut cols as *mut i32).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        cols[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = LC_NAME;
-        (*(&raw mut cols as *mut i32).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        } as usize] = LC_NAME;
+        cols[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = LC_TYPE;
-        (*(&raw mut cols as *mut i32).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        } as usize] = LC_TYPE;
+        cols[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = LC_SET;
+        } as usize] = LC_SET;
     } else {
         {
             let mut i: i32 = 0;
             while i <= LC_3D {
                 if layer_column(i) {
-                    (*(&raw mut cols as *mut i32).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                    cols[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize)) = i;
+                    } as usize] = i;
                 }
                 i += 1;
             }
@@ -2699,30 +2665,28 @@ unsafe fn layer_columns(list: *mut c_void, p: *mut LayerPanel) {
         let mut i: i32 = 0;
         while i < n {
             {
-                let k: i32 = *(&raw mut cols as *mut i32).offset(i as isize);
+                let k: i32 = cols[i as usize];
                 if rebuild {
                     let mut c: tagLVCOLUMNW = tagLVCOLUMNW {
                         mask: ((2 | 4) | 1) as u32,
                         fmt: if i == 0 || k >= LC_TYPE { 0 } else { 2 },
                         cx: MulDiv(
-                            (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize))
-                                .width,
+                            LAYER_FIELDS[k as usize].width,
                             GetDpiForWindow(list) as i32,
                             96,
                         ),
                         pszText: if ((*p).layout as i32) != 0 && i == 0 {
                             wide_ptr!("Layout View")
                         } else {
-                            (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize))
-                                .label
+                            LAYER_FIELDS[k as usize].label
                         },
-                        ..zeroed()
+                        ..Default::default()
                     };
                     (SendMessageW(list, (4096 + 97) as u32, i as u64, &raw mut c as i64) as i32);
                 }
                 let mut f: _HD_ITEMW = _HD_ITEMW {
                     mask: 4u32,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if (SendMessageW(header, (4608 + 11) as u32, i as u64, &raw mut f as i64) as i32)
                     != 0
@@ -2748,7 +2712,7 @@ unsafe extern "C" fn layer_compare(ctx: *mut c_void, a: *mut c_void, b: *mut c_v
     let x: *mut Json = *(a as *mut *mut Json);
     let y: *mut Json = *(b as *mut *mut Json);
     let k: i32 = (*p).key;
-    let key: *mut i8 = (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize)).key;
+    let key: *mut i8 = LAYER_FIELDS[k as usize].key;
     let mut delta: f64 = 0.0;
     if k == LC_USED || k == LC_PLAN || k == LC_LOCK || k == LC_3D {
         delta = number(y, key, -1i32 as f64) - number(x, key, -1i32 as f64);
@@ -2806,7 +2770,7 @@ unsafe fn layer_selection(h: *mut c_void, p: *mut LayerPanel) -> *mut Json {
 }
 
 unsafe fn layer_value(row: *mut Json, k: i32, buf: *mut i8) -> *mut i8 {
-    let key: *mut i8 = (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize)).key;
+    let key: *mut i8 = LAYER_FIELDS[k as usize].key;
     if get(row, key).is_null() {
         return c"".as_ptr().cast_mut();
     }
@@ -3201,7 +3165,7 @@ unsafe fn layer_grid_status(h: *mut c_void, p: *mut LayerPanel) {
 }
 
 unsafe fn grid_size(h: *mut c_void, p: *mut LayerPanel) {
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetClientRect(h, &raw mut r);
     let w: i32 = fmax(40.0f64, (r.right - 8) as f64) as i32;
     let mut bottom: i32 = r.bottom - 4;
@@ -3380,8 +3344,7 @@ pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
                         {
                             let mut value: [u16; 1024] = [0; 1024];
                             let mut buf: [i8; 128] = [0; 128];
-                            let field: i32 =
-                                *(&raw mut (*p).columns as *mut i32).offset(j as isize);
+                            let field: i32 = (*p).columns[j as usize];
                             let check: bool =
                                 field == LC_PLAN || field == LC_3D || field == LC_LOCK;
                             wide(
@@ -3398,12 +3361,12 @@ pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
                                     mask: 1u32,
                                     iItem: i,
                                     pszText: &raw mut value as *mut u16,
-                                    ..zeroed()
+                                    ..Default::default()
                                 };
                                 (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut entry as i64)
                                     as i32);
                             } else {
-                                let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                                 _macro_lvi.iSubItem = j;
                                 _macro_lvi.pszText = &raw mut value as *mut u16;
                                 SendMessageW(
@@ -3419,7 +3382,7 @@ pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
                 }
                 if !get(keep, id(row)).is_null() {
                     {
-                        let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                        let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.stateMask = (2 | 1) as u32;
                         _macro_lvi.state = ((2 | (if selected0 < 0 { 1 } else { 0 })) as u32);
                         SendMessageW(
@@ -3441,7 +3404,7 @@ pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
     layer_grid_status(h, p);
     grid_size(h, p);
     if top > 0 && top < count((*p).rows) {
-        let mut row: tagRECT = zeroed::<tagRECT>();
+        let mut row: tagRECT = tagRECT::default();
         if ((SendMessageW(
             list,
             (4096 + 14) as u32,
@@ -3547,7 +3510,7 @@ unsafe fn grid_popup(h: *mut c_void, p: *mut LayerPanel, mut at0: tagPOINT) {
             (((((((2u64 & 65535u64) as u16) as u32) | ((((0u64 & 65535u64) as u16) as u32) << 16))
                 as i32) as u32) as i64),
         ) as i32);
-        let mut cell: tagRECT = zeroed::<tagRECT>();
+        let mut cell: tagRECT = tagRECT::default();
         if (row >= 0
             && (SendMessageW(
                 list,
@@ -3628,7 +3591,7 @@ unsafe fn grid_popup(h: *mut c_void, p: *mut LayerPanel, mut at0: tagPOINT) {
                     cols,
                     (0 | (if (layer_column(i) as i32) != 0 { 8 } else { 0 })) as u32,
                     (100 + i) as u64,
-                    (*(&raw mut layer_fields as *mut LayersRecord1003).offset(i as isize)).label,
+                    LAYER_FIELDS[i as usize].label,
                 );
                 i += 1;
             }
@@ -3738,10 +3701,9 @@ unsafe fn draw_layer_cells(
             let mut j: i32 = 1;
             'cycle1: while j < (*p).n {
                 {
-                    let k: i32 = *(&raw mut (*p).columns as *mut i32).offset(j as isize);
-                    let field: *mut i8 =
-                        (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize)).key;
-                    let mut rect: tagRECT = zeroed::<tagRECT>();
+                    let k: i32 = (*p).columns[j as usize];
+                    let field: *mut i8 = LAYER_FIELDS[k as usize].key;
+                    let mut rect: tagRECT = tagRECT::default();
                     if (get(r, field).is_null()
                         || (SendMessageW(
                             list,
@@ -3863,7 +3825,7 @@ unsafe fn layer_cell(h: *mut c_void, p: *mut LayerPanel, e: *mut tagNMITEMACTIVA
     if r.is_null() || (*e).iSubItem < 0 || (*e).iSubItem >= (*p).n {
         return;
     }
-    let k: i32 = *(&raw mut (*p).columns as *mut i32).offset((*e).iSubItem as isize);
+    let k: i32 = (*p).columns[(*e).iSubItem as usize];
     let twice: bool = (*e).hdr.code == (-3i32 as u32);
     if (*p).layout {
         let index: i32 = num(r, c"index".as_ptr().cast_mut()) as i32;
@@ -3874,23 +3836,10 @@ unsafe fn layer_cell(h: *mut c_void, p: *mut LayerPanel, e: *mut tagNMITEMACTIVA
             SetFocus(GetDlgItem(h, 11));
         }
     } else if k == LC_PLAN || k == LC_LOCK || k == LC_3D {
-        if !twice
-            && !get(
-                r,
-                (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize)).key,
-            )
-            .is_null()
-        {
+        if !twice && !get(r, LAYER_FIELDS[k as usize].key).is_null() {
             let keys: *mut Json = node(OBJECT);
             setbool(keys, id(r), true);
-            grid_toggle(
-                keys,
-                k,
-                num(
-                    r,
-                    (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize)).key,
-                ) == 0.0,
-            );
+            grid_toggle(keys, k, num(r, LAYER_FIELDS[k as usize].key) == 0.0);
             drop(keys);
         }
     } else if (twice as i32) != 0 && (k == LC_NAME || k == LC_USED) {
@@ -3988,10 +3937,8 @@ unsafe extern "C" fn layer_grid_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64)
         } else if (*n).code == (-108i32 as u32) && !(*p).layout {
             let col: i32 = (*(lp as *mut tagNMLISTVIEW)).iSubItem;
             if col >= 0 && col < (*p).n {
-                (*p).reverse = (*p).key
-                    == (*(&raw mut (*p).columns as *mut i32).offset(col as isize))
-                    && !(*p).reverse;
-                (*p).key = *(&raw mut (*p).columns as *mut i32).offset(col as isize);
+                (*p).reverse = (*p).key == (*p).columns[col as usize] && !(*p).reverse;
+                (*p).key = (*p).columns[col as usize];
                 refresh_layer_panel(h);
             }
         } else if (*n).code == (-2i32 as u32) || (*n).code == (-3i32 as u32) {
@@ -4031,7 +3978,7 @@ unsafe extern "C" fn layer_grid_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64)
             layer_set_action(i + 4, false);
         }
     } else if cmd == 12 && event == 0 {
-        let mut button: tagRECT = zeroed::<tagRECT>();
+        let mut button: tagRECT = tagRECT::default();
         GetWindowRect(GetDlgItem(h, 12), &raw mut button);
         grid_popup(
             h,
@@ -4053,7 +4000,7 @@ unsafe extern "C" fn layer_grid_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64)
         if cmd == 15 {
             (*p).updating = true;
             {
-                let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                 _macro_lvi.stateMask = 2u32;
                 _macro_lvi.state = 2u32;
                 SendMessageW(
@@ -4177,14 +4124,7 @@ pub unsafe extern "C" fn layer_panel_key(h: *mut c_void, m: *mut tagMSG) -> bool
         );
         let keys: *mut Json = layer_selection(h, p);
         if (!r.is_null() && ((*m).lParam & ((1 << 30) as i64)) == 0) {
-            grid_toggle(
-                keys,
-                k,
-                num(
-                    r,
-                    (*(&raw mut layer_fields as *mut LayersRecord1003).offset(k as isize)).key,
-                ) == 0.0,
-            );
+            grid_toggle(keys, k, num(r, LAYER_FIELDS[k as usize].key) == 0.0);
         }
         drop(keys);
     } else if (ctrl as i32) != 0 && key == 83 {

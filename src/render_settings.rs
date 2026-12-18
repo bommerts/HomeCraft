@@ -1,58 +1,33 @@
 use crate::*;
-static mut commands: [i32; 9] = unsafe {
-    [
-        SHADED, LINE_MODE, R_PBR, CLAY, R_GLASS, R_TECH, R_WATER, R_HAND, R_DUO,
-    ]
-};
-static mut modes: [*mut i8; 9] = unsafe {
-    [
-        c"standard".as_ptr().cast_mut(),
-        c"lines".as_ptr().cast_mut(),
-        c"pbr".as_ptr().cast_mut(),
-        c"clay".as_ptr().cast_mut(),
-        c"glass".as_ptr().cast_mut(),
-        c"technical".as_ptr().cast_mut(),
-        c"watercolor".as_ptr().cast_mut(),
-        c"handdrawn".as_ptr().cast_mut(),
-        c"duotone".as_ptr().cast_mut(),
-    ]
-};
-static mut tab_names: [*mut i8; 8] = unsafe {
-    [
-        c"plan".as_ptr().cast_mut(),
-        c"overview".as_ptr().cast_mut(),
-        c"camera".as_ptr().cast_mut(),
-        c"framing".as_ptr().cast_mut(),
-        c"front".as_ptr().cast_mut(),
-        c"side".as_ptr().cast_mut(),
-        c"isometric".as_ptr().cast_mut(),
-        c"floor".as_ptr().cast_mut(),
-    ]
-};
-unsafe fn render_class(cam: *mut Json) -> *mut i8 {
-    return if !get(cam, c"section".as_ptr().cast_mut()).is_null()
-        || (is(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
+static COMMANDS: [i32; 9] = [
+    SHADED, LINE_MODE, R_PBR, CLAY, R_GLASS, R_TECH, R_WATER, R_HAND, R_DUO,
+];
+const MODES: [*mut i8; 9] = [
+    c"standard".as_ptr().cast_mut(),
+    c"lines".as_ptr().cast_mut(),
+    c"pbr".as_ptr().cast_mut(),
+    c"clay".as_ptr().cast_mut(),
+    c"glass".as_ptr().cast_mut(),
+    c"technical".as_ptr().cast_mut(),
+    c"watercolor".as_ptr().cast_mut(),
+    c"handdrawn".as_ptr().cast_mut(),
+    c"duotone".as_ptr().cast_mut(),
+];
+const TAB_NAMES: [*mut i8; 8] = [
+    c"plan".as_ptr().cast_mut(),
+    c"overview".as_ptr().cast_mut(),
+    c"camera".as_ptr().cast_mut(),
+    c"framing".as_ptr().cast_mut(),
+    c"front".as_ptr().cast_mut(),
+    c"side".as_ptr().cast_mut(),
+    c"isometric".as_ptr().cast_mut(),
+    c"floor".as_ptr().cast_mut(),
+];
+fn render_class(cam: PlanRef<'_>) -> *mut i8 {
+    return if !cam.field(c"section").is_null() || (cam.is(c"view", c"elevation") as i32) != 0 {
         c"elevation".as_ptr().cast_mut()
     } else {
-        (if (is(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"camera".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                cam,
-                c"view".as_ptr().cast_mut(),
-                c"walk".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
+        (if (cam.is(c"view", c"camera") as i32) != 0 || (cam.is(c"view", c"walk") as i32) != 0 {
             c"camera".as_ptr().cast_mut()
         } else {
             c"overview".as_ptr().cast_mut()
@@ -63,7 +38,7 @@ unsafe fn render_class(cam: *mut Json) -> *mut i8 {
 unsafe fn slot_name() -> *mut i8 {
     let slot: i32 = view_live();
     if slot > 0 {
-        static mut key: [i8; 20] = unsafe { [0; 20] };
+        static mut key: [i8; 20] = [0; 20];
         snprintf(
             &raw mut key as *mut i8,
             size_of::<[i8; 20]>(),
@@ -74,7 +49,7 @@ unsafe fn slot_name() -> *mut i8 {
     }
     let n: i32 = app.view - PLAN_VIEW;
     return (if (n > 0 && n < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-        (*(&raw mut tab_names as *mut *mut i8).offset(n as isize))
+        TAB_NAMES[n as usize]
     } else {
         c"overview".as_ptr().cast_mut()
     });
@@ -84,7 +59,7 @@ unsafe fn mode_index(key: *mut i8) -> i32 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(key, *(&raw mut modes as *mut *mut i8).offset(i as isize)) == 0 {
+            if strcmp(key, MODES[i as usize]) == 0 {
                 return i;
             }
             i += 1;
@@ -96,11 +71,7 @@ unsafe fn mode_index(key: *mut i8) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn render_mode(o: *mut Json) -> i32 {
     let i: i32 = mode_index(text(o, c"technique".as_ptr().cast_mut()));
-    return (if i < 0 {
-        SHADED
-    } else {
-        (*(&raw mut commands as *mut i32).offset(i as isize))
-    });
+    return (if i < 0 { SHADED } else { COMMANDS[i as usize] });
 }
 
 #[repr(C)]
@@ -110,212 +81,210 @@ struct RenderSettingsRecord33 {
     pub lo: f64,
     pub hi: f64,
 }
-static mut ranges: [RenderSettingsRecord33; 40] = unsafe {
-    [
-        RenderSettingsRecord33 {
-            key: c"clouds".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"exposure".as_ptr().cast_mut(),
-            lo: 0.05f64,
-            hi: 8.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"aoIntensity".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 2.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"bloomStrength".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 3.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"fStop".as_ptr().cast_mut(),
-            lo: 0.5f64,
-            hi: 64.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"focusDistance".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 100000.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"interiorAmbient".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 3.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"daytimeAmbient".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 3.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"nighttimeAmbient".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 3.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"shadowIntensity".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"lineWidth".as_ptr().cast_mut(),
-            lo: 0.5f64,
-            hi: 6.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"glassOpacity".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"warmBlend".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"coolBlend".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"watercolorEdges".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 3.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"watercolorGrain".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 3.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"watercolorBleed".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 3.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"hdThickness".as_ptr().cast_mut(),
-            lo: 0.5f64,
-            hi: 6.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"hdExtend".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 48.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"hdAmplitude".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 6.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"hdFrequency".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 6.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"duoDesaturation".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"duoTone".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"ptBounces".as_ptr().cast_mut(),
-            lo: 1.0f64,
-            hi: 20.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"ptTransBounces".as_ptr().cast_mut(),
-            lo: 1.0f64,
-            hi: 30.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"ptMaxSamples".as_ptr().cast_mut(),
-            lo: 1.0f64,
-            hi: 100000.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"ptEnvironment".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 10.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"ptNightEnvironment".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 10.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"hue".as_ptr().cast_mut(),
-            lo: -180i32 as f64,
-            hi: 180.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"saturation".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 2.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"brightness".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 2.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"depthStart".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 100000.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"depthEnd".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 100000.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"depthOpacity".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"sliceXPos".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1000000.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"sliceYPos".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1000000.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"sliceZPos".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 1000000.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"sunIntensity".as_ptr().cast_mut(),
-            lo: 0.0f64,
-            hi: 4.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"sunTilt".as_ptr().cast_mut(),
-            lo: -90i32 as f64,
-            hi: 90.0f64,
-        },
-        RenderSettingsRecord33 {
-            key: c"moonElevation".as_ptr().cast_mut(),
-            lo: 1.0f64,
-            hi: 90.0f64,
-        },
-    ]
-};
+const RANGES: [RenderSettingsRecord33; 40] = [
+    RenderSettingsRecord33 {
+        key: c"clouds".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"exposure".as_ptr().cast_mut(),
+        lo: 0.05f64,
+        hi: 8.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"aoIntensity".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 2.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"bloomStrength".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 3.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"fStop".as_ptr().cast_mut(),
+        lo: 0.5f64,
+        hi: 64.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"focusDistance".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 100000.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"interiorAmbient".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 3.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"daytimeAmbient".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 3.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"nighttimeAmbient".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 3.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"shadowIntensity".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"lineWidth".as_ptr().cast_mut(),
+        lo: 0.5f64,
+        hi: 6.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"glassOpacity".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"warmBlend".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"coolBlend".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"watercolorEdges".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 3.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"watercolorGrain".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 3.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"watercolorBleed".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 3.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"hdThickness".as_ptr().cast_mut(),
+        lo: 0.5f64,
+        hi: 6.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"hdExtend".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 48.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"hdAmplitude".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 6.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"hdFrequency".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 6.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"duoDesaturation".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"duoTone".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"ptBounces".as_ptr().cast_mut(),
+        lo: 1.0f64,
+        hi: 20.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"ptTransBounces".as_ptr().cast_mut(),
+        lo: 1.0f64,
+        hi: 30.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"ptMaxSamples".as_ptr().cast_mut(),
+        lo: 1.0f64,
+        hi: 100000.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"ptEnvironment".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 10.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"ptNightEnvironment".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 10.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"hue".as_ptr().cast_mut(),
+        lo: -180i32 as f64,
+        hi: 180.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"saturation".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 2.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"brightness".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 2.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"depthStart".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 100000.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"depthEnd".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 100000.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"depthOpacity".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"sliceXPos".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1000000.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"sliceYPos".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1000000.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"sliceZPos".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 1000000.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"sunIntensity".as_ptr().cast_mut(),
+        lo: 0.0f64,
+        hi: 4.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"sunTilt".as_ptr().cast_mut(),
+        lo: -90i32 as f64,
+        hi: 90.0f64,
+    },
+    RenderSettingsRecord33 {
+        key: c"moonElevation".as_ptr().cast_mut(),
+        lo: 1.0f64,
+        hi: 90.0f64,
+    },
+];
 #[no_mangle]
-pub unsafe extern "C" fn degrees360(value: f64) -> f64 {
+pub extern "C" fn degrees360(value: f64) -> f64 {
     return fmod(360.0f64 + fmod(value, 360.0f64), 360.0f64);
 }
 
@@ -446,21 +415,14 @@ pub unsafe extern "C" fn render_sanitize(o: *mut Json) {
                 as i32))
         {
             {
-                let q: *mut Json = get(
-                    o,
-                    (*(&raw mut ranges as *mut RenderSettingsRecord33).offset(i as isize)).key,
-                );
+                let q: *mut Json = get(o, RANGES[i as usize].key);
                 if q.is_null() || (*q).kind != NUMBER {
                     {
                         i += 1;
                         continue 'cycle2;
                     }
                 }
-                let mut x: f64 = clamp(
-                    (*q).number,
-                    (*(&raw mut ranges as *mut RenderSettingsRecord33).offset(i as isize)).lo,
-                    (*(&raw mut ranges as *mut RenderSettingsRecord33).offset(i as isize)).hi,
-                );
+                let mut x: f64 = clamp((*q).number, RANGES[i as usize].lo, RANGES[i as usize].hi);
                 if strcmp((*q).key, c"ptBounces".as_ptr().cast_mut()) == 0
                     || strcmp((*q).key, c"ptTransBounces".as_ptr().cast_mut()) == 0
                     || strcmp((*q).key, c"ptMaxSamples".as_ptr().cast_mut()) == 0
@@ -724,7 +686,7 @@ pub unsafe extern "C" fn render_specification(
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let field0: *mut i8 = *(&raw mut keys as *mut *mut i8).offset(i as isize);
+                let field0: *mut i8 = keys[i as usize];
                 let key: *mut i8 = if i == 2 {
                     c"hideFacingWalls".as_ptr().cast_mut()
                 } else {
@@ -766,7 +728,7 @@ pub unsafe extern "C" fn render_options(p: *mut Json, camera: *mut Json) -> *mut
     merge_fields(o, r);
     let t: *mut i8 = text(
         get(r, c"techniques".as_ptr().cast_mut()),
-        render_class(camera),
+        render_class(PlanRef::from_raw(camera)),
     );
     if mode_index(t) >= 0 {
         setstr(o, c"technique".as_ptr().cast_mut(), t);
@@ -1034,7 +996,7 @@ pub unsafe extern "C" fn save_picture(
     {
         return false;
     }
-    let mut out: FileOutput = zeroed::<FileOutput>();
+    let mut out: FileOutput = FileOutput::default();
     let f: *mut c_void = begin_output(&raw mut out, path);
     return !f.is_null()
         && (end_output(&raw mut out, encode_pixels(f, pixels, w, h, options)) as i32) != 0;
@@ -1286,118 +1248,116 @@ unsafe fn prepare_render_edit(patch: *mut Json, defaults: *mut Json) {
     render_sanitize(patch);
 }
 
-static mut panel_fields: [[*mut i8; 15]; 10] = unsafe {
-    [
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"opaqueGlass".as_ptr().cast_mut();
-            values[1] = c"interiorAmbient".as_ptr().cast_mut();
-            values[2] = c"daytimeAmbient".as_ptr().cast_mut();
-            values[3] = c"nighttimeAmbient".as_ptr().cast_mut();
-            values[4] = c"handDrawnOnTop".as_ptr().cast_mut();
-            values[5] = c"exposure".as_ptr().cast_mut();
-            values[6] = c"toneMapping".as_ptr().cast_mut();
-            values[7] = c"ao".as_ptr().cast_mut();
-            values[8] = c"aoIntensity".as_ptr().cast_mut();
-            values[9] = c"bloom".as_ptr().cast_mut();
-            values[10] = c"bloomStrength".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"opaqueGlass".as_ptr().cast_mut();
-            values[1] = c"shadowIntensity".as_ptr().cast_mut();
-            values[2] = c"shadingContrast".as_ptr().cast_mut();
-            values[3] = c"lineWidth".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"autoExposure".as_ptr().cast_mut();
-            values[1] = c"exposure".as_ptr().cast_mut();
-            values[2] = c"toneMapping".as_ptr().cast_mut();
-            values[3] = c"ptBounces".as_ptr().cast_mut();
-            values[4] = c"ptTransBounces".as_ptr().cast_mut();
-            values[5] = c"ptMaxSamples".as_ptr().cast_mut();
-            values[6] = c"ptDenoise".as_ptr().cast_mut();
-            values[7] = c"ptEnvironment".as_ptr().cast_mut();
-            values[8] = c"ptNightEnvironment".as_ptr().cast_mut();
-            values[9] = c"ptOnlyBackdrop".as_ptr().cast_mut();
-            values[10] = c"hue".as_ptr().cast_mut();
-            values[11] = c"saturation".as_ptr().cast_mut();
-            values[12] = c"brightness".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"clayColor".as_ptr().cast_mut();
-            values[1] = c"clayUseMaterial".as_ptr().cast_mut();
-            values[2] = c"opaqueGlass".as_ptr().cast_mut();
-            values[3] = c"aoIntensity".as_ptr().cast_mut();
-            values[4] = c"exposure".as_ptr().cast_mut();
-            values[5] = c"toneMapping".as_ptr().cast_mut();
-            values[6] = c"handDrawnOnTop".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"glassColor".as_ptr().cast_mut();
-            values[1] = c"glassOpacity".as_ptr().cast_mut();
-            values[2] = c"lineWidth".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"opaqueGlass".as_ptr().cast_mut();
-            values[1] = c"warmColor".as_ptr().cast_mut();
-            values[2] = c"coolColor".as_ptr().cast_mut();
-            values[3] = c"warmBlend".as_ptr().cast_mut();
-            values[4] = c"coolBlend".as_ptr().cast_mut();
-            values[5] = c"shadowIntensity".as_ptr().cast_mut();
-            values[6] = c"lineWidth".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"opaqueGlass".as_ptr().cast_mut();
-            values[1] = c"watercolorBleed".as_ptr().cast_mut();
-            values[2] = c"watercolorGrain".as_ptr().cast_mut();
-            values[3] = c"watercolorEdges".as_ptr().cast_mut();
-            values[4] = c"handDrawnOnTop".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"opaqueGlass".as_ptr().cast_mut();
-            values[1] = c"hdColor".as_ptr().cast_mut();
-            values[2] = c"hdThickness".as_ptr().cast_mut();
-            values[3] = c"hdExtend".as_ptr().cast_mut();
-            values[4] = c"hdAmplitude".as_ptr().cast_mut();
-            values[5] = c"hdFrequency".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"opaqueGlass".as_ptr().cast_mut();
-            values[1] = c"duoLight".as_ptr().cast_mut();
-            values[2] = c"duoDark".as_ptr().cast_mut();
-            values[3] = c"duoDesaturation".as_ptr().cast_mut();
-            values[4] = c"duoTone".as_ptr().cast_mut();
-            values[5] = c"handDrawnOnTop".as_ptr().cast_mut();
-            values
-        },
-        {
-            let mut values = [null_mut::<i8>(); 15];
-            values[0] = c"sunIntensity".as_ptr().cast_mut();
-            values[1] = c"sunColor".as_ptr().cast_mut();
-            values[2] = c"sunFollowsCamera".as_ptr().cast_mut();
-            values[3] = c"sunMode".as_ptr().cast_mut();
-            values[4] = c"sunTilt".as_ptr().cast_mut();
-            values[5] = c"sunDirection".as_ptr().cast_mut();
-            values
-        },
-    ]
-};
+static mut panel_fields: [[*mut i8; 15]; 10] = [
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"opaqueGlass".as_ptr().cast_mut();
+        values[1] = c"interiorAmbient".as_ptr().cast_mut();
+        values[2] = c"daytimeAmbient".as_ptr().cast_mut();
+        values[3] = c"nighttimeAmbient".as_ptr().cast_mut();
+        values[4] = c"handDrawnOnTop".as_ptr().cast_mut();
+        values[5] = c"exposure".as_ptr().cast_mut();
+        values[6] = c"toneMapping".as_ptr().cast_mut();
+        values[7] = c"ao".as_ptr().cast_mut();
+        values[8] = c"aoIntensity".as_ptr().cast_mut();
+        values[9] = c"bloom".as_ptr().cast_mut();
+        values[10] = c"bloomStrength".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"opaqueGlass".as_ptr().cast_mut();
+        values[1] = c"shadowIntensity".as_ptr().cast_mut();
+        values[2] = c"shadingContrast".as_ptr().cast_mut();
+        values[3] = c"lineWidth".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"autoExposure".as_ptr().cast_mut();
+        values[1] = c"exposure".as_ptr().cast_mut();
+        values[2] = c"toneMapping".as_ptr().cast_mut();
+        values[3] = c"ptBounces".as_ptr().cast_mut();
+        values[4] = c"ptTransBounces".as_ptr().cast_mut();
+        values[5] = c"ptMaxSamples".as_ptr().cast_mut();
+        values[6] = c"ptDenoise".as_ptr().cast_mut();
+        values[7] = c"ptEnvironment".as_ptr().cast_mut();
+        values[8] = c"ptNightEnvironment".as_ptr().cast_mut();
+        values[9] = c"ptOnlyBackdrop".as_ptr().cast_mut();
+        values[10] = c"hue".as_ptr().cast_mut();
+        values[11] = c"saturation".as_ptr().cast_mut();
+        values[12] = c"brightness".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"clayColor".as_ptr().cast_mut();
+        values[1] = c"clayUseMaterial".as_ptr().cast_mut();
+        values[2] = c"opaqueGlass".as_ptr().cast_mut();
+        values[3] = c"aoIntensity".as_ptr().cast_mut();
+        values[4] = c"exposure".as_ptr().cast_mut();
+        values[5] = c"toneMapping".as_ptr().cast_mut();
+        values[6] = c"handDrawnOnTop".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"glassColor".as_ptr().cast_mut();
+        values[1] = c"glassOpacity".as_ptr().cast_mut();
+        values[2] = c"lineWidth".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"opaqueGlass".as_ptr().cast_mut();
+        values[1] = c"warmColor".as_ptr().cast_mut();
+        values[2] = c"coolColor".as_ptr().cast_mut();
+        values[3] = c"warmBlend".as_ptr().cast_mut();
+        values[4] = c"coolBlend".as_ptr().cast_mut();
+        values[5] = c"shadowIntensity".as_ptr().cast_mut();
+        values[6] = c"lineWidth".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"opaqueGlass".as_ptr().cast_mut();
+        values[1] = c"watercolorBleed".as_ptr().cast_mut();
+        values[2] = c"watercolorGrain".as_ptr().cast_mut();
+        values[3] = c"watercolorEdges".as_ptr().cast_mut();
+        values[4] = c"handDrawnOnTop".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"opaqueGlass".as_ptr().cast_mut();
+        values[1] = c"hdColor".as_ptr().cast_mut();
+        values[2] = c"hdThickness".as_ptr().cast_mut();
+        values[3] = c"hdExtend".as_ptr().cast_mut();
+        values[4] = c"hdAmplitude".as_ptr().cast_mut();
+        values[5] = c"hdFrequency".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"opaqueGlass".as_ptr().cast_mut();
+        values[1] = c"duoLight".as_ptr().cast_mut();
+        values[2] = c"duoDark".as_ptr().cast_mut();
+        values[3] = c"duoDesaturation".as_ptr().cast_mut();
+        values[4] = c"duoTone".as_ptr().cast_mut();
+        values[5] = c"handDrawnOnTop".as_ptr().cast_mut();
+        values
+    },
+    {
+        let mut values = [null_mut::<i8>(); 15];
+        values[0] = c"sunIntensity".as_ptr().cast_mut();
+        values[1] = c"sunColor".as_ptr().cast_mut();
+        values[2] = c"sunFollowsCamera".as_ptr().cast_mut();
+        values[3] = c"sunMode".as_ptr().cast_mut();
+        values[4] = c"sunTilt".as_ptr().cast_mut();
+        values[5] = c"sunDirection".as_ptr().cast_mut();
+        values
+    },
+];
 unsafe fn copy_panel(h: *mut c_void, dest: *mut Json, source: *mut Json, panel: i32) {
     if (panel < 0
         || panel >= ((size_of::<[[*mut i8; 15]; 10]>() / size_of::<[*mut i8; 15]>()) as i32))
@@ -1622,35 +1582,35 @@ unsafe fn render_dialog(cmd: i32) {
             path: c"shadows".as_ptr().cast_mut(),
             label: wide_ptr!("Cast shadows"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Technique"),
             path: c"reflections".as_ptr().cast_mut(),
             label: wide_ptr!("Reflections"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Technique"),
             path: c"opaqueGlass".as_ptr().cast_mut(),
             label: wide_ptr!("Opaque glass"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Technique"),
             path: c"hideFacingWalls".as_ptr().cast_mut(),
             label: wide_ptr!("Hide facing walls"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Technique"),
             path: c"shadingContrast".as_ptr().cast_mut(),
             label: wide_ptr!("Shading contrast"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Technique"),
@@ -1660,14 +1620,14 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.25f64,
             min: 0.5f64,
             max: 6.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Technique"),
             path: c"handDrawnOnTop".as_ptr().cast_mut(),
             label: wide_ptr!("Overlay hand drawn edges"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Technique"),
@@ -1678,7 +1638,7 @@ unsafe fn render_dialog(cmd: i32) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Reset to Defaults".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1688,14 +1648,14 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.05f64,
             min: 0.05f64,
             max: 8.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
             path: c"autoExposure".as_ptr().cast_mut(),
             label: wide_ptr!("Automatic exposure"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1708,7 +1668,7 @@ unsafe fn render_dialog(cmd: i32) {
             options: c"aces=ACES|agx=AgX|hable=Hable|neutral=Neutral"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1718,7 +1678,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1728,7 +1688,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1738,7 +1698,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Lighting"),
@@ -1748,14 +1708,14 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.55f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Effects"),
             path: c"ao".as_ptr().cast_mut(),
             label: wide_ptr!("Ambient occlusion"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Effects"),
@@ -1765,14 +1725,14 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 2.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Effects"),
             path: c"bloom".as_ptr().cast_mut(),
             label: wide_ptr!("Bloom"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Effects"),
@@ -1782,7 +1742,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.35f64,
             min: 0.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Effects"),
@@ -1792,7 +1752,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.0f64,
             min: -180i32 as f64,
             max: 180.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Effects"),
@@ -1802,7 +1762,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 2.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Effects"),
@@ -1812,7 +1772,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 2.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Backdrop"),
@@ -1825,14 +1785,14 @@ unsafe fn render_dialog(cmd: i32) {
             options: c"sky=Generated sky|color=Solid color|image=Imported picture"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Backdrop"),
             path: c"backgroundColor".as_ptr().cast_mut(),
             label: wide_ptr!("Solid color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Backdrop"),
@@ -1850,7 +1810,7 @@ unsafe fn render_dialog(cmd: i32) {
             path: c"backdropSpherical".as_ptr().cast_mut(),
             label: wide_ptr!("Wrap around the camera"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Backdrop"),
@@ -1860,7 +1820,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Backdrop"),
@@ -1870,28 +1830,28 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.25f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Backdrop"),
             path: c"_timeColor".as_ptr().cast_mut(),
             label: wide_ptr!("Match solid color to time of day"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Backdrop"),
             path: c"_remove".as_ptr().cast_mut(),
             label: wide_ptr!("Remove chosen picture from plan"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Depth of Field"),
             path: c"dof".as_ptr().cast_mut(),
             label: wide_ptr!("Depth of field"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Depth of Field"),
@@ -1901,7 +1861,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 4.0f64,
             min: 0.5f64,
             max: 64.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Depth of Field"),
@@ -1911,14 +1871,14 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Depth Cue"),
             path: c"depthCue".as_ptr().cast_mut(),
             label: wide_ptr!("Fade distant objects"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Depth Cue"),
@@ -1928,7 +1888,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Depth Cue"),
@@ -1938,7 +1898,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 480.0f64,
             min: 0.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Depth Cue"),
@@ -1948,21 +1908,21 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.6f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Depth Cue"),
             path: c"depthColor".as_ptr().cast_mut(),
             label: wide_ptr!("Fade color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Cross Section"),
             path: c"sliceX".as_ptr().cast_mut(),
             label: wide_ptr!("Cut from the left"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Cross Section"),
@@ -1972,21 +1932,21 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Cross Section"),
             path: c"_reverseX".as_ptr().cast_mut(),
             label: wide_ptr!("Measure from right"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Cross Section"),
             path: c"sliceY".as_ptr().cast_mut(),
             label: wide_ptr!("Cut from the back"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Cross Section"),
@@ -1996,21 +1956,21 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Cross Section"),
             path: c"_reverseY".as_ptr().cast_mut(),
             label: wide_ptr!("Measure from front"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Cross Section"),
             path: c"sliceZ".as_ptr().cast_mut(),
             label: wide_ptr!("Cut down from top"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Cross Section"),
@@ -2020,14 +1980,14 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Materials"),
             path: c"glassColor".as_ptr().cast_mut(),
             label: wide_ptr!("Glass house color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Materials"),
@@ -2037,28 +1997,28 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.22f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Materials"),
             path: c"clayColor".as_ptr().cast_mut(),
             label: wide_ptr!("Clay color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Materials"),
             path: c"clayUseMaterial".as_ptr().cast_mut(),
             label: wide_ptr!("Tint clay with materials"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Illustration"),
             path: c"warmColor".as_ptr().cast_mut(),
             label: wide_ptr!("Warm color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Illustration"),
@@ -2068,14 +2028,14 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.3f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Illustration"),
             path: c"coolColor".as_ptr().cast_mut(),
             label: wide_ptr!("Cool color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Illustration"),
@@ -2085,7 +2045,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.35f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Illustration"),
@@ -2095,7 +2055,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Illustration"),
@@ -2105,7 +2065,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Illustration"),
@@ -2115,14 +2075,14 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 3.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Hand Drawn"),
             path: c"hdColor".as_ptr().cast_mut(),
             label: wide_ptr!("Ink color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Hand Drawn"),
@@ -2132,7 +2092,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.5f64,
             min: 0.5f64,
             max: 6.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Hand Drawn"),
@@ -2142,7 +2102,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 3.0f64,
             min: 0.0f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Hand Drawn"),
@@ -2152,7 +2112,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.6f64,
             min: 0.0f64,
             max: 6.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Hand Drawn"),
@@ -2162,21 +2122,21 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 6.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Duotone"),
             path: c"duoLight".as_ptr().cast_mut(),
             label: wide_ptr!("Light color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Duotone"),
             path: c"duoDark".as_ptr().cast_mut(),
             label: wide_ptr!("Dark color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Duotone"),
@@ -2186,7 +2146,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Duotone"),
@@ -2196,7 +2156,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 0.6f64,
             min: 0.0f64,
             max: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ray Tracing"),
@@ -2206,7 +2166,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 6.0f64,
             min: 1.0f64,
             max: 20.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ray Tracing"),
@@ -2216,7 +2176,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 8.0f64,
             min: 1.0f64,
             max: 30.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ray Tracing"),
@@ -2226,7 +2186,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 500.0f64,
             min: 1.0f64,
             max: 100000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ray Tracing"),
@@ -2236,7 +2196,7 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 10.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ray Tracing"),
@@ -2246,21 +2206,21 @@ unsafe fn render_dialog(cmd: i32) {
             initial: 1.0f64,
             min: 0.0f64,
             max: 10.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ray Tracing"),
             path: c"ptOnlyBackdrop".as_ptr().cast_mut(),
             label: wide_ptr!("Use backdrop for environment"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Ray Tracing"),
             path: c"ptDenoise".as_ptr().cast_mut(),
             label: wide_ptr!("Denoise ray traced images"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Default Techniques"),
@@ -2333,14 +2293,14 @@ unsafe fn render_dialog(cmd: i32) {
             path: c"_defaults".as_ptr().cast_mut(),
             label: wide_ptr!("Use all settings as plan defaults"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Default Techniques"),
             path: c"_styleDefault".as_ptr().cast_mut(),
             label: wide_ptr!("Use current style settings as defaults"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -2362,7 +2322,7 @@ unsafe fn render_dialog(cmd: i32) {
             })
         },
         defaults: r,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_render(&raw mut ui) {
         let mut edited: bool = false;
@@ -2449,44 +2409,42 @@ struct RenderSettingsRecord653 {
     pub cmd: i32,
     pub field: *mut i8,
 }
-static mut toggles: [RenderSettingsRecord653; 8] = unsafe {
-    [
-        RenderSettingsRecord653 {
-            cmd: R_REFLECT,
-            field: c"reflections".as_ptr().cast_mut(),
-        },
-        RenderSettingsRecord653 {
-            cmd: R_DENOISE,
-            field: c"ptDenoise".as_ptr().cast_mut(),
-        },
-        RenderSettingsRecord653 {
-            cmd: R_EDGES,
-            field: c"handDrawnOnTop".as_ptr().cast_mut(),
-        },
-        RenderSettingsRecord653 {
-            cmd: R_AO,
-            field: c"ao".as_ptr().cast_mut(),
-        },
-        RenderSettingsRecord653 {
-            cmd: R_BLOOM,
-            field: c"bloom".as_ptr().cast_mut(),
-        },
-        RenderSettingsRecord653 {
-            cmd: R_SKY,
-            field: c"sky".as_ptr().cast_mut(),
-        },
-        RenderSettingsRecord653 {
-            cmd: SUN_ON,
-            field: c"sunlight".as_ptr().cast_mut(),
-        },
-        RenderSettingsRecord653 {
-            cmd: SUN_NIGHT,
-            field: c"nightLights".as_ptr().cast_mut(),
-        },
-    ]
-};
+const TOGGLES: [RenderSettingsRecord653; 8] = [
+    RenderSettingsRecord653 {
+        cmd: R_REFLECT,
+        field: c"reflections".as_ptr().cast_mut(),
+    },
+    RenderSettingsRecord653 {
+        cmd: R_DENOISE,
+        field: c"ptDenoise".as_ptr().cast_mut(),
+    },
+    RenderSettingsRecord653 {
+        cmd: R_EDGES,
+        field: c"handDrawnOnTop".as_ptr().cast_mut(),
+    },
+    RenderSettingsRecord653 {
+        cmd: R_AO,
+        field: c"ao".as_ptr().cast_mut(),
+    },
+    RenderSettingsRecord653 {
+        cmd: R_BLOOM,
+        field: c"bloom".as_ptr().cast_mut(),
+    },
+    RenderSettingsRecord653 {
+        cmd: R_SKY,
+        field: c"sky".as_ptr().cast_mut(),
+    },
+    RenderSettingsRecord653 {
+        cmd: SUN_ON,
+        field: c"sunlight".as_ptr().cast_mut(),
+    },
+    RenderSettingsRecord653 {
+        cmd: SUN_NIGHT,
+        field: c"nightLights".as_ptr().cast_mut(),
+    },
+];
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Sliders {
     pub size: [f64; 3],
     pub options: *mut Json,
@@ -2494,26 +2452,20 @@ struct Sliders {
     pub manual: [bool; 2],
     pub loading: bool,
 }
-static mut planes: [*mut i8; 3] = unsafe {
-    [
-        c"sliceX".as_ptr().cast_mut(),
-        c"sliceY".as_ptr().cast_mut(),
-        c"sliceZ".as_ptr().cast_mut(),
-    ]
-};
-static mut amounts: [*mut i8; 3] = unsafe {
-    [
-        c"sliceXPos".as_ptr().cast_mut(),
-        c"sliceYPos".as_ptr().cast_mut(),
-        c"sliceZPos".as_ptr().cast_mut(),
-    ]
-};
-static mut sides: [*mut i8; 2] = unsafe {
-    [
-        c"sliceXFrom".as_ptr().cast_mut(),
-        c"sliceYFrom".as_ptr().cast_mut(),
-    ]
-};
+const PLANES: [*mut i8; 3] = [
+    c"sliceX".as_ptr().cast_mut(),
+    c"sliceY".as_ptr().cast_mut(),
+    c"sliceZ".as_ptr().cast_mut(),
+];
+const AMOUNTS: [*mut i8; 3] = [
+    c"sliceXPos".as_ptr().cast_mut(),
+    c"sliceYPos".as_ptr().cast_mut(),
+    c"sliceZPos".as_ptr().cast_mut(),
+];
+const SIDES: [*mut i8; 2] = [
+    c"sliceXFrom".as_ptr().cast_mut(),
+    c"sliceYFrom".as_ptr().cast_mut(),
+];
 unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
     if slide {
         CheckDlgButton(h, 10 + i, 1u32);
@@ -2522,16 +2474,13 @@ unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
     if (i < 2
         && (on as i32) != 0
         && !(*s).loading
-        && !flag(
-            app.render_preview,
-            *(&raw mut planes as *mut *mut i8).offset(i as isize),
-        )
-        && !(*(&raw mut (*s).manual as *mut bool).offset(i as isize)))
+        && !flag(app.render_preview, PLANES[i as usize])
+        && !(*s).manual[i as usize])
     {
         CheckDlgButton(
             h,
             40 + i,
-            (if (*(&raw mut (*s).reverse as *mut bool).offset(i as isize) as i32) != 0 {
+            (if ((*s).reverse[i as usize] as i32) != 0 {
                 1
             } else {
                 0
@@ -2540,14 +2489,10 @@ unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
     }
     let reverse: bool = i < 2 && IsDlgButtonChecked(h, 40 + i) == 1u32;
     let pos: f64 = if (slide as i32) != 0 {
-        (((SendDlgItemMessageW(h, 20 + i, 1024u32, 0u64, 0i64) as f64)
-            * (*(&raw mut (*s).size as *mut f64).offset(i as isize)))
+        (((SendDlgItemMessageW(h, 20 + i, 1024u32, 0u64, 0i64) as f64) * (*s).size[i as usize])
             / 2000.0f64)
     } else {
-        num(
-            app.render_preview,
-            *(&raw mut amounts as *mut *mut i8).offset(i as isize),
-        )
+        num(app.render_preview, AMOUNTS[i as usize])
     };
     if !slide {
         SendDlgItemMessageW(
@@ -2555,14 +2500,7 @@ unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
             20 + i,
             (1024 + 5) as u32,
             1u64,
-            round(
-                2000.0f64
-                    * clamp(
-                        pos / (*(&raw mut (*s).size as *mut f64).offset(i as isize)),
-                        0.0f64,
-                        1.0f64,
-                    ),
-            ) as i64,
+            round(2000.0f64 * clamp(pos / (*s).size[i as usize], 0.0f64, 1.0f64)) as i64,
         );
     }
     if i < 2 {
@@ -2597,20 +2535,12 @@ unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
         SendDlgItemMessageW(h, 30 + i, 185u32, 0u64, 0i64);
         SetDlgItemTextW(h, 52, wide_ptr!(""));
     }
-    setbool(
-        app.render_preview,
-        *(&raw mut planes as *mut *mut i8).offset(i as isize),
-        on,
-    );
-    setnum(
-        app.render_preview,
-        *(&raw mut amounts as *mut *mut i8).offset(i as isize),
-        pos,
-    );
+    setbool(app.render_preview, PLANES[i as usize], on);
+    setnum(app.render_preview, AMOUNTS[i as usize], pos);
     if i < 2 {
         setnum(
             app.render_preview,
-            *(&raw mut sides as *mut *mut i8).offset(i as isize),
+            SIDES[i as usize],
             (if (reverse as i32) != 0 { (-1i32) } else { 1 }) as f64,
         );
     }
@@ -2649,11 +2579,7 @@ unsafe fn slice_text(h: *mut c_void, s: *mut Sliders, slot: i32) -> bool {
         SetDlgItemTextW(h, 52, wide_ptr!("Enter a valid distance of zero or more."));
         return false;
     }
-    setnum(
-        app.render_preview,
-        *(&raw mut amounts as *mut *mut i8).offset(slot as isize),
-        pos,
-    );
+    setnum(app.render_preview, AMOUNTS[slot as usize], pos);
     SendDlgItemMessageW(h, 30 + slot, 185u32, 0u64, 0i64);
     CheckDlgButton(h, 10 + slot, 1u32);
     slice_preview(h, s, slot, false);
@@ -2690,25 +2616,16 @@ unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
                     SendDlgItemMessageW(h, 30 + i, 197u32, 127u64, 0i64);
                     setnum(
                         app.render_preview,
-                        *(&raw mut amounts as *mut *mut i8).offset(i as isize),
-                        num(
-                            (*s).options,
-                            *(&raw mut amounts as *mut *mut i8).offset(i as isize),
-                        ),
+                        AMOUNTS[i as usize],
+                        num((*s).options, AMOUNTS[i as usize]),
                     );
-                    let active: bool = flag(
-                        (*s).options,
-                        *(&raw mut planes as *mut *mut i8).offset(i as isize),
-                    );
+                    let active: bool = flag((*s).options, PLANES[i as usize]);
                     CheckDlgButton(h, 10 + i, (if (active as i32) != 0 { 1 } else { 0 }) as u32);
                     if i < 2 {
                         let reverse: bool = ((if (active as i32) != 0 {
-                            ((num(
-                                (*s).options,
-                                *(&raw mut sides as *mut *mut i8).offset(i as isize),
-                            ) < 0.0f64) as i32)
+                            ((num((*s).options, SIDES[i as usize]) < 0.0f64) as i32)
                         } else {
-                            (*(&raw mut (*s).reverse as *mut bool).offset(i as isize) as i32)
+                            ((*s).reverse[i as usize] as i32)
                         }) != 0);
                         CheckDlgButton(
                             h,
@@ -2722,8 +2639,8 @@ unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             }
         }
         (*s).loading = false;
-        let mut parent: tagRECT = zeroed::<tagRECT>();
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut parent: tagRECT = tagRECT::default();
+        let mut r: tagRECT = tagRECT::default();
         if GetWindowRect(app.main, &raw mut parent) != 0 && GetWindowRect(h, &raw mut r) != 0 {
             SetWindowPos(
                 h,
@@ -2774,21 +2691,15 @@ unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
             let mut i: i32 = 0;
             while i < 3 {
                 {
-                    setnum(
-                        app.render_preview,
-                        *(&raw mut amounts as *mut *mut i8).offset(i as isize),
-                        0.0f64,
-                    );
+                    setnum(app.render_preview, AMOUNTS[i as usize], 0.0f64);
                     SendDlgItemMessageW(h, 30 + i, 185u32, 0u64, 0i64);
                     CheckDlgButton(h, 10 + i, 0u32);
                     if i < 2 {
-                        (*(&raw mut (*s).manual as *mut bool).offset(i as isize)) = false;
+                        (*s).manual[i as usize] = false;
                         CheckDlgButton(
                             h,
                             40 + i,
-                            (if (*(&raw mut (*s).reverse as *mut bool).offset(i as isize) as i32)
-                                != 0
-                            {
+                            (if ((*s).reverse[i as usize] as i32) != 0 {
                                 1
                             } else {
                                 0
@@ -2802,11 +2713,11 @@ unsafe extern "C" fn slider_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> 
         }
     } else if cmd >= 10 && cmd <= 12 {
         if cmd < 12 && IsDlgButtonChecked(h, cmd) != 1u32 {
-            (*(&raw mut (*s).manual as *mut bool).offset((cmd - 10) as isize)) = false;
+            (*s).manual[(cmd - 10) as usize] = false;
         }
         slice_preview(h, s, cmd - 10, false);
     } else if cmd == 40 || cmd == 41 {
-        (*(&raw mut (*s).manual as *mut bool).offset((cmd - 40) as isize)) = true;
+        (*s).manual[(cmd - 40) as usize] = true;
         slice_preview(h, s, cmd - 40, false);
     } else if (cmd >= 30 && cmd <= 32 && ((((wp >> 16) & 65535u64) as u16) as i32) == 512) {
         slice_text(h, s, cmd - 30);
@@ -2827,14 +2738,14 @@ unsafe fn slide_view() {
             fmax(1.0f64, hi - lo),
         ],
         options: render_options(plan(), app.lens),
-        ..zeroed()
+        ..Default::default()
     };
     let lens: *mut Json = node(OBJECT);
     capture_camera(lens);
     let eye: *mut Json = get(lens, c"position".as_ptr().cast_mut());
-    (*(&raw mut s.reverse as *mut bool).offset(0isize)) =
+    s.reverse[0] =
         (b.valid as i32) != 0 && num(eye, c"x".as_ptr().cast_mut()) > (b.hi.x + b.lo.x) * 0.5f64;
-    (*(&raw mut s.reverse as *mut bool).offset(1isize)) =
+    s.reverse[1] =
         (b.valid as i32) != 0 && num(eye, c"z".as_ptr().cast_mut()) > (b.hi.y + b.lo.y) * 0.5f64;
     drop(lens);
     drop(app.render_preview);
@@ -3020,18 +2931,14 @@ unsafe extern "C" fn picture_edit(h: *mut c_void, edits: *mut Json, context: *mu
         let mut i: i32 = 0;
         'cycle2: while i < 4 {
             {
-                let v0: f64 = number(
-                    edits,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                    num(o, *(&raw mut keys as *mut *mut i8).offset(i as isize)),
-                );
-                if v0 == (*(&raw mut (*form).previous as *mut f64).offset(i as isize)) {
+                let v0: f64 = number(edits, keys[i as usize], num(o, keys[i as usize]));
+                if v0 == (*form).previous[i as usize] {
                     {
                         i += 1;
                         continue 'cycle2;
                     }
                 }
-                (*(&raw mut (*form).previous as *mut f64).offset(i as isize)) = v0;
+                (*form).previous[i as usize] = v0;
                 if (!option(
                     edits,
                     c"lock".as_ptr().cast_mut(),
@@ -3058,12 +2965,8 @@ unsafe extern "C" fn picture_edit(h: *mut c_void, edits: *mut Json, context: *mu
                 } else {
                     clamp(round(next * 100.0f64) / 100.0f64, 0.5f64, 200.0f64)
                 };
-                (*(&raw mut (*form).previous as *mut f64).offset(j as isize)) = next;
-                setnum(
-                    edits,
-                    *(&raw mut keys as *mut *mut i8).offset(j as isize),
-                    next,
-                );
+                (*form).previous[j as usize] = next;
+                setnum(edits, keys[j as usize], next);
                 let mut value: [u16; 48] = [0; 48];
                 swprintf(
                     &raw mut value as *mut u16,
@@ -3150,7 +3053,7 @@ pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
         wide_ptr!("Use current preview (%d samples)"),
         live_samples,
     );
-    let mut fields: [Setting; 12] = [Setting { page: wide_ptr!("Picture"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("File format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"png=PNG|jpg=JPEG|webp=WebP".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Picture"), path: c"quality".as_ptr().cast_mut(), label: wide_ptr!("Quality (%)"), type_: INTEGER, initial: 92.0f64, min: 10.0f64, max: 100.0f64, ..zeroed() }, Setting { page: wide_ptr!("Picture"), path: c"size".as_ptr().cast_mut(), label: wide_ptr!("Image size"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"view=Current view|double=Double view size|view4=Current view 4x|square=Square 2048 x 2048|hd=HD 1920 x 1080|qhd=QHD 2560 x 1440|4k=4K UHD 3840 x 2160|pixels=Custom pixels|inches=Custom inches".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Picture"), path: c"w".as_ptr().cast_mut(), label: wide_ptr!("Width (pixels)"), type_: INTEGER, initial: 1280.0f64, min: 16.0f64, max: 8192.0f64, ..zeroed() }, Setting { page: wide_ptr!("Picture"), path: c"h".as_ptr().cast_mut(), label: wide_ptr!("Height (pixels)"), type_: INTEGER, initial: 720.0f64, min: 16.0f64, max: 8192.0f64, ..zeroed() }, Setting { page: wide_ptr!("Picture"), path: c"inW".as_ptr().cast_mut(), label: wide_ptr!("Width (inches)"), type_: REAL_VALUE, initial: 10.0f64, min: 0.5f64, max: 200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Picture"), path: c"inH".as_ptr().cast_mut(), label: wide_ptr!("Height (inches)"), type_: REAL_VALUE, initial: 7.0f64, min: 0.5f64, max: 200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Picture"), path: c"dpi".as_ptr().cast_mut(), label: wide_ptr!("Resolution (DPI)"), type_: INTEGER, initial: 300.0f64, min: 36.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Picture"), path: c"lock".as_ptr().cast_mut(), label: wide_ptr!("Lock aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Physically Based"), path: c"current".as_ptr().cast_mut(), label:   &raw mut current  as *mut u16 , type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Physically Based"), path: c"samples".as_ptr().cast_mut(), label: wide_ptr!("Ray tracing samples"), type_: INTEGER, initial: 64.0f64, min: 1.0f64, max: 100000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Physically Based"), path: c"bounces".as_ptr().cast_mut(), label: wide_ptr!("Light bounces"), type_: INTEGER, initial: 6.0f64, min: 1.0f64, max: 20.0f64, ..zeroed() }];
+    let mut fields: [Setting; 12] = [Setting { page: wide_ptr!("Picture"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("File format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"png=PNG|jpg=JPEG|webp=WebP".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"quality".as_ptr().cast_mut(), label: wide_ptr!("Quality (%)"), type_: INTEGER, initial: 92.0f64, min: 10.0f64, max: 100.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"size".as_ptr().cast_mut(), label: wide_ptr!("Image size"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"view=Current view|double=Double view size|view4=Current view 4x|square=Square 2048 x 2048|hd=HD 1920 x 1080|qhd=QHD 2560 x 1440|4k=4K UHD 3840 x 2160|pixels=Custom pixels|inches=Custom inches".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"w".as_ptr().cast_mut(), label: wide_ptr!("Width (pixels)"), type_: INTEGER, initial: 1280.0f64, min: 16.0f64, max: 8192.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"h".as_ptr().cast_mut(), label: wide_ptr!("Height (pixels)"), type_: INTEGER, initial: 720.0f64, min: 16.0f64, max: 8192.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"inW".as_ptr().cast_mut(), label: wide_ptr!("Width (inches)"), type_: REAL_VALUE, initial: 10.0f64, min: 0.5f64, max: 200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"inH".as_ptr().cast_mut(), label: wide_ptr!("Height (inches)"), type_: REAL_VALUE, initial: 7.0f64, min: 0.5f64, max: 200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"dpi".as_ptr().cast_mut(), label: wide_ptr!("Resolution (DPI)"), type_: INTEGER, initial: 300.0f64, min: 36.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Picture"), path: c"lock".as_ptr().cast_mut(), label: wide_ptr!("Lock aspect ratio"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Physically Based"), path: c"current".as_ptr().cast_mut(), label:   &raw mut current  as *mut u16 , type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Physically Based"), path: c"samples".as_ptr().cast_mut(), label: wide_ptr!("Ray tracing samples"), type_: INTEGER, initial: 64.0f64, min: 1.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Physically Based"), path: c"bounces".as_ptr().cast_mut(), label: wide_ptr!("Light bounces"), type_: INTEGER, initial: 6.0f64, min: 1.0f64, max: 20.0f64, ..Default::default() }];
     let mut form: PictureForm = PictureForm {
         aspect: aspect,
         previous: [
@@ -3173,7 +3076,7 @@ pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
         }),
         context: &raw mut form as *mut c_void,
         on_edit: picture_edit as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     while inspect_settings(&raw mut ui) {
         if picture_size(o, app.width, app.height) {
@@ -3256,7 +3159,7 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[i32; 9]>() / size_of::<i32>()) as i32)) {
             {
-                let cmd: i32 = *(&raw mut commands as *mut i32).offset(i as isize);
+                let cmd: i32 = COMMANDS[i as usize];
                 CheckMenuItem(menu, cmd as u32, (if mode == cmd { 8 } else { 0 }) as u32);
                 SendMessageW(
                     app.render_bar,
@@ -3275,12 +3178,8 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
                 as i32))
         {
             {
-                let cmd: i32 =
-                    (*(&raw mut toggles as *mut RenderSettingsRecord653).offset(i as isize)).cmd;
-                let on: bool = flag(
-                    o,
-                    (*(&raw mut toggles as *mut RenderSettingsRecord653).offset(i as isize)).field,
-                );
+                let cmd: i32 = TOGGLES[i as usize].cmd;
+                let on: bool = flag(o, TOGGLES[i as usize].field);
                 CheckMenuItem(
                     menu,
                     cmd as u32,
@@ -3297,10 +3196,8 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
         while (i < ((size_of::<[i32; 3]>() / size_of::<i32>()) as i32)) {
             CheckMenuItem(
                 menu,
-                *(&raw mut drags as *mut i32).offset(i as isize) as u32,
-                (if app.view > PLAN_VIEW
-                    && app.mouse_nav == (*(&raw mut drags as *mut i32).offset(i as isize))
-                {
+                drags[i as usize] as u32,
+                (if app.view > PLAN_VIEW && app.mouse_nav == drags[i as usize] {
                     8
                 } else {
                     0
@@ -3470,12 +3367,8 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[i32; 9]>() / size_of::<i32>()) as i32)) {
-            if (*(&raw mut commands as *mut i32).offset(i as isize)) == cmd {
-                setstr(
-                    patch,
-                    c"technique".as_ptr().cast_mut(),
-                    *(&raw mut modes as *mut *mut i8).offset(i as isize),
-                );
+            if COMMANDS[i as usize] == cmd {
+                setstr(patch, c"technique".as_ptr().cast_mut(), MODES[i as usize]);
             }
             i += 1;
         }
@@ -3500,17 +3393,11 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
                     + (if cmd == R_NEXT { 1 } else { (-1i32) }))
                     % ((size_of::<[*mut i8; 9]>() / size_of::<*mut i8>()) as i32));
             }
-            if !((orthographic_view() as i32) != 0
-                && (*(&raw mut commands as *mut i32).offset(i as isize)) == R_PBR)
-            {
+            if !((orthographic_view() as i32) != 0 && COMMANDS[i as usize] == R_PBR) {
                 break;
             }
         }
-        setstr(
-            patch,
-            c"technique".as_ptr().cast_mut(),
-            *(&raw mut modes as *mut *mut i8).offset(i as isize),
-        );
+        setstr(patch, c"technique".as_ptr().cast_mut(), MODES[i as usize]);
     }
     {
         let mut i: i32 = 0;
@@ -3518,9 +3405,8 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
             < ((size_of::<[RenderSettingsRecord653; 8]>() / size_of::<RenderSettingsRecord653>())
                 as i32))
         {
-            if cmd == (*(&raw mut toggles as *mut RenderSettingsRecord653).offset(i as isize)).cmd {
-                let key: *mut i8 =
-                    (*(&raw mut toggles as *mut RenderSettingsRecord653).offset(i as isize)).field;
+            if cmd == TOGGLES[i as usize].cmd {
+                let key: *mut i8 = TOGGLES[i as usize].field;
                 setbool(patch, key, !flag(o, key));
                 if cmd == R_SKY {
                     setstr(

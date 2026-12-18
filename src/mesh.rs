@@ -91,11 +91,8 @@ unsafe fn studio_flush(s: *mut Studio, f: *mut c_void) -> bool {
         let mut i: u32 = 0u32;
         'cycle1: while i < n {
             {
-                let rgb: u32 = (*(&raw mut (*s).batch as *mut StudioFace).offset(i as isize)).rgb;
-                if i != 0
-                    && (*(&raw mut (*s).batch as *mut StudioFace).offset((i - 1u32) as isize)).rgb
-                        == rgb
-                {
+                let rgb: u32 = (*s).batch[i as usize].rgb;
+                if i != 0 && (*s).batch[(i - 1u32) as usize].rgb == rgb {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -106,9 +103,8 @@ unsafe fn studio_flush(s: *mut Studio, f: *mut c_void) -> bool {
                 let bit: u8 = ((1u32 << (rgb & 7u32)) as u8);
                 if ((*byte as i32) & (bit as i32)) == 0 {
                     if {
-                        let place = &raw mut (*s).colors;
-                        *place += 1;
-                        *place
+                        (*s).colors += 1;
+                        (*s).colors
                     } > 65535u32
                     {
                         return false;
@@ -133,9 +129,8 @@ unsafe fn studio_flush(s: *mut Studio, f: *mut c_void) -> bool {
         size_of::<[i8; 10]>(),
         c"M%08u".as_ptr().cast_mut(),
         {
-            let place = &raw mut (*s).objects;
-            *place += 1;
-            *place
+            (*s).objects += 1;
+            (*s).objects
         },
     );
     chunk(f, 16384u16, 16u32 + mesh);
@@ -152,8 +147,7 @@ unsafe fn studio_flush(s: *mut Studio, f: *mut c_void) -> bool {
         let mut i: u32 = 0u32;
         while i < n {
             fwrite(
-                (&raw mut (*(&raw mut (*s).batch as *mut StudioFace).offset(i as isize)).xyz
-                    as *mut f32) as *mut c_void,
+                (&raw mut (*s).batch[i as usize].xyz as *mut f32) as *mut c_void,
                 size_of::<f32>(),
                 9usize,
                 f,
@@ -161,12 +155,10 @@ unsafe fn studio_flush(s: *mut Studio, f: *mut c_void) -> bool {
             i += 1;
         }
     }
-    static mut identity: [f32; 12] = unsafe {
-        [
-            1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
-            0.0f32,
-        ]
-    };
+    static mut identity: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32,
+    ];
     chunk(f, 16736u16, 54u32);
     fwrite(
         (&raw mut identity as *mut f32) as *mut c_void,
@@ -199,16 +191,13 @@ unsafe fn studio_flush(s: *mut Studio, f: *mut c_void) -> bool {
     {
         let mut i: u32 = 0u32;
         while i < n {
-            let rgb: u32 = (*(&raw mut (*s).batch as *mut StudioFace).offset(i as isize)).rgb;
+            let rgb: u32 = (*s).batch[i as usize].rgb;
             let start: u32 = {
-                let place = &raw mut i;
-                let old = *place;
-                *place += 1;
+                let old = i;
+                i += 1;
                 old
             };
-            while (i < n
-                && (*(&raw mut (*s).batch as *mut StudioFace).offset(i as isize)).rgb == rgb)
-            {
+            while (i < n && (*s).batch[i as usize].rgb == rgb) {
                 i += 1;
             }
             chunk(f, 16688u16, 16u32 + 2u32 * (i - start));
@@ -235,7 +224,7 @@ unsafe fn studio_flush(s: *mut Studio, f: *mut c_void) -> bool {
     return ferror(f) == 0 && _ftelli64(f) <= 512i64 * 1024i64 * 1024i64;
 }
 
-unsafe fn linear(byte: u32) -> f64 {
+fn linear(byte: u32) -> f64 {
     let x: f64 = ((byte & 255u32) as f64) / 255.0f64;
     return if x <= 0.04045f64 {
         (x / 12.92f64)
@@ -258,58 +247,56 @@ struct ModelFormat {
     pub extension: *mut u16,
     pub filter: *mut u16,
 }
-static mut formats: [ModelFormat; 8] = unsafe {
-    [
-        ModelFormat {
-            command: GLB_FILE,
-            name: c"glb".as_ptr().cast_mut(),
-            extension: wide_ptr!(".glb"),
-            filter: wide_ptr!("Binary glTF (*.glb)\0*.glb\0"),
-        },
-        ModelFormat {
-            command: GLTF_FILE,
-            name: c"gltf".as_ptr().cast_mut(),
-            extension: wide_ptr!(".gltf"),
-            filter: wide_ptr!("glTF (*.gltf)\0*.gltf\0"),
-        },
-        ModelFormat {
-            command: DAE_FILE,
-            name: c"dae".as_ptr().cast_mut(),
-            extension: wide_ptr!(".dae"),
-            filter: wide_ptr!("COLLADA (*.dae)\0*.dae\0"),
-        },
-        ModelFormat {
-            command: OBJ_FILE,
-            name: c"obj".as_ptr().cast_mut(),
-            extension: wide_ptr!(".obj"),
-            filter: wide_ptr!("Wavefront OBJ (*.obj)\0*.obj\0"),
-        },
-        ModelFormat {
-            command: STUDIO_FILE,
-            name: c"3ds".as_ptr().cast_mut(),
-            extension: wide_ptr!(".3ds"),
-            filter: wide_ptr!("3D Studio (*.3ds)\0*.3ds\0"),
-        },
-        ModelFormat {
-            command: DXF3D_FILE,
-            name: c"dxf".as_ptr().cast_mut(),
-            extension: wide_ptr!(".dxf"),
-            filter: wide_ptr!("3D DXF (*.dxf)\0*.dxf\0"),
-        },
-        ModelFormat {
-            command: STL_FILE,
-            name: c"stl".as_ptr().cast_mut(),
-            extension: wide_ptr!(".stl"),
-            filter: wide_ptr!("Binary STL (*.stl)\0*.stl\0"),
-        },
-        ModelFormat {
-            command: USDZ_FILE,
-            name: c"usdz".as_ptr().cast_mut(),
-            extension: wide_ptr!(".usdz"),
-            filter: wide_ptr!("USDZ (*.usdz)\0*.usdz\0"),
-        },
-    ]
-};
+static mut formats: [ModelFormat; 8] = [
+    ModelFormat {
+        command: GLB_FILE,
+        name: c"glb".as_ptr().cast_mut(),
+        extension: wide_ptr!(".glb"),
+        filter: wide_ptr!("Binary glTF (*.glb)\0*.glb\0"),
+    },
+    ModelFormat {
+        command: GLTF_FILE,
+        name: c"gltf".as_ptr().cast_mut(),
+        extension: wide_ptr!(".gltf"),
+        filter: wide_ptr!("glTF (*.gltf)\0*.gltf\0"),
+    },
+    ModelFormat {
+        command: DAE_FILE,
+        name: c"dae".as_ptr().cast_mut(),
+        extension: wide_ptr!(".dae"),
+        filter: wide_ptr!("COLLADA (*.dae)\0*.dae\0"),
+    },
+    ModelFormat {
+        command: OBJ_FILE,
+        name: c"obj".as_ptr().cast_mut(),
+        extension: wide_ptr!(".obj"),
+        filter: wide_ptr!("Wavefront OBJ (*.obj)\0*.obj\0"),
+    },
+    ModelFormat {
+        command: STUDIO_FILE,
+        name: c"3ds".as_ptr().cast_mut(),
+        extension: wide_ptr!(".3ds"),
+        filter: wide_ptr!("3D Studio (*.3ds)\0*.3ds\0"),
+    },
+    ModelFormat {
+        command: DXF3D_FILE,
+        name: c"dxf".as_ptr().cast_mut(),
+        extension: wide_ptr!(".dxf"),
+        filter: wide_ptr!("3D DXF (*.dxf)\0*.dxf\0"),
+    },
+    ModelFormat {
+        command: STL_FILE,
+        name: c"stl".as_ptr().cast_mut(),
+        extension: wide_ptr!(".stl"),
+        filter: wide_ptr!("Binary STL (*.stl)\0*.stl\0"),
+    },
+    ModelFormat {
+        command: USDZ_FILE,
+        name: c"usdz".as_ptr().cast_mut(),
+        extension: wide_ptr!(".usdz"),
+        filter: wide_ptr!("USDZ (*.usdz)\0*.usdz\0"),
+    },
+];
 unsafe fn model_format(options: *mut Json) -> *mut ModelFormat {
     {
         let mut i: i32 = 0;
@@ -317,7 +304,7 @@ unsafe fn model_format(options: *mut Json) -> *mut ModelFormat {
             if is(
                 options,
                 c"format".as_ptr().cast_mut(),
-                (*(&raw mut formats as *mut ModelFormat).offset(i as isize)).name,
+                formats[i as usize].name,
             ) {
                 return (&raw mut formats as *mut ModelFormat).offset(i as isize);
             }
@@ -336,18 +323,14 @@ pub unsafe extern "C" fn model_options(mut command: i32) -> *mut Json {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[ModelFormat; 8]>() / size_of::<ModelFormat>()) as i32)) {
             {
-                if command != (*(&raw mut formats as *mut ModelFormat).offset(i as isize)).command {
+                if command != formats[i as usize].command {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
                 let o: *mut Json = node(OBJECT);
-                setstr(
-                    o,
-                    c"format".as_ptr().cast_mut(),
-                    (*(&raw mut formats as *mut ModelFormat).offset(i as isize)).name,
-                );
+                setstr(o, c"format".as_ptr().cast_mut(), formats[i as usize].name);
                 setstr(o, c"units".as_ptr().cast_mut(), c"m".as_ptr().cast_mut());
                 setstr(o, c"scale".as_ptr().cast_mut(), c"100".as_ptr().cast_mut());
                 setstr(
@@ -375,10 +358,9 @@ pub unsafe extern "C" fn model_options(mut command: i32) -> *mut Json {
     return null_mut::<Json>();
 }
 
-unsafe fn archive_model(o: *mut Json) -> bool {
-    return ((is(o, c"format".as_ptr().cast_mut(), c"obj".as_ptr().cast_mut()) as i32) != 0
-        || (is(o, c"format".as_ptr().cast_mut(), c"dae".as_ptr().cast_mut()) as i32) != 0)
-        && (flag(o, c"zip".as_ptr().cast_mut()) as i32) != 0;
+fn archive_model(o: PlanRef<'_>) -> bool {
+    return ((o.is(c"format", c"obj") as i32) != 0 || (o.is(c"format", c"dae") as i32) != 0)
+        && (o.flag(c"zip") as i32) != 0;
 }
 
 unsafe fn model_size_ok(f: *mut c_void) -> bool {
@@ -400,7 +382,7 @@ unsafe fn extend_model(b: *mut ModelBounds, a: V3) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Finish {
     pub rgb: u32,
     pub map: i32,
@@ -417,7 +399,7 @@ struct Finish {
     pub size: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ModelFace {
     pub p: [V3; 3],
     pub n: V3,
@@ -441,8 +423,21 @@ struct Piece {
     pub mesh: i32,
     pub next: i32,
 }
+impl Default for Piece {
+    fn default() -> Self {
+        Self {
+            group: [0; 192],
+            origin: Default::default(),
+            material: 0,
+            geometry: 0,
+            mesh: 0,
+            next: 0,
+        }
+    }
+}
+
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Geometry {
     pub key: u64,
     pub start: i32,
@@ -500,9 +495,8 @@ struct Model {
 unsafe fn hash_bytes(mut h: u64, ptr: *mut c_void, mut size: usize) -> u64 {
     let mut p: *mut u8 = ptr as *mut u8;
     while {
-        let place = &raw mut size;
-        let old = *place;
-        *place -= 1;
+        let old = size;
+        size -= 1;
         old
     } != 0
     {
@@ -577,7 +571,7 @@ unsafe fn store_geometry(m: *mut Model, g: *mut Geometry) -> i32 {
     let slot: i32 = ((*g).key & ((MAX_PARTS - 1) as u64)) as i32;
     let f: *mut c_void = (*m).store;
     {
-        let mut i: i32 = (*(&raw mut (*w).by_hash as *mut i32).offset(slot as isize)) - 1;
+        let mut i: i32 = (*w).by_hash[slot as usize] - 1;
         'cycle1: while i >= 0 {
             {
                 let candidate: *mut Geometry = (*m).geometry.offset(i as isize);
@@ -633,13 +627,12 @@ unsafe fn store_geometry(m: *mut Model, g: *mut Geometry) -> i32 {
     {
         return -1i32;
     }
-    (*g).next = (*(&raw mut (*w).by_hash as *mut i32).offset(slot as isize)) - 1;
+    (*g).next = (*w).by_hash[slot as usize] - 1;
     (*(*m).geometry.offset((*m).unique as isize)) = *g;
-    (*(&raw mut (*w).by_hash as *mut i32).offset(slot as isize)) = (*m).unique + 1;
+    (*w).by_hash[slot as usize] = (*m).unique + 1;
     return {
-        let place = &raw mut (*m).unique;
-        let old = *place;
-        *place += 1;
+        let old = (*m).unique;
+        (*m).unique += 1;
         old
     };
 }
@@ -651,8 +644,8 @@ unsafe fn weld_vertex(w: *mut Work, g: *mut Geometry, mut vertex: Vertex) -> i32
         size_of::<Vertex>(),
     );
     let mut s: i32 = ((hash ^ (hash >> 32)) & ((VERTEX_SLOTS - 1) as u64)) as i32;
-    while (*(&raw mut (*w).slots as *mut u16).offset(s as isize)) != 0 {
-        let i: i32 = (*(&raw mut (*w).slots as *mut u16).offset(s as isize) as i32) - 1;
+    while (*w).slots[s as usize] != 0 {
+        let i: i32 = ((*w).slots[s as usize] as i32) - 1;
         if (memcmp(
             &raw mut vertex as *mut c_void,
             (&raw mut (*w).v as *mut Vertex).offset(i as isize) as *mut c_void,
@@ -664,29 +657,28 @@ unsafe fn weld_vertex(w: *mut Work, g: *mut Geometry, mut vertex: Vertex) -> i32
         s = (s + 1) & (VERTEX_SLOTS - 1);
     }
     let index: i32 = {
-        let place = &raw mut (*g).n;
-        let old = *place;
-        *place += 1;
+        let old = (*g).n;
+        (*g).n += 1;
         old
     };
     {
         let mut k: i32 = 0;
         while k < 3 {
             {
-                let v0: f32 = *(&raw mut vertex.xyz as *mut f32).offset(k as isize);
-                if (index == 0 || v0 < (*(&raw mut (*g).lo as *mut f32).offset(k as isize))) {
-                    (*(&raw mut (*g).lo as *mut f32).offset(k as isize)) = v0;
+                let v0: f32 = vertex.xyz[k as usize];
+                if (index == 0 || v0 < (*g).lo[k as usize]) {
+                    (*g).lo[k as usize] = v0;
                 }
-                if index == 0 || v0 > (*(&raw mut (*g).hi as *mut f32).offset(k as isize)) {
-                    (*(&raw mut (*g).hi as *mut f32).offset(k as isize)) = v0;
+                if index == 0 || v0 > (*g).hi[k as usize] {
+                    (*g).hi[k as usize] = v0;
                 }
             }
             k += 1;
         }
     }
-    (*(&raw mut (*w).v as *mut Vertex).offset(index as isize)) = vertex;
-    (*(&raw mut (*w).slots as *mut u16).offset(s as isize)) = (index + 1) as u16;
-    (*(&raw mut (*w).used as *mut i32).offset(index as isize)) = s;
+    (*w).v[index as usize] = vertex;
+    (*w).slots[s as usize] = (index + 1) as u16;
+    (*w).used[index as usize] = s;
     return index;
 }
 
@@ -699,17 +691,14 @@ unsafe fn flush_parts(m: *mut Model) {
         let mut j: i32 = 0;
         while j < (*w).colors {
             {
-                let color0: i32 = *(&raw mut (*w).material as *mut i32).offset(j as isize);
+                let color0: i32 = (*w).material[j as usize];
                 let mat: *mut Finish = (*m).finishes.offset(color0 as isize);
                 if (*m).count >= MAX_PARTS || (*mat).first < 0 || (*mat).first >= (*w).n {
                     (*m).fail = true;
                     return;
                 }
-                let mut g: Geometry = zeroed::<Geometry>();
-                let start: V3 = *(&raw mut (*(&raw mut (*w).faces as *mut ModelFace)
-                    .offset((*mat).first as isize))
-                .p as *mut V3)
-                    .offset(0isize);
+                let mut g: Geometry = Geometry::default();
+                let start: V3 = (*w).faces[(*mat).first as usize].p[0];
                 {
                     let mut i: i32 = (*mat).first;
                     while i >= 0 {
@@ -720,33 +709,28 @@ unsafe fn flush_parts(m: *mut Model) {
                                 let mut c: i32 = 0;
                                 while c < 3 {
                                     {
-                                        let pos: V3 = plus(
-                                            *(&raw mut (*t).p as *mut V3).offset(c as isize),
-                                            times(start, -1i32 as f64),
-                                        );
+                                        let pos: V3 =
+                                            plus((*t).p[c as usize], times(start, -1i32 as f64));
                                         let v0: Vertex = Vertex {
                                             xyz: [pos.x as f32, pos.y as f32, pos.z as f32],
                                             n: [(*t).n.x as f32, (*t).n.y as f32, (*t).n.z as f32],
                                             uv: [
-                                                (*(&raw mut (*t).uv as *mut V).offset(c as isize)).x
-                                                    as f32,
-                                                (*(&raw mut (*t).uv as *mut V).offset(c as isize)).y
-                                                    as f32,
+                                                (*t).uv[c as usize].x as f32,
+                                                (*t).uv[c as usize].y as f32,
                                             ],
                                         };
-                                        (*(&raw mut (*w).index as *mut u16).offset({
-                                            let place = &raw mut g.indices;
-                                            let old = *place;
-                                            *place += 1;
+                                        (*w).index[{
+                                            let old = g.indices;
+                                            g.indices += 1;
                                             old
                                         }
-                                            as isize)) = weld_vertex(w, &raw mut g, v0) as u16;
+                                            as usize] = weld_vertex(w, &raw mut g, v0) as u16;
                                     }
                                     c += 1;
                                 }
                             }
                         }
-                        i = (*(&raw mut (*w).faces as *mut ModelFace).offset(i as isize)).next;
+                        i = (*w).faces[i as usize].next;
                     }
                 }
                 (*mat).first = {
@@ -757,9 +741,7 @@ unsafe fn flush_parts(m: *mut Model) {
                 {
                     let mut k: i32 = 0;
                     while k < g.n {
-                        (*(&raw mut (*w).slots as *mut u16).offset(
-                            *(&raw mut (*w).used as *mut i32).offset(k as isize) as isize,
-                        )) = 0u16;
+                        (*w).slots[(*w).used[k as usize] as usize] = 0u16;
                         k += 1;
                     }
                 }
@@ -775,16 +757,15 @@ unsafe fn flush_parts(m: *mut Model) {
                     ) as *mut Piece);
                 }
                 let piece: *mut Piece = (*m).pieces.offset({
-                    let place = &raw mut (*m).count;
-                    let old = *place;
-                    *place += 1;
+                    let old = (*m).count;
+                    (*m).count += 1;
                     old
                 } as isize);
                 (*piece) = Piece {
                     origin: start,
                     material: color0,
                     geometry: gi,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 strcpy(
                     &raw mut (*piece).group as *mut i8,
@@ -828,8 +809,8 @@ unsafe fn finish_index(m: *mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
     let mut h: i32 = ((((rgb * 2654435761u32) ^ (((map + 1) as u32) * 65537u32))
         ^ (if (glass as i32) != 0 { 2161u32 } else { 0u32 }))
         & ((MAX_FINISHES * 2 - 1) as u32)) as i32;
-    while (*(&raw mut (*w).paint as *mut i32).offset(h as isize)) != 0 {
-        let i: i32 = (*(&raw mut (*w).paint as *mut i32).offset(h as isize)) - 1;
+    while (*w).paint[h as usize] != 0 {
+        let i: i32 = (*w).paint[h as usize] - 1;
         let f: *mut Finish = (*m).finishes.offset(i as isize);
         if ((*f).map == map
             && (*f).rgb == rgb
@@ -857,7 +838,7 @@ unsafe fn finish_index(m: *mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
         rough: 0.85f64,
         first: -1i32,
         last: -1i32,
-        ..zeroed()
+        ..Default::default()
     };
     if map >= 0 {
         let t: *mut MaterialMap = (*m).book.maps.offset(map as isize);
@@ -889,9 +870,8 @@ unsafe fn finish_index(m: *mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
                 != 0
         {
             (*f).image = {
-                let place = &raw mut (*m).images;
-                let old = *place;
-                *place += 1;
+                let old = (*m).images;
+                (*m).images += 1;
                 old
             };
             {
@@ -909,11 +889,10 @@ unsafe fn finish_index(m: *mut Model, rgb: u32, map: i32, glass: bool) -> i32 {
             }
         }
     }
-    (*(&raw mut (*w).paint as *mut i32).offset(h as isize)) = (*m).materials + 1;
+    (*w).paint[h as usize] = (*m).materials + 1;
     return {
-        let place = &raw mut (*m).materials;
-        let old = *place;
-        *place += 1;
+        let old = (*m).materials;
+        (*m).materials += 1;
         old
     };
 }
@@ -983,46 +962,38 @@ unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, mut rgb: 
     let f: *mut Finish = (*m).finishes.offset(index as isize);
     let w: *mut Work = (*m).work;
     if (*f).first < 0 {
-        (*(&raw mut (*w).material as *mut i32).offset({
-            let place = &raw mut (*w).colors;
-            let old = *place;
-            *place += 1;
+        (*w).material[{
+            let old = (*w).colors;
+            (*w).colors += 1;
             old
-        } as isize)) = index;
+        } as usize] = index;
         (*f).first = (*w).n;
     } else {
-        (*(&raw mut (*w).faces as *mut ModelFace).offset((*f).last as isize)).next = (*w).n;
+        (*w).faces[(*f).last as usize].next = (*w).n;
     }
     (*f).last = (*w).n;
     let t: *mut ModelFace = (&raw mut (*w).faces as *mut ModelFace).offset({
-        let place = &raw mut (*w).n;
-        let old = *place;
-        *place += 1;
+        let old = (*w).n;
+        (*w).n += 1;
         old
     } as isize);
     (*t) = ModelFace {
         p: [a, b, c],
         n: times(n, 1.0f64 / sqrt(n2)),
         next: -1i32,
-        ..zeroed()
+        ..Default::default()
     };
     if (*f).image >= 0 {
         {
             let mut i: i32 = 0;
             while i < 3 {
                 {
-                    (*(&raw mut (*t).uv as *mut V).offset(i as isize)) = if (card as i32) != 0 {
-                        card_uv(
-                            *(&raw mut (*t).p as *mut V3).offset(i as isize),
-                            (*t).n,
-                            a,
-                            b,
-                            c,
-                        )
+                    (*t).uv[i as usize] = if (card as i32) != 0 {
+                        card_uv((*t).p[i as usize], (*t).n, a, b, c)
                     } else {
                         texture_uv(
                             (*m).book.maps.offset(map as isize),
-                            *(&raw mut (*t).p as *mut V3).offset(i as isize),
+                            (*t).p[i as usize],
                             (*t).n,
                         )
                     };
@@ -1032,9 +1003,7 @@ unsafe extern "C" fn model_face(ctx: *mut c_void, a: V3, b: V3, c: V3, mut rgb: 
                         -1i32,
                         -2i32,
                         0,
-                        ((*(&raw mut (*t).uv as *mut V).offset(i as isize)).x
-                            + (*(&raw mut (*t).uv as *mut V).offset(i as isize)).y)
-                            as f64,
+                        ((*t).uv[i as usize].x + (*t).uv[i as usize].y) as f64,
                     ) <= 0)
                     {
                         (*m).fail = true;
@@ -1054,29 +1023,22 @@ unsafe extern "C" fn model_glass(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb: u32
 }
 
 unsafe fn site_layer(layer: *mut i8) -> bool {
-    static mut prefix: [*mut i8; 10] = unsafe {
-        [
-            c"terrain".as_ptr().cast_mut(),
-            c"site".as_ptr().cast_mut(),
-            c"ground".as_ptr().cast_mut(),
-            c"plants".as_ptr().cast_mut(),
-            c"landscap".as_ptr().cast_mut(),
-            c"hardscape".as_ptr().cast_mut(),
-            c"paving".as_ptr().cast_mut(),
-            c"driveway".as_ptr().cast_mut(),
-            c"lawn".as_ptr().cast_mut(),
-            c"fence".as_ptr().cast_mut(),
-        ]
-    };
+    const PREFIX: [*mut i8; 10] = [
+        c"terrain".as_ptr().cast_mut(),
+        c"site".as_ptr().cast_mut(),
+        c"ground".as_ptr().cast_mut(),
+        c"plants".as_ptr().cast_mut(),
+        c"landscap".as_ptr().cast_mut(),
+        c"hardscape".as_ptr().cast_mut(),
+        c"paving".as_ptr().cast_mut(),
+        c"driveway".as_ptr().cast_mut(),
+        c"lawn".as_ptr().cast_mut(),
+        c"fence".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 10]>() / size_of::<*mut i8>()) as i32)) {
-            if strncmp(
-                layer,
-                *(&raw mut prefix as *mut *mut i8).offset(i as isize),
-                strlen(*(&raw mut prefix as *mut *mut i8).offset(i as isize)),
-            ) == 0
-            {
+            if strncmp(layer, PREFIX[i as usize], strlen(PREFIX[i as usize])) == 0 {
                 return true;
             }
             i += 1;
@@ -1086,26 +1048,24 @@ unsafe fn site_layer(layer: *mut i8) -> bool {
 }
 
 unsafe fn furniture_layer(layer: *mut i8) -> bool {
-    static mut names: [*mut i8; 12] = unsafe {
-        [
-            c"objects".as_ptr().cast_mut(),
-            c"furniture".as_ptr().cast_mut(),
-            c"cabinets".as_ptr().cast_mut(),
-            c"appliances".as_ptr().cast_mut(),
-            c"plumbing".as_ptr().cast_mut(),
-            c"electrical".as_ptr().cast_mut(),
-            c"lighting".as_ptr().cast_mut(),
-            c"hvac".as_ptr().cast_mut(),
-            c"fixtures".as_ptr().cast_mut(),
-            c"decor".as_ptr().cast_mut(),
-            c"fireplaces".as_ptr().cast_mut(),
-            c"millwork".as_ptr().cast_mut(),
-        ]
-    };
+    const NAMES: [*mut i8; 12] = [
+        c"objects".as_ptr().cast_mut(),
+        c"furniture".as_ptr().cast_mut(),
+        c"cabinets".as_ptr().cast_mut(),
+        c"appliances".as_ptr().cast_mut(),
+        c"plumbing".as_ptr().cast_mut(),
+        c"electrical".as_ptr().cast_mut(),
+        c"lighting".as_ptr().cast_mut(),
+        c"hvac".as_ptr().cast_mut(),
+        c"fixtures".as_ptr().cast_mut(),
+        c"decor".as_ptr().cast_mut(),
+        c"fireplaces".as_ptr().cast_mut(),
+        c"millwork".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 12]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(layer, *(&raw mut names as *mut *mut i8).offset(i as isize)) == 0 {
+            if strcmp(layer, NAMES[i as usize]) == 0 {
                 return true;
             }
             i += 1;
@@ -1227,11 +1187,11 @@ unsafe fn build_model(m: *mut Model) {
     (*m).textures = (*m).cmd == GLB_FILE
         || (*m).cmd == GLTF_FILE
         || (*m).cmd == USDZ_FILE
-        || (archive_model(o) as i32) != 0;
+        || (archive_model(PlanRef::from_raw(o)) as i32) != 0;
     let mut scene: Scene = Scene {
         lib: app.lib,
         plan: (*m).p,
-        triangle: model_face as *mut c_void,
+        triangle: Triangle::new(model_face),
         user: m as *mut c_void,
         ceilings: true,
         only_level: (if (flag(o, c"currentFloorOnly".as_ptr().cast_mut()) as i32) != 0 {
@@ -1239,7 +1199,7 @@ unsafe fn build_model(m: *mut Model) {
         } else {
             null_mut::<i8>()
         }),
-        glass: model_glass as *mut c_void,
+        glass: Triangle::new(model_glass),
         book: (if (finishes as i32) != 0 {
             (&raw mut (*m).book)
         } else {
@@ -1247,7 +1207,7 @@ unsafe fn build_model(m: *mut Model) {
         }),
         skip_terrain: !(*m).terrain,
         part: part_group as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     scene_build(&raw mut scene);
     flush_parts(m);
@@ -1287,9 +1247,9 @@ unsafe fn world_point(part: *mut Piece, p: *mut Vertex) -> V3 {
     return plus(
         (*part).origin,
         V3 {
-            x: *(&raw mut (*p).xyz as *mut f32).offset(0isize) as f64,
-            y: *(&raw mut (*p).xyz as *mut f32).offset(1isize) as f64,
-            z: *(&raw mut (*p).xyz as *mut f32).offset(2isize) as f64,
+            x: (*p).xyz[0] as f64,
+            y: (*p).xyz[1] as f64,
+            z: (*p).xyz[2] as f64,
         },
     );
 }
@@ -1368,18 +1328,14 @@ unsafe fn flat_model(f: *mut c_void, m: *mut Model) -> bool {
                     let mut j: i32 = 0;
                     'cycle2: while (j < g.indices && (ok as i32) != 0) {
                         {
-                            let mut q: [V3; 3] = [zeroed::<V3>(); 3];
+                            let mut q: [V3; 3] = [V3::default(); 3];
                             {
                                 let mut k: i32 = 0;
                                 while k < 3 {
-                                    (*(&raw mut q as *mut V3).offset(k as isize)) = world_point(
+                                    q[k as usize] = world_point(
                                         part,
-                                        (&raw mut (*w).v as *mut Vertex).offset(
-                                            (*(&raw mut (*w).index as *mut u16)
-                                                .offset((j + k) as isize)
-                                                as i32)
-                                                as isize,
-                                        ),
+                                        (&raw mut (*w).v as *mut Vertex)
+                                            .offset(((*w).index[(j + k) as usize] as i32) as isize),
                                     );
                                     k += 1;
                                 }
@@ -1393,30 +1349,22 @@ unsafe fn flat_model(f: *mut c_void, m: *mut Model) -> bool {
                             }
                             let mut data: [f32; 12] = [0.0; 12];
                             let n: *mut f32 =
-                                &raw mut (*(&raw mut (*w).v as *mut Vertex)
-                                    .offset(*(&raw mut (*w).index as *mut u16).offset(j as isize)
-                                        as isize))
-                                .n as *mut f32;
-                            (*(&raw mut data as *mut f32).offset(0isize)) = *n.offset(0isize);
-                            (*(&raw mut data as *mut f32).offset(1isize)) = -(*n.offset(2isize));
-                            (*(&raw mut data as *mut f32).offset(2isize)) = *n.offset(1isize);
+                                &raw mut (*w).v[(*w).index[j as usize] as usize].n as *mut f32;
+                            data[0] = *n.offset(0isize);
+                            data[1] = -(*n.offset(2isize));
+                            data[2] = *n.offset(1isize);
                             {
                                 let mut k: i32 = 0;
                                 while k < 3 {
                                     {
-                                        let mut pt0: V3 =
-                                            *(&raw mut q as *mut V3).offset(k as isize);
+                                        let mut pt0: V3 = q[k as usize];
                                         if stl {
                                             pt0 = plus(pt0, times(base, -1i32 as f64));
                                             pt0.y = fmax(0.0f64, pt0.y);
                                         }
-                                        (*(&raw mut data as *mut f32)
-                                            .offset((3 * k + 3) as isize)) = (pt0.x * scale) as f32;
-                                        (*(&raw mut data as *mut f32)
-                                            .offset((3 * k + 4) as isize)) =
-                                            ((-pt0.z) * scale) as f32;
-                                        (*(&raw mut data as *mut f32)
-                                            .offset((3 * k + 5) as isize)) = (pt0.y * scale) as f32;
+                                        data[(3 * k + 3) as usize] = (pt0.x * scale) as f32;
+                                        data[(3 * k + 4) as usize] = ((-pt0.z) * scale) as f32;
+                                        data[(3 * k + 5) as usize] = (pt0.y * scale) as f32;
                                     }
                                     k += 1;
                                 }
@@ -1432,9 +1380,8 @@ unsafe fn flat_model(f: *mut c_void, m: *mut Model) -> bool {
                             } else if !ds.is_null() {
                                 let t: *mut StudioFace = (&raw mut (*ds).batch as *mut StudioFace)
                                     .offset({
-                                        let place = &raw mut (*ds).n;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = (*ds).n;
+                                        (*ds).n += 1;
                                         old
                                     } as isize);
                                 (*t).rgb = color0;
@@ -1493,6 +1440,17 @@ struct Entry {
     pub size: u32,
     pub offset: u32,
 }
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            name: [0; 260],
+            crc: 0,
+            size: 0,
+            offset: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct Archive {
@@ -1501,6 +1459,17 @@ struct Archive {
     pub count: i32,
     pub crc_table: [u32; 256],
 }
+impl Default for Archive {
+    fn default() -> Self {
+        Self {
+            out: null_mut(),
+            entries: null_mut(),
+            count: 0,
+            crc_table: [0; 256],
+        }
+    }
+}
+
 unsafe fn begin_archive(a: *mut Archive, out: *mut c_void, entries: i32) {
     (*a).out = out;
     (*a).entries = (resize(
@@ -1519,7 +1488,7 @@ unsafe fn begin_archive(a: *mut Archive, out: *mut c_void, entries: i32) {
                         j += 1;
                     }
                 }
-                (*(&raw mut (*a).crc_table as *mut u32).offset(i as isize)) = x;
+                (*a).crc_table[i as usize] = x;
             }
             i += 1;
         }
@@ -1598,15 +1567,14 @@ unsafe fn zip_file(
         return false;
     }
     let e: *mut Entry = (*a).entries.offset({
-        let place = &raw mut (*a).count;
-        let old = *place;
-        *place += 1;
+        let old = (*a).count;
+        (*a).count += 1;
         old
     } as isize);
     (*e) = Entry {
         size: length as u32,
         offset: ftell(f) as u32,
-        ..zeroed()
+        ..Default::default()
     };
     strcpy(&raw mut (*e).name as *mut i8, name);
     zip_header(f, e, false);
@@ -1632,10 +1600,7 @@ unsafe fn zip_file(
             let mut i: usize = 0usize;
             while i < n {
                 crc = (crc >> 8)
-                    ^ (*(&raw mut (*a).crc_table as *mut u32).offset(
-                        ((crc ^ (*(&raw mut bytes as *mut u8).offset(i as isize) as u32)) & 255u32)
-                            as isize,
-                    ));
+                    ^ (*a).crc_table[((crc ^ (bytes[i as usize] as u32)) & 255u32) as usize];
                 i += 1;
             }
         }
@@ -1772,17 +1737,16 @@ unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: *mut Model, library:
                             fprintf(
                                 obj,
                                 c"\nvn %.9g %.9g %.9g\n".as_ptr().cast_mut(),
-                                *(&raw mut (*v0).n as *mut f32).offset(0isize) as f64,
-                                *(&raw mut (*v0).n as *mut f32).offset(1isize) as f64,
-                                *(&raw mut (*v0).n as *mut f32).offset(2isize) as f64,
+                                (*v0).n[0] as f64,
+                                (*v0).n[1] as f64,
+                                (*v0).n[2] as f64,
                             );
                             if (*mat).image >= 0 {
                                 fprintf(
                                     obj,
                                     c"vt %.9g %.9g\n".as_ptr().cast_mut(),
-                                    *(&raw mut (*v0).uv as *mut f32).offset(0isize) as f64,
-                                    1.0f64
-                                        - (*(&raw mut (*v0).uv as *mut f32).offset(1isize) as f64),
+                                    (*v0).uv[0] as f64,
+                                    1.0f64 - ((*v0).uv[1] as f64),
                                 );
                             }
                         }
@@ -1798,9 +1762,7 @@ unsafe fn export_obj(obj: *mut c_void, mtl: *mut c_void, m: *mut Model, library:
                                 let mut k: i32 = 0;
                                 while k < 3 {
                                     {
-                                        let id0: i32 = *(&raw mut (*w).index as *mut u16)
-                                            .offset((j + k) as isize)
-                                            as i32;
+                                        let id0: i32 = (*w).index[(j + k) as usize] as i32;
                                         let v0: i32 = first + id0;
                                         if (*mat).image >= 0 {
                                             fprintf(
@@ -1872,8 +1834,8 @@ unsafe fn collada_source(f: *mut c_void, w: *mut Work, n: i32, i: i32, column: i
                     fprintf(
                         f,
                         c"%.9g %.9g ".as_ptr().cast_mut(),
-                        *(&raw mut (*v0).uv as *mut f32).offset(0isize) as f64,
-                        1.0f64 - (*(&raw mut (*v0).uv as *mut f32).offset(1isize) as f64),
+                        (*v0).uv[0] as f64,
+                        1.0f64 - ((*v0).uv[1] as f64),
                     );
                 } else {
                     fprintf(
@@ -1915,7 +1877,7 @@ unsafe fn collada_source(f: *mut c_void, w: *mut Work, n: i32, i: i32, column: i
 
 unsafe fn collada(f: *mut c_void, m: *mut Model) -> bool {
     fputs(c"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\"><asset><contributor><authoring_tool>Open Architect</authoring_tool></contributor>".as_ptr().cast_mut(), f);
-    let mut now: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+    let mut now: _SYSTEMTIME = _SYSTEMTIME::default();
     GetSystemTime(&raw mut now);
     let mut stamp: [i8; 48] = [0; 48];
     snprintf(
@@ -2053,11 +2015,7 @@ unsafe fn collada(f: *mut c_void, m: *mut Model) -> bool {
                 {
                     let mut j: i32 = 0;
                     while j < (*g).indices {
-                        fprintf(
-                            f,
-                            c"%u ".as_ptr().cast_mut(),
-                            *(&raw mut (*w).index as *mut u16).offset(j as isize) as i32,
-                        );
+                        fprintf(f, c"%u ".as_ptr().cast_mut(), (*w).index[j as usize] as i32);
                         j += 1;
                     }
                 }
@@ -2132,9 +2090,8 @@ unsafe fn gltf_data(bin: *mut c_void, m: *mut Model) -> bool {
                     (*p).mesh = (*(*m).pieces.offset(k as isize)).mesh;
                 } else {
                     (*p).mesh = {
-                        let place = &raw mut meshes;
-                        let old = *place;
-                        *place += 1;
+                        let old = meshes;
+                        meshes += 1;
                         old
                     };
                     (*p).next = (*g).first - 1;
@@ -2161,32 +2118,18 @@ unsafe fn gltf_data(bin: *mut c_void, m: *mut Model) -> bool {
                     let mut j: i32 = 0;
                     while j < (*g).n {
                         {
-                            let mut v0: Vertex =
-                                *(&raw mut (*(*m).work).v as *mut Vertex).offset(j as isize);
+                            let mut v0: Vertex = (*(*m).work).v[j as usize];
                             {
                                 let mut k: i32 = 0;
                                 while k < 3 {
                                     {
-                                        (*(&raw mut v0.xyz as *mut f32).offset(k as isize)) =
-                                            ((*(&raw mut v0.xyz as *mut f32).offset(k as isize)
-                                                as f64)
-                                                * 0.0254f64)
-                                                as f32;
-                                        if (j == 0
-                                            || (*(&raw mut v0.xyz as *mut f32).offset(k as isize))
-                                                < (*(&raw mut (*g).lo as *mut f32)
-                                                    .offset(k as isize)))
-                                        {
-                                            (*(&raw mut (*g).lo as *mut f32).offset(k as isize)) =
-                                                *(&raw mut v0.xyz as *mut f32).offset(k as isize);
+                                        v0.xyz[k as usize] =
+                                            ((v0.xyz[k as usize] as f64) * 0.0254f64) as f32;
+                                        if (j == 0 || v0.xyz[k as usize] < (*g).lo[k as usize]) {
+                                            (*g).lo[k as usize] = v0.xyz[k as usize];
                                         }
-                                        if j == 0
-                                            || (*(&raw mut v0.xyz as *mut f32).offset(k as isize))
-                                                > (*(&raw mut (*g).hi as *mut f32)
-                                                    .offset(k as isize))
-                                        {
-                                            (*(&raw mut (*g).hi as *mut f32).offset(k as isize)) =
-                                                *(&raw mut v0.xyz as *mut f32).offset(k as isize);
+                                        if j == 0 || v0.xyz[k as usize] > (*g).hi[k as usize] {
+                                            (*g).hi[k as usize] = v0.xyz[k as usize];
                                         }
                                     }
                                     k += 1;
@@ -2690,7 +2633,7 @@ unsafe fn usd_shape(f: *mut c_void, m: *mut Model, index: i32) -> bool {
                 } else {
                     c"".as_ptr().cast_mut()
                 },
-                *(&raw mut (*w).index as *mut u16).offset(i as isize) as i32,
+                (*w).index[i as usize] as i32,
             );
             i += 1;
         }
@@ -2713,11 +2656,9 @@ unsafe fn usd_shape(f: *mut c_void, m: *mut Model, index: i32) -> bool {
                     while i < (*g).n {
                         {
                             let p: *mut f32 = if k != 0 {
-                                (&raw mut (*(&raw mut (*w).v as *mut Vertex).offset(i as isize)).n
-                                    as *mut f32)
+                                (&raw mut (*w).v[i as usize].n as *mut f32)
                             } else {
-                                (&raw mut (*(&raw mut (*w).v as *mut Vertex).offset(i as isize)).xyz
-                                    as *mut f32)
+                                (&raw mut (*w).v[i as usize].xyz as *mut f32)
                             };
                             fprintf(
                                 f,
@@ -2746,9 +2687,7 @@ unsafe fn usd_shape(f: *mut c_void, m: *mut Model, index: i32) -> bool {
             let mut i: i32 = 0;
             while i < (*g).n {
                 {
-                    let t: *mut f32 = &raw mut (*(&raw mut (*w).v as *mut Vertex)
-                        .offset(i as isize))
-                    .uv as *mut f32;
+                    let t: *mut f32 = &raw mut (*w).v[i as usize].uv as *mut f32;
                     fprintf(
                         f,
                         c"%s(%.9g,%.9g)".as_ptr().cast_mut(),
@@ -2823,7 +2762,7 @@ unsafe fn usd_model(f: *mut c_void, m: *mut Model) -> bool {
 }
 
 unsafe fn zip_model(f: *mut c_void, m: *mut Model, stem: *mut i8) -> bool {
-    let mut a: Archive = zeroed::<Archive>();
+    let mut a: Archive = Archive::default();
     let file: *mut c_void = scratch_stream();
     if file.is_null() {
         return false;
@@ -3049,7 +2988,7 @@ unsafe fn obj_pair(obj: *mut c_void, tmp: *mut u16, path: *mut u16, m: *mut Mode
 }
 
 unsafe fn write_scene(f: *mut c_void, m: *mut Model, path: *mut u16) -> bool {
-    if (archive_model((*m).options) as i32) != 0 || (*m).cmd == USDZ_FILE {
+    if (archive_model(PlanRef::from_raw((*m).options)) as i32) != 0 || (*m).cmd == USDZ_FILE {
         let base: *mut u16 = filename_part(path);
         let ext: *mut u16 = wcsrchr(base, 46u16);
         let mut name: [i8; 256] = [0; 256];
@@ -3067,7 +3006,7 @@ unsafe fn write_scene(f: *mut c_void, m: *mut Model, path: *mut u16) -> bool {
             null_mut::<i8>(),
             null_mut::<i32>(),
         );
-        (*(&raw mut name as *mut i8).offset(n as isize)) = 0 as i8;
+        name[n as usize] = 0 as i8;
         safe_token(&raw mut name as *mut i8);
         return zip_model(
             f,
@@ -3103,7 +3042,7 @@ pub unsafe extern "C" fn save_model(path: *mut u16, options: *mut Json) -> bool 
     if type_.is_null() {
         return false;
     }
-    let mut out: FileOutput = zeroed::<FileOutput>();
+    let mut out: FileOutput = FileOutput::default();
     let f: *mut c_void = begin_output(&raw mut out, path);
     if f.is_null() {
         return false;
@@ -3124,7 +3063,7 @@ pub unsafe extern "C" fn save_model(path: *mut u16, options: *mut Json) -> bool 
     let ext: *mut u16 = wcsrchr(filename_part(path), 46u16);
     if !m.fail
         && m.cmd == OBJ_FILE
-        && !archive_model(options)
+        && !archive_model(PlanRef::from_raw(options))
         && !ext.is_null()
         && _wcsicmp(ext, wide_ptr!(".obj")) == 0
     {
@@ -3141,7 +3080,7 @@ pub unsafe extern "C" fn save_model(path: *mut u16, options: *mut Json) -> bool 
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ModelDialog {
     pub base: *mut Json,
     pub box_: ModelBounds,
@@ -3163,7 +3102,7 @@ unsafe extern "C" fn model_edit(h: *mut c_void, edits: *mut Json, user: *mut c_v
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if flag(o, *(&raw mut keys as *mut *mut i8).offset(i as isize)) {
+            if flag(o, keys[i as usize]) {
                 mask |= 1u32 << i;
             }
             i += 1;
@@ -3250,7 +3189,7 @@ unsafe fn choose_model_path(o: *mut Json, converter: *mut u16) -> bool {
     }
     let dwg: bool =
         (*type_).command == DXF3D_FILE && (flag(o, c"dwg".as_ptr().cast_mut()) as i32) != 0;
-    let zip: bool = archive_model(o);
+    let zip: bool = archive_model(PlanRef::from_raw(o));
     if (dwg as i32) != 0 && (*converter) == 0 {
         notice(wide_ptr!(
             "DWG requires ODA File Converter. Install it in Program Files or export a 3D DXF."
@@ -3320,7 +3259,7 @@ unsafe fn choose_model_path(o: *mut Json, converter: *mut u16) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn export_model(command: i32) -> bool {
-    static mut saved: *mut i8 = unsafe { null_mut::<i8>() };
+    static mut saved: *mut i8 = null_mut::<i8>();
     let o: *mut Json = if !saved.is_null() {
         parse(saved, strlen(saved))
     } else {
@@ -3333,12 +3272,8 @@ pub unsafe extern "C" fn export_model(command: i32) -> bool {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[ModelFormat; 8]>() / size_of::<ModelFormat>()) as i32)) {
-                if (*(&raw mut formats as *mut ModelFormat).offset(i as isize)).command == command {
-                    setstr(
-                        o,
-                        c"format".as_ptr().cast_mut(),
-                        (*(&raw mut formats as *mut ModelFormat).offset(i as isize)).name,
-                    );
+                if formats[i as usize].command == command {
+                    setstr(o, c"format".as_ptr().cast_mut(), formats[i as usize].name);
                 }
                 i += 1;
             }
@@ -3346,12 +3281,12 @@ pub unsafe extern "C" fn export_model(command: i32) -> bool {
     }
     let mut converter: [u16; 260] = [0; 260];
     if !find_converter(&raw mut converter as *mut u16) {
-        (*(&raw mut converter as *mut u16).offset(0isize)) = 0u16;
+        converter[0] = 0u16;
     }
-    let mut fields: [Setting; 13] = [Setting { page: wide_ptr!("Format"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("Model format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"glb=Binary glTF (.glb)|gltf=glTF with embedded textures (.gltf)|dae=COLLADA (.dae)|obj=Wavefront OBJ + MTL|3ds=3D Studio (.3ds)|dxf=AutoCAD 3D DWG/DXF|stl=STL for 3D printing|usdz=USDZ for AR Quick Look".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("OBJ, 3DS and CAD units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"m=Meters|cm=Centimeters|mm=Millimeters|in=Inches|ft=Feet".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("STL print scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"1=Full size (1:1)|24=1:24|48=1:48|50=1:50|96=1:96|100=1:100|200=1:200".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"zip".as_ptr().cast_mut(), label: wide_ptr!("ZIP with textures (OBJ, DAE)"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"dwg".as_ptr().cast_mut(), label:  if  ( *( &raw mut converter  as *mut u16)  as i32) != 0  { wide_ptr!("Save as DWG (ODA)") } else { wide_ptr!("DWG (needs ODA)") } , type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"dwgVersion".as_ptr().cast_mut(), label: wide_ptr!("DWG version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"ACAD2018=AutoCAD 2018|ACAD2013=AutoCAD 2013|ACAD2010=AutoCAD 2010|ACAD2007=AutoCAD 2007|ACAD2004=AutoCAD 2004|ACAD2000=AutoCAD 2000".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Format"), path: c"_zip".as_ptr().cast_mut(), label: wide_ptr!("Without ZIP"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"OBJ + MTL or DAE, colors only.".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Include"), path: c"terrain".as_ptr().cast_mut(), label: wide_ptr!("Terrain, site and plants"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Include"), path: c"furniture".as_ptr().cast_mut(), label: wide_ptr!("Furniture, fixtures, cabinets"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Include"), path: c"roof".as_ptr().cast_mut(), label: wide_ptr!("Roof"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Include"), path: c"visibleOnly".as_ptr().cast_mut(), label: wide_ptr!("Visible 3D layers only"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Include"), path: c"currentFloorOnly".as_ptr().cast_mut(), label: wide_ptr!("Current floor only"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Include"), path: c"_floor".as_ptr().cast_mut(), label: wide_ptr!("Current floor"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(floor_data(), c"name".as_ptr().cast_mut()), ..zeroed() }];
+    let mut fields: [Setting; 13] = [Setting { page: wide_ptr!("Format"), path: c"format".as_ptr().cast_mut(), label: wide_ptr!("Model format"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"glb=Binary glTF (.glb)|gltf=glTF with embedded textures (.gltf)|dae=COLLADA (.dae)|obj=Wavefront OBJ + MTL|3ds=3D Studio (.3ds)|dxf=AutoCAD 3D DWG/DXF|stl=STL for 3D printing|usdz=USDZ for AR Quick Look".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"units".as_ptr().cast_mut(), label: wide_ptr!("OBJ, 3DS and CAD units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"m=Meters|cm=Centimeters|mm=Millimeters|in=Inches|ft=Feet".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("STL print scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"1=Full size (1:1)|24=1:24|48=1:48|50=1:50|96=1:96|100=1:100|200=1:200".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"zip".as_ptr().cast_mut(), label: wide_ptr!("ZIP with textures (OBJ, DAE)"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"dwg".as_ptr().cast_mut(), label:  if  ( *( &raw mut converter  as *mut u16)  as i32) != 0  { wide_ptr!("Save as DWG (ODA)") } else { wide_ptr!("DWG (needs ODA)") } , type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"dwgVersion".as_ptr().cast_mut(), label: wide_ptr!("DWG version"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"ACAD2018=AutoCAD 2018|ACAD2013=AutoCAD 2013|ACAD2010=AutoCAD 2010|ACAD2007=AutoCAD 2007|ACAD2004=AutoCAD 2004|ACAD2000=AutoCAD 2000".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Format"), path: c"_zip".as_ptr().cast_mut(), label: wide_ptr!("Without ZIP"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"OBJ + MTL or DAE, colors only.".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"terrain".as_ptr().cast_mut(), label: wide_ptr!("Terrain, site and plants"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"furniture".as_ptr().cast_mut(), label: wide_ptr!("Furniture, fixtures, cabinets"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"roof".as_ptr().cast_mut(), label: wide_ptr!("Roof"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"visibleOnly".as_ptr().cast_mut(), label: wide_ptr!("Visible 3D layers only"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"currentFloorOnly".as_ptr().cast_mut(), label: wide_ptr!("Current floor only"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Include"), path: c"_floor".as_ptr().cast_mut(), label: wide_ptr!("Current floor"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: text(floor_data(), c"name".as_ptr().cast_mut()), ..Default::default() }];
     let mut state: ModelDialog = ModelDialog {
         base: o,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Export 3D Model"),
@@ -3359,7 +3294,7 @@ pub unsafe extern "C" fn export_model(command: i32) -> bool {
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32),
         owner: app.main,
-        ..zeroed()
+        ..Default::default()
     };
     ui.context = &raw mut state as *mut c_void;
     ui.on_edit = model_edit as *mut c_void;

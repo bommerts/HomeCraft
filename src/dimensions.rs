@@ -3,16 +3,12 @@ use crate::*;
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_count(d: *mut Json) -> i32 {
-    return if (is(
-        d,
-        c"kind".as_ptr().cast_mut(),
-        c"angular".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
+    let d = PlanRef::from_raw(d);
+
+    return if (d.is(c"kind", c"angular") as i32) != 0 {
         3
     } else {
-        (2 + count(get(d, c"mid".as_ptr().cast_mut())))
+        (2 + d.field(c"mid").count())
     };
 }
 
@@ -140,28 +136,18 @@ pub unsafe extern "C" fn dim_extension(d: *mut Json, i: i32) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_axis(d: *mut Json) -> V {
-    if is(
-        d,
-        c"kind".as_ptr().cast_mut(),
-        c"horizontal".as_ptr().cast_mut(),
-    ) {
+    let d = PlanRef::from_raw(d);
+
+    if d.is(c"kind", c"horizontal") {
         return v(1.0f64, 0.0f64);
     }
-    if is(
-        d,
-        c"kind".as_ptr().cast_mut(),
-        c"vertical".as_ptr().cast_mut(),
-    ) {
+    if d.is(c"kind", c"vertical") {
         return v(0.0f64, 1.0f64);
     }
-    if is(
-        d,
-        c"kind".as_ptr().cast_mut(),
-        c"linear".as_ptr().cast_mut(),
-    ) {
-        return rotate(v(1.0f64, 0.0f64), num(d, c"dir".as_ptr().cast_mut()));
+    if d.is(c"kind", c"linear") {
+        return rotate(v(1.0f64, 0.0f64), d.num(c"dir"));
     }
-    return unit(vec(d));
+    return unit(d.direction());
 }
 
 #[no_mangle]
@@ -230,15 +216,13 @@ pub unsafe extern "C" fn dim_insert(d: *mut Json, q: V, anchor: *mut Json) -> i3
         let mut k: i32 = 0;
         'cycle1: while k < 2 {
             {
-                if get(d, *(&raw mut keys as *mut *mut i8).offset(k as isize)).is_null()
-                    && (k != 0 || anchor.is_null())
-                {
+                if get(d, keys[k as usize]).is_null() && (k != 0 || anchor.is_null()) {
                     {
                         k += 1;
                         continue 'cycle1;
                     }
                 }
-                let a: *mut Json = slots(d, *(&raw mut keys as *mut *mut i8).offset(k as isize), n);
+                let a: *mut Json = slots(d, keys[k as usize], n);
                 push(a, at(a, n - 1));
                 (*(*a).child.offset((n - 1) as isize)) = if k == 0 && !anchor.is_null() {
                     copy(anchor)
@@ -293,7 +277,7 @@ pub unsafe extern "C" fn dim_remove(d: *mut Json, index: i32) -> bool {
         let mut k: i32 = 0;
         while k < 2 {
             {
-                let a: *mut Json = get(d, *(&raw mut keys as *mut *mut i8).offset(k as isize));
+                let a: *mut Json = get(d, keys[k as usize]);
                 if index < count(a) {
                     remove_at(a, index);
                 }
@@ -309,7 +293,7 @@ pub unsafe extern "C" fn dim_remove(d: *mut Json, index: i32) -> bool {
                     }
                 }
                 if !used {
-                    unset(d, *(&raw mut keys as *mut *mut i8).offset(k as isize));
+                    unset(d, keys[k as usize]);
                 }
             }
             k += 1;
@@ -364,7 +348,7 @@ unsafe fn format_unit(p: *mut Json, f: *mut Json) -> *mut i8 {
         ) as i32)
             != 0
     {
-        (*(&raw mut unit_names as *mut *mut i8).offset(units(p) as isize))
+        unit_names[units(p) as usize]
     } else {
         text(f, c"units".as_ptr().cast_mut())
     };
@@ -608,7 +592,7 @@ pub unsafe extern "C" fn dim_number(p: *mut Json, fmt: *mut Json, value: f64, ou
     );
 }
 
-unsafe fn upright(angle: f64) -> f64 {
+fn upright(angle: f64) -> f64 {
     let mut r: f64 = atan2(sin(angle), cos(angle));
     if r >= 3.141592653589793f64 / 2.0f64 - 1e-09f64 {
         r -= 3.141592653589793f64;
@@ -789,19 +773,17 @@ unsafe fn dim_label(
                             n += len;
                             q = q.add(1);
                         } else {
-                            (*(&raw mut label as *mut i8).offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                            label[{
+                                let old = n;
+                                n += 1;
                                 old
-                            }
-                                as isize)) = *q;
+                            } as usize] = *q;
                         }
                     }
                     q = q.add(1);
                 }
             }
-            (*(&raw mut label as *mut i8).offset(n as isize)) = 0 as i8;
+            label[n as usize] = 0 as i8;
         } else {
             strcpy(&raw mut label as *mut i8, &raw mut marked as *mut i8);
         }
@@ -962,31 +944,29 @@ unsafe fn resolved_style(p: *mut Json, d: *mut Json) -> *mut Json {
         get(settings(p), c"dimStyle".as_ptr().cast_mut()),
         d,
     ];
-    static mut keys: [*mut i8; 21] = unsafe {
-        [
-            c"textSize".as_ptr().cast_mut(),
-            c"textPos".as_ptr().cast_mut(),
-            c"arrow".as_ptr().cast_mut(),
-            c"arrowSize".as_ptr().cast_mut(),
-            c"extGap".as_ptr().cast_mut(),
-            c"extOver".as_ptr().cast_mut(),
-            c"extMode".as_ptr().cast_mut(),
-            c"extToward".as_ptr().cast_mut(),
-            c"color".as_ptr().cast_mut(),
-            c"weight".as_ptr().cast_mut(),
-            c"rounding".as_ptr().cast_mut(),
-            c"roundPlus".as_ptr().cast_mut(),
-            c"roundTilde".as_ptr().cast_mut(),
-            c"leader".as_ptr().cast_mut(),
-            c"leaderArrow".as_ptr().cast_mut(),
-            c"centerOffset".as_ptr().cast_mut(),
-            c"centerSameAngle".as_ptr().cast_mut(),
-            c"textBold".as_ptr().cast_mut(),
-            c"textItalic".as_ptr().cast_mut(),
-            c"textColor".as_ptr().cast_mut(),
-            c"textFill".as_ptr().cast_mut(),
-        ]
-    };
+    const KEYS: [*mut i8; 21] = [
+        c"textSize".as_ptr().cast_mut(),
+        c"textPos".as_ptr().cast_mut(),
+        c"arrow".as_ptr().cast_mut(),
+        c"arrowSize".as_ptr().cast_mut(),
+        c"extGap".as_ptr().cast_mut(),
+        c"extOver".as_ptr().cast_mut(),
+        c"extMode".as_ptr().cast_mut(),
+        c"extToward".as_ptr().cast_mut(),
+        c"color".as_ptr().cast_mut(),
+        c"weight".as_ptr().cast_mut(),
+        c"rounding".as_ptr().cast_mut(),
+        c"roundPlus".as_ptr().cast_mut(),
+        c"roundTilde".as_ptr().cast_mut(),
+        c"leader".as_ptr().cast_mut(),
+        c"leaderArrow".as_ptr().cast_mut(),
+        c"centerOffset".as_ptr().cast_mut(),
+        c"centerSameAngle".as_ptr().cast_mut(),
+        c"textBold".as_ptr().cast_mut(),
+        c"textItalic".as_ptr().cast_mut(),
+        c"textColor".as_ptr().cast_mut(),
+        c"textFill".as_ptr().cast_mut(),
+    ];
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 21]>() / size_of::<*mut i8>()) as i32)) {
@@ -995,16 +975,9 @@ unsafe fn resolved_style(p: *mut Json, d: *mut Json) -> *mut Json {
                     let mut i: i32 = 2;
                     'cycle2: while i >= 0 {
                         {
-                            let e: *mut Json = get(
-                                *(&raw mut sets as *mut *mut Json).offset(i as isize),
-                                *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                            );
+                            let e: *mut Json = get(sets[i as usize], KEYS[k as usize]);
                             if !e.is_null() {
-                                put(
-                                    s,
-                                    *(&raw mut keys as *mut *mut i8).offset(k as isize),
-                                    copy(e),
-                                );
+                                put(s, KEYS[k as usize], copy(e));
                                 break 'cycle2;
                             }
                         }
@@ -1028,10 +1001,7 @@ unsafe fn resolved_style(p: *mut Json, d: *mut Json) -> *mut Json {
                 {
                     let mut j: i32 = 0;
                     while j < 3 {
-                        merge_fields(
-                            fmt,
-                            get(*(&raw mut sets as *mut *mut Json).offset(j as isize), key),
-                        );
+                        merge_fields(fmt, get(sets[j as usize], key));
                         j += 1;
                     }
                 }
@@ -1086,9 +1056,8 @@ unsafe fn linear_feet(d: *mut Json, l: *mut DimLayout, n: i32) {
                     }
                 } else {
                     (*(*l).feet.offset({
-                        let place = &raw mut (*l).n;
-                        let old = *place;
-                        *place += 1;
+                        let old = (*l).n;
+                        (*l).n += 1;
                         old
                     } as isize)) = f;
                 }
@@ -1148,7 +1117,7 @@ unsafe fn linear_feet(d: *mut Json, l: *mut DimLayout, n: i32) {
     }
 }
 
-unsafe fn snap_dist(value: f64, step: f64) -> f64 {
+fn snap_dist(value: f64, step: f64) -> f64 {
     return if step > 0.0f64 {
         (floor(value / step + 0.5f64) * step)
     } else {
@@ -1158,7 +1127,7 @@ unsafe fn snap_dist(value: f64, step: f64) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_layout(p: *mut Json, d: *mut Json) -> DimLayout {
-    let mut l: DimLayout = zeroed::<DimLayout>();
+    let mut l: DimLayout = DimLayout::default();
     let n: i32 = dim_count(d);
     if n < 2
         || n > DIM_MAX_POINTS
@@ -1418,13 +1387,13 @@ pub unsafe extern "C" fn free_dim_layout(l: *mut DimLayout) {
     free((*l).feet as *mut c_void);
     free((*l).texts as *mut c_void);
     drop((*l).style);
-    (*l) = zeroed::<DimLayout>();
+    (*l) = DimLayout::default();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_bounds(p: *mut Json, d: *mut Json) -> Bounds {
     let mut l: DimLayout = dim_layout(p, d);
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < l.n {

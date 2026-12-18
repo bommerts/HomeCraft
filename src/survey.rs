@@ -1,5 +1,5 @@
 use crate::*;
-unsafe fn positive_degrees(mut d: f64) -> f64 {
+fn positive_degrees(mut d: f64) -> f64 {
     d = fmod(d, 360.0f64);
     return if d < 0.0f64 { (d + 360.0f64) } else { d };
 }
@@ -16,9 +16,8 @@ unsafe fn trimmed(mut p: *mut i8) -> *mut i8 {
     let mut n: usize = strlen(p);
     while n != 0 && isspace((*p.offset((n - 1usize) as isize) as u8) as i32) != 0 {
         (*p.offset({
-            let place = &raw mut n;
-            *place -= 1;
-            *place
+            n -= 1;
+            n
         } as isize)) = 0 as i8;
     }
     return p;
@@ -138,7 +137,7 @@ unsafe fn dms(mut p: *mut i8, out: *mut f64) -> bool {
         if unit0 < next || (unit0 != 0 && n >= 60.0f64) {
             return false;
         }
-        (*(&raw mut vals as *mut f64).offset(unit0 as isize)) = n;
+        vals[unit0 as usize] = n;
         next = unit0 + 1;
         p = spaces(p);
         if (*p as i32) == 45 || (*p as i32) == 44 {
@@ -148,9 +147,7 @@ unsafe fn dms(mut p: *mut i8, out: *mut f64) -> bool {
             }
         }
     }
-    (*out) = (*(&raw mut vals as *mut f64).offset(0isize))
-        + (*(&raw mut vals as *mut f64).offset(1isize)) / 60.0f64
-        + (*(&raw mut vals as *mut f64).offset(2isize)) / 3600.0f64;
+    (*out) = vals[0] + vals[1] / 60.0f64 + vals[2] / 3600.0f64;
     return next > 0;
 }
 
@@ -249,7 +246,7 @@ pub unsafe extern "C" fn read_bearing(s: *mut i8, angle: *mut f64) -> bool {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(p, *(&raw mut due as *mut *mut i8).offset(i as isize)) == 0 {
+            if strcmp(p, due[i as usize]) == 0 {
                 (*angle) = ((i % 4) as f64) * 90.0f64;
                 return true;
             }
@@ -300,7 +297,7 @@ pub unsafe extern "C" fn read_bearing(s: *mut i8, angle: *mut f64) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn survey_leg(bearing: f64, distance: f64, north: f64) -> V {
+pub extern "C" fn survey_leg(bearing: f64, distance: f64, north: f64) -> V {
     let r: f64 = ((bearing + north) * 3.141592653589793f64) / 180.0f64;
     return mul(v(sin(r), -cos(r)), distance);
 }
@@ -385,6 +382,21 @@ struct SurveyFile {
     pub header: [[i8; 112]; 64],
     pub first_row: bool,
 }
+impl Default for SurveyFile {
+    fn default() -> Self {
+        Self {
+            axis: [0; 3],
+            columns: 0,
+            valid: 0,
+            skipped: 0,
+            samples: [[0.0; 64]; 20],
+            delimiter: 0,
+            header: [[0; 112]; 64],
+            first_row: false,
+        }
+    }
+}
+
 unsafe fn columns(mut s: *mut i8, delim: i8, values: *mut *mut i8) -> i32 {
     let mut n: i32 = 0;
     'cycle1: while n < SURVEY_COLUMNS {
@@ -424,9 +436,8 @@ unsafe fn columns(mut s: *mut i8, delim: i8, values: *mut *mut i8) -> i32 {
             val = val.add(1);
         }
         (*values.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = val;
         if last {
@@ -444,17 +455,16 @@ unsafe fn header_axis(key: *mut i8) -> i32 {
         let mut p: *mut i8 = key;
         while ((*p as i32) != 0 && n < 63) {
             if isalpha((*p as u8) as i32) != 0 {
-                (*(&raw mut name as *mut i8).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                name[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = tolower((*p as u8) as i32) as i8;
+                } as usize] = tolower((*p as u8) as i32) as i8;
             }
             p = p.add(1);
         }
     }
-    (*(&raw mut name as *mut i8).offset(n as isize)) = 0 as i8;
+    name[n as usize] = 0 as i8;
     let mut opts: [[*mut i8; 10]; 3] = [
         {
             let mut values = [null_mut::<i8>(); 10];
@@ -597,15 +607,14 @@ unsafe fn survey_row(
             'cycle3: while k < SURVEY_COLUMNS {
                 {
                     (*values.offset(k as isize)) = f32::NAN as f64;
-                    if k >= n || (*(*(&raw mut cells as *mut *mut i8).offset(k as isize))) == 0 {
+                    if k >= n || (*cells[k as usize]) == 0 {
                         {
                             k += 1;
                             continue 'cycle3;
                         }
                     }
                     let mut end: *mut i8 = null_mut::<i8>();
-                    let start: *mut i8 =
-                        spaces(*(&raw mut cells as *mut *mut i8).offset(k as isize));
+                    let start: *mut i8 = spaces(cells[k as usize]);
                     let x: f64 = strtod(start, &raw mut end);
                     if (end > start
                         && (*spaces(end)) == 0
@@ -634,18 +643,11 @@ unsafe fn survey_row(
                                         as *mut i8,
                                     size_of::<[i8; 112]>(),
                                     c"%s".as_ptr().cast_mut(),
-                                    *(&raw mut cells as *mut *mut i8).offset(k as isize),
+                                    cells[k as usize],
                                 );
-                                let axis: i32 = header_axis(
-                                    *(&raw mut cells as *mut *mut i8).offset(k as isize),
-                                );
-                                if (axis >= 0
-                                    && (*(&raw mut (*state).axis as *mut i32)
-                                        .offset(axis as isize))
-                                        < 0)
-                                {
-                                    (*(&raw mut (*state).axis as *mut i32).offset(axis as isize)) =
-                                        k;
+                                let axis: i32 = header_axis(cells[k as usize]);
+                                if (axis >= 0 && (*state).axis[axis as usize] < 0) {
+                                    (*state).axis[axis as usize] = k;
                                 }
                             }
                             k += 1;
@@ -669,7 +671,7 @@ unsafe fn survey_guess(file: *mut c_void, info: *mut SurveyFile) -> bool {
     {
         let mut j: i32 = 0;
         while j < 3 {
-            (*(&raw mut (*info).axis as *mut i32).offset(j as isize)) = -1i32;
+            (*info).axis[j as usize] = -1i32;
             j += 1;
         }
     }
@@ -684,10 +686,7 @@ unsafe fn survey_guess(file: *mut c_void, info: *mut SurveyFile) -> bool {
     if (*info).valid == 0 || fseek(file, 0, 0) != 0 {
         return false;
     }
-    if ((*(&raw mut (*info).axis as *mut i32).offset(0isize)) < 0
-        || (*(&raw mut (*info).axis as *mut i32).offset(1isize)) < 0
-        || (*(&raw mut (*info).axis as *mut i32).offset(2isize)) < 0)
-    {
+    if ((*info).axis[0] < 0 || (*info).axis[1] < 0 || (*info).axis[2] < 0) {
         let mut indexes: [i32; 64] = {
             let mut values = [0; 64];
             values[0] = 0;
@@ -721,26 +720,20 @@ unsafe fn survey_guess(file: *mut c_void, info: *mut SurveyFile) -> bool {
                         }
                     }
                     if good {
-                        (*(&raw mut indexes as *mut i32).offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                        indexes[{
+                            let old = n;
+                            n += 1;
                             old
-                        }
-                            as isize)) = k;
+                        } as usize] = k;
                     }
                 }
                 k += 1;
             }
         }
-        let pnez: bool =
-            n >= 4 && (ids as i32) != 0 && (*(&raw mut indexes as *mut i32).offset(0isize)) == 0;
-        (*(&raw mut (*info).axis as *mut i32).offset(0isize)) = *(&raw mut indexes as *mut i32)
-            .offset((if (pnez as i32) != 0 { 2 } else { 0 }) as isize);
-        (*(&raw mut (*info).axis as *mut i32).offset(1isize)) =
-            *(&raw mut indexes as *mut i32).offset(1isize);
-        (*(&raw mut (*info).axis as *mut i32).offset(2isize)) = *(&raw mut indexes as *mut i32)
-            .offset((if (pnez as i32) != 0 { 3 } else { 2 }) as isize);
+        let pnez: bool = n >= 4 && (ids as i32) != 0 && indexes[0] == 0;
+        (*info).axis[0] = indexes[(if (pnez as i32) != 0 { 2 } else { 0 }) as usize];
+        (*info).axis[1] = indexes[1];
+        (*info).axis[2] = indexes[(if (pnez as i32) != 0 { 3 } else { 2 }) as usize];
     }
     (*info).first_row = false;
     (*info).valid = {
@@ -758,7 +751,7 @@ struct SurveyPoint {
     pub z: f64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SurveyCloud {
     pub data: *mut SurveyPoint,
     pub bounds: Bounds,
@@ -772,41 +765,17 @@ struct SurveyCloud {
     pub distant: bool,
     pub error: *mut u16,
 }
-unsafe fn survey_scale(options: *mut Json) -> f64 {
-    return if (is(
-        options,
-        c"unit".as_ptr().cast_mut(),
-        c"usft".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
+fn survey_scale(options: PlanRef<'_>) -> f64 {
+    return if (options.is(c"unit", c"usft") as i32) != 0 {
         12.000024000048f64
     } else {
-        (if (is(
-            options,
-            c"unit".as_ptr().cast_mut(),
-            c"m".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
+        (if (options.is(c"unit", c"m") as i32) != 0 {
             (1.0f64 / 0.0254f64)
         } else {
-            (if (is(
-                options,
-                c"unit".as_ptr().cast_mut(),
-                c"mm".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
+            (if (options.is(c"unit", c"mm") as i32) != 0 {
                 (1.0f64 / 25.4f64)
             } else {
-                ((if (is(
-                    options,
-                    c"unit".as_ptr().cast_mut(),
-                    c"in".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
+                ((if (options.is(c"unit", c"in") as i32) != 0 {
                     1
                 } else {
                     12
@@ -855,37 +824,27 @@ unsafe fn scan_cloud(
         let mut i: i32 = 0;
         while i < 3 {
             {
-                (*(&raw mut info.axis as *mut i32).offset(i as isize)) = survey_axis(
-                    options,
-                    *(&raw mut axes as *mut *mut i8).offset(i as isize),
-                    *(&raw mut (*source).axis as *mut i32).offset(i as isize),
-                );
-                if ((*(&raw mut info.axis as *mut i32).offset(i as isize)) < 0
-                    || (*(&raw mut info.axis as *mut i32).offset(i as isize)) >= info.columns)
-                {
+                info.axis[i as usize] =
+                    survey_axis(options, axes[i as usize], (*source).axis[i as usize]);
+                if (info.axis[i as usize] < 0 || info.axis[i as usize] >= info.columns) {
                     return wide_ptr!("Choose a valid column for each coordinate.");
                 }
                 if !summary.is_null() {
                     setnum(
                         summary,
-                        *(&raw mut axes as *mut *mut i8).offset(i as isize),
-                        ((*(&raw mut info.axis as *mut i32).offset(i as isize)) + 1) as f64,
+                        axes[i as usize],
+                        (info.axis[i as usize] + 1) as f64,
                     );
                 }
             }
             i += 1;
         }
     }
-    if (*(&raw mut info.axis as *mut i32).offset(0isize))
-        == (*(&raw mut info.axis as *mut i32).offset(1isize))
-        || (*(&raw mut info.axis as *mut i32).offset(1isize))
-            == (*(&raw mut info.axis as *mut i32).offset(2isize))
-        || (*(&raw mut info.axis as *mut i32).offset(2isize))
-            == (*(&raw mut info.axis as *mut i32).offset(0isize))
+    if info.axis[0] == info.axis[1] || info.axis[1] == info.axis[2] || info.axis[2] == info.axis[0]
     {
         return wide_ptr!("Choose separate columns for easting, northing and elevation.");
     }
-    let scale: f64 = survey_scale(options);
+    let scale: f64 = survey_scale(PlanRef::from_raw(options));
     let north: bool = option(options, c"northUp".as_ptr().cast_mut(), true);
     let center: bool = (if !get(options, c"place".as_ptr().cast_mut()).is_null() {
         (!is(
@@ -897,15 +856,11 @@ unsafe fn scan_cloud(
         (flag(options, c"center".as_ptr().cast_mut()) as i32)
     }) != 0;
     let mut row: [f64; 64] = [0.0; 64];
-    let mut raw: Bounds = zeroed::<Bounds>();
+    let mut raw: Bounds = Bounds::default();
     'cycle2: while survey_row(file, &raw mut info, &raw mut row as *mut f64, false) != 0 {
-        let x: f64 = *(&raw mut row as *mut f64)
-            .offset(*(&raw mut info.axis as *mut i32).offset(0isize) as isize);
-        let y: f64 = *(&raw mut row as *mut f64)
-            .offset(*(&raw mut info.axis as *mut i32).offset(1isize) as isize);
-        let z: f64 = (*(&raw mut row as *mut f64)
-            .offset(*(&raw mut info.axis as *mut i32).offset(2isize) as isize))
-            * scale;
+        let x: f64 = row[info.axis[0] as usize];
+        let y: f64 = row[info.axis[1] as usize];
+        let z: f64 = row[info.axis[2] as usize] * scale;
         let q: V = v(
             x * scale,
             y * (if (north as i32) != 0 { (-scale) } else { scale }),
@@ -961,9 +916,8 @@ unsafe fn scan_cloud(
             raw.hi = v(fmax(raw.hi.x, q.x), fmax(raw.hi.y, q.y));
         }
         (*(*out).data.offset({
-            let place = &raw mut (*out).n;
-            let old = *place;
-            *place += 1;
+            let old = (*out).n;
+            (*out).n += 1;
             old
         } as isize)) = SurveyPoint { p: q, z: z };
     }
@@ -1059,7 +1013,7 @@ pub unsafe extern "C" fn survey_points(
     options: *mut Json,
     summary: *mut Json,
 ) -> *mut Json {
-    let mut info: SurveyFile = zeroed::<SurveyFile>();
+    let mut info: SurveyFile = SurveyFile::default();
     if !summary.is_null() {
         let mut keys: [*mut i8; 6] = [
             c"x".as_ptr().cast_mut(),
@@ -1072,7 +1026,7 @@ pub unsafe extern "C" fn survey_points(
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                unset(summary, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                unset(summary, keys[i as usize]);
                 i += 1;
             }
         }
@@ -1080,7 +1034,7 @@ pub unsafe extern "C" fn survey_points(
     if file.is_null() || !survey_guess(file, &raw mut info) {
         return null_mut::<Json>();
     }
-    let mut cloud: SurveyCloud = zeroed::<SurveyCloud>();
+    let mut cloud: SurveyCloud = SurveyCloud::default();
     let error: *mut u16 = scan_cloud(file, &raw mut info, options, &raw mut cloud, summary);
     let mut points: *mut Json = null_mut::<Json>();
     if error.is_null() {
@@ -1116,7 +1070,7 @@ pub unsafe extern "C" fn show_site() {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SurveyImport {
     pub file: *mut c_void,
     pub info: SurveyFile,
@@ -1125,33 +1079,28 @@ struct SurveyImport {
     pub existing: i32,
 }
 unsafe fn survey_update(d: *mut SurveyImport, options: *mut Json) -> *mut u16 {
-    static mut keys: [*mut i8; 8] = unsafe {
-        [
-            c"x".as_ptr().cast_mut(),
-            c"y".as_ptr().cast_mut(),
-            c"z".as_ptr().cast_mut(),
-            c"unit".as_ptr().cast_mut(),
-            c"place".as_ptr().cast_mut(),
-            c"northUp".as_ptr().cast_mut(),
-            c"origin".as_ptr().cast_mut(),
-            c"view".as_ptr().cast_mut(),
-        ]
-    };
+    const KEYS: [*mut i8; 8] = [
+        c"x".as_ptr().cast_mut(),
+        c"y".as_ptr().cast_mut(),
+        c"z".as_ptr().cast_mut(),
+        c"unit".as_ptr().cast_mut(),
+        c"place".as_ptr().cast_mut(),
+        c"northUp".as_ptr().cast_mut(),
+        c"origin".as_ptr().cast_mut(),
+        c"view".as_ptr().cast_mut(),
+    ];
     let mut stamp: u64 = 0u64;
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            stamp = json_stamp(
-                stamp,
-                get(options, *(&raw mut keys as *mut *mut i8).offset(k as isize)),
-            );
+            stamp = json_stamp(stamp, get(options, KEYS[k as usize]));
             k += 1;
         }
     }
     if stamp != (*d).stamp || ((*d).cloud.n == 0 && (*d).cloud.error.is_null()) {
         (*d).stamp = stamp;
         free((*d).cloud.data as *mut c_void);
-        (*d).cloud = zeroed::<SurveyCloud>();
+        (*d).cloud = SurveyCloud::default();
         (*d).cloud.error = scan_cloud(
             (*d).file,
             &raw mut (*d).info,
@@ -1346,7 +1295,7 @@ unsafe fn import_data() {
     }
     let mut d: SurveyImport = SurveyImport {
         file: _wfopen(path, wide_ptr!("rb")),
-        ..zeroed()
+        ..Default::default()
     };
     if d.file.is_null() || !survey_guess(d.file, &raw mut d.info) {
         free(path as *mut c_void);
@@ -1411,11 +1360,8 @@ unsafe fn import_data() {
         while i < 3 {
             setstr(
                 opts,
-                *(&raw mut axes as *mut *mut i8).offset(i as isize),
-                id(at(
-                    names,
-                    *(&raw mut d.info.axis as *mut i32).offset(i as isize),
-                )),
+                axes[i as usize],
+                id(at(names, d.info.axis[i as usize])),
             );
             i += 1;
         }
@@ -1510,7 +1456,7 @@ unsafe fn import_data() {
             options: c"ft=Feet|usft=US survey feet|in=Inches|m=Meters|mm=Millimeters"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Terrain Data"),
@@ -1529,7 +1475,7 @@ unsafe fn import_data() {
                     .as_ptr()
                     .cast_mut()
             },
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Terrain Data"),
@@ -1537,28 +1483,28 @@ unsafe fn import_data() {
             label: wide_ptr!("North is up"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Terrain Data"),
             path: c"fit".as_ptr().cast_mut(),
             label: wide_ptr!("Fit perimeter to imported points"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Terrain Data"),
             path: c"replace".as_ptr().cast_mut(),
             label: wide_ptr!("Replace elevation points"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Terrain Data"),
             path: c"linear".as_ptr().cast_mut(),
             label: wide_ptr!("Use linear smoothing"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut caption: [u16; 512] = [0; 512];
@@ -1582,7 +1528,7 @@ unsafe fn import_data() {
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
         diagram: survey_diagram as *mut c_void,
         context: &raw mut d as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     'cycle3: while inspect_settings(&raw mut ui) {
         let error: *mut u16 = survey_update(&raw mut d, opts);
@@ -1704,7 +1650,7 @@ unsafe fn traverse_points(
                         continue 'cycle1;
                     }
                 }
-                let mut delta: V = zeroed::<V>();
+                let mut delta: V = V::default();
                 if strcmp(az, &raw mut (*leg).bearing as *mut i8) == 0
                     && strcmp(len, &raw mut (*leg).length as *mut i8) == 0
                 {
@@ -1770,7 +1716,7 @@ unsafe extern "C" fn parcel_diagram(
     FillRect(dc, &raw mut r, GetSysColorBrush(5));
     SetBkMode(dc, 1);
     SetTextColor(dc, GetSysColor(8));
-    let mut metrics: tagTEXTMETRICW = zeroed::<tagTEXTMETRICW>();
+    let mut metrics: tagTEXTMETRICW = tagTEXTMETRICW::default();
     GetTextMetricsW(dc, &raw mut metrics);
     let line: i32 = metrics.tmHeight + 3;
     let mut summary: tagRECT = tagRECT {
@@ -1864,7 +1810,7 @@ unsafe extern "C" fn parcel_diagram(
         (((1 | 0) | 2048) | 16) as u32,
     );
     if n >= 2 && summary.top > 36 && r.right >= 50 {
-        let mut box_: Bounds = zeroed::<Bounds>();
+        let mut box_: Bounds = Bounds::default();
         {
             let mut i: i32 = 0;
             while i < count(pts) {
@@ -2030,9 +1976,8 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
         num(o, c"setback".as_ptr().cast_mut()),
     );
     (*fields.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = Setting {
         page: wide_ptr!("Parcel"),
@@ -2042,12 +1987,11 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
         initial: start.x,
         min: -10000000.0f64,
         max: 10000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     (*fields.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = Setting {
         page: wide_ptr!("Parcel"),
@@ -2057,12 +2001,11 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
         initial: start.y,
         min: -10000000.0f64,
         max: 10000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     (*fields.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = Setting {
         page: wide_ptr!("Parcel"),
@@ -2070,24 +2013,22 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
         label: wide_ptr!("Close parcel"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     (*fields.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = Setting {
         page: wide_ptr!("Parcel"),
         path: c"label".as_ptr().cast_mut(),
         label: wide_ptr!("Label"),
         type_: LABEL,
-        ..zeroed()
+        ..Default::default()
     };
     (*fields.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = Setting {
         page: wide_ptr!("Parcel"),
@@ -2097,12 +2038,11 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
         initial: 0.0f64,
         min: 0.0f64,
         max: 2400.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     (*fields.offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+        let old = n;
+        n += 1;
         old
     } as isize)) = Setting {
         page: wide_ptr!("Parcel"),
@@ -2110,7 +2050,7 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
         label: wide_ptr!("Show bearings"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
@@ -2158,9 +2098,8 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
                                 },
                             );
                             (*fields.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = Setting {
                                 page: &raw mut (*leg).page as *mut u16,
@@ -2169,7 +2108,7 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
                                 label: (&raw mut (*leg).labels as *mut [u16; 56]).offset(j as isize)
                                     as *mut u16,
                                 type_: LABEL,
-                                ..zeroed()
+                                ..Default::default()
                             };
                         }
                         j += 1;
@@ -2226,7 +2165,7 @@ unsafe fn bearings(start: V, mut o: *mut Json, details: bool) {
         } else {
             (&raw mut (*info.offset(0isize)).page as *mut u16)
         },
-        ..zeroed()
+        ..Default::default()
     };
     ui.diagram = parcel_diagram as *mut c_void;
     ui.context = &raw mut tr as *mut c_void;

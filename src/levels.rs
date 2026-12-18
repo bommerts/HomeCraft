@@ -264,7 +264,7 @@ pub unsafe extern "C" fn derive_walls(
                     {
                         let mut j: i32 = 0;
                         while (j < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-                            unset(props, *(&raw mut strip as *mut *mut i8).offset(j as isize));
+                            unset(props, strip[j as usize]);
                             j += 1;
                         }
                     }
@@ -340,11 +340,8 @@ pub unsafe extern "C" fn derive_walls(
     drop(curves);
 }
 
-unsafe fn wall_peak(w: *mut Json) -> f64 {
-    return fmax(
-        num(w, c"height".as_ptr().cast_mut()),
-        num(w, c"heightB".as_ptr().cast_mut()),
-    );
+fn wall_peak(w: PlanRef<'_>) -> f64 {
+    return fmax(w.num(c"height"), w.num(c"heightB"));
 }
 
 // Compare only raised walls, using the last saved undo step as the baseline.
@@ -379,7 +376,7 @@ pub unsafe extern "C" fn raised_floor(d: *mut Document, top: *mut f64, hits: *mu
                         continue 'cycle1;
                     }
                 }
-                let mut rooms: Faces = zeroed::<Faces>();
+                let mut rooms: Faces = Faces::default();
                 let mut outlines: *mut Json = null_mut::<Json>();
                 let mut ready: bool = false;
                 {
@@ -388,7 +385,7 @@ pub unsafe extern "C" fn raised_floor(d: *mut Document, top: *mut f64, hits: *mu
                         {
                             let w: *mut Json = at(walls, j);
                             if (!is(w, c"levelId".as_ptr().cast_mut(), id(floor0))
-                                || wall_peak(w)
+                                || wall_peak(PlanRef::from_raw(w))
                                     <= num(floor0, c"height".as_ptr().cast_mut()) + 0.5f64
                                 || (is(
                                     w,
@@ -430,7 +427,10 @@ pub unsafe extern "C" fn raised_floor(d: *mut Document, top: *mut f64, hits: *mu
                             if !is(before, c"id".as_ptr().cast_mut(), id(w)) {
                                 before = find_id(original, id(w));
                             }
-                            if before.is_null() || wall_peak(w) <= wall_peak(before) + 0.01f64 {
+                            if before.is_null()
+                                || wall_peak(PlanRef::from_raw(w))
+                                    <= wall_peak(PlanRef::from_raw(before)) + 0.01f64
+                            {
                                 {
                                     j += 1;
                                     continue 'cycle2;
@@ -460,7 +460,7 @@ pub unsafe extern "C" fn raised_floor(d: *mut Document, top: *mut f64, hits: *mu
                                 }
                             }
                             if over {
-                                (*top) = fmax(*top, wall_peak(w));
+                                (*top) = fmax(*top, wall_peak(PlanRef::from_raw(w)));
                                 *hits += 1;
                             }
                         }
@@ -660,9 +660,8 @@ pub unsafe extern "C" fn floor_settings(p: *mut Json, index: i32, options: *mut 
             .is_null()
         {
             (*clean.offset({
-                let place = &raw mut n;
-                *place -= 1;
-                *place
+                n -= 1;
+                n
             } as isize)) = 0 as i8;
         }
         setstr(l, c"name".as_ptr().cast_mut(), clean);
@@ -673,7 +672,7 @@ pub unsafe extern "C" fn floor_settings(p: *mut Json, index: i32, options: *mut 
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct FloorEdit {
     pub ui: *mut Inspector,
     pub below: *mut Json,
@@ -695,7 +694,7 @@ unsafe extern "C" fn floor_diagram(
         plan: plan(),
         scale: 1.0f64,
         technique: 4,
-        ..zeroed()
+        ..Default::default()
     };
     preview.room = RoomSection {
         valid: true,
@@ -710,7 +709,7 @@ unsafe extern "C" fn floor_diagram(
         peak: height,
         upper: height + platform,
         platform: platform,
-        ..zeroed()
+        ..Default::default()
     };
     preview_paint(&raw mut preview, dc, r);
 }
@@ -879,27 +878,25 @@ unsafe fn edit_floor() {
         ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
         &raw mut title as *mut i8,
     );
-    let mut fields: [Setting; 9] = [zeroed::<Setting>(); 9];
+    let mut fields: [Setting; 9] = [Setting::default(); 9];
     let mut n: i32 = 0;
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Structure"),
         path: c"name".as_ptr().cast_mut(),
         label: wide_ptr!("Floor name"),
         type_: LABEL,
-        ..zeroed()
+        ..Default::default()
     };
     if can {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Structure"),
             path: c"elevation".as_ptr().cast_mut(),
             label: wide_ptr!("Floor elevation"),
@@ -907,15 +904,14 @@ unsafe fn edit_floor() {
             initial: z,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     } else {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Structure"),
             path: c"_floor".as_ptr().cast_mut(),
             label: if (floor0 as i32) != 0 {
@@ -928,16 +924,15 @@ unsafe fn edit_floor() {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut location as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if floor0 {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Structure"),
             path: c"_ceiling".as_ptr().cast_mut(),
             label: wide_ptr!("Ceiling elevation"),
@@ -945,15 +940,14 @@ unsafe fn edit_floor() {
             initial: z + num(l, c"height".as_ptr().cast_mut()),
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Structure"),
         path: c"height".as_ptr().cast_mut(),
         label: wide_ptr!("Rough ceiling height"),
@@ -961,15 +955,14 @@ unsafe fn edit_floor() {
         initial: 96.0f64,
         min: (if (floor0 as i32) != 0 { 24 } else { 1 }) as f64,
         max: 12000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if can {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Structure"),
             path: c"_below".as_ptr().cast_mut(),
             label: wide_ptr!("Ceiling height below"),
@@ -977,16 +970,15 @@ unsafe fn edit_floor() {
             initial: num(below, c"height".as_ptr().cast_mut()),
             min: 24.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !above.is_null() {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Structure"),
             path: c"_above".as_ptr().cast_mut(),
             label: wide_ptr!("Floor above"),
@@ -995,15 +987,14 @@ unsafe fn edit_floor() {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut info as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Structure"),
         path: c"floorThickness".as_ptr().cast_mut(),
         label: if (floor0 as i32) != 0 {
@@ -1015,14 +1006,13 @@ unsafe fn edit_floor() {
         initial: 12.0f64,
         min: 0.0f64,
         max: 1200.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Structure"),
         path: c"_walls".as_ptr().cast_mut(),
         label: wide_ptr!("Default wall heights"),
@@ -1031,7 +1021,7 @@ unsafe fn edit_floor() {
         min: 0.0f64,
         max: 0.0f64,
         options: c"Follow this floor's rough ceiling".as_ptr().cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
     if floor0 {
         setnum(
@@ -1052,9 +1042,9 @@ unsafe fn edit_floor() {
         above: above,
         location: &raw mut location as *mut i8,
         above_text: &raw mut info as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
-    let mut ui: Inspector = Inspector { title:   &raw mut wide_title  as *mut u16 , target: temp, fields:   &raw mut fields  as *mut Setting , count: n, diagram:  floor_diagram as *mut c_void , context:   &raw mut e  as *mut c_void , on_edit:  floor_edits as *mut c_void , help: wide_ptr!("The rough ceiling sets the usual height for rooms and walls on this floor. The floor above sits on this ceiling plus its floor structure. Raising the ceiling raises all floors above it. Floor 1 stays at zero. Editing an upper floor's elevation changes the ceiling below it."), ..zeroed() };
+    let mut ui: Inspector = Inspector { title:   &raw mut wide_title  as *mut u16 , target: temp, fields:   &raw mut fields  as *mut Setting , count: n, diagram:  floor_diagram as *mut c_void , context:   &raw mut e  as *mut c_void , on_edit:  floor_edits as *mut c_void , help: wide_ptr!("The rough ceiling sets the usual height for rooms and walls on this floor. The floor above sits on this ceiling plus its floor structure. Raising the ceiling raises all floors above it. Floor 1 stays at zero. Editing an upper floor's elevation changes the ceiling below it."), ..Default::default() };
     e.ui = &raw mut ui;
     if inspect_settings(&raw mut ui) {
         unset(temp, c"_ceiling".as_ptr().cast_mut());
@@ -1162,7 +1152,7 @@ unsafe fn build_floor(insert: bool) {
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name (blank to number)"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -1172,7 +1162,7 @@ unsafe fn build_floor(insert: bool) {
             initial: 96.0f64,
             min: 24.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -1182,13 +1172,13 @@ unsafe fn build_floor(insert: bool) {
             initial: 12.0f64,
             min: 0.01f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut e: FloorEdit = FloorEdit {
         below: at(a, index - 1),
         above: at(a, index),
-        ..zeroed()
+        ..Default::default()
     };
     let mut ui: Inspector = Inspector {
         title: if (insert as i32) != 0 {
@@ -1201,7 +1191,7 @@ unsafe fn build_floor(insert: bool) {
         count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
         diagram: floor_diagram as *mut c_void,
         context: &raw mut e as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let from: *mut Json = (if (is(
@@ -1320,14 +1310,14 @@ unsafe fn change_reference() {
             path: c"below".as_ptr().cast_mut(),
             label: wide_ptr!("Show reference floor"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
             path: c"above".as_ptr().cast_mut(),
             label: wide_ptr!("Also show floor above"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Floor"),
@@ -1348,7 +1338,7 @@ unsafe fn change_reference() {
         count: ((size_of::<[Setting; 4]>() / size_of::<Setting>()) as i32),
         context: opts as *mut c_void,
         on_edit: reference_edit as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         snprintf(

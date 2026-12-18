@@ -16,22 +16,20 @@ unsafe fn contains(list: *mut Json, s: *mut i8) -> bool {
 }
 
 unsafe fn mark_key(key: *mut i8) -> bool {
-    static mut names: [*mut i8; 8] = unsafe {
-        [
-            c"no".as_ptr().cast_mut(),
-            c"num".as_ptr().cast_mut(),
-            c"number".as_ptr().cast_mut(),
-            c"mark".as_ptr().cast_mut(),
-            c"#".as_ptr().cast_mut(),
-            c"tag".as_ptr().cast_mut(),
-            c"id".as_ptr().cast_mut(),
-            c"ref".as_ptr().cast_mut(),
-        ]
-    };
+    const NAMES: [*mut i8; 8] = [
+        c"no".as_ptr().cast_mut(),
+        c"num".as_ptr().cast_mut(),
+        c"number".as_ptr().cast_mut(),
+        c"mark".as_ptr().cast_mut(),
+        c"#".as_ptr().cast_mut(),
+        c"tag".as_ptr().cast_mut(),
+        c"id".as_ptr().cast_mut(),
+        c"ref".as_ptr().cast_mut(),
+    ];
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if _stricmp(key, *(&raw mut names as *mut *mut i8).offset(i as isize)) == 0 {
+            if _stricmp(key, NAMES[i as usize]) == 0 {
                 return true;
             }
             i += 1;
@@ -162,9 +160,8 @@ unsafe fn set_heading(o: *mut Json, key: *mut i8, mut value: *mut i8, fallback: 
     let mut n: usize = strlen(value);
     while n != 0 && isspace((*value.offset((n - 1usize) as isize) as u8) as i32) != 0 {
         (*(*label).value.offset({
-            let place = &raw mut n;
-            *place -= 1;
-            *place
+            n -= 1;
+            n
         } as isize)) = 0 as i8;
     }
     if n != 0 {
@@ -756,9 +753,8 @@ pub unsafe extern "C" fn schedule_build(
                     break 'cycle1;
                 }
                 (*order.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = TableRow {
                     row: r,
@@ -833,8 +829,7 @@ pub unsafe extern "C" fn schedule_build(
                             let c: *mut Json = at(cols, j);
                             let field: *mut Json = get(r, text(c, c"key".as_ptr().cast_mut()));
                             if !field.is_null() && (*field).kind == NUMBER {
-                                *(&raw mut totals as *mut f64).offset(j as isize) +=
-                                    (*field).number;
+                                totals[j as usize] += (*field).number;
                             }
                             let mut buf: [i8; 64] = [0; 64];
                             let mut number0: [i8; 256] = [0; 256];
@@ -886,9 +881,9 @@ pub unsafe extern "C" fn schedule_build(
                     let mut buf: [i8; 64] = [0; 64];
                     let c: *mut Json = at(cols, i);
                     let mut f: Json = Json {
-                        number: *(&raw mut totals as *mut f64).offset(i as isize),
+                        number: totals[i as usize],
                         kind: NUMBER,
-                        ..zeroed()
+                        ..Default::default()
                     };
                     push(
                         line,
@@ -995,7 +990,7 @@ unsafe fn append_report_cell(out: *mut ReportText, mut s: *mut i8, last: bool) {
         free((*out).data as *mut c_void);
         (*out) = ReportText {
             failed: true,
-            ..zeroed()
+            ..Default::default()
         };
         return;
     }
@@ -1073,7 +1068,7 @@ pub unsafe extern "C" fn report_tsv(t: *mut Json) -> *mut i8 {
     if count(columns) == 0 || (flag(t, c"limited".as_ptr().cast_mut()) as i32) != 0 {
         return null_mut::<i8>();
     }
-    let mut out: ReportText = zeroed::<ReportText>();
+    let mut out: ReportText = ReportText::default();
     {
         let mut i: i32 = -1i32;
         while (i < count(rows) + ((totals != (null_mut::<c_void>() as *mut Json)) as i32)
@@ -1127,12 +1122,11 @@ pub unsafe extern "C" fn schedule_csv(f: *mut c_void, table: *mut Json) -> bool 
     {
         let mut i: i32 = 0;
         while i < count(cols) {
-            (*(&raw mut names as *mut *mut i8).offset(i as isize)) =
-                text(at(cols, i), c"label".as_ptr().cast_mut());
+            names[i as usize] = text(at(cols, i), c"label".as_ptr().cast_mut());
             i += 1;
         }
     }
-    let mut t: TableWriter = zeroed::<TableWriter>();
+    let mut t: TableWriter = TableWriter::default();
     start_table(
         &raw mut t,
         f,
@@ -1307,16 +1301,12 @@ unsafe fn grid(t: *mut Json, o: *mut Json, on_sheet: bool) -> Grid {
                     w = fmin(360.0f64, w) + 1.1f64;
                     setnum(c, c"_width".as_ptr().cast_mut(), w);
                 }
-                (*(&raw mut g.x as *mut f64).offset((j + 1) as isize)) =
-                    (*(&raw mut g.x as *mut f64).offset(j as isize)) + w;
+                g.x[(j + 1) as usize] = g.x[j as usize] + w;
             }
             j += 1;
         }
     }
-    let width: f64 = fmax(
-        1.0f64,
-        *(&raw mut g.x as *mut f64).offset(count(cols) as isize),
-    );
+    let width: f64 = fmax(1.0f64, g.x[count(cols) as usize]);
     let mut w: f64 = if (on_sheet as i32) != 0 {
         number(o, c"w".as_ptr().cast_mut(), width * g.size)
     } else {
@@ -1345,7 +1335,7 @@ unsafe fn grid(t: *mut Json, o: *mut Json, on_sheet: bool) -> Grid {
     {
         let mut j: i32 = 1;
         while j <= count(cols) {
-            *(&raw mut g.x as *mut f64).offset(j as isize) *= g.w / width;
+            g.x[j as usize] *= g.w / width;
             j += 1;
         }
     }
@@ -1467,7 +1457,7 @@ pub unsafe extern "C" fn schedule_columns(table: *mut Json, o: *mut Json) -> i32
 #[no_mangle]
 pub unsafe extern "C" fn schedule_bounds(p: *mut Json, o: *mut Json) -> Bounds {
     let t: *mut Json = schedule_content(p, o);
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     let pos: V = pt(o, c"at".as_ptr().cast_mut());
     include(&raw mut b, pos);
     include(&raw mut b, add(pos, schedule_dimensions(t, o, false)));
@@ -1533,7 +1523,7 @@ pub unsafe extern "C" fn plan_schedule(
     return o;
 }
 
-unsafe fn grid_pos(x: f64) -> i32 {
+fn grid_pos(x: f64) -> i32 {
     return clamp(round(x), -16000000i32 as f64, 16000000.0f64) as i32;
 }
 
@@ -1603,7 +1593,7 @@ pub unsafe extern "C" fn schedule_draw(
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut c_void; 4]>() / size_of::<*mut c_void>()) as i32)) {
-            (*(&raw mut fonts as *mut *mut c_void).offset(i as isize)) = CreateFontW(
+            fonts[i as usize] = CreateFontW(
                 if i == 2 {
                     (((-px) * 13) / 10)
                 } else {
@@ -1670,7 +1660,7 @@ pub unsafe extern "C" fn schedule_draw(
                             c"".as_ptr().cast_mut()
                         },
                     );
-                    SelectObject(dc, *(&raw mut fonts as *mut *mut c_void).offset(2isize));
+                    SelectObject(dc, fonts[2]);
                     grid_label(dc, title, &raw mut buf as *mut i8, 1, 0, true);
                 }
                 let totals: bool = (g.totals as i32) != 0 && k + 1 == g.blocks;
@@ -1712,13 +1702,11 @@ pub unsafe extern "C" fn schedule_draw(
                             Rectangle(dc, row.left, row.top, row.right, row.bottom + 1);
                             SelectObject(
                                 dc,
-                                (*(&raw mut fonts as *mut *mut c_void).offset(
-                                    (if i < 0 {
-                                        3
-                                    } else {
-                                        (if (last as i32) != 0 { 1 } else { 0 })
-                                    }) as isize,
-                                )),
+                                fonts[(if i < 0 {
+                                    3
+                                } else {
+                                    (if (last as i32) != 0 { 1 } else { 0 })
+                                }) as usize],
                             );
                             if n == 0 && i == 0 && !last {
                                 grid_label(dc, row, c"No items".as_ptr().cast_mut(), 1, 0, false);
@@ -1738,17 +1726,9 @@ pub unsafe extern "C" fn schedule_draw(
                                     {
                                         let c: *mut Json = at(cols, j);
                                         let cell: tagRECT = tagRECT {
-                                            left: grid_pos(
-                                                left + scale
-                                                    * (*(&raw mut g.x as *mut f64)
-                                                        .offset(j as isize)),
-                                            ),
+                                            left: grid_pos(left + scale * g.x[j as usize]),
                                             top: row.top,
-                                            right: grid_pos(
-                                                left + scale
-                                                    * (*(&raw mut g.x as *mut f64)
-                                                        .offset((j + 1) as isize)),
-                                            ),
+                                            right: grid_pos(left + scale * g.x[(j + 1) as usize]),
                                             bottom: row.bottom,
                                         };
                                         if j != 0 {
@@ -1818,7 +1798,7 @@ pub unsafe extern "C" fn schedule_draw(
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut c_void; 4]>() / size_of::<*mut c_void>()) as i32)) {
-            DeleteObject(*(&raw mut fonts as *mut *mut c_void).offset(i as isize));
+            DeleteObject(fonts[i as usize]);
             i += 1;
         }
     }
@@ -1920,10 +1900,8 @@ pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut J
                     while j < count(cols) {
                         {
                             let c: *mut Json = at(cols, j);
-                            let left: f64 =
-                                origin.x + (*(&raw mut g.x as *mut f64).offset(j as isize));
-                            let right: f64 =
-                                origin.x + (*(&raw mut g.x as *mut f64).offset((j + 1) as isize));
+                            let left: f64 = origin.x + g.x[j as usize];
+                            let right: f64 = origin.x + g.x[(j + 1) as usize];
                             if j != 0 {
                                 let mut q: [V; 2] = [v(left, y), v(left, y + g.row)];
                                 dxf_path(
@@ -2042,7 +2020,7 @@ unsafe fn store_filter(spec: *mut Json, name: *mut i8, mut s: *mut i8) {
                 s as *mut c_void,
                 n,
             );
-            (*(&raw mut buf as *mut i8).offset(n as isize)) = 0 as i8;
+            buf[n as usize] = 0 as i8;
             if !contains(a, &raw mut buf as *mut i8) {
                 push(a, string_value(&raw mut buf as *mut i8));
             }
@@ -2132,14 +2110,13 @@ pub unsafe extern "C" fn schedule_options(
     );
     let mut marks: bool = false;
     let general: *mut u16 = wide_ptr!("General");
-    let mut f: [Setting; 248] = [zeroed::<Setting>(); 248];
+    let mut f: [Setting; 248] = [Setting::default(); 248];
     let mut n: i32 = 0;
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: general,
         path: c"spec.title".as_ptr().cast_mut(),
         label: wide_ptr!("Title"),
@@ -2148,39 +2125,36 @@ pub unsafe extern "C" fn schedule_options(
         min: 0.0f64,
         max: 0.0f64,
         options: text(def, c"title".as_ptr().cast_mut()),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: general,
         path: c"sum".as_ptr().cast_mut(),
         label: wide_ptr!("Sum similar rows"),
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: general,
         path: c"spec.headings".as_ptr().cast_mut(),
         label: wide_ptr!("Column headings"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: general,
         path: c"spec.minRows".as_ptr().cast_mut(),
         label: wide_ptr!("Minimum rows"),
@@ -2188,14 +2162,13 @@ pub unsafe extern "C" fn schedule_options(
         initial: 0.0f64,
         min: 0.0f64,
         max: 200.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: general,
         path: c"spec.sortBy".as_ptr().cast_mut(),
         label: wide_ptr!("Sort by"),
@@ -2206,56 +2179,52 @@ pub unsafe extern "C" fn schedule_options(
         options: null_mut::<i8>(),
         items: sort,
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: general,
         path: c"spec.sortDesc".as_ptr().cast_mut(),
         label: wide_ptr!("Descending"),
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
     if !column_for(all, c"floor".as_ptr().cast_mut()).is_null()
         || !column_for(all, c"level".as_ptr().cast_mut()).is_null()
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: general,
             path: c"floors".as_ptr().cast_mut(),
             label: wide_ptr!("Floor names, comma separated"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !column_for(all, c"room".as_ptr().cast_mut()).is_null()
         || !column_for(all, c"location".as_ptr().cast_mut()).is_null()
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: general,
             path: c"rooms".as_ptr().cast_mut(),
             label: wide_ptr!("Rooms or locations, comma separated"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: general,
         path: c"reset".as_ptr().cast_mut(),
         label: if !item.is_null() {
@@ -2264,7 +2233,7 @@ pub unsafe extern "C" fn schedule_options(
             wide_ptr!("Reset to original defaults")
         },
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
@@ -2296,36 +2265,33 @@ pub unsafe extern "C" fn schedule_options(
             !get(spec, c"prefix".as_ptr().cast_mut()).is_null()
                 || !get(spec, c"start".as_ptr().cast_mut()).is_null(),
         );
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Numbering"),
             path: c"custom".as_ptr().cast_mut(),
             label: wide_ptr!("Use custom numbers"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Numbering"),
             path: c"spec.prefix".as_ptr().cast_mut(),
             label: wide_ptr!("Prefix"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Numbering"),
             path: c"spec.start".as_ptr().cast_mut(),
             label: wide_ptr!("First number"),
@@ -2333,19 +2299,18 @@ pub unsafe extern "C" fn schedule_options(
             initial: 1.0f64,
             min: 0.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Numbering"),
             path: c"spec.leadingZero".as_ptr().cast_mut(),
             label: wide_ptr!("Leading zero"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !item.is_null() {
@@ -2363,39 +2328,34 @@ pub unsafe extern "C" fn schedule_options(
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                if !get(item, *(&raw mut props as *mut *mut i8).offset(i as isize)).is_null() {
+                if !get(item, props[i as usize]).is_null() {
                     put(
                         display,
-                        *(&raw mut props as *mut *mut i8).offset(i as isize),
-                        copy(get(
-                            item,
-                            *(&raw mut props as *mut *mut i8).offset(i as isize),
-                        )),
+                        props[i as usize],
+                        copy(get(item, props[i as usize])),
                     );
                 }
                 i += 1;
             }
         }
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Placement"),
             path: c"display.showTitle".as_ptr().cast_mut(),
             label: wide_ptr!("Show title"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         if on_sheet {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Placement"),
                 path: c"display.fontSize".as_ptr().cast_mut(),
                 label: wide_ptr!("Character height"),
@@ -2403,14 +2363,13 @@ pub unsafe extern "C" fn schedule_options(
                 initial: 9.0f64,
                 min: 4.0f64,
                 max: 144.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Placement"),
                 path: c"display.w".as_ptr().cast_mut(),
                 label: wide_ptr!("Table width"),
@@ -2418,14 +2377,13 @@ pub unsafe extern "C" fn schedule_options(
                 initial: 8.0f64,
                 min: 0.1f64,
                 max: 240.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Placement"),
                 path: c"display.wrap".as_ptr().cast_mut(),
                 label: wide_ptr!("Wrap at height (0 off)"),
@@ -2433,14 +2391,13 @@ pub unsafe extern "C" fn schedule_options(
                 initial: 0.0f64,
                 min: 0.0f64,
                 max: 240.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Placement"),
                 path: c"display.rowFrom".as_ptr().cast_mut(),
                 label: wide_ptr!("Skip first rows"),
@@ -2448,14 +2405,13 @@ pub unsafe extern "C" fn schedule_options(
                 initial: 0.0f64,
                 min: 0.0f64,
                 max: MAX_SCHEDULE_ROWS as f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Placement"),
                 path: c"display.rowTo".as_ptr().cast_mut(),
                 label: wide_ptr!("Last row (0 to end)"),
@@ -2463,15 +2419,14 @@ pub unsafe extern "C" fn schedule_options(
                 initial: 0.0f64,
                 min: 0.0f64,
                 max: MAX_SCHEDULE_ROWS as f64,
-                ..zeroed()
+                ..Default::default()
             };
         } else {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Placement"),
                 path: c"display.size".as_ptr().cast_mut(),
                 label: wide_ptr!("Text height"),
@@ -2479,14 +2434,13 @@ pub unsafe extern "C" fn schedule_options(
                 initial: 6.0f64,
                 min: 0.125f64,
                 max: 480.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Placement"),
                 path: c"display.width".as_ptr().cast_mut(),
                 label: wide_ptr!("Width (0 for automatic)"),
@@ -2494,7 +2448,7 @@ pub unsafe extern "C" fn schedule_options(
                 initial: 0.0f64,
                 min: 0.0f64,
                 max: 1000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
@@ -2561,12 +2515,11 @@ pub unsafe extern "C" fn schedule_options(
                         (flag(col, c"total".as_ptr().cast_mut()) as i32)
                     }) != 0,
                 );
-                (*(&raw mut f as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                f[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = Setting {
+                } as usize] = Setting {
                     page: wide_ptr!("Order (0 hides a column)"),
                     path: &raw mut (*a).order as *mut i8,
                     label: &raw mut (*a).title as *mut u16,
@@ -2574,7 +2527,7 @@ pub unsafe extern "C" fn schedule_options(
                     initial: 0.0f64,
                     min: 0.0f64,
                     max: count(all) as f64,
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
             i += 1;
@@ -2583,17 +2536,16 @@ pub unsafe extern "C" fn schedule_options(
     {
         let mut i: i32 = 0;
         while i < count(all) {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Column headings"),
                 path: &raw mut (*fields.offset(i as isize)).label as *mut i8,
                 label: &raw mut (*fields.offset(i as isize)).title as *mut u16,
                 type_: LABEL,
-                ..zeroed()
+                ..Default::default()
             };
             i += 1;
         }
@@ -2601,17 +2553,16 @@ pub unsafe extern "C" fn schedule_options(
     {
         let mut i: i32 = 0;
         while i < count(all) {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Calculate totals"),
                 path: &raw mut (*fields.offset(i as isize)).total as *mut i8,
                 label: &raw mut (*fields.offset(i as isize)).title as *mut u16,
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
             i += 1;
         }
@@ -2622,7 +2573,7 @@ pub unsafe extern "C" fn schedule_options(
         fields: &raw mut f as *mut Setting,
         count: n,
         owner: h,
-        ..zeroed()
+        ..Default::default()
     };
     let before: u64 = json_stamp(0u64, draft);
     let mut ok: bool =
@@ -2839,7 +2790,7 @@ pub unsafe extern "C" fn choose_schedule(h: *mut c_void, sum: *mut bool) -> *mut
             path: c"sum".as_ptr().cast_mut(),
             label: wide_ptr!("Sum similar rows"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Schedule"),
@@ -2852,7 +2803,7 @@ pub unsafe extern "C" fn choose_schedule(h: *mut c_void, sum: *mut bool) -> *mut
             options: c"Long schedules wrap into columns and continue on the next page."
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -2861,7 +2812,7 @@ pub unsafe extern "C" fn choose_schedule(h: *mut c_void, sum: *mut bool) -> *mut
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 3]>() / size_of::<Setting>()) as i32),
         owner: h,
-        ..zeroed()
+        ..Default::default()
     };
     let def: *mut Json = (if (inspect_settings(&raw mut ui) as i32) != 0 {
         find_id(s, text(draft, c"schedule".as_ptr().cast_mut()))
@@ -2881,7 +2832,7 @@ pub unsafe extern "C" fn choose_schedule(h: *mut c_void, sum: *mut bool) -> *mut
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ScheduleDialog {
     pub table: *mut Json,
     pub index: i32,
@@ -2889,7 +2840,7 @@ struct ScheduleDialog {
     pub sources: *mut Json,
     pub locate: *mut Json,
 }
-static mut summed: [bool; 64] = unsafe { [false; 64] };
+static mut summed: [bool; 64] = [false; 64];
 unsafe fn dialog_key(e: *mut ScheduleDialog) -> *mut i8 {
     return id(at(
         get(app.lib.data, c"schedules".as_ptr().cast_mut()),
@@ -2919,12 +2870,12 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
             plan(),
             dialog_key(e),
             null_mut::<Json>(),
-            *(&raw mut summed as *mut bool).offset((*e).index as isize),
+            summed[(*e).index as usize],
         );
         CheckDlgButton(
             h,
             11,
-            (if (*(&raw mut summed as *mut bool).offset((*e).index as isize) as i32) != 0 {
+            (if (summed[(*e).index as usize] as i32) != 0 {
                 1
             } else {
                 0
@@ -3028,7 +2979,7 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
                     },
                     cx: clamp(width, 60.0f64, 540.0f64) as i32,
                     pszText: &raw mut value as *mut u16,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 (SendMessageW(view, (4096 + 97) as u32, j as u64, &raw mut col as i64) as i32);
             }
@@ -3054,12 +3005,12 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
                                     mask: 1u32,
                                     iItem: i,
                                     pszText: &raw mut value as *mut u16,
-                                    ..zeroed()
+                                    ..Default::default()
                                 };
                                 (SendMessageW(view, (4096 + 77) as u32, 0u64, &raw mut entry as i64)
                                     as i32);
                             } else {
-                                let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                                let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                                 _macro_lvi.iSubItem = j;
                                 _macro_lvi.pszText = &raw mut value as *mut u16;
                                 SendMessageW(
@@ -3163,7 +3114,7 @@ unsafe fn export_schedule(h: *mut c_void, table: *mut Json) {
         free(path as *mut c_void);
         return;
     }
-    let mut out: FileOutput = zeroed::<FileOutput>();
+    let mut out: FileOutput = FileOutput::default();
     let f: *mut c_void = begin_output(&raw mut out, path);
     let ok: bool = !f.is_null() && (end_output(&raw mut out, schedule_csv(f, table)) as i32) != 0;
     free(path as *mut c_void);
@@ -3302,54 +3253,52 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        static mut controls: [DialogAnchor; 11] = unsafe {
-            [
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_X,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 21,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut controls: [DialogAnchor; 11] = [
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_X,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 21,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         init_dialog_layout(
             h,
             &raw mut (*e).layout,
@@ -3369,10 +3318,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
             {
                 let mut k: i32 = 0;
                 while (k < ((size_of::<[i32; 6]>() / size_of::<i32>()) as i32)) {
-                    ShowWindow(
-                        GetDlgItem(h, *(&raw mut hidden as *mut i32).offset(k as isize)),
-                        0,
-                    );
+                    ShowWindow(GetDlgItem(h, hidden[k as usize]), 0);
                     k += 1;
                 }
             }
@@ -3382,7 +3328,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 SetDlgItemTextW(h, 18, wide_ptr!("Find in Plan"));
                 ShowWindow(GetDlgItem(h, 18), 5);
                 if count((*e).sources) != 0 {
-                    let mut _macro_lvi: tagLVITEMW = zeroed::<tagLVITEMW>();
+                    let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.stateMask = (2 | 1) as u32;
                     _macro_lvi.state = (2 | 1) as u32;
                     SendMessageW(list, (4096 + 43) as u32, 0u64, &raw mut _macro_lvi as i64);
@@ -3495,7 +3441,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 let mut detail: ScheduleDialog = ScheduleDialog {
                     table: t,
                     index: -1i32,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 native_dialog(
                     app.instance,
@@ -3537,8 +3483,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 break 'cases3;
             }
             11 => {
-                (*(&raw mut summed as *mut bool).offset((*e).index as isize)) =
-                    IsDlgButtonChecked(h, 11) == 1u32;
+                summed[(*e).index as usize] = IsDlgButtonChecked(h, 11) == 1u32;
             }
             12 => {
                 if !schedule_options(
@@ -3567,11 +3512,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                 return 1i64;
             }
             19 => {
-                if send_schedule(
-                    h,
-                    key,
-                    *(&raw mut summed as *mut bool).offset((*e).index as isize),
-                ) {
+                if send_schedule(h, key, summed[(*e).index as usize]) {
                     EndDialog(h, 19i64);
                 }
                 return 1i64;
@@ -3590,7 +3531,7 @@ pub unsafe extern "C" fn show_report(t: *mut Json) {
     let mut e: ScheduleDialog = ScheduleDialog {
         table: t,
         index: -1i32,
-        ..zeroed()
+        ..Default::default()
     };
     native_dialog(
         app.instance,
@@ -3624,7 +3565,7 @@ pub unsafe extern "C" fn object_report(key: *mut i8) {
         table: table,
         index: -1i32,
         sources: rows,
-        ..zeroed()
+        ..Default::default()
     };
     let result: i64 = native_dialog(
         app.instance,
@@ -3663,23 +3604,21 @@ pub unsafe extern "C" fn schedule_command(cmd: i32) -> bool {
     if cmd < SCHEDULES || cmd > SCHED_NOTE {
         return false;
     }
-    static mut keys: [*mut i8; 6] = unsafe {
-        [
-            c"".as_ptr().cast_mut(),
-            c"door-schedule".as_ptr().cast_mut(),
-            c"window-schedule".as_ptr().cast_mut(),
-            c"room-finish-schedule".as_ptr().cast_mut(),
-            c"wall-schedule".as_ptr().cast_mut(),
-            c"note-schedule".as_ptr().cast_mut(),
-        ]
-    };
-    return open_schedule_key(*(&raw mut keys as *mut *mut i8).offset((cmd - SCHEDULES) as isize));
+    const KEYS: [*mut i8; 6] = [
+        c"".as_ptr().cast_mut(),
+        c"door-schedule".as_ptr().cast_mut(),
+        c"window-schedule".as_ptr().cast_mut(),
+        c"room-finish-schedule".as_ptr().cast_mut(),
+        c"wall-schedule".as_ptr().cast_mut(),
+        c"note-schedule".as_ptr().cast_mut(),
+    ];
+    return open_schedule_key(KEYS[(cmd - SCHEDULES) as usize]);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
     let defs: *mut Json = get(app.lib.data, c"schedules".as_ptr().cast_mut());
-    let mut e: ScheduleDialog = zeroed::<ScheduleDialog>();
+    let mut e: ScheduleDialog = ScheduleDialog::default();
     {
         let mut i: i32 = 0;
         while i < count(defs) {
@@ -3706,7 +3645,7 @@ pub unsafe extern "C" fn open_schedule_key(key: *mut i8) -> bool {
             plan(),
             level_id(),
             dialog_key(&raw mut e),
-            *(&raw mut summed as *mut bool).offset(e.index as isize),
+            summed[e.index as usize],
         );
         if o.is_null() {
             notice(wide_ptr!("Cannot place another schedule in this plan."));

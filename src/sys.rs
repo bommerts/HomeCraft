@@ -6,13 +6,13 @@ pub struct D2D1_FACTORY_OPTIONS {
     pub debugLevel: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct D2D1_PIXEL_FORMAT {
     pub format: i32,
     pub alphaMode: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct D2D1_RENDER_TARGET_PROPERTIES {
     pub type_: i32,
     pub pixelFormat: D2D1_PIXEL_FORMAT,
@@ -54,7 +54,7 @@ pub struct D2D_MATRIX_3X2_F {
     pub anon: D2D_MATRIX_3X2_FPart0,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct D2D_SIZE_F {
     pub width: f32,
     pub height: f32,
@@ -660,7 +660,7 @@ pub struct _BLENDFUNCTION {
     pub AlphaFormat: u8,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _BY_HANDLE_FILE_INFORMATION {
     pub dwFileAttributes: u32,
     pub ftCreationTime: _FILETIME,
@@ -682,7 +682,7 @@ pub struct _D3DCOLORVALUE {
     pub a: f32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _DOCINFOW {
     pub cbSize: i32,
     pub lpszDocName: *mut u16,
@@ -691,7 +691,7 @@ pub struct _DOCINFOW {
     pub fwType: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _FILETIME {
     pub dwLowDateTime: u32,
     pub dwHighDateTime: u32,
@@ -702,7 +702,7 @@ pub struct _FILE_DISPOSITION_INFO {
     pub DeleteFileW: u8,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _GUID {
     pub Data1: u32,
     pub Data2: u16,
@@ -710,7 +710,7 @@ pub struct _GUID {
     pub Data4: [u8; 8],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _HD_ITEMW {
     pub mask: u32,
     pub cxy: i32,
@@ -827,7 +827,7 @@ pub struct _POINTL {
     pub y: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _PROCESS_INFORMATION {
     pub hProcess: *mut c_void,
     pub hThread: *mut c_void,
@@ -835,7 +835,7 @@ pub struct _PROCESS_INFORMATION {
     pub dwThreadId: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _RECTL {
     pub left: i32,
     pub top: i32,
@@ -869,7 +869,7 @@ pub struct _SECURITY_ATTRIBUTES {
     pub bInheritHandle: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _STARTUPINFOW {
     pub cb: u32,
     pub lpReserved: *mut u16,
@@ -891,7 +891,7 @@ pub struct _STARTUPINFOW {
     pub hStdError: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _SYSTEMTIME {
     pub wYear: u16,
     pub wMonth: u16,
@@ -903,7 +903,7 @@ pub struct _SYSTEMTIME {
     pub wMilliseconds: u16,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _TBBUTTON {
     pub iBitmap: i32,
     pub idCommand: i32,
@@ -933,7 +933,7 @@ pub union _ULARGE_INTEGER {
     pub QuadPart: u64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct _WIN32_FILE_ATTRIBUTE_DATA {
     pub dwFileAttributes: u32,
     pub ftCreationTime: _FILETIME,
@@ -972,7 +972,7 @@ pub struct _nlsversioninfo {
     pub guidCustomVersion: _GUID,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagBITMAP {
     pub bmType: i32,
     pub bmWidth: i32,
@@ -983,13 +983,13 @@ pub struct tagBITMAP {
     pub bmBits: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagBITMAPINFO {
     pub bmiHeader: tagBITMAPINFOHEADER,
     pub bmiColors: [tagRGBQUAD; 1],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagBITMAPINFOHEADER {
     pub biSize: u32,
     pub biWidth: i32,
@@ -1004,7 +1004,7 @@ pub struct tagBITMAPINFOHEADER {
     pub biClrImportant: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagCHOOSECOLORW {
     pub lStructSize: u32,
     pub hwndOwner: *mut c_void,
@@ -1017,7 +1017,7 @@ pub struct tagCHOOSECOLORW {
     pub lpTemplateName: *mut u16,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagCOMBOBOXINFO {
     pub cbSize: u32,
     pub rcItem: tagRECT,
@@ -1210,7 +1210,7 @@ pub struct tagEMRTEXT {
     pub offDx: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagENHMETAHEADER {
     pub iType: u32,
     pub nSize: u32,
@@ -1270,7 +1270,7 @@ pub struct tagHANDLETABLE {
     pub objectHandle: [*mut c_void; 1],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagHIGHCONTRASTW {
     pub cbSize: u32,
     pub dwFlags: u32,
@@ -1297,7 +1297,7 @@ pub struct tagLOGBRUSH32 {
     pub lbHatch: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagLOGFONTW {
     pub lfHeight: i32,
     pub lfWidth: i32,
@@ -1322,7 +1322,7 @@ pub struct tagLOGPEN {
     pub lopnColor: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagLVCOLUMNW {
     pub mask: u32,
     pub fmt: i32,
@@ -1343,7 +1343,7 @@ pub struct tagLVDISPINFOW {
     pub item: tagLVITEMW,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagLVFINDINFOW {
     pub flags: u32,
     pub psz: *mut u16,
@@ -1352,7 +1352,7 @@ pub struct tagLVFINDINFOW {
     pub vkDirection: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagLVGROUP {
     pub cbSize: u32,
     pub mask: u32,
@@ -1380,7 +1380,7 @@ pub struct tagLVGROUP {
     pub cchSubsetTitle: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagLVHITTESTINFO {
     pub pt: tagPOINT,
     pub flags: u32,
@@ -1389,7 +1389,7 @@ pub struct tagLVHITTESTINFO {
     pub iGroup: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagLVITEMW {
     pub mask: u32,
     pub iItem: i32,
@@ -1415,7 +1415,7 @@ pub struct tagLVKEYDOWN {
     pub flags: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagMENUITEMINFOW {
     pub cbSize: u32,
     pub fMask: u32,
@@ -1440,7 +1440,7 @@ pub struct tagMINMAXINFO {
     pub ptMaxTrackSize: tagPOINT,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagMONITORINFO {
     pub cbSize: u32,
     pub rcMonitor: tagRECT,
@@ -1448,7 +1448,7 @@ pub struct tagMONITORINFO {
     pub dwFlags: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagMSG {
     pub hwnd: *mut c_void,
     pub message: u32,
@@ -1608,7 +1608,7 @@ pub struct tagNMTVGETINFOTIPW {
     pub lParam: i64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagOFNW {
     pub lStructSize: u32,
     pub hwndOwner: *mut c_void,
@@ -1635,7 +1635,7 @@ pub struct tagOFNW {
     pub FlagsEx: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagPAINTSTRUCT {
     pub hdc: *mut c_void,
     pub fErase: i32,
@@ -1645,7 +1645,7 @@ pub struct tagPAINTSTRUCT {
     pub rgbReserved: [u8; 32],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagPDW {
     pub lStructSize: u32,
     pub hwndOwner: *mut c_void,
@@ -1668,7 +1668,7 @@ pub struct tagPDW {
     pub hSetupTemplate: *mut c_void,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagPIXELFORMATDESCRIPTOR {
     pub nSize: u16,
     pub nVersion: u16,
@@ -1698,7 +1698,7 @@ pub struct tagPIXELFORMATDESCRIPTOR {
     pub dwDamageMask: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagPOINT {
     pub x: i32,
     pub y: i32,
@@ -1710,7 +1710,7 @@ pub struct tagPOINTS {
     pub y: i16,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagPROPBAG2 {
     pub dwType: u32,
     pub vt: u16,
@@ -1771,7 +1771,7 @@ pub struct tagRAWMOUSE {
     pub ulExtraInformation: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagREBARBANDINFOW {
     pub cbSize: u32,
     pub fMask: u32,
@@ -1797,7 +1797,7 @@ pub struct tagREBARBANDINFOW {
     pub uChevronState: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagRECT {
     pub left: i32,
     pub top: i32,
@@ -1805,7 +1805,7 @@ pub struct tagRECT {
     pub bottom: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagSCROLLINFO {
     pub cbSize: u32,
     pub fMask: u32,
@@ -1816,7 +1816,7 @@ pub struct tagSCROLLINFO {
     pub nTrackPos: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagSIZE {
     pub cx: i32,
     pub cy: i32,
@@ -1837,13 +1837,13 @@ pub struct tagSTATSTG {
     pub reserved: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagTCHITTESTINFO {
     pub pt: tagPOINT,
     pub flags: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagTCITEMW {
     pub mask: u32,
     pub dwState: u32,
@@ -1854,7 +1854,7 @@ pub struct tagTCITEMW {
     pub lParam: i64,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagTEXTMETRICW {
     pub tmHeight: i32,
     pub tmAscent: i32,
@@ -1878,7 +1878,7 @@ pub struct tagTEXTMETRICW {
     pub tmCharSet: u8,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagTOOLINFOW {
     pub cbSize: u32,
     pub uFlags: u32,
@@ -1905,7 +1905,7 @@ pub struct tagTVDISPINFOW {
     pub item: tagTVITEMW,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagTVHITTESTINFO {
     pub pt: tagPOINT,
     pub flags: u32,
@@ -1925,7 +1925,7 @@ pub struct tagTVINSERTSTRUCTW {
     pub anon: tagTVINSERTSTRUCTWPart0,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagTVITEMW {
     pub mask: u32,
     pub hItem: *mut c_void,
@@ -2022,7 +2022,7 @@ pub struct tagVARIANT {
     pub anon: tagVARIANTPart0,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagWINDOWPLACEMENT {
     pub length: u32,
     pub flags: u32,
@@ -2032,7 +2032,7 @@ pub struct tagWINDOWPLACEMENT {
     pub rcNormalPosition: tagRECT,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagWNDCLASSW {
     pub style: u32,
     pub lpfnWndProc: *mut c_void,
@@ -2233,7 +2233,7 @@ pub struct tagRAWKEYBOARD {
     pub ExtraInformation: u32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct tagRGBQUAD {
     pub rgbBlue: u8,
     pub rgbGreen: u8,
@@ -3086,10 +3086,6 @@ extern "C" {
     pub fn _wfopen(a0: *mut u16, a1: *mut u16) -> *mut c_void;
     pub fn _wtof(a0: *mut u16) -> f64;
     pub fn abs(a0: i32) -> i32;
-    pub fn acos(a0: f64) -> f64;
-    pub fn asin(a0: f64) -> f64;
-    pub fn atan(a0: f64) -> f64;
-    pub fn atan2(a0: f64, a1: f64) -> f64;
     pub fn atof(a0: *mut i8) -> f64;
     pub fn atoi(a0: *mut i8) -> i32;
     pub fn bsearch(
@@ -3101,17 +3097,12 @@ extern "C" {
     ) -> *mut c_void;
     pub fn calloc(a0: usize, a1: usize) -> *mut c_void;
     pub fn clock() -> i32;
-    pub fn copysign(a0: f64, a1: f64) -> f64;
-    pub fn cos(a0: f64) -> f64;
-    pub fn exp(a0: f64) -> f64;
-    pub fn exp2(a0: f64) -> f64;
     pub fn fclose(a0: *mut c_void) -> i32;
     pub fn feof(a0: *mut c_void) -> i32;
     pub fn ferror(a0: *mut c_void) -> i32;
     pub fn fflush(a0: *mut c_void) -> i32;
     pub fn fgetc(a0: *mut c_void) -> i32;
     pub fn fgets(a0: *mut i8, a1: i32, a2: *mut c_void) -> *mut i8;
-    pub fn fmod(a0: f64, a1: f64) -> f64;
     pub fn fprintf(a0: *mut c_void, a1: *mut i8, ...) -> i32;
     pub fn fputc(a0: i32, a1: *mut c_void) -> i32;
     pub fn fputs(a0: *mut i8, a1: *mut c_void) -> i32;
@@ -3242,7 +3233,6 @@ extern "C" {
         a7: *mut f64,
         a8: *mut f64,
     ) -> i32;
-    pub fn hypot(a0: f64, a1: f64) -> f64;
     pub fn isalnum(a0: i32) -> i32;
     pub fn isalpha(a0: i32) -> i32;
     pub fn isdigit(a0: i32) -> i32;
@@ -3252,8 +3242,6 @@ extern "C" {
     pub fn ldexp(a0: f64, a1: i32) -> f64;
     pub fn llround(a0: f64) -> i64;
     pub fn localtime(a0: *mut i64) -> *mut tm;
-    pub fn log(a0: f64) -> f64;
-    pub fn log2(a0: f64) -> f64;
     pub fn lstrlenW(a0: *mut u16) -> i32;
     pub fn malloc(a0: usize) -> *mut c_void;
     pub fn memchr(a0: *mut c_void, a1: i32, a2: usize) -> *mut c_void;
@@ -3261,13 +3249,10 @@ extern "C" {
     pub fn memcpy(a0: *mut c_void, a1: *const c_void, a2: usize) -> *mut c_void;
     pub fn memmove(a0: *mut c_void, a1: *const c_void, a2: usize) -> *mut c_void;
     pub fn memset(a0: *mut c_void, a1: i32, a2: usize) -> *mut c_void;
-    pub fn nearbyint(a0: f64) -> f64;
-    pub fn pow(a0: f64, a1: f64) -> f64;
     pub fn qsort(a0: *mut c_void, a1: usize, a2: usize, a3: *mut c_void);
     pub fn qsort_s(a0: *mut c_void, a1: usize, a2: usize, a3: *mut c_void, a4: *mut c_void);
     pub fn realloc(a0: *mut c_void, a1: usize) -> *mut c_void;
     pub fn remainder(a0: f64, a1: f64) -> f64;
-    pub fn sin(a0: f64) -> f64;
     pub fn snprintf(a0: *mut i8, a1: usize, a2: *mut i8, ...) -> i32;
     pub fn sscanf(a0: *mut i8, a1: *mut i8, ...) -> i32;
     pub fn strcat(a0: *mut i8, a1: *mut i8) -> *mut i8;
@@ -3290,14 +3275,11 @@ extern "C" {
     pub fn strtoul(a0: *mut i8, a1: *mut *mut i8, a2: i32) -> u32;
     pub fn swprintf(a0: *mut u16, a1: usize, a2: *mut u16, ...) -> i32;
     pub fn swprintf_s(a0: *mut u16, a1: usize, a2: *mut u16, ...) -> i32;
-    pub fn tan(a0: f64) -> f64;
-    pub fn tanh(a0: f64) -> f64;
     pub fn time(a0: *mut i64) -> i64;
     pub fn tolower(a0: i32) -> i32;
     pub fn toupper(a0: i32) -> i32;
     pub fn towlower(a0: u16) -> u16;
     pub fn towupper(a0: u16) -> u16;
-    pub fn trunc(a0: f64) -> f64;
     pub fn wcscat(a0: *mut u16, a1: *mut u16) -> *mut u16;
     pub fn wcschr(a0: *mut u16, a1: u16) -> *mut u16;
     pub fn wcscmp(a0: *mut u16, a1: *mut u16) -> i32;
@@ -3400,4 +3382,94 @@ pub fn fmin(x: f64, y: f64) -> f64 {
 #[inline]
 pub fn fmax(x: f64, y: f64) -> f64 {
     x.max(y)
+}
+
+#[inline]
+pub fn acos(x: f64) -> f64 {
+    x.acos()
+}
+
+#[inline]
+pub fn asin(x: f64) -> f64 {
+    x.asin()
+}
+
+#[inline]
+pub fn atan(x: f64) -> f64 {
+    x.atan()
+}
+
+#[inline]
+pub fn cos(x: f64) -> f64 {
+    x.cos()
+}
+
+#[inline]
+pub fn exp(x: f64) -> f64 {
+    x.exp()
+}
+
+#[inline]
+pub fn exp2(x: f64) -> f64 {
+    x.exp2()
+}
+
+#[inline]
+pub fn log(x: f64) -> f64 {
+    x.ln()
+}
+
+#[inline]
+pub fn log2(x: f64) -> f64 {
+    x.log2()
+}
+
+#[inline]
+pub fn nearbyint(x: f64) -> f64 {
+    x.round_ties_even()
+}
+
+#[inline]
+pub fn sin(x: f64) -> f64 {
+    x.sin()
+}
+
+#[inline]
+pub fn tan(x: f64) -> f64 {
+    x.tan()
+}
+
+#[inline]
+pub fn tanh(x: f64) -> f64 {
+    x.tanh()
+}
+
+#[inline]
+pub fn trunc(x: f64) -> f64 {
+    x.trunc()
+}
+
+#[inline]
+pub fn atan2(x: f64, y: f64) -> f64 {
+    x.atan2(y)
+}
+
+#[inline]
+pub fn copysign(x: f64, y: f64) -> f64 {
+    x.copysign(y)
+}
+
+#[inline]
+pub fn fmod(x: f64, y: f64) -> f64 {
+    x % y
+}
+
+#[inline]
+pub fn hypot(x: f64, y: f64) -> f64 {
+    x.hypot(y)
+}
+
+#[inline]
+pub fn pow(x: f64, y: f64) -> f64 {
+    x.powf(y)
 }

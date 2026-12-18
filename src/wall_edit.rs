@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SegmentEdit {
     pub wall: *mut Json,
     pub was: [V; 2],
@@ -14,7 +14,7 @@ struct SegmentEdit {
     pub after_cut: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SearchBox {
     pub box_: Bounds,
     pub start: i32,
@@ -29,7 +29,7 @@ struct Contact {
     pub end: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct WallEdit {
     pub p: *mut Json,
     pub segments: *mut SegmentEdit,
@@ -45,14 +45,8 @@ struct WallEdit {
     pub selection: bool,
 }
 unsafe fn by_center(a: *mut SegmentEdit, b: *mut SegmentEdit, vertical: bool) -> i32 {
-    let p: V = add(
-        *(&raw mut (*a).was as *mut V).offset(0isize),
-        *(&raw mut (*a).was as *mut V).offset(1isize),
-    );
-    let q: V = add(
-        *(&raw mut (*b).was as *mut V).offset(0isize),
-        *(&raw mut (*b).was as *mut V).offset(1isize),
-    );
+    let p: V = add((*a).was[0], (*a).was[1]);
+    let q: V = add((*b).was[0], (*b).was[1]);
     let delta: f64 = if (vertical as i32) != 0 {
         (p.y - q.y)
     } else {
@@ -79,16 +73,15 @@ unsafe extern "C" fn center_y(a: *mut c_void, b: *mut c_void) -> i32 {
 
 unsafe fn make_tree(edit: *mut WallEdit, begin: i32, end: i32) -> i32 {
     let r: i32 = {
-        let place = &raw mut (*edit).nodes;
-        let old = *place;
-        *place += 1;
+        let old = (*edit).nodes;
+        (*edit).nodes += 1;
         old
     };
     let b: *mut SearchBox = (*edit).tree.offset(r as isize);
     (*b) = SearchBox {
         start: begin,
         end: end,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = begin;
@@ -96,11 +89,11 @@ unsafe fn make_tree(edit: *mut WallEdit, begin: i32, end: i32) -> i32 {
             {
                 include(
                     &raw mut (*b).box_,
-                    *(&raw mut (*(*(*edit).order.offset(i as isize))).was as *mut V).offset(0isize),
+                    (*(*(*edit).order.offset(i as isize))).was[0],
                 );
                 include(
                     &raw mut (*b).box_,
-                    *(&raw mut (*(*(*edit).order.offset(i as isize))).was as *mut V).offset(1isize),
+                    (*(*(*edit).order.offset(i as isize))).was[1],
                 );
             }
             i += 1;
@@ -155,31 +148,19 @@ unsafe fn find_contacts(edit: *mut WallEdit, root: i32, owner: *mut SegmentEdit,
                             continue 'cycle1;
                         }
                     }
-                    let end: i32 = (if (dist(at0, *(&raw mut (*o).was as *mut V).offset(0isize))
-                        < 0.5f64)
-                    {
+                    let end: i32 = (if (dist(at0, (*o).was[0]) < 0.5f64) {
                         0
                     } else {
-                        (if (dist(at0, *(&raw mut (*o).was as *mut V).offset(1isize)) < 0.5f64) {
+                        (if (dist(at0, (*o).was[1]) < 0.5f64) {
                             1
                         } else {
                             (-1i32)
                         })
                     });
-                    if (end >= 0
-                        || dist(
-                            at0,
-                            closest(
-                                at0,
-                                *(&raw mut (*o).was as *mut V).offset(0isize),
-                                *(&raw mut (*o).was as *mut V).offset(1isize),
-                            ),
-                        ) < 0.5f64)
-                    {
+                    if (end >= 0 || dist(at0, closest(at0, (*o).was[0], (*o).was[1])) < 0.5f64) {
                         (*(*edit).hits.offset({
-                            let place = &raw mut (*edit).count;
-                            let old = *place;
-                            *place += 1;
+                            let old = (*edit).count;
+                            (*edit).count += 1;
                             old
                         } as isize)) = Contact {
                             segment: o,
@@ -199,7 +180,7 @@ unsafe extern "C" fn pointer_order(a: *mut c_void, b: *mut c_void) -> i32 {
     return (((x > y) as i32) - ((x < y) as i32));
 }
 
-unsafe fn precise_point(q: V) -> V {
+fn precise_point(q: V) -> V {
     return v(
         round(q.x * 1000.0f64) / 1000.0f64,
         round(q.y * 1000.0f64) / 1000.0f64,
@@ -207,13 +188,13 @@ unsafe fn precise_point(q: V) -> V {
 }
 
 unsafe fn set_target(segment: *mut SegmentEdit, end: i32, to: V) -> bool {
-    if (*(&raw mut (*segment).followed as *mut bool).offset(end as isize) as i32) != 0
-        && dist(*(&raw mut (*segment).to as *mut V).offset(end as isize), to) > 0.01f64
+    if ((*segment).followed[end as usize] as i32) != 0
+        && dist((*segment).to[end as usize], to) > 0.01f64
     {
         return false;
     }
-    (*(&raw mut (*segment).to as *mut V).offset(end as isize)) = to;
-    (*(&raw mut (*segment).followed as *mut bool).offset(end as isize)) = true;
+    (*segment).to[end as usize] = to;
+    (*segment).followed[end as usize] = true;
     return true;
 }
 
@@ -222,8 +203,8 @@ unsafe fn line_direction(ends: *mut V) -> V {
 }
 
 unsafe fn place_corner(edit: *mut WallEdit, own: *mut SegmentEdit, end: i32, slack: bool) -> bool {
-    let from: V = *(&raw mut (*own).was as *mut V).offset(end as isize);
-    let mut q: V = *(&raw mut (*own).requested as *mut V).offset(end as isize);
+    let from: V = (*own).was[end as usize];
+    let mut q: V = (*own).requested[end as usize];
     let u: V = line_direction(&raw mut (*own).requested as *mut V);
     let old: V = line_direction(&raw mut (*own).was as *mut V);
     (*edit).count = 0;
@@ -253,7 +234,7 @@ unsafe fn place_corner(edit: *mut WallEdit, own: *mut SegmentEdit, end: i32, sla
     if !held {
         let mut found: bool = false;
         let mut conflict: bool = false;
-        let mut chosen: V = zeroed::<V>();
+        let mut chosen: V = V::default();
         let normal: f64 = fabs(cross(u, sub(from, q)));
         {
             let mut i: i32 = 0;
@@ -278,8 +259,7 @@ unsafe fn place_corner(edit: *mut WallEdit, own: *mut SegmentEdit, end: i32, sla
                             continue 'cycle2;
                         }
                     }
-                    let pivot0: V = *(&raw mut (*o).was as *mut V)
-                        .offset((if c.end == 0 { 1 } else { 0 }) as isize);
+                    let pivot0: V = (*o).was[(if c.end == 0 { 1 } else { 0 }) as usize];
                     let s: f64 = cross(sub(q, pivot0), u) / det;
                     let candidate: V = add(pivot0, mul(d, s));
                     if (slack as i32) != 0 && dist(candidate, from) > 4.0f64 * normal + 0.01f64 {
@@ -289,12 +269,7 @@ unsafe fn place_corner(edit: *mut WallEdit, own: *mut SegmentEdit, end: i32, sla
                         }
                     }
                     if c.end < 0 {
-                        if (s < (-0.001f64)
-                            || s > dist(
-                                *(&raw mut (*o).was as *mut V).offset(0isize),
-                                *(&raw mut (*o).was as *mut V).offset(1isize),
-                            ) + 0.001f64)
-                        {
+                        if (s < (-0.001f64) || s > dist((*o).was[0], (*o).was[1]) + 0.001f64) {
                             return false;
                         }
                     } else if s < 1.0f64 {
@@ -312,13 +287,10 @@ unsafe fn place_corner(edit: *mut WallEdit, own: *mut SegmentEdit, end: i32, sla
         }
         if (found as i32) != 0 && !conflict {
             q = precise_point(chosen);
-            (*(&raw mut (*own).held as *mut bool).offset(end as isize)) = dist(
-                q,
-                *(&raw mut (*own).requested as *mut V).offset(end as isize),
-            ) > 0.001f64;
+            (*own).held[end as usize] = dist(q, (*own).requested[end as usize]) > 0.001f64;
         }
     }
-    (*(&raw mut (*own).to as *mut V).offset(end as isize)) = q;
+    (*own).to[end as usize] = q;
     {
         let mut i: i32 = 0;
         while i < (*edit).count {
@@ -340,11 +312,11 @@ unsafe fn place_branch(
     end: i32,
     slack: bool,
 ) -> bool {
-    if *(&raw mut (*branch).followed as *mut bool).offset(end as isize) {
+    if (*branch).followed[end as usize] {
         return true;
     }
-    let from: V = *(&raw mut (*branch).was as *mut V).offset(end as isize);
-    let pivot0: V = *(&raw mut (*branch).was as *mut V).offset((1 - end) as isize);
+    let from: V = (*branch).was[end as usize];
+    let pivot0: V = (*branch).was[(1 - end) as usize];
     let d: V = unit(sub(from, pivot0));
     (*edit).count = 0;
     find_contacts(edit, 0, branch, from);
@@ -354,11 +326,7 @@ unsafe fn place_branch(
             {
                 let c: Contact = *(*edit).hits.offset(i as isize);
                 let o: *mut SegmentEdit = c.segment;
-                if c.end >= 0
-                    || (!(*o).moving
-                        && !(*(&raw mut (*o).followed as *mut bool).offset(0isize))
-                        && !(*(&raw mut (*o).followed as *mut bool).offset(1isize)))
-                {
+                if c.end >= 0 || (!(*o).moving && !(*o).followed[0] && !(*o).followed[1]) {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -374,46 +342,24 @@ unsafe fn place_branch(
                         continue 'cycle1;
                     }
                 }
-                let run: f64 =
-                    cross(sub(*(&raw mut (*o).to as *mut V).offset(0isize), pivot0), u) / den;
+                let run: f64 = cross(sub((*o).to[0], pivot0), u) / den;
                 let mut x: V = add(pivot0, mul(d, run));
-                let pos: f64 = dot(sub(x, *(&raw mut (*o).to as *mut V).offset(0isize)), u);
-                if (pos < (-0.5f64)
-                    || pos
-                        > dist(
-                            *(&raw mut (*o).to as *mut V).offset(0isize),
-                            *(&raw mut (*o).to as *mut V).offset(1isize),
-                        ) + 0.5f64)
-                {
+                let pos: f64 = dot(sub(x, (*o).to[0]), u);
+                if (pos < (-0.5f64) || pos > dist((*o).to[0], (*o).to[1]) + 0.5f64) {
                     {
                         i += 1;
                         continue 'cycle1;
                     }
                 }
                 if (slack as i32) != 0
-                    && dist(x, from)
-                        > 4.0f64
-                            * fabs(cross(
-                                u,
-                                sub(*(&raw mut (*o).to as *mut V).offset(0isize), from),
-                            ))
-                            + 0.01f64
+                    && dist(x, from) > 4.0f64 * fabs(cross(u, sub((*o).to[0], from))) + 0.01f64
                 {
                     x = add(
-                        *(&raw mut (*o).to as *mut V).offset(0isize),
+                        (*o).to[0],
                         mul(
-                            sub(
-                                *(&raw mut (*o).to as *mut V).offset(1isize),
-                                *(&raw mut (*o).to as *mut V).offset(0isize),
-                            ),
-                            dist(*(&raw mut (*o).was as *mut V).offset(0isize), from)
-                                / fmax(
-                                    0.001f64,
-                                    dist(
-                                        *(&raw mut (*o).was as *mut V).offset(0isize),
-                                        *(&raw mut (*o).was as *mut V).offset(1isize),
-                                    ),
-                                ),
+                            sub((*o).to[1], (*o).to[0]),
+                            dist((*o).was[0], from)
+                                / fmax(0.001f64, dist((*o).was[0], (*o).was[1])),
                         ),
                     );
                 } else if run < 1.0f64 {
@@ -439,18 +385,17 @@ unsafe fn resolve_joints(edit: *mut WallEdit, slack: bool) -> bool {
                     let mut k: i32 = 0;
                     while k < 2 {
                         {
-                            (*(&raw mut (*s).to as *mut V).offset(k as isize)) =
-                                *(&raw mut (*s).requested as *mut V).offset(k as isize);
-                            (*(&raw mut (*s).held as *mut bool).offset(k as isize)) = {
+                            (*s).to[k as usize] = (*s).requested[k as usize];
+                            (*s).held[k as usize] = {
                                 let value = false;
-                                (*(&raw mut (*s).followed as *mut bool).offset(k as isize)) = value;
+                                (*s).followed[k as usize] = value;
                                 value
                             };
-                            (*(&raw mut (*s).anchors as *mut V).offset(k as isize)) =
+                            (*s).anchors[k as usize] =
                                 if ((*s).moving as i32) != 0 && !(*edit).stretch {
-                                    (*(&raw mut (*s).requested as *mut V).offset(k as isize))
+                                    (*s).requested[k as usize]
                                 } else {
-                                    (*(&raw mut (*s).was as *mut V).offset(k as isize))
+                                    (*s).was[k as usize]
                                 };
                         }
                         k += 1;
@@ -475,17 +420,14 @@ unsafe fn resolve_joints(edit: *mut WallEdit, slack: bool) -> bool {
                     return false;
                 }
                 if (dot(
-                    sub(
-                        *(&raw mut (*s).to as *mut V).offset(1isize),
-                        *(&raw mut (*s).to as *mut V).offset(0isize),
-                    ),
+                    sub((*s).to[1], (*s).to[0]),
                     line_direction(&raw mut (*s).requested as *mut V),
                 ) < 1.0f64 - 1e-06f64)
                 {
                     return false;
                 }
-                if (*(&raw mut (*s).held as *mut bool).offset(0isize) as i32) != 0
-                    && (*(&raw mut (*s).held as *mut bool).offset(1isize) as i32) != 0
+                if ((*s).held[0] as i32) != 0
+                    && ((*s).held[1] as i32) != 0
                     && (*edit).motion.angle == 0.0
                 {
                     let n: V = perp(line_direction(&raw mut (*s).was as *mut V));
@@ -493,8 +435,7 @@ unsafe fn resolve_joints(edit: *mut WallEdit, slack: bool) -> bool {
                     {
                         let mut k: i32 = 0;
                         while k < 2 {
-                            (*(&raw mut (*s).anchors as *mut V).offset(k as isize)) =
-                                add(*(&raw mut (*s).was as *mut V).offset(k as isize), delta);
+                            (*s).anchors[k as usize] = add((*s).was[k as usize], delta);
                             k += 1;
                         }
                     }
@@ -517,12 +458,8 @@ unsafe fn resolve_joints(edit: *mut WallEdit, slack: bool) -> bool {
                 if !place_branch(edit, s, 0, slack) || !place_branch(edit, s, 1, slack) {
                     return false;
                 }
-                if (((*(&raw mut (*s).followed as *mut bool).offset(0isize) as i32) != 0
-                    || (*(&raw mut (*s).followed as *mut bool).offset(1isize) as i32) != 0)
-                    && dist(
-                        *(&raw mut (*s).to as *mut V).offset(0isize),
-                        *(&raw mut (*s).to as *mut V).offset(1isize),
-                    ) < 1.0f64 - 1e-06f64)
+                if ((((*s).followed[0] as i32) != 0 || ((*s).followed[1] as i32) != 0)
+                    && dist((*s).to[0], (*s).to[1]) < 1.0f64 - 1e-06f64)
                 {
                     return false;
                 }
@@ -561,30 +498,24 @@ unsafe fn host_edit(by_id: *mut *mut SegmentEdit, n: i32, key: *mut i8) -> *mut 
 unsafe fn affected(s: *mut SegmentEdit) -> bool {
     return !s.is_null()
         && (((*s).moving as i32) != 0
-            || (*(&raw mut (*s).followed as *mut bool).offset(0isize) as i32) != 0
-            || (*(&raw mut (*s).followed as *mut bool).offset(1isize) as i32) != 0);
+            || ((*s).followed[0] as i32) != 0
+            || ((*s).followed[1] as i32) != 0);
 }
 
 unsafe fn station(s: *mut SegmentEdit, pos: f64) -> f64 {
-    if (dist(
-        *(&raw mut (*s).anchors as *mut V).offset(0isize),
-        *(&raw mut (*s).to as *mut V).offset(0isize),
-    ) < 1e-08f64
-        && dist(
-            *(&raw mut (*s).anchors as *mut V).offset(1isize),
-            *(&raw mut (*s).to as *mut V).offset(1isize),
-        ) < 1e-08f64)
+    if (dist((*s).anchors[0], (*s).to[0]) < 1e-08f64
+        && dist((*s).anchors[1], (*s).to[1]) < 1e-08f64)
     {
         return pos;
     }
     let at0: V = add(
-        *(&raw mut (*s).anchors as *mut V).offset(0isize),
+        (*s).anchors[0],
         mul(line_direction(&raw mut (*s).anchors as *mut V), pos),
     );
     return round(
         1000.0f64
             * dot(
-                sub(at0, *(&raw mut (*s).to as *mut V).offset(0isize)),
+                sub(at0, (*s).to[0]),
                 line_direction(&raw mut (*s).to as *mut V),
             ),
     ) / 1000.0f64;
@@ -607,13 +538,7 @@ unsafe fn openings_fit(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit, apply:
                 }
                 let pos: f64 = station(s, num(o, c"offset".as_ptr().cast_mut()));
                 let r: f64 = num(o, c"width".as_ptr().cast_mut()) * 0.5f64;
-                if (pos < r - 0.01f64
-                    || pos + r
-                        > dist(
-                            *(&raw mut (*s).to as *mut V).offset(0isize),
-                            *(&raw mut (*s).to as *mut V).offset(1isize),
-                        ) + 0.01f64)
-                {
+                if (pos < r - 0.01f64 || pos + r > dist((*s).to[0], (*s).to[1]) + 0.01f64) {
                     return false;
                 }
                 if (apply as i32) != 0
@@ -727,10 +652,7 @@ unsafe fn merge_ends(edit: *mut WallEdit, paste: bool) {
                     'cycle2: while end < 2 {
                         {
                             if (!paste
-                                && dist(
-                                    *(&raw mut (*s).was as *mut V).offset(end as isize),
-                                    *(&raw mut (*s).to as *mut V).offset(end as isize),
-                                ) < 0.001f64)
+                                && dist((*s).was[end as usize], (*s).to[end as usize]) < 0.001f64)
                             {
                                 {
                                     end += 1;
@@ -738,12 +660,7 @@ unsafe fn merge_ends(edit: *mut WallEdit, paste: bool) {
                                 }
                             }
                             (*edit).count = 0;
-                            find_contacts(
-                                edit,
-                                0,
-                                s,
-                                *(&raw mut (*s).to as *mut V).offset(end as isize),
-                            );
+                            find_contacts(edit, 0, s, (*s).to[end as usize]);
                             {
                                 let mut k: i32 = 0;
                                 'cycle3: while k < (*edit).count {
@@ -1006,7 +923,7 @@ unsafe fn carry_rectangles(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) {
                 let r: *mut Json = (if i < n {
                     at(regions, i)
                 } else {
-                    (*(&raw mut queue as *mut *mut Json).offset((i - n) as isize))
+                    queue[(i - n) as usize]
                 });
                 if flag(r, c"full".as_ptr().cast_mut()) {
                     {
@@ -1034,13 +951,11 @@ unsafe fn carry_rectangles(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) {
                         {
                             let next: *mut Json = pass_rectangle(p, (*s).wall, r, end);
                             if !next.is_null() {
-                                (*(&raw mut queue as *mut *mut Json).offset({
-                                    let place = &raw mut used;
-                                    let old = *place;
-                                    *place += 1;
+                                queue[{
+                                    let old = used;
+                                    used += 1;
                                     old
-                                }
-                                    as isize)) = next;
+                                } as usize] = next;
                             }
                             if next == r {
                                 break 'cycle2;
@@ -1056,14 +971,14 @@ unsafe fn carry_rectangles(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct RoomBoundary {
     pub sides: *mut i32,
     pub n: i32,
     pub tag: *mut Json,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct RoomChanges {
     pub items: *mut RoomBoundary,
     pub n: i32,
@@ -1097,7 +1012,7 @@ unsafe fn room_boundary(
         && ((*r).tag.is_null()
             || (((*edit).selection as i32) != 0 && (selected((*r).tag) as i32) != 0))
     {
-        return zeroed::<RoomBoundary>();
+        return RoomBoundary::default();
     }
     let key: RoomBoundary = RoomBoundary {
         sides: (resize(null_mut::<c_void>(), (((*r).n as usize) * size_of::<i32>())) as *mut i32),
@@ -1115,7 +1030,7 @@ unsafe fn room_boundary(
                 let s: *mut SegmentEdit = host_edit(by_id, (*edit).n, id(w));
                 if s.is_null() || (*s).wall != w {
                     free(key.sides as *mut c_void);
-                    return zeroed::<RoomBoundary>();
+                    return RoomBoundary::default();
                 }
                 {
                     let place = &raw mut changed;
@@ -1135,7 +1050,7 @@ unsafe fn room_boundary(
     }
     if !changed || (((*edit).selection as i32) != 0 && (all_moving as i32) != 0) {
         free(key.sides as *mut c_void);
-        return zeroed::<RoomBoundary>();
+        return RoomBoundary::default();
     }
     qsort(
         key.sides as *mut c_void,
@@ -1162,7 +1077,7 @@ unsafe fn affected_rooms(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) -> *
             {
                 let level: *mut i8 = id(at(levels, i));
                 let c: *mut RoomChanges = changes.offset(i as isize);
-                (*c) = zeroed::<RoomChanges>();
+                (*c) = RoomChanges::default();
                 let mut crossed: bool = false;
                 {
                     let mut k: i32 = 0;
@@ -1176,12 +1091,8 @@ unsafe fn affected_rooms(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) -> *
                                     continue 'cycle2;
                                 }
                             }
-                            let mut swept: [V; 4] = [
-                                *(&raw mut (*s).was as *mut V).offset(0isize),
-                                *(&raw mut (*s).was as *mut V).offset(1isize),
-                                *(&raw mut (*s).to as *mut V).offset(1isize),
-                                *(&raw mut (*s).to as *mut V).offset(0isize),
-                            ];
+                            let mut swept: [V; 4] =
+                                [(*s).was[0], (*s).was[1], (*s).to[1], (*s).to[0]];
                             {
                                 let mut j: i32 = 0;
                                 'cycle3: while j < count(tags) {
@@ -1195,14 +1106,8 @@ unsafe fn affected_rooms(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) -> *
                                         }
                                         let q: V = pt(tag, c"at".as_ptr().cast_mut());
                                         if ((inside(q, &raw mut swept as *mut V, 4) as i32) != 0
-                                            || dist(
-                                                q,
-                                                closest(
-                                                    q,
-                                                    *(&raw mut (*s).to as *mut V).offset(0isize),
-                                                    *(&raw mut (*s).to as *mut V).offset(1isize),
-                                                ),
-                                            ) < 0.01f64)
+                                            || dist(q, closest(q, (*s).to[0], (*s).to[1]))
+                                                < 0.01f64)
                                         {
                                             crossed = true;
                                             break 'cycle3;
@@ -1240,9 +1145,8 @@ unsafe fn affected_rooms(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) -> *
                                 );
                                 if key.n != 0 {
                                     (*(*c).items.offset({
-                                        let place = &raw mut (*c).n;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = (*c).n;
+                                        (*c).n += 1;
                                         old
                                     }
                                         as isize)) = key;
@@ -1361,16 +1265,8 @@ unsafe fn apply_wall_changes(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) 
                             } else {
                                 c"a".as_ptr().cast_mut()
                             };
-                            if dist(
-                                pt((*s).wall, key),
-                                *(&raw mut (*s).to as *mut V).offset(j as isize),
-                            ) > 1e-08f64
-                            {
-                                setpt(
-                                    (*s).wall,
-                                    key,
-                                    *(&raw mut (*s).to as *mut V).offset(j as isize),
-                                );
+                            if dist(pt((*s).wall, key), (*s).to[j as usize]) > 1e-08f64 {
+                                setpt((*s).wall, key, (*s).to[j as usize]);
                             }
                         }
                         j += 1;
@@ -1382,14 +1278,9 @@ unsafe fn apply_wall_changes(edit: *mut WallEdit, by_id: *mut *mut SegmentEdit) 
                         num(curve, c"cx".as_ptr().cast_mut()),
                         num(curve, c"cy".as_ptr().cast_mut()),
                     );
-                    if fabs(
-                        dist(c, *(&raw mut (*s).to as *mut V).offset(0isize))
-                            - num(curve, c"r".as_ptr().cast_mut()),
-                    ) > 0.02f64
-                        || fabs(
-                            dist(c, *(&raw mut (*s).to as *mut V).offset(1isize))
-                                - num(curve, c"r".as_ptr().cast_mut()),
-                        ) > 0.02f64
+                    if fabs(dist(c, (*s).to[0]) - num(curve, c"r".as_ptr().cast_mut())) > 0.02f64
+                        || fabs(dist(c, (*s).to[1]) - num(curve, c"r".as_ptr().cast_mut()))
+                            > 0.02f64
                     {
                         unset((*s).wall, c"curve".as_ptr().cast_mut());
                     }
@@ -1440,7 +1331,7 @@ unsafe fn index_walls(e: *mut WallEdit) -> *mut *mut SegmentEdit {
                         pt(w, c"a".as_ptr().cast_mut()),
                         pt(w, c"b".as_ptr().cast_mut()),
                     ],
-                    ..zeroed()
+                    ..Default::default()
                 };
                 (*(*e).order.offset(i as isize)) = {
                     let value = s;
@@ -1619,7 +1510,10 @@ pub unsafe extern "C" fn refit_openings(p: *mut Json) {
         }
         return;
     }
-    let mut e: WallEdit = WallEdit { p: p, ..zeroed() };
+    let mut e: WallEdit = WallEdit {
+        p: p,
+        ..Default::default()
+    };
     let by_id: *mut *mut SegmentEdit = index_walls(&raw mut e);
     let cuts: *mut OpeningRange = (resize(
         null_mut::<c_void>(),
@@ -1641,19 +1535,15 @@ pub unsafe extern "C" fn refit_openings(p: *mut Json) {
                     }
                 }
                 (*cuts.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = OpeningRange {
                     o: o,
                     owner: owner,
                     offset: num(o, c"offset".as_ptr().cast_mut()),
                     first: 0.0f64,
-                    last: dist(
-                        *(&raw mut (*owner).was as *mut V).offset(0isize),
-                        *(&raw mut (*owner).was as *mut V).offset(1isize),
-                    ),
+                    last: dist((*owner).was[0], (*owner).was[1]),
                 };
             }
             i -= 1;
@@ -1685,8 +1575,7 @@ pub unsafe extern "C" fn refit_openings(p: *mut Json) {
                 let mut j: i32 = 0;
                 while j < 2 {
                     {
-                        let q: V = *(&raw mut (*e.segments.offset(i as isize)).was as *mut V)
-                            .offset(j as isize);
+                        let q: V = (*e.segments.offset(i as isize)).was[j as usize];
                         e.count = 0;
                         find_contacts(&raw mut e, 0, e.segments.offset(i as isize), q);
                         {
@@ -1702,15 +1591,11 @@ pub unsafe extern "C" fn refit_openings(p: *mut Json) {
                                         }
                                     }
                                     let offset: f64 = dot(
-                                        sub(q, *(&raw mut (*s).was as *mut V).offset(0isize)),
+                                        sub(q, (*s).was[0]),
                                         line_direction(&raw mut (*s).was as *mut V),
                                     );
                                     if (offset <= 0.5f64
-                                        || offset
-                                            >= dist(
-                                                *(&raw mut (*s).was as *mut V).offset(0isize),
-                                                *(&raw mut (*s).was as *mut V).offset(1isize),
-                                            ) - 0.5f64)
+                                        || offset >= dist((*s).was[0], (*s).was[1]) - 0.5f64)
                                     {
                                         {
                                             k += 1;
@@ -1841,20 +1726,17 @@ unsafe fn wall_operation(
                     let mut j: i32 = 0;
                     while j < 2 {
                         {
-                            (*(&raw mut (*s).requested as *mut V).offset(j as isize)) = {
+                            (*s).requested[j as usize] = {
                                 let value = if ((*s).moving as i32) != 0 {
                                     (if !ends.is_null() {
                                         (*ends.offset(j as isize))
                                     } else {
-                                        mapped(
-                                            *(&raw mut (*s).was as *mut V).offset(j as isize),
-                                            (*e).motion,
-                                        )
+                                        mapped((*s).was[j as usize], (*e).motion)
                                     })
                                 } else {
-                                    (*(&raw mut (*s).was as *mut V).offset(j as isize))
+                                    (*s).was[j as usize]
                                 };
-                                (*(&raw mut (*s).to as *mut V).offset(j as isize)) = value;
+                                (*s).to[j as usize] = value;
                                 value
                             };
                             if !(fpclassify(
@@ -1863,8 +1745,7 @@ unsafe fn wall_operation(
                                 -1i32,
                                 -2i32,
                                 0,
-                                ((*(&raw mut (*s).requested as *mut V).offset(j as isize)).x
-                                    + (*(&raw mut (*s).requested as *mut V).offset(j as isize)).y)
+                                ((*s).requested[j as usize].x + (*s).requested[j as usize].y)
                                     as f64,
                             ) <= 0)
                             {
@@ -1904,14 +1785,14 @@ unsafe fn wall_operation(
                                     ctx,
                                     (*s).wall,
                                     if (ok as i32) != 0 {
-                                        (*(&raw mut (*s).to as *mut V).offset(0isize))
+                                        (*s).to[0]
                                     } else {
-                                        (*(&raw mut (*s).was as *mut V).offset(0isize))
+                                        (*s).was[0]
                                     },
                                     if (ok as i32) != 0 {
-                                        (*(&raw mut (*s).to as *mut V).offset(1isize))
+                                        (*s).to[1]
                                     } else {
-                                        (*(&raw mut (*s).was as *mut V).offset(1isize))
+                                        (*s).was[1]
                                     },
                                     (*s).moving,
                                 );
@@ -1942,7 +1823,7 @@ pub unsafe extern "C" fn transform_walls(
         p: p,
         motion: t,
         merge: true,
-        ..zeroed()
+        ..Default::default()
     };
     return wall_operation(
         &raw mut edit,
@@ -1970,7 +1851,7 @@ pub unsafe extern "C" fn stretch_wall(
         p: p,
         stretch: true,
         merge: merge,
-        ..zeroed()
+        ..Default::default()
     };
     return !w.is_null()
         && dist(a, b) >= 1.0f64
@@ -1999,7 +1880,7 @@ pub unsafe extern "C" fn move_wall(p: *mut Json, mut w: *mut Json, a: V, b: V) -
             1,
             Transform {
                 delta: delta,
-                ..zeroed()
+                ..Default::default()
             },
             null_mut::<c_void>(),
             null_mut::<c_void>(),
@@ -2029,9 +1910,8 @@ unsafe fn wall_selection(
                     && get(w, c"n".as_ptr().cast_mut()).is_null()
                 {
                     (*items.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = w;
                 }
@@ -2044,7 +1924,7 @@ unsafe fn wall_selection(
         motion: t,
         merge: true,
         selection: true,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = wall_operation(
         &raw mut edit,
@@ -2067,7 +1947,7 @@ pub unsafe extern "C" fn shift_walls(t: Transform, preview: *mut c_void, ctx: *m
 #[no_mangle]
 pub unsafe extern "C" fn merge_pasted_walls() {
     wall_selection(
-        zeroed::<Transform>(),
+        Transform::default(),
         null_mut::<c_void>(),
         null_mut::<c_void>(),
         true,
@@ -2082,7 +1962,7 @@ unsafe fn end_limit(w: *mut Json) -> f64 {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Slide {
     pub axis: V,
     pub lo: f64,
@@ -2125,7 +2005,7 @@ pub unsafe extern "C" fn wall_joint_target(w: *mut Json, end: i32, mut target: V
             c"b".as_ptr().cast_mut()
         },
     );
-    let mut slide: Slide = zeroed::<Slide>();
+    let mut slide: Slide = Slide::default();
     let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
     let mut connected: bool = false;
     {

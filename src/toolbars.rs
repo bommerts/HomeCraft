@@ -15,7 +15,7 @@ unsafe fn substring(line: *mut u16, word: *mut u16) -> bool {
     return (*line as i32) != 0 && FindStringOrdinal(4194304u32, line, -1i32, word, -1i32, 1) >= 0;
 }
 
-unsafe fn word_char(c: u16) -> bool {
+fn word_char(c: u16) -> bool {
     return (((c as i32) >= (48u16 as i32) && (c as i32) <= (57u16 as i32))
         || ((c as i32) >= (65u16 as i32) && (c as i32) <= (90u16 as i32))
         || ((c as i32) >= (97u16 as i32) && (c as i32) <= (122u16 as i32))
@@ -185,13 +185,13 @@ pub unsafe extern "C" fn tool_matches(mut query: *mut u16, out: *mut *mut Json, 
     let mut words: [*mut u16; 128] = [null_mut::<u16>(); 128];
     let mut context: *mut u16 = null_mut::<u16>();
     wmemcpy(&raw mut line as *mut u16, query, len);
-    (*(&raw mut line as *mut u16).offset(len as isize)) = 0u16;
+    line[len as usize] = 0u16;
     wcscpy(&raw mut tokens as *mut u16, &raw mut line as *mut u16);
     {
         let mut i: usize = 0usize;
         while i < len {
-            if search_space(*(&raw mut tokens as *mut u16).offset(i as isize)) {
-                (*(&raw mut tokens as *mut u16).offset(i as isize)) = 32u16;
+            if search_space(tokens[i as usize]) {
+                tokens[i as usize] = 32u16;
             }
             i += 1;
         }
@@ -205,12 +205,11 @@ pub unsafe extern "C" fn tool_matches(mut query: *mut u16, out: *mut *mut Json, 
         );
         while (!w.is_null() && n < ((size_of::<[*mut u16; 128]>() / size_of::<*mut u16>()) as i32))
         {
-            (*(&raw mut words as *mut *mut u16).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            words[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = w;
+            } as usize] = w;
             w = wcstok_s(null_mut::<u16>(), wide_ptr!(" \r\n\t"), &raw mut context);
         }
     }
@@ -273,9 +272,8 @@ pub unsafe extern "C" fn tool_matches(mut query: *mut u16, out: *mut *mut Json, 
                 }
                 if !seen {
                     (*out.offset({
-                        let place = &raw mut used;
-                        let old = *place;
-                        *place += 1;
+                        let old = used;
+                        used += 1;
                         old
                     } as isize)) = (*ranked.offset(i as isize)).action;
                 }
@@ -466,7 +464,7 @@ struct ToolButton {
     pub label: [u16; 512],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ToolGroup {
     pub h: *mut c_void,
     pub spec: *mut Json,
@@ -642,7 +640,7 @@ unsafe fn icon_number(key: *mut i8) -> i32 {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct IconSet {
     pub pixels: *mut u8,
     pub px: i32,
@@ -656,11 +654,8 @@ unsafe fn forget_icons(first: i32) {
         let mut i: i32 = first;
         while (i < ((size_of::<[IconSet; 4]>() / size_of::<IconSet>()) as i32)) {
             {
-                free(
-                    (*(&raw mut icon_sets as *mut IconSet).offset(i as isize)).pixels
-                        as *mut c_void,
-                );
-                (*(&raw mut icon_sets as *mut IconSet).offset(i as isize)) = zeroed::<IconSet>();
+                free(icon_sets[i as usize].pixels as *mut c_void);
+                icon_sets[i as usize] = IconSet::default();
             }
             i += 1;
         }
@@ -681,14 +676,14 @@ unsafe fn icon_data(px: i32, dark: bool) -> *mut u8 {
         let mut i: i32 = 0;
         while (i < ((size_of::<[IconSet; 4]>() / size_of::<IconSet>()) as i32)) {
             {
-                let s: IconSet = *(&raw mut icon_sets as *mut IconSet).offset(i as isize);
+                let s: IconSet = icon_sets[i as usize];
                 if s.px == px && (s.dark as i32) == (dark as i32) && s.count == n {
                     memmove(
                         (&raw mut icon_sets as *mut IconSet).offset(1isize) as *mut c_void,
                         (&raw mut icon_sets as *mut IconSet) as *mut c_void,
                         ((i as usize) * size_of::<IconSet>()),
                     );
-                    (*(&raw mut icon_sets as *mut IconSet).offset(0isize)) = s;
+                    icon_sets[0] = s;
                     return s.pixels;
                 }
             }
@@ -698,12 +693,10 @@ unsafe fn icon_data(px: i32, dark: bool) -> *mut u8 {
     let mut available: usize = limit - bytes;
     let mut keep: i32 = 0;
     while (keep < ((size_of::<[IconSet; 4]>() / size_of::<IconSet>()) as i32) - 1
-        && !(*(&raw mut icon_sets as *mut IconSet).offset(keep as isize))
-            .pixels
-            .is_null()
-        && (*(&raw mut icon_sets as *mut IconSet).offset(keep as isize)).bytes <= available)
+        && !icon_sets[keep as usize].pixels.is_null()
+        && icon_sets[keep as usize].bytes <= available)
     {
-        available -= (*(&raw mut icon_sets as *mut IconSet).offset(keep as isize)).bytes;
+        available -= icon_sets[keep as usize].bytes;
         keep += 1;
     }
     forget_icons(keep);
@@ -717,7 +710,7 @@ unsafe fn icon_data(px: i32, dark: bool) -> *mut u8 {
         (&raw mut icon_sets as *mut IconSet) as *mut c_void,
         ((keep as usize) * size_of::<IconSet>()),
     );
-    (*(&raw mut icon_sets as *mut IconSet).offset(0isize)) = IconSet {
+    icon_sets[0] = IconSet {
         pixels: pixels,
         px: px,
         count: n,
@@ -728,7 +721,7 @@ unsafe fn icon_data(px: i32, dark: bool) -> *mut u8 {
 }
 
 unsafe fn image_surface(px: i32, memory: *mut *mut c_void) -> *mut c_void {
-    let mut info: tagBITMAPINFO = zeroed::<tagBITMAPINFO>();
+    let mut info: tagBITMAPINFO = tagBITMAPINFO::default();
     info.bmiHeader.biSize = (size_of::<tagBITMAPINFOHEADER>() as u32);
     info.bmiHeader.biWidth = px;
     info.bmiHeader.biHeight = -px;
@@ -847,7 +840,7 @@ unsafe fn make_icons(px: i32, dark: bool) -> *mut c_void {
     return list;
 }
 
-static mut sizes: [i32; 6] = unsafe { [16, 20, 24, 28, 32, 40] };
+static SIZES: [i32; 6] = [16, 20, 24, 28, 32, 40];
 #[no_mangle]
 pub unsafe extern "C" fn toolbar_sizes() -> *mut Json {
     let items: *mut Json = node(ARRAY);
@@ -861,13 +854,13 @@ pub unsafe extern "C" fn toolbar_sizes() -> *mut Json {
                     &raw mut value as *mut i8,
                     size_of::<[i8; 16]>(),
                     c"%d".as_ptr().cast_mut(),
-                    *(&raw mut sizes as *mut i32).offset(i as isize),
+                    SIZES[i as usize],
                 );
                 snprintf(
                     &raw mut label as *mut i8,
                     size_of::<[i8; 32]>(),
                     c"%d px".as_ptr().cast_mut(),
-                    *(&raw mut sizes as *mut i32).offset(i as isize),
+                    SIZES[i as usize],
                 );
                 setstr(
                     list_row(items, &raw mut label as *mut i8, null_mut::<i8>()),
@@ -953,13 +946,13 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
                     &raw mut label as *mut u16,
                     (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
                     wide_ptr!("%d px"),
-                    *(&raw mut sizes as *mut i32).offset(i as isize),
+                    SIZES[i as usize],
                 );
                 append_setting(
                     size,
                     BAR_SIZE + i,
                     &raw mut label as *mut u16,
-                    (*(&raw mut sizes as *mut i32).offset(i as isize)) == pixel_size(),
+                    SIZES[i as usize] == pixel_size(),
                 );
             }
             i += 1;
@@ -1024,7 +1017,7 @@ unsafe fn save_positions() {
                 let mut band: tagREBARBANDINFOW = tagREBARBANDINFOW {
                     cbSize: (size_of::<tagREBARBANDINFOW>() as u32),
                     fMask: 256u32,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 if SendMessageW(
                     bars.rebar,
@@ -1039,7 +1032,7 @@ unsafe fn save_positions() {
                         continue 'cycle1;
                     }
                 }
-                let mut r: tagRECT = zeroed::<tagRECT>();
+                let mut r: tagRECT = tagRECT::default();
                 if SendMessageW(bars.rebar, (1024 + 9) as u32, i as u64, &raw mut r as i64) == 0 {
                     {
                         i += 1;
@@ -1050,12 +1043,7 @@ unsafe fn save_positions() {
                     row = push(rows, node(ARRAY));
                     top = r.top;
                 }
-                push(
-                    row,
-                    string_value(id((*(&raw mut bars.groups as *mut ToolGroup)
-                        .offset(band.wID as isize))
-                    .spec)),
-                );
+                push(row, string_value(id(bars.groups[band.wID as usize].spec)));
             }
             i += 1;
         }
@@ -1428,7 +1416,7 @@ unsafe fn edit_children(action: EditAction) -> *mut c_void {
 
 #[no_mangle]
 pub unsafe extern "C" fn edit_context(m: *mut c_void) {
-    let mut list: [EditAction; 128] = [zeroed::<EditAction>(); 128];
+    let mut list: [EditAction; 128] = [EditAction::default(); 128];
     let n: i32 = edit_actions(
         &raw mut list as *mut EditAction,
         ((size_of::<[EditAction; 128]>() / size_of::<EditAction>()) as i32),
@@ -1437,11 +1425,8 @@ pub unsafe extern "C" fn edit_context(m: *mut c_void) {
         let mut i: i32 = 0;
         while i < n {
             {
-                let action: EditAction = *(&raw mut list as *mut EditAction).offset(i as isize);
-                if i != 0
-                    && (*(&raw mut list as *mut EditAction).offset((i - 1) as isize)).band
-                        != action.band
-                {
+                let action: EditAction = list[i as usize];
+                if i != 0 && list[(i - 1) as usize].band != action.band {
                     AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
                 }
                 let mut title: [u16; 512] = [0; 512];
@@ -1515,7 +1500,7 @@ unsafe fn edit_toolbar_command(cmd: i32) -> bool {
     }
     let mut action: i32 = (*entry).cmd;
     if !get((*entry).definition, c"children".as_ptr().cast_mut()).is_null() {
-        let mut rc: tagRECT = zeroed::<tagRECT>();
+        let mut rc: tagRECT = tagRECT::default();
         if SendMessageW(
             editing.bar,
             (1024 + 51) as u32,
@@ -1651,17 +1636,14 @@ unsafe fn edit_rows(width: i32) -> i32 {
         while i < editing.count {
             {
                 if i != 0
-                    && (*(&raw mut editing.entries as *mut EditAction).offset((i - 1) as isize))
-                        .band
-                        != (*(&raw mut editing.entries as *mut EditAction).offset(i as isize)).band
+                    && editing.entries[(i - 1) as usize].band != editing.entries[i as usize].band
                 {
                     w += ui_px(10);
                 }
                 w += editing.px
                     + ui_px(8)
                     + (if !get(
-                        (*(&raw mut editing.entries as *mut EditAction).offset(i as isize))
-                            .definition,
+                        editing.entries[i as usize].definition,
                         c"children".as_ptr().cast_mut(),
                     )
                     .is_null()
@@ -1693,8 +1675,8 @@ pub unsafe extern "C" fn edit_arrange(width: i32, bottom: i32) -> i32 {
         height = editing.px + ui_px(10);
         let n: i32 = SendMessageW(editing.bar, (1024 + 24) as u32, 0u64, 0i64) as i32;
         if n > 0 {
-            let mut bounds: tagRECT = zeroed::<tagRECT>();
-            let mut last: tagRECT = zeroed::<tagRECT>();
+            let mut bounds: tagRECT = tagRECT::default();
+            let mut last: tagRECT = tagRECT::default();
             SendMessageW(
                 editing.bar,
                 (1024 + 39) as u32,
@@ -1724,7 +1706,7 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
         return;
     }
     editing.updating = true;
-    let mut next: [EditAction; 128] = [zeroed::<EditAction>(); 128];
+    let mut next: [EditAction; 128] = [EditAction::default(); 128];
     let n: i32 = edit_actions(
         &raw mut next as *mut EditAction,
         ((size_of::<[EditAction; 128]>() / size_of::<EditAction>()) as i32),
@@ -1735,9 +1717,7 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
     {
         let mut i: i32 = 0;
         while !rebuild && i < n {
-            rebuild = (*(&raw mut editing.entries as *mut EditAction).offset(i as isize))
-                .definition
-                != (*(&raw mut next as *mut EditAction).offset(i as isize)).definition;
+            rebuild = editing.entries[i as usize].definition != next[i as usize].definition;
             i += 1;
         }
     }
@@ -1756,9 +1736,8 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
                 bar,
                 (1024 + 22) as u32,
                 {
-                    let place = &raw mut total;
-                    *place -= 1;
-                    *place
+                    total -= 1;
+                    total
                 } as u64,
                 0i64,
             );
@@ -1769,17 +1748,14 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
         let mut i: i32 = 0;
         while i < n {
             {
-                let a: EditAction = *(&raw mut next as *mut EditAction).offset(i as isize);
+                let a: EditAction = next[i as usize];
                 let code: i32 = EDIT_BASE + i;
                 if rebuild {
-                    if i != 0
-                        && (*(&raw mut next as *mut EditAction).offset((i - 1) as isize)).band
-                            != a.band
-                    {
+                    if i != 0 && next[(i - 1) as usize].band != a.band {
                         let mut sep: _TBBUTTON = _TBBUTTON {
                             iBitmap: ui_px(8),
                             fsStyle: 1u8,
-                            ..zeroed()
+                            ..Default::default()
                         };
                         SendMessageW(bar, (1024 + 68) as u32, 1u64, &raw mut sep as i64);
                     }
@@ -1798,7 +1774,7 @@ unsafe fn edit_refresh(icons: *mut c_void, px: i32) {
                             0
                         }) as u8,
                         iString: -1i32 as i64,
-                        ..zeroed()
+                        ..Default::default()
                     };
                     SendMessageW(bar, (1024 + 68) as u32, 1u64, &raw mut b as i64);
                 }
@@ -1879,7 +1855,7 @@ pub unsafe extern "C" fn tools_command(cmd: i32) -> bool {
         setnum(
             app.prefs,
             c"toolbarButtonSize".as_ptr().cast_mut(),
-            *(&raw mut sizes as *mut i32).offset((cmd - BAR_SIZE) as isize) as f64,
+            SIZES[(cmd - BAR_SIZE) as usize] as f64,
         );
     } else if cmd >= BAR_TOGGLE && cmd < BAR_TOGGLE + 48 {
         toggle_bar(section_at(cmd - BAR_TOGGLE));
@@ -1936,7 +1912,7 @@ unsafe fn family_popup(button: *mut ToolButton) {
     }
     AppendMenuW(m, 2048u32, 0u64, null_mut::<u16>());
     AppendMenuW(m, 0u32, 1000u64, wide_ptr!("Default Settings..."));
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     SendMessageW(
         (*button).bar,
         (1024 + 51) as u32,
@@ -1960,7 +1936,7 @@ unsafe fn family_popup(button: *mut ToolButton) {
 
 unsafe fn hit_button(h: *mut c_void, mut pt: tagPOINT) -> *mut ToolButton {
     let index: i32 = SendMessageW(h, (1024 + 69) as u32, 0u64, &raw mut pt as i64) as i32;
-    let mut tb: _TBBUTTON = zeroed::<_TBBUTTON>();
+    let mut tb: _TBBUTTON = _TBBUTTON::default();
     return (if index >= 0
         && SendMessageW(h, (1024 + 23) as u32, index as u64, &raw mut tb as i64) != 0
     {
@@ -2153,8 +2129,7 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
     r.left += ui_px(6);
     r.right -= ui_px(6);
     if ((*item).itemID < (bars.nr as u32)) {
-        let a: *mut Json =
-            *(&raw mut bars.results as *mut *mut Json).offset((*item).itemID as isize);
+        let a: *mut Json = bars.results[(*item).itemID as usize];
         let available: bool = enabled(ui_command(id(a)));
         let icon: i32 = icon_number(id(a));
         if !bars.icons.is_null() && icon >= 0 {
@@ -2194,7 +2169,7 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
                 &raw mut r,
                 flags | 2u32,
             );
-            let mut size: tagSIZE = zeroed::<tagSIZE>();
+            let mut size: tagSIZE = tagSIZE::default();
             if GetTextExtentPoint32W(
                 dc,
                 &raw mut key as *mut u16,
@@ -2242,12 +2217,12 @@ unsafe fn highlight_result(index: i32) {
     bars.highlight = index;
     let mut info: tagCOMBOBOXINFO = tagCOMBOBOXINFO {
         cbSize: (size_of::<tagCOMBOBOXINFO>() as u32),
-        ..zeroed()
+        ..Default::default()
     };
     if GetComboBoxInfo(bars.search, &raw mut info) != 0 && !info.hwndList.is_null() {
         SendMessageW(info.hwndList, 390u32, index as u64, 0i64);
     }
-    let a: *mut Json = *(&raw mut bars.results as *mut *mut Json).offset(index as isize);
+    let a: *mut Json = bars.results[index as usize];
     let mut hint: [u16; 1024] = [0; 1024];
     wide(
         &raw mut hint as *mut u16,
@@ -2286,7 +2261,7 @@ unsafe fn list_matches() {
         let mut i: i32 = 0;
         while i < bars.nr {
             {
-                let a: *mut Json = *(&raw mut bars.results as *mut *mut Json).offset(i as isize);
+                let a: *mut Json = bars.results[i as usize];
                 let mut line: [i8; 1024] = [0; 1024];
                 let mut label: [u16; 1024] = [0; 1024];
                 snprintf(
@@ -2328,7 +2303,7 @@ unsafe fn list_matches() {
 
 unsafe fn clear_search() {
     bars.editing = true;
-    (*(&raw mut bars.query as *mut u16).offset(0isize)) = 0u16;
+    bars.query[0] = 0u16;
     bars.nr = {
         let value = 0;
         bars.highlight = value;
@@ -2346,7 +2321,7 @@ unsafe fn choose_result(index: i32) {
     if index < 0 || index >= bars.nr {
         return;
     }
-    let a: *mut Json = *(&raw mut bars.results as *mut *mut Json).offset(index as isize);
+    let a: *mut Json = bars.results[index as usize];
     if !enabled(ui_command(id(a))) {
         let mut label: [u16; 512] = [0; 512];
         let mut message: [u16; 600] = [0; 600];
@@ -2718,7 +2693,7 @@ unsafe fn make_button(h: *mut c_void, item: *mut Json) {
         control: text(item, c"control".as_ptr().cast_mut()),
         ..zeroed()
     };
-    let mut button: _TBBUTTON = zeroed::<_TBBUTTON>();
+    let mut button: _TBBUTTON = _TBBUTTON::default();
     button.idCommand = (*btn).code;
     button.fsState = 4u8;
     if field {
@@ -2770,7 +2745,7 @@ unsafe fn align_fields(group: *mut ToolGroup) {
                         continue 'cycle1;
                     }
                 }
-                let mut r: tagRECT = zeroed::<tagRECT>();
+                let mut r: tagRECT = tagRECT::default();
                 if SendMessageW(
                     (*btn).bar,
                     (1024 + 29) as u32,
@@ -2825,7 +2800,7 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
         h: h,
         spec: spec,
         first: bars.n,
-        ..zeroed()
+        ..Default::default()
     };
     SetWindowSubclass(h, toolbar_proc as *mut c_void, 2u64, 0u64);
     setup_bar(h, bars.px, bars.icons);
@@ -2842,7 +2817,7 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
         DestroyWindow(h);
         return;
     }
-    let mut measured: tagSIZE = zeroed::<tagSIZE>();
+    let mut measured: tagSIZE = tagSIZE::default();
     SendMessageW(h, (1024 + 83) as u32, 0u64, &raw mut measured as i64);
     let width: i32 = fmax(ui_px(24) as f64, measured.cx as f64) as i32;
     let height: i32 = fmax(ui_px(26) as f64, measured.cy as f64) as i32;
@@ -2850,10 +2825,7 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
     {
         let mut i: i32 = 0;
         while i < (*g).count {
-            if !(*(&raw mut bars.buttons as *mut ToolButton).offset(((*g).first + i) as isize))
-                .field
-                .is_null()
-            {
+            if !bars.buttons[((*g).first + i) as usize].field.is_null() {
                 field = true;
             }
             i += 1;
@@ -2875,7 +2847,7 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
         cx: (width + ui_px(13)) as u32,
         wID: bars.ng as u32,
         cxIdeal: width as u32,
-        ..zeroed()
+        ..Default::default()
     };
     if SendMessageW(
         bars.rebar,
@@ -2887,10 +2859,7 @@ unsafe fn add_section(spec: *mut Json, first: bool) {
         {
             let mut i: i32 = 0;
             while i < (*g).count {
-                if (*(&raw mut bars.buttons as *mut ToolButton).offset(((*g).first + i) as isize))
-                    .field
-                    == bars.search
-                {
+                if bars.buttons[((*g).first + i) as usize].field == bars.search {
                     bars.search = null_mut::<c_void>();
                 }
                 i += 1;
@@ -2948,9 +2917,8 @@ unsafe fn update_selector(btn: *mut ToolButton) {
             h,
             324u32,
             {
-                let place = &raw mut old;
-                *place -= 1;
-                *place
+                old -= 1;
+                old
             } as u64,
             0i64,
         ) as u32) as i32);
@@ -2966,7 +2934,7 @@ unsafe fn update_selector(btn: *mut ToolButton) {
                         mask: 1u32,
                         pszText: &raw mut title as *mut u16,
                         cchTextMax: ((size_of::<[u16; 640]>() / size_of::<u16>()) as i32),
-                        ..zeroed()
+                        ..Default::default()
                     };
                     SendMessageW(app.tab, (4864 + 60) as u32, i as u64, &raw mut item as i64);
                 } else {
@@ -3029,9 +2997,8 @@ unsafe fn clear_bands() {
                 bars.rebar,
                 (1024 + 2) as u32,
                 {
-                    let place = &raw mut count0;
-                    *place -= 1;
-                    *place
+                    count0 -= 1;
+                    count0
                 } as u64,
                 0i64,
             );
@@ -3039,7 +3006,7 @@ unsafe fn clear_bands() {
         {
             let mut i: i32 = 0;
             while i < bars.ng {
-                DestroyWindow((*(&raw mut bars.groups as *mut ToolGroup).offset(i as isize)).h);
+                DestroyWindow(bars.groups[i as usize].h);
                 i += 1;
             }
         }
@@ -3065,7 +3032,7 @@ unsafe fn clear_bands() {
         value
     };
     bars.search = null_mut::<c_void>();
-    (*(&raw mut bars.query as *mut u16).offset(0isize)) = 0u16;
+    bars.query[0] = 0u16;
 }
 
 unsafe fn build_bands() {

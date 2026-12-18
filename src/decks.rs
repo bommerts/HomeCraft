@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Border {
     pub p: *mut V,
     pub wall: *mut *mut Json,
@@ -8,7 +8,7 @@ struct Border {
     pub n: i32,
 }
 unsafe fn new_border(n: i32) -> Border {
-    let mut b: Border = zeroed::<Border>();
+    let mut b: Border = Border::default();
     if n < 3 || n > 1024 * 2 {
         return b;
     }
@@ -36,7 +36,7 @@ unsafe fn free_border(b: *mut Border) {
     free((*b).p as *mut c_void);
     free((*b).wall as *mut c_void);
     free((*b).fixed as *mut c_void);
-    (*b) = zeroed::<Border>();
+    (*b) = Border::default();
 }
 
 #[no_mangle]
@@ -44,31 +44,15 @@ pub unsafe extern "C" fn free_deck(d: *mut Deck) {
     free((*d).outline as *mut c_void);
     free((*d).parts as *mut c_void);
     free((*d).rails.runs as *mut c_void);
-    (*d) = zeroed::<Deck>();
+    (*d) = Deck::default();
 }
 
-unsafe fn supporting(w: *mut Json) -> bool {
+fn supporting(w: PlanRef<'_>) -> bool {
     return !w.is_null()
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        );
+        && !w.is(c"kind", c"deck-railing")
+        && !w.is(c"kind", c"railing")
+        && !w.is(c"kind", c"divider")
+        && !w.is(c"kind", c"slab-footing");
 }
 
 #[no_mangle]
@@ -124,12 +108,7 @@ unsafe fn masonry(mat: *mut i8) -> bool {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if strncmp(
-                mat,
-                *(&raw mut names as *mut *mut i8).offset(i as isize),
-                strlen(*(&raw mut names as *mut *mut i8).offset(i as isize)),
-            ) == 0
-            {
+            if strncmp(mat, names[i as usize], strlen(names[i as usize])) == 0 {
                 return true;
             }
             i += 1;
@@ -166,7 +145,7 @@ unsafe fn house_offset(walls: *mut Json, level: *mut i8, a: V, b: V, host0: *mut
             {
                 let w: *mut Json = at(walls, j);
                 if !is(w, c"levelId".as_ptr().cast_mut(), level)
-                    || !supporting(w)
+                    || !supporting(PlanRef::from_raw(w))
                     || fabs(cross(u, unit(vec(w)))) > 0.02f64
                 {
                     {
@@ -199,7 +178,7 @@ unsafe fn house_offset(walls: *mut Json, level: *mut i8, a: V, b: V, host0: *mut
     return result;
 }
 
-unsafe fn intersection(a: V, dir: V, b: V, axis: V) -> V {
+fn intersection(a: V, dir: V, b: V, axis: V) -> V {
     let det: f64 = cross(dir, axis);
     if fabs(det) < 1e-07f64 {
         return b;
@@ -243,9 +222,8 @@ unsafe fn move_border(b: Border, offsets: *mut f64, jogs: bool) -> Border {
                 if ((jogs as i32) != 0 && fabs(cross(u, axis)) < 1e-05f64 && dist(a, v0) > 0.01f64)
                 {
                     (*out.p.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
+                        let old = m;
+                        m += 1;
                         old
                     } as isize)) = a;
                 }
@@ -263,7 +241,7 @@ unsafe fn move_border(b: Border, offsets: *mut f64, jogs: bool) -> Border {
 
 unsafe fn inset(b: Border, open: f64, house: f64) -> Border {
     if b.n == 0 {
-        return zeroed::<Border>();
+        return Border::default();
     }
     let offsets: *mut f64 =
         (resize(null_mut::<c_void>(), ((b.n as usize) * size_of::<f64>())) as *mut f64);
@@ -286,7 +264,7 @@ unsafe fn inset(b: Border, open: f64, house: f64) -> Border {
 unsafe fn platform_border(faces: *mut Faces, index: i32) -> Border {
     let r: Room = *(*faces).room.offset(index as isize);
     if r.n > 1024 || r.edges.is_null() {
-        return zeroed::<Border>();
+        return Border::default();
     }
     let mut b: Border = new_border(r.n);
     let offsets: *mut f64 =
@@ -300,7 +278,7 @@ unsafe fn platform_border(faces: *mut Faces, index: i32) -> Border {
                 let w: *mut Json = s.wall;
                 (*b.p.offset(j as isize)) = if (k & 1) != 0 { s.b } else { s.a };
                 (*b.wall.offset(j as isize)) = w;
-                (*b.fixed.offset(j as isize)) = supporting(w);
+                (*b.fixed.offset(j as isize)) = supporting(PlanRef::from_raw(w));
                 (*offsets.offset(j as isize)) = if (is(
                     w,
                     c"kind".as_ptr().cast_mut(),
@@ -330,7 +308,7 @@ unsafe fn legacy_border(p: *mut Json, o: *mut Json) -> Border {
     let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     if count(pts) > 1024 {
-        return zeroed::<Border>();
+        return Border::default();
     }
     let b: Border = new_border(count(pts));
     {
@@ -383,9 +361,8 @@ unsafe fn repair_deck(o: *mut Json) {
                     edge = n;
                 }
                 (*q.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = x;
             }
@@ -679,9 +656,8 @@ unsafe fn add_part(
         ) as *mut DeckPart);
     }
     let part: *mut DeckPart = (*d).parts.offset({
-        let place = &raw mut (*d).used;
-        let old = *place;
-        *place += 1;
+        let old = (*d).used;
+        (*d).used += 1;
         old
     } as isize);
     memcpy(
@@ -694,8 +670,8 @@ unsafe fn add_part(
     (*part).length = len;
     (*part).type_ = type_;
     (*part).slope = slope;
-    *(&raw mut (*d).counts as *mut i32).offset(type_ as isize) += 1;
-    *(&raw mut (*d).lengths as *mut f64).offset(type_ as isize) += len;
+    (*d).counts[type_ as usize] += 1;
+    (*d).lengths[type_ as usize] += len;
 }
 
 unsafe fn plank(
@@ -728,7 +704,7 @@ unsafe fn pier(d: *mut Deck, kind: i32, p: V, u: V, size: f64, bottom: f64, top:
     if top - bottom <= 0.01f64 {
         return;
     }
-    let mut q: [V; 4] = [zeroed::<V>(); 4];
+    let mut q: [V; 4] = [V::default(); 4];
     footprint(p, atan2(u.y, u.x), size, size, &raw mut q as *mut V);
     add_part(
         d,
@@ -741,7 +717,7 @@ unsafe fn pier(d: *mut Deck, kind: i32, p: V, u: V, size: f64, bottom: f64, top:
     );
 }
 
-unsafe fn local_at(u: V, axis: V, s: f64, t: f64) -> V {
+fn local_at(u: V, axis: V, s: f64, t: f64) -> V {
     return add(mul(u, s), mul(axis, t));
 }
 
@@ -808,9 +784,8 @@ pub unsafe extern "C" fn line_intervals(
                     }
                 }
                 (*hits.offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
+                    let old = m;
+                    m += 1;
                     old
                 } as isize)) = dot(a, u) + ((t - start) / (end - start)) * dot(sub(b, a), u);
             }
@@ -829,9 +804,8 @@ pub unsafe extern "C" fn line_intervals(
         while i < m && used < capacity {
             if (*hits.offset(i as isize)) - (*hits.offset((i - 1) as isize)) > 0.001f64 {
                 (*out.offset({
-                    let place = &raw mut used;
-                    let old = *place;
-                    *place += 1;
+                    let old = used;
+                    used += 1;
                     old
                 } as isize)) = Range1 {
                     lo: *hits.offset((i - 1) as isize),
@@ -937,10 +911,7 @@ unsafe fn field_board(
                 &raw mut q as *mut V,
                 (*d).top,
                 1.0f64,
-                dist(
-                    *(&raw mut q as *mut V).offset(0isize),
-                    *(&raw mut q as *mut V).offset(1isize),
-                ),
+                dist(q[0], q[1]),
                 0.0f64,
             );
             plank(
@@ -971,10 +942,7 @@ unsafe fn field_board(
         &raw mut q as *mut V,
         (*d).top,
         1.0f64,
-        dist(
-            *(&raw mut q as *mut V).offset(0isize),
-            *(&raw mut q as *mut V).offset(1isize),
-        ),
+        dist(q[0], q[1]),
         0.0f64,
     );
 }
@@ -1038,33 +1006,15 @@ unsafe fn lay_boards(d: *mut Deck, b: Border, spans: Range1, spacing: f64) {
                                 *inner.p.offset(i as isize),
                             ];
                             let u: V = unit(sub(*b.p.offset(j as isize), *b.p.offset(i as isize)));
-                            if (dot(
-                                sub(
-                                    *(&raw mut q as *mut V).offset(1isize),
-                                    *(&raw mut q as *mut V).offset(0isize),
-                                ),
-                                u,
-                            ) < 0.25f64
-                                || dot(
-                                    sub(
-                                        *(&raw mut q as *mut V).offset(2isize),
-                                        *(&raw mut q as *mut V).offset(3isize),
-                                    ),
-                                    u,
-                                ) < 0.25f64)
+                            if (dot(sub(q[1], q[0]), u) < 0.25f64
+                                || dot(sub(q[2], q[3]), u) < 0.25f64)
                             {
                                 {
                                     i += 1;
                                     continue 'cycle2;
                                 }
                             }
-                            let len: f64 = (dist(
-                                *(&raw mut q as *mut V).offset(0isize),
-                                *(&raw mut q as *mut V).offset(1isize),
-                            ) + dist(
-                                *(&raw mut q as *mut V).offset(2isize),
-                                *(&raw mut q as *mut V).offset(3isize),
-                            )) * 0.5f64;
+                            let len: f64 = (dist(q[0], q[1]) + dist(q[2], q[3])) * 0.5f64;
                             add_part(
                                 d,
                                 DK_BORDER,
@@ -1230,13 +1180,7 @@ unsafe fn beam_supports(d: *mut Deck, a: V, b: V) {
                                     continue 'cycle2;
                                 }
                             }
-                            let point0: V = mul(
-                                add(
-                                    *(&raw mut part.q as *mut V).offset(0isize),
-                                    *(&raw mut part.q as *mut V).offset(2isize),
-                                ),
-                                0.5f64,
-                            );
+                            let point0: V = mul(add(part.q[0], part.q[2]), 0.5f64);
                             if dot(sub(x, point0), (*d).v) > 6.0f64 {
                                 break 'cycle2;
                             }
@@ -1341,9 +1285,8 @@ unsafe fn platform_frame(d: *mut Deck, frame: Border) {
         'cycle2: while x < bounds0.hi - 3.0f64 && !(*d).limited {
             {
                 if {
-                    let place = &raw mut row;
-                    let old = *place;
-                    *place += 1;
+                    let old = row;
+                    row += 1;
                     old
                 } >= 32768
                     || x + spacing <= x
@@ -1625,7 +1568,7 @@ unsafe fn stair_rails_to_grade(
                         (first as i32)
                     }) != 0,
                     end: true,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 rail_add(&raw mut (*d).rails, rail);
             }
@@ -1641,7 +1584,7 @@ unsafe fn platform_edges(d: *mut Deck, b: Border, frame: Border, room: bool) {
     let mut rails: Border = (if (railing as i32) != 0 {
         inset(b, 2.25f64, 2.25f64)
     } else {
-        zeroed::<Border>()
+        Border::default()
     });
     {
         let mut i: i32 = 0;
@@ -1769,7 +1712,7 @@ unsafe fn platform_edges(d: *mut Deck, b: Border, frame: Border, room: bool) {
                                         },
                                         start: true,
                                         end: true,
-                                        ..zeroed()
+                                        ..Default::default()
                                     };
                                     rail_add(&raw mut (*d).rails, r);
                                 }
@@ -1821,8 +1764,7 @@ unsafe fn clear_lower_rooms(d: *mut Deck, p: *mut Json) {
             {
                 let l: *mut Json = at(levels, i);
                 if l == (*d).level
-                    || ((*(&raw mut (*d).counts as *mut i32).offset(DK_FOOT as isize)) == 0
-                        && (*(&raw mut (*d).counts as *mut i32).offset(DK_POST as isize)) == 0)
+                    || ((*d).counts[DK_FOOT as usize] == 0 && (*d).counts[DK_POST as usize] == 0)
                 {
                     break 'cycle1;
                 }
@@ -1842,19 +1784,11 @@ unsafe fn clear_lower_rooms(d: *mut Deck, p: *mut Json) {
                             if ((*part).type_ == DK_FOOT || (*part).type_ == DK_POST)
                                 && room_at(
                                     &raw mut below,
-                                    mul(
-                                        add(
-                                            *(&raw mut (*part).q as *mut V).offset(0isize),
-                                            *(&raw mut (*part).q as *mut V).offset(2isize),
-                                        ),
-                                        0.5f64,
-                                    ),
+                                    mul(add((*part).q[0], (*part).q[2]), 0.5f64),
                                 ) >= 0
                             {
-                                *(&raw mut (*d).counts as *mut i32)
-                                    .offset((*part).type_ as isize) -= 1;
-                                *(&raw mut (*d).lengths as *mut f64)
-                                    .offset((*part).type_ as isize) -= (*part).length;
+                                (*d).counts[(*part).type_ as usize] -= 1;
+                                (*d).lengths[(*part).type_ as usize] -= (*part).length;
                                 {
                                     j += 1;
                                     continue 'cycle2;
@@ -1898,7 +1832,7 @@ unsafe fn make_deck(
             get(p, c"levels".as_ptr().cast_mut()),
             text(o, c"levelId".as_ptr().cast_mut()),
         ),
-        ..zeroed()
+        ..Default::default()
     };
     if o.is_null() || d.level.is_null() || ((platform as i32) != 0 && !is_platform(p, o)) {
         return d;
@@ -2106,11 +2040,7 @@ pub unsafe extern "C" fn deck_at(d: *mut Deck, pos: V) -> f64 {
                     while j < 4 {
                         if (dist(
                             pos,
-                            closest(
-                                pos,
-                                *(&raw mut part.q as *mut V).offset(j as isize),
-                                *(&raw mut part.q as *mut V).offset(((j + 1) % 4) as isize),
-                            ),
+                            closest(pos, part.q[j as usize], part.q[((j + 1) % 4) as usize]),
                         ) <= 0.26f64)
                         {
                             return part.z;
@@ -2146,7 +2076,7 @@ pub unsafe extern "C" fn deck_surface(p: *mut Json, level: *mut Json, pos: V, la
             i += 1;
         }
     }
-    let mut own: Faces = zeroed::<Faces>();
+    let mut own: Faces = Faces::default();
     let mut f: *mut Faces = &raw mut own;
     if platform {
         if plan() == p && floor_data() == level && app.faces.n != 0 {
@@ -2187,7 +2117,7 @@ pub unsafe extern "C" fn deck_surface(p: *mut Json, level: *mut Json, pos: V, la
 }
 
 unsafe fn choose_steps(walls: *mut Json, level: *mut i8, b: Border, width: f64) -> i32 {
-    let mut center: V = zeroed::<V>();
+    let mut center: V = V::default();
     let mut houses: i32 = 0;
     {
         let mut i: i32 = 0;
@@ -2211,13 +2141,15 @@ unsafe fn choose_steps(walls: *mut Json, level: *mut i8, b: Border, width: f64) 
     if houses != 0 {
         center = mul(center, 1.0f64 / (houses as f64));
     } else {
-        let mut box_: Bounds = zeroed::<Bounds>();
+        let mut box_: Bounds = Bounds::default();
         {
             let mut i: i32 = 0;
             'cycle2: while i < count(walls) {
                 {
                     let w: *mut Json = at(walls, i);
-                    if !supporting(w) || !is(w, c"levelId".as_ptr().cast_mut(), level) {
+                    if !supporting(PlanRef::from_raw(w))
+                        || !is(w, c"levelId".as_ptr().cast_mut(), level)
+                    {
                         {
                             i += 1;
                             continue 'cycle2;
@@ -2371,9 +2303,8 @@ unsafe fn exposed_parts(
                 };
                 if cut.hi > cut.lo {
                     (*cuts.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
+                        let old = m;
+                        m += 1;
                         old
                     } as isize)) = cut;
                 }
@@ -2660,7 +2591,7 @@ pub unsafe extern "C" fn add_deck_room(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Bay {
     pub porch: bool,
     pub overhead: bool,
@@ -2691,7 +2622,7 @@ unsafe fn bay_context(p: *mut Json, f: *mut Faces, e: Stretch, base: f64) -> Bay
         } else {
             c"balusters".as_ptr().cast_mut()
         },
-        ..zeroed()
+        ..Default::default()
     };
     b.guard = !b.steps
         && !b.gate
@@ -2812,7 +2743,7 @@ unsafe fn railing_end(f: *mut Faces, e: Stretch, last: bool, size: f64) -> V {
                     }
                 }
                 attached = true;
-                if !supporting(other.wall) {
+                if !supporting(PlanRef::from_raw(other.wall)) {
                     {
                         i += 1;
                         continue 'cycle1;
@@ -2935,7 +2866,7 @@ unsafe fn railing_bay(d: *mut Deck, p: *mut Json, f: *mut Faces, e: Stretch, ind
             style: b.style,
             start: !b.overhead && (first as i32) != 0,
             end: !b.overhead && (last as i32) != 0,
-            ..zeroed()
+            ..Default::default()
         };
         let before: i32 = (*d).rails.n;
         rail_add(&raw mut (*d).rails, r);
@@ -2979,20 +2910,8 @@ unsafe fn railing_bay(d: *mut Deck, p: *mut Json, f: *mut Faces, e: Stretch, ind
 
 #[no_mangle]
 pub unsafe extern "C" fn gate_leaves(gate: *mut DeckPart, hinge: *mut V, latch: *mut V) -> i32 {
-    let a: V = mul(
-        add(
-            *(&raw mut (*gate).q as *mut V).offset(0isize),
-            *(&raw mut (*gate).q as *mut V).offset(3isize),
-        ),
-        0.5f64,
-    );
-    let b: V = mul(
-        add(
-            *(&raw mut (*gate).q as *mut V).offset(1isize),
-            *(&raw mut (*gate).q as *mut V).offset(2isize),
-        ),
-        0.5f64,
-    );
+    let a: V = mul(add((*gate).q[0], (*gate).q[3]), 0.5f64);
+    let b: V = mul(add((*gate).q[1], (*gate).q[2]), 0.5f64);
     let gap: V = mul(unit(sub(b, a)), 0.5f64);
     (*hinge.offset(0isize)) = add(a, gap);
     (*latch.offset(0isize)) = sub(b, gap);
@@ -3015,7 +2934,7 @@ pub unsafe extern "C" fn deck_railing(p: *mut Json, w: *mut Json, f: *mut Faces)
             text(w, c"levelId".as_ptr().cast_mut()),
         ),
         grade: number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p)),
-        ..zeroed()
+        ..Default::default()
     };
     if w.is_null()
         || f.is_null()
@@ -3330,8 +3249,7 @@ pub unsafe extern "C" fn platform_settings(
             &raw mut note as *mut i8,
             size_of::<[i8; 192]>(),
             c"%d (%s total)".as_ptr().cast_mut(),
-            (*(&raw mut (*deck).counts as *mut i32).offset(DK_PLANK as isize))
-                + (*(&raw mut (*deck).counts as *mut i32).offset(DK_BORDER as isize)),
+            (*deck).counts[DK_PLANK as usize] + (*deck).counts[DK_BORDER as usize],
             &raw mut length0 as *mut i8,
         );
         setstr(
@@ -3339,10 +3257,10 @@ pub unsafe extern "C" fn platform_settings(
             c"_deckPlanks".as_ptr().cast_mut(),
             &raw mut note as *mut i8,
         );
-        if (*(&raw mut (*deck).counts as *mut i32).offset(DK_LEDGER as isize)) != 0 {
+        if (*deck).counts[DK_LEDGER as usize] != 0 {
             plan_length(
                 &raw mut length0 as *mut i8,
-                *(&raw mut (*deck).lengths as *mut f64).offset(DK_LEDGER as isize),
+                (*deck).lengths[DK_LEDGER as usize],
                 plan(),
             );
             snprintf(
@@ -3366,10 +3284,10 @@ pub unsafe extern "C" fn platform_settings(
             c"%d joists, %d beams, %d posts, %d footings"
                 .as_ptr()
                 .cast_mut(),
-            *(&raw mut (*deck).counts as *mut i32).offset(DK_JOIST as isize),
-            *(&raw mut (*deck).counts as *mut i32).offset(DK_BEAM as isize),
-            *(&raw mut (*deck).counts as *mut i32).offset(DK_POST as isize),
-            *(&raw mut (*deck).counts as *mut i32).offset(DK_FOOT as isize),
+            (*deck).counts[DK_JOIST as usize],
+            (*deck).counts[DK_BEAM as usize],
+            (*deck).counts[DK_POST as usize],
+            (*deck).counts[DK_FOOT as usize],
         );
         setstr(
             defaults,
@@ -3386,7 +3304,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: (*state).height,
             min: -2400i32 as f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck"),
@@ -3398,14 +3316,14 @@ pub unsafe extern "C" fn platform_settings(
             },
             type_: CHECK_BOX,
             initial: (*state).follow as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck"),
             path: c"_deckGrade".as_ptr().cast_mut(),
             label: wide_ptr!("Above grade"),
             type_: READ_FIELD,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3415,7 +3333,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 5.5f64,
             min: 1.0f64,
             max: 24.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3425,7 +3343,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 0.25f64,
             min: 0.0f64,
             max: 2.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3435,7 +3353,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 1.5f64,
             min: 0.0f64,
             max: 12.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3445,7 +3363,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: (*state).angle,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3453,7 +3371,7 @@ pub unsafe extern "C" fn platform_settings(
             label: wide_ptr!("Align to house"),
             type_: CHECK_BOX,
             initial: (*state).align as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3463,7 +3381,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 0.0f64,
             min: 0.0f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3471,7 +3389,7 @@ pub unsafe extern "C" fn platform_settings(
             label: wide_ptr!("Skip borders at walls"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3481,7 +3399,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 0.0f64,
             min: 0.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Planking"),
@@ -3489,7 +3407,7 @@ pub unsafe extern "C" fn platform_settings(
             label: wide_ptr!("Skirt boards to grade"),
             type_: CHECK_BOX,
             initial: porch as i32 as f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Support"),
@@ -3500,7 +3418,7 @@ pub unsafe extern "C" fn platform_settings(
             min: 0.0f64,
             max: 0.0f64,
             options: c"2x6|2x8|2x10|2x12".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Support"),
@@ -3510,7 +3428,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 16.0f64,
             min: 6.0f64,
             max: 120.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Support"),
@@ -3518,7 +3436,7 @@ pub unsafe extern "C" fn platform_settings(
             label: wide_ptr!("Beams"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Support"),
@@ -3531,7 +3449,7 @@ pub unsafe extern "C" fn platform_settings(
             options: c"under=Under joists|with=Flush with joists"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Support"),
@@ -3542,7 +3460,7 @@ pub unsafe extern "C" fn platform_settings(
             min: 0.0f64,
             max: 0.0f64,
             options: c"2x6|2x8|2x10|2x12".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Support"),
@@ -3552,7 +3470,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 2.0f64,
             min: 1.0f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Support"),
@@ -3562,7 +3480,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 96.0f64,
             min: 24.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Deck Support"),
@@ -3572,7 +3490,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 12.0f64,
             min: 0.0f64,
             max: 48.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Posts"),
@@ -3580,7 +3498,7 @@ pub unsafe extern "C" fn platform_settings(
             label: wide_ptr!("Use posts"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Posts"),
@@ -3591,7 +3509,7 @@ pub unsafe extern "C" fn platform_settings(
             min: 0.0f64,
             max: 0.0f64,
             options: c"4x4|6x6".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Posts"),
@@ -3601,7 +3519,7 @@ pub unsafe extern "C" fn platform_settings(
             initial: 72.0f64,
             min: 24.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Posts"),
@@ -3609,7 +3527,7 @@ pub unsafe extern "C" fn platform_settings(
             label: wide_ptr!("Concrete footings"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut n: i32 = 3;
@@ -3629,9 +3547,8 @@ pub unsafe extern "C" fn platform_settings(
     );
     if (*state).porch {
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Deck"),
@@ -3644,45 +3561,42 @@ pub unsafe extern "C" fn platform_settings(
             options: c"slab=Concrete slab|framed=Framed with deck planking"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !visiting_specs() && !(*deck).slab {
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Deck"),
             path: c"_deckPlanks".as_ptr().cast_mut(),
             label: wide_ptr!("Current planks"),
             type_: READ_FIELD,
-            ..zeroed()
+            ..Default::default()
         };
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Deck"),
             path: c"_deckLedger".as_ptr().cast_mut(),
             label: wide_ptr!("Current ledger board"),
             type_: READ_FIELD,
-            ..zeroed()
+            ..Default::default()
         };
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Deck"),
             path: c"_deckParts".as_ptr().cast_mut(),
             label: wide_ptr!("Current supports"),
             type_: READ_FIELD,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !patio {
@@ -3810,12 +3724,8 @@ pub unsafe extern "C" fn convert_deck_room(p: *mut Json, o: *mut Json) -> *mut J
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 20]>() / size_of::<*mut i8>()) as i32)) {
-            if !get(o, *(&raw mut keys as *mut *mut i8).offset(i as isize)).is_null() {
-                put(
-                    cfg,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                    copy(get(o, *(&raw mut keys as *mut *mut i8).offset(i as isize))),
-                );
+            if !get(o, keys[i as usize]).is_null() {
+                put(cfg, keys[i as usize], copy(get(o, keys[i as usize])));
             }
             i += 1;
         }
@@ -3885,18 +3795,9 @@ pub unsafe extern "C" fn convert_deck_room(p: *mut Json, o: *mut Json) -> *mut J
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let paint: *mut i8 = surface_override(
-                        p,
-                        o,
-                        *(&raw mut slots as *mut *mut i8).offset(i as isize),
-                    );
+                    let paint: *mut i8 = surface_override(p, o, slots[i as usize]);
                     if (*paint) != 0 {
-                        assign_surface(
-                            p,
-                            tag,
-                            *(&raw mut slots as *mut *mut i8).offset(i as isize),
-                            paint,
-                        );
+                        assign_surface(p, tag, slots[i as usize], paint);
                     }
                 }
                 i += 1;
@@ -3918,7 +3819,7 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
         c"kind".as_ptr().cast_mut(),
         c"deck-railing".as_ptr().cast_mut(),
     ) {
-        let mut fields: [Setting; 13] = [Setting { page: wide_ptr!("Edge"), path: c"deckRail.edge".as_ptr().cast_mut(), label: wide_ptr!("Edge type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"railing=Railing|open=Open edge|gate=Gate|steps=Steps to grade".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.style".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Edge"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Railing height"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Edge"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 3.5f64, min: 1.0f64, max: 24.0f64, ..zeroed() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.postSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum post spacing"), type_: POSITIVE, initial: 72.0f64, min: 24.0f64, max: 1200.0f64, ..zeroed() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.postToBeam".as_ptr().cast_mut(), label: wide_ptr!("Posts up to beam"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Edge"), path: c"autoPosts".as_ptr().cast_mut(), label: wide_ptr!("Follow porch for posts"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Edge"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.railing".as_ptr().cast_mut(), label: wide_ptr!("Railing"), type_: CHOICE, ..zeroed() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.balusters".as_ptr().cast_mut(), label: wide_ptr!("Balusters"), type_: CHOICE, ..zeroed() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.posts".as_ptr().cast_mut(), label: wide_ptr!("Posts"), type_: CHOICE, ..zeroed() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.beam".as_ptr().cast_mut(), label: wide_ptr!("Beam"), type_: CHOICE, ..zeroed() }, Setting { page: wide_ptr!("Materials"), path: c"_clear".as_ptr().cast_mut(), label: wide_ptr!("Restore original materials"), type_: CHECK_BOX, ..zeroed() }];
+        let mut fields: [Setting; 13] = [Setting { page: wide_ptr!("Edge"), path: c"deckRail.edge".as_ptr().cast_mut(), label: wide_ptr!("Edge type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"railing=Railing|open=Open edge|gate=Gate|steps=Steps to grade".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.style".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Railing height"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"thickness".as_ptr().cast_mut(), label: wide_ptr!("Thickness"), type_: POSITIVE, initial: 3.5f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.postSpacing".as_ptr().cast_mut(), label: wide_ptr!("Maximum post spacing"), type_: POSITIVE, initial: 72.0f64, min: 24.0f64, max: 1200.0f64, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"deckRail.postToBeam".as_ptr().cast_mut(), label: wide_ptr!("Posts up to beam"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"autoPosts".as_ptr().cast_mut(), label: wide_ptr!("Follow porch for posts"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Edge"), path: c"label".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.railing".as_ptr().cast_mut(), label: wide_ptr!("Railing"), type_: CHOICE, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.balusters".as_ptr().cast_mut(), label: wide_ptr!("Balusters"), type_: CHOICE, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.posts".as_ptr().cast_mut(), label: wide_ptr!("Posts"), type_: CHOICE, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_finish.beam".as_ptr().cast_mut(), label: wide_ptr!("Beam"), type_: CHOICE, ..Default::default() }, Setting { page: wide_ptr!("Materials"), path: c"_clear".as_ptr().cast_mut(), label: wide_ptr!("Restore original materials"), type_: CHECK_BOX, ..Default::default() }];
         let t: *mut Json = copy(o);
         let mut inferred: bool = false;
         if get(
@@ -3956,7 +3857,7 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
             target: t,
             fields: &raw mut fields as *mut Setting,
             count: ((size_of::<[Setting; 13]>() / size_of::<Setting>()) as i32),
-            ..zeroed()
+            ..Default::default()
         };
         if inspect_finishes(&raw mut ui, o) {
             if (flag(t, c"autoPosts".as_ptr().cast_mut()) as i32) != 0
@@ -4034,8 +3935,8 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
         c"edge".as_ptr().cast_mut(),
         ((if edge < 0 { 1 } else { (edge + 1) }) as f64),
     );
-    let mut main_fields: [Setting; 13] = [Setting { page: wide_ptr!("General"), path: c"deck.kind".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"deck=Deck|porch=Porch|patio=Patio".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"deck.material".as_ptr().cast_mut(), label: wide_ptr!("Surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("General"), path: c"deck.thickness".as_ptr().cast_mut(), label: wide_ptr!("Slab thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 24.0f64, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"_deckArea".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("General"), path: c"_deckPerimeter".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Railing"), path: c"deck.railing".as_ptr().cast_mut(), label: wide_ptr!("Rail open edges"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Railing"), path: c"deck.railingStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Railing"), path: c"deck.railingHeight".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 120.0f64, ..zeroed() }, Setting { page: wide_ptr!("Railing"), path: c"deck.railingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Steps"), path: c"steps".as_ptr().cast_mut(), label: wide_ptr!("Steps down to grade"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Steps"), path: c"edge".as_ptr().cast_mut(), label: wide_ptr!("Edge number"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max:  count(get(o, c"pts".as_ptr().cast_mut())) as f64 , ..zeroed() }, Setting { page: wide_ptr!("Steps"), path: c"deck.steps.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial:  (if  (porch as i32) != 0  { 60 } else { 48 }) as f64 , min: 18.0f64, max: 600.0f64, ..zeroed() }, Setting { page: wide_ptr!("Steps"), path: c"deck.steps.at".as_ptr().cast_mut(), label: wide_ptr!("Position (0 to 1)"), type_: REAL_VALUE, initial: 0.5f64, min: 0.0f64, max: 1.0f64, ..zeroed() }];
-    let mut fields: [Setting; 52] = [zeroed::<Setting>(); 52];
+    let mut main_fields: [Setting; 13] = [Setting { page: wide_ptr!("General"), path: c"deck.kind".as_ptr().cast_mut(), label: wide_ptr!("Type"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"deck=Deck|porch=Porch|patio=Patio".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"deck.material".as_ptr().cast_mut(), label: wide_ptr!("Surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("General"), path: c"deck.thickness".as_ptr().cast_mut(), label: wide_ptr!("Slab thickness"), type_: POSITIVE, initial: 4.0f64, min: 1.0f64, max: 24.0f64, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"_deckArea".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("General"), path: c"_deckPerimeter".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Railing"), path: c"deck.railing".as_ptr().cast_mut(), label: wide_ptr!("Rail open edges"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Railing"), path: c"deck.railingStyle".as_ptr().cast_mut(), label: wide_ptr!("Style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Railing"), path: c"deck.railingHeight".as_ptr().cast_mut(), label: wide_ptr!("Height"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 120.0f64, ..Default::default() }, Setting { page: wide_ptr!("Railing"), path: c"deck.railingMaterial".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Steps"), path: c"steps".as_ptr().cast_mut(), label: wide_ptr!("Steps down to grade"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Steps"), path: c"edge".as_ptr().cast_mut(), label: wide_ptr!("Edge number"), type_: INTEGER, initial: 1.0f64, min: 1.0f64, max:  count(get(o, c"pts".as_ptr().cast_mut())) as f64 , ..Default::default() }, Setting { page: wide_ptr!("Steps"), path: c"deck.steps.width".as_ptr().cast_mut(), label: wide_ptr!("Width"), type_: POSITIVE, initial:  (if  (porch as i32) != 0  { 60 } else { 48 }) as f64 , min: 18.0f64, max: 600.0f64, ..Default::default() }, Setting { page: wide_ptr!("Steps"), path: c"deck.steps.at".as_ptr().cast_mut(), label: wide_ptr!("Position (0 to 1)"), type_: REAL_VALUE, initial: 0.5f64, min: 0.0f64, max: 1.0f64, ..Default::default() }];
+    let mut fields: [Setting; 52] = [Setting::default(); 52];
     let mut n: i32 = (if (patio as i32) != 0 {
         5
     } else {
@@ -4046,7 +3947,7 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
         (&raw mut main_fields as *mut Setting) as *mut c_void,
         ((n as usize) * size_of::<Setting>()),
     );
-    let mut state: PlatformEdit = zeroed::<PlatformEdit>();
+    let mut state: PlatformEdit = PlatformEdit::default();
     n += platform_settings(
         (&raw mut fields as *mut Setting).offset(n as isize),
         (((size_of::<[Setting; 52]>() / size_of::<Setting>()) as i32) - n),
@@ -4062,7 +3963,7 @@ pub unsafe extern "C" fn deck_specification(o: *mut Json) -> bool {
         defaults: defaults,
         context: &raw mut state as *mut c_void,
         on_edit: platform_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         t = ensure(temp, c"deck".as_ptr().cast_mut(), OBJECT);
@@ -4276,7 +4177,7 @@ unsafe fn edit_deck_preset(reset: bool) {
         return;
     }
     if reset {
-        (*d) = zeroed::<DeckPreset>();
+        (*d) = DeckPreset::default();
     } else {
         let o: *mut Json = deck_preset(app.variant);
         let mats: *mut Json = finish_choices(null_mut::<i8>(), null_mut::<i8>());
@@ -4298,7 +4199,7 @@ unsafe fn edit_deck_preset(reset: bool) {
         if !(*d).fixed {
             setnum(o, c"height".as_ptr().cast_mut(), height);
         }
-        let mut fields: [Setting; 7] = [Setting { page: wide_ptr!("Platform"), path: c"automatic".as_ptr().cast_mut(), label:  if  (patio as i32) != 0  { wide_ptr!("At grade") } else { wide_ptr!("Automatic height") } , type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Platform"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height above floor"), type_: DISTANCE, initial: height, min:   -12000i32  as f64 , max: 12000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Platform"), path: c"material".as_ptr().cast_mut(), label: wide_ptr!("Surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Platform"), path: c"edges".as_ptr().cast_mut(), label: wide_ptr!("Open edges"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Railing above 30 inches|railing=Railing|open=No railing".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Platform"), path: c"steps".as_ptr().cast_mut(), label: wide_ptr!("Steps down to grade"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Platform"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Platform"), path: c"railHeight".as_ptr().cast_mut(), label: wide_ptr!("Railing height"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 120.0f64, ..zeroed() }];
+        let mut fields: [Setting; 7] = [Setting { page: wide_ptr!("Platform"), path: c"automatic".as_ptr().cast_mut(), label:  if  (patio as i32) != 0  { wide_ptr!("At grade") } else { wide_ptr!("Automatic height") } , type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"height".as_ptr().cast_mut(), label: wide_ptr!("Height above floor"), type_: DISTANCE, initial: height, min:   -12000i32  as f64 , max: 12000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"material".as_ptr().cast_mut(), label: wide_ptr!("Surface"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Platform"), path: c"edges".as_ptr().cast_mut(), label: wide_ptr!("Open edges"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Railing above 30 inches|railing=Railing|open=No railing".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"steps".as_ptr().cast_mut(), label: wide_ptr!("Steps down to grade"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"style".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Wood balusters|metal=Metal balusters|cable=Cable|glass=Glass|horizontal=Horizontal boards".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Platform"), path: c"railHeight".as_ptr().cast_mut(), label: wide_ptr!("Railing height"), type_: POSITIVE, initial: 36.0f64, min: 12.0f64, max: 120.0f64, ..Default::default() }];
         let mut ui: Inspector = Inspector {
             title: if (patio as i32) != 0 {
                 wide_ptr!("New Patio Settings")
@@ -4316,7 +4217,7 @@ unsafe fn edit_deck_preset(reset: bool) {
             } else {
                 ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32)
             }),
-            ..zeroed()
+            ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
             (*d).fixed = !flag(o, c"automatic".as_ptr().cast_mut());

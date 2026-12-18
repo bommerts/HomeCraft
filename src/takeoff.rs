@@ -35,10 +35,10 @@ unsafe fn priced(
     return r;
 }
 
-unsafe fn casing_length(o: *mut Json, r: *mut Json, trim: f64, bottom: bool) -> f64 {
-    let width: f64 = num(o, c"width".as_ptr().cast_mut()) + trim * 2.0f64;
-    let h: f64 = num(o, c"height".as_ptr().cast_mut());
-    let rise: f64 = num(r, c"rise".as_ptr().cast_mut());
+fn casing_length(o: PlanRef<'_>, r: PlanRef<'_>, trim: f64, bottom: bool) -> f64 {
+    let width: f64 = o.num(c"width") + trim * 2.0f64;
+    let h: f64 = o.num(c"height");
+    let rise: f64 = r.num(c"rise");
     let base: f64 = if (bottom as i32) != 0 { width } else { 0.0f64 };
     if rise <= 0.0f64 || width <= 0.0f64 {
         return base + 2.0f64 * (h + trim) + width;
@@ -46,28 +46,16 @@ unsafe fn casing_length(o: *mut Json, r: *mut Json, trim: f64, bottom: bool) -> 
     let half: f64 = width * 0.5f64;
     let z: f64 = rise + trim;
     let mut total: f64 = 0.0f64;
-    let circular: bool = (is(r, c"arch".as_ptr().cast_mut(), c"round".as_ptr().cast_mut()) as i32)
-        != 0
-        || (is(
-            r,
-            c"arch".as_ptr().cast_mut(),
-            c"segment".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let gothic: bool = (is(
-        r,
-        c"arch".as_ptr().cast_mut(),
-        c"gothic".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && z > half;
+    let circular: bool =
+        (r.is(c"arch", c"round") as i32) != 0 || (r.is(c"arch", c"segment") as i32) != 0;
+    let gothic: bool = (r.is(c"arch", c"gothic") as i32) != 0 && z > half;
     let mut last: V = v(0.0f64, 0.0f64);
     {
         let mut i: i32 = 0;
         while i <= 16 {
             {
                 let t: f64 = (i as f64) / 16.0f64;
-                let mut a: V = zeroed::<V>();
+                let mut a: V = V::default();
                 if circular {
                     let radius: f64 = (half * half + z * z) / (2.0f64 * z);
                     let cy: f64 = z - radius;
@@ -79,14 +67,8 @@ unsafe fn casing_length(o: *mut Json, r: *mut Json, trim: f64, bottom: bool) -> 
                     let angle: f64 =
                         3.141592653589793f64 + (atan2(z, -cx) - 3.141592653589793f64) * t;
                     a = v(cx + (cx + half) * cos(angle), (cx + half) * sin(angle));
-                } else if (is(r, c"arch".as_ptr().cast_mut(), c"tudor".as_ptr().cast_mut()) as i32)
-                    != 0
-                    || (is(
-                        r,
-                        c"arch".as_ptr().cast_mut(),
-                        c"gothic".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
+                } else if (r.is(c"arch", c"tudor") as i32) != 0
+                    || (r.is(c"arch", c"gothic") as i32) != 0
                 {
                     a = v((-half) * (1.0f64 - t * t), z * t);
                 } else {
@@ -113,11 +95,8 @@ unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Face
     {
         let mut i: i32 = 0;
         while i < 2 {
-            if (*(&raw mut sides as *mut i32).offset(i as isize)) >= 0 {
-                let tag: *mut Json = (*(*f)
-                    .room
-                    .offset(*(&raw mut sides as *mut i32).offset(i as isize) as isize))
-                .tag;
+            if sides[i as usize] >= 0 {
+                let tag: *mut Json = (*(*f).room.offset(sides[i as usize] as isize)).tag;
                 {
                     let place = &raw mut privacy;
                     *place = ((*place as i32)
@@ -334,66 +313,60 @@ unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Face
             pub name: *mut i8,
             pub cost: i32,
         }
-        static mut kits: [TakeoffRecord93; 7] = unsafe {
-            [
-                TakeoffRecord93 {
-                    family: c"pocket".as_ptr().cast_mut(),
-                    suffix: c"pocket".as_ptr().cast_mut(),
-                    name: c"Pocket door frame kit and pulls".as_ptr().cast_mut(),
-                    cost: 120,
-                },
-                TakeoffRecord93 {
-                    family: c"bifold".as_ptr().cast_mut(),
-                    suffix: c"bifold".as_ptr().cast_mut(),
-                    name: c"Bifold track and pivot hardware".as_ptr().cast_mut(),
-                    cost: 28,
-                },
-                TakeoffRecord93 {
-                    family: c"barn".as_ptr().cast_mut(),
-                    suffix: c"barn".as_ptr().cast_mut(),
-                    name: c"Barn door track kit".as_ptr().cast_mut(),
-                    cost: 165,
-                },
-                TakeoffRecord93 {
-                    family: c"bypass".as_ptr().cast_mut(),
-                    suffix: c"bypass".as_ptr().cast_mut(),
-                    name: c"Bypass track and pulls".as_ptr().cast_mut(),
-                    cost: 45,
-                },
-                TakeoffRecord93 {
-                    family: c"sliding".as_ptr().cast_mut(),
-                    suffix: c"patio".as_ptr().cast_mut(),
-                    name: c"Patio door handle set".as_ptr().cast_mut(),
-                    cost: 60,
-                },
-                TakeoffRecord93 {
-                    family: c"garage".as_ptr().cast_mut(),
-                    suffix: c"opener".as_ptr().cast_mut(),
-                    name: c"Garage door opener".as_ptr().cast_mut(),
-                    cost: 320,
-                },
-                TakeoffRecord93 {
-                    family: c"shower".as_ptr().cast_mut(),
-                    suffix: c"shower".as_ptr().cast_mut(),
-                    name: c"Shower door hinges and pull".as_ptr().cast_mut(),
-                    cost: 95,
-                },
-            ]
-        };
+        const KITS: [TakeoffRecord93; 7] = [
+            TakeoffRecord93 {
+                family: c"pocket".as_ptr().cast_mut(),
+                suffix: c"pocket".as_ptr().cast_mut(),
+                name: c"Pocket door frame kit and pulls".as_ptr().cast_mut(),
+                cost: 120,
+            },
+            TakeoffRecord93 {
+                family: c"bifold".as_ptr().cast_mut(),
+                suffix: c"bifold".as_ptr().cast_mut(),
+                name: c"Bifold track and pivot hardware".as_ptr().cast_mut(),
+                cost: 28,
+            },
+            TakeoffRecord93 {
+                family: c"barn".as_ptr().cast_mut(),
+                suffix: c"barn".as_ptr().cast_mut(),
+                name: c"Barn door track kit".as_ptr().cast_mut(),
+                cost: 165,
+            },
+            TakeoffRecord93 {
+                family: c"bypass".as_ptr().cast_mut(),
+                suffix: c"bypass".as_ptr().cast_mut(),
+                name: c"Bypass track and pulls".as_ptr().cast_mut(),
+                cost: 45,
+            },
+            TakeoffRecord93 {
+                family: c"sliding".as_ptr().cast_mut(),
+                suffix: c"patio".as_ptr().cast_mut(),
+                name: c"Patio door handle set".as_ptr().cast_mut(),
+                cost: 60,
+            },
+            TakeoffRecord93 {
+                family: c"garage".as_ptr().cast_mut(),
+                suffix: c"opener".as_ptr().cast_mut(),
+                name: c"Garage door opener".as_ptr().cast_mut(),
+                cost: 320,
+            },
+            TakeoffRecord93 {
+                family: c"shower".as_ptr().cast_mut(),
+                suffix: c"shower".as_ptr().cast_mut(),
+                name: c"Shower door hinges and pull".as_ptr().cast_mut(),
+                cost: 95,
+            },
+        ];
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[TakeoffRecord93; 7]>() / size_of::<TakeoffRecord93>()) as i32))
             {
-                if strcmp(
-                    family,
-                    (*(&raw mut kits as *mut TakeoffRecord93).offset(i as isize)).family,
-                ) == 0
-                {
+                if strcmp(family, KITS[i as usize].family) == 0 {
                     snprintf(
                         &raw mut code as *mut i8,
                         size_of::<[i8; 256]>(),
                         c"dwl-hw-%s".as_ptr().cast_mut(),
-                        (*(&raw mut kits as *mut TakeoffRecord93).offset(i as isize)).suffix,
+                        KITS[i as usize].suffix,
                     );
                     let count0: i32 = if (strcmp(family, c"pocket".as_ptr().cast_mut()) == 0
                         && (pair as i32) != 0)
@@ -407,10 +380,10 @@ unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Face
                         rows,
                         c"Doors".as_ptr().cast_mut(),
                         &raw mut code as *mut i8,
-                        (*(&raw mut kits as *mut TakeoffRecord93).offset(i as isize)).name,
+                        KITS[i as usize].name,
                         c"ea".as_ptr().cast_mut(),
                         count0 as f64,
-                        (*(&raw mut kits as *mut TakeoffRecord93).offset(i as isize)).cost as f64,
+                        KITS[i as usize].cost as f64,
                     );
                 }
                 i += 1;
@@ -500,8 +473,12 @@ unsafe fn opening_part(rows: *mut Json, w: *mut Json, o: *mut Json, f: *mut Face
                 if i == 0 {
                     inner = size;
                 }
-                let lf: f64 = (casing_length(o, r, size, (win as i32) != 0 && !stool)
-                    * ((if i != 0 || (ext as i32) != 0 { 1 } else { 2 }) as f64))
+                let lf: f64 = (casing_length(
+                    PlanRef::from_raw(o),
+                    PlanRef::from_raw(r),
+                    size,
+                    (win as i32) != 0 && !stool,
+                ) * ((if i != 0 || (ext as i32) != 0 { 1 } else { 2 }) as f64))
                     / 12.0f64;
                 snprintf(
                     &raw mut code as *mut i8,
@@ -659,7 +636,7 @@ pub unsafe extern "C" fn opening_costs(rows: *mut Json, w: *mut Json, o: *mut Js
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Outlet {
     pub pos: V3,
     pub level: *mut Json,
@@ -703,7 +680,7 @@ unsafe fn panel_point(p: *mut Json) -> V3 {
         }
     }
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < count(walls) {
@@ -721,11 +698,11 @@ unsafe fn panel_point(p: *mut Json) -> V3 {
             z: num(l, c"elevation".as_ptr().cast_mut()) + 48.0f64,
         }
     } else {
-        zeroed::<V3>()
+        V3::default()
     });
 }
 
-unsafe fn cable_run(a: V3, b: V3) -> f64 {
+fn cable_run(a: V3, b: V3) -> f64 {
     return fabs(a.x - b.x) + fabs(a.y - b.y) + fabs(a.z - b.z) + 24.0f64;
 }
 
@@ -805,7 +782,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
     let mut scene: Scene = Scene {
         lib: app.lib,
         plan: p,
-        ..zeroed()
+        ..Default::default()
     };
     chimney_list(&raw mut scene);
     let mut pipe: f64 = 0.0f64;
@@ -862,7 +839,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
     let mut boxes: [i32; 4] = [0; 4];
     let mut additional: i32 = 0;
     let mut n: i32 = 0;
-    let mut center: [V3; 3] = [zeroed::<V3>(); 3];
+    let mut center: [V3; 3] = [V3::default(); 3];
     let panel: V3 = panel_point(p);
     let mut cable: [f64; 4] = [0.0; 4];
     let points: *mut Outlet = (resize(
@@ -892,7 +869,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
                         c"mount".as_ptr().cast_mut(),
                         c"ceiling".as_ptr().cast_mut(),
                     ) {
-                        *(&raw mut boxes as *mut i32).offset(1isize) += 1;
+                        boxes[1] += 1;
                     }
                     {
                         i += 1;
@@ -966,17 +943,14 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
                     ),
                     o,
                 );
-                *(&raw mut boxes as *mut i32).offset(0isize) +=
-                    is(m, c"box".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut()) as i32;
-                *(&raw mut boxes as *mut i32).offset(1isize) += is(
+                boxes[0] += is(m, c"box".as_ptr().cast_mut(), c"wall".as_ptr().cast_mut()) as i32;
+                boxes[1] += is(
                     m,
                     c"box".as_ptr().cast_mut(),
                     c"ceiling".as_ptr().cast_mut(),
                 ) as i32;
-                *(&raw mut boxes as *mut i32).offset(2isize) +=
-                    is(m, c"box".as_ptr().cast_mut(), c"fan".as_ptr().cast_mut()) as i32;
-                *(&raw mut boxes as *mut i32).offset(3isize) +=
-                    flag(m, c"plate".as_ptr().cast_mut()) as i32;
+                boxes[2] += is(m, c"box".as_ptr().cast_mut(), c"fan".as_ptr().cast_mut()) as i32;
+                boxes[3] += flag(m, c"plate".as_ptr().cast_mut()) as i32;
                 let mut g: i32 = NONE_GROUP;
                 if (is(m, c"kind".as_ptr().cast_mut(), c"light".as_ptr().cast_mut()) as i32) != 0
                     || (is(m, c"kind".as_ptr().cast_mut(), c"fan".as_ptr().cast_mut()) as i32) != 0
@@ -1021,26 +995,23 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
                         continue 'cycle2;
                     }
                 }
-                *(&raw mut group as *mut i32).offset(g as isize) += 1;
+                group[g as usize] += 1;
                 if g == RANGE || g == DRYER {
-                    *(&raw mut cable as *mut f64)
-                        .offset((if g == RANGE { 2 } else { 3 }) as isize) +=
+                    cable[(if g == RANGE { 2 } else { 3 }) as usize] +=
                         cable_run(panel, pos) * 1.1f64;
                 } else {
-                    (*(&raw mut center as *mut V3).offset(g as isize)) =
-                        plus(*(&raw mut center as *mut V3).offset(g as isize), pos);
+                    center[g as usize] = plus(center[g as usize], pos);
                     if g != LIGHT {
                         if n < 4096 {
                             (*points.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = Outlet {
                                 pos: pos,
                                 level: l,
                                 group: g,
-                                ..zeroed()
+                                ..Default::default()
                             };
                         } else {
                             setbool(report, c"limited".as_ptr().cast_mut(), true);
@@ -1053,37 +1024,30 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
     }
     drop(labels);
     let mut breakers: [i32; 5] = [
-        ((*(&raw mut group as *mut i32).offset(LIGHT as isize)) + additional + 11) / 12,
-        ((*(&raw mut group as *mut i32).offset(GENERAL as isize)) + 7) / 8,
-        if (*(&raw mut group as *mut i32).offset(COUNTER as isize)) != 0 {
-            (fmax(
-                2.0f64,
-                (((*(&raw mut group as *mut i32).offset(COUNTER as isize)) + 5) / 6) as f64,
-            ) as i32)
+        (group[LIGHT as usize] + additional + 11) / 12,
+        (group[GENERAL as usize] + 7) / 8,
+        if group[COUNTER as usize] != 0 {
+            (fmax(2.0f64, ((group[COUNTER as usize] + 5) / 6) as f64) as i32)
         } else {
             0
         },
-        *(&raw mut group as *mut i32).offset(RANGE as isize),
-        *(&raw mut group as *mut i32).offset(DRYER as isize),
+        group[RANGE as usize],
+        group[DRYER as usize],
     ];
     {
         let mut i: i32 = 0;
         while i < 3 {
-            if (*(&raw mut group as *mut i32).offset(i as isize)) != 0 {
-                *(&raw mut cable as *mut f64).offset((if i == LIGHT { 0 } else { 1 }) as isize) +=
-                    (*(&raw mut breakers as *mut i32).offset(i as isize) as f64)
-                        * cable_run(
-                            panel,
-                            times(
-                                *(&raw mut center as *mut V3).offset(i as isize),
-                                1.0f64 / (*(&raw mut group as *mut i32).offset(i as isize) as f64),
-                            ),
-                        );
+            if group[i as usize] != 0 {
+                cable[(if i == LIGHT { 0 } else { 1 }) as usize] += (breakers[i as usize] as f64)
+                    * cable_run(
+                        panel,
+                        times(center[i as usize], 1.0f64 / (group[i as usize] as f64)),
+                    );
             }
             i += 1;
         }
     }
-    *(&raw mut cable as *mut f64).offset(1isize) += cable_chain(panel, points, n);
+    cable[1] += cable_chain(panel, points, n);
     free(points as *mut c_void);
     let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
     if count(wires) != 0 {
@@ -1098,7 +1062,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
                             continue 'cycle4;
                         }
                     }
-                    let mut rooms: Faces = zeroed::<Faces>();
+                    let mut rooms: Faces = Faces::default();
                     let mut detected: bool = false;
                     {
                         let mut j: i32 = 0;
@@ -1115,9 +1079,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
                                     find_id(objects, text(wire, c"from".as_ptr().cast_mut())),
                                     find_id(objects, text(wire, c"to".as_ptr().cast_mut())),
                                 ];
-                                if (*(&raw mut pair as *mut *mut Json).offset(0isize)).is_null()
-                                    || (*(&raw mut pair as *mut *mut Json).offset(1isize)).is_null()
-                                {
+                                if pair[0].is_null() || pair[1].is_null() {
                                     {
                                         j += 1;
                                         continue 'cycle5;
@@ -1132,8 +1094,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
                                     let mut side: i32 = 0;
                                     while side < 2 {
                                         {
-                                            let o: *mut Json = *(&raw mut pair as *mut *mut Json)
-                                                .offset(side as isize);
+                                            let o: *mut Json = pair[side as usize];
                                             let room: i32 = room_at(&raw mut rooms, xy(o));
                                             let h: f64 = if room >= 0 {
                                                 ceiling_base(
@@ -1154,7 +1115,7 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
                                         side += 1;
                                     }
                                 }
-                                *(&raw mut cable as *mut f64).offset(0isize) += length0 * 1.2f64;
+                                cable[0] += length0 * 1.2f64;
                             }
                             j += 1;
                         }
@@ -1172,84 +1133,81 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
         pub label: *mut i8,
         pub cost: f64,
     }
-    static mut stock: [TakeoffRecord338; 12] = unsafe {
-        [
-            TakeoffRecord338 {
-                code: c"elec-box-1g".as_ptr().cast_mut(),
-                label: c"Device box, 1-gang (new work)".as_ptr().cast_mut(),
-                cost: 1.2f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-box-ceiling".as_ptr().cast_mut(),
-                label: c"Ceiling box, round".as_ptr().cast_mut(),
-                cost: 3.0f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-box-fan".as_ptr().cast_mut(),
-                label: c"Fan-rated ceiling box".as_ptr().cast_mut(),
-                cost: 12.0f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-plate-1g".as_ptr().cast_mut(),
-                label: c"Cover plate, 1-gang".as_ptr().cast_mut(),
-                cost: 1.5f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-nm-14-2".as_ptr().cast_mut(),
-                label: c"NM-B cable 14/2 with ground (lighting)"
-                    .as_ptr()
-                    .cast_mut(),
-                cost: 0.65f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-nm-12-2".as_ptr().cast_mut(),
-                label: c"NM-B cable 12/2 with ground (receptacles)"
-                    .as_ptr()
-                    .cast_mut(),
-                cost: 0.95f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-nm-6-3".as_ptr().cast_mut(),
-                label: c"NM-B cable 6/3 with ground (range)".as_ptr().cast_mut(),
-                cost: 4.6f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-nm-10-3".as_ptr().cast_mut(),
-                label: c"NM-B cable 10/3 with ground (dryer)".as_ptr().cast_mut(),
-                cost: 1.9f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-brk-15".as_ptr().cast_mut(),
-                label: c"Breaker 15 A single-pole AFCI (lighting)"
-                    .as_ptr()
-                    .cast_mut(),
-                cost: 45.0f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-brk-20".as_ptr().cast_mut(),
-                label: c"Breaker 20 A single-pole AFCI/GFCI (receptacles)"
-                    .as_ptr()
-                    .cast_mut(),
-                cost: 48.0f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-brk-50-2p".as_ptr().cast_mut(),
-                label: c"Breaker 50 A 2-pole (range)".as_ptr().cast_mut(),
-                cost: 22.0f64,
-            },
-            TakeoffRecord338 {
-                code: c"elec-brk-30-2p".as_ptr().cast_mut(),
-                label: c"Breaker 30 A 2-pole (dryer)".as_ptr().cast_mut(),
-                cost: 18.0f64,
-            },
-        ]
-    };
+    const STOCK: [TakeoffRecord338; 12] = [
+        TakeoffRecord338 {
+            code: c"elec-box-1g".as_ptr().cast_mut(),
+            label: c"Device box, 1-gang (new work)".as_ptr().cast_mut(),
+            cost: 1.2f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-box-ceiling".as_ptr().cast_mut(),
+            label: c"Ceiling box, round".as_ptr().cast_mut(),
+            cost: 3.0f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-box-fan".as_ptr().cast_mut(),
+            label: c"Fan-rated ceiling box".as_ptr().cast_mut(),
+            cost: 12.0f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-plate-1g".as_ptr().cast_mut(),
+            label: c"Cover plate, 1-gang".as_ptr().cast_mut(),
+            cost: 1.5f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-nm-14-2".as_ptr().cast_mut(),
+            label: c"NM-B cable 14/2 with ground (lighting)"
+                .as_ptr()
+                .cast_mut(),
+            cost: 0.65f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-nm-12-2".as_ptr().cast_mut(),
+            label: c"NM-B cable 12/2 with ground (receptacles)"
+                .as_ptr()
+                .cast_mut(),
+            cost: 0.95f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-nm-6-3".as_ptr().cast_mut(),
+            label: c"NM-B cable 6/3 with ground (range)".as_ptr().cast_mut(),
+            cost: 4.6f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-nm-10-3".as_ptr().cast_mut(),
+            label: c"NM-B cable 10/3 with ground (dryer)".as_ptr().cast_mut(),
+            cost: 1.9f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-brk-15".as_ptr().cast_mut(),
+            label: c"Breaker 15 A single-pole AFCI (lighting)"
+                .as_ptr()
+                .cast_mut(),
+            cost: 45.0f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-brk-20".as_ptr().cast_mut(),
+            label: c"Breaker 20 A single-pole AFCI/GFCI (receptacles)"
+                .as_ptr()
+                .cast_mut(),
+            cost: 48.0f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-brk-50-2p".as_ptr().cast_mut(),
+            label: c"Breaker 50 A 2-pole (range)".as_ptr().cast_mut(),
+            cost: 22.0f64,
+        },
+        TakeoffRecord338 {
+            code: c"elec-brk-30-2p".as_ptr().cast_mut(),
+            label: c"Breaker 30 A 2-pole (dryer)".as_ptr().cast_mut(),
+            cost: 18.0f64,
+        },
+    ];
     let mut circuits: [i32; 4] = [
-        *(&raw mut breakers as *mut i32).offset(LIGHT as isize),
-        (*(&raw mut breakers as *mut i32).offset(GENERAL as isize))
-            + (*(&raw mut breakers as *mut i32).offset(COUNTER as isize)),
-        *(&raw mut breakers as *mut i32).offset(RANGE as isize),
-        *(&raw mut breakers as *mut i32).offset(DRYER as isize),
+        breakers[LIGHT as usize],
+        breakers[GENERAL as usize] + breakers[COUNTER as usize],
+        breakers[RANGE as usize],
+        breakers[DRYER as usize],
     ];
     {
         let mut i: i32 = 0;
@@ -1257,26 +1215,26 @@ pub unsafe extern "C" fn electrical_costs(p: *mut Json, level: *mut i8, report: 
             {
                 let wire: bool = i >= 4 && i < 8;
                 let q: f64 = (if (wire as i32) != 0 {
-                    ceil((*(&raw mut cable as *mut f64).offset((i % 4) as isize)) / 12.0f64)
+                    ceil(cable[(i % 4) as usize] / 12.0f64)
                 } else {
                     ((if i < 4 {
-                        (*(&raw mut boxes as *mut i32).offset(i as isize))
+                        boxes[i as usize]
                     } else {
-                        (*(&raw mut circuits as *mut i32).offset((i % 4) as isize))
+                        circuits[(i % 4) as usize]
                     }) as f64)
                 });
                 let r: *mut Json = priced(
                     rows,
                     cat,
-                    (*(&raw mut stock as *mut TakeoffRecord338).offset(i as isize)).code,
-                    (*(&raw mut stock as *mut TakeoffRecord338).offset(i as isize)).label,
+                    STOCK[i as usize].code,
+                    STOCK[i as usize].label,
                     if (wire as i32) != 0 {
                         c"lf".as_ptr().cast_mut()
                     } else {
                         c"ea".as_ptr().cast_mut()
                     },
                     q,
-                    (*(&raw mut stock as *mut TakeoffRecord338).offset(i as isize)).cost,
+                    STOCK[i as usize].cost,
                 );
                 if (wire as i32) != 0 && !r.is_null() {
                     setstr(

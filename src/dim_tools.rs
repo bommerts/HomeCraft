@@ -1,10 +1,10 @@
 use crate::*;
 #[no_mangle]
-pub unsafe extern "C" fn dim_tool(cmd: i32) -> bool {
+pub extern "C" fn dim_tool(cmd: i32) -> bool {
     return cmd == DIMENSION || (cmd >= DIM_END && cmd <= DIM_TAPE);
 }
 
-unsafe fn tool_key(cmd: i32) -> *mut i8 {
+fn tool_key(cmd: i32) -> *mut i8 {
     'cases1: {
         match cmd {
             DIM_END => {
@@ -68,7 +68,7 @@ unsafe fn keep_pick(opts: *mut Json, dest: *mut i8, source: *mut i8, q: V) {
     if !p.is_null() && dist(xy(p), q) < 0.001f64 {
         put(opts, dest, copy(p));
     } else {
-        let mut x: V = zeroed::<V>();
+        let mut x: V = V::default();
         let ref_: *mut Json = snap_anchor(q, &raw mut x);
         p = put(opts, dest, point(x));
         if !ref_.is_null() {
@@ -115,7 +115,7 @@ pub unsafe extern "C" fn dim_motion(raw: V, keys: u64) -> V {
         && !suspend
         && (option(app.prefs, c"objectSnaps".as_ptr().cast_mut(), true) as i32) != 0
     {
-        let mut aim: V = zeroed::<V>();
+        let mut aim: V = V::default();
         let radius: f64 = clamp(
             number(app.prefs, c"snapRadius".as_ptr().cast_mut(), 12.0f64),
             1.0f64,
@@ -216,12 +216,12 @@ unsafe fn make_pair(a: V, b: V, c: V, anchor_a: *mut Json, anchor_b: *mut Json) 
         DimHit {
             p: a,
             anchor: anchor_a,
-            ..zeroed()
+            ..Default::default()
         },
         DimHit {
             p: b,
             anchor: anchor_b,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let d: *mut Json = dim_from_hits(
@@ -307,24 +307,10 @@ unsafe fn edge_near(q: V, base: *mut V, axis: *mut V) -> bool {
                         continue 'cycle1;
                     }
                 }
-                let mut c: [V; 4] = [zeroed::<V>(); 4];
+                let mut c: [V; 4] = [V::default(); 4];
                 outline(walls, w, &raw mut c as *mut V);
-                test_edge(
-                    *(&raw mut c as *mut V).offset(0isize),
-                    *(&raw mut c as *mut V).offset(1isize),
-                    q,
-                    &raw mut best,
-                    base,
-                    axis,
-                );
-                test_edge(
-                    *(&raw mut c as *mut V).offset(2isize),
-                    *(&raw mut c as *mut V).offset(3isize),
-                    q,
-                    &raw mut best,
-                    base,
-                    axis,
-                );
+                test_edge(c[0], c[1], q, &raw mut best, base, axis);
+                test_edge(c[2], c[3], q, &raw mut best, base, axis);
             }
             i += 1;
         }
@@ -375,10 +361,10 @@ unsafe fn edge_near(q: V, base: *mut V, axis: *mut V) -> bool {
 }
 
 unsafe fn edge_angle(from: V, to: V) -> *mut Json {
-    let mut a: V = zeroed::<V>();
-    let mut b: V = zeroed::<V>();
-    let mut u: V = zeroed::<V>();
-    let mut z: V = zeroed::<V>();
+    let mut a: V = V::default();
+    let mut b: V = V::default();
+    let mut u: V = V::default();
+    let mut z: V = V::default();
     if !edge_near(from, &raw mut a, &raw mut u) || !edge_near(to, &raw mut b, &raw mut z) {
         return null_mut::<Json>();
     }
@@ -399,8 +385,8 @@ unsafe fn edge_angle(from: V, to: V) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn drawn_dimensions(cmd: i32, from: V, to: V) -> *mut Json {
-    let mut a: V = zeroed::<V>();
-    let mut b: V = zeroed::<V>();
+    let mut a: V = V::default();
+    let mut b: V = V::default();
     let aa: *mut Json = picked(
         from,
         if !get(app.tool_options, c"a".as_ptr().cast_mut()).is_null() {
@@ -447,7 +433,7 @@ pub unsafe extern "C" fn drawn_dimensions(cmd: i32, from: V, to: V) -> *mut Json
     );
     let mut found: DimHits = DimHits {
         limited: located.limited,
-        ..zeroed()
+        ..Default::default()
     };
     if !aa.is_null() {
         dim_hit(&raw mut found, a, copy(aa), false);
@@ -597,7 +583,7 @@ unsafe fn tape_text(a: V, b: V, out: *mut i8) {
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_hint() -> *mut u16 {
-    static mut msg: [u16; 384] = unsafe { [0; 384] };
+    static mut msg: [u16; 384] = [0; 384];
     let o: *mut Json = app.tool_options;
     let first: bool = (get(o, c"a".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json));
     if app.variant == DIM_POINTS {
@@ -674,8 +660,8 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
 }
 
 unsafe fn pair_row(o: *mut Json, c: V) -> *mut Json {
-    let mut a: V = zeroed::<V>();
-    let mut b: V = zeroed::<V>();
+    let mut a: V = V::default();
+    let mut b: V = V::default();
     let aa: *mut Json = picked(
         pt(o, c"a".as_ptr().cast_mut()),
         c"a".as_ptr().cast_mut(),
@@ -693,9 +679,9 @@ unsafe fn pair_row(o: *mut Json, c: V) -> *mut Json {
 }
 
 unsafe fn angle_row(o: *mut Json, end: V) -> *mut Json {
-    let mut a: V = zeroed::<V>();
-    let mut b: V = zeroed::<V>();
-    let mut c: V = zeroed::<V>();
+    let mut a: V = V::default();
+    let mut b: V = V::default();
+    let mut c: V = V::default();
     let ac: *mut Json = picked(
         pt(o, c"c".as_ptr().cast_mut()),
         c"c".as_ptr().cast_mut(),

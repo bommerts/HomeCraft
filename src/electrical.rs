@@ -179,7 +179,7 @@ pub unsafe extern "C" fn select_device_default(
             let mut j: i32 = 0;
             while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let name: *mut i8 = *(&raw mut names as *mut *mut i8).offset(j as isize);
+                    let name: *mut i8 = names[j as usize];
                     if !get(props, name).is_null() {
                         put(saved, name, copy(get(props, name)));
                     }
@@ -376,14 +376,17 @@ pub unsafe extern "C" fn convertible_outlet(o: *mut Json, to_gfci: bool) -> bool
     return (gfci as i32) != (to_gfci as i32);
 }
 
-unsafe fn front(o: *mut Json) -> V {
-    return rotate(v(0.0f64, 1.0f64), num(o, c"rotation".as_ptr().cast_mut()));
+fn front(o: PlanRef<'_>) -> V {
+    return rotate(v(0.0f64, 1.0f64), o.num(c"rotation"));
 }
 
 unsafe fn back(o: *mut Json) -> V {
     return sub(
         xy(o),
-        mul(front(o), num(o, c"depth".as_ptr().cast_mut()) * 0.5f64),
+        mul(
+            front(PlanRef::from_raw(o)),
+            num(o, c"depth".as_ptr().cast_mut()) * 0.5f64,
+        ),
     );
 }
 
@@ -396,39 +399,23 @@ pub unsafe extern "C" fn device_anchor(o: *mut Json) -> V {
     ) as i32)
         != 0
     {
-        add(back(o), mul(front(o), 5.8f64))
+        add(back(o), mul(front(PlanRef::from_raw(o)), 5.8f64))
     } else {
         xy(o)
     };
 }
 
-unsafe fn wall_device_host(w: *mut Json) -> bool {
+fn wall_device_host(w: PlanRef<'_>) -> bool {
     return !w.is_null()
-        && length(vec(w)) >= 1.0f64
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        );
+        && length(w.direction()) >= 1.0f64
+        && !w.is(c"kind", c"divider")
+        && !w.is(c"kind", c"slab-footing")
+        && !w.is(c"kind", c"railing")
+        && !w.is(c"kind", c"deck-railing");
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Socket {
     pub wall: *mut Json,
     pub side: f64,
@@ -442,7 +429,7 @@ unsafe fn on_face(o: *mut Json, w: *mut Json, thickness: f64, tolerance: f64) ->
     let side: f64 = (if (if fabs(d) > 1e-06f64 {
         d
     } else {
-        cross(u, front(o))
+        cross(u, front(PlanRef::from_raw(o)))
     }) >= 0.0f64
     {
         1
@@ -454,11 +441,11 @@ unsafe fn on_face(o: *mut Json, w: *mut Json, thickness: f64, tolerance: f64) ->
     if w.is_null()
         || length(vec(w)) < 1.0f64
         || gap > tolerance
-        || cross(u, front(o)) * side < 0.9f64
+        || cross(u, front(PlanRef::from_raw(o))) * side < 0.9f64
         || x < (-0.5f64)
         || x > length(vec(w)) + 0.5f64
     {
-        return zeroed::<Socket>();
+        return Socket::default();
     }
     return Socket {
         wall: w,
@@ -469,7 +456,7 @@ unsafe fn on_face(o: *mut Json, w: *mut Json, thickness: f64, tolerance: f64) ->
 }
 
 unsafe fn find_face(p: *mut Json, o: *mut Json, tolerance: f64) -> Socket {
-    let mut best: Socket = zeroed::<Socket>();
+    let mut best: Socket = Socket::default();
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
@@ -480,7 +467,7 @@ unsafe fn find_face(p: *mut Json, o: *mut Json, tolerance: f64) -> Socket {
                     w,
                     c"levelId".as_ptr().cast_mut(),
                     text(o, c"levelId".as_ptr().cast_mut()),
-                ) || !wall_device_host(w)
+                ) || !wall_device_host(PlanRef::from_raw(w))
                 {
                     {
                         i += 1;
@@ -564,7 +551,7 @@ unsafe fn follow(p: *mut Json, o: *mut Json, migration: bool) -> bool {
                 text(o, c"levelId".as_ptr().cast_mut()),
             ) as i32)
                 != 0);
-    if (attached as i32) != 0 && (wall_device_host(w) as i32) != 0 {
+    if (attached as i32) != 0 && (wall_device_host(PlanRef::from_raw(w)) as i32) != 0 {
         let a: V = pt(w, c"a".as_ptr().cast_mut());
         let b: V = pt(w, c"b".as_ptr().cast_mut());
         let old_a: V = pt(ref_, c"a".as_ptr().cast_mut());
@@ -606,7 +593,7 @@ unsafe fn follow(p: *mut Json, o: *mut Json, migration: bool) -> bool {
         attach_device(o, fit.wall, fit.side, fit.x);
     } else if (attached as i32) != 0 && w.is_null() && !migration {
         return false;
-    } else if (attached as i32) != 0 && (wall_device_host(w) as i32) != 0 {
+    } else if (attached as i32) != 0 && (wall_device_host(PlanRef::from_raw(w)) as i32) != 0 {
         attach_device(o, w, placed.side, placed.x);
     } else {
         unset(o, c"elecWall".as_ptr().cast_mut());
@@ -728,15 +715,14 @@ unsafe fn migrate_electrical(p: *mut Json) {
             < ((size_of::<[ElectricalRecord245; 6]>() / size_of::<ElectricalRecord245>()) as i32))
         {
             {
-                let key: *mut i8 =
-                    (*(&raw mut ranges as *mut ElectricalRecord245).offset(i as isize)).key;
+                let key: *mut i8 = ranges[i as usize].key;
                 setnum(
                     cfg,
                     key,
                     clamp(
                         number(cfg, key, num(d, key)),
-                        (*(&raw mut ranges as *mut ElectricalRecord245).offset(i as isize)).lo,
-                        (*(&raw mut ranges as *mut ElectricalRecord245).offset(i as isize)).hi,
+                        ranges[i as usize].lo,
+                        ranges[i as usize].hi,
                     ),
                 );
             }
@@ -847,7 +833,7 @@ struct Connection {
     pub b: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Circuit {
     pub device: *mut Device,
     pub index: *mut Lookup,
@@ -883,7 +869,7 @@ unsafe fn device_index(c: *mut Circuit, key: *mut i8) -> i32 {
 // wires to stationary devices, which can be restored only in the source plan.
 
 unsafe fn index_devices(items: *mut Json) -> Circuit {
-    let mut index: Circuit = zeroed::<Circuit>();
+    let mut index: Circuit = Circuit::default();
     index.index = (resize(
         null_mut::<c_void>(),
         ((count(items) as usize) * size_of::<Lookup>()),
@@ -895,9 +881,8 @@ unsafe fn index_devices(items: *mut Json) -> Circuit {
                 let key: *mut i8 = id(at(items, i));
                 if (*key) != 0 {
                     (*index.index.offset({
-                        let place = &raw mut index.n;
-                        let old = *place;
-                        *place += 1;
+                        let old = index.n;
+                        index.n += 1;
                         old
                     } as isize)) = Lookup { id: key, i: i };
                 }
@@ -1120,9 +1105,8 @@ unsafe fn compact_connections(p: *mut Json, wires: *mut Json, keep: *mut bool, r
                 let w: *mut Json = at(wires, i);
                 if *keep.offset(i as isize) {
                     (*(*wires).child.offset({
-                        let place = &raw mut dest;
-                        let old = *place;
-                        *place += 1;
+                        let old = dest;
+                        dest += 1;
                         old
                     } as isize)) = w;
                 } else {
@@ -1175,9 +1159,8 @@ unsafe fn clean_connections(p: *mut Json, index: *mut Circuit) {
                     }
                 }
                 (*pairs.offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
+                    let old = m;
+                    m += 1;
                     old
                 } as isize)) = DevicePair {
                     a: if a < b { a } else { b },
@@ -1407,7 +1390,7 @@ pub unsafe extern "C" fn wire_radius(o: *mut Json) -> f64 {
     };
 }
 
-unsafe fn curve_axis(a: V, b: V) -> V {
+fn curve_axis(a: V, b: V) -> V {
     return perp(if a.x < b.x || (a.x == b.x && a.y <= b.y) {
         sub(b, a)
     } else {
@@ -1477,16 +1460,13 @@ pub unsafe extern "C" fn wire_curve(p: *mut Json, o: *mut Json, q: *mut V, trim:
 
 #[no_mangle]
 pub unsafe extern "C" fn wire_length(p: *mut Json, o: *mut Json) -> f64 {
-    let mut q: [V; 25] = [zeroed::<V>(); 25];
+    let mut q: [V; 25] = [V::default(); 25];
     let n: i32 = wire_curve(p, o, &raw mut q as *mut V, false);
     let mut len: f64 = 0.0f64;
     {
         let mut j: i32 = 1;
         while j < n {
-            len += dist(
-                *(&raw mut q as *mut V).offset(j as isize),
-                *(&raw mut q as *mut V).offset((j - 1) as isize),
-            );
+            len += dist(q[j as usize], q[(j - 1) as usize]);
             j += 1;
         }
     }
@@ -1698,7 +1678,7 @@ unsafe fn root(d: *mut Device, mut i: i32, loads: bool) -> i32 {
 Maintain the group including switches as well for 3-way and 4-way labels. */
 
 unsafe fn circuit(p: *mut Json, level: *mut i8) -> Circuit {
-    let mut c: Circuit = zeroed::<Circuit>();
+    let mut c: Circuit = Circuit::default();
     let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
     let wires: *mut Json = get(p, c"wires".as_ptr().cast_mut());
     c.device = (resize(
@@ -1780,9 +1760,8 @@ unsafe fn circuit(p: *mut Json, level: *mut i8) -> Circuit {
                     }
                 }
                 (*c.edge.offset({
-                    let place = &raw mut c.m;
-                    let old = *place;
-                    *place += 1;
+                    let old = c.m;
+                    c.m += 1;
                     old
                 } as isize)) = Connection { a: a, b: b };
                 let d: *mut Device = c.device;
@@ -2010,9 +1989,8 @@ pub unsafe extern "C" fn circuit_targets(
                                 != 0
                         {
                             (*(*targets).offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = d.object;
                         }
@@ -2082,11 +2060,7 @@ unsafe fn schedule_device_kind(o: *mut Json) -> i32 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                *(&raw mut names as *mut *mut i8).offset(i as isize),
-            ) {
+            if is(o, c"kind".as_ptr().cast_mut(), names[i as usize]) {
                 return i;
             }
             i += 1;
@@ -2435,7 +2409,10 @@ unsafe fn convert_outlet(p: *mut Json, o: *mut Json, gfci: bool) -> bool {
         o,
         add(
             ref_,
-            mul(front(o), num(o, c"depth".as_ptr().cast_mut()) * 0.5f64),
+            mul(
+                front(PlanRef::from_raw(o)),
+                num(o, c"depth".as_ptr().cast_mut()) * 0.5f64,
+            ),
         ),
     );
     setnum(
@@ -2611,7 +2588,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
                     &raw mut from as *mut i8,
                     ((size_of::<[i8; 64]>() / size_of::<i8>()) as i32),
                 ),
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Connection"),
@@ -2627,7 +2604,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
                     &raw mut to as *mut i8,
                     ((size_of::<[i8; 64]>() / size_of::<i8>()) as i32),
                 ),
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Connection"),
@@ -2638,14 +2615,14 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut length0 as *mut i8,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Connection"),
                 path: c"label".as_ptr().cast_mut(),
                 label: wide_ptr!("Label"),
                 type_: LABEL,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Connection"),
@@ -2662,7 +2639,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
                 } else {
                     c"Hidden in Electrical Defaults".as_ptr().cast_mut()
                 },
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Connection"),
@@ -2672,14 +2649,14 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
                 initial: number(electrical(p), c"curvature".as_ptr().cast_mut(), 0.2f64),
                 min: -1i32 as f64,
                 max: 1.0f64,
-                ..zeroed()
+                ..Default::default()
             },
             Setting {
                 page: wide_ptr!("Connection"),
                 path: c"reset".as_ptr().cast_mut(),
                 label: wide_ptr!("Use default curvature"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             },
         ];
         let mut ui: Inspector = Inspector {
@@ -2687,7 +2664,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             target: draft,
             fields: &raw mut f as *mut Setting,
             count: ((size_of::<[Setting; 7]>() / size_of::<Setting>()) as i32),
-            ..zeroed()
+            ..Default::default()
         };
         if inspect_settings(&raw mut ui) {
             let reset: bool = flag(draft, c"reset".as_ptr().cast_mut());
@@ -2726,7 +2703,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
         &raw mut type_ as *mut i8,
     );
     let mut f: [Setting; 32] = {
-        let mut values = [zeroed::<Setting>(); 32];
+        let mut values = [Setting::default(); 32];
         values[0] = Setting {
             page: wide_ptr!("Device"),
             path: c"_device".as_ptr().cast_mut(),
@@ -2736,7 +2713,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: text(m, c"description".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         };
         values[1] = Setting {
             page: wide_ptr!("Device"),
@@ -2763,14 +2740,14 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
                     c"Floor".as_ptr().cast_mut()
                 })
             },
-            ..zeroed()
+            ..Default::default()
         };
         values[2] = Setting {
             page: wide_ptr!("Device"),
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Label"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         values[3] = Setting {
             page: wide_ptr!("Device"),
@@ -2780,7 +2757,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             initial: center,
             min: -1200i32 as f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[4] = Setting {
             page: wide_ptr!("Device"),
@@ -2790,7 +2767,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -360i32 as f64,
             max: 360.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[5] = Setting {
             page: wide_ptr!("Device"),
@@ -2800,7 +2777,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             initial: num(it, c"width".as_ptr().cast_mut()),
             min: 0.01f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[6] = Setting {
             page: wide_ptr!("Device"),
@@ -2810,7 +2787,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             initial: num(it, c"depth".as_ptr().cast_mut()),
             min: 0.01f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[7] = Setting {
             page: wide_ptr!("Device"),
@@ -2820,18 +2797,17 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             initial: num(it, c"height".as_ptr().cast_mut()),
             min: 0.01f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
     let mut n: i32 = 8;
     if sw {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connection"),
             path: c"_type".as_ptr().cast_mut(),
             label: wide_ptr!("Switch type"),
@@ -2840,14 +2816,13 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut type_ as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connection"),
             path: c"_loads".as_ptr().cast_mut(),
             label: wide_ptr!("Controls"),
@@ -2856,42 +2831,39 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut targets as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connection"),
             path: c"props.autoType".as_ptr().cast_mut(),
             label: wide_ptr!("Automatic switch type"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connection"),
             path: c"toggle".as_ptr().cast_mut(),
             label: wide_ptr!("Toggle connected lights"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if device_connectable(o) {
         if !sw && ((flag(m, c"load".as_ptr().cast_mut()) as i32) != 0 || (light as i32) != 0) {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Connection"),
                 path: c"_switches".as_ptr().cast_mut(),
                 label: wide_ptr!("Switched by"),
@@ -2900,15 +2872,14 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut targets as *mut i8,
-                ..zeroed()
+                ..Default::default()
             };
         }
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connection"),
             path: c"_links".as_ptr().cast_mut(),
             label: wide_ptr!("Connections"),
@@ -2917,26 +2888,24 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut connections as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connection"),
             path: c"wire".as_ptr().cast_mut(),
             label: wide_ptr!("Start wiring from device"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connection"),
             path: c"remove".as_ptr().cast_mut(),
             label: if count(get(p, c"layerLocks".as_ptr().cast_mut())) != 0 {
@@ -2945,19 +2914,18 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
                 wide_ptr!("Remove connections")
             },
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Connection"),
             path: c"saveDefault".as_ptr().cast_mut(),
             label: wide_ptr!("Set as default"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut ui: Inspector = Inspector {
@@ -2965,9 +2933,9 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
-    let mut panel: LightPanel = zeroed::<LightPanel>();
+    let mut panel: LightPanel = LightPanel::default();
     if light {
         append_light_fields(&raw mut ui, &raw mut f as *mut Setting, &raw mut panel, o);
     }
@@ -2989,15 +2957,8 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
         {
             let mut j: i32 = 0;
             while (j < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-                if !get(draft, *(&raw mut fields as *mut *mut i8).offset(j as isize)).is_null() {
-                    put(
-                        o,
-                        *(&raw mut fields as *mut *mut i8).offset(j as isize),
-                        copy(get(
-                            draft,
-                            *(&raw mut fields as *mut *mut i8).offset(j as isize),
-                        )),
-                    );
+                if !get(draft, fields[j as usize]).is_null() {
+                    put(o, fields[j as usize], copy(get(draft, fields[j as usize])));
                 }
                 j += 1;
             }
@@ -3035,7 +2996,7 @@ pub unsafe extern "C" fn electrical_specification(o: *mut Json) -> bool {
     return true;
 }
 
-unsafe fn device_tool(cmd: i32) -> bool {
+fn device_tool(cmd: i32) -> bool {
     return cmd >= EL_OUTLET && cmd <= EL_ADD_LIGHT;
 }
 
@@ -3048,7 +3009,7 @@ unsafe fn device_for_tool(cmd: i32) -> *mut Json {
         c"lightCeiling".as_ptr().cast_mut(),
         null_mut::<i8>(),
     ];
-    let key: *mut i8 = *(&raw mut keys as *mut *mut i8).offset((cmd - EL_OUTLET) as isize);
+    let key: *mut i8 = keys[(cmd - EL_OUTLET) as usize];
     return if !key.is_null() {
         electrical_slot(plan(), key)
     } else {

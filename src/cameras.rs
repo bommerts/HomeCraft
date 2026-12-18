@@ -25,7 +25,9 @@ pub unsafe extern "C" fn camera_defaults(p: *mut Json) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn isometric_corner(cam: *mut Json) -> i32 {
-    return clamp(num(cam, c"iso".as_ptr().cast_mut()), 0.0f64, 3.0f64) as i32;
+    let cam = PlanRef::from_raw(cam);
+
+    return clamp(cam.num(c"iso"), 0.0f64, 3.0f64) as i32;
 }
 
 #[no_mangle]
@@ -84,18 +86,16 @@ pub unsafe extern "C" fn camera_type_name(cam: *mut Json) -> *mut i8 {
         c"view".as_ptr().cast_mut(),
         c"isometric".as_ptr().cast_mut(),
     ) {
-        static mut corners: [*mut i8; 4] = unsafe {
-            [
-                c"Isometric - Front Left".as_ptr().cast_mut(),
-                c"Isometric - Front Right".as_ptr().cast_mut(),
-                c"Isometric - Back Right".as_ptr().cast_mut(),
-                c"Isometric - Back Left".as_ptr().cast_mut(),
-            ]
-        };
+        const CORNERS: [*mut i8; 4] = [
+            c"Isometric - Front Left".as_ptr().cast_mut(),
+            c"Isometric - Front Right".as_ptr().cast_mut(),
+            c"Isometric - Back Right".as_ptr().cast_mut(),
+            c"Isometric - Back Left".as_ptr().cast_mut(),
+        ];
         return if (*id(cam) as i32) != 0 {
             c"Isometric Overview".as_ptr().cast_mut()
         } else {
-            (*(&raw mut corners as *mut *mut i8).offset(isometric_corner(cam) as isize))
+            CORNERS[isometric_corner(cam) as usize]
         };
     }
     if is(
@@ -134,20 +134,12 @@ pub unsafe extern "C" fn camera_type_name(cam: *mut Json) -> *mut i8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn camera_all_floors(cam: *mut Json) -> bool {
-    let all: bool = !is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"camera".as_ptr().cast_mut(),
-    ) && !is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"floor-overview".as_ptr().cast_mut(),
-    ) && !is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"wall-elevation".as_ptr().cast_mut(),
-    );
-    return option(cam, c"allFloors".as_ptr().cast_mut(), all);
+    let cam = PlanRef::from_raw(cam);
+
+    let all: bool = !cam.is(c"view", c"camera")
+        && !cam.is(c"view", c"floor-overview")
+        && !cam.is(c"view", c"wall-elevation");
+    return cam.option(c"allFloors", all);
 }
 
 #[no_mangle]
@@ -279,7 +271,7 @@ pub unsafe extern "C" fn camera_look(p: *mut Json, cam: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn model_box(p: *mut Json, lo: *mut f64, hi: *mut f64) -> Bounds {
-    let mut box_: Bounds = zeroed::<Bounds>();
+    let mut box_: Bounds = Bounds::default();
     let mut z0: f64 = grade_height(p) - 30.0f64;
     let mut z1: f64 = 0.0f64;
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
@@ -520,7 +512,7 @@ pub unsafe extern "C" fn reshape_section(
     section_plane(cam);
 }
 
-unsafe fn same_line(a: V, b: V, c: V) -> bool {
+fn same_line(a: V, b: V, c: V) -> bool {
     let u: V = unit(sub(b, a));
     let d: V = unit(sub(c, b));
     return dot(u, d) > 0.99995f64;
@@ -681,9 +673,8 @@ unsafe fn letter_label(label: *mut i8, mut index: i32) {
     while index > 0 {
         index -= 1;
         (*label.offset({
-            let place = &raw mut k;
-            *place -= 1;
-            *place
+            k -= 1;
+            k
         } as isize)) = (65 + (index % 26)) as i8;
         index /= 26;
     }
@@ -1115,8 +1106,8 @@ pub unsafe extern "C" fn walk_camera(walk: *mut Json, r: *mut Route, time: f64) 
     if walk.is_null() || r.is_null() || (*r).controls < 2 || (*r).duration <= 0.0f64 {
         return null_mut::<Json>();
     }
-    let mut eye: V3 = zeroed::<V3>();
-    let mut target: V3 = zeroed::<V3>();
+    let mut eye: V3 = V3::default();
+    let mut target: V3 = V3::default();
     route_seek(plan(), walk, r, time, 30, &raw mut eye, &raw mut target);
     let frame: *mut Json = node(OBJECT);
     let l: *mut Json = find_id(
@@ -1218,30 +1209,24 @@ pub unsafe extern "C" fn camera_scale() -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn auto_elevation(p: *mut Json, side: i32, aspect: f64) -> *mut Json {
-    static mut sides: [*mut i8; 4] = unsafe {
-        [
-            c"front".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-            c"back".as_ptr().cast_mut(),
-            c"left".as_ptr().cast_mut(),
-        ]
-    };
-    static mut labels: [*mut i8; 4] = unsafe {
-        [
-            c"F".as_ptr().cast_mut(),
-            c"R".as_ptr().cast_mut(),
-            c"B".as_ptr().cast_mut(),
-            c"L".as_ptr().cast_mut(),
-        ]
-    };
-    static mut names: [*mut i8; 4] = unsafe {
-        [
-            c"Front Elevation".as_ptr().cast_mut(),
-            c"Right Elevation".as_ptr().cast_mut(),
-            c"Back Elevation".as_ptr().cast_mut(),
-            c"Left Elevation".as_ptr().cast_mut(),
-        ]
-    };
+    const SIDES: [*mut i8; 4] = [
+        c"front".as_ptr().cast_mut(),
+        c"right".as_ptr().cast_mut(),
+        c"back".as_ptr().cast_mut(),
+        c"left".as_ptr().cast_mut(),
+    ];
+    const LABELS: [*mut i8; 4] = [
+        c"F".as_ptr().cast_mut(),
+        c"R".as_ptr().cast_mut(),
+        c"B".as_ptr().cast_mut(),
+        c"L".as_ptr().cast_mut(),
+    ];
+    const NAMES: [*mut i8; 4] = [
+        c"Front Elevation".as_ptr().cast_mut(),
+        c"Right Elevation".as_ptr().cast_mut(),
+        c"Back Elevation".as_ptr().cast_mut(),
+        c"Left Elevation".as_ptr().cast_mut(),
+    ];
     if side < 0 || side >= 4 || count(get(p, c"walls".as_ptr().cast_mut())) == 0 {
         return null_mut::<Json>();
     }
@@ -1267,7 +1252,7 @@ pub unsafe extern "C" fn auto_elevation(p: *mut Json, side: i32, aspect: f64) ->
             if (is(
                 at(list, i),
                 c"auto".as_ptr().cast_mut(),
-                *(&raw mut sides as *mut *mut i8).offset(side as isize),
+                SIDES[side as usize],
             ) as i32)
                 != 0
                 && (is(
@@ -1302,21 +1287,9 @@ pub unsafe extern "C" fn auto_elevation(p: *mut Json, side: i32, aspect: f64) ->
             c"view".as_ptr().cast_mut(),
             c"elevation".as_ptr().cast_mut(),
         );
-        setstr(
-            cam,
-            c"name".as_ptr().cast_mut(),
-            *(&raw mut names as *mut *mut i8).offset(side as isize),
-        );
-        setstr(
-            cam,
-            c"label".as_ptr().cast_mut(),
-            *(&raw mut labels as *mut *mut i8).offset(side as isize),
-        );
-        setstr(
-            cam,
-            c"auto".as_ptr().cast_mut(),
-            *(&raw mut sides as *mut *mut i8).offset(side as isize),
-        );
+        setstr(cam, c"name".as_ptr().cast_mut(), NAMES[side as usize]);
+        setstr(cam, c"label".as_ptr().cast_mut(), LABELS[side as usize]);
+        setstr(cam, c"auto".as_ptr().cast_mut(), SIDES[side as usize]);
     }
     put(
         cam,
@@ -1828,13 +1801,14 @@ pub unsafe extern "C" fn facing_span(e: Stretch, eye: V) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn behind_wall(o: *mut Json, w: *mut Json) -> bool {
-    if num(o, c"elevation".as_ptr().cast_mut()) < 30.0f64
-        && num(o, c"height".as_ptr().cast_mut()) < 80.0f64
-    {
+    let o = PlanRef::from_raw(o);
+    let w = PlanRef::from_raw(w);
+
+    if o.num(c"elevation") < 30.0f64 && o.num(c"height") < 80.0f64 {
         return false;
     }
-    let d: V = vec(w);
-    let v0: V = sub(xy(o), pt(w, c"a".as_ptr().cast_mut()));
+    let d: V = w.direction();
+    let v0: V = sub(o.xy(), w.point(c"a"));
     let square: f64 = dot(d, d);
     if square < 1e-06f64 {
         return false;
@@ -1843,24 +1817,17 @@ pub unsafe extern "C" fn behind_wall(o: *mut Json, w: *mut Json) -> bool {
     if t < (-0.05f64) || t > 1.05f64 {
         return false;
     }
-    let reach: f64 = (num(w, c"thickness".as_ptr().cast_mut())
-        + fmin(
-            num(o, c"width".as_ptr().cast_mut()),
-            num(o, c"depth".as_ptr().cast_mut()),
-        ))
-        * 0.5f64
-        + 2.0f64;
+    let reach: f64 =
+        (w.num(c"thickness") + fmin(o.num(c"width"), o.num(c"depth"))) * 0.5f64 + 2.0f64;
     return length(sub(v0, mul(d, t))) <= reach;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn near_plane(walk: bool, distance: f64, camera: *mut Json) -> f64 {
-    if num(camera, c"clipWithin".as_ptr().cast_mut()) > 0.0f64 {
-        return clamp(
-            num(camera, c"clipWithin".as_ptr().cast_mut()),
-            0.1f64,
-            1000000.0f64,
-        );
+    let camera = PlanRef::from_raw(camera);
+
+    if camera.num(c"clipWithin") > 0.0f64 {
+        return clamp(camera.num(c"clipWithin"), 0.1f64, 1000000.0f64);
     }
     return if (walk as i32) != 0 {
         2.0f64

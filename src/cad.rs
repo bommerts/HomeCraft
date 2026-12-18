@@ -15,7 +15,7 @@ unsafe fn control(pts: *mut Json, i: i32, closed: bool) -> V {
     ));
 }
 
-unsafe fn spline_at(a: V, b: V, c: V, d: V, t: f64) -> V {
+fn spline_at(a: V, b: V, c: V, d: V, t: f64) -> V {
     let u: V = mul(sub(c, a), 0.5f64);
     let w: V = mul(sub(d, b), 0.5f64);
     return add(
@@ -39,43 +39,35 @@ unsafe fn spline_extrema(box_: *mut Bounds, a: V, b: V, c: V, d: V, u: f64, w: f
     let mut n: i32 = 0;
     if fabs(qa) < 1e-12f64 {
         if fabs(qb) > 1e-12f64 {
-            (*(&raw mut roots as *mut f64).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            roots[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = (-u) / qb;
+            } as usize] = (-u) / qb;
         }
     } else {
         let disc: f64 = qb * qb - 4.0f64 * qa * u;
         if disc >= 0.0f64 {
             let q: f64 = (-0.5f64) * (qb + copysign(sqrt(disc), qb));
-            (*(&raw mut roots as *mut f64).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            roots[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = q / qa;
+            } as usize] = q / qa;
             if q != 0.0f64 {
-                (*(&raw mut roots as *mut f64).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                roots[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = u / q;
+                } as usize] = u / q;
             }
         }
     }
     {
         let mut i: i32 = 0;
         while i < n {
-            if ((*(&raw mut roots as *mut f64).offset(i as isize)) > 0.0f64
-                && (*(&raw mut roots as *mut f64).offset(i as isize)) < 1.0f64)
-            {
-                include(
-                    box_,
-                    spline_at(a, b, c, d, *(&raw mut roots as *mut f64).offset(i as isize)),
-                );
+            if (roots[i as usize] > 0.0f64 && roots[i as usize] < 1.0f64) {
+                include(box_, spline_at(a, b, c, d, roots[i as usize]));
             }
             i += 1;
         }
@@ -115,7 +107,7 @@ pub unsafe extern "C" fn include_cad(box_: *mut Bounds, shape: *mut Json) {
         if rx <= 0.0f64 || ry <= 0.0f64 {
             return;
         }
-        let mut radius: V = zeroed::<V>();
+        let mut radius: V = V::default();
         if flag(shape, c"oval".as_ptr().cast_mut()) {
             let r: f64 = fmin(rx, ry);
             let arm: V = rotate(v(rx - r, ry - r), rot);
@@ -142,7 +134,7 @@ pub unsafe extern "C" fn include_cad(box_: *mut Bounds, shape: *mut Json) {
         ) as i32)
             != 0
     {
-        let mut center: V = zeroed::<V>();
+        let mut center: V = V::default();
         let mut sweep: f64 = 0.0;
         if !arc_geometry(
             a,
@@ -160,10 +152,8 @@ pub unsafe extern "C" fn include_cad(box_: *mut Bounds, shape: *mut Json) {
             let mut j: i32 = 0;
             while j < 4 {
                 {
-                    let mut angle: f64 = atan2(
-                        cross(arm, *(&raw mut axes as *mut V).offset(j as isize)),
-                        dot(arm, *(&raw mut axes as *mut V).offset(j as isize)),
-                    );
+                    let mut angle: f64 =
+                        atan2(cross(arm, axes[j as usize]), dot(arm, axes[j as usize]));
                     if angle * sweep < 0.0f64 {
                         angle += if sweep > 0.0f64 {
                             (2.0f64 * 3.141592653589793f64)
@@ -172,10 +162,7 @@ pub unsafe extern "C" fn include_cad(box_: *mut Bounds, shape: *mut Json) {
                         };
                     }
                     if fabs(angle) <= fabs(sweep) {
-                        include(
-                            box_,
-                            add(center, *(&raw mut axes as *mut V).offset(j as isize)),
-                        );
+                        include(box_, add(center, axes[j as usize]));
                     }
                 }
                 j += 1;
@@ -218,14 +205,14 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
     let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
     let n: i32 = count(pts);
     if n == 0 || n > 65536 {
-        return zeroed::<CadPath>();
+        return CadPath::default();
     }
     let mut path0: CadPath = CadPath {
         closed: flag(o, c"closed".as_ptr().cast_mut()),
-        ..zeroed()
+        ..Default::default()
     };
     let a: V = xy(at(pts, 0));
-    let mut center: V = zeroed::<V>();
+    let mut center: V = V::default();
     let mut sweep: f64 = 0.0;
     let sides: i32 = clamp(
         (if detail != 0 { detail } else { 96 }) as f64,
@@ -295,9 +282,8 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
                                             > 1e-06f64
                                     {
                                         (*path0.p.offset({
-                                            let place = &raw mut path0.n;
-                                            let old = *place;
-                                            *place += 1;
+                                            let old = path0.n;
+                                            path0.n += 1;
                                             old
                                         }
                                             as isize)) = q;
@@ -325,9 +311,8 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
                     {
                         let t: f64 = (2.0f64 * 3.141592653589793f64 * (i as f64)) / (sides as f64);
                         (*path0.p.offset({
-                            let place = &raw mut path0.n;
-                            let old = *place;
-                            *place += 1;
+                            let old = path0.n;
+                            path0.n += 1;
                             old
                         } as isize)) = add(a, rotate(v(rx * cos(t), ry * sin(t)), rot));
                     }
@@ -358,9 +343,8 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
             let mut i: i32 = 0;
             while i <= parts {
                 (*path0.p.offset({
-                    let place = &raw mut path0.n;
-                    let old = *place;
-                    *place += 1;
+                    let old = path0.n;
+                    path0.n += 1;
                     old
                 } as isize)) = add(
                     center,
@@ -400,9 +384,8 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
                         let mut k: i32 = 0;
                         while k < per {
                             (*path0.p.offset({
-                                let place = &raw mut path0.n;
-                                let old = *place;
-                                *place += 1;
+                                let old = path0.n;
+                                path0.n += 1;
                                 old
                             } as isize)) = spline_at(p0, p1, p2, p3, (k as f64) / (per as f64));
                             k += 1;
@@ -414,9 +397,8 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
         }
         if !path0.closed {
             (*path0.p.offset({
-                let place = &raw mut path0.n;
-                let old = *place;
-                *place += 1;
+                let old = path0.n;
+                path0.n += 1;
                 old
             } as isize)) = xy(at(pts, n - 1));
         }
@@ -426,9 +408,8 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
             let mut i: i32 = 0;
             while i < count(pts) {
                 (*path0.p.offset({
-                    let place = &raw mut path0.n;
-                    let old = *place;
-                    *place += 1;
+                    let old = path0.n;
+                    path0.n += 1;
                     old
                 } as isize)) = xy(at(pts, i));
                 i += 1;
@@ -441,7 +422,7 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
 #[no_mangle]
 pub unsafe extern "C" fn cad_length(o: *mut Json) -> f64 {
     let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let mut center: V = zeroed::<V>();
+    let mut center: V = V::default();
     let mut sweep: f64 = 0.0;
     if is(
         o,
@@ -650,15 +631,13 @@ pub unsafe extern "C" fn normalize_cad(p: *mut Json) {
     }
 }
 
-static mut arc_mode: [*mut i8; 5] = unsafe {
-    [
-        c"free".as_ptr().cast_mut(),
-        c"center".as_ptr().cast_mut(),
-        c"startEndOn".as_ptr().cast_mut(),
-        c"tangent".as_ptr().cast_mut(),
-        c"about".as_ptr().cast_mut(),
-    ]
-};
+const ARC_MODE: [*mut i8; 5] = [
+    c"free".as_ptr().cast_mut(),
+    c"center".as_ptr().cast_mut(),
+    c"startEndOn".as_ptr().cast_mut(),
+    c"tangent".as_ptr().cast_mut(),
+    c"about".as_ptr().cast_mut(),
+];
 #[no_mangle]
 pub unsafe extern "C" fn cad_arc_mode() -> i32 {
     {
@@ -667,7 +646,7 @@ pub unsafe extern "C" fn cad_arc_mode() -> i32 {
             if is(
                 app.prefs,
                 c"arcCreationMode".as_ptr().cast_mut(),
-                *(&raw mut arc_mode as *mut *mut i8).offset(i as isize),
+                ARC_MODE[i as usize],
             ) {
                 return CAD_ARC_FREE + i;
             }
@@ -687,7 +666,7 @@ unsafe fn triplet(a: V, mid: V, b: V) -> *mut Json {
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_arc_points(mode: i32, a: V, b: V, c: V, mut sweep: f64) -> *mut Json {
-    let mut center: V = zeroed::<V>();
+    let mut center: V = V::default();
     let mut delta: f64 = 0.0;
     if mode == CAD_ARC_FREE || mode == CAD_ARC_THIRD {
         if dist(a, b) < 0.05f64 || !arc_geometry(a, c, b, &raw mut center, &raw mut delta) {
@@ -736,7 +715,7 @@ pub unsafe extern "C" fn cad_arc_points(mode: i32, a: V, b: V, c: V, mut sweep: 
     );
 }
 
-unsafe fn cad_round(p: V) -> V {
+fn cad_round(p: V) -> V {
     return v(
         floor(p.x * 1000.0f64 + 0.5f64) * 0.001f64,
         floor(p.y * 1000.0f64 + 0.5f64) * 0.001f64,
@@ -898,7 +877,7 @@ pub unsafe extern "C" fn cad_drag_shape(o: *mut Json, handle: i32, start: V, end
             return false;
         }
         if is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-            let mut center: V = zeroed::<V>();
+            let mut center: V = V::default();
             let mut sweep: f64 = 0.0;
             if n != 3
                 || !arc_geometry(
@@ -946,7 +925,7 @@ unsafe fn use_defaults(p: *mut Json, o: *mut Json) {
         let mut i: i32 = 0;
         'cycle1: while (i < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let val: *mut Json = get(cfg, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                let val: *mut Json = get(cfg, keys[i as usize]);
                 if val.is_null() {
                     {
                         i += 1;
@@ -971,11 +950,7 @@ unsafe fn use_defaults(p: *mut Json, o: *mut Json) {
                         continue 'cycle1;
                     }
                 }
-                put(
-                    o,
-                    *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                    copy(val),
-                );
+                put(o, keys[i as usize], copy(val));
             }
             i += 1;
         }
@@ -1239,11 +1214,11 @@ unsafe fn typed_arc(values: *mut Json) -> *mut Json {
         return null_mut::<Json>();
     }
     delta = fmin(delta, (359.9f64 * 3.141592653589793f64) / 180.0f64);
-    let mut a: [V; 3] = [zeroed::<V>(); 3];
+    let mut a: [V; 3] = [V::default(); 3];
     {
         let mut i: i32 = 0;
         while i < 3 {
-            (*(&raw mut a as *mut V).offset(i as isize)) = cad_round(add(
+            a[i as usize] = cad_round(add(
                 c,
                 rotate(v(r, 0.0f64), (-from) - (i as f64) * delta * 0.5f64),
             ));
@@ -1251,21 +1226,11 @@ unsafe fn typed_arc(values: *mut Json) -> *mut Json {
         }
     }
     let mut actual: f64 = 0.0;
-    let mut center: V = zeroed::<V>();
-    if !arc_geometry(
-        *(&raw mut a as *mut V).offset(0isize),
-        *(&raw mut a as *mut V).offset(1isize),
-        *(&raw mut a as *mut V).offset(2isize),
-        &raw mut center,
-        &raw mut actual,
-    ) {
+    let mut center: V = V::default();
+    if !arc_geometry(a[0], a[1], a[2], &raw mut center, &raw mut actual) {
         return null_mut::<Json>();
     }
-    return triplet(
-        *(&raw mut a as *mut V).offset(0isize),
-        *(&raw mut a as *mut V).offset(1isize),
-        *(&raw mut a as *mut V).offset(2isize),
-    );
+    return triplet(a[0], a[1], a[2]);
 }
 
 #[repr(C)]
@@ -1275,6 +1240,16 @@ struct ArcInput {
     pub points: *mut Json,
     pub arc: [i8; 80],
 }
+impl Default for ArcInput {
+    fn default() -> Self {
+        Self {
+            ui: null_mut(),
+            points: null_mut(),
+            arc: [0; 80],
+        }
+    }
+}
+
 unsafe extern "C" fn typed_arc_changed(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
     let dialog: *mut ArcInput = context as *mut ArcInput;
     let draft: *mut Json = copy((*(*dialog).ui).target);
@@ -1339,7 +1314,7 @@ unsafe fn typed_cad(cmd: i32) {
         c"to".as_ptr().cast_mut(),
         3.141592653589793f64 / 2.0f64,
     );
-    let mut arc: ArcInput = zeroed::<ArcInput>();
+    let mut arc: ArcInput = ArcInput::default();
     let mut f: [Setting; 6] = [
         Setting {
             page: wide_ptr!("Arc"),
@@ -1349,7 +1324,7 @@ unsafe fn typed_cad(cmd: i32) {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Arc"),
@@ -1359,7 +1334,7 @@ unsafe fn typed_cad(cmd: i32) {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Arc"),
@@ -1369,14 +1344,14 @@ unsafe fn typed_cad(cmd: i32) {
             initial: 36.0f64,
             min: 0.1f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Arc"),
             path: c"from".as_ptr().cast_mut(),
             label: wide_ptr!("Start angle (degrees)"),
             type_: DEGREES,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Arc"),
@@ -1384,7 +1359,7 @@ unsafe fn typed_cad(cmd: i32) {
             label: wide_ptr!("End angle (degrees)"),
             type_: DEGREES,
             initial: 3.141592653589793f64 / 2.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Arc"),
@@ -1395,7 +1370,7 @@ unsafe fn typed_cad(cmd: i32) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut arc.arc as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1405,7 +1380,7 @@ unsafe fn typed_cad(cmd: i32) {
         count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
         context: &raw mut arc as *mut c_void,
         on_edit: typed_arc_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     arc.ui = &raw mut ui;
     if (inspect_settings(&raw mut ui) as i32) != 0
@@ -1426,22 +1401,10 @@ unsafe fn typed_cad(cmd: i32) {
     drop(draft);
 }
 
-static mut stroke_styles: [i8; 72] = unsafe {
-    [
-        115i8, 111, 108, 105, 100, 61, 83, 111, 108, 105, 100, 124, 100, 97, 115, 104, 101, 100,
-        61, 68, 97, 115, 104, 101, 100, 124, 100, 111, 116, 116, 101, 100, 61, 68, 111, 116, 116,
-        101, 100, 124, 99, 101, 110, 116, 101, 114, 61, 67, 101, 110, 116, 101, 114, 108, 105, 110,
-        101, 124, 104, 105, 100, 100, 101, 110, 61, 72, 105, 100, 100, 101, 110, 0,
-    ]
-};
-static mut arrow_styles: [i8; 63] = unsafe {
-    [
-        110i8, 111, 110, 101, 61, 78, 111, 110, 101, 124, 97, 114, 114, 111, 119, 61, 70, 105, 108,
-        108, 101, 100, 32, 97, 114, 114, 111, 119, 124, 111, 112, 101, 110, 61, 79, 112, 101, 110,
-        32, 97, 114, 114, 111, 119, 124, 100, 111, 116, 61, 68, 111, 116, 124, 116, 105, 99, 107,
-        61, 84, 105, 99, 107, 0,
-    ]
-};
+const STROKE_STYLES: &std::ffi::CStr =
+    c"solid=Solid|dashed=Dashed|dotted=Dotted|center=Centerline|hidden=Hidden";
+const ARROW_STYLES: &std::ffi::CStr =
+    c"none=None|arrow=Filled arrow|open=Open arrow|dot=Dot|tick=Tick";
 #[no_mangle]
 pub unsafe extern "C" fn cad_layer_choices(current: *mut i8) -> *mut Json {
     let rows: *mut Json = node(ARRAY);
@@ -1533,7 +1496,7 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             min: 0.0f64,
             max: 0.0f64,
             options: c"#2b2a26".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD"),
@@ -1543,7 +1506,7 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             initial: 1.0f64,
             min: 0.25f64,
             max: 24.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD"),
@@ -1553,22 +1516,22 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut stroke_styles as *mut i8,
-            ..zeroed()
+            options: STROKE_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD"),
             path: c"cadDefaults.fill".as_ptr().cast_mut(),
             label: wide_ptr!("Fill color (blank for none)"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD"),
             path: c"cadDefaults.constructionInfinite".as_ptr().cast_mut(),
             label: wide_ptr!("Infinite construction lines"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD arrows"),
@@ -1578,8 +1541,8 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut arrow_styles as *mut i8,
-            ..zeroed()
+            options: ARROW_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD arrows"),
@@ -1589,8 +1552,8 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut arrow_styles as *mut i8,
-            ..zeroed()
+            options: ARROW_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD arrows"),
@@ -1600,7 +1563,7 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             initial: 9.0f64,
             min: 1.0f64,
             max: 96.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD editing"),
@@ -1610,7 +1573,7 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             initial: 12.0f64,
             min: 0.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD editing"),
@@ -1620,7 +1583,7 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             initial: 6.0f64,
             min: 0.0f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("CAD editing"),
@@ -1630,7 +1593,7 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
             initial: 12.0f64,
             min: 0.1f64,
             max: 12000.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     memcpy(
@@ -1641,7 +1604,7 @@ pub unsafe extern "C" fn cad_default_fields(out: *mut Setting, layers: *mut Json
     return ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32);
 }
 
-unsafe fn cad_heading(d: V) -> f64 {
+fn cad_heading(d: V) -> f64 {
     let a: f64 = atan2(-d.y, d.x);
     return if a < 0.0f64 {
         (a + 2.0f64 * 3.141592653589793f64)
@@ -1707,14 +1670,13 @@ unsafe fn cad_dialog(o: *mut Json) {
     let mut radius: [i8; 64] = [0; 64];
     let mut angle: [i8; 64] = [0; 64];
     let mut vertices: [i8; 32] = [0; 32];
-    let mut f: [Setting; 30] = [zeroed::<Setting>(); 30];
+    let mut f: [Setting; 30] = [Setting::default(); 30];
     if line {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"_length".as_ptr().cast_mut(),
             label: wide_ptr!("Length"),
@@ -1722,104 +1684,96 @@ unsafe fn cad_dialog(o: *mut Json) {
             initial: len,
             min: 0.1f64,
             max: 2000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"_angle".as_ptr().cast_mut(),
             label: wide_ptr!("Angle (degrees)"),
             type_: DEGREES,
             initial: heading,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"first.x".as_ptr().cast_mut(),
             label: wide_ptr!("Start X"),
             type_: DISTANCE,
             initial: a.x,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"first.y".as_ptr().cast_mut(),
             label: wide_ptr!("Start Y"),
             type_: DISTANCE,
             initial: a.y,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"last.x".as_ptr().cast_mut(),
             label: wide_ptr!("End X"),
             type_: DISTANCE,
             initial: b.x,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"last.y".as_ptr().cast_mut(),
             label: wide_ptr!("End Y"),
             type_: DISTANCE,
             initial: b.y,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"construction".as_ptr().cast_mut(),
             label: wide_ptr!("Construction line"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"infinite".as_ptr().cast_mut(),
             label: wide_ptr!("Infinite length"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     } else if (circle as i32) != 0 || (ellipse as i32) != 0 || (box_ as i32) != 0 || count0 == 1 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"first.x".as_ptr().cast_mut(),
             label: if (circle as i32) != 0 || (ellipse as i32) != 0 || (box_ as i32) != 0 {
@@ -1829,14 +1783,13 @@ unsafe fn cad_dialog(o: *mut Json) {
             },
             type_: DISTANCE,
             initial: center.x,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"first.y".as_ptr().cast_mut(),
             label: if (circle as i32) != 0 || (ellipse as i32) != 0 || (box_ as i32) != 0 {
@@ -1846,15 +1799,14 @@ unsafe fn cad_dialog(o: *mut Json) {
             },
             type_: DISTANCE,
             initial: center.y,
-            ..zeroed()
+            ..Default::default()
         };
         if circle {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Geometry"),
                 path: c"r".as_ptr().cast_mut(),
                 label: wide_ptr!("Radius"),
@@ -1862,14 +1814,13 @@ unsafe fn cad_dialog(o: *mut Json) {
                 initial: 12.0f64,
                 min: 0.1f64,
                 max: 1000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Geometry"),
                 path: c"_diameter".as_ptr().cast_mut(),
                 label: wide_ptr!("Diameter"),
@@ -1877,16 +1828,15 @@ unsafe fn cad_dialog(o: *mut Json) {
                 initial: 2.0f64 * num(o, c"r".as_ptr().cast_mut()),
                 min: 0.2f64,
                 max: 2000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if (ellipse as i32) != 0 || (box_ as i32) != 0 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Geometry"),
                 path: c"_width".as_ptr().cast_mut(),
                 label: wide_ptr!("Width"),
@@ -1898,14 +1848,13 @@ unsafe fn cad_dialog(o: *mut Json) {
                 },
                 min: 0.2f64,
                 max: 2000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Geometry"),
                 path: c"_height".as_ptr().cast_mut(),
                 label: wide_ptr!("Height"),
@@ -1917,14 +1866,13 @@ unsafe fn cad_dialog(o: *mut Json) {
                 },
                 min: 0.2f64,
                 max: 2000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Geometry"),
                 path: c"_angle".as_ptr().cast_mut(),
                 label: wide_ptr!("Angle (degrees)"),
@@ -1934,25 +1882,24 @@ unsafe fn cad_dialog(o: *mut Json) {
                 } else {
                     heading
                 },
-                ..zeroed()
+                ..Default::default()
             };
             if ellipse {
-                (*(&raw mut f as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                f[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = Setting {
+                } as usize] = Setting {
                     page: wide_ptr!("Geometry"),
                     path: c"oval".as_ptr().cast_mut(),
                     label: wide_ptr!("Straight sides and round ends"),
                     type_: CHECK_BOX,
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
         }
     } else if (arc as i32) != 0 && count0 == 3 {
-        let mut c: V = zeroed::<V>();
+        let mut c: V = V::default();
         let mut sweep: f64 = 0.0;
         if arc_geometry(a, b, xy(at(pts, 2)), &raw mut c, &raw mut sweep) {
             plan_length(&raw mut radius as *mut i8, dist(c, a), plan());
@@ -1962,12 +1909,11 @@ unsafe fn cad_dialog(o: *mut Json) {
                 c"%.2f degrees".as_ptr().cast_mut(),
                 (fabs(sweep) * 180.0f64) / 3.141592653589793f64,
             );
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Geometry"),
                 path: c"_radius".as_ptr().cast_mut(),
                 label: wide_ptr!("Radius"),
@@ -1976,14 +1922,13 @@ unsafe fn cad_dialog(o: *mut Json) {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut radius as *mut i8,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Geometry"),
                 path: c"_sweep".as_ptr().cast_mut(),
                 label: wide_ptr!("Sweep"),
@@ -1992,7 +1937,7 @@ unsafe fn cad_dialog(o: *mut Json) {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: &raw mut angle as *mut i8,
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
@@ -2003,12 +1948,11 @@ unsafe fn cad_dialog(o: *mut Json) {
             c"%d".as_ptr().cast_mut(),
             count0,
         );
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"_count".as_ptr().cast_mut(),
             label: wide_ptr!("Vertices"),
@@ -2017,31 +1961,29 @@ unsafe fn cad_dialog(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut vertices as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
         if count0 >= 3 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Geometry"),
                 path: c"closed".as_ptr().cast_mut(),
                 label: wide_ptr!("Closed shape"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
     if !line && len > 0.05f64 {
         plan_length(&raw mut size as *mut i8, len, plan());
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"_len".as_ptr().cast_mut(),
             label: if (circle as i32) != 0 {
@@ -2062,7 +2004,7 @@ unsafe fn cad_dialog(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut size as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if area > 0.0f64 {
@@ -2073,12 +2015,11 @@ unsafe fn cad_dialog(o: *mut Json) {
             area / 144.0f64,
             area * 0.0254f64 * 0.0254f64,
         );
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Geometry"),
             path: c"_area".as_ptr().cast_mut(),
             label: wide_ptr!("Area"),
@@ -2087,15 +2028,14 @@ unsafe fn cad_dialog(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut surface as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Line and fill"),
         path: c"color".as_ptr().cast_mut(),
         label: wide_ptr!("Line color"),
@@ -2108,14 +2048,13 @@ unsafe fn cad_dialog(o: *mut Json) {
         } else {
             c"#2b2a26".as_ptr().cast_mut()
         },
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Line and fill"),
         path: c"weight".as_ptr().cast_mut(),
         label: wide_ptr!("Line weight"),
@@ -2123,14 +2062,13 @@ unsafe fn cad_dialog(o: *mut Json) {
         initial: if (guide as i32) != 0 { 0.75f64 } else { 1.0f64 },
         min: 0.25f64,
         max: 24.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Line and fill"),
         path: c"dash".as_ptr().cast_mut(),
         label: wide_ptr!("Line style"),
@@ -2138,30 +2076,28 @@ unsafe fn cad_dialog(o: *mut Json) {
         initial: (if (guide as i32) != 0 { 1 } else { 0 }) as f64,
         min: 0.0f64,
         max: 0.0f64,
-        options: &raw mut stroke_styles as *mut i8,
-        ..zeroed()
+        options: STROKE_STYLES.as_ptr().cast_mut(),
+        ..Default::default()
     };
     if (circle as i32) != 0 || (ellipse as i32) != 0 || (poly as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line and fill"),
             path: c"fill".as_ptr().cast_mut(),
             label: wide_ptr!("Fill color (blank for none)"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !circle && !ellipse && !is(o, c"kind".as_ptr().cast_mut(), c"point".as_ptr().cast_mut()) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line and fill"),
             path: c"arrowStart".as_ptr().cast_mut(),
             label: wide_ptr!("Start arrowhead"),
@@ -2169,15 +2105,14 @@ unsafe fn cad_dialog(o: *mut Json) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut arrow_styles as *mut i8,
-            ..zeroed()
+            options: ARROW_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line and fill"),
             path: c"arrowEnd".as_ptr().cast_mut(),
             label: wide_ptr!("End arrowhead"),
@@ -2185,29 +2120,27 @@ unsafe fn cad_dialog(o: *mut Json) {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: &raw mut arrow_styles as *mut i8,
-            ..zeroed()
+            options: ARROW_STYLES.as_ptr().cast_mut(),
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Line and fill"),
         path: c"label".as_ptr().cast_mut(),
         label: wide_ptr!("Label"),
         type_: LABEL,
-        ..zeroed()
+        ..Default::default()
     };
     if !visiting_specs() {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Line and fill"),
             path: c"_displayLayer".as_ptr().cast_mut(),
             label: wide_ptr!("Layer"),
@@ -2224,7 +2157,7 @@ unsafe fn cad_dialog(o: *mut Json) {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let first: *mut Json = get(draft, c"first".as_ptr().cast_mut());
@@ -2360,7 +2293,7 @@ unsafe fn cad_dialog(o: *mut Json) {
             {
                 let mut i: i32 = 0;
                 while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-                    unset(draft, *(&raw mut keys as *mut *mut i8).offset(i as isize));
+                    unset(draft, keys[i as usize]);
                     i += 1;
                 }
             }
@@ -2414,11 +2347,11 @@ pub unsafe extern "C" fn cad_specification(o: *mut Json) -> bool {
     return true;
 }
 
-unsafe fn chain_tool(cmd: i32) -> bool {
+fn chain_tool(cmd: i32) -> bool {
     return cmd == LINE_TOOL || cmd == CAD_ARROW || cmd == CAD_GUIDE;
 }
 
-unsafe fn base_shape(cmd: i32) -> bool {
+fn base_shape(cmd: i32) -> bool {
     return (chain_tool(cmd) as i32) != 0
         || cmd == CIRCLE_TOOL
         || cmd == RECT_TOOL
@@ -2737,7 +2670,7 @@ pub unsafe extern "C" fn cad_finish() -> bool {
     } else {
         cancel_drag();
     }
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     app.snap_active = false;
     status();
     redraw();
@@ -2748,7 +2681,7 @@ unsafe fn cad_vertex(q: V) {
     let cmd: i32 = app.variant;
     let mut track: *mut Json = drawing_points();
     let n: i32 = count(track);
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     if cad_poly() {
         if n >= 3 && dist(xy(at(track, 0)), q) < 0.5f64 {
             let draft: *mut Json = chain_shape(track, true);
@@ -2938,8 +2871,7 @@ pub unsafe extern "C" fn cad_draft() -> *mut Json {
 pub unsafe extern "C" fn cad_key(key: i32) -> bool {
     if (cad_length_entry() as i32) != 0 && (*(&raw mut app.typed as *mut i8) as i32) != 0 {
         if key == 8 || key == 46 {
-            (*(&raw mut app.typed as *mut i8)
-                .offset((strlen(&raw mut app.typed as *mut i8) - 1usize) as isize)) = 0 as i8;
+            app.typed[(strlen(&raw mut app.typed as *mut i8) - 1usize) as usize] = 0 as i8;
             status();
             return true;
         }
@@ -2953,7 +2885,7 @@ pub unsafe extern "C" fn cad_key(key: i32) -> bool {
             ) as i32)
                 != 0
                 && len > 0.0f64;
-            (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+            app.typed[0] = 0 as i8;
             if valid {
                 if app.drag == DRAG_CAD {
                     app.drag = 0;
@@ -3099,7 +3031,7 @@ pub unsafe extern "C" fn cad_command(cmd: i32) -> bool {
         setstr(
             app.prefs,
             c"arcCreationMode".as_ptr().cast_mut(),
-            *(&raw mut arc_mode as *mut *mut i8).offset((cmd - CAD_ARC_FREE) as isize),
+            ARC_MODE[(cmd - CAD_ARC_FREE) as usize],
         );
         preferences_save();
         start_variant(ARC_TOOL, ARC_TOOL, node(OBJECT));

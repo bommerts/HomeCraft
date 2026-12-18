@@ -90,13 +90,11 @@ unsafe fn choose_page(
 }
 
 static mut output_style: SheetStyle = unsafe { zeroed::<SheetStyle>() };
-static mut print_colors: [*mut i8; 3] = unsafe {
-    [
-        c"color".as_ptr().cast_mut(),
-        c"gray".as_ptr().cast_mut(),
-        c"bw".as_ptr().cast_mut(),
-    ]
-};
+const PRINT_COLORS: [*mut i8; 3] = [
+    c"color".as_ptr().cast_mut(),
+    c"gray".as_ptr().cast_mut(),
+    c"bw".as_ptr().cast_mut(),
+];
 #[no_mangle]
 pub unsafe extern "C" fn pdf_name(path: *mut u16, layout: *mut Json, page: *mut Json, quick: bool) {
     let mut project: *mut i8 = text(
@@ -207,7 +205,7 @@ unsafe fn save_pages(h: *mut c_void, layout: *mut Json, order: *mut i32, n: i32,
         free(path as *mut c_void);
         return;
     }
-    let mut out: FileOutput = zeroed::<FileOutput>();
+    let mut out: FileOutput = FileOutput::default();
     let f: *mut c_void = begin_output(&raw mut out, path);
     let old: *mut c_void = SetCursor(LoadCursorW(
         null_mut::<c_void>(),
@@ -232,25 +230,24 @@ unsafe fn save_pages(h: *mut c_void, layout: *mut Json, order: *mut i32, n: i32,
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct OutputPreview {
     pub layout: *mut Json,
     pub page: i32,
 }
-unsafe fn selection_style(d: *mut Json) -> SheetStyle {
-    let color0: i32 =
-        if (is(d, c"color".as_ptr().cast_mut(), c"gray".as_ptr().cast_mut()) as i32) != 0 {
-            PRINT_GRAY
+fn selection_style(d: PlanRef<'_>) -> SheetStyle {
+    let color0: i32 = if (d.is(c"color", c"gray") as i32) != 0 {
+        PRINT_GRAY
+    } else {
+        (if (d.is(c"color", c"bw") as i32) != 0 {
+            PRINT_BW
         } else {
-            (if (is(d, c"color".as_ptr().cast_mut(), c"bw".as_ptr().cast_mut()) as i32) != 0 {
-                PRINT_BW
-            } else {
-                PRINT_COLOR
-            })
-        };
+            PRINT_COLOR
+        })
+    };
     return SheetStyle {
         color: color0,
-        fine: !flag(d, c"weights".as_ptr().cast_mut()),
+        fine: !d.flag(c"weights"),
     };
 }
 
@@ -270,7 +267,7 @@ unsafe extern "C" fn output_preview(
     let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
     let n: i32 = output_pages(a, (*opts).page, draft, &raw mut order as *mut i32);
     let s: *mut Json = (if n != 0 {
-        at(a, *(&raw mut order as *mut i32).offset(0isize))
+        at(a, order[0])
     } else {
         null_mut::<Json>()
     });
@@ -305,7 +302,7 @@ unsafe extern "C" fn output_preview(
     ];
     FillRect(dc, &raw mut r, GetSysColorBrush(12));
     let mut status0: tagRECT = r;
-    let mut tm: tagTEXTMETRICW = zeroed::<tagTEXTMETRICW>();
+    let mut tm: tagTEXTMETRICW = tagTEXTMETRICW::default();
     GetTextMetricsW(dc, &raw mut tm);
     status0.top = {
         let place = &raw mut r.bottom;
@@ -327,7 +324,13 @@ unsafe extern "C" fn output_preview(
         );
         let frame: PaperFrame = sheet_frame(layout, s);
         let area: tagRECT = fit_rect(r, frame, 1.0f64, v(0.0f64, 0.0f64));
-        let ok: bool = draw_output(dc, layout, s, area, selection_style(draft));
+        let ok: bool = draw_output(
+            dc,
+            layout,
+            s,
+            area,
+            selection_style(PlanRef::from_raw(draft)),
+        );
         swprintf(
             &raw mut caption as *mut u16,
             (((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize),
@@ -365,7 +368,7 @@ unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
     setstr(
         d,
         c"color".as_ptr().cast_mut(),
-        *(&raw mut print_colors as *mut *mut i8).offset(output_style.color as isize),
+        PRINT_COLORS[output_style.color as usize],
     );
     setbool(d, c"weights".as_ptr().cast_mut(), !output_style.fine);
     (*f.offset(0isize)) = Setting {
@@ -379,7 +382,7 @@ unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
         options: c"color=Color|gray=Grayscale|bw=Black and white"
             .as_ptr()
             .cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
     (*f.offset(1isize)) = Setting {
         page: wide_ptr!("Output"),
@@ -387,7 +390,7 @@ unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
         label: wide_ptr!("Use line weights"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     (*f.offset(2isize)) = Setting {
         page: wide_ptr!("Output"),
@@ -398,7 +401,7 @@ unsafe fn output_fields(f: *mut Setting, d: *mut Json, pdf: bool) -> i32 {
         min: 0.0f64,
         max: 0.0f64,
         options: c"scale=Actual size|fit=Fit to paper".as_ptr().cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
     return if (pdf as i32) != 0 { 2 } else { 3 };
 }
@@ -412,7 +415,7 @@ unsafe fn deliver_pages(
     quick: bool,
     d: *mut Json,
 ) {
-    output_style = selection_style(d);
+    output_style = selection_style(PlanRef::from_raw(d));
     if pdf {
         save_pages(h, layout, order, n, quick);
     } else if !print_pages(
@@ -461,7 +464,7 @@ pub unsafe extern "C" fn sheet_output(
         setstr(d, c"mode".as_ptr().cast_mut(), c"page".as_ptr().cast_mut());
     }
     let mut f: [Setting; 5] = {
-        let mut values = [zeroed::<Setting>(); 5];
+        let mut values = [Setting::default(); 5];
         values[0] = Setting {
             page: wide_ptr!("Output"),
             path: c"mode".as_ptr().cast_mut(),
@@ -473,14 +476,14 @@ pub unsafe extern "C" fn sheet_output(
             options: c"all=All nonempty pages|page=Current page|range=Page range"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
         values[1] = Setting {
             page: wide_ptr!("Output"),
             path: c"range".as_ptr().cast_mut(),
             label: wide_ptr!("Page range (1-3, 5, 7)"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
@@ -499,7 +502,7 @@ pub unsafe extern "C" fn sheet_output(
         fields: &raw mut f as *mut Setting,
         count: nfields,
         owner: h,
-        ..zeroed()
+        ..Default::default()
     };
     ui.diagram = output_preview as *mut c_void;
     ui.context = &raw mut context as *mut c_void;
@@ -529,14 +532,14 @@ pub unsafe extern "C" fn sheet_output(
 #[no_mangle]
 pub unsafe extern "C" fn setup_drawing_sheet(owner: *mut c_void) -> bool {
     let setup: *mut Json = drawing_setup(plan());
-    let mut f: [Setting; 5] = [Setting { page: wide_ptr!("Drawing sheet"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper size"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Drawing scale"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"titleBlock".as_ptr().cast_mut(), label: wide_ptr!("Include title block"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"mono".as_ptr().cast_mut(), label: wide_ptr!("Black and white"), type_: CHECK_BOX, ..zeroed() }];
+    let mut f: [Setting; 5] = [Setting { page: wide_ptr!("Drawing sheet"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper size"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Drawing scale"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"titleBlock".as_ptr().cast_mut(), label: wide_ptr!("Include title block"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Drawing sheet"), path: c"mono".as_ptr().cast_mut(), label: wide_ptr!("Black and white"), type_: CHECK_BOX, ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Drawing Sheet Setup"),
         target: setup,
         fields: &raw mut f as *mut Setting,
         count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -549,7 +552,7 @@ pub unsafe extern "C" fn setup_drawing_sheet(owner: *mut c_void) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Preview {
     pub layout: *mut Json,
     pub page: i32,
@@ -621,58 +624,56 @@ unsafe extern "C" fn preview_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
             ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
             lp,
         );
-        static mut anchors: [DialogAnchor; 12] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 11,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 12] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 11,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         init_dialog_layout(
             h,
             &raw mut (*e).controls,
@@ -806,7 +807,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
     if cmd == LY_PREVIEW {
         let mut e: Preview = Preview {
             quick: true,
-            ..zeroed()
+            ..Default::default()
         };
         native_dialog(
             app.instance,
@@ -858,7 +859,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
     }
     let pdf: bool = cmd == LY_PLAN_PDF;
     let mut f: [Setting; 9] = {
-        let mut values = [zeroed::<Setting>(); 9];
+        let mut values = [Setting::default(); 9];
         values[0] = Setting {
             page: wide_ptr!("Plan"),
             path: c"levelId".as_ptr().cast_mut(),
@@ -881,8 +882,8 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
             options: null_mut::<i8>(),
             items: get(plan(), c"layerSets".as_ptr().cast_mut()),
         };
-        values[2] = Setting { page: wide_ptr!("Plan"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Drawing scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Fit at standard scale|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..zeroed() };
-        values[3] = Setting { page: wide_ptr!("Plan"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..zeroed() };
+        values[2] = Setting { page: wide_ptr!("Plan"), path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Drawing scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Fit at standard scale|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..Default::default() };
+        values[3] = Setting { page: wide_ptr!("Plan"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() };
         values[4] = Setting {
             page: wide_ptr!("Plan"),
             path: c"orientation".as_ptr().cast_mut(),
@@ -892,7 +893,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
         values[5] = Setting {
             page: wide_ptr!("Plan"),
@@ -900,7 +901,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
             label: wide_ptr!("Border and title block"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
@@ -912,7 +913,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
             c"bw".as_ptr().cast_mut(),
         );
     }
-    let mut context: OutputPreview = zeroed::<OutputPreview>();
+    let mut context: OutputPreview = OutputPreview::default();
     let mut ui: Inspector = Inspector {
         title: if (pdf as i32) != 0 {
             wide_ptr!("Export Floor Plan as PDF")
@@ -923,7 +924,7 @@ pub unsafe extern "C" fn quick_output(owner: *mut c_void, cmd: i32) {
         fields: &raw mut f as *mut Setting,
         count: nfields,
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     ui.diagram = output_preview as *mut c_void;
     ui.context = &raw mut context as *mut c_void;
@@ -1035,10 +1036,10 @@ struct SheetEditor {
     pub applying: bool,
     pub frame: DialogLayout,
 }
-static mut active_sheet: [i8; 512] = unsafe { [0; 512] };
+static mut active_sheet: [i8; 512] = [0; 512];
 #[no_mangle]
 pub unsafe extern "C" fn reset_sheet_selection() {
-    (*(&raw mut active_sheet as *mut i8).offset(0isize)) = 0 as i8;
+    active_sheet[0] = 0 as i8;
 }
 
 unsafe fn current_sheet(sheets: *mut Json) -> i32 {
@@ -1066,7 +1067,7 @@ unsafe fn current_sheet(sheets: *mut Json) -> i32 {
     return 0;
 }
 
-unsafe fn page_available(cmd: i32, page: i32, n: i32) -> bool {
+fn page_available(cmd: i32, page: i32, n: i32) -> bool {
     'cases1: {
         match cmd {
             LY_BEFORE | LY_AFTER => {
@@ -1121,7 +1122,7 @@ pub unsafe extern "C" fn layout_checks(menu: *mut c_void) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[i32; 15]>() / size_of::<i32>()) as i32)) {
             {
-                let cmd: i32 = *(&raw mut commands as *mut i32).offset(i as isize);
+                let cmd: i32 = commands[i as usize];
                 EnableMenuItem(
                     menu,
                     cmd as u32,
@@ -1159,7 +1160,7 @@ unsafe fn selected_count0(e: *mut SheetEditor) -> i32 {
     {
         let mut i: i32 = 0;
         while (i < items && i < ((size_of::<[bool; 2048]>() / size_of::<bool>()) as i32)) {
-            if *(&raw mut (*e).selected as *mut bool).offset(i as isize) {
+            if (*e).selected[i as usize] {
                 n += 1;
             }
             i += 1;
@@ -1181,7 +1182,7 @@ unsafe fn choose_one(e: *mut SheetEditor, i: i32) {
         (-1i32)
     };
     if (*e).item >= 0 {
-        (*(&raw mut (*e).selected as *mut bool).offset((*e).item as isize)) = true;
+        (*e).selected[(*e).item as usize] = true;
     }
 }
 
@@ -1404,11 +1405,7 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
                     {
                         let mut i: i32 = 0;
                         while i < count(items) {
-                            if (i < 2048
-                                && (*(&raw mut (*e).selected as *mut bool).offset(i as isize)
-                                    as i32)
-                                    != 0)
-                            {
+                            if (i < 2048 && ((*e).selected[i as usize] as i32) != 0) {
                                 ((SendMessageW(list, 389u32, 1u64, i as i64) as u32) as i32);
                             }
                             i += 1;
@@ -1457,11 +1454,7 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
         while (i < ((size_of::<[i32; 6]>() / size_of::<i32>()) as i32)) {
             EnableWindow(
                 GetDlgItem(h, 13 + i),
-                page_available(
-                    *(&raw mut page_actions as *mut i32).offset(i as isize),
-                    (*e).page,
-                    count(a),
-                ) as i32,
+                page_available(page_actions[i as usize], (*e).page, count(a)) as i32,
             );
             i += 1;
         }
@@ -1561,63 +1554,63 @@ pub unsafe extern "C" fn title_block_dialog(owner: *mut c_void, block: *mut Json
             path: c"project".as_ptr().cast_mut(),
             label: wide_ptr!("Project"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"address".as_ptr().cast_mut(),
             label: wide_ptr!("Address"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"client".as_ptr().cast_mut(),
             label: wide_ptr!("Client"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"designer".as_ptr().cast_mut(),
             label: wide_ptr!("Designer"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"company".as_ptr().cast_mut(),
             label: wide_ptr!("Company"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"phone".as_ptr().cast_mut(),
             label: wide_ptr!("Phone"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"date".as_ptr().cast_mut(),
             label: wide_ptr!("Date (blank for today)"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"revision".as_ptr().cast_mut(),
             label: wide_ptr!("Revision"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"notes".as_ptr().cast_mut(),
             label: wide_ptr!("Notes"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1626,7 +1619,7 @@ pub unsafe extern "C" fn title_block_dialog(owner: *mut c_void, block: *mut Json
         fields: &raw mut title as *mut Setting,
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     return inspect_settings(&raw mut ui);
 }
@@ -1640,7 +1633,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
         return title_block_dialog((*e).owner, get(layout, c"titleBlock".as_ptr().cast_mut()));
     }
     if cmd == LY_SETUP {
-        let mut fields: [Setting; 5] = [Setting { page: wide_ptr!("Layout Pages"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper size"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Layout Pages"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Layout Pages"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Layout Pages"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Border margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..zeroed() }, Setting { page: wide_ptr!("Layout Pages"), path: c"_note".as_ptr().cast_mut(), label: wide_ptr!("Apply changes to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Every layout page".as_ptr().cast_mut(), ..zeroed() }];
+        let mut fields: [Setting; 5] = [Setting { page: wide_ptr!("Layout Pages"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper size"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Border margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Layout Pages"), path: c"_note".as_ptr().cast_mut(), label: wide_ptr!("Apply changes to"), type_: READ_FIELD, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"Every layout page".as_ptr().cast_mut(), ..Default::default() }];
         let draft: *mut Json = copy(d);
         setstr(
             draft,
@@ -1658,7 +1651,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
             fields: &raw mut fields as *mut Setting,
             count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
             owner: (*e).owner,
-            ..zeroed()
+            ..Default::default()
         };
         let ok: bool = inspect_settings(&raw mut ui);
         if ok {
@@ -1667,8 +1660,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
                 let mut j: i32 = 0;
                 'cycle1: while j < 4 {
                     {
-                        let key: *mut i8 =
-                            (*(&raw mut fields as *mut Setting).offset(j as isize)).path;
+                        let key: *mut i8 = fields[j as usize].path;
                         let value: *mut Json = get(draft, key);
                         if value.is_null()
                             || json_stamp(0u64, value)
@@ -1710,8 +1702,8 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
         drop(draft);
         return ok;
     }
-    let mut setup: [Setting; 6] = [Setting { page: wide_ptr!("Paper"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Default paper"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Paper"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Paper"), path: c"apply".as_ptr().cast_mut(), label: wide_ptr!("Apply paper to existing pages"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Paper"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Paper"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..zeroed() }, Setting { page: wide_ptr!("Paper"), path: c"border".as_ptr().cast_mut(), label: wide_ptr!("Draw border"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }];
-    let mut props: [Setting; 8] = [Setting { page: wide_ptr!("Page"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Page title"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Page"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Page"), path: c"number".as_ptr().cast_mut(), label: wide_ptr!("Page number"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Page"), path: c"customNumber".as_ptr().cast_mut(), label: wide_ptr!("Keep custom number"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Page"), path: c"inTable".as_ptr().cast_mut(), label: wide_ptr!("Include in page table"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Page"), path: c"noMaster".as_ptr().cast_mut(), label: wide_ptr!("Hide page template"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Page"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Page"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..zeroed() }];
+    let mut setup: [Setting; 6] = [Setting { page: wide_ptr!("Paper"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Default paper"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"apply".as_ptr().cast_mut(), label: wide_ptr!("Apply paper to existing pages"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"strip".as_ptr().cast_mut(), label: wide_ptr!("Title strip"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|right=Right|bottom=Bottom|none=None".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"margin".as_ptr().cast_mut(), label: wide_ptr!("Margin"), type_: PAPER_LENGTH, initial: 0.5f64, min: 0.1f64, max: 2.0f64, ..Default::default() }, Setting { page: wide_ptr!("Paper"), path: c"border".as_ptr().cast_mut(), label: wide_ptr!("Draw border"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }];
+    let mut props: [Setting; 8] = [Setting { page: wide_ptr!("Page"), path: c"name".as_ptr().cast_mut(), label: wide_ptr!("Page title"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"number".as_ptr().cast_mut(), label: wide_ptr!("Page number"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"customNumber".as_ptr().cast_mut(), label: wide_ptr!("Keep custom number"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"inTable".as_ptr().cast_mut(), label: wide_ptr!("Include in page table"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"noMaster".as_ptr().cast_mut(), label: wide_ptr!("Hide page template"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"paper".as_ptr().cast_mut(), label: wide_ptr!("Paper"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"letter=Letter|legal=Legal|tabloid=Tabloid|arch-c=ARCH C|arch-d=ARCH D|arch-e=ARCH E|a4=A4|a3=A3|a2=A2|a1=A1".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Page"), path: c"orientation".as_ptr().cast_mut(), label: wide_ptr!("Orientation"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"landscape=Landscape|portrait=Portrait".as_ptr().cast_mut(), ..Default::default() }];
     let defaults: bool = cmd == LY_PAGE_SETUP;
     if !defaults && (*e).page < 0 {
         return false;
@@ -1754,7 +1746,7 @@ unsafe fn page_properties(e: *mut SheetEditor, cmd: i32) -> bool {
             ((size_of::<[Setting; 8]>() / size_of::<Setting>()) as i32)
         }),
         owner: (*e).owner,
-        ..zeroed()
+        ..Default::default()
     };
     if !inspect_settings(&raw mut ui) {
         return false;
@@ -1885,7 +1877,7 @@ unsafe fn layer_display(e: *mut SheetEditor) {
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32),
         owner: (*e).owner,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let next: *mut Json = node(ARRAY);
@@ -1901,11 +1893,7 @@ unsafe fn layer_display(e: *mut SheetEditor) {
                             {
                                 let place = &raw mut known;
                                 *place = ((*place as i32)
-                                    | ((strcmp(
-                                        key,
-                                        (*(&raw mut fields as *mut Setting).offset(j as isize))
-                                            .path,
-                                    ) == 0) as i32))
+                                    | ((strcmp(key, fields[j as usize].path) == 0) as i32))
                                     != 0;
                                 *place
                             };
@@ -1922,15 +1910,8 @@ unsafe fn layer_display(e: *mut SheetEditor) {
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)) {
-                if !option(
-                    draft,
-                    (*(&raw mut fields as *mut Setting).offset(i as isize)).path,
-                    true,
-                ) {
-                    push(
-                        next,
-                        string_value((*(&raw mut fields as *mut Setting).offset(i as isize)).path),
-                    );
+                if !option(draft, fields[i as usize].path, true) {
+                    push(next, string_value(fields[i as usize].path));
                 }
                 i += 1;
             }
@@ -2003,7 +1984,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
             drop(draft);
             return;
         }
-        let mut time0: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+        let mut time0: _SYSTEMTIME = _SYSTEMTIME::default();
         GetLocalTime(&raw mut time0);
         let mut buf: [i8; 32] = [0; 32];
         snprintf(
@@ -2059,28 +2040,28 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
             path: c"number".as_ptr().cast_mut(),
             label: wide_ptr!("Revision number"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Revision"),
             path: c"date".as_ptr().cast_mut(),
             label: wide_ptr!("Date"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Revision"),
             path: c"description".as_ptr().cast_mut(),
             label: wide_ptr!("Description"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Revision"),
             path: c"by".as_ptr().cast_mut(),
             label: wide_ptr!("By"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Revision"),
@@ -2098,7 +2079,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
             path: c"remove".as_ptr().cast_mut(),
             label: wide_ptr!("Delete revision"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -2108,7 +2089,7 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
         count: (((size_of::<[Setting; 6]>() / size_of::<Setting>()) as i32)
             - ((r == (null_mut::<c_void>() as *mut Json)) as i32)),
         owner: (*e).owner,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         if !r.is_null() && (flag(draft, c"remove".as_ptr().cast_mut()) as i32) != 0 {
@@ -2224,7 +2205,7 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
         edit_note_text((*e).owner, o, false);
         return;
     }
-    let mut f: [Setting; 32] = [zeroed::<Setting>(); 32];
+    let mut f: [Setting; 32] = [Setting::default(); 32];
     let mut n: i32 = 0;
     let mut tab: *mut u16 = wide_ptr!("Item");
     let layers: *mut Json = (if (plan0 as i32) != 0 {
@@ -2243,50 +2224,46 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
         (-1i32)
     };
     if (view as i32) != 0 || (plan0 as i32) != 0 || (elev as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"title".as_ptr().cast_mut(),
             label: wide_ptr!("View title"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"showTitle".as_ptr().cast_mut(),
             label: wide_ptr!("Show title"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"border".as_ptr().cast_mut(),
             label: wide_ptr!("Draw border"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
         if !sources.is_null() {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"_sourceView".as_ptr().cast_mut(),
                 label: wide_ptr!("Source view"),
@@ -2299,12 +2276,11 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             };
         }
         if plan0 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"levelId".as_ptr().cast_mut(),
                 label: wide_ptr!("Floor"),
@@ -2315,12 +2291,11 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
                 options: null_mut::<i8>(),
                 items: get(plan(), c"levels".as_ptr().cast_mut()),
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"layerSetId".as_ptr().cast_mut(),
                 label: wide_ptr!("Layer set"),
@@ -2331,53 +2306,49 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
                 options: null_mut::<i8>(),
                 items: layers,
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"mono".as_ptr().cast_mut(),
                 label: wide_ptr!("Black and white"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if (plan0 as i32) != 0 || (elev as i32) != 0 {
-            (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: tab, path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Scale"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..zeroed() };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: tab, path: c"scale".as_ptr().cast_mut(), label: wide_ptr!("Scale"), type_: CHOICE, initial: 4.0f64, min: 0.0f64, max: 0.0f64, options: c"1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..Default::default() };
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"cx".as_ptr().cast_mut(),
                 label: wide_ptr!("View center X"),
                 type_: DISTANCE,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"cy".as_ptr().cast_mut(),
                 label: wide_ptr!("View center Y"),
                 type_: DISTANCE,
-                ..zeroed()
+                ..Default::default()
             };
         }
         if view {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"style".as_ptr().cast_mut(),
                 label: wide_ptr!("Drawing style"),
@@ -2386,64 +2357,59 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
                 min: 0.0f64,
                 max: 0.0f64,
                 options: c"image=Live image|lines=Plot lines".as_ptr().cast_mut(),
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"always".as_ptr().cast_mut(),
                 label: wide_ptr!("Always update"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
     } else if is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"bold".as_ptr().cast_mut(),
             label: wide_ptr!("Bold"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"italic".as_ptr().cast_mut(),
             label: wide_ptr!("Italic"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"underline".as_ptr().cast_mut(),
             label: wide_ptr!("Underline"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"align".as_ptr().cast_mut(),
             label: wide_ptr!("Alignment"),
@@ -2452,38 +2418,35 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"left=Left|center=Center|right=Right".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"border".as_ptr().cast_mut(),
             label: wide_ptr!("Draw border"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"color".as_ptr().cast_mut(),
             label: wide_ptr!("Text color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"help".as_ptr().cast_mut(),
             label: wide_ptr!("Double-click to edit text"),
@@ -2494,19 +2457,18 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             options: c"%project%   %page%   %sheet_name%   %scale%"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     } else if is(
         o,
         c"kind".as_ptr().cast_mut(),
         c"callout".as_ptr().cast_mut(),
     ) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"shape".as_ptr().cast_mut(),
             label: wide_ptr!("Shape"),
@@ -2517,38 +2479,35 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             options: c"circle=Circle|split=Split circle|box=Box|hexagon=Hexagon"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"text".as_ptr().cast_mut(),
             label: wide_ptr!("Main text"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"sub".as_ptr().cast_mut(),
             label: wide_ptr!("Lower text"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"weight".as_ptr().cast_mut(),
             label: wide_ptr!("Line weight (mm)"),
@@ -2556,16 +2515,15 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             initial: 0.35f64,
             min: 0.05f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     } else if is(o, c"kind".as_ptr().cast_mut(), c"dim".as_ptr().cast_mut()) {
-        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: tab, path: c"measure".as_ptr().cast_mut(), label: wide_ptr!("Measure at scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|page=Paper inches|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..zeroed() };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: tab, path: c"measure".as_ptr().cast_mut(), label: wide_ptr!("Measure at scale"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|page=Paper inches|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut(), ..Default::default() };
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"offset".as_ptr().cast_mut(),
             label: wide_ptr!("Dimension offset"),
@@ -2573,15 +2531,14 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             initial: 0.375f64,
             min: -100i32 as f64,
             max: 100.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     } else if is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut()) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"table".as_ptr().cast_mut(),
             label: wide_ptr!("Contents"),
@@ -2590,57 +2547,53 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"pages=Page index|revisions=Revisions".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"showTitle".as_ptr().cast_mut(),
             label: wide_ptr!("Show title"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     } else if is(o, c"kind".as_ptr().cast_mut(), c"image".as_ptr().cast_mut()) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"border".as_ptr().cast_mut(),
             label: wide_ptr!("Draw border"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     } else if !is(
         o,
         c"kind".as_ptr().cast_mut(),
         c"schedule".as_ptr().cast_mut(),
     ) {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"color".as_ptr().cast_mut(),
             label: wide_ptr!("Line color"),
             type_: HEX_COLOR,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"weight".as_ptr().cast_mut(),
             label: wide_ptr!("Line weight (mm)"),
@@ -2648,57 +2601,53 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             initial: 0.35f64,
             min: 0.05f64,
             max: 4.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         if is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"dash".as_ptr().cast_mut(),
                 label: wide_ptr!("Dashed line"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"arrowStart".as_ptr().cast_mut(),
                 label: wide_ptr!("Start arrow"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"arrowEnd".as_ptr().cast_mut(),
                 label: wide_ptr!("End arrow"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         } else if !is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut()) {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: tab,
                 path: c"fill".as_ptr().cast_mut(),
                 label: wide_ptr!("Fill (blank for none)"),
                 type_: HEX_COLOR,
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
@@ -2713,12 +2662,11 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             != 0
         || (is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut()) as i32) != 0
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"fontSize".as_ptr().cast_mut(),
             label: wide_ptr!("Character height"),
@@ -2726,16 +2674,15 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             initial: 10.0f64,
             min: 3.0f64,
             max: 144.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     tab = wide_ptr!("Frame");
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: tab,
         path: c"x".as_ptr().cast_mut(),
         label: wide_ptr!("Left"),
@@ -2743,14 +2690,13 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
         initial: 0.0f64,
         min: -5000i32 as f64,
         max: 5000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: tab,
         path: c"y".as_ptr().cast_mut(),
         label: wide_ptr!("Top"),
@@ -2758,14 +2704,13 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
         initial: 0.0f64,
         min: -5000i32 as f64,
         max: 5000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: tab,
         path: c"w".as_ptr().cast_mut(),
         label: if (two as i32) != 0 {
@@ -2781,7 +2726,7 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
             0.05f64
         },
         max: 5000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if !is(o, c"kind".as_ptr().cast_mut(), c"table".as_ptr().cast_mut())
         && !is(
@@ -2791,12 +2736,11 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
         )
         && !is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut())
     {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: tab,
             path: c"h".as_ptr().cast_mut(),
             label: if (two as i32) != 0 {
@@ -2812,7 +2756,7 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
                 0.05f64
             },
             max: 5000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut ui: Inspector = Inspector {
@@ -2826,7 +2770,7 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
         } else {
             null_mut::<u16>()
         },
-        ..zeroed()
+        ..Default::default()
     };
     let old: *mut Json =
         (if (is(o, c"kind".as_ptr().cast_mut(), c"plan".as_ptr().cast_mut()) as i32) != 0 {
@@ -2878,7 +2822,7 @@ unsafe fn edit_item(e: *mut SheetEditor, cmd: i32) {
 unsafe fn refresh_primary(e: *mut SheetEditor) {
     if ((*e).item >= 0
         && (*e).item < 2048
-        && (*(&raw mut (*e).selected as *mut bool).offset((*e).item as isize) as i32) != 0
+        && ((*e).selected[(*e).item as usize] as i32) != 0
         && !primary(e).is_null())
     {
         return;
@@ -2887,8 +2831,7 @@ unsafe fn refresh_primary(e: *mut SheetEditor) {
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(items_of(e)) {
-            if (i < 2048 && (*(&raw mut (*e).selected as *mut bool).offset(i as isize) as i32) != 0)
-            {
+            if (i < 2048 && ((*e).selected[i as usize] as i32) != 0) {
                 (*e).item = i;
                 break 'cycle1;
             }
@@ -2906,8 +2849,7 @@ unsafe fn copy_items(e: *mut SheetEditor) -> bool {
     {
         let mut i: i32 = 0;
         while i < count(a) {
-            if (i < 2048 && (*(&raw mut (*e).selected as *mut bool).offset(i as isize) as i32) != 0)
-            {
+            if (i < 2048 && ((*e).selected[i as usize] as i32) != 0) {
                 push(items, copy(at(a, i)));
             }
             i += 1;
@@ -2974,12 +2916,11 @@ unsafe fn paste_items(e: *mut SheetEditor, hold: bool) {
                 merge_fields(o, at(items, i));
                 setxy(o, add(xy(o), delta));
                 (*e).item = {
-                    let place = &raw mut next;
-                    let old = *place;
-                    *place += 1;
+                    let old = next;
+                    next += 1;
                     old
                 };
-                (*(&raw mut (*e).selected as *mut bool).offset((*e).item as isize)) = true;
+                (*e).selected[(*e).item as usize] = true;
             }
             i += 1;
         }
@@ -3009,9 +2950,7 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
                     {
                         let mut i: i32 = 0;
                         while i < count(a) {
-                            if (*(&raw mut (*e).selected as *mut bool).offset(i as isize) as i32)
-                                == (sel as i32)
-                            {
+                            if ((*e).selected[i as usize] as i32) == (sel as i32) {
                                 (*reorder.offset(pos as isize)) = at(a, i);
                                 pos += 1;
                             }
@@ -3033,7 +2972,7 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
         {
             let mut i: i32 = 1;
             while i < total {
-                (*(&raw mut (*e).selected as *mut bool).offset((index + i) as isize)) = true;
+                (*e).selected[(index + i) as usize] = true;
                 i += 1;
             }
         }
@@ -3042,7 +2981,7 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
     if total < 2 {
         return;
     }
-    let mut all: Bounds = zeroed::<Bounds>();
+    let mut all: Bounds = Bounds::default();
     let rects: *mut Bounds = (calloc(n as usize, size_of::<Bounds>()) as *mut Bounds);
     if rects.is_null() {
         return;
@@ -3054,7 +2993,7 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
     {
         let mut i: i32 = 0;
         while i < count(a) {
-            if *(&raw mut (*e).selected as *mut bool).offset(i as isize) {
+            if (*e).selected[i as usize] {
                 let b: Bounds = sheet_bounds((*e).layout, page_of(e), at(a, i));
                 (*rects.offset(i as isize)) = b;
                 include(&raw mut all, b.lo);
@@ -3065,31 +3004,21 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
                     (b.hi.x - b.lo.x)
                 };
                 let mut j: i32 = {
-                    let place = &raw mut k;
-                    let old = *place;
-                    *place += 1;
+                    let old = k;
+                    k += 1;
                     old
                 };
                 while j > 0
                     && (if (vertical as i32) != 0 {
-                        (((*rects.offset(
-                            *(&raw mut order as *mut i32).offset((j - 1) as isize) as isize
-                        ))
-                        .lo
-                        .y > b.lo.y) as i32)
+                        (((*rects.offset(order[(j - 1) as usize] as isize)).lo.y > b.lo.y) as i32)
                     } else {
-                        (((*rects.offset(
-                            *(&raw mut order as *mut i32).offset((j - 1) as isize) as isize
-                        ))
-                        .lo
-                        .x > b.lo.x) as i32)
+                        (((*rects.offset(order[(j - 1) as usize] as isize)).lo.x > b.lo.x) as i32)
                     }) != 0
                 {
-                    (*(&raw mut order as *mut i32).offset(j as isize)) =
-                        *(&raw mut order as *mut i32).offset((j - 1) as isize);
+                    order[j as usize] = order[(j - 1) as usize];
                     j -= 1;
                 }
-                (*(&raw mut order as *mut i32).offset(j as isize)) = i;
+                order[j as usize] = i;
             }
             i += 1;
         }
@@ -3110,7 +3039,7 @@ unsafe fn arrange_items(e: *mut SheetEditor, cmd: i32) {
         let mut j: i32 = 0;
         while j < k {
             {
-                let i: i32 = *(&raw mut order as *mut i32).offset(j as isize);
+                let i: i32 = order[j as usize];
                 let o: *mut Json = at(a, i);
                 let b: Bounds = *rects.offset(i as isize);
                 let mut d: V = v(0.0f64, 0.0f64);
@@ -3161,13 +3090,11 @@ struct LayoutEditorRecord1152 {
     pub ortho: [i8; 16],
     pub show: bool,
 }
-static mut last_send: LayoutEditorRecord1152 = unsafe {
-    LayoutEditorRecord1152 {
-        scale: [0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        style: [105i8, 109, 97, 103, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        ortho: [108i8, 105, 110, 101, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        show: true,
-    }
+static mut last_send: LayoutEditorRecord1152 = LayoutEditorRecord1152 {
+    scale: [0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    style: [105i8, 109, 97, 103, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ortho: [108i8, 105, 110, 101, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    show: true,
 };
 unsafe fn view_choices(rows: *mut Json, elevation: bool, insert: bool) {
     if elevation {
@@ -3198,13 +3125,9 @@ unsafe fn view_choices(rows: *mut Json, elevation: bool, insert: bool) {
             let mut i: i32 = 0;
             while i < 4 {
                 setstr(
-                    list_row(
-                        rows,
-                        *(&raw mut names as *mut *mut i8).offset(i as isize),
-                        null_mut::<i8>(),
-                    ),
+                    list_row(rows, names[i as usize], null_mut::<i8>()),
                     c"id".as_ptr().cast_mut(),
-                    *(&raw mut sides as *mut *mut i8).offset(i as isize),
+                    sides[i as usize],
                 );
                 i += 1;
             }
@@ -3307,15 +3230,8 @@ unsafe fn view_source(cmd: i32, options: *mut Json, current: *mut Json) -> *mut 
     return null_mut::<Json>();
 }
 
-static mut live_styles: [i8; 83] = unsafe {
-    [
-        105i8, 109, 97, 103, 101, 61, 76, 105, 118, 101, 32, 118, 105, 101, 119, 44, 32, 117, 112,
-        100, 97, 116, 101, 32, 111, 110, 32, 100, 101, 109, 97, 110, 100, 124, 97, 108, 119, 97,
-        121, 115, 61, 76, 105, 118, 101, 32, 118, 105, 101, 119, 44, 32, 97, 108, 119, 97, 121,
-        115, 32, 117, 112, 100, 97, 116, 101, 124, 108, 105, 110, 101, 115, 61, 80, 108, 111, 116,
-        32, 108, 105, 110, 101, 115, 0,
-    ]
-};
+const LIVE_STYLES: &std::ffi::CStr =
+    c"image=Live view, update on demand|always=Live view, always update|lines=Plot lines";
 unsafe fn send_options(
     owner: *mut c_void,
     options: *mut Json,
@@ -3399,7 +3315,7 @@ unsafe fn send_options(
         );
     }
     setbool(options, c"show".as_ptr().cast_mut(), last_send.show);
-    let mut fields: [Setting; 8] = [zeroed::<Setting>(); 8];
+    let mut fields: [Setting; 8] = [Setting::default(); 8];
     let mut n: i32 = 0;
     let group: *mut u16 = wide_ptr!("Source View");
     if floor0 {
@@ -3409,12 +3325,11 @@ unsafe fn send_options(
             c"layerSetId".as_ptr().cast_mut(),
             text(plan(), c"activeLayerSet".as_ptr().cast_mut()),
         );
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: group,
             path: c"levelId".as_ptr().cast_mut(),
             label: wide_ptr!("Floor"),
@@ -3425,12 +3340,11 @@ unsafe fn send_options(
             options: null_mut::<i8>(),
             items: get(plan(), c"levels".as_ptr().cast_mut()),
         };
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: group,
             path: c"layerSetId".as_ptr().cast_mut(),
             label: wide_ptr!("Layer set"),
@@ -3442,12 +3356,11 @@ unsafe fn send_options(
             items: get(plan(), c"layerSets".as_ptr().cast_mut()),
         };
     } else if from_camera {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: group,
             path: c"camera".as_ptr().cast_mut(),
             label: if (ortho as i32) != 0 {
@@ -3460,7 +3373,7 @@ unsafe fn send_options(
             min: 0.0f64,
             max: 0.0f64,
             options: text(current, c"name".as_ptr().cast_mut()),
-            ..zeroed()
+            ..Default::default()
         };
         setstr(
             options,
@@ -3470,12 +3383,11 @@ unsafe fn send_options(
     } else {
         view_choices(views, elevation, true);
         setstr(options, c"view".as_ptr().cast_mut(), id(at(views, 0)));
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: group,
             path: c"view".as_ptr().cast_mut(),
             label: if (elevation as i32) != 0 {
@@ -3500,7 +3412,7 @@ unsafe fn send_options(
             (if (from_camera as i32) != 0 {
                 c"image=Live view, update on demand|always=Live view, always update|lines=Plot lines|picture=Static picture".as_ptr().cast_mut()
             } else {
-                (&raw mut live_styles as *mut i8)
+                (LIVE_STYLES.as_ptr().cast_mut())
             })
         };
         setstr(
@@ -3526,12 +3438,11 @@ unsafe fn send_options(
                 c"image".as_ptr().cast_mut(),
             );
         }
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: group,
             path: c"style".as_ptr().cast_mut(),
             label: wide_ptr!("Send as"),
@@ -3540,7 +3451,7 @@ unsafe fn send_options(
             min: 0.0f64,
             max: 0.0f64,
             options: styles,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if (floor0 as i32) != 0 || (elevation as i32) != 0 || (ortho as i32) != 0 {
@@ -3560,12 +3471,11 @@ unsafe fn send_options(
             },
         );
         drop(setup);
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: group,
             path: c"scale".as_ptr().cast_mut(),
             label: wide_ptr!("Drawing scale"),
@@ -3578,15 +3488,14 @@ unsafe fn send_options(
             } else {
                 c"auto=Fit to sheet|1/16=1/16 in per foot|3/32=3/32 in per foot|1/8=1/8 in per foot|3/16=3/16 in per foot|1/4=1/4 in per foot|3/8=3/8 in per foot|1/2=1/2 in per foot|3/4=3/4 in per foot|1=1 in per foot|1:200|1:100|1:50|1:20".as_ptr().cast_mut()
             },
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: group,
         path: c"page".as_ptr().cast_mut(),
         label: wide_ptr!("Send to layout page"),
@@ -3597,26 +3506,24 @@ unsafe fn send_options(
         options: null_mut::<i8>(),
         items: pages,
     };
-    (*(&raw mut fields as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    fields[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: group,
         path: c"show".as_ptr().cast_mut(),
         label: wide_ptr!("Show page after sending"),
         type_: CHECK_BOX,
         initial: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if cmd != LY_3D {
-        (*(&raw mut fields as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        fields[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: group,
             path: c"tip".as_ptr().cast_mut(),
             label: wide_ptr!("Position"),
@@ -3627,7 +3534,7 @@ unsafe fn send_options(
             options: c"Click to place a single view on the page. Esc keeps the suggested position."
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut ui: Inspector = Inspector {
@@ -3636,7 +3543,7 @@ unsafe fn send_options(
         fields: &raw mut fields as *mut Setting,
         count: n,
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -3871,8 +3778,7 @@ unsafe fn send_layout_view(owner: *mut c_void, cmd: i32) {
                 {
                     let mut i: i32 = 1;
                     while i < 4 && (*e).item >= i {
-                        (*(&raw mut (*e).selected as *mut bool).offset(((*e).item - i) as isize)) =
-                            true;
+                        (*e).selected[((*e).item - i) as usize] = true;
                         i += 1;
                     }
                 }
@@ -4196,7 +4102,7 @@ unsafe fn add_picture(e: *mut SheetEditor) {
 }
 
 unsafe fn zoom_at(e: *mut SheetEditor, factor: f64, pos: V) {
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetClientRect((*e).canvas, &raw mut r);
     let fit: f64 = fit_density(r, sheet_frame((*e).layout, page_of(e)));
     let z: f64 = clamp((*e).zoom * fit * factor, 4.0f64, 600.0f64) / fit;
@@ -4208,7 +4114,7 @@ unsafe fn zoom_at(e: *mut SheetEditor, factor: f64, pos: V) {
 }
 
 unsafe fn zoom_center(e: *mut SheetEditor, factor: f64) {
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     GetClientRect((*e).canvas, &raw mut r);
     zoom_at(
         e,
@@ -4437,7 +4343,7 @@ edit_revision(e,  cmd == LY_REVISIONS_EDIT );
 },
 LY_PREVIEW => {
 {
-let mut preview: Preview = Preview { layout: layout, page:  if  index < 0  { 0 } else { index } , ..zeroed() };
+let mut preview: Preview = Preview { layout: layout, page:  if  index < 0  { 0 } else { index } , ..Default::default() };
 if  count(a) != 0  {
 native_dialog( app .instance,  ( 211u16  as u64) as *mut u16 , h,  preview_dialog as *mut c_void ,   &raw mut preview  as i64 );
 }
@@ -4580,7 +4486,7 @@ unsafe fn page_popup(m: *mut c_void, e: *mut SheetEditor) {
         let mut i: i32 = 0;
         while (i < ((size_of::<[i32; 10]>() / size_of::<i32>()) as i32)) {
             {
-                let cmd: i32 = *(&raw mut cmds as *mut i32).offset(i as isize);
+                let cmd: i32 = cmds[i as usize];
                 let enabled: bool = page_available(cmd, (*e).page, n);
                 pop_command(
                     m,
@@ -4617,13 +4523,9 @@ unsafe fn view_popup(m: *mut c_void, e: *mut SheetEditor) {
         while (i < ((size_of::<[i32; 8]>() / size_of::<i32>()) as i32)) {
             pop_command(
                 m,
-                *(&raw mut cmds as *mut i32).offset(i as isize),
+                cmds[i as usize],
                 null_mut::<u16>(),
-                page_available(
-                    *(&raw mut cmds as *mut i32).offset(i as isize),
-                    (*e).page,
-                    n,
-                ),
+                page_available(cmds[i as usize], (*e).page, n),
             );
             i += 1;
         }
@@ -4742,12 +4644,7 @@ unsafe fn popup(e: *mut SheetEditor, button: i32, mut point0: tagPOINT) {
                 {
                     let mut k: i32 = 0;
                     while (k < ((size_of::<[*mut u16; 8]>() / size_of::<*mut u16>()) as i32)) {
-                        pop_command(
-                            align,
-                            LY_LEFT_ALIGN + k,
-                            *(&raw mut names as *mut *mut u16).offset(k as isize),
-                            k < 6 || n > 2,
-                        );
+                        pop_command(align, LY_LEFT_ALIGN + k, names[k as usize], k < 6 || n > 2);
                         k += 1;
                     }
                 }
@@ -4774,7 +4671,7 @@ unsafe fn popup(e: *mut SheetEditor, button: i32, mut point0: tagPOINT) {
         pop_command(menu, LY_IMAGE, null_mut::<u16>(), true);
     }
     if button != 0 {
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         GetWindowRect(GetDlgItem((*e).owner, button), &raw mut r);
         point0 = tagPOINT {
             x: r.left,
@@ -4826,7 +4723,7 @@ unsafe fn sheet_px(e: *mut SheetEditor, p: V) -> tagPOINT {
 }
 
 unsafe fn grip_at(e: *mut SheetEditor, p: V) -> i32 {
-    let mut grips: [V; 8] = [zeroed::<V>(); 8];
+    let mut grips: [V; 8] = [V::default(); 8];
     let n: i32 = sheet_grips(
         (*e).layout,
         page_of(e),
@@ -4836,9 +4733,7 @@ unsafe fn grip_at(e: *mut SheetEditor, p: V) -> i32 {
     {
         let mut i: i32 = 0;
         while i < n {
-            if (dist(p, *(&raw mut grips as *mut V).offset(i as isize)) * paper_zoom(e)
-                <= (ui_px(6) as f64))
-            {
+            if (dist(p, grips[i as usize]) * paper_zoom(e) <= (ui_px(6) as f64)) {
                 return i;
             }
             i += 1;
@@ -4863,7 +4758,7 @@ unsafe fn overlay(e: *mut SheetEditor, dc: *mut c_void) {
         let mut i: i32 = 0;
         while i < count(items) {
             if (i < 2048
-                && (*(&raw mut (*e).selected as *mut bool).offset(i as isize) as i32) != 0
+                && ((*e).selected[i as usize] as i32) != 0
                 && !sheet_hidden((*e).layout, at(items, i)))
             {
                 let b: Bounds = sheet_bounds((*e).layout, s, at(items, i));
@@ -4919,7 +4814,7 @@ unsafe fn overlay(e: *mut SheetEditor, dc: *mut c_void) {
         MoveToEx(dc, (*e).sheet.left, guide.y, null_mut::<tagPOINT>());
         LineTo(dc, (*e).sheet.right, guide.y);
     }
-    let mut grips: [V; 8] = [zeroed::<V>(); 8];
+    let mut grips: [V; 8] = [V::default(); 8];
     let n: i32 = sheet_grips((*e).layout, s, primary(e), &raw mut grips as *mut V);
     SelectObject(dc, GetStockObject(6));
     SelectObject(dc, GetSysColorBrush(13));
@@ -4927,7 +4822,7 @@ unsafe fn overlay(e: *mut SheetEditor, dc: *mut c_void) {
         let mut i: i32 = 0;
         while i < n {
             {
-                let p: tagPOINT = sheet_px(e, *(&raw mut grips as *mut V).offset(i as isize));
+                let p: tagPOINT = sheet_px(e, grips[i as usize]);
                 if i == 6
                     && (is(
                         primary(e),
@@ -5007,7 +4902,7 @@ unsafe fn held(key: i32) -> bool {
     return ((GetKeyState(key) as i32) & 32768) != 0;
 }
 
-unsafe fn constrain(a: V, b: V, square: bool) -> V {
+fn constrain(a: V, b: V, square: bool) -> V {
     let d: V = sub(b, a);
     if square {
         let s: f64 = fmax(fabs(d.x), fabs(d.y));
@@ -5030,14 +4925,14 @@ unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
         (ui_px(5) as f64) / paper_zoom(e),
     );
     let mut from: [V; 3] = {
-        let mut values = [zeroed::<V>(); 3];
+        let mut values = [V::default(); 3];
         values[0] = p;
         values
     };
     if !move_.is_null() {
-        (*(&raw mut from as *mut V).offset(0isize)) = (*move_).lo;
-        (*(&raw mut from as *mut V).offset(1isize)) = mul(add((*move_).lo, (*move_).hi), 0.5f64);
-        (*(&raw mut from as *mut V).offset(2isize)) = (*move_).hi;
+        from[0] = (*move_).lo;
+        from[1] = mul(add((*move_).lo, (*move_).hi), 0.5f64);
+        from[2] = (*move_).hi;
     }
     let s: *mut Json = page_of(e);
     let items: *mut Json = items_of(e);
@@ -5046,7 +4941,7 @@ unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
         let mut i: i32 = -1i32;
         'cycle1: while i < count(items) {
             {
-                let mut bounds0: Bounds = zeroed::<Bounds>();
+                let mut bounds0: Bounds = Bounds::default();
                 if i < 0 {
                     bounds0 = Bounds {
                         lo: v(b.m + b.pad, b.m + b.pad),
@@ -5055,7 +4950,7 @@ unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
                     };
                 } else {
                     if i >= 2048
-                        || (*(&raw mut (*e).selected as *mut bool).offset(i as isize) as i32) != 0
+                        || ((*e).selected[i as usize] as i32) != 0
                         || (sheet_hidden((*e).layout, at(items, i)) as i32) != 0
                     {
                         {
@@ -5077,22 +4972,17 @@ unsafe fn guide_point(e: *mut SheetEditor, p: V, move_: *mut Bounds) -> V {
                             let mut j: i32 = 0;
                             while j < 3 {
                                 {
-                                    let d: V = sub(
-                                        *(&raw mut to as *mut V).offset(j as isize),
-                                        *(&raw mut from as *mut V).offset(k as isize),
-                                    );
+                                    let d: V = sub(to[j as usize], from[k as usize]);
                                     if fabs(d.x) < near0.x {
                                         near0.x = fabs(d.x);
                                         out.x = p.x + d.x;
-                                        (*e).guide.x =
-                                            (*(&raw mut to as *mut V).offset(j as isize)).x;
+                                        (*e).guide.x = to[j as usize].x;
                                         (*e).guide_x = true;
                                     }
                                     if fabs(d.y) < near0.y {
                                         near0.y = fabs(d.y);
                                         out.y = p.y + d.y;
-                                        (*e).guide.y =
-                                            (*(&raw mut to as *mut V).offset(j as isize)).y;
+                                        (*e).guide.y = to[j as usize].y;
                                         (*e).guide_y = true;
                                     }
                                 }
@@ -5114,8 +5004,7 @@ unsafe fn move_items(e: *mut SheetEditor, orig: *mut Json, delta: V) {
     {
         let mut i: i32 = 0;
         while i < count(items) {
-            if (i < 2048 && (*(&raw mut (*e).selected as *mut bool).offset(i as isize) as i32) != 0)
-            {
+            if (i < 2048 && ((*e).selected[i as usize] as i32) != 0) {
                 setxy(at(items, i), add(xy(at(orig, i)), delta));
             }
             i += 1;
@@ -5153,11 +5042,7 @@ unsafe fn drag_update(e: *mut SheetEditor, px: V) {
         }
         let mut d: V = sub(p, (*e).start);
         if (*e).gesture == PAN_VIEWPORT {
-            d = mul(
-                d,
-                (*(&raw mut scales as *mut DrawingScale).offset(scale_index(orig) as isize))
-                    .divisor,
-            );
+            d = mul(d, scales[scale_index(orig) as usize].divisor);
             setnum(
                 o,
                 c"cx".as_ptr().cast_mut(),
@@ -5325,16 +5210,15 @@ unsafe fn drag_start(e: *mut SheetEditor, px: V, middle: bool) {
             (*e).gesture = RESIZE_ITEM;
         } else if hit >= 0 {
             if held(17) {
-                (*(&raw mut (*e).selected as *mut bool).offset(hit as isize)) =
-                    !(*(&raw mut (*e).selected as *mut bool).offset(hit as isize));
-                if *(&raw mut (*e).selected as *mut bool).offset(hit as isize) {
+                (*e).selected[hit as usize] = !(*e).selected[hit as usize];
+                if (*e).selected[hit as usize] {
                     (*e).item = hit;
                 }
                 refresh_primary(e);
                 reload_sheet(e);
                 return;
             }
-            if !(*(&raw mut (*e).selected as *mut bool).offset(hit as isize)) {
+            if !(*e).selected[hit as usize] {
                 choose_one(e, hit);
             }
             (*e).item = hit;
@@ -5409,7 +5293,7 @@ unsafe fn finish_drag(e: *mut SheetEditor, px: V) {
         }
         (*e).tool = LY_SELECT;
     } else if gesture == SELECT_WINDOW && dist(px, (*e).drag_start) > (ui_px(2) as f64) {
-        let mut window: Bounds = zeroed::<Bounds>();
+        let mut window: Bounds = Bounds::default();
         include(&raw mut window, (*e).start);
         include(&raw mut window, (*e).end);
         {
@@ -5437,7 +5321,7 @@ unsafe fn finish_drag(e: *mut SheetEditor, px: V) {
                             && b.hi.y <= window.hi.y) as i32)
                     }) != 0)
                     {
-                        (*(&raw mut (*e).selected as *mut bool).offset(i as isize)) = true;
+                        (*e).selected[i as usize] = true;
                     }
                 }
                 i += 1;
@@ -5549,7 +5433,7 @@ unsafe extern "C" fn canvas_proc(
         ((((((lp as u64) >> 16) & 65535u64) as u16) as i16) as i32) as f64,
     );
     if (msg >= 512u32 && msg <= 526u32) || msg == 123u32 || msg == 32u32 {
-        let mut r: tagRECT = zeroed::<tagRECT>();
+        let mut r: tagRECT = tagRECT::default();
         GetClientRect(h, &raw mut r);
         (*e).sheet = fit_rect(
             r,
@@ -5657,10 +5541,7 @@ unsafe extern "C" fn canvas_proc(
                         to_paper(e, v(local.x as f64, local.y as f64)),
                         (ui_px(5) as f64) / paper_zoom(e),
                     );
-                    if (hit < 0
-                        || hit >= 2048
-                        || !(*(&raw mut (*e).selected as *mut bool).offset(hit as isize)))
-                    {
+                    if (hit < 0 || hit >= 2048 || !(*e).selected[hit as usize]) {
                         choose_one(e, hit);
                     } else {
                         (*e).item = hit;
@@ -5674,7 +5555,7 @@ unsafe extern "C" fn canvas_proc(
             32 => {
                 if ((((lp as u64) & 65535u64) as u16) as i32) == 1 {
                     let mut shape: *mut u16 = (32512u16 as u64) as *mut u16;
-                    let mut pt: tagPOINT = zeroed::<tagPOINT>();
+                    let mut pt: tagPOINT = tagPOINT::default();
                     GetCursorPos(&raw mut pt);
                     ScreenToClient(h, &raw mut pt);
                     let pos: V = to_paper(e, v(pt.x as f64, pt.y as f64));
@@ -5688,22 +5569,20 @@ unsafe extern "C" fn canvas_proc(
                     } else {
                         let handle: i32 = grip_at(e, pos);
                         if handle >= 0 {
-                            static mut grips: [*mut u16; 8] = unsafe {
-                                [
-                                    (32642u16 as u64) as *mut u16,
-                                    (32643u16 as u64) as *mut u16,
-                                    (32642u16 as u64) as *mut u16,
-                                    (32643u16 as u64) as *mut u16,
-                                    (32645u16 as u64) as *mut u16,
-                                    (32644u16 as u64) as *mut u16,
-                                    (32645u16 as u64) as *mut u16,
-                                    (32644u16 as u64) as *mut u16,
-                                ]
-                            };
+                            const GRIPS: [*mut u16; 8] = [
+                                (32642u16 as u64) as *mut u16,
+                                (32643u16 as u64) as *mut u16,
+                                (32642u16 as u64) as *mut u16,
+                                (32643u16 as u64) as *mut u16,
+                                (32645u16 as u64) as *mut u16,
+                                (32644u16 as u64) as *mut u16,
+                                (32645u16 as u64) as *mut u16,
+                                (32644u16 as u64) as *mut u16,
+                            ];
                             shape = if (two_point_item(primary(e)) as i32) != 0 {
                                 ((32515u16 as u64) as *mut u16)
                             } else {
-                                (*(&raw mut grips as *mut *mut u16).offset(handle as isize))
+                                GRIPS[handle as usize]
                             };
                         } else if sheet_hit(
                             (*e).layout,
@@ -5730,46 +5609,44 @@ unsafe extern "C" fn canvas_proc(
 }
 
 unsafe fn measure_controls(e: *mut SheetEditor) {
-    static mut anchors: [DialogAnchor; 9] = unsafe {
-        [
-            DialogAnchor {
-                id: 25,
-                flags: GROW_X | GROW_Y,
-            },
-            DialogAnchor {
-                id: 26,
-                flags: GROW_X | MOVE_Y,
-            },
-            DialogAnchor {
-                id: 39,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 40,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 41,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 42,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 43,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 44,
-                flags: MOVE_Y,
-            },
-            DialogAnchor {
-                id: 1,
-                flags: MOVE_X | MOVE_Y,
-            },
-        ]
-    };
+    static mut anchors: [DialogAnchor; 9] = [
+        DialogAnchor {
+            id: 25,
+            flags: GROW_X | GROW_Y,
+        },
+        DialogAnchor {
+            id: 26,
+            flags: GROW_X | MOVE_Y,
+        },
+        DialogAnchor {
+            id: 39,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 40,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 41,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 42,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 43,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 44,
+            flags: MOVE_Y,
+        },
+        DialogAnchor {
+            id: 1,
+            flags: MOVE_X | MOVE_Y,
+        },
+    ];
     init_dialog_layout(
         (*e).owner,
         &raw mut (*e).frame,
@@ -5825,7 +5702,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                         &raw mut label as *mut i8,
                         size_of::<[i8; 128]>(),
                         c"%s%s".as_ptr().cast_mut(),
-                        (*(&raw mut scales as *mut DrawingScale).offset(i as isize)).name,
+                        scales[i as usize].name,
                         if i < 9 {
                             c" in per ft".as_ptr().cast_mut()
                         } else {
@@ -6012,7 +5889,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 let mut i: i32 = 0;
                 while i < count(items_of(e)) {
                     if i < 2048 {
-                        (*(&raw mut (*e).selected as *mut bool).offset(i as isize)) =
+                        (*e).selected[i as usize] =
                             ((SendMessageW(list, 391u32, i as u64, 0i64) as u32) as i32) > 0;
                     }
                     i += 1;
@@ -6041,7 +5918,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             setstr(
                 primary(e),
                 c"scale".as_ptr().cast_mut(),
-                (*(&raw mut scales as *mut DrawingScale).offset(i as isize)).name,
+                scales[i as usize].name,
             );
             remember_sheet(e);
             reload_sheet(e);
@@ -6062,50 +5939,46 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         return 0i64;
     }
     if control == 12 || control == 32 {
-        popup(e, control, zeroed::<tagPOINT>());
+        popup(e, control, tagPOINT::default());
     } else if control == 38 {
         (*e).snap = IsDlgButtonChecked(h, 38) == 1u32;
     } else {
-        static mut left: [i32; 9] = unsafe {
-            [
-                LY_AFTER,
-                LY_COPY,
-                LY_DELETE,
-                LY_UP,
-                LY_DOWN,
-                LY_SHEET_SETUP,
-                LY_EDIT,
-                LY_REFIT,
-                LY_REMOVE,
-            ]
-        };
-        static mut bottom: [i32; 18] = unsafe {
-            [
-                LY_TITLE,
-                LY_PAGE_SETUP,
-                LY_DISPLAY,
-                LY_REVISIONS_EDIT,
-                LY_DEFAULTS,
-                0,
-                LY_SCHEDULE,
-                LY_IMAGE,
-                0,
-                LY_UNDO,
-                LY_REDO,
-                0,
-                LY_PREVIEW,
-                LY_PRINT,
-                LY_PDF,
-                LY_ZOOM_IN,
-                LY_ZOOM_OUT,
-                LY_FIT,
-            ]
-        };
+        static mut left: [i32; 9] = [
+            LY_AFTER,
+            LY_COPY,
+            LY_DELETE,
+            LY_UP,
+            LY_DOWN,
+            LY_SHEET_SETUP,
+            LY_EDIT,
+            LY_REFIT,
+            LY_REMOVE,
+        ];
+        static mut bottom: [i32; 18] = [
+            LY_TITLE,
+            LY_PAGE_SETUP,
+            LY_DISPLAY,
+            LY_REVISIONS_EDIT,
+            LY_DEFAULTS,
+            0,
+            LY_SCHEDULE,
+            LY_IMAGE,
+            0,
+            LY_UNDO,
+            LY_REDO,
+            0,
+            LY_PREVIEW,
+            LY_PRINT,
+            LY_PDF,
+            LY_ZOOM_IN,
+            LY_ZOOM_OUT,
+            LY_FIT,
+        ];
         if control >= 13 && control <= 21 {
-            cmd = *(&raw mut left as *mut i32).offset((control - 13) as isize);
+            cmd = left[(control - 13) as usize];
         }
         if control >= 27 && control <= 44 {
-            cmd = *(&raw mut bottom as *mut i32).offset((control - 27) as isize);
+            cmd = bottom[(control - 27) as usize];
         }
         if cmd == 0 {
             return 0i64;

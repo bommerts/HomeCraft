@@ -1,588 +1,644 @@
-use crate::*;
-#[repr(C)]
-#[derive(Copy, Clone)]
+//! VP9 video in a WebM file. Windows supplies the encoder and the byte stream.
+//!
+//! `Muxer` builds the container in safe Rust: headers have a fixed size limit,
+//! the file stops at 512 MB and cues are limited by the frame count. The rest of
+//! this file adapts Media Foundation objects, which need unsafe calls.
+
+use crate::{
+    __MIDL___MIDL_itf_mfobjects_0000_0009_0003, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    IID_IMFTransform, IMFActivate, IMFByteStream, IMFCollection, IMFMediaBuffer, IMFMediaType,
+    IMFSample, IMFTransform, IUnknown, MFCreateAlignedMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_VP90, _GUID,
+    _MFT_OUTPUT_DATA_BUFFER, _MFT_OUTPUT_STREAM_INFO, COINIT_MULTITHREADED,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+};
+use std::ffi::c_void;
+use std::mem::transmute;
+use std::ptr::{null_mut, NonNull};
+use std::slice;
+
+const FILE_LIMIT: u32 = 512 * 1024 * 1024;
+const SAMPLE_LIMIT: u32 = 64 * 1024 * 1024;
+const FRAME_LIMIT: u32 = 18000;
+const CLUSTER_MS: u32 = 30000;
+const APP: &[u8] = b"Open Architect";
+/// Numbered features, each with a length: profile 0, 8 bit color, 4:2:0 chroma.
+const VP9_FEATURES: [u8; 9] = [1, 1, 0, 3, 1, 8, 4, 1, 0];
+
+const RPC_E_CHANGED_MODE: i32 = 0x80010106u32 as i32;
+const MF_E_NOTACCEPTING: i32 = 0xC00D36B5u32 as i32;
+const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D6D72u32 as i32;
+const MF_VERSION: u32 = 2 << 16 | 112;
+
+/// Matroska element numbers, including their length marker bits.
+mod id {
+    pub const EBML: u32 = 0x1A45DFA3;
+    pub const EBML_VERSION: u32 = 0x4286;
+    pub const EBML_READ_VERSION: u32 = 0x42F7;
+    pub const EBML_MAX_ID_LENGTH: u32 = 0x42F2;
+    pub const EBML_MAX_SIZE_LENGTH: u32 = 0x42F3;
+    pub const DOC_TYPE: u32 = 0x4282;
+    pub const DOC_TYPE_VERSION: u32 = 0x4287;
+    pub const DOC_TYPE_READ_VERSION: u32 = 0x4285;
+    pub const SEGMENT: u32 = 0x18538067;
+    pub const SEEK_HEAD: u32 = 0x114D9B74;
+    pub const SEEK: u32 = 0x4DBB;
+    pub const SEEK_ID: u32 = 0x53AB;
+    pub const SEEK_POSITION: u32 = 0x53AC;
+    pub const INFO: u32 = 0x1549A966;
+    pub const TIMESTAMP_SCALE: u32 = 0x2AD7B1;
+    pub const MUXING_APP: u32 = 0x4D80;
+    pub const WRITING_APP: u32 = 0x5741;
+    pub const DURATION: u32 = 0x4489;
+    pub const TRACKS: u32 = 0x1654AE6B;
+    pub const TRACK_ENTRY: u32 = 0xAE;
+    pub const TRACK_NUMBER: u32 = 0xD7;
+    pub const TRACK_UID: u32 = 0x73C5;
+    pub const TRACK_TYPE: u32 = 0x83;
+    pub const FLAG_LACING: u32 = 0x9C;
+    pub const DEFAULT_DURATION: u32 = 0x23E383;
+    pub const CODEC_ID: u32 = 0x86;
+    pub const CODEC_PRIVATE: u32 = 0x63A2;
+    pub const VIDEO: u32 = 0xE0;
+    pub const PIXEL_WIDTH: u32 = 0xB0;
+    pub const PIXEL_HEIGHT: u32 = 0xBA;
+    pub const CLUSTER: u32 = 0x1F43B675;
+    pub const TIMESTAMP: u32 = 0xE7;
+    pub const SIMPLE_BLOCK: u32 = 0xA3;
+    pub const CUES: u32 = 0x1C53BB6B;
+    pub const CUE_POINT: u32 = 0xBB;
+    pub const CUE_TIME: u32 = 0xB3;
+    pub const CUE_TRACK_POSITIONS: u32 = 0xB7;
+    pub const CUE_TRACK: u32 = 0xF7;
+    pub const CUE_CLUSTER_POSITION: u32 = 0xF1;
+}
+
+/// Destination of the container. Sizes are filled in by seeking back.
+trait Output {
+    fn write(&mut self, bytes: &[u8]) -> bool;
+    fn seek(&mut self, position: u32) -> bool;
+    fn flush(&mut self) -> bool;
+}
+
+/// Elements that are still being assembled. Failure sticks until `emit`.
+struct Header {
+    bytes: [u8; 1024],
+    n: usize,
+    failed: bool,
+}
+
+impl Header {
+    fn new() -> Self {
+        Header {
+            bytes: [0; 1024],
+            n: 0,
+            failed: false,
+        }
+    }
+
+    fn append(&mut self, src: &[u8]) {
+        if src.len() > self.bytes.len() - self.n {
+            self.failed = true;
+            return;
+        }
+        self.bytes[self.n..self.n + src.len()].copy_from_slice(src);
+        self.n += src.len();
+    }
+
+    /// Append the lowest `n` bytes of `x` in big endian order.
+    fn be(&mut self, x: u64, n: usize) {
+        self.append(&x.to_be_bytes()[8 - n..]);
+    }
+
+    fn tag(&mut self, code: u32, size: u32) {
+        self.be(code.into(), bytes_required(code));
+        let size = u64::from(size);
+        let mut n = 1;
+        while size >= (1 << (7 * n)) - 1 {
+            n += 1;
+        }
+        self.be(size | 1 << (7 * n), n);
+    }
+
+    fn field_bytes(&mut self, code: u32, bytes: &[u8]) {
+        self.tag(code, bytes.len() as u32);
+        self.append(bytes);
+    }
+
+    fn field_uint(&mut self, code: u32, x: u32) {
+        let n = bytes_required(x);
+        self.tag(code, n as u32);
+        self.be(x.into(), n);
+    }
+
+    /// Open an element of unknown size. The result marks where its data starts.
+    fn master(&mut self, code: u32) -> usize {
+        self.be(code.into(), bytes_required(code));
+        self.be(0, 8);
+        self.n
+    }
+
+    fn close_master(&mut self, start: usize) {
+        if self.failed || start < 8 || start > self.n {
+            self.failed = true;
+            return;
+        }
+        let size = wide_size((self.n - start) as u32);
+        self.bytes[start - 8..start].copy_from_slice(&size);
+    }
+
+    /// Reserve a seek entry and return the place of its position.
+    fn seek_entry(&mut self, code: u32) -> usize {
+        let seek = self.master(id::SEEK);
+        self.tag(id::SEEK_ID, 4);
+        self.be(code.into(), 4);
+        self.tag(id::SEEK_POSITION, 4);
+        let position = self.n;
+        self.be(0, 4);
+        self.close_master(seek);
+        position
+    }
+}
+
+fn bytes_required(x: u32) -> usize {
+    (4 - x.leading_zeros() as usize / 8).max(1)
+}
+
+/// An element size that always takes eight bytes, so that it can be patched.
+fn wide_size(size: u32) -> [u8; 8] {
+    (1 << 56 | u64::from(size)).to_be_bytes()
+}
+
 struct Cue {
-    pub time: u32,
-    pub position: u32,
+    time: u32,
+    position: u32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct WebM {
-    pub encoder: *mut IMFTransform,
-    pub file: *mut IMFByteStream,
-    pub info: _MFT_OUTPUT_STREAM_INFO,
-    pub position: u32,
-    pub segment: u32,
-    pub cluster: u32,
-    pub cluster_time: u32,
-    pub duration: u32,
-    pub cues_position: u32,
-    cues: *mut Cue,
-    pub count: i32,
-    pub fps: i32,
-    pub inputs: i32,
-    pub outputs: i32,
+
+/// Positions count from the start of the file. They are zero until known.
+struct Muxer<O> {
+    file: O,
+    position: u32,
+    segment: u32,
+    cluster: u32,
+    cluster_time: u32,
+    duration: u32,
+    cues_position: u32,
+    cues: Vec<Cue>,
+    fps: i32,
+    inputs: u32,
+    outputs: u32,
 }
-unsafe fn vp9_encoder(in_: *mut IMFMediaType, out: *mut IMFMediaType) -> *mut IMFTransform {
-    let mut type_: __MIDL___MIDL_itf_mfobjects_0000_0009_0003 =
-        __MIDL___MIDL_itf_mfobjects_0000_0009_0003 {
-            guidMajorType: MFMediaType_Video,
-            guidSubtype: MFVideoFormat_VP90,
+
+impl<O: Output> Muxer<O> {
+    fn new(file: O, fps: i32) -> Self {
+        Muxer {
+            file,
+            position: 0,
+            segment: 0,
+            cluster: 0,
+            cluster_time: 0,
+            duration: 0,
+            cues_position: 0,
+            cues: Vec::new(),
+            fps,
+            inputs: 0,
+            outputs: 0,
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > (FILE_LIMIT - self.position) as usize || !self.file.write(bytes) {
+            return false;
+        }
+        self.position += bytes.len() as u32;
+        true
+    }
+
+    fn emit(&mut self, h: &Header) -> bool {
+        !h.failed && self.write(&h.bytes[..h.n])
+    }
+
+    fn patch(&mut self, at: u32, bytes: &[u8]) -> bool {
+        u64::from(at) + bytes.len() as u64 <= u64::from(self.position)
+            && self.file.seek(at)
+            && self.file.write(bytes)
+            && self.file.seek(self.position)
+    }
+
+    /// Fill in the size of an open element that ends at the current position.
+    fn patch_size(&mut self, start: u32) -> bool {
+        self.patch(start - 8, &wide_size(self.position - start))
+    }
+
+    fn start(&mut self, w: u32, height: u32) -> bool {
+        let mut h = Header::new();
+        let ebml = h.master(id::EBML);
+        h.field_uint(id::EBML_VERSION, 1);
+        h.field_uint(id::EBML_READ_VERSION, 1);
+        h.field_uint(id::EBML_MAX_ID_LENGTH, 4);
+        h.field_uint(id::EBML_MAX_SIZE_LENGTH, 8);
+        h.field_bytes(id::DOC_TYPE, b"webm");
+        h.field_uint(id::DOC_TYPE_VERSION, 4);
+        h.field_uint(id::DOC_TYPE_READ_VERSION, 2);
+        h.close_master(ebml);
+        let segment = h.master(id::SEGMENT);
+        self.segment = segment as u32;
+        let head = h.master(id::SEEK_HEAD);
+        let info_pos = h.seek_entry(id::INFO);
+        let track_pos = h.seek_entry(id::TRACKS);
+        self.cues_position = h.seek_entry(id::CUES) as u32;
+        h.close_master(head);
+        let info_at = (h.n - segment) as u32;
+        let info = h.master(id::INFO);
+        h.field_uint(id::TIMESTAMP_SCALE, 1000000);
+        h.field_bytes(id::MUXING_APP, APP);
+        h.field_bytes(id::WRITING_APP, APP);
+        h.tag(id::DURATION, 8);
+        self.duration = h.n as u32;
+        h.be(0, 8);
+        h.close_master(info);
+        let track_at = (h.n - segment) as u32;
+        let tracks = h.master(id::TRACKS);
+        let entry = h.master(id::TRACK_ENTRY);
+        h.field_uint(id::TRACK_NUMBER, 1);
+        h.field_uint(id::TRACK_UID, 1);
+        h.field_uint(id::TRACK_TYPE, 1);
+        h.field_uint(id::FLAG_LACING, 0);
+        let frame_ns = (1e9 / f64::from(self.fps)).round() as u32;
+        h.field_uint(id::DEFAULT_DURATION, frame_ns);
+        h.field_bytes(id::CODEC_ID, b"V_VP9");
+        h.field_bytes(id::CODEC_PRIVATE, &VP9_FEATURES);
+        let video = h.master(id::VIDEO);
+        h.field_uint(id::PIXEL_WIDTH, w);
+        h.field_uint(id::PIXEL_HEIGHT, height);
+        h.close_master(video);
+        h.close_master(entry);
+        h.close_master(tracks);
+        self.emit(&h)
+            && self.patch(info_pos as u32, &info_at.to_be_bytes())
+            && self.patch(track_pos as u32, &track_at.to_be_bytes())
+    }
+
+    fn close_cluster(&mut self) -> bool {
+        self.cluster == 0 || self.patch_size(self.cluster)
+    }
+
+    /// Time of the next frame, or the length of the clip after the last one.
+    fn time_ms(&self) -> f64 {
+        1000.0 * f64::from(self.outputs) / f64::from(self.fps)
+    }
+
+    /// Add one encoded VP9 frame. Key frames start clusters and can be sought.
+    fn block(&mut self, data: &[u8]) -> bool {
+        let Some(&first) = data.first() else {
+            return false;
         };
-    let mut list: *mut *mut IMFActivate = null_mut::<*mut IMFActivate>();
-    let mut n: u32 = 0u32;
-    if (MFTEnumEx(
+        if self.outputs >= self.inputs
+            || first & 0xF0 != 0x80
+            || data.len() > FILE_LIMIT as usize - 32
+        {
+            return false;
+        }
+        let key = first & 12 == 0;
+        let ms = self.time_ms().round() as u32;
+        if self.outputs == 0 && !key {
+            return false;
+        }
+        let mut h = Header::new();
+        if key || ms - self.cluster_time >= CLUSTER_MS {
+            if !self.close_cluster() {
+                return false;
+            }
+            if key {
+                self.cues.push(Cue {
+                    time: ms,
+                    position: self.position - self.segment,
+                });
+            }
+            self.cluster = self.position + h.master(id::CLUSTER) as u32;
+            self.cluster_time = ms;
+            h.field_uint(id::TIMESTAMP, ms);
+        }
+        h.tag(id::SIMPLE_BLOCK, data.len() as u32 + 4);
+        // Track 1, then the time within the cluster and the key frame flag.
+        h.be(0x81, 1);
+        h.be((ms - self.cluster_time).into(), 2);
+        h.be(if key { 0x80 } else { 0 }, 1);
+        if !self.emit(&h) || !self.write(data) {
+            return false;
+        }
+        self.outputs += 1;
+        true
+    }
+
+    fn finish(&mut self) -> bool {
+        if self.outputs == 0 || self.outputs != self.inputs || !self.close_cluster() {
+            return false;
+        }
+        let mut h = Header::new();
+        let cues_at = self.position - self.segment;
+        let start = self.position + h.master(id::CUES) as u32;
+        if !self.emit(&h) {
+            return false;
+        }
+        for i in 0..self.cues.len() {
+            let cue = &self.cues[i];
+            h.n = 0;
+            let point = h.master(id::CUE_POINT);
+            h.field_uint(id::CUE_TIME, cue.time);
+            let position = h.master(id::CUE_TRACK_POSITIONS);
+            h.field_uint(id::CUE_TRACK, 1);
+            h.field_uint(id::CUE_CLUSTER_POSITION, cue.position);
+            h.close_master(position);
+            h.close_master(point);
+            if !self.emit(&h) {
+                return false;
+            }
+        }
+        let duration = self.time_ms();
+        self.patch_size(start)
+            && self.patch_size(self.segment)
+            && self.patch(self.duration, &duration.to_be_bytes())
+            && self.patch(self.cues_position, &cues_at.to_be_bytes())
+            && self.file.flush()
+    }
+}
+
+/// Call a COM method. Its slot is untyped, so the signature is given here.
+///
+/// The object must be live and the argument types must match the Windows SDK.
+macro_rules! com {
+    ($p:expr, $method:ident($($arg:expr => $type:ty),*) -> $result:ty) => {{
+        let p = $p;
+        transmute::<*mut c_void, unsafe extern "C" fn(*mut _ $(, $type)*) -> $result>(
+            (*(*p).lpVtbl).$method,
+        )(p $(, $arg)*)
+    }};
+}
+
+/// One counted reference to a COM object, released on drop.
+struct Com<T>(NonNull<T>);
+
+impl<T> Com<T> {
+    /// # Safety
+    /// `p` must be null or a COM interface with a reference to give up.
+    unsafe fn from_raw(p: *mut T) -> Option<Self> {
+        NonNull::new(p).map(Com)
+    }
+
+    fn ptr(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+}
+
+impl<T> Drop for Com<T> {
+    fn drop(&mut self) {
+        // SAFETY: every COM interface starts with the IUnknown methods, and
+        // `from_raw` passed the reference to this object.
+        unsafe {
+            com!(self.ptr().cast::<IUnknown>(), Release() -> u32);
+        }
+    }
+}
+
+/// The stream of the file being saved, borrowed from the movie.
+struct NativeStream(*mut IMFByteStream);
+
+impl Output for NativeStream {
+    fn write(&mut self, bytes: &[u8]) -> bool {
+        let Ok(n) = u32::try_from(bytes.len()) else {
+            return false;
+        };
+        let mut done = 0;
+        // SAFETY: the movie keeps its stream until after `webm_end`. Write only
+        // reads the source, although its C type is not const.
+        unsafe {
+            com!(self.0, Write(
+                bytes.as_ptr().cast_mut() => *mut u8,
+                n => u32,
+                &raw mut done => *mut u32
+            ) -> i32)
+                >= 0
+                && done == n
+        }
+    }
+
+    fn seek(&mut self, position: u32) -> bool {
+        // SAFETY: as for `write`.
+        unsafe { com!(self.0, SetCurrentPosition(position.into() => u64) -> i32) >= 0 }
+    }
+
+    fn flush(&mut self) -> bool {
+        // SAFETY: as for `write`.
+        unsafe { com!(self.0, Flush() -> i32) >= 0 }
+    }
+}
+
+unsafe fn send(tr: &Com<IMFTransform>, message: i32) -> bool {
+    com!(tr.ptr(), ProcessMessage(message => i32, 0 => u64) -> i32) >= 0
+}
+
+/// Find a VP9 encoder. With an input type, it must also accept both types.
+unsafe fn vp9_encoder(in_: *mut IMFMediaType, out: *mut IMFMediaType) -> Option<Com<IMFTransform>> {
+    let mut type_ = __MIDL___MIDL_itf_mfobjects_0000_0009_0003 {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_VP90,
+    };
+    let mut list: *mut *mut IMFActivate = null_mut();
+    let mut n = 0;
+    if MFTEnumEx(
         MFT_CATEGORY_VIDEO_ENCODER,
         (MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER) as u32,
-        null_mut::<__MIDL___MIDL_itf_mfobjects_0000_0009_0003>(),
+        null_mut(),
         &raw mut type_,
         &raw mut list,
         &raw mut n,
-    ) < 0)
+    ) < 0
     {
-        return null_mut::<IMFTransform>();
+        return None;
     }
-    let mut tr: *mut IMFTransform = null_mut::<IMFTransform>();
-    {
-        let mut i: u32 = 0u32;
-        while i < n {
-            {
-                if (tr.is_null()
-                    && transmute::<
-                        *mut c_void,
-                        unsafe extern "C" fn(*mut IMFActivate, *mut _GUID, *mut *mut c_void) -> i32,
-                    >((*(*(*list.offset(i as isize))).lpVtbl).ActivateObject)(
-                        *list.offset(i as isize),
-                        &raw mut IID_IMFTransform,
-                        &raw mut tr as *mut *mut c_void,
-                    ) >= 0)
-                {
-                    if !in_.is_null()
-                        && (transmute::<
-                            *mut c_void,
-                            unsafe extern "C" fn(
-                                *mut IMFTransform,
-                                u32,
-                                *mut IMFMediaType,
-                                u32,
-                            ) -> i32,
-                        >((*(*tr).lpVtbl).SetOutputType)(
-                            tr, 0u32, out, 0u32
-                        ) < 0
-                            || transmute::<
-                                *mut c_void,
-                                unsafe extern "C" fn(
-                                    *mut IMFTransform,
-                                    u32,
-                                    *mut IMFMediaType,
-                                    u32,
-                                ) -> i32,
-                            >((*(*tr).lpVtbl).SetInputType)(
-                                tr, 0u32, in_, 0u32
-                            ) < 0)
-                    {
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform) -> u32>(
-                            (*(*tr).lpVtbl).Release,
-                        )(tr);
-                        tr = null_mut::<IMFTransform>();
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFActivate) -> i32>(
-                            (*(*(*list.offset(i as isize))).lpVtbl).ShutdownObject,
-                        )(*list.offset(i as isize));
-                    } else {
-                        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFActivate) -> i32>(
-                            (*(*(*list.offset(i as isize))).lpVtbl).DetachObject,
-                        )(*list.offset(i as isize));
-                    }
-                }
-                transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFActivate) -> u32>(
-                    (*(*(*list.offset(i as isize))).lpVtbl).Release,
-                )(*list.offset(i as isize));
-            }
-            i += 1;
+    let mut found = None;
+    // Every entry is ours to release, including those after a match.
+    for i in 0..n as usize {
+        let Some(activate) = Com::from_raw(*list.add(i)) else {
+            continue;
+        };
+        if found.is_none() {
+            found = open_encoder(&activate, in_, out);
         }
     }
-    CoTaskMemFree(list as *mut c_void);
-    return tr;
+    CoTaskMemFree(list.cast());
+    found
+}
+
+unsafe fn open_encoder(
+    activate: &Com<IMFActivate>,
+    in_: *mut IMFMediaType,
+    out: *mut IMFMediaType,
+) -> Option<Com<IMFTransform>> {
+    let mut tr: *mut IMFTransform = null_mut();
+    if com!(activate.ptr(), ActivateObject(
+        &raw mut IID_IMFTransform => *mut _GUID,
+        (&raw mut tr).cast() => *mut *mut c_void
+    ) -> i32)
+        < 0
+    {
+        return None;
+    }
+    let tr = Com::from_raw(tr)?;
+    if !in_.is_null()
+        && (com!(tr.ptr(), SetOutputType(0 => u32, out => *mut IMFMediaType, 0 => u32) -> i32) < 0
+            || com!(tr.ptr(), SetInputType(0 => u32, in_ => *mut IMFMediaType, 0 => u32) -> i32)
+                < 0)
+    {
+        std::mem::drop(tr);
+        com!(activate.ptr(), ShutdownObject() -> i32);
+        return None;
+    }
+    com!(activate.ptr(), DetachObject() -> i32);
+    Some(tr)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn webm_available() -> bool {
-    let hr: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_MULTITHREADED as u32);
-    let mut ready: bool = false;
-    if ((hr >= 0 || hr == (2147549446u32 as i32))
-        && MFStartup((((2 << 16) | 112) as u32), 0u32) >= 0)
-    {
-        let tr: *mut IMFTransform =
-            vp9_encoder(null_mut::<IMFMediaType>(), null_mut::<IMFMediaType>());
-        if !tr.is_null() {
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform) -> u32>(
-                (*(*tr).lpVtbl).Release,
-            )(tr);
-            ready = true;
-        }
+    let hr = CoInitializeEx(null_mut(), COINIT_MULTITHREADED as u32);
+    let mut ready = false;
+    if (hr >= 0 || hr == RPC_E_CHANGED_MODE) && MFStartup(MF_VERSION, 0) >= 0 {
+        // The encoder goes away here, before its library shuts down.
+        ready = vp9_encoder(null_mut(), null_mut()).is_some();
         MFShutdown();
     }
     if hr >= 0 {
         CoUninitialize();
     }
-    return ready;
+    ready
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Header {
-    pub bytes: [u8; 1024],
-    pub n: u32,
-    pub failed: bool,
+/// A clip being written. Callers only hold a pointer from `webm_begin`.
+pub struct WebM {
+    encoder: Com<IMFTransform>,
+    info: _MFT_OUTPUT_STREAM_INFO,
+    mux: Muxer<NativeStream>,
 }
-unsafe fn append_data(h: *mut Header, src: *mut c_void, n: u32) {
-    if ((n as usize) > size_of::<[u8; 1024]>() - ((*h).n as usize)) {
-        (*h).failed = true;
-        return;
+
+/// Provide the memory for a frame when the encoder does not bring its own.
+unsafe fn output_sample(info: &_MFT_OUTPUT_STREAM_INFO) -> Option<Com<IMFSample>> {
+    if info.cbSize == 0 || info.cbSize > SAMPLE_LIMIT {
+        return None;
     }
-    memcpy(
-        (&raw mut (*h).bytes as *mut u8).offset((*h).n as isize) as *mut c_void,
-        src,
-        n as usize,
-    );
-    (*h).n += n;
-}
-
-unsafe fn be(h: *mut Header, mut x: u64, n: i32) {
-    let mut raw: [u8; 8] = [0; 8];
-    {
-        let mut i: i32 = n - 1;
-        while i >= 0 {
-            {
-                (*(&raw mut raw as *mut u8).offset(i as isize)) = x as u8;
-                x >>= 8;
-            }
-            i -= 1;
-        }
+    let mut buffer: *mut IMFMediaBuffer = null_mut();
+    if MFCreateAlignedMemoryBuffer(info.cbSize, info.cbAlignment, &raw mut buffer) < 0 {
+        return None;
     }
-    append_data(h, (&raw mut raw as *mut u8) as *mut c_void, n as u32);
-}
-
-unsafe fn bytes_required(mut x: u64) -> i32 {
-    let mut n: i32 = 1;
-    while {
-        let place = &raw mut x;
-        *place = (*place) >> 8;
-        *place
-    } != 0u64
-    {
-        n += 1;
+    let buffer = Com::from_raw(buffer)?;
+    let mut sample: *mut IMFSample = null_mut();
+    if MFCreateSample(&raw mut sample) < 0 {
+        return None;
     }
-    return n;
+    let sample = Com::from_raw(sample)?;
+    (com!(sample.ptr(), AddBuffer(buffer.ptr() => *mut IMFMediaBuffer) -> i32) >= 0)
+        .then_some(sample)
 }
 
-unsafe fn tag(h: *mut Header, code: u32, size0: u32) {
-    be(h, code as u64, bytes_required(code as u64));
-    let mut n: i32 = 1;
-    while ((size0 as u64) >= (1u64 << (7 * n)) - 1u64) {
-        n += 1;
-    }
-    be(h, ((size0 as u64) | (1u64 << (7 * n))), n);
-}
-
-unsafe fn field_bytes(h: *mut Header, code: u32, p: *mut c_void, n: u32) {
-    tag(h, code, n);
-    append_data(h, p, n);
-}
-
-unsafe fn field_uint(h: *mut Header, code: u32, v0: u32) {
-    let n: i32 = bytes_required(v0 as u64);
-    tag(h, code, n as u32);
-    be(h, v0 as u64, n);
-}
-
-unsafe fn master(h: *mut Header, code: u32) -> u32 {
-    be(h, code as u64, bytes_required(code as u64));
-    be(h, 0u64, 8);
-    return (*h).n;
-}
-
-unsafe fn close_master(h: *mut Header, start: u32) {
-    if (((*h).failed as i32) != 0 || start < 8u32 || start > (*h).n) {
-        (*h).failed = true;
-        return;
-    }
-    let end0: u32 = (*h).n;
-    (*h).n = start - 8u32;
-    be(h, ((1u64 << 56) | ((end0 - start) as u64)), 8);
-    (*h).n = end0;
-}
-
-unsafe fn write_bytes(m: *mut WebM, p: *mut c_void, n: u32) -> bool {
-    let mut done: u32 = 0u32;
-    if ((n as u64) > 512u64 * 1024u64 * 1024u64 - ((*m).position as u64)
-        || transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFByteStream, *mut u8, u32, *mut u32) -> i32,
-        >((*(*(*m).file).lpVtbl).Write)((*m).file, p as *mut u8, n, &raw mut done)
-            < 0
-        || done != n)
+unsafe fn write_sample(mux: &mut Muxer<NativeStream>, sample: *mut IMFSample) -> bool {
+    let mut data: *mut IMFMediaBuffer = null_mut();
+    if com!(sample, ConvertToContiguousBuffer(&raw mut data => *mut *mut IMFMediaBuffer) -> i32) < 0
     {
         return false;
     }
-    (*m).position += n;
-    return true;
-}
-
-unsafe fn emit(m: *mut WebM, h: *mut Header) -> bool {
-    return !(*h).failed
-        && (write_bytes(m, (&raw mut (*h).bytes as *mut u8) as *mut c_void, (*h).n) as i32) != 0;
-}
-
-unsafe fn patch_be(m: *mut WebM, at0: u32, v0: u64, n: i32) -> bool {
-    let mut h: Header = zeroed::<Header>();
-    be(&raw mut h, v0, n);
-    let mut done: u32 = 0u32;
-    return ((at0 as u64) + (h.n as u64) <= ((*m).position as u64)
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFByteStream, u64) -> i32>(
-            (*(*(*m).file).lpVtbl).SetCurrentPosition,
-        )((*m).file, at0 as u64)
-            >= 0
-        && transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFByteStream, *mut u8, u32, *mut u32) -> i32,
-        >((*(*(*m).file).lpVtbl).Write)(
-            (*m).file,
-            &raw mut h.bytes as *mut u8,
-            h.n,
-            &raw mut done,
-        ) >= 0
-        && done == h.n
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFByteStream, u64) -> i32>(
-            (*(*(*m).file).lpVtbl).SetCurrentPosition,
-        )((*m).file, (*m).position as u64)
-            >= 0);
-}
-
-unsafe fn seek_entry(h: *mut Header, code: u32) -> u32 {
-    let seek: u32 = master(h, 19899u32);
-    tag(h, 21419u32, 4u32);
-    be(h, code as u64, 4);
-    tag(h, 21420u32, 4u32);
-    let pos: u32 = (*h).n;
-    be(h, 0u64, 4);
-    close_master(h, seek);
-    return pos;
-}
-
-unsafe fn start_file(m: *mut WebM, w: i32, height: i32) -> bool {
-    let mut h: Header = zeroed::<Header>();
-    let ebml: u32 = master(&raw mut h, 440786851u32);
-    field_uint(&raw mut h, 17030u32, 1u32);
-    field_uint(&raw mut h, 17143u32, 1u32);
-    field_uint(&raw mut h, 17138u32, 4u32);
-    field_uint(&raw mut h, 17139u32, 8u32);
-    field_bytes(
-        &raw mut h,
-        17026u32,
-        c"webm".as_ptr().cast_mut() as *mut c_void,
-        4u32,
-    );
-    field_uint(&raw mut h, 17031u32, 4u32);
-    field_uint(&raw mut h, 17029u32, 2u32);
-    close_master(&raw mut h, ebml);
-    (*m).segment = master(&raw mut h, 408125543u32);
-    let head: u32 = master(&raw mut h, 290298740u32);
-    let info_pos: u32 = seek_entry(&raw mut h, 357149030u32);
-    let track_pos: u32 = seek_entry(&raw mut h, 374648427u32);
-    (*m).cues_position = seek_entry(&raw mut h, 475249515u32);
-    close_master(&raw mut h, head);
-    let info_at: u32 = h.n - (*m).segment;
-    let info: u32 = master(&raw mut h, 357149030u32);
-    field_uint(&raw mut h, 2807729u32, 1000000u32);
-    field_bytes(
-        &raw mut h,
-        19840u32,
-        c"Open Architect".as_ptr().cast_mut() as *mut c_void,
-        14u32,
-    );
-    field_bytes(
-        &raw mut h,
-        22337u32,
-        c"Open Architect".as_ptr().cast_mut() as *mut c_void,
-        14u32,
-    );
-    tag(&raw mut h, 17545u32, 8u32);
-    (*m).duration = h.n;
-    be(&raw mut h, 0u64, 8);
-    close_master(&raw mut h, info);
-    let track_at: u32 = h.n - (*m).segment;
-    let tracks: u32 = master(&raw mut h, 374648427u32);
-    let entry: u32 = master(&raw mut h, 174u32);
-    field_uint(&raw mut h, 215u32, 1u32);
-    field_uint(&raw mut h, 29637u32, 1u32);
-    field_uint(&raw mut h, 131u32, 1u32);
-    field_uint(&raw mut h, 156u32, 0u32);
-    field_uint(
-        &raw mut h,
-        2352003u32,
-        round(1000000000.0f64 / ((*m).fps as f64)) as u32,
-    );
-    field_bytes(
-        &raw mut h,
-        134u32,
-        c"V_VP9".as_ptr().cast_mut() as *mut c_void,
-        5u32,
-    );
-    static mut features: [u8; 9] = unsafe { [1u8, 1u8, 0u8, 3u8, 1u8, 8u8, 4u8, 1u8, 0u8] };
-    field_bytes(
-        &raw mut h,
-        25506u32,
-        (&raw mut features as *mut u8) as *mut c_void,
-        (size_of::<[u8; 9]>() as u32),
-    );
-    let video: u32 = master(&raw mut h, 224u32);
-    field_uint(&raw mut h, 176u32, w as u32);
-    field_uint(&raw mut h, 186u32, height as u32);
-    close_master(&raw mut h, video);
-    close_master(&raw mut h, entry);
-    close_master(&raw mut h, tracks);
-    return (emit(m, &raw mut h) as i32) != 0
-        && (patch_be(m, info_pos, info_at as u64, 4) as i32) != 0
-        && (patch_be(m, track_pos, track_at as u64, 4) as i32) != 0;
-}
-
-unsafe fn close_cluster(m: *mut WebM) -> bool {
-    return ((*m).cluster == 0
-        || (patch_be(
-            m,
-            (*m).cluster - 8u32,
-            ((1u64 << 56) | (((*m).position - (*m).cluster) as u64)),
-            8,
-        ) as i32)
-            != 0);
-}
-
-unsafe fn webm_block(m: *mut WebM, data: *mut u8, length0: u32) -> bool {
-    if length0 == 0
-        || (*m).outputs >= (*m).inputs
-        || ((*data.offset(0isize) as i32) & 240) != 128
-        || (length0 as u64) > 512u64 * 1024u64 * 1024u64 - 32u64
+    let Some(data) = Com::from_raw(data) else {
+        return false;
+    };
+    let mut bytes: *mut u8 = null_mut();
+    let mut size = 0;
+    if com!(data.ptr(), Lock(
+        &raw mut bytes => *mut *mut u8,
+        null_mut() => *mut u32,
+        &raw mut size => *mut u32
+    ) -> i32)
+        < 0
     {
         return false;
     }
-    let key: bool = ((*data.offset(0isize) as i32) & 12) == 0;
-    let ms: u32 = round((1000.0f64 * ((*m).outputs as f64)) / ((*m).fps as f64)) as u32;
-    if (*m).outputs == 0 && !key {
-        return false;
-    }
-    let mut h: Header = zeroed::<Header>();
-    if (key as i32) != 0 || ms - (*m).cluster_time >= 30000u32 {
-        if !close_cluster(m) {
-            return false;
-        }
-        if key {
-            if ((*m).count % 64) == 0 {
-                (*m).cues = (resize(
-                    (*m).cues as *mut c_void,
-                    ((((*m).count as usize) + 64usize) * size_of::<Cue>()),
-                ) as *mut Cue);
-            }
-            (*(*m).cues.offset({
-                let place = &raw mut (*m).count;
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = Cue {
-                time: ms,
-                position: (*m).position - (*m).segment,
-            };
-        }
-        (*m).cluster = (*m).position + master(&raw mut h, 524531317u32);
-        (*m).cluster_time = ms;
-        field_uint(&raw mut h, 231u32, ms);
-    }
-    tag(&raw mut h, 163u32, length0 + 4u32);
-    be(&raw mut h, 129u64, 1);
-    be(&raw mut h, (ms - (*m).cluster_time) as u64, 2);
-    be(
-        &raw mut h,
-        (if (key as i32) != 0 { 128 } else { 0 }) as u64,
-        1,
-    );
-    if !emit(m, &raw mut h) || !write_bytes(m, data as *mut c_void, length0) {
-        return false;
-    }
-    (*m).outputs += 1;
-    return true;
+    // The buffer stays locked, and so in place, while its bytes are borrowed.
+    let ok = !bytes.is_null() && mux.block(slice::from_raw_parts(bytes, size as usize));
+    com!(data.ptr(), Unlock() -> i32);
+    ok
 }
 
-unsafe fn finish_file(m: *mut WebM) -> bool {
-    if (*m).outputs == 0 || (*m).outputs != (*m).inputs || !close_cluster(m) {
-        return false;
+impl WebM {
+    unsafe fn input(&mut self, sample: *mut IMFSample) -> i32 {
+        com!(self.encoder.ptr(), ProcessInput(
+            0 => u32,
+            sample => *mut IMFSample,
+            0 => u32
+        ) -> i32)
     }
-    let mut h: Header = zeroed::<Header>();
-    let cues_at: u32 = (*m).position - (*m).segment;
-    let start: u32 = (*m).position + master(&raw mut h, 475249515u32);
-    if !emit(m, &raw mut h) {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*m).count {
-            {
-                h.n = 0u32;
-                let point0: u32 = master(&raw mut h, 187u32);
-                field_uint(&raw mut h, 179u32, (*(*m).cues.offset(i as isize)).time);
-                let pos: u32 = master(&raw mut h, 183u32);
-                field_uint(&raw mut h, 247u32, 1u32);
-                field_uint(&raw mut h, 241u32, (*(*m).cues.offset(i as isize)).position);
-                close_master(&raw mut h, pos);
-                close_master(&raw mut h, point0);
-                if !emit(m, &raw mut h) {
+
+    /// Pull all pending samples before sending another frame. Finishing a clip
+    /// also drains the encoder so that delayed pictures reach the file.
+    unsafe fn pull_frames(&mut self) -> bool {
+        let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)
+            as u32
+            & self.info.dwFlags
+            != 0;
+        loop {
+            let owned = if provides {
+                None
+            } else {
+                let Some(sample) = output_sample(&self.info) else {
                     return false;
-                }
+                };
+                Some(sample)
+            };
+            let given = owned.as_ref().map_or(null_mut(), Com::ptr);
+            let mut out = _MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: given,
+                dwStatus: 0,
+                pEvents: null_mut(),
+            };
+            let mut status = 0;
+            let hr = com!(self.encoder.ptr(), ProcessOutput(
+                0 => u32,
+                1 => u32,
+                &raw mut out => *mut _MFT_OUTPUT_DATA_BUFFER,
+                &raw mut status => *mut u32
+            ) -> i32);
+            std::mem::drop(Com::<IMFCollection>::from_raw(out.pEvents));
+            // A sample that replaced ours, or came with the output, is ours too.
+            let _provided = if out.pSample == given {
+                None
+            } else {
+                Com::from_raw(out.pSample)
+            };
+            let ok = hr >= 0 && !out.pSample.is_null() && write_sample(&mut self.mux, out.pSample);
+            if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                return true;
             }
-            i += 1;
+            if !ok {
+                return false;
+            }
         }
     }
-    let mut duration: f64 = (1000.0f64 * ((*m).outputs as f64)) / ((*m).fps as f64);
-    let mut bits: u64 = 0;
-    memcpy(
-        &raw mut bits as *mut c_void,
-        &raw mut duration as *mut c_void,
-        size_of::<u64>(),
-    );
-    return ((patch_be(
-        m,
-        start - 8u32,
-        ((1u64 << 56) | (((*m).position - start) as u64)),
-        8,
-    ) as i32)
-        != 0
-        && (patch_be(
-            m,
-            (*m).segment - 8u32,
-            ((1u64 << 56) | (((*m).position - (*m).segment) as u64)),
-            8,
-        ) as i32)
-            != 0
-        && (patch_be(m, (*m).duration, bits, 8) as i32) != 0
-        && (patch_be(m, (*m).cues_position, cues_at as u64, 4) as i32) != 0
-        && transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFByteStream) -> i32>(
-            (*(*(*m).file).lpVtbl).Flush,
-        )((*m).file)
-            >= 0);
-}
 
-/* Pull all pending samples before sending another frame. Finishing a clip also
-drains the encoder so that delayed pictures reach the file. */
-
-unsafe fn pull_frames(m: *mut WebM) -> bool {
-    loop {
-        let mut out: _MFT_OUTPUT_DATA_BUFFER = zeroed::<_MFT_OUTPUT_DATA_BUFFER>();
-        let mut status0: u32 = 0u32;
-        let mut owned: *mut IMFSample = null_mut::<IMFSample>();
-        if ((*m).info.dwFlags
-            & ((MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES) as u32))
-            == 0
-        {
-            let mut buffer: *mut IMFMediaBuffer = null_mut::<IMFMediaBuffer>();
-            if ((*m).info.cbSize == 0
-                || (*m).info.cbSize > ((64 * 1024 * 1024) as u32)
-                || MFCreateAlignedMemoryBuffer(
-                    (*m).info.cbSize,
-                    (*m).info.cbAlignment,
-                    &raw mut buffer,
-                ) < 0)
-            {
-                return false;
-            }
-            let ok: bool = MFCreateSample(&raw mut owned) >= 0
-                && transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(*mut IMFSample, *mut IMFMediaBuffer) -> i32,
-                >((*(*owned).lpVtbl).AddBuffer)(owned, buffer)
-                    >= 0;
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaBuffer) -> u32>(
-                (*(*buffer).lpVtbl).Release,
-            )(buffer);
-            if !ok {
-                if !owned.is_null() {
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSample) -> u32>(
-                        (*(*owned).lpVtbl).Release,
-                    )(owned);
-                }
-                return false;
-            }
-            out.pSample = owned;
-        }
-        let hr: i32 = transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(
-                *mut IMFTransform,
-                u32,
-                u32,
-                *mut _MFT_OUTPUT_DATA_BUFFER,
-                *mut u32,
-            ) -> i32,
-        >((*(*(*m).encoder).lpVtbl).ProcessOutput)(
-            (*m).encoder,
-            0u32,
-            1u32,
-            &raw mut out,
-            &raw mut status0,
-        );
-        if !out.pEvents.is_null() {
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFCollection) -> u32>(
-                (*(*out.pEvents).lpVtbl).Release,
-            )(out.pEvents);
-        }
-        let mut ok: bool = false;
-        if hr >= 0 && !out.pSample.is_null() {
-            let mut data: *mut IMFMediaBuffer = null_mut::<IMFMediaBuffer>();
-            if transmute::<
-                *mut c_void,
-                unsafe extern "C" fn(*mut IMFSample, *mut *mut IMFMediaBuffer) -> i32,
-            >((*(*out.pSample).lpVtbl).ConvertToContiguousBuffer)(
-                out.pSample, &raw mut data
-            ) >= 0
-            {
-                let mut bytes: *mut u8 = null_mut::<u8>();
-                let mut size0: u32 = 0u32;
-                if transmute::<
-                    *mut c_void,
-                    unsafe extern "C" fn(
-                        *mut IMFMediaBuffer,
-                        *mut *mut u8,
-                        *mut u32,
-                        *mut u32,
-                    ) -> i32,
-                >((*(*data).lpVtbl).Lock)(
-                    data, &raw mut bytes, null_mut::<u32>(), &raw mut size0
-                ) >= 0
-                {
-                    ok = webm_block(m, bytes, size0);
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaBuffer) -> i32>(
-                        (*(*data).lpVtbl).Unlock,
-                    )(data);
-                }
-                transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFMediaBuffer) -> u32>(
-                    (*(*data).lpVtbl).Release,
-                )(data);
-            }
-        }
-        if !owned.is_null() {
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSample) -> u32>(
-                (*(*owned).lpVtbl).Release,
-            )(owned);
-        }
-        if !out.pSample.is_null() && out.pSample != owned {
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFSample) -> u32>(
-                (*(*out.pSample).lpVtbl).Release,
-            )(out.pSample);
-        }
-        if hr == (3222105458u32 as i32) {
-            return true;
+    unsafe fn end(mut self, save: bool) -> bool {
+        let mut ok = false;
+        if save && self.mux.inputs > 0 {
+            send(&self.encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM);
+            ok = send(&self.encoder, MFT_MESSAGE_COMMAND_DRAIN)
+                && self.pull_frames()
+                && self.mux.finish();
         }
         if !ok {
-            return false;
+            send(&self.encoder, MFT_MESSAGE_COMMAND_FLUSH);
         }
+        send(&self.encoder, MFT_MESSAGE_NOTIFY_END_STREAMING);
+        ok
     }
 }
 
@@ -596,92 +652,248 @@ pub unsafe extern "C" fn webm_begin(
     fps: i32,
 ) -> *mut WebM {
     if file.is_null() || in_.is_null() || out.is_null() || fps <= 0 {
-        return null_mut::<WebM>();
+        return null_mut();
     }
-    let m: *mut WebM = (calloc(1usize, size_of::<WebM>()) as *mut WebM);
-    if m.is_null() {
-        return null_mut::<WebM>();
-    }
-    (*m).file = file;
-    (*m).fps = fps;
-    (*m).encoder = vp9_encoder(in_, out);
-    if (*m).encoder.is_null()
-        || transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFTransform, u32, *mut _MFT_OUTPUT_STREAM_INFO) -> i32,
-        >((*(*(*m).encoder).lpVtbl).GetOutputStreamInfo)(
-            (*m).encoder, 0u32, &raw mut (*m).info
-        ) < 0
-        || transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform, i32, u64) -> i32>(
-            (*(*(*m).encoder).lpVtbl).ProcessMessage,
-        )((*m).encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0u64)
-            < 0
-        || transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform, i32, u64) -> i32>(
-            (*(*(*m).encoder).lpVtbl).ProcessMessage,
-        )((*m).encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0u64)
-            < 0
-        || !start_file(m, w, h)
+    let Some(encoder) = vp9_encoder(in_, out) else {
+        return null_mut();
+    };
+    let mut m = WebM {
+        encoder,
+        info: _MFT_OUTPUT_STREAM_INFO {
+            dwFlags: 0,
+            cbSize: 0,
+            cbAlignment: 0,
+        },
+        mux: Muxer::new(NativeStream(file), fps),
+    };
+    if com!(m.encoder.ptr(), GetOutputStreamInfo(
+        0 => u32,
+        &raw mut m.info => *mut _MFT_OUTPUT_STREAM_INFO
+    ) -> i32)
+        < 0
+        || !send(&m.encoder, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)
+        || !send(&m.encoder, MFT_MESSAGE_NOTIFY_START_OF_STREAM)
+        || !m.mux.start(w as u32, h as u32)
     {
-        webm_end(m, false);
-        return null_mut::<WebM>();
+        m.end(false);
+        return null_mut();
     }
-    return m;
+    Box::into_raw(Box::new(m))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn webm_push(m: *mut WebM, sample: *mut IMFSample) -> bool {
-    if m.is_null() || sample.is_null() || (*m).inputs >= 18000 {
+    let Some(m) = m.as_mut() else {
+        return false;
+    };
+    if sample.is_null() || m.mux.inputs >= FRAME_LIMIT {
         return false;
     }
-    let mut hr: i32 =
-        transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFTransform, u32, *mut IMFSample, u32) -> i32,
-        >((*(*(*m).encoder).lpVtbl).ProcessInput)((*m).encoder, 0u32, sample, 0u32);
-    if hr == (3222091445u32 as i32) && (pull_frames(m) as i32) != 0 {
-        hr = transmute::<
-            *mut c_void,
-            unsafe extern "C" fn(*mut IMFTransform, u32, *mut IMFSample, u32) -> i32,
-        >((*(*(*m).encoder).lpVtbl).ProcessInput)((*m).encoder, 0u32, sample, 0u32);
+    let mut hr = m.input(sample);
+    if hr == MF_E_NOTACCEPTING && m.pull_frames() {
+        hr = m.input(sample);
     }
     if hr < 0 {
         return false;
     }
-    (*m).inputs += 1;
-    return pull_frames(m);
+    m.mux.inputs += 1;
+    m.pull_frames()
 }
 
+/// Finish or abandon a clip, and free it either way.
 #[no_mangle]
 pub unsafe extern "C" fn webm_end(m: *mut WebM, save: bool) -> bool {
-    if m.is_null() {
-        return false;
+    !m.is_null() && Box::from_raw(m).end(save)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file in memory that accepts a limited number of writes.
+    struct Memory {
+        bytes: Vec<u8>,
+        at: usize,
+        writes: usize,
     }
-    let mut ok: bool = false;
-    if !(*m).encoder.is_null() {
-        if (save as i32) != 0 && (*m).inputs > 0 {
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform, i32, u64) -> i32>(
-                (*(*(*m).encoder).lpVtbl).ProcessMessage,
-            )((*m).encoder, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0u64);
-            ok = (transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform, i32, u64) -> i32>(
-                (*(*(*m).encoder).lpVtbl).ProcessMessage,
-            )((*m).encoder, MFT_MESSAGE_COMMAND_DRAIN, 0u64)
-                >= 0
-                && (pull_frames(m) as i32) != 0
-                && (finish_file(m) as i32) != 0);
+
+    impl Output for Memory {
+        fn write(&mut self, bytes: &[u8]) -> bool {
+            if self.writes == 0 {
+                return false;
+            }
+            self.writes -= 1;
+            let end = self.at + bytes.len();
+            self.bytes.resize(self.bytes.len().max(end), 0);
+            self.bytes[self.at..end].copy_from_slice(bytes);
+            self.at = end;
+            true
         }
-        if !ok {
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform, i32, u64) -> i32>(
-                (*(*(*m).encoder).lpVtbl).ProcessMessage,
-            )((*m).encoder, MFT_MESSAGE_COMMAND_FLUSH, 0u64);
+
+        fn seek(&mut self, position: u32) -> bool {
+            self.at = position as usize;
+            true
         }
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform, i32, u64) -> i32>(
-            (*(*(*m).encoder).lpVtbl).ProcessMessage,
-        )((*m).encoder, MFT_MESSAGE_NOTIFY_END_STREAMING, 0u64);
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut IMFTransform) -> u32>(
-            (*(*(*m).encoder).lpVtbl).Release,
-        )((*m).encoder);
+
+        fn flush(&mut self) -> bool {
+            true
+        }
     }
-    free((*m).cues as *mut c_void);
-    free(m as *mut c_void);
-    return ok;
+
+    fn muxer(fps: i32, writes: usize) -> Muxer<Memory> {
+        let file = Memory {
+            bytes: Vec::new(),
+            at: 0,
+            writes,
+        };
+        Muxer::new(file, fps)
+    }
+
+    /// Forty seconds at one frame a second, with key frames at 0 and 35.
+    fn clip(writes: usize) -> Option<Vec<u8>> {
+        let mut m = muxer(1, writes);
+        let mut ok = m.start(640, 360);
+        for i in 0..40u8 {
+            m.inputs += 1;
+            let first = if i == 0 || i == 35 { 0x82 } else { 0x86 };
+            let mut data = vec![i; 100 + usize::from(i) * 10];
+            data[0] = first;
+            ok = ok && m.block(&data);
+        }
+        (ok && m.finish()).then_some(m.file.bytes)
+    }
+
+    /// Split elements into their number, place and data.
+    fn elements(bytes: &[u8]) -> Vec<(u32, usize, &[u8])> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let n = bytes[at].leading_zeros() as usize + 1;
+            let code = bytes[at..at + n]
+                .iter()
+                .fold(0, |x, &b| x << 8 | u32::from(b));
+            let start = at + n;
+            let n = bytes[start].leading_zeros() as usize + 1;
+            let size = number(&bytes[start..start + n]) & ((1 << (7 * n)) - 1);
+            let data = start + n;
+            found.push((code, at, &bytes[data..data + size as usize]));
+            at = data + size as usize;
+        }
+        assert_eq!(at, bytes.len());
+        found
+    }
+
+    fn number(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0, |x, &b| x << 8 | u64::from(b))
+    }
+
+    fn child<'a>(bytes: &'a [u8], code: u32) -> &'a [u8] {
+        elements(bytes).iter().find(|e| e.0 == code).unwrap().2
+    }
+
+    #[test]
+    fn container_sizes_and_seek_positions_are_consistent() {
+        let file = clip(usize::MAX).unwrap();
+        let top = elements(&file);
+        assert_eq!([top[0].0, top[1].0], [id::EBML, id::SEGMENT]);
+        assert_eq!(top.len(), 2);
+        assert_eq!(child(top[0].2, id::DOC_TYPE), b"webm");
+        let segment = elements(top[1].2);
+        let codes: Vec<u32> = segment.iter().map(|e| e.0).collect();
+        let mut expected = vec![id::SEEK_HEAD, id::INFO, id::TRACKS];
+        expected.extend([id::CLUSTER, id::CLUSTER, id::CLUSTER, id::CUES]);
+        assert_eq!(codes, expected);
+        for (_, _, seek) in elements(segment[0].2) {
+            let code = number(child(seek, id::SEEK_ID)) as u32;
+            let at = number(child(seek, id::SEEK_POSITION)) as usize;
+            assert!(segment.iter().any(|e| e.0 == code && e.1 == at));
+        }
+        let duration = number(child(segment[1].2, id::DURATION));
+        assert_eq!(f64::from_bits(duration), 40000.0);
+        let track = child(segment[2].2, id::TRACK_ENTRY);
+        assert_eq!(number(child(track, id::DEFAULT_DURATION)), 1000000000);
+        assert_eq!(child(track, id::CODEC_PRIVATE), VP9_FEATURES);
+        let video = child(track, id::VIDEO);
+        assert_eq!(number(child(video, id::PIXEL_WIDTH)), 640);
+        assert_eq!(number(child(video, id::PIXEL_HEIGHT)), 360);
+        let mut frame = 0;
+        for ((_, _, cluster), start) in segment[3..6].iter().zip([0, 30000, 35000]) {
+            assert_eq!(number(child(cluster, id::TIMESTAMP)), start);
+            for (_, _, block) in elements(cluster).iter().filter(|e| e.0 == id::SIMPLE_BLOCK) {
+                assert_eq!(block.len(), 104 + frame * 10);
+                assert_eq!(start + number(&block[1..3]), frame as u64 * 1000);
+                assert_eq!(block[3] == 0x80, frame == 0 || frame == 35);
+                frame += 1;
+            }
+        }
+        assert_eq!(frame, 40);
+        let cues = elements(segment[6].2);
+        assert_eq!(cues.len(), 2);
+        for ((_, _, cue), (time, cluster)) in cues.iter().zip([(0, 3), (35000, 5)]) {
+            assert_eq!(number(child(cue, id::CUE_TIME)), time);
+            let place = child(cue, id::CUE_TRACK_POSITIONS);
+            let at = number(child(place, id::CUE_CLUSTER_POSITION)) as usize;
+            assert_eq!(at, segment[cluster].1);
+        }
+    }
+
+    #[test]
+    fn every_failed_write_fails_the_clip() {
+        let mut needed = 0;
+        while clip(needed).is_none() {
+            needed += 1;
+        }
+        // The header, its two patches and 40 pairs of writes, then the rest.
+        assert!((83..120).contains(&needed));
+    }
+
+    #[test]
+    fn frames_out_of_order_or_damaged_are_refused() {
+        let mut m = muxer(30, usize::MAX);
+        assert!(m.start(320, 240));
+        assert!(!m.block(&[0x82]));
+        m.inputs = 2;
+        assert!(!m.finish());
+        assert!(!m.block(&[]));
+        assert!(!m.block(&[0x42]));
+        assert!(!m.block(&[0x86]));
+        assert_eq!(m.file.bytes.len(), m.position as usize);
+        assert!(m.block(&[0x82]));
+        assert!(!m.finish());
+        assert!(m.block(&[0x86]));
+        assert!(!m.block(&[0x86]));
+        assert!(m.finish());
+        m.position = FILE_LIMIT;
+        assert!(!m.write(&[0]));
+        assert!(!m.patch(FILE_LIMIT - 1, &[0; 4]));
+    }
+
+    #[test]
+    fn headers_use_short_sizes_and_stay_within_their_buffer() {
+        for (size, expected) in [
+            (0, &[0xA3, 0x80][..]),
+            (126, &[0xA3, 0xFE]),
+            (127, &[0xA3, 0x40, 0x7F]),
+            (16382, &[0xA3, 0x7F, 0xFE]),
+            (16383, &[0xA3, 0x20, 0x3F, 0xFF]),
+            (u32::MAX, &[0xA3, 0x08, 0xFF, 0xFF, 0xFF, 0xFF]),
+        ] {
+            let mut h = Header::new();
+            h.tag(id::SIMPLE_BLOCK, size);
+            assert_eq!(&h.bytes[..h.n], expected);
+        }
+        assert_eq!(
+            [0, 255, 256, 65536, u32::MAX].map(bytes_required),
+            [1, 1, 2, 3, 4]
+        );
+        let mut h = Header::new();
+        h.append(&[0; 1020]);
+        h.be(1, 4);
+        assert!(!h.failed && h.n == 1024);
+        h.be(1, 1);
+        assert!(h.failed && h.n == 1024);
+        h.close_master(8);
+        assert!(h.failed);
+        assert!(!muxer(30, usize::MAX).emit(&h));
+    }
 }

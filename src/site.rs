@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct TerrainCache {
     pub field: *mut TerrainField,
     pub perimeter: *mut Json,
@@ -25,7 +25,7 @@ pub unsafe extern "C" fn terrain_reset(d: *mut Document) {
     terrain_forget(d);
     (*d).terrain_cache =
         (resize(null_mut::<c_void>(), size_of::<TerrainCache>()) as *mut TerrainCache);
-    (*(*d).terrain_cache) = zeroed::<TerrainCache>();
+    (*(*d).terrain_cache) = TerrainCache::default();
     if !option(
         get((*d).plan, c"terrain".as_ptr().cast_mut()),
         c"autoRebuild".as_ptr().cast_mut(),
@@ -59,10 +59,7 @@ unsafe fn surface_stamp(p: *mut Json) -> u64 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 15]>() / size_of::<*mut i8>()) as i32)) {
-            stamp = json_stamp(
-                stamp,
-                get(t, *(&raw mut keys as *mut *mut i8).offset(i as isize)),
-            );
+            stamp = json_stamp(stamp, get(t, keys[i as usize]));
             i += 1;
         }
     }
@@ -78,10 +75,7 @@ unsafe fn surface_stamp(p: *mut Json) -> u64 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            stamp = json_stamp(
-                stamp,
-                get(p, *(&raw mut sets as *mut *mut i8).offset(i as isize)),
-            );
+            stamp = json_stamp(stamp, get(p, sets[i as usize]));
             i += 1;
         }
     }
@@ -180,15 +174,9 @@ pub unsafe extern "C" fn site_perimeter(t: *mut Json) -> *mut Json {
         let mut i: i32 = 0;
         while (i < ((size_of::<[V; 4]>() / size_of::<V>()) as i32)) {
             if i < count((*c).perimeter) {
-                setxy(
-                    at((*c).perimeter, i),
-                    *(&raw mut q as *mut V).offset(i as isize),
-                );
+                setxy(at((*c).perimeter, i), q[i as usize]);
             } else {
-                push(
-                    (*c).perimeter,
-                    point(*(&raw mut q as *mut V).offset(i as isize)),
-                );
+                push((*c).perimeter, point(q[i as usize]));
             }
             i += 1;
         }
@@ -302,11 +290,7 @@ pub unsafe extern "C" fn terrain_edit() -> *mut Json {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            ensure(
-                t,
-                *(&raw mut groups as *mut *mut i8).offset(i as isize),
-                ARRAY,
-            );
+            ensure(t, groups[i as usize], ARRAY);
             i += 1;
         }
     }
@@ -370,9 +354,8 @@ unsafe fn clean_route(a: *mut Json, closed: bool) -> i32 {
                 if (site_coord(q) as i32) != 0 && (n == 0 || dist(xy(q), xy(at(a, n - 1))) > 0.5f64)
                 {
                     (*(*a).child.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = q;
                 } else {
@@ -384,9 +367,8 @@ unsafe fn clean_route(a: *mut Json, closed: bool) -> i32 {
     }
     if ((closed as i32) != 0 && n > 2 && dist(xy(at(a, 0)), xy(at(a, n - 1))) <= 0.5f64) {
         drop(at(a, {
-            let place = &raw mut n;
-            *place -= 1;
-            *place
+            n -= 1;
+            n
         }));
     }
     (*a).n = n;
@@ -794,10 +776,7 @@ pub unsafe extern "C" fn site_normalize(p: *mut Json, loading: bool) {
         'cycle2: while (k < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
             {
                 let parent: *mut Json = if k < 4 { t } else { p };
-                let list: *mut Json = get(
-                    parent,
-                    *(&raw mut groups as *mut *mut i8).offset(k as isize),
-                );
+                let list: *mut Json = get(parent, groups[k as usize]);
                 if list.is_null() {
                     {
                         k += 1;
@@ -805,11 +784,7 @@ pub unsafe extern "C" fn site_normalize(p: *mut Json, loading: bool) {
                     }
                 }
                 if (*list).kind != ARRAY {
-                    put(
-                        parent,
-                        *(&raw mut groups as *mut *mut i8).offset(k as isize),
-                        node(ARRAY),
-                    );
+                    put(parent, groups[k as usize], node(ARRAY));
                     {
                         k += 1;
                         continue 'cycle2;
@@ -821,15 +796,10 @@ pub unsafe extern "C" fn site_normalize(p: *mut Json, loading: bool) {
                     while i < count(list) {
                         {
                             let o: *mut Json = at(list, i);
-                            if clean_site_item(
-                                o,
-                                *(&raw mut groups as *mut *mut i8).offset(k as isize),
-                                loading,
-                            ) {
+                            if clean_site_item(o, groups[k as usize], loading) {
                                 (*(*list).child.offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = n;
+                                    n += 1;
                                     old
                                 }
                                     as isize)) = o;
@@ -935,7 +905,7 @@ pub unsafe extern "C" fn site_polygon(o: *mut Json) -> *mut Json {
     return ring;
 }
 
-unsafe fn curved_shape(cmd: i32) -> bool {
+fn curved_shape(cmd: i32) -> bool {
     return cmd == SITE_ROUND
         || cmd == SITE_KIDNEY
         || cmd == SITE_BED_ROUND
@@ -947,7 +917,7 @@ unsafe fn curved_shape(cmd: i32) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn site_shape_tool(cmd: i32) -> bool {
+pub extern "C" fn site_shape_tool(cmd: i32) -> bool {
     return cmd == SITE_HILL
         || cmd == SITE_VALLEY
         || cmd == SITE_ELEVATION
@@ -959,7 +929,7 @@ pub unsafe extern "C" fn site_shape_tool(cmd: i32) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn site_spline(cmd: i32) -> bool {
+pub extern "C" fn site_spline(cmd: i32) -> bool {
     return (curved_shape(cmd) as i32) != 0
         || cmd == SITE_HILL
         || cmd == SITE_VALLEY
@@ -1084,7 +1054,7 @@ pub unsafe extern "C" fn site_shape(cmd: i32, a: V, b: V) -> *mut Json {
         {
             {
                 let dir: V = if (kidney as i32) != 0 {
-                    (*(&raw mut curve as *mut V).offset(i as isize))
+                    curve[i as usize]
                 } else {
                     rotate(
                         v(1.0f64, 0.0f64),
@@ -1246,7 +1216,7 @@ unsafe fn join_section(p: *mut Json, o: *mut Json) -> *mut Json {
     return o;
 }
 
-unsafe fn paved_kind(cmd: i32) -> *mut i8 {
+fn paved_kind(cmd: i32) -> *mut i8 {
     if cmd == DRIVE || cmd == SITE_DRIVE_CURVE || cmd == SITE_DRIVE_LINE {
         return c"driveway".as_ptr().cast_mut();
     }
@@ -1271,7 +1241,7 @@ unsafe fn paved_kind(cmd: i32) -> *mut i8 {
     return c"patio".as_ptr().cast_mut();
 }
 
-unsafe fn path_tool(cmd: i32) -> bool {
+fn path_tool(cmd: i32) -> bool {
     return cmd == DRIVE
         || cmd == SIDEWALK
         || cmd == SITE_DRIVE_CURVE
@@ -1280,7 +1250,7 @@ unsafe fn path_tool(cmd: i32) -> bool {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn site_placement(cmd: i32) -> bool {
+pub extern "C" fn site_placement(cmd: i32) -> bool {
     return cmd == DRIVE
         || cmd == SIDEWALK
         || cmd == SITE_POLYGON
@@ -1299,7 +1269,7 @@ unsafe fn paving_override(kind: *mut i8) -> *mut i8 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 6]>() / size_of::<*mut i8>()) as i32)) {
-            if strcmp(kind, *(&raw mut names as *mut *mut i8).offset(i as isize)) == 0 {
+            if strcmp(kind, names[i as usize]) == 0 {
                 return (&raw mut app.site_preset.material as *mut [i8; 64]).offset(i as isize)
                     as *mut i8;
             }
@@ -1358,7 +1328,7 @@ unsafe fn new_fence_height(cfg: *mut Json) -> f64 {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct NewFence {
     pub cfg: *mut Json,
     pub height: *mut Setting,
@@ -1403,7 +1373,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
     });
     if reset {
         if fence {
-            (*(&raw mut app.site_preset.style as *mut i8).offset(0isize)) = 0 as i8;
+            app.site_preset.style[0] = 0 as i8;
             app.site_preset.height = 0.0f64;
         } else if !custom.is_null() {
             (*custom) = 0 as i8;
@@ -1430,16 +1400,15 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
     } else {
         c"sidewalkMaterial".as_ptr().cast_mut()
     };
-    let mut f: [Setting; 4] = [zeroed::<Setting>(); 4];
+    let mut f: [Setting; 4] = [Setting::default(); 4];
     let mut n: i32 = 0;
     if fence {
         setstr(draft, c"style".as_ptr().cast_mut(), style);
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("New fences"),
             path: c"style".as_ptr().cast_mut(),
             label: wide_ptr!("Style"),
@@ -1448,14 +1417,13 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut fence_styles as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("New fences"),
             path: c"height".as_ptr().cast_mut(),
             label: wide_ptr!("Height"),
@@ -1463,14 +1431,13 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
             initial: height,
             min: 12.0f64,
             max: 144.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("New fences"),
             path: c"_scope".as_ptr().cast_mut(),
             label: wide_ptr!("Applies to"),
@@ -1479,16 +1446,15 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"New fences this session".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     } else {
         if path_tool(cmd) {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("New paving"),
                 path: c"width".as_ptr().cast_mut(),
                 label: wide_ptr!("Width"),
@@ -1496,7 +1462,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
                 initial: num(cfg, width_key),
                 min: (if (drive as i32) != 0 { 24 } else { 12 }) as f64,
                 max: (if (drive as i32) != 0 { 600 } else { 240 }) as f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
         setstr(
@@ -1504,12 +1470,11 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
             c"material".as_ptr().cast_mut(),
             new_paving_material(cfg, kind),
         );
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("New paving"),
             path: c"material".as_ptr().cast_mut(),
             label: wide_ptr!("Material"),
@@ -1520,12 +1485,11 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
             options: null_mut::<i8>(),
             items: property(app.lib.data, c"site.materials".as_ptr().cast_mut()),
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("New paving"),
             path: c"_scope".as_ptr().cast_mut(),
             label: wide_ptr!("Applies to"),
@@ -1542,7 +1506,7 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
                     c"New objects this session".as_ptr().cast_mut()
                 })
             },
-            ..zeroed()
+            ..Default::default()
         };
     }
     let mut ui: Inspector = Inspector {
@@ -1554,13 +1518,13 @@ unsafe fn new_site_options(cmd: i32, reset: bool) {
         target: draft,
         fields: &raw mut f as *mut Setting,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
     let mut d: NewFence = NewFence {
         cfg: cfg,
         height: (&raw mut f as *mut Setting).offset(1isize),
         previous: height,
-        ..zeroed()
+        ..Default::default()
     };
     if fence {
         snprintf(
@@ -1868,7 +1832,7 @@ unsafe extern "C" fn finish_site(pts: *mut Json) {
         setnum(edit, c"z".as_ptr().cast_mut(), site_default_elevation(q));
         let mut form: Form = Form {
             title: wide_ptr!("Elevation"),
-            ..zeroed()
+            ..Default::default()
         };
         field(
             &raw mut form,
@@ -1966,7 +1930,7 @@ pub unsafe extern "C" fn site_vertex(raw: V, keys: u64) {
     if n == 0 {
         select_one(null_mut::<Json>());
     }
-    (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+    app.typed[0] = 0 as i8;
     sketch_point(v(
         round(pos.x * 1000.0f64) / 1000.0f64,
         round(pos.y * 1000.0f64) / 1000.0f64,
@@ -1981,8 +1945,7 @@ pub unsafe extern "C" fn site_key(key: i32) -> bool {
     let n: i32 = count(app.sketch);
     if key == 8 || key == 46 {
         if (*(&raw mut app.typed as *mut i8)) != 0 {
-            (*(&raw mut app.typed as *mut i8)
-                .offset((strlen(&raw mut app.typed as *mut i8) - 1usize) as isize)) = 0 as i8;
+            app.typed[(strlen(&raw mut app.typed as *mut i8) - 1usize) as usize] = 0 as i8;
         } else if n > 1 {
             remove_at(app.sketch, n - 1);
             app.start = xy(at(app.sketch, n - 2));
@@ -1992,7 +1955,7 @@ pub unsafe extern "C" fn site_key(key: i32) -> bool {
         }
     } else if key == 27 {
         if (*(&raw mut app.typed as *mut i8)) != 0 {
-            (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+            app.typed[0] = 0 as i8;
         } else if n
             >= (if (app.sketch_closed as i32) != 0 {
                 3
@@ -2012,7 +1975,7 @@ pub unsafe extern "C" fn site_key(key: i32) -> bool {
             units(plan()),
             &raw mut len,
         );
-        (*(&raw mut app.typed as *mut i8).offset(0isize)) = 0 as i8;
+        app.typed[0] = 0 as i8;
         if ((ok as i32) != 0 && len >= 0.5f64 && len < 100000000.0f64) {
             let u: V = if dist(app.end, app.start) > 0.001f64 {
                 unit(sub(app.end, app.start))
@@ -2294,19 +2257,17 @@ pub unsafe extern "C" fn site_command(cmd: i32) -> bool {
 }
 
 #[no_mangle]
-pub static mut fence_styles: [i8; 133] = unsafe {
-    [
-        112i8, 105, 99, 107, 101, 116, 61, 80, 105, 99, 107, 101, 116, 124, 112, 114, 105, 118, 97,
-        99, 121, 61, 80, 114, 105, 118, 97, 99, 121, 32, 98, 111, 97, 114, 100, 124, 115, 112, 108,
-        105, 116, 45, 114, 97, 105, 108, 61, 83, 112, 108, 105, 116, 32, 114, 97, 105, 108, 124,
-        99, 104, 97, 105, 110, 45, 108, 105, 110, 107, 61, 67, 104, 97, 105, 110, 32, 108, 105,
-        110, 107, 124, 119, 114, 111, 117, 103, 104, 116, 45, 105, 114, 111, 110, 61, 87, 114, 111,
-        117, 103, 104, 116, 32, 105, 114, 111, 110, 124, 104, 111, 114, 105, 122, 111, 110, 116,
-        97, 108, 61, 72, 111, 114, 105, 122, 111, 110, 116, 97, 108, 32, 115, 108, 97, 116, 0,
-    ]
-};
+pub static mut fence_styles: [i8; 133] = [
+    112i8, 105, 99, 107, 101, 116, 61, 80, 105, 99, 107, 101, 116, 124, 112, 114, 105, 118, 97, 99,
+    121, 61, 80, 114, 105, 118, 97, 99, 121, 32, 98, 111, 97, 114, 100, 124, 115, 112, 108, 105,
+    116, 45, 114, 97, 105, 108, 61, 83, 112, 108, 105, 116, 32, 114, 97, 105, 108, 124, 99, 104,
+    97, 105, 110, 45, 108, 105, 110, 107, 61, 67, 104, 97, 105, 110, 32, 108, 105, 110, 107, 124,
+    119, 114, 111, 117, 103, 104, 116, 45, 105, 114, 111, 110, 61, 87, 114, 111, 117, 103, 104,
+    116, 32, 105, 114, 111, 110, 124, 104, 111, 114, 105, 122, 111, 110, 116, 97, 108, 61, 72, 111,
+    114, 105, 122, 111, 110, 116, 97, 108, 32, 115, 108, 97, 116, 0,
+];
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct GroundMeasure {
     pub f: *mut TerrainField,
     pub depth: f64,
@@ -2375,7 +2336,7 @@ unsafe fn describe_terrain(draft: *mut Json, t: *mut Json, f: *mut TerrainField)
                 c"skirtMode".as_ptr().cast_mut(),
                 c"follow".as_ptr().cast_mut(),
             ),
-            ..zeroed()
+            ..Default::default()
         };
         terrain_triangles(
             f,
@@ -2444,10 +2405,7 @@ unsafe fn describe_terrain(draft: *mut Json, t: *mut Json, f: *mut TerrainField)
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let list: *mut Json = get(
-                        plan(),
-                        *(&raw mut groups as *mut *mut i8).offset(k as isize),
-                    );
+                    let list: *mut Json = get(plan(), groups[k as usize]);
                     {
                         let mut i: i32 = 0;
                         while i < count(list) {
@@ -2553,13 +2511,13 @@ pub unsafe extern "C" fn terrain_settings() -> bool {
     let here: f64 = site_height(field, ref_, num(draft, c"grade".as_ptr().cast_mut()));
     terrain_free(field);
     let mats: *mut Json = property(app.lib.data, c"site.materials".as_ptr().cast_mut());
-    let mut fields: [Setting; 54] = [Setting { page: wide_ptr!("Terrain"), path: c"grade".as_ptr().cast_mut(), label: wide_ptr!("Finished grade"), type_: DISTANCE, initial:   -12i32  as f64 , min:   -120000i32  as f64 , max: 120000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"elevationMode".as_ptr().cast_mut(), label: wide_ptr!("Elevation reference"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|reference=Reference point|contour0=Zero contour|pad=Building pad elevation".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"datum".as_ptr().cast_mut(), label: wide_ptr!("Building pad elevation"), type_: DISTANCE, initial: z, min:  -10000000.0f64 , max: 10000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"surfaceAt".as_ptr().cast_mut(), label: wide_ptr!("Reference height"), type_: DISTANCE, initial: num(draft, c"grade".as_ptr().cast_mut()), min:  -10000000.0f64 , max: 10000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten under building"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 100000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"clipBuilding".as_ptr().cast_mut(), label: wide_ptr!("Cut around buildings"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"automaticBounds".as_ptr().cast_mut(), label: wide_ptr!("Automatic perimeter"), type_: CHECK_BOX, initial: (((count(get(t, c"perimeter".as_ptr().cast_mut())) < 3) as i32) as f64), ..zeroed() }, Setting { page: wide_ptr!("Terrain"), path: c"autoRebuild".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild terrain"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Reference"), path: c"_status".as_ptr().cast_mut(), label: wide_ptr!("Status"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Reference"), path: c"_range".as_ptr().cast_mut(), label: wide_ptr!("Elevation range"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Reference"), path: c"_datum".as_ptr().cast_mut(), label: wide_ptr!("Current pad elevation"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Reference"), path: c"_x".as_ptr().cast_mut(), label: wide_ptr!("Reference X"), type_: DISTANCE, initial:  ref_ .x, min:  -10000000.0f64 , max: 10000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Reference"), path: c"_y".as_ptr().cast_mut(), label: wide_ptr!("Reference Y"), type_: DISTANCE, initial:  ref_ .y, min:  -10000000.0f64 , max: 10000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Reference"), path: c"_outside".as_ptr().cast_mut(), label: wide_ptr!("Items outside perimeter"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Reference"), path: c"_fit".as_ptr().cast_mut(), label: wide_ptr!("Fit perimeter to building"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Reference"), path: c"_rebuild".as_ptr().cast_mut(), label: wide_ptr!("Rebuild on OK"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Surface"), path: c"quality".as_ptr().cast_mut(), label: wide_ptr!("Mesh quality"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"low=Low|medium=Medium|high=High|custom=Custom".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Surface"), path: c"triangles".as_ptr().cast_mut(), label: wide_ptr!("Custom triangle target"), type_: INTEGER, initial: 32000.0f64, min: 200.0f64, max: 124000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Surface"), path: c"smoothing".as_ptr().cast_mut(), label: wide_ptr!("Surface smoothing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"linear=Linear|low=Low|medium=Medium|high=High".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Surface"), path: c"material".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt depth"), type_: DISTANCE, initial: 24.0f64, min: 0.0f64, max: 1000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Surface"), path: c"skirtMode".as_ptr().cast_mut(), label: wide_ptr!("Skirt bottom"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|follow=Follow terrain".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"showContours".as_ptr().cast_mut(), label: wide_ptr!("Show contours"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"contourInterval".as_ptr().cast_mut(), label: wide_ptr!("Contour interval"), type_: POSITIVE, initial:  if  (metric as i32) != 0  { (250.0f64 / 25.4f64) } else { 12.0f64 } , min: 0.1f64, max: 1000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"primaryEvery".as_ptr().cast_mut(), label: wide_ptr!("Primary every"), type_: INTEGER, initial:  (if  (metric as i32) != 0  { 4 } else { 5 }) as f64 , min: 1.0f64, max: 1000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"contourOffset".as_ptr().cast_mut(), label: wide_ptr!("Contour offset"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"labelContours".as_ptr().cast_mut(), label: wide_ptr!("Label contours"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"labelSecondary".as_ptr().cast_mut(), label: wide_ptr!("Label secondary"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"highlightNegative".as_ptr().cast_mut(), label: wide_ptr!("Highlight negative"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"labelUnits".as_ptr().cast_mut(), label: wide_ptr!("Label units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Plan units|ft=Decimal feet|in=Feet and inches|m=Meters|mm=Millimeters".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Contours"), path: c"contourSmoothing".as_ptr().cast_mut(), label: wide_ptr!("Smoothing passes"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 6.0f64, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"lineColor".as_ptr().cast_mut(), label: wide_ptr!("Perimeter color"), type_: HEX_COLOR, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 12.0f64, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"linePattern".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 2.0f64, min: 0.0f64, max: 0.0f64, options: c"solid=Solid|dashed=Dashed|dash-dot=Dash-dot".as_ptr().cast_mut(), ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill terrain"), type_: CHECK_BOX, initial: 1.0f64, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"fillColor".as_ptr().cast_mut(), label: wide_ptr!("Fill color"), type_: HEX_COLOR, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"showLabel".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"labelText".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Plan"), path: c"comments".as_ptr().cast_mut(), label: wide_ptr!("Comments"), type_: LABEL, ..zeroed() }, Setting { page: wide_ptr!("Measurements"), path: c"_length".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Measurements"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Measurements"), path: c"_volume".as_ptr().cast_mut(), label: wide_ptr!("Volume"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Measurements"), path: c"_edges".as_ptr().cast_mut(), label: wide_ptr!("Perimeter edges"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Measurements"), path: c"_triangles".as_ptr().cast_mut(), label: wide_ptr!("Surface triangles"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Measurements"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Triangle size"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Elevation data"), path: c"_points".as_ptr().cast_mut(), label: wide_ptr!("Elevation points"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Elevation data"), path: c"_lines".as_ptr().cast_mut(), label: wide_ptr!("Lines and regions"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Elevation data"), path: c"_breaks".as_ptr().cast_mut(), label: wide_ptr!("Terrain breaks"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Elevation data"), path: c"_mods".as_ptr().cast_mut(), label: wide_ptr!("Modifiers and holes"), type_: READ_FIELD, ..zeroed() }, Setting { page: wide_ptr!("Elevation data"), path: c"_defaultContours".as_ptr().cast_mut(), label: wide_ptr!("Reset contour spacing"), type_: CHECK_BOX, ..zeroed() }, Setting { page: wide_ptr!("Elevation data"), path: c"_remove".as_ptr().cast_mut(), label: wide_ptr!("Remove elevation data"), type_: CHECK_BOX, ..zeroed() }];
+    let mut fields: [Setting; 54] = [Setting { page: wide_ptr!("Terrain"), path: c"grade".as_ptr().cast_mut(), label: wide_ptr!("Finished grade"), type_: DISTANCE, initial:   -12i32  as f64 , min:   -120000i32  as f64 , max: 120000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"elevationMode".as_ptr().cast_mut(), label: wide_ptr!("Elevation reference"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Automatic|reference=Reference point|contour0=Zero contour|pad=Building pad elevation".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"datum".as_ptr().cast_mut(), label: wide_ptr!("Building pad elevation"), type_: DISTANCE, initial: z, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"surfaceAt".as_ptr().cast_mut(), label: wide_ptr!("Reference height"), type_: DISTANCE, initial: num(draft, c"grade".as_ptr().cast_mut()), min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"pad".as_ptr().cast_mut(), label: wide_ptr!("Flatten under building"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"padMargin".as_ptr().cast_mut(), label: wide_ptr!("Pad margin"), type_: DISTANCE, initial: 60.0f64, min: 0.0f64, max: 100000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"clipBuilding".as_ptr().cast_mut(), label: wide_ptr!("Cut around buildings"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"automaticBounds".as_ptr().cast_mut(), label: wide_ptr!("Automatic perimeter"), type_: CHECK_BOX, initial: (((count(get(t, c"perimeter".as_ptr().cast_mut())) < 3) as i32) as f64), ..Default::default() }, Setting { page: wide_ptr!("Terrain"), path: c"autoRebuild".as_ptr().cast_mut(), label: wide_ptr!("Auto rebuild terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_status".as_ptr().cast_mut(), label: wide_ptr!("Status"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_range".as_ptr().cast_mut(), label: wide_ptr!("Elevation range"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_datum".as_ptr().cast_mut(), label: wide_ptr!("Current pad elevation"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_x".as_ptr().cast_mut(), label: wide_ptr!("Reference X"), type_: DISTANCE, initial:  ref_ .x, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_y".as_ptr().cast_mut(), label: wide_ptr!("Reference Y"), type_: DISTANCE, initial:  ref_ .y, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_outside".as_ptr().cast_mut(), label: wide_ptr!("Items outside perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_fit".as_ptr().cast_mut(), label: wide_ptr!("Fit perimeter to building"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Reference"), path: c"_rebuild".as_ptr().cast_mut(), label: wide_ptr!("Rebuild on OK"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"quality".as_ptr().cast_mut(), label: wide_ptr!("Mesh quality"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"low=Low|medium=Medium|high=High|custom=Custom".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"triangles".as_ptr().cast_mut(), label: wide_ptr!("Custom triangle target"), type_: INTEGER, initial: 32000.0f64, min: 200.0f64, max: 124000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"smoothing".as_ptr().cast_mut(), label: wide_ptr!("Surface smoothing"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"linear=Linear|low=Low|medium=Medium|high=High".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"material".as_ptr().cast_mut(), label: wide_ptr!("Material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirtMaterial".as_ptr().cast_mut(), label: wide_ptr!("Skirt material"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: null_mut::<i8>(), items: mats }, Setting { page: wide_ptr!("Surface"), path: c"skirt".as_ptr().cast_mut(), label: wide_ptr!("Skirt depth"), type_: DISTANCE, initial: 24.0f64, min: 0.0f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Surface"), path: c"skirtMode".as_ptr().cast_mut(), label: wide_ptr!("Skirt bottom"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"flat=Flat|follow=Follow terrain".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"showContours".as_ptr().cast_mut(), label: wide_ptr!("Show contours"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourInterval".as_ptr().cast_mut(), label: wide_ptr!("Contour interval"), type_: POSITIVE, initial:  if  (metric as i32) != 0  { (250.0f64 / 25.4f64) } else { 12.0f64 } , min: 0.1f64, max: 1000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"primaryEvery".as_ptr().cast_mut(), label: wide_ptr!("Primary every"), type_: INTEGER, initial:  (if  (metric as i32) != 0  { 4 } else { 5 }) as f64 , min: 1.0f64, max: 1000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourOffset".as_ptr().cast_mut(), label: wide_ptr!("Contour offset"), type_: DISTANCE, initial: 0.0f64, min:  -10000000.0f64 , max: 10000000.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelContours".as_ptr().cast_mut(), label: wide_ptr!("Label contours"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelSecondary".as_ptr().cast_mut(), label: wide_ptr!("Label secondary"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"highlightNegative".as_ptr().cast_mut(), label: wide_ptr!("Highlight negative"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"labelUnits".as_ptr().cast_mut(), label: wide_ptr!("Label units"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"auto=Plan units|ft=Decimal feet|in=Feet and inches|m=Meters|mm=Millimeters".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Contours"), path: c"contourSmoothing".as_ptr().cast_mut(), label: wide_ptr!("Smoothing passes"), type_: INTEGER, initial: 1.0f64, min: 0.0f64, max: 6.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"lineColor".as_ptr().cast_mut(), label: wide_ptr!("Perimeter color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"lineWeight".as_ptr().cast_mut(), label: wide_ptr!("Line weight"), type_: INTEGER, initial: 2.0f64, min: 1.0f64, max: 12.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"linePattern".as_ptr().cast_mut(), label: wide_ptr!("Line pattern"), type_: CHOICE, initial: 2.0f64, min: 0.0f64, max: 0.0f64, options: c"solid=Solid|dashed=Dashed|dash-dot=Dash-dot".as_ptr().cast_mut(), ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"fill".as_ptr().cast_mut(), label: wide_ptr!("Fill terrain"), type_: CHECK_BOX, initial: 1.0f64, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"fillColor".as_ptr().cast_mut(), label: wide_ptr!("Fill color"), type_: HEX_COLOR, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"showLabel".as_ptr().cast_mut(), label: wide_ptr!("Show label"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"labelText".as_ptr().cast_mut(), label: wide_ptr!("Label"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"description".as_ptr().cast_mut(), label: wide_ptr!("Description"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Plan"), path: c"comments".as_ptr().cast_mut(), label: wide_ptr!("Comments"), type_: LABEL, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_length".as_ptr().cast_mut(), label: wide_ptr!("Perimeter"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_area".as_ptr().cast_mut(), label: wide_ptr!("Area"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_volume".as_ptr().cast_mut(), label: wide_ptr!("Volume"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_edges".as_ptr().cast_mut(), label: wide_ptr!("Perimeter edges"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_triangles".as_ptr().cast_mut(), label: wide_ptr!("Surface triangles"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Measurements"), path: c"_size".as_ptr().cast_mut(), label: wide_ptr!("Triangle size"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_points".as_ptr().cast_mut(), label: wide_ptr!("Elevation points"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_lines".as_ptr().cast_mut(), label: wide_ptr!("Lines and regions"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_breaks".as_ptr().cast_mut(), label: wide_ptr!("Terrain breaks"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_mods".as_ptr().cast_mut(), label: wide_ptr!("Modifiers and holes"), type_: READ_FIELD, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_defaultContours".as_ptr().cast_mut(), label: wide_ptr!("Reset contour spacing"), type_: CHECK_BOX, ..Default::default() }, Setting { page: wide_ptr!("Elevation data"), path: c"_remove".as_ptr().cast_mut(), label: wide_ptr!("Remove elevation data"), type_: CHECK_BOX, ..Default::default() }];
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Terrain Specification"),
         target: draft,
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 54]>() / size_of::<Setting>()) as i32),
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -2768,7 +2726,7 @@ pub unsafe extern "C" fn drag_gate(fence: *mut Json, start: V, end: V) -> bool {
 
 const FENCE_GATE_LIMIT: i32 = 250;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct GateSpan {
     pub lo: f64,
     pub hi: f64,
@@ -2782,8 +2740,8 @@ unsafe extern "C" fn gate_order(a: *mut c_void, b: *mut c_void) -> i32 {
 // Search the open parts of each straight run. A gate cannot occupy a corner.
 
 unsafe fn free_run(pts: *mut Json, closed: bool, gates: *mut Json) -> GateSpan {
-    let mut used: [GateSpan; 250] = [zeroed::<GateSpan>(); 250];
-    let mut best: GateSpan = zeroed::<GateSpan>();
+    let mut used: [GateSpan; 250] = [GateSpan::default(); 250];
+    let mut best: GateSpan = GateSpan::default();
     if count(gates) >= FENCE_GATE_LIMIT {
         return best;
     }
@@ -2794,7 +2752,7 @@ unsafe fn free_run(pts: *mut Json, closed: bool, gates: *mut Json) -> GateSpan {
                 let g: *mut Json = at(gates, i);
                 let s: f64 = num(g, c"s".as_ptr().cast_mut());
                 let half: f64 = 0.5f64 * num(g, c"width".as_ptr().cast_mut());
-                (*(&raw mut used as *mut GateSpan).offset(i as isize)) = GateSpan {
+                used[i as usize] = GateSpan {
                     lo: s - half,
                     hi: s + half,
                 };
@@ -2816,30 +2774,21 @@ unsafe fn free_run(pts: *mut Json, closed: bool, gates: *mut Json) -> GateSpan {
         while (i < n + (((closed as i32) != 0 && n >= 3) as i32)) {
             {
                 let end: f64 = start + dist(xy(at(pts, i - 1)), xy(at(pts, i % n)));
-                while (k < count(gates)
-                    && (*(&raw mut used as *mut GateSpan).offset(k as isize)).hi <= start)
-                {
+                while (k < count(gates) && used[k as usize].hi <= start) {
                     k += 1;
                 }
                 let mut lo: f64 = start;
                 {
                     let mut j: i32 = k;
-                    while (j < count(gates)
-                        && (*(&raw mut used as *mut GateSpan).offset(j as isize)).lo < end)
-                    {
+                    while (j < count(gates) && used[j as usize].lo < end) {
                         {
-                            if (*(&raw mut used as *mut GateSpan).offset(j as isize)).lo - lo
-                                > best.hi - best.lo
-                            {
+                            if used[j as usize].lo - lo > best.hi - best.lo {
                                 best = GateSpan {
                                     lo: lo,
-                                    hi: (*(&raw mut used as *mut GateSpan).offset(j as isize)).lo,
+                                    hi: used[j as usize].lo,
                                 };
                             }
-                            lo = fmax(
-                                lo,
-                                (*(&raw mut used as *mut GateSpan).offset(j as isize)).hi,
-                            );
+                            lo = fmax(lo, used[j as usize].hi);
                         }
                         j += 1;
                     }
@@ -2930,6 +2879,20 @@ struct FenceEdit {
     pub posts: [i8; 64],
     pub gates: [i8; 64],
 }
+impl Default for FenceEdit {
+    fn default() -> Self {
+        Self {
+            draft: null_mut(),
+            style: null_mut(),
+            names: null_mut(),
+            current: 0,
+            length0: [0; 64],
+            posts: [0; 64],
+            gates: [0; 64],
+        }
+    }
+}
+
 unsafe fn gate_selection(
     e: *mut FenceEdit,
     h: *mut c_void,
@@ -3166,11 +3129,7 @@ unsafe extern "C" fn fence_edited(h: *mut c_void, changes: *mut Json, context: *
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            enable_inspector_field(
-                h,
-                *(&raw mut keys as *mut *mut i8).offset(i as isize),
-                count(gates) > 0,
-            );
+            enable_inspector_field(h, keys[i as usize], count(gates) > 0);
             i += 1;
         }
     }
@@ -3237,7 +3196,7 @@ unsafe fn fence_properties(draft: *mut Json, common: *mut Setting, mut n: i32) -
                                 (((size_of::<[u16; 48]>() / size_of::<u16>()) as i32) as usize),
                                 wide_ptr!("%d. %ls"),
                                 i + 1,
-                                *(&raw mut names as *mut *mut u16).offset(k as isize),
+                                names[k as usize],
                             );
                             if k == 0 {
                                 setbool(
@@ -3262,9 +3221,8 @@ unsafe fn fence_properties(draft: *mut Json, common: *mut Setting, mut n: i32) -
                                 );
                             }
                             (*f.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = Setting {
                                 page: wide_ptr!("Gates"),
@@ -3280,7 +3238,7 @@ unsafe fn fence_properties(draft: *mut Json, common: *mut Setting, mut n: i32) -
                                 initial: 0.0f64,
                                 min: (if k == 2 { 12 } else { 0 }) as f64,
                                 max: if k == 2 { 240.0f64 } else { 10000000.0f64 },
-                                ..zeroed()
+                                ..Default::default()
                             };
                         }
                         k += 1;
@@ -3295,7 +3253,7 @@ unsafe fn fence_properties(draft: *mut Json, common: *mut Setting, mut n: i32) -
         target: draft,
         fields: f,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
     let ok: bool = inspect_settings(&raw mut ui);
     if ok {
@@ -3367,10 +3325,10 @@ unsafe fn edit_fence(o: *mut Json) {
     let mut e: FenceEdit = FenceEdit {
         draft: draft,
         names: node(ARRAY),
-        ..zeroed()
+        ..Default::default()
     };
     let mut f: [Setting; 16] = {
-        let mut values = [zeroed::<Setting>(); 16];
+        let mut values = [Setting::default(); 16];
         values[0] = Setting {
             page: wide_ptr!("Fence"),
             path: c"style".as_ptr().cast_mut(),
@@ -3380,7 +3338,7 @@ unsafe fn edit_fence(o: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut fence_styles as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
         values[1] = Setting {
             page: wide_ptr!("Fence"),
@@ -3390,7 +3348,7 @@ unsafe fn edit_fence(o: *mut Json) {
             initial: 72.0f64,
             min: 1.0f64,
             max: 600.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values[2] = Setting {
             page: wide_ptr!("Fence"),
@@ -3400,32 +3358,30 @@ unsafe fn edit_fence(o: *mut Json) {
             initial: 96.0f64,
             min: 12.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         values
     };
     let mut n: i32 = 3;
     if count(get(draft, c"pts".as_ptr().cast_mut())) >= 3 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Fence"),
             path: c"closed".as_ptr().cast_mut(),
             label: wide_ptr!("Closed fence"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     }
     let common: i32 = n;
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Fence"),
         path: c"_length".as_ptr().cast_mut(),
         label: wide_ptr!("Length"),
@@ -3434,14 +3390,13 @@ unsafe fn edit_fence(o: *mut Json) {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut e.length0 as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Fence"),
         path: c"_posts".as_ptr().cast_mut(),
         label: wide_ptr!("Posts"),
@@ -3450,14 +3405,13 @@ unsafe fn edit_fence(o: *mut Json) {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut e.posts as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Fence"),
         path: c"_count".as_ptr().cast_mut(),
         label: wide_ptr!("Gates"),
@@ -3466,14 +3420,13 @@ unsafe fn edit_fence(o: *mut Json) {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut e.gates as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Fence"),
         path: c"_addGate".as_ptr().cast_mut(),
         label: wide_ptr!("Longest open run"),
@@ -3482,14 +3435,13 @@ unsafe fn edit_fence(o: *mut Json) {
         min: 0.0f64,
         max: 0.0f64,
         options: c"Add Gate".as_ptr().cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Gates"),
         path: c"_gate".as_ptr().cast_mut(),
         label: wide_ptr!("Gate"),
@@ -3500,12 +3452,11 @@ unsafe fn edit_fence(o: *mut Json) {
         options: null_mut::<i8>(),
         items: e.names,
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Gates"),
         path: c"_center".as_ptr().cast_mut(),
         label: wide_ptr!("Center from start"),
@@ -3513,14 +3464,13 @@ unsafe fn edit_fence(o: *mut Json) {
         initial: 0.0f64,
         min: 0.0f64,
         max: 10000000.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Gates"),
         path: c"_width".as_ptr().cast_mut(),
         label: wide_ptr!("Gate width"),
@@ -3528,14 +3478,13 @@ unsafe fn edit_fence(o: *mut Json) {
         initial: 42.0f64,
         min: 12.0f64,
         max: 240.0f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Gates"),
         path: c"_newGate".as_ptr().cast_mut(),
         label: wide_ptr!("Longest open run"),
@@ -3544,14 +3493,13 @@ unsafe fn edit_fence(o: *mut Json) {
         min: 0.0f64,
         max: 0.0f64,
         options: c"Add Gate".as_ptr().cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Gates"),
         path: c"_removeGate".as_ptr().cast_mut(),
         label: wide_ptr!("Selected gate"),
@@ -3560,14 +3508,13 @@ unsafe fn edit_fence(o: *mut Json) {
         min: 0.0f64,
         max: 0.0f64,
         options: c"Remove Gate".as_ptr().cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Gates"),
         path: c"_count".as_ptr().cast_mut(),
         label: wide_ptr!("Gates"),
@@ -3576,7 +3523,7 @@ unsafe fn edit_fence(o: *mut Json) {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut e.gates as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ui: Inspector = Inspector {
         title: wide_ptr!("Fence Specification"),
@@ -3585,7 +3532,7 @@ unsafe fn edit_fence(o: *mut Json) {
         count: n,
         context: &raw mut e as *mut c_void,
         on_edit: fence_edited as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     'cycle1: loop {
         e.style = fence_style(draft);
@@ -3854,15 +3801,14 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
     if !wall {
         setnum(initial, c"_height".as_ptr().cast_mut(), level);
     }
-    let mut f: [Setting; 13] = [zeroed::<Setting>(); 13];
+    let mut f: [Setting; 13] = [Setting::default(); 13];
     let mut n: i32 = 0;
     if wall {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"kind".as_ptr().cast_mut(),
             label: wide_ptr!("Type"),
@@ -3873,15 +3819,14 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
             options: c"wall=Wall|curb=Curb|retaining=Retaining wall"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
     } else {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"kind".as_ptr().cast_mut(),
             label: wide_ptr!("Type"),
@@ -3908,12 +3853,11 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
         c"%s".as_ptr().cast_mut(),
         text(o, c"kind".as_ptr().cast_mut()),
     );
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: if (wall as i32) != 0 {
             c"height".as_ptr().cast_mut()
@@ -3929,15 +3873,14 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
         initial: level,
         min: (if (pond as i32) != 0 { 6 } else { 0 }) as f64,
         max: (if (wall as i32) != 0 { 2400 } else { 120 }) as f64,
-        ..zeroed()
+        ..Default::default()
     };
     if line {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"width".as_ptr().cast_mut(),
             label: wide_ptr!("Width"),
@@ -3945,15 +3888,14 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
             initial: 48.0f64,
             min: 6.0f64,
             max: 1200.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"thickness".as_ptr().cast_mut(),
         label: wide_ptr!("Thickness"),
@@ -3961,14 +3903,13 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
         initial: 4.0f64,
         min: if (wall as i32) != 0 { 2.0f64 } else { 0.5f64 },
         max: (if (wall as i32) != 0 { 48 } else { 24 }) as f64,
-        ..zeroed()
+        ..Default::default()
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"material".as_ptr().cast_mut(),
         label: wide_ptr!("Material"),
@@ -3979,12 +3920,11 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
         options: null_mut::<i8>(),
         items: materials,
     };
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("General"),
         path: c"spline".as_ptr().cast_mut(),
         label: if (line as i32) != 0 {
@@ -3997,41 +3937,38 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
             })
         },
         type_: CHECK_BOX,
-        ..zeroed()
+        ..Default::default()
     };
     if !wall {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Label"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if line {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"curb".as_ptr().cast_mut(),
             label: wide_ptr!("Curbs"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("General"),
             path: c"curbHeight".as_ptr().cast_mut(),
             label: wide_ptr!("Curb height"),
@@ -4039,16 +3976,15 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
             initial: 6.0f64,
             min: 1.0f64,
             max: 24.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if !wall {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Measurements"),
             path: c"_area".as_ptr().cast_mut(),
             label: wide_ptr!("Area"),
@@ -4057,16 +3993,15 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut edit.area as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
     if (wall as i32) != 0 || (line as i32) != 0 {
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Measurements"),
             path: c"_length".as_ptr().cast_mut(),
             label: wide_ptr!("Length"),
@@ -4075,15 +4010,14 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut edit.length0 as *mut i8,
-            ..zeroed()
+            ..Default::default()
         };
     }
-    (*(&raw mut f as *mut Setting).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    f[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = Setting {
+    } as usize] = Setting {
         page: wide_ptr!("Measurements"),
         path: c"_grade".as_ptr().cast_mut(),
         label: wide_ptr!("Elevation"),
@@ -4092,7 +4026,7 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
         min: 0.0f64,
         max: 0.0f64,
         options: &raw mut edit.grade as *mut i8,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ui: Inspector = Inspector {
         title: if (wall as i32) != 0 {
@@ -4106,7 +4040,7 @@ unsafe fn site_feature_editor(o: *mut Json, wall: bool) {
         defaults: initial,
         context: &raw mut edit as *mut c_void,
         on_edit: site_feature_changed as *mut c_void,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let kind: *mut i8 = if !get(draft, c"kind".as_ptr().cast_mut()).is_null() {
@@ -4202,7 +4136,7 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
         site_feature_editor(o, strcmp(group, c"terrainWalls".as_ptr().cast_mut()) == 0);
         return true;
     }
-    let mut f: [Setting; 12] = [zeroed::<Setting>(); 12];
+    let mut f: [Setting; 12] = [Setting::default(); 12];
     let mut n: i32 = 0;
     let mut title: *mut u16 = wide_ptr!("Site Specification");
     if strcmp(group, c"propertyLines".as_ptr().cast_mut()) == 0 {
@@ -4211,52 +4145,48 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
             return true;
         }
         title = wide_ptr!("Property Line Specification");
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Property"),
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Label"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         if count(get(o, c"pts".as_ptr().cast_mut())) >= 3 {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Property"),
                 path: c"closed".as_ptr().cast_mut(),
                 label: wide_ptr!("Closed parcel"),
                 type_: CHECK_BOX,
                 initial: 1.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Property"),
             path: c"showBearings".as_ptr().cast_mut(),
             label: wide_ptr!("Show bearings"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Property"),
             path: c"setback".as_ptr().cast_mut(),
             label: wide_ptr!("Setback"),
@@ -4264,18 +4194,17 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 2400.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     } else if strcmp(group, c"points".as_ptr().cast_mut()) == 0
         || strcmp(group, c"lines".as_ptr().cast_mut()) == 0
     {
         title = wide_ptr!("Elevation Specification");
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Elevation"),
             path: c"z".as_ptr().cast_mut(),
             label: wide_ptr!("Elevation"),
@@ -4283,42 +4212,39 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         if strcmp(group, c"lines".as_ptr().cast_mut()) == 0 {
             if count(get(o, c"pts".as_ptr().cast_mut())) >= 3 {
-                (*(&raw mut f as *mut Setting).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                f[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = Setting {
+                } as usize] = Setting {
                     page: wide_ptr!("Elevation"),
                     path: c"closed".as_ptr().cast_mut(),
                     label: wide_ptr!("Level region"),
                     type_: CHECK_BOX,
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Elevation"),
                 path: c"spline".as_ptr().cast_mut(),
                 label: wide_ptr!("Smooth curve"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         } else {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Elevation"),
                 path: c"p.x".as_ptr().cast_mut(),
                 label: wide_ptr!("X"),
@@ -4326,14 +4252,13 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
                 initial: 0.0f64,
                 min: -10000000.0f64,
                 max: 10000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Elevation"),
                 path: c"p.y".as_ptr().cast_mut(),
                 label: wide_ptr!("Y"),
@@ -4341,17 +4266,16 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
                 initial: 0.0f64,
                 min: -10000000.0f64,
                 max: 10000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         }
     } else if strcmp(group, c"modifiers".as_ptr().cast_mut()) == 0 {
         title = wide_ptr!("Terrain Region Specification");
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Region"),
             path: c"kind".as_ptr().cast_mut(),
             label: wide_ptr!("Type"),
@@ -4362,14 +4286,13 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
             options: c"hill=Hill|valley=Valley|flat=Flat|raised=Raised|lowered=Lowered|hole=Hole"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Region"),
             path: c"height".as_ptr().cast_mut(),
             label: wide_ptr!("Height or depth"),
@@ -4377,15 +4300,14 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 1000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         if !get(o, c"c".as_ptr().cast_mut()).is_null() {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Region"),
                 path: c"r".as_ptr().cast_mut(),
                 label: wide_ptr!("Radius"),
@@ -4393,28 +4315,26 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
                 initial: 12.0f64,
                 min: 0.1f64,
                 max: 1000000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
         } else {
-            (*(&raw mut f as *mut Setting).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            f[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = Setting {
+            } as usize] = Setting {
                 page: wide_ptr!("Region"),
                 path: c"spline".as_ptr().cast_mut(),
                 label: wide_ptr!("Smooth curve"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
         }
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Region"),
             path: c"autoLevel".as_ptr().cast_mut(),
             label: wide_ptr!("Use average when flat"),
@@ -4422,14 +4342,13 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
             initial: ((get(o, c"elevation".as_ptr().cast_mut()).is_null()
                 || (*get(o, c"elevation".as_ptr().cast_mut())).kind == NIL)
                 as i32) as f64,
-            ..zeroed()
+            ..Default::default()
         };
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Region"),
             path: c"elevation".as_ptr().cast_mut(),
             label: wide_ptr!("Flat elevation"),
@@ -4437,21 +4356,20 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: -10000000.0f64,
             max: 10000000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
     } else if strcmp(group, c"breaks".as_ptr().cast_mut()) == 0 {
         title = wide_ptr!("Terrain Break Specification");
-        (*(&raw mut f as *mut Setting).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        f[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = Setting {
+        } as usize] = Setting {
             page: wide_ptr!("Break"),
             path: c"spline".as_ptr().cast_mut(),
             label: wide_ptr!("Smooth curve"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         };
     } else {
         return false;
@@ -4461,7 +4379,7 @@ pub unsafe extern "C" fn site_specification(o: *mut Json) -> bool {
         target: o,
         fields: &raw mut f as *mut Setting,
         count: n,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         if !get(o, c"autoLevel".as_ptr().cast_mut()).is_null() {

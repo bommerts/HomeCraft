@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Unit {
     pub c: Cabinet,
     pub fp: Footprint,
@@ -14,7 +14,7 @@ struct Unit {
     pub material: *mut i8,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Edge {
     pub a: V,
     pub b: V,
@@ -27,7 +27,7 @@ struct Edge {
     pub exposed: bool,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Run {
     pub plan: *mut Json,
     pub level: *mut Json,
@@ -36,24 +36,24 @@ struct Run {
     pub n: i32,
     pub root: i32,
 }
-unsafe fn center_of(pts: *mut Json) -> V {
-    let mut mid: V = zeroed::<V>();
+fn center_of(pts: PlanRef<'_>) -> V {
+    let mut mid: V = V::default();
     {
         let mut i: i32 = 0;
-        while i < count(pts) {
-            mid = add(mid, xy(at(pts, i)));
+        while i < pts.count() {
+            mid = add(mid, pts.at(i).xy());
             i += 1;
         }
     }
-    return mul(mid, 1.0f64 / fmax(1.0f64, count(pts) as f64));
+    return mul(mid, 1.0f64 / fmax(1.0f64, pts.count() as f64));
 }
 
-unsafe fn centroid_of(mut fp: Footprint) -> V {
-    let mut mean: V = zeroed::<V>();
+fn centroid_of(mut fp: Footprint) -> V {
+    let mut mean: V = V::default();
     {
         let mut i: i32 = 0;
         while i < fp.n {
-            mean = add(mean, *(&raw mut fp.pt as *mut V).offset(i as isize));
+            mean = add(mean, fp.pt[i as usize]);
             i += 1;
         }
     }
@@ -65,7 +65,7 @@ unsafe fn loop_of(mut fp: Footprint) -> *mut Json {
     {
         let mut i: i32 = 0;
         while i < fp.n {
-            push(ring, point(*(&raw mut fp.pt as *mut V).offset(i as isize)));
+            push(ring, point(fp.pt[i as usize]));
             i += 1;
         }
     }
@@ -97,7 +97,7 @@ unsafe fn bridge_item(o: *mut Json) -> bool {
     {
         let mut j: i32 = 0;
         while (j < ((size_of::<[*mut i8; 7]>() / size_of::<*mut i8>()) as i32)) {
-            if !strstr(key, *(&raw mut ids as *mut *mut i8).offset(j as isize)).is_null() {
+            if !strstr(key, ids[j as usize]).is_null() {
                 return true;
             }
             j += 1;
@@ -152,15 +152,12 @@ unsafe fn add_unit(r: *mut Run, c: Cabinet, mut fp: Footprint, bridge: bool, fil
         } else {
             cabinet_material((*r).plan, c.owner, c"countertop".as_ptr().cast_mut())
         },
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
         while i < fp.n {
-            include(
-                &raw mut (*u).box_,
-                *(&raw mut fp.pt as *mut V).offset(i as isize),
-            );
+            include(&raw mut (*u).box_, fp.pt[i as usize]);
             i += 1;
         }
     }
@@ -168,7 +165,7 @@ unsafe fn add_unit(r: *mut Run, c: Cabinet, mut fp: Footprint, bridge: bool, fil
 }
 
 unsafe fn local_box(a: Cabinet, pts: *mut V, n: i32) -> Bounds {
-    let mut box_: Bounds = zeroed::<Bounds>();
+    let mut box_: Bounds = Bounds::default();
     {
         let mut j: i32 = 0;
         while j < n {
@@ -268,7 +265,7 @@ unsafe fn filler_between(
             values
         },
         n: 4,
-        ..zeroed()
+        ..Default::default()
     };
     let mut pts: [V; 4] = [
         cabinet_xy(c, l, y0),
@@ -276,28 +273,13 @@ unsafe fn filler_between(
         cabinet_xy(c, h, y1),
         cabinet_xy(c, l, y1),
     ];
-    let mid: V = mul(
-        add(
-            *(&raw mut pts as *mut V).offset(0isize),
-            *(&raw mut pts as *mut V).offset(2isize),
-        ),
-        0.5f64,
-    );
+    let mid: V = mul(add(pts[0], pts[2]), 0.5f64);
     {
         let mut i: i32 = 0;
         while i < (*k).nf {
             {
                 let mut f: Filler = *(*k).fill.offset(i as isize);
-                if (dist(
-                    mid,
-                    mul(
-                        add(
-                            *(&raw mut f.pts as *mut V).offset(0isize),
-                            *(&raw mut f.pts as *mut V).offset(2isize),
-                        ),
-                        0.5f64,
-                    ),
-                ) < 0.05f64
+                if (dist(mid, mul(add(f.pts[0], f.pts[2]), 0.5f64)) < 0.05f64
                     && fabs(num(f.owner, c"elevation".as_ptr().cast_mut()) - c.z) < 0.1f64)
                 {
                     return;
@@ -313,9 +295,8 @@ unsafe fn filler_between(
         ) as *mut Filler);
     }
     let fill: *mut Filler = (*k).fill.offset({
-        let place = &raw mut (*k).nf;
-        let old = *place;
-        *place += 1;
+        let old = (*k).nf;
+        (*k).nf += 1;
         old
     } as isize);
     (*fill) = Filler {
@@ -323,16 +304,15 @@ unsafe fn filler_between(
         other: other,
         width: h - l,
         depth: y1 - y0,
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut i: i32 = 0;
         while i < 4 {
             {
-                (*(&raw mut (*fill).pts as *mut V).offset(i as isize)) =
-                    *(&raw mut pts as *mut V).offset(i as isize);
-                (*(&raw mut fp.pt as *mut V).offset(i as isize)) = (*(&raw mut pts as *mut V)
-                    .offset((if cross(c.u, c.d) < 0.0f64 { (i ^ 1) } else { i }) as isize));
+                (*fill).pts[i as usize] = pts[i as usize];
+                fp.pt[i as usize] =
+                    pts[(if cross(c.u, c.d) < 0.0f64 { (i ^ 1) } else { i }) as usize];
             }
             i += 1;
         }
@@ -427,7 +407,7 @@ unsafe fn find_fillers(r: *mut Run, c: Cabinet) {
                         continue 'cycle2;
                     }
                 }
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 outline(walls, wall, &raw mut q as *mut V);
                 let b: Bounds = local_box(c, &raw mut q as *mut V, 4);
                 if fmin(d, b.hi.y) - fmax(-d, b.lo.y) <= 1.0f64 {
@@ -440,13 +420,8 @@ unsafe fn find_fillers(r: *mut Run, c: Cabinet) {
                 {
                     let mut k: i32 = 0;
                     while k < 2 {
-                        if ((*(&raw mut x as *mut f64).offset(k as isize)) > 0.001f64
-                            && (*(&raw mut x as *mut f64).offset(k as isize)) <= 3.001f64)
-                        {
-                            (*(&raw mut gap as *mut f64).offset(k as isize)) = fmin(
-                                *(&raw mut gap as *mut f64).offset(k as isize),
-                                *(&raw mut x as *mut f64).offset(k as isize),
-                            );
+                        if (x[k as usize] > 0.001f64 && x[k as usize] <= 3.001f64) {
+                            gap[k as usize] = fmin(gap[k as usize], x[k as usize]);
                         }
                         k += 1;
                     }
@@ -455,43 +430,11 @@ unsafe fn find_fillers(r: *mut Run, c: Cabinet) {
             i += 1;
         }
     }
-    if (fpclassify(
-        2,
-        1,
-        -1i32,
-        -2i32,
-        0,
-        *(&raw mut gap as *mut f64).offset(0isize) as f64,
-    ) <= 0)
-    {
-        filler_between(
-            r,
-            c,
-            null_mut::<Json>(),
-            (-w) - (*(&raw mut gap as *mut f64).offset(0isize)),
-            -w,
-            -d,
-            d,
-        );
+    if (fpclassify(2, 1, -1i32, -2i32, 0, gap[0] as f64) <= 0) {
+        filler_between(r, c, null_mut::<Json>(), (-w) - gap[0], -w, -d, d);
     }
-    if (fpclassify(
-        2,
-        1,
-        -1i32,
-        -2i32,
-        0,
-        *(&raw mut gap as *mut f64).offset(1isize) as f64,
-    ) <= 0)
-    {
-        filler_between(
-            r,
-            c,
-            null_mut::<Json>(),
-            w,
-            w + (*(&raw mut gap as *mut f64).offset(1isize)),
-            -d,
-            d,
-        );
+    if (fpclassify(2, 1, -1i32, -2i32, 0, gap[1] as f64) <= 0) {
+        filler_between(r, c, null_mut::<Json>(), w, w + gap[1], -d, d);
     }
 }
 
@@ -534,22 +477,15 @@ unsafe fn shared_edge(a: *mut Unit, b: *mut Unit) -> bool {
         let mut i: i32 = 0;
         while i < (*a).fp.n {
             {
-                let x: V = *(&raw mut (*a).fp.pt as *mut V).offset(i as isize);
-                let d: V = sub(
-                    *(&raw mut (*a).fp.pt as *mut V).offset(((i + 1) % (*a).fp.n) as isize),
-                    x,
-                );
+                let x: V = (*a).fp.pt[i as usize];
+                let d: V = sub((*a).fp.pt[((i + 1) % (*a).fp.n) as usize], x);
                 let u: V = unit(d);
                 {
                     let mut j: i32 = 0;
                     'cycle2: while j < (*b).fp.n {
                         {
-                            let q: V = sub(*(&raw mut (*b).fp.pt as *mut V).offset(j as isize), x);
-                            let t: V = sub(
-                                *(&raw mut (*b).fp.pt as *mut V)
-                                    .offset(((j + 1) % (*b).fp.n) as isize),
-                                x,
-                            );
+                            let q: V = sub((*b).fp.pt[j as usize], x);
+                            let t: V = sub((*b).fp.pt[((j + 1) % (*b).fp.n) as usize], x);
                             if fabs(cross(q, u)) > 0.001f64 || fabs(cross(t, u)) > 0.001f64 {
                                 {
                                     j += 1;
@@ -606,9 +542,8 @@ unsafe fn add_splash_piece(k: *mut Kitchen, s: Splash) {
         ) as *mut Splash);
     }
     (*(*k).splash.offset({
-        let place = &raw mut (*k).ns;
-        let old = *place;
-        *place += 1;
+        let old = (*k).ns;
+        (*k).ns += 1;
         old
     } as isize)) = s;
 }
@@ -650,9 +585,7 @@ unsafe fn split_splash(r: *mut Run, counter: *mut Counter, edge: Edge, a: V, b: 
         pub height: f64,
         pub replace: bool,
     }
-    let capacity: i32 = count(*(&raw mut list as *mut *mut Json).offset(0isize))
-        + count(*(&raw mut list as *mut *mut Json).offset(1isize))
-        + 1;
+    let capacity: i32 = count(list[0]) + count(list[1]) + 1;
     let spans: *mut Span = (resize(
         null_mut::<c_void>(),
         (size_of::<Span>() * (capacity as usize)),
@@ -669,10 +602,9 @@ unsafe fn split_splash(r: *mut Run, counter: *mut Counter, edge: Edge, a: V, b: 
         while k < 2 {
             {
                 let mut i: i32 = 0;
-                'cycle2: while (i < count(*(&raw mut list as *mut *mut Json).offset(k as isize))) {
+                'cycle2: while (i < count(list[k as usize])) {
                     {
-                        let obj: *mut Json =
-                            at(*(&raw mut list as *mut *mut Json).offset(k as isize), i);
+                        let obj: *mut Json = at(list[k as usize], i);
                         let mut low: f64 = 0.0;
                         let mut high: f64 = 0.0;
                         let mut stop: f64 = 0.0;
@@ -695,7 +627,7 @@ unsafe fn split_splash(r: *mut Run, counter: *mut Counter, edge: Edge, a: V, b: 
                                     center: a,
                                     u: u,
                                     d: mul(edge.n, -1i32 as f64),
-                                    ..zeroed()
+                                    ..Default::default()
                                 },
                                 &raw mut fp.pt as *mut V,
                                 fp.n,
@@ -751,9 +683,8 @@ unsafe fn split_splash(r: *mut Run, counter: *mut Counter, edge: Edge, a: V, b: 
                             }
                         }
                         (*spans.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         } as isize)) = Span {
                             lo: low,
@@ -891,7 +822,7 @@ unsafe fn decorate(r: *mut Run, top: *mut Counter, a: V, b: V) -> Edge {
         u: u,
         n: n,
         owner: (*top).owner,
-        ..zeroed()
+        ..Default::default()
     };
     let mut role: i32 = CAB_SIDE;
     let mut best: f64 = f64::INFINITY;
@@ -910,9 +841,8 @@ unsafe fn decorate(r: *mut Run, top: *mut Counter, a: V, b: V) -> Edge {
                     let mut i: i32 = 0;
                     while i < (*m).fp.n {
                         {
-                            let x: V = *(&raw mut (*m).fp.pt as *mut V).offset(i as isize);
-                            let y: V = *(&raw mut (*m).fp.pt as *mut V)
-                                .offset(((i + 1) % (*m).fp.n) as isize);
+                            let x: V = (*m).fp.pt[i as usize];
+                            let y: V = (*m).fp.pt[((i + 1) % (*m).fp.n) as usize];
                             let d: f64 = dist(mid, closest(mid, x, y));
                             if d < best {
                                 edge.owner = if ((*m).bridge as i32) != 0 {
@@ -920,7 +850,7 @@ unsafe fn decorate(r: *mut Run, top: *mut Counter, a: V, b: V) -> Edge {
                                 } else {
                                     (*m).c.owner
                                 };
-                                role = *(&raw mut (*m).fp.edge as *mut i32).offset(i as isize);
+                                role = (*m).fp.edge[i as usize];
                                 best = d;
                             }
                         }
@@ -981,7 +911,7 @@ unsafe fn decorate(r: *mut Run, top: *mut Counter, a: V, b: V) -> Edge {
                         continue 'cycle3;
                     }
                 }
-                let mut pts: [V; 4] = [zeroed::<V>(); 4];
+                let mut pts: [V; 4] = [V::default(); 4];
                 outline(walls, o, &raw mut pts as *mut V);
                 let t: f64 = ray_distance(mid, n, &raw mut pts as *mut V, 4);
                 if t >= best {
@@ -1097,19 +1027,15 @@ unsafe fn overhang_loop(r: *mut Run, top: *mut Counter, ring: *mut Json, outer: 
                                 let mut i: i32 = 0;
                                 while i < (*m).fp.n {
                                     {
-                                        let v0: V = sub(
-                                            *(&raw mut (*m).fp.pt as *mut V).offset(i as isize),
-                                            a,
-                                        );
+                                        let v0: V = sub((*m).fp.pt[i as usize], a);
                                         let t: f64 = dot(u, v0);
                                         if fabs(cross(u, v0)) < 0.001f64
                                             && t > 0.001f64
                                             && t < len - 0.001f64
                                         {
                                             (*split.offset({
-                                                let place = &raw mut size;
-                                                let old = *place;
-                                                *place += 1;
+                                                let old = size;
+                                                size += 1;
                                                 old
                                             }
                                                 as isize)) = t;
@@ -1153,9 +1079,8 @@ unsafe fn overhang_loop(r: *mut Run, top: *mut Counter, ring: *mut Json, outer: 
                                 ) as *mut Edge);
                             }
                             (*edges.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = decorate(
                                 r,
@@ -1293,13 +1218,13 @@ unsafe fn overhang_loop(r: *mut Run, top: *mut Counter, ring: *mut Json, outer: 
 }
 
 unsafe fn basin_cuts(t: *mut Counter, c: Cabinet, custom: bool) {
-    let mut bowls: [Basin; 2] = [zeroed::<Basin>(); 2];
+    let mut bowls: [Basin; 2] = [Basin::default(); 2];
     let n: i32 = cabinet_basins(c, &raw mut bowls as *mut Basin);
     {
         let mut j: i32 = 0;
         'cycle1: while j < n {
             {
-                let b: Basin = *(&raw mut bowls as *mut Basin).offset(j as isize);
+                let b: Basin = bowls[j as usize];
                 if ((b.apron as i32) != 0 && !custom) || (b.vessel as i32) != 0 {
                     {
                         j += 1;
@@ -1414,7 +1339,7 @@ unsafe fn record_top(r: *mut Run, mut t: Counter) {
                     if (same_level(t.owner, o) as i32) != 0
                         && (flag(o, c"hole".as_ptr().cast_mut()) as i32) != 0
                         && count(pts) >= 3
-                        && (in_outline(t.outline, center_of(pts)) as i32) != 0
+                        && (in_outline(t.outline, center_of(PlanRef::from_raw(pts))) as i32) != 0
                     {
                         push(t.holes, copy(pts));
                     }
@@ -1438,9 +1363,8 @@ unsafe fn record_top(r: *mut Run, mut t: Counter) {
         ) as *mut Counter);
     }
     (*(*k).tops.offset({
-        let place = &raw mut (*k).n;
-        let old = *place;
-        *place += 1;
+        let old = (*k).n;
+        (*k).n += 1;
         old
     } as isize)) = t;
 }
@@ -1519,19 +1443,15 @@ unsafe fn grouped_top(r: *mut Run) {
                                         continue 'cycle3;
                                     }
                                 }
-                                let a: V = *(&raw mut (*fp).pt as *mut V).offset(j as isize);
-                                let b: V = *(&raw mut (*fp).pt as *mut V)
-                                    .offset(((j + 1) % (*fp).n) as isize);
+                                let a: V = (*fp).pt[j as usize];
+                                let b: V = (*fp).pt[((j + 1) % (*fp).n) as usize];
                                 let normal: V = perp(unit(sub(b, a)));
-                                (*(&raw mut (*cell).normal as *mut V).offset((*cell).n as isize)) =
-                                    normal;
-                                (*(&raw mut (*cell).plane as *mut f64).offset({
-                                    let place = &raw mut (*cell).n;
-                                    let old = *place;
-                                    *place += 1;
+                                (*cell).normal[(*cell).n as usize] = normal;
+                                (*cell).plane[{
+                                    let old = (*cell).n;
+                                    (*cell).n += 1;
                                     old
-                                }
-                                    as isize)) = dot(a, normal);
+                                } as usize] = dot(a, normal);
                             }
                             j += 1;
                         }
@@ -1583,7 +1503,7 @@ unsafe fn grouped_top(r: *mut Run) {
                         null_mut::<CounterCell>()
                     }),
                     ncells: (*(*r).k).ncells - start,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 t.outline = overhang_loop(r, &raw mut t, ring, true);
                 {
@@ -1661,9 +1581,9 @@ unsafe fn manual_tops(r: *mut Run) {
                     members: node(ARRAY),
                     material: text(o, c"material".as_ptr().cast_mut()),
                     edge: text(o, c"edge".as_ptr().cast_mut()),
-                    ..zeroed()
+                    ..Default::default()
                 };
-                let mut highest: Cabinet = zeroed::<Cabinet>();
+                let mut highest: Cabinet = Cabinet::default();
                 {
                     let mut j: i32 = 0;
                     'cycle2: while j < count(objects) {
@@ -1792,13 +1712,13 @@ unsafe fn manual_tops(r: *mut Run) {
 
 #[no_mangle]
 pub unsafe extern "C" fn counter_runs(p: *mut Json, level: *mut Json) -> Kitchen {
-    let mut k: Kitchen = zeroed::<Kitchen>();
+    let mut k: Kitchen = Kitchen::default();
     let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
     let mut r: Run = Run {
         plan: p,
         level: level,
         k: &raw mut k,
-        ..zeroed()
+        ..Default::default()
     };
     let fillers: bool = option(
         get(settings(p), c"cabinets".as_ptr().cast_mut()),
@@ -1930,7 +1850,7 @@ pub unsafe extern "C" fn free_kitchen(kit: *mut Kitchen) {
     free((*kit).splash as *mut c_void);
     free((*kit).fill as *mut c_void);
     free((*kit).cells as *mut c_void);
-    (*kit) = zeroed::<Kitchen>();
+    (*kit) = Kitchen::default();
 }
 
 #[no_mangle]
@@ -1953,7 +1873,10 @@ pub unsafe extern "C" fn add_counter(
                     let o: *mut Json = at(a, i);
                     if (is(o, c"levelId".as_ptr().cast_mut(), id(level)) as i32) != 0
                         && !flag(o, c"hole".as_ptr().cast_mut())
-                        && (in_outline(get(o, c"pts".as_ptr().cast_mut()), center_of(ring)) as i32)
+                        && (in_outline(
+                            get(o, c"pts".as_ptr().cast_mut()),
+                            center_of(PlanRef::from_raw(ring)),
+                        ) as i32)
                             != 0
                     {
                         found = true;
@@ -1984,8 +1907,8 @@ pub unsafe extern "C" fn add_counter(
 pub unsafe extern "C" fn add_splash(p: *mut Json, level: *mut Json, a: V, b: V) -> *mut Json {
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     let mut best: *mut Json = null_mut::<Json>();
-    let mut n: V = zeroed::<V>();
-    let mut u: V = zeroed::<V>();
+    let mut n: V = V::default();
+    let mut u: V = V::default();
     let mut d: f64 = 30.001f64;
     {
         let mut i: i32 = 0;
@@ -2317,16 +2240,15 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
     let mut waterfall: *mut bool = null_mut::<bool>();
     if !splash {
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Countertop"),
             path: c"label".as_ptr().cast_mut(),
             label: wide_ptr!("Label"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         };
         if !flag(o, c"hole".as_ptr().cast_mut()) {
             let mut k: Kitchen = counter_runs(plan(), floor_data());
@@ -2345,9 +2267,8 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
             }
             free_kitchen(&raw mut k);
             (*fields.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = Setting {
                 page: wide_ptr!("Countertop"),
@@ -2357,12 +2278,11 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
                 initial: 34.5f64,
                 min: -600i32 as f64,
                 max: 6000.0f64,
-                ..zeroed()
+                ..Default::default()
             };
             (*fields.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = Setting {
                 page: wide_ptr!("Countertop"),
@@ -2372,12 +2292,11 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
                 initial: 1.5f64,
                 min: 0.25f64,
                 max: 120.0f64,
-                ..zeroed()
+                ..Default::default()
             };
             (*fields.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = Setting {
                 page: wide_ptr!("Countertop"),
@@ -2390,12 +2309,11 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
                 options: c"square=Square|eased=Eased|bevel=Beveled|bullnose=Bullnose"
                     .as_ptr()
                     .cast_mut(),
-                ..zeroed()
+                ..Default::default()
             };
             (*fields.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = Setting {
                 page: wide_ptr!("Countertop"),
@@ -2409,16 +2327,15 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
                 items: mats,
             };
             (*fields.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = Setting {
                 page: wide_ptr!("Countertop"),
                 path: c"inherit".as_ptr().cast_mut(),
                 label: wide_ptr!("Use cabinet height and thickness"),
                 type_: CHECK_BOX,
-                ..zeroed()
+                ..Default::default()
             };
             let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
             let wf: *mut Json = get(o, c"waterfall".as_ptr().cast_mut());
@@ -2453,9 +2370,8 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
                                 dist(a, b),
                             );
                             (*fields.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = Setting {
                                 page: wide_ptr!("Waterfall ends"),
@@ -2463,7 +2379,7 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
                                 label: labels.offset(i as isize) as *mut u16,
                                 type_: CHECK_BOX,
                                 initial: *waterfall.offset(i as isize) as i32 as f64,
-                                ..zeroed()
+                                ..Default::default()
                             };
                         }
                         i += 1;
@@ -2473,9 +2389,8 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
         }
     } else {
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Backsplash"),
@@ -2485,12 +2400,11 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
             initial: 36.0f64,
             min: -600i32 as f64,
             max: 6000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Backsplash"),
@@ -2500,12 +2414,11 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
             initial: 54.0f64,
             min: -600i32 as f64,
             max: 6000.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Backsplash"),
@@ -2515,12 +2428,11 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
             initial: 0.75f64,
             min: 0.05f64,
             max: 24.0f64,
-            ..zeroed()
+            ..Default::default()
         };
         (*fields.offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+            let old = n;
+            n += 1;
             old
         } as isize)) = Setting {
             page: wide_ptr!("Backsplash"),
@@ -2555,7 +2467,7 @@ pub unsafe extern "C" fn custom_counter_spec(o: *mut Json) -> bool {
         fields: fields,
         count: n,
         defaults: defaults,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         if ((splash as i32) != 0

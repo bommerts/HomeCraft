@@ -1,11 +1,9 @@
 use crate::*;
-static mut template_filter: [u16; 55] = unsafe {
-    [
-        79u16, 112, 101, 110, 32, 65, 114, 99, 104, 105, 116, 101, 99, 116, 32, 40, 42, 46, 104,
-        111, 117, 115, 101, 41, 0, 42, 46, 104, 111, 117, 115, 101, 0, 74, 83, 79, 78, 32, 40, 42,
-        46, 106, 115, 111, 110, 41, 0, 42, 46, 106, 115, 111, 110, 0, 0,
-    ]
-};
+static mut template_filter: [u16; 55] = [
+    79u16, 112, 101, 110, 32, 65, 114, 99, 104, 105, 116, 101, 99, 116, 32, 40, 42, 46, 104, 111,
+    117, 115, 101, 41, 0, 42, 46, 104, 111, 117, 115, 101, 0, 74, 83, 79, 78, 32, 40, 42, 46, 106,
+    115, 111, 110, 41, 0, 42, 46, 106, 115, 111, 110, 0, 0,
+];
 unsafe fn metric_unit(u: *mut i8) -> bool {
     return strcmp(u, c"mm".as_ptr().cast_mut()) == 0
         || strcmp(u, c"cm".as_ptr().cast_mut()) == 0
@@ -136,12 +134,12 @@ pub unsafe extern "C" fn sync_plan_display() {
     if !is(
         app.prefs,
         c"units".as_ptr().cast_mut(),
-        *(&raw mut unit_names as *mut *mut i8).offset(u as isize),
+        unit_names[u as usize],
     ) {
         setstr(
             app.prefs,
             c"units".as_ptr().cast_mut(),
-            *(&raw mut unit_names as *mut *mut i8).offset(u as isize),
+            unit_names[u as usize],
         );
     }
     if num(app.prefs, c"fraction".as_ptr().cast_mut()) != (plan_fraction(plan()) as f64) {
@@ -176,7 +174,7 @@ unsafe fn system_of(p: *mut Json) -> *mut i8 {
     };
 }
 
-unsafe fn default_key(metric: bool) -> *mut i8 {
+fn default_key(metric: bool) -> *mut i8 {
     return if (metric as i32) != 0 {
         c"defaultMetricTemplate".as_ptr().cast_mut()
     } else {
@@ -257,24 +255,13 @@ pub unsafe extern "C" fn migrate_templates() {
             {
                 let mut i: i32 = 0;
                 while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-                    if !get(
-                        app.templates,
-                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                    )
-                    .is_null()
-                    {
+                    if !get(app.templates, fields[i as usize]).is_null() {
                         put(
                             legacy,
-                            *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                            copy(get(
-                                app.templates,
-                                *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                            )),
+                            fields[i as usize],
+                            copy(get(app.templates, fields[i as usize])),
                         );
-                        unset(
-                            app.templates,
-                            *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                        );
+                        unset(app.templates, fields[i as usize]);
                     }
                     i += 1;
                 }
@@ -331,16 +318,9 @@ pub unsafe extern "C" fn template_copy(source: *mut Json, defaults_only: bool) -
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let value: *mut Json = get(
-                    source,
-                    *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                );
+                let value: *mut Json = get(source, fields[i as usize]);
                 if !value.is_null() && ((*value).kind != ARRAY || count(value) != 0) {
-                    put(
-                        p,
-                        *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                        copy(value),
-                    );
+                    put(p, fields[i as usize], copy(value));
                 }
             }
             i += 1;
@@ -534,9 +514,8 @@ unsafe fn merge_entries(dest: *mut Json, source: *mut Json, layers: bool, names:
                                         c"wall-type".as_ptr().cast_mut()
                                     },
                                     {
-                                        let place = &raw mut suffix;
-                                        let old = *place;
-                                        *place += 1;
+                                        let old = suffix;
+                                        suffix += 1;
                                         old
                                     },
                                 );
@@ -605,10 +584,7 @@ unsafe fn take_settings(
             let mut i: i32 = 0;
             'cycle1: while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let old: *mut i8 = str(property(
-                        incoming,
-                        *(&raw mut paths as *mut *mut i8).offset(i as isize),
-                    ));
+                    let old: *mut i8 = str(property(incoming, paths[i as usize]));
                     if (*old) == 0 {
                         {
                             i += 1;
@@ -617,11 +593,7 @@ unsafe fn take_settings(
                     }
                     let mapped: *mut i8 = text(names, old);
                     if (*mapped) != 0 {
-                        assign_property(
-                            incoming,
-                            *(&raw mut paths as *mut *mut i8).offset(i as isize),
-                            string_value(mapped),
-                        );
+                        assign_property(incoming, paths[i as usize], string_value(mapped));
                     } else if !walls {
                         let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
                         let source: *mut Json =
@@ -633,14 +605,11 @@ unsafe fn take_settings(
                         };
                         assign_property(
                             incoming,
-                            *(&raw mut paths as *mut *mut i8).offset(i as isize),
+                            paths[i as usize],
                             if !match_.is_null() {
                                 string_value(id(match_))
                             } else {
-                                copy(property(
-                                    s,
-                                    *(&raw mut paths as *mut *mut i8).offset(i as isize),
-                                ))
+                                copy(property(s, paths[i as usize]))
                             },
                         );
                     }
@@ -779,7 +748,7 @@ pub unsafe extern "C" fn reset_plan_settings(p: *mut Json, mine: bool) -> bool {
     return true;
 }
 
-static mut original_templates: *mut Json = unsafe { null_mut::<Json>() };
+static mut original_templates: *mut Json = null_mut::<Json>();
 #[no_mangle]
 pub unsafe extern "C" fn template_preferences_begin() {
     original_templates = app.templates;
@@ -829,7 +798,7 @@ pub unsafe extern "C" fn template_preferences_end(accept: bool) -> bool {
 }
 
 unsafe fn timestamp(iso: *mut i8) {
-    let mut t: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+    let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
     GetSystemTime(&raw mut t);
     snprintf(
         iso,
@@ -878,9 +847,8 @@ unsafe fn store_entry(
                 size_of::<[i8; 64]>(),
                 c"user:%d".as_ptr().cast_mut(),
                 {
-                    let place = &raw mut i;
-                    let old = *place;
-                    *place += 1;
+                    let old = i;
+                    i += 1;
                     old
                 },
             );
@@ -973,20 +941,18 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
     }
     let l: *mut Json = at(get(p, c"levels".as_ptr().cast_mut()), 0);
     let s: *mut Json = settings(p);
-    static mut lines: [[f64; 4]; 10] = unsafe {
-        [
-            [0.0f64, 0.0f64, 44.0f64, 0.0f64],
-            [44.0f64, 0.0f64, 44.0f64, 32.0f64],
-            [44.0f64, 32.0f64, 0.0f64, 32.0f64],
-            [0.0f64, 32.0f64, 0.0f64, 0.0f64],
-            [24.0f64, 0.0f64, 24.0f64, 32.0f64],
-            [24.0f64, 14.0f64, 44.0f64, 14.0f64],
-            [24.0f64, 19.0f64, 44.0f64, 19.0f64],
-            [34.0f64, 19.0f64, 34.0f64, 32.0f64],
-            [34.0f64, 0.0f64, 34.0f64, 14.0f64],
-            [0.0f64, 18.0f64, 12.0f64, 18.0f64],
-        ]
-    };
+    static mut lines: [[f64; 4]; 10] = [
+        [0.0f64, 0.0f64, 44.0f64, 0.0f64],
+        [44.0f64, 0.0f64, 44.0f64, 32.0f64],
+        [44.0f64, 32.0f64, 0.0f64, 32.0f64],
+        [0.0f64, 32.0f64, 0.0f64, 0.0f64],
+        [24.0f64, 0.0f64, 24.0f64, 32.0f64],
+        [24.0f64, 14.0f64, 44.0f64, 14.0f64],
+        [24.0f64, 19.0f64, 44.0f64, 19.0f64],
+        [34.0f64, 19.0f64, 34.0f64, 32.0f64],
+        [34.0f64, 0.0f64, 34.0f64, 14.0f64],
+        [0.0f64, 18.0f64, 12.0f64, 18.0f64],
+    ];
     let mut walls: [*mut Json; 10] = [null_mut::<Json>(); 10];
     {
         let mut i: i32 = 0;
@@ -1009,7 +975,7 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
                         ),
                         c"wall".as_ptr().cast_mut(),
                     );
-                    (*(&raw mut walls as *mut *mut Json).offset(i as isize)) = value;
+                    walls[i as usize] = value;
                     value
                 };
                 if w.is_null() {
@@ -1186,8 +1152,7 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
         {
             {
                 let o: *mut Json = create(p, c"openings".as_ptr().cast_mut(), null_mut::<i8>());
-                let window: bool =
-                    (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).window;
+                let window: bool = cuts[i as usize].window;
                 setstr(
                     o,
                     c"kind".as_ptr().cast_mut(),
@@ -1206,11 +1171,7 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
                         c"hinged".as_ptr().cast_mut()
                     },
                 );
-                setnum(
-                    o,
-                    c"width".as_ptr().cast_mut(),
-                    (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).width,
-                );
+                setnum(o, c"width".as_ptr().cast_mut(), cuts[i as usize].width);
                 setnum(
                     o,
                     c"height".as_ptr().cast_mut(),
@@ -1229,21 +1190,17 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
                         0
                     }) as f64,
                 );
-                if (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).reverse {
+                if cuts[i as usize].reverse {
                     setbool(o, c"swingRight".as_ptr().cast_mut(), true);
                 }
-                if (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).hinge {
+                if cuts[i as usize].hinge {
                     setbool(o, c"hingeAtB".as_ptr().cast_mut(), true);
                 }
                 if !place_opening(
                     p,
-                    *(&raw mut walls as *mut *mut Json).offset(
-                        (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).wall
-                            as isize,
-                    ),
+                    walls[cuts[i as usize].wall as usize],
                     o,
-                    (*(&raw mut cuts as *mut TemplatesRecord387).offset(i as isize)).offset
-                        * 12.0f64,
+                    cuts[i as usize].offset * 12.0f64,
                 ) {
                     drop(p);
                     return null_mut::<Json>();
@@ -1260,46 +1217,44 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
         pub name: *mut i8,
         pub type_: *mut i8,
     }
-    static mut rooms: [TemplatesRecord425; 6] = unsafe {
-        [
-            TemplatesRecord425 {
-                x: 12.0f64,
-                y: 8.0f64,
-                name: c"Great Room".as_ptr().cast_mut(),
-                type_: c"living".as_ptr().cast_mut(),
-            },
-            TemplatesRecord425 {
-                x: 29.0f64,
-                y: 7.0f64,
-                name: c"Bedroom 2".as_ptr().cast_mut(),
-                type_: c"bedroom".as_ptr().cast_mut(),
-            },
-            TemplatesRecord425 {
-                x: 39.0f64,
-                y: 7.0f64,
-                name: c"Bath".as_ptr().cast_mut(),
-                type_: c"bath".as_ptr().cast_mut(),
-            },
-            TemplatesRecord425 {
-                x: 34.0f64,
-                y: 16.5f64,
-                name: c"Hall".as_ptr().cast_mut(),
-                type_: c"hall".as_ptr().cast_mut(),
-            },
-            TemplatesRecord425 {
-                x: 29.0f64,
-                y: 25.0f64,
-                name: c"Bedroom 3".as_ptr().cast_mut(),
-                type_: c"bedroom".as_ptr().cast_mut(),
-            },
-            TemplatesRecord425 {
-                x: 39.0f64,
-                y: 25.0f64,
-                name: c"Primary Bedroom".as_ptr().cast_mut(),
-                type_: c"bedroom".as_ptr().cast_mut(),
-            },
-        ]
-    };
+    const ROOMS: [TemplatesRecord425; 6] = [
+        TemplatesRecord425 {
+            x: 12.0f64,
+            y: 8.0f64,
+            name: c"Great Room".as_ptr().cast_mut(),
+            type_: c"living".as_ptr().cast_mut(),
+        },
+        TemplatesRecord425 {
+            x: 29.0f64,
+            y: 7.0f64,
+            name: c"Bedroom 2".as_ptr().cast_mut(),
+            type_: c"bedroom".as_ptr().cast_mut(),
+        },
+        TemplatesRecord425 {
+            x: 39.0f64,
+            y: 7.0f64,
+            name: c"Bath".as_ptr().cast_mut(),
+            type_: c"bath".as_ptr().cast_mut(),
+        },
+        TemplatesRecord425 {
+            x: 34.0f64,
+            y: 16.5f64,
+            name: c"Hall".as_ptr().cast_mut(),
+            type_: c"hall".as_ptr().cast_mut(),
+        },
+        TemplatesRecord425 {
+            x: 29.0f64,
+            y: 25.0f64,
+            name: c"Bedroom 3".as_ptr().cast_mut(),
+            type_: c"bedroom".as_ptr().cast_mut(),
+        },
+        TemplatesRecord425 {
+            x: 39.0f64,
+            y: 25.0f64,
+            name: c"Primary Bedroom".as_ptr().cast_mut(),
+            type_: c"bedroom".as_ptr().cast_mut(),
+        },
+    ];
     {
         let mut i: i32 = 0;
         while (i
@@ -1310,23 +1265,10 @@ pub unsafe extern "C" fn sample_plan() -> *mut Json {
                 setpt(
                     tag,
                     c"at".as_ptr().cast_mut(),
-                    v(
-                        (*(&raw mut rooms as *mut TemplatesRecord425).offset(i as isize)).x
-                            * 12.0f64,
-                        (*(&raw mut rooms as *mut TemplatesRecord425).offset(i as isize)).y
-                            * 12.0f64,
-                    ),
+                    v(ROOMS[i as usize].x * 12.0f64, ROOMS[i as usize].y * 12.0f64),
                 );
-                setstr(
-                    tag,
-                    c"name".as_ptr().cast_mut(),
-                    (*(&raw mut rooms as *mut TemplatesRecord425).offset(i as isize)).name,
-                );
-                setstr(
-                    tag,
-                    c"type".as_ptr().cast_mut(),
-                    (*(&raw mut rooms as *mut TemplatesRecord425).offset(i as isize)).type_,
-                );
+                setstr(tag, c"name".as_ptr().cast_mut(), ROOMS[i as usize].name);
+                setstr(tag, c"type".as_ptr().cast_mut(), ROOMS[i as usize].type_);
             }
             i += 1;
         }
@@ -1428,17 +1370,15 @@ unsafe fn simplify_name(out: *mut i8, mut in_: *mut i8) {
             }
             if space {
                 (*out.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = 32 as i8;
             }
             space = false;
             (*out.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+                let old = n;
+                n += 1;
                 old
             } as isize)) = *in_;
         }
@@ -1487,21 +1427,21 @@ unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -
             path: c"name".as_ptr().cast_mut(),
             label: wide_ptr!("Name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Template"),
             path: c"description".as_ptr().cast_mut(),
             label: wide_ptr!("Description"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Template"),
             path: c"keep".as_ptr().cast_mut(),
             label: wide_ptr!("Include the drawing"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Template"),
@@ -1512,14 +1452,14 @@ unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -
                 wide_ptr!("Default for U.S. plans")
             },
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Template"),
             path: c"open".as_ptr().cast_mut(),
             label: wide_ptr!("Start a new plan after saving"),
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1536,7 +1476,7 @@ unsafe fn edit_template(owner: *mut c_void, t: *mut Json, open_new: *mut bool) -
             ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32)
         }),
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     let mut result: *mut Json = null_mut::<Json>();
     if inspect_settings(&raw mut ui) {
@@ -1665,7 +1605,7 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut system as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -1676,7 +1616,7 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut h as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -1687,7 +1627,7 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut f as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -1698,7 +1638,7 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: &raw mut d as *mut i8,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -1706,7 +1646,7 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
             label: wide_ptr!("Default settings"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -1714,14 +1654,14 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
             label: &raw mut types as *mut u16,
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
             path: c"layers".as_ptr().cast_mut(),
             label: &raw mut sets as *mut u16,
             type_: CHECK_BOX,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -1732,7 +1672,7 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Replace definitions and keep links.".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Import"),
@@ -1743,7 +1683,7 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
             min: 0.0f64,
             max: 0.0f64,
             options: c"Layer sets stay in place after Undo.".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -1752,7 +1692,7 @@ unsafe fn import_options(owner: *mut c_void, p: *mut Json) {
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
         owner: owner,
-        ..zeroed()
+        ..Default::default()
     };
     if inspect_settings(&raw mut ui) {
         let config: bool = option(pick, c"settings".as_ptr().cast_mut(), true);
@@ -1793,7 +1733,7 @@ unsafe fn confirm_save_defaults(owner: *mut c_void, p: *mut Json, import: bool) 
         ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
         text(mine, c"saved".as_ptr().cast_mut()),
     );
-    (*(&raw mut date as *mut u16).offset(10isize)) = 0u16;
+    date[10] = 0u16;
     swprintf(  &raw mut prompt  as *mut u16 , (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls My Defaults for %ls plans%ls%ls?\n\nCeiling height %ls\nFloor structure %ls\n%d wall types, location and plan settings"),  if ! mine .is_null() { wide_ptr!("Replace") } else { (if  (import as i32) != 0  { wide_ptr!("Import") } else { wide_ptr!("Save") }) } ,  if  (metric_plan(p) as i32) != 0  { wide_ptr!("metric") } else { wide_ptr!("U.S.") } ,  if  ( *( &raw mut date  as *mut u16)  as i32) != 0  { wide_ptr!(" saved on ") } else { wide_ptr!("") } ,   &raw mut date  as *mut u16 ,   &raw mut height  as *mut u16 ,   &raw mut depth  as *mut u16 , count(get(p, c"wallTypes".as_ptr().cast_mut())));
     if native_prompt(
         owner,
@@ -1931,14 +1871,10 @@ unsafe fn read_template(owner: *mut c_void, mode: i32) -> *mut Json {
                     );
                     let mut keep: usize = 1023usize - strlen(&raw mut suffix as *mut i8);
                     if strlen(&raw mut name as *mut i8) > keep {
-                        while keep != 0
-                            && (((*(&raw mut name as *mut i8).offset(keep as isize) as u8) as i32)
-                                & 192)
-                                == 128
-                        {
+                        while keep != 0 && (((name[keep as usize] as u8) as i32) & 192) == 128 {
                             keep -= 1;
                         }
-                        (*(&raw mut name as *mut i8).offset(keep as isize)) = 0 as i8;
+                        name[keep as usize] = 0 as i8;
                     }
                     snprintf(
                         &raw mut candidate as *mut i8,
@@ -2101,7 +2037,7 @@ unsafe fn export_defaults(saved: bool, metric: bool) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct TemplatePreview {
     pub plan: *mut Json,
     pub main: *mut Json,
@@ -2144,14 +2080,12 @@ unsafe fn plant_radius(o: *mut Json, site: *mut Json) -> f64 {
     ) / 2.0f64;
 }
 
-static mut site_groups: [*mut i8; 4] = unsafe {
-    [
-        c"terrain".as_ptr().cast_mut(),
-        c"paved".as_ptr().cast_mut(),
-        c"propertyLines".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-    ]
-};
+const SITE_GROUPS: [*mut i8; 4] = [
+    c"terrain".as_ptr().cast_mut(),
+    c"paved".as_ptr().cast_mut(),
+    c"propertyLines".as_ptr().cast_mut(),
+    c"fences".as_ptr().cast_mut(),
+];
 unsafe fn preview_path(p: *mut Json, group: i32, i: i32) -> *mut Json {
     if group == 0 {
         return copy(get(
@@ -2159,13 +2093,7 @@ unsafe fn preview_path(p: *mut Json, group: i32, i: i32) -> *mut Json {
             c"perimeter".as_ptr().cast_mut(),
         ));
     }
-    let obj: *mut Json = at(
-        get(
-            p,
-            *(&raw mut site_groups as *mut *mut i8).offset(group as isize),
-        ),
-        i,
-    );
+    let obj: *mut Json = at(get(p, SITE_GROUPS[group as usize]), i);
     return if group == 1 {
         site_polygon(obj)
     } else {
@@ -2178,7 +2106,7 @@ unsafe fn preview_template(v0: *mut TemplatePreview, p: *mut Json) {
     free((*v0).corners as *mut c_void);
     (*v0) = TemplatePreview {
         plan: p,
-        ..zeroed()
+        ..Default::default()
     };
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
@@ -2292,10 +2220,7 @@ unsafe fn preview_template(v0: *mut TemplatePreview, p: *mut Json) {
         while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
                 let n: i32 = if k != 0 {
-                    count(get(
-                        p,
-                        *(&raw mut site_groups as *mut *mut i8).offset(k as isize),
-                    ))
+                    count(get(p, SITE_GROUPS[k as usize]))
                 } else {
                     1
                 };
@@ -2345,7 +2270,7 @@ struct Thumbnail {
     pub center: V,
     pub zoom: f64,
 }
-unsafe fn thumb_pixel(t: Thumbnail, p: V) -> tagPOINT {
+fn thumb_pixel(t: Thumbnail, p: V) -> tagPOINT {
     let q: V = add(t.center, mul(sub(p, t.origin), t.zoom));
     return tagPOINT {
         x: round(clamp(q.x, -100000i32 as f64, 100000.0f64)) as i32,
@@ -2365,7 +2290,7 @@ unsafe fn thumb_shape(
     if n < 2 {
         return;
     }
-    let mut local: [tagPOINT; 8] = [zeroed::<tagPOINT>(); 8];
+    let mut local: [tagPOINT; 8] = [tagPOINT::default(); 8];
     let q: *mut tagPOINT = ((if n <= 7 {
         ((&raw mut local as *mut tagPOINT) as *mut c_void)
     } else {
@@ -2488,13 +2413,10 @@ unsafe fn paint_template(dc: *mut c_void, mut r: tagRECT, v0: *mut TemplatePrevi
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let objects: *mut Json = get(
-                    p,
-                    *(&raw mut site_groups as *mut *mut i8).offset(k as isize),
-                );
+                let objects: *mut Json = get(p, SITE_GROUPS[k as usize]);
                 let n: i32 = if k != 0 { count(objects) } else { 1 };
                 let dash: *mut c_void = (if k == 2 {
-                    CreatePen(3, 1, *(&raw mut site as *mut u32).offset(k as isize))
+                    CreatePen(3, 1, site[k as usize])
                 } else {
                     null_mut::<c_void>()
                 });
@@ -2512,7 +2434,7 @@ unsafe fn paint_template(dc: *mut c_void, mut r: tagRECT, v0: *mut TemplatePrevi
                                 null_mut::<V>(),
                                 path,
                                 count(path),
-                                *(&raw mut site as *mut u32).offset(k as isize),
+                                site[k as usize],
                                 k >= 2,
                                 flag(at(objects, i), c"closed".as_ptr().cast_mut()),
                             );
@@ -2601,7 +2523,7 @@ unsafe fn paint_template(dc: *mut c_void, mut r: tagRECT, v0: *mut TemplatePrevi
                 }
                 let x: f64 = num(op, c"offset".as_ptr().cast_mut());
                 let width0: f64 = num(op, c"width".as_ptr().cast_mut()) / 2.0f64;
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 section_corners(
                     p,
                     w,
@@ -2949,7 +2871,7 @@ unsafe fn template_options(h: *mut c_void, d: *mut TemplateDialog) {
         ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
         text(mine, c"saved".as_ptr().cast_mut()),
     );
-    (*(&raw mut date as *mut u16).offset(10isize)) = 0u16;
+    date[10] = 0u16;
     swprintf(
         &raw mut hint as *mut u16,
         (((size_of::<[u16; 160]>() / size_of::<u16>()) as i32) as usize),
@@ -3177,70 +3099,68 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut TemplateDialog);
     if msg == 272u32 {
-        static mut anchors: [DialogAnchor; 15] = unsafe {
-            [
-                DialogAnchor {
-                    id: 11,
-                    flags: GROW_Y,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 21,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 22,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 23,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static mut anchors: [DialogAnchor; 15] = [
+            DialogAnchor {
+                id: 11,
+                flags: GROW_Y,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 21,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 22,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 23,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         let mut groups: [*mut u16; 4] = [
             wide_ptr!("All templates"),
             wide_ptr!("U.S. units"),
@@ -3262,13 +3182,7 @@ unsafe extern "C" fn template_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[*mut u16; 4]>() / size_of::<*mut u16>()) as i32)) {
-                SendDlgItemMessageW(
-                    h,
-                    10,
-                    323u32,
-                    0u64,
-                    *(&raw mut groups as *mut *mut u16).offset(i as isize) as i64,
-                );
+                SendDlgItemMessageW(h, 10, 323u32, 0u64, groups[i as usize] as i64);
                 i += 1;
             }
         }

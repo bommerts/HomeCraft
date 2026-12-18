@@ -1,6 +1,6 @@
 use crate::*;
 unsafe fn view_size(three: bool) -> tagSIZE {
-    let mut r: tagRECT = zeroed::<tagRECT>();
+    let mut r: tagRECT = tagRECT::default();
     let window: *mut c_void = if (three as i32) != 0 {
         app.gl
     } else {
@@ -29,7 +29,7 @@ unsafe fn view_size(three: bool) -> tagSIZE {
 pub unsafe extern "C" fn image_layout(o: *mut Json, three: bool, out: *mut ImageLayout) -> bool {
     (*out) = ImageLayout {
         level: app.level,
-        ..zeroed()
+        ..Default::default()
     };
     let mut size: tagSIZE = view_size(three);
     if three {
@@ -127,7 +127,7 @@ pub unsafe extern "C" fn image_layout(o: *mut Json, three: bool, out: *mut Image
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Picture {
     pub size: ImageLayout,
     pub saved: PlanWindow,
@@ -201,7 +201,7 @@ unsafe fn open_picture(
     (*im) = Picture {
         size: size,
         first: -1i32,
-        ..zeroed()
+        ..Default::default()
     };
     let w: i32 = size.width;
     let h: i32 = size.height;
@@ -253,9 +253,9 @@ unsafe fn open_picture(
             biHeight: -lines,
             biPlanes: 1u16,
             biBitCount: 32u16,
-            ..zeroed()
+            ..Default::default()
         },
-        ..zeroed()
+        ..Default::default()
     };
     (*im).bitmap = CreateDIBSection(
         (*im).dc,
@@ -318,7 +318,7 @@ unsafe extern "C" fn picture_rows(source: *mut c_void, y: i32, lines: i32) -> *m
 }
 
 unsafe fn save_layout(path: *mut u16, o: *mut Json, size: ImageLayout, three: bool) -> bool {
-    let mut im: Picture = zeroed::<Picture>();
+    let mut im: Picture = Picture::default();
     if !open_picture(&raw mut im, size, o, three, false) {
         return false;
     }
@@ -337,7 +337,7 @@ unsafe fn save_layout(path: *mut u16, o: *mut Json, size: ImageLayout, three: bo
 
 #[no_mangle]
 pub unsafe extern "C" fn save_view_image(path: *mut u16, o: *mut Json, three: bool) -> bool {
-    let mut size: ImageLayout = zeroed::<ImageLayout>();
+    let mut size: ImageLayout = ImageLayout::default();
     return (image_layout(o, three, &raw mut size) as i32) != 0
         && (save_layout(path, o, size, three) as i32) != 0;
 }
@@ -359,7 +359,7 @@ pub unsafe extern "C" fn capture_picture(
             width: w,
             height: h,
             level: app.level,
-            ..zeroed()
+            ..Default::default()
         },
         true,
     );
@@ -377,7 +377,7 @@ pub unsafe extern "C" fn write_current_png(f: *mut c_void) -> bool {
         logical_width: 1600,
         logical_height: 1200,
         zoom: 1.0f64,
-        ..zeroed()
+        ..Default::default()
     };
     if three {
         let current: tagSIZE = view_size(true);
@@ -385,7 +385,7 @@ pub unsafe extern "C" fn write_current_png(f: *mut c_void) -> bool {
         size.width = fmax(1.0f64, round((current.cx as f64) * ratio)) as i32;
         size.height = fmax(1.0f64, round((current.cy as f64) * ratio)) as i32;
     }
-    let mut im: Picture = zeroed::<Picture>();
+    let mut im: Picture = Picture::default();
     if !open_picture(&raw mut im, size, null_mut::<Json>(), three, true) {
         return false;
     }
@@ -441,7 +441,7 @@ pub unsafe extern "C" fn choose_picture_path(
 unsafe extern "C" fn image_edit(h: *mut c_void, edits: *mut Json, context: *mut c_void) {
     let o: *mut Json = copy(context as *mut Json);
     merge_fields(o, edits);
-    let mut size: ImageLayout = zeroed::<ImageLayout>();
+    let mut size: ImageLayout = ImageLayout::default();
     let mut summary: [u16; 160] = [0; 160];
     let ok: bool = image_layout(o, false, &raw mut size);
     if ok {
@@ -465,9 +465,9 @@ unsafe extern "C" fn image_edit(h: *mut c_void, edits: *mut Json, context: *mut 
 
 #[no_mangle]
 pub unsafe extern "C" fn export_plan_image() -> bool {
-    static mut image_format: [i8; 8] = unsafe { [112i8, 110, 103, 0, 0, 0, 0, 0] };
-    static mut area: [i8; 8] = unsafe { [102i8, 108, 111, 111, 114, 0, 0, 0] };
-    static mut zoom_choice: [i8; 8] = unsafe { [50i8, 0, 0, 0, 0, 0, 0, 0] };
+    static mut image_format: [i8; 8] = [112i8, 110, 103, 0, 0, 0, 0, 0];
+    static mut area: [i8; 8] = [102i8, 108, 111, 111, 114, 0, 0, 0];
+    static mut zoom_choice: [i8; 8] = [50i8, 0, 0, 0, 0, 0, 0, 0];
     let o: *mut Json = node(OBJECT);
     setstr(
         o,
@@ -497,7 +497,7 @@ pub unsafe extern "C" fn export_plan_image() -> bool {
         options: c"png=PNG (lossless)|jpg=JPEG (smaller)|webp=WebP"
             .as_ptr()
             .cast_mut(),
-        ..zeroed()
+        ..Default::default()
     };
     let mut floor_fields: [Setting; 5] = [
         Setting {
@@ -522,7 +522,7 @@ pub unsafe extern "C" fn export_plan_image() -> bool {
             options: c"floor=Entire floor|view=Current plan view"
                 .as_ptr()
                 .cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Image"),
@@ -544,7 +544,7 @@ pub unsafe extern "C" fn export_plan_image() -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"1=1x|2=2x|4=4x".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         format,
     ];
@@ -554,7 +554,7 @@ pub unsafe extern "C" fn export_plan_image() -> bool {
         fields: &raw mut floor_fields as *mut Setting,
         count: ((size_of::<[Setting; 5]>() / size_of::<Setting>()) as i32),
         owner: app.main,
-        ..zeroed()
+        ..Default::default()
     };
     ui.context = o as *mut c_void;
     ui.on_edit = image_edit as *mut c_void;

@@ -28,29 +28,23 @@ struct SvgTargetOps {
 struct SvgTarget {
     pub methods: *mut SvgTargetOps,
 }
-static mut iid_factory: _GUID = unsafe {
-    _GUID {
-        Data1: 102048327u32,
-        Data2: 28496u16,
-        Data3: 18010u16,
-        Data4: [146u8, 69u8, 17u8, 139u8, 253u8, 59u8, 96u8, 7u8],
-    }
+static mut iid_factory: _GUID = _GUID {
+    Data1: 102048327u32,
+    Data2: 28496u16,
+    Data3: 18010u16,
+    Data4: [146u8, 69u8, 17u8, 139u8, 253u8, 59u8, 96u8, 7u8],
 };
-static mut iid_context: _GUID = unsafe {
-    _GUID {
-        Data1: 2016858696u32,
-        Data2: 26828u16,
-        Data3: 19958u16,
-        Data4: [185u8, 232u8, 222u8, 153u8, 27u8, 246u8, 46u8, 183u8],
-    }
+static mut iid_context: _GUID = _GUID {
+    Data1: 2016858696u32,
+    Data2: 26828u16,
+    Data3: 19958u16,
+    Data4: [185u8, 232u8, 222u8, 153u8, 27u8, 246u8, 46u8, 183u8],
 };
-static mut iid_reader: _GUID = unsafe {
-    _GUID {
-        Data1: 1920597121u32,
-        Data2: 28829u16,
-        Data3: 16533u16,
-        Data4: [182u8, 61u8, 105u8, 254u8, 75u8, 13u8, 144u8, 48u8],
-    }
+static mut iid_reader: _GUID = _GUID {
+    Data1: 1920597121u32,
+    Data2: 28829u16,
+    Data3: 16533u16,
+    Data4: [182u8, 61u8, 105u8, 254u8, 75u8, 13u8, 144u8, 48u8],
 };
 unsafe fn svg_length(s: *mut u16) -> f64 {
     let mut end: *mut u16 = null_mut::<u16>();
@@ -94,17 +88,10 @@ unsafe fn svg_box(mut s: *mut u16) -> V {
                     *place
                 };
                 let mut end: *mut u16 = null_mut::<u16>();
-                (*(&raw mut values as *mut f64).offset(i as isize)) = wcstod(s, &raw mut end);
+                values[i as usize] = wcstod(s, &raw mut end);
                 if (end == s
-                    || !(fpclassify(
-                        2,
-                        1,
-                        -1i32,
-                        -2i32,
-                        0,
-                        *(&raw mut values as *mut f64).offset(i as isize) as f64,
-                    ) <= 0)
-                    || fabs(*(&raw mut values as *mut f64).offset(i as isize)) > 1000000000.0f64)
+                    || !(fpclassify(2, 1, -1i32, -2i32, 0, values[i as usize] as f64) <= 0)
+                    || fabs(values[i as usize]) > 1000000000.0f64)
                 {
                     return v(0.0f64, 0.0f64);
                 }
@@ -113,13 +100,8 @@ unsafe fn svg_box(mut s: *mut u16) -> V {
             i += 1;
         }
     }
-    return if (*(&raw mut values as *mut f64).offset(2isize)) > 0.0f64
-        && (*(&raw mut values as *mut f64).offset(3isize)) > 0.0f64
-    {
-        v(
-            *(&raw mut values as *mut f64).offset(2isize),
-            *(&raw mut values as *mut f64).offset(3isize),
-        )
+    return if values[2] > 0.0f64 && values[3] > 0.0f64 {
+        v(values[2], values[3])
     } else {
         v(0.0f64, 0.0f64)
     };
@@ -162,7 +144,7 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
     let mut hr: i32 = 0;
     let mut w: f64 = 0.0f64;
     let mut h: f64 = 0.0f64;
-    let mut box_: V = zeroed::<V>();
+    let mut box_: V = V::default();
     let mut elements: i32 = 0;
     let mut attrs: i32 = 0;
     'cycle1: while ((valid as i32) != 0
@@ -187,9 +169,8 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
         let mut name: *mut u16 = null_mut::<u16>();
         let mut value: *mut u16 = null_mut::<u16>();
         if {
-            let place = &raw mut elements;
-            *place += 1;
-            *place
+            elements += 1;
+            elements
         } > 50000
             || transmute::<
                 *mut c_void,
@@ -209,9 +190,8 @@ unsafe fn svg_viewport(src: *mut IStream, size: *mut D2D_SIZE_F) -> bool {
         )(reader);
         'cycle2: while hr == 0 {
             if {
-                let place = &raw mut attrs;
-                *place += 1;
-                *place
+                attrs += 1;
+                attrs
             } > 300000
                 || transmute::<
                     *mut c_void,
@@ -312,7 +292,7 @@ unsafe fn draw_vector(
     let mut t: *mut SvgTarget = null_mut::<SvgTarget>();
     let mut target: *mut IUnknown = null_mut::<IUnknown>();
     let mut doc: *mut IUnknown = null_mut::<IUnknown>();
-    let mut p: D2D1_RENDER_TARGET_PROPERTIES = zeroed::<D2D1_RENDER_TARGET_PROPERTIES>();
+    let mut p: D2D1_RENDER_TARGET_PROPERTIES = D2D1_RENDER_TARGET_PROPERTIES::default();
     p.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
     p.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
     p.dpiX = {
@@ -428,7 +408,7 @@ pub unsafe extern "C" fn svg_picture(
         return false;
     }
     let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
-    let mut size: D2D_SIZE_F = zeroed::<D2D_SIZE_F>();
+    let mut size: D2D_SIZE_F = D2D_SIZE_F::default();
     let mut ok: bool = (transmute::<
         *mut c_void,
         unsafe extern "C" fn(*mut IStream, *mut tagSTATSTG, u32) -> i32,
@@ -640,9 +620,8 @@ return false;
                         n += added as usize;
                         if ((*types.offset(i as isize) as i32) & 1) != 0 {
                             (*path.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = 90 as i8;
                         }
@@ -674,42 +653,40 @@ return false;
 }
 
 unsafe fn dark_ink(data: *mut i8) {
-    static mut palette: [[*mut i8; 2]; 8] = unsafe {
+    static mut palette: [[*mut i8; 2]; 8] = [
         [
-            [
-                c"#3a3f46".as_ptr().cast_mut(),
-                c"#d9dde2".as_ptr().cast_mut(),
-            ],
-            [
-                c"#6c737c".as_ptr().cast_mut(),
-                c"#a6adb5".as_ptr().cast_mut(),
-            ],
-            [
-                c"#ffffff".as_ptr().cast_mut(),
-                c"#474b51".as_ptr().cast_mut(),
-            ],
-            [
-                c"#dde1e6".as_ptr().cast_mut(),
-                c"#5a6068".as_ptr().cast_mut(),
-            ],
-            [
-                c"#c6e6fa".as_ptr().cast_mut(),
-                c"#4f7894".as_ptr().cast_mut(),
-            ],
-            [
-                c"#a8cdf4".as_ptr().cast_mut(),
-                c"#4d7aa8".as_ptr().cast_mut(),
-            ],
-            [
-                c"#c7c3b8".as_ptr().cast_mut(),
-                c"#8d8a82".as_ptr().cast_mut(),
-            ],
-            [
-                c"#334155".as_ptr().cast_mut(),
-                c"#d9dde2".as_ptr().cast_mut(),
-            ],
-        ]
-    };
+            c"#3a3f46".as_ptr().cast_mut(),
+            c"#d9dde2".as_ptr().cast_mut(),
+        ],
+        [
+            c"#6c737c".as_ptr().cast_mut(),
+            c"#a6adb5".as_ptr().cast_mut(),
+        ],
+        [
+            c"#ffffff".as_ptr().cast_mut(),
+            c"#474b51".as_ptr().cast_mut(),
+        ],
+        [
+            c"#dde1e6".as_ptr().cast_mut(),
+            c"#5a6068".as_ptr().cast_mut(),
+        ],
+        [
+            c"#c6e6fa".as_ptr().cast_mut(),
+            c"#4f7894".as_ptr().cast_mut(),
+        ],
+        [
+            c"#a8cdf4".as_ptr().cast_mut(),
+            c"#4d7aa8".as_ptr().cast_mut(),
+        ],
+        [
+            c"#c7c3b8".as_ptr().cast_mut(),
+            c"#8d8a82".as_ptr().cast_mut(),
+        ],
+        [
+            c"#334155".as_ptr().cast_mut(),
+            c"#d9dde2".as_ptr().cast_mut(),
+        ],
+    ];
     {
         let mut p: *mut i8 = strchr(data, 35);
         while !p.is_null() {
@@ -780,9 +757,8 @@ unsafe fn icon_markup(data: *mut u8, bytes: usize, dark: bool) -> *mut IStream {
         let end: *mut i8 = strstr(tag, c"</text>".as_ptr().cast_mut());
         ok = (!end.is_null()
             && {
-                let place = &raw mut captions;
-                *place += 1;
-                *place
+                captions += 1;
+                captions
             } <= 512
             && (icon_write(stream, p, tag.offset_from(p) as usize) as i32) != 0
             && (icon_caption(dc, stream, tag) as i32) != 0);

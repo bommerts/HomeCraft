@@ -24,11 +24,24 @@ OpenGL declarations in `src/sys.rs` also cover the C runtime used for
 allocation, formatting and file operations. Check pointer lifetimes at
 each call, especially when a callback can replace the current document.
 
-The JSON implementation in `src/json.rs` owns each editable node's
-children and strings. Copy library data into a plan before changing it.
-The library uses one read-only allocation shared by all its nodes.
+Each editable JSON node owns its children and strings. Use `PlanRef`
+from `src/json.rs` for read-only calculations. Its unsafe constructor
+requires the original tree to remain alive and unchanged for the whole
+borrow. End the borrow before editing or calling back into the editor.
+Copy library data into a plan before changing it. The library uses one
+read-only allocation shared by all its nodes.
 `src/files.rs` reads plans and stages file writes in temporary files
 before replacing the destination.
+
+Geometry and terrain calculations work on slices and owned buffers.
+Keep each scene's typed triangle callback paired with its original context.
+Release terrain through `terrain_free`, which also frees cached contours
+and grading profiles. The field dimensions must stay unchanged.
+
+Render workers own their jobs and publish completed preview images under
+a lock. Stopping a preview cancels the job and joins its worker before
+the editor releases its resources. Check the thread ownership rules in
+`src/render.rs` before adding pointers to a render job.
 
 ## Offline resources
 

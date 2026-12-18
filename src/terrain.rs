@@ -1,665 +1,628 @@
+//! The ground surface: survey interpolation, landforms, graded paths, the
+//! building pad and the triangles drawn from them.
+//!
+//! Plans and scenes arrive as raw pointers through the C interface. Each entry
+//! point copies the outlines it needs, and the solver works on owned buffers.
 use crate::*;
-const MAX_SAMPLES: i32 = 320;
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct TerrainBand {
-    pub next: *mut TerrainBand,
-    pub id: *mut i8,
-    pub points: *mut V,
-    pub count: i32,
-    pub n: i32,
-    pub ds: f64,
-    pub z: *mut f64,
+use std::cmp::Ordering;
+use std::ffi::{CStr, CString};
+
+const MAX_SAMPLES: usize = 320;
+const DENSE_SAMPLES: usize = 6000;
+const COORDINATE_LIMIT: f64 = 10000000.0;
+const OUTLINE_LIMIT: usize = 8192;
+const TRIANGLE_LIMIT: usize = 1500000;
+const BAND_SAMPLE_LIMIT: i32 = 1048576;
+const ORIGIN: V = V { x: 0.0, y: 0.0 };
+const NO_BOUNDS: Bounds = Bounds {
+    lo: ORIGIN,
+    hi: ORIGIN,
+    valid: false,
+};
+
+type TriangleVisitor = unsafe extern "C" fn(*mut c_void, V, V, V);
+type SegmentVisitor = unsafe extern "C" fn(*mut c_void, V, V, f64, bool);
+
+/// The graded profile along one paved path. The field owns a list of these,
+/// newest first.
+struct TerrainBand {
+    next: Option<Box<TerrainBand>>,
+    id: CString,
+    points: Vec<V>,
+    ds: f64,
+    /// One more height than there are steps of `ds`.
+    z: Vec<f64>,
 }
-#[repr(C)]
+
 #[derive(Copy, Clone)]
 struct Sample {
-    pub p: V,
-    pub z: f64,
-    pub t: f64,
+    p: V,
+    z: f64,
+    t: f64,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Surface {
-    pub sample: [Sample; 320],
-    pub n: i32,
-    pub center: V,
-    pub axis: V,
-    pub scale: f64,
-    pub weights: [f64; 323],
-    pub line: bool,
-    pub spline: bool,
+
+/// The JSON lookups only read their key, though the C interface takes it as
+/// a mutable pointer.
+const fn key(name: &CStr) -> *mut i8 {
+    name.as_ptr().cast_mut()
 }
-#[no_mangle]
-pub unsafe extern "C" fn site_floor(p: *mut Json) -> *mut Json {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            if is(
-                at(levels, i),
-                c"kind".as_ptr().cast_mut(),
-                c"floor".as_ptr().cast_mut(),
-            ) {
-                return at(levels, i);
-            }
-            i += 1;
+
+/// Order numbers without separating the two zeros.
+pub(crate) fn ascending(a: f64, b: f64) -> Ordering {
+    (a + 0.0).total_cmp(&(b + 0.0))
+}
+
+fn nearest(p: V, a: V, b: V) -> V {
+    // SAFETY: `closest` takes and returns plain values.
+    unsafe { closest(p, a, b) }
+}
+
+fn extend(b: &mut Bounds, p: V) {
+    // SAFETY: `include` only updates the bounds, which are borrowed exclusively.
+    unsafe { include(b, p) }
+}
+
+fn bounds_of(points: &[V]) -> Bounds {
+    let mut b = NO_BOUNDS;
+    for &p in points {
+        extend(&mut b, p);
+    }
+    b
+}
+
+fn within(p: V, ring: &[V]) -> bool {
+    // SAFETY: `inside` only reads the points of the borrowed slice.
+    unsafe { inside(p, ring.as_ptr().cast_mut(), ring.len() as i32) }
+}
+
+fn label_point(ring: &[V]) -> V {
+    let points = ring.as_ptr().cast_mut();
+    let n = ring.len() as i32;
+    // SAFETY: both functions only read the points of the borrowed slice.
+    unsafe { polygon_label(points, n, ring_area(points, n)) }
+}
+
+/// # Safety
+/// `ring` must be null or a live JSON node.
+pub(crate) unsafe fn outline_points(ring: *mut Json) -> Vec<V> {
+    (0..count(ring)).map(|i| xy(at(ring, i))).collect()
+}
+
+/// # Safety
+/// `rings` must be null or a live JSON node.
+unsafe fn outlines(rings: *mut Json) -> Vec<Vec<V>> {
+    (0..count(rings))
+        .map(|i| outline_points(at(rings, i)))
+        .collect()
+}
+
+/// # Safety
+/// The caller must release the returned node or give it to a tree.
+unsafe fn outline_json(points: &[V]) -> *mut Json {
+    let ring = node(ARRAY);
+    for &p in points {
+        push(ring, point(p));
+    }
+    ring
+}
+
+/// `in_outline` for points that have already been read from the plan.
+fn in_ring(ring: &[V], q: V) -> bool {
+    let n = ring.len();
+    if !(3..=OUTLINE_LIMIT).contains(&n) {
+        return false;
+    }
+    let mut hit = false;
+    for (i, &a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % n];
+        if dist(q, nearest(q, a, b)) < 0.01 {
+            return true;
+        }
+        if (a.y > q.y) != (b.y > q.y) && a.x + ((q.y - a.y) * (b.x - a.x)) / (b.y - a.y) > q.x {
+            hit = !hit;
         }
     }
-    return at(levels, 0);
+    hit
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn site_floor(p: *mut Json) -> *mut Json {
+    let levels = get(p, key(c"levels"));
+    for i in 0..count(levels) {
+        if is(at(levels, i), key(c"kind"), key(c"floor")) {
+            return at(levels, i);
+        }
+    }
+    at(levels, 0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_building_bounds(p: *mut Json) -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
-    let homes: *mut Json = site_footprints(p);
-    {
-        let mut i: i32 = 0;
-        while i < count(homes) {
-            {
-                let ring: *mut Json = at(homes, i);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ring) {
-                        include(&raw mut b, xy(at(ring, j)));
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    let mut b = NO_BOUNDS;
+    let homes = site_footprints(p);
+    for i in 0..count(homes) {
+        let ring = at(homes, i);
+        for j in 0..count(ring) {
+            extend(&mut b, xy(at(ring, j)));
         }
     }
     drop(homes);
     if b.valid {
         return b;
     }
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !is(w, c"levelId".as_ptr().cast_mut(), id(site_floor(p))) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                include(&raw mut b, pt(w, c"a".as_ptr().cast_mut()));
-                include(&raw mut b, pt(w, c"b".as_ptr().cast_mut()));
-            }
-            i += 1;
+    let walls = get(p, key(c"walls"));
+    for i in 0..count(walls) {
+        let w = at(walls, i);
+        if is(w, key(c"levelId"), id(site_floor(p))) {
+            extend(&mut b, pt(w, key(c"a")));
+            extend(&mut b, pt(w, key(c"b")));
         }
     }
-    return b;
+    b
+}
+
+/// Enlarge small sites to a useful size and align them to whole feet.
+fn align_perimeter(b: Bounds) -> Bounds {
+    let center = mul(add(b.lo, b.hi), 0.5);
+    let mut size = sub(b.hi, b.lo);
+    let (width, height) = if size.x >= size.y {
+        (1200.0, 600.0)
+    } else {
+        (600.0, 1200.0)
+    };
+    size.x = ceil(fmax(size.x, width) / 12.0) * 12.0;
+    size.y = ceil(fmax(size.y, height) / 12.0) * 12.0;
+    let mut lo = sub(center, mul(size, 0.5));
+    lo = v(
+        floor(lo.x / 12.0 + 0.5) * 12.0,
+        floor(lo.y / 12.0 + 0.5) * 12.0,
+    );
+    if b.valid {
+        if lo.x > b.lo.x {
+            lo.x -= 12.0;
+        }
+        if lo.y > b.lo.y {
+            lo.y -= 12.0;
+        }
+        if lo.x + size.x < b.hi.x {
+            size.x += 12.0;
+        }
+        if lo.y + size.y < b.hi.y {
+            size.y += 12.0;
+        }
+    }
+    Bounds {
+        lo,
+        hi: add(lo, size),
+        valid: true,
+    }
 }
 
 unsafe fn auto_perimeter(p: *mut Json, mut b: Bounds) -> Bounds {
     if b.valid {
-        b.lo = sub(b.lo, v(300.0f64, 300.0f64));
-        b.hi = add(b.hi, v(300.0f64, 300.0f64));
+        b.lo = sub(b.lo, v(300.0, 300.0));
+        b.hi = add(b.hi, v(300.0, 300.0));
     }
-    let mut sets: [*mut i8; 4] = [
-        c"paved".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-        c"propertyLines".as_ptr().cast_mut(),
-        c"terrainWalls".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let all: *mut Json = get(p, *(&raw mut sets as *mut *mut i8).offset(k as isize));
-                {
-                    let mut i: i32 = 0;
-                    while i < count(all) {
-                        {
-                            let item: *mut Json = at(all, i);
-                            let pts: *mut Json = get(item, c"pts".as_ptr().cast_mut());
-                            let m: f64 = 60.0f64
-                                + (if (is(
-                                    item,
-                                    c"shape".as_ptr().cast_mut(),
-                                    c"line".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                {
-                                    (num(item, c"width".as_ptr().cast_mut()) * 0.5f64)
-                                } else {
-                                    0.0f64
-                                });
-                            {
-                                let mut j: i32 = 0;
-                                while j < count(pts) {
-                                    {
-                                        let q: V = xy(at(pts, j));
-                                        include(&raw mut b, sub(q, v(m, m)));
-                                        include(&raw mut b, add(q, v(m, m)));
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
+    for set in [c"paved", c"fences", c"propertyLines", c"terrainWalls"] {
+        let all = get(p, key(set));
+        for i in 0..count(all) {
+            let item = at(all, i);
+            let pts = get(item, key(c"pts"));
+            let m = 60.0
+                + if is(item, key(c"shape"), key(c"line")) {
+                    num(item, key(c"width")) * 0.5
+                } else {
+                    0.0
+                };
+            for j in 0..count(pts) {
+                let q = xy(at(pts, j));
+                extend(&mut b, sub(q, v(m, m)));
+                extend(&mut b, add(q, v(m, m)));
             }
-            k += 1;
         }
     }
-    let center: V = mul(add(b.lo, b.hi), 0.5f64);
-    let mut size: V = sub(b.hi, b.lo);
-    let wide0: bool = size.x >= size.y;
-    size.x = ceil(
-        fmax(
-            size.x,
-            (if (wide0 as i32) != 0 { 1200 } else { 600 }) as f64,
-        ) / 12.0f64,
-    ) * 12.0f64;
-    size.y = ceil(
-        fmax(
-            size.y,
-            (if (wide0 as i32) != 0 { 600 } else { 1200 }) as f64,
-        ) / 12.0f64,
-    ) * 12.0f64;
-    let mut lo: V = sub(center, mul(size, 0.5f64));
-    lo = v(
-        floor(lo.x / 12.0f64 + 0.5f64) * 12.0f64,
-        floor(lo.y / 12.0f64 + 0.5f64) * 12.0f64,
-    );
-    if b.valid {
-        if lo.x > b.lo.x {
-            lo.x -= 12.0f64;
-        }
-        if lo.y > b.lo.y {
-            lo.y -= 12.0f64;
-        }
-        if lo.x + size.x < b.hi.x {
-            size.x += 12.0f64;
-        }
-        if lo.y + size.y < b.hi.y {
-            size.y += 12.0f64;
-        }
-    }
-    b.lo = lo;
-    b.hi = add(lo, size);
-    b.valid = true;
-    return b;
+    align_perimeter(b)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_bounds(p: *mut Json) -> Bounds {
-    if flag(
-        get(p, c"terrain".as_ptr().cast_mut()),
-        c"cleared".as_ptr().cast_mut(),
-    ) {
-        return zeroed::<Bounds>();
+    if flag(get(p, key(c"terrain")), key(c"cleared")) {
+        return NO_BOUNDS;
     }
-    return site_perimeter_bounds(p);
+    site_perimeter_bounds(p)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_perimeter_bounds(p: *mut Json) -> Bounds {
-    let mut b: Bounds = zeroed::<Bounds>();
-    let terrain: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    let a: *mut Json = get(terrain, c"perimeter".as_ptr().cast_mut());
+    let terrain = get(p, key(c"terrain"));
     if terrain.is_null() || (*terrain).kind != OBJECT {
-        return b;
+        return NO_BOUNDS;
     }
+    let a = get(terrain, key(c"perimeter"));
     if count(a) < 3 {
         return auto_perimeter(p, site_building_bounds(p));
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(a) {
-            include(&raw mut b, xy(at(a, i)));
-            i += 1;
-        }
+    let mut b = NO_BOUNDS;
+    for i in 0..count(a) {
+        extend(&mut b, xy(at(a, i)));
     }
-    return b;
+    b
 }
 
 unsafe fn box_ring(b: Bounds) -> *mut Json {
-    let a: *mut Json = node(ARRAY);
-    push(a, point(b.lo));
-    push(a, point(v(b.hi.x, b.lo.y)));
-    push(a, point(b.hi));
-    push(a, point(v(b.lo.x, b.hi.y)));
-    return a;
+    outline_json(&[b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)])
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn fit_terrain(p: *mut Json) -> bool {
-    let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    let per: *mut Json = get(t, c"perimeter".as_ptr().cast_mut());
+    let t = get(p, key(c"terrain"));
+    let per = get(t, key(c"perimeter"));
     if count(per) < 3 {
         return false;
     }
-    let b: Bounds = site_building_bounds(p);
+    let b = site_building_bounds(p);
     if !b.valid {
         return false;
     }
-    let mut c: [V; 4] = [b.lo, b.hi, v(b.lo.x, b.hi.y), v(b.hi.x, b.lo.y)];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[V; 4]>() / size_of::<V>()) as i32)) {
-            if (!in_outline(per, *(&raw mut c as *mut V).offset(i as isize))
-                && site_project(
-                    per,
-                    true,
-                    *(&raw mut c as *mut V).offset(i as isize),
-                    null_mut::<f64>(),
-                    null_mut::<V>(),
-                    null_mut::<i32>(),
-                ) > 0.0001f64)
-            {
-                let mut grown: Bounds = auto_perimeter(null_mut::<Json>(), b);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(per) {
-                        include(&raw mut grown, xy(at(per, j)));
-                        j += 1;
-                    }
-                }
-                put(t, c"perimeter".as_ptr().cast_mut(), box_ring(grown));
-                return true;
-            }
-            i += 1;
+    let perimeter = outline_points(per);
+    let outside = [b.lo, b.hi, v(b.lo.x, b.hi.y), v(b.hi.x, b.lo.y)]
+        .into_iter()
+        .any(|corner| !in_ring(&perimeter, corner) && ring_distance(&perimeter, corner) > 0.0001);
+    if outside {
+        let mut grown = auto_perimeter(null_mut(), b);
+        for &q in &perimeter {
+            extend(&mut grown, q);
         }
+        put(t, key(c"perimeter"), box_ring(grown));
     }
-    return false;
+    outside
 }
 
-unsafe fn sample_at(s: *mut Surface, p: V, z: f64) {
-    if (*s).n >= MAX_SAMPLES
-        || fabs(p.x) > 10000000.0f64
-        || fabs(p.y) > 10000000.0f64
-        || fabs(z) > 10000000.0f64
-    {
-        return;
-    }
-    (*(&raw mut (*s).sample as *mut Sample).offset({
-        let place = &raw mut (*s).n;
-        let old = *place;
-        *place += 1;
-        old
-    } as isize)) = Sample {
-        p: p,
-        z: z,
-        t: 0.0f64,
-    };
-}
-
-unsafe fn basis(d: V) -> f64 {
-    let r2: f64 = dot(d, d);
-    return if r2 > 1e-20f64 {
-        (0.5f64 * r2 * log(r2))
+fn basis(d: V) -> f64 {
+    let r2 = dot(d, d);
+    if r2 > 1e-20 {
+        0.5 * r2 * log(r2)
     } else {
-        0.0f64
-    };
+        0.0
+    }
 }
 
-unsafe extern "C" fn order_sample(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut Sample)).t - (*(b as *mut Sample)).t;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+/// Solve a square system in place by elimination with partial pivoting. `a`
+/// holds one row of `b.len()` coefficients for each equation.
+fn solve(a: &mut [f64], b: &mut [f64]) -> bool {
+    let n = b.len();
+    for k in 0..n {
+        let mut pivot = k;
+        for j in k + 1..n {
+            if fabs(a[j * n + k]) > fabs(a[pivot * n + k]) {
+                pivot = j;
+            }
+        }
+        if fabs(a[pivot * n + k]) < 1e-12 {
+            return false;
+        }
+        let (solved, rest) = a.split_at_mut((k + 1) * n);
+        let lead = &mut solved[k * n + k..];
+        if pivot != k {
+            let row = (pivot - k - 1) * n;
+            lead.swap_with_slice(&mut rest[row + k..row + n]);
+            b.swap(pivot, k);
+        }
+        let known = b[k];
+        for (row, value) in rest.chunks_exact_mut(n).zip(&mut b[k + 1..]) {
+            let coeff = row[k] / lead[0];
+            for (x, y) in row[k..].iter_mut().zip(&*lead) {
+                *x -= coeff * *y;
+            }
+            *value -= coeff * known;
+        }
+    }
+    for k in (0..n).rev() {
+        let row = &a[k * n..(k + 1) * n];
+        let mut x = b[k];
+        for j in k + 1..n {
+            x -= row[j] * b[j];
+        }
+        b[k] = x / row[k];
+    }
+    true
 }
 
-unsafe fn solve(a: *mut f64, b: *mut f64, n: i32) -> bool {
-    {
-        let mut k: i32 = 0;
-        while k < n {
-            {
-                let mut i: i32 = k;
-                {
-                    let mut j: i32 = k + 1;
-                    while j < n {
-                        if fabs(*a.offset((j * n + k) as isize))
-                            > fabs(*a.offset((i * n + k) as isize))
-                        {
-                            i = j;
-                        }
-                        j += 1;
-                    }
-                }
-                if (fabs(*a.offset((i * n + k) as isize)) < 1e-12f64) {
-                    return false;
-                }
-                {
-                    let mut j: i32 = k;
-                    while j < n {
-                        {
-                            let tmp: f64 = *a.offset((i * n + j) as isize);
-                            (*a.offset((i * n + j) as isize)) = *a.offset((k * n + j) as isize);
-                            (*a.offset((k * n + j) as isize)) = tmp;
-                        }
-                        j += 1;
-                    }
-                }
-                let tmp: f64 = *b.offset(i as isize);
-                (*b.offset(i as isize)) = *b.offset(k as isize);
-                (*b.offset(k as isize)) = tmp;
-                {
-                    let mut j: i32 = k + 1;
-                    while j < n {
-                        {
-                            let coeff: f64 = (*a.offset((j * n + k) as isize))
-                                / (*a.offset((k * n + k) as isize));
-                            {
-                                let mut t: i32 = k;
-                                while t < n {
-                                    *a.offset((j * n + t) as isize) -=
-                                        coeff * (*a.offset((k * n + t) as isize));
-                                    t += 1;
-                                }
-                            }
-                            *b.offset(j as isize) -= coeff * (*b.offset(k as isize));
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    {
-        let mut k: i32 = n - 1;
-        while k >= 0 {
-            {
-                {
-                    let mut j: i32 = k + 1;
-                    while j < n {
-                        *b.offset(k as isize) -=
-                            (*a.offset((k * n + j) as isize)) * (*b.offset(j as isize));
-                        j += 1;
-                    }
-                }
-                *b.offset(k as isize) /= *a.offset((k * n + k) as isize);
-            }
-            k -= 1;
-        }
-    }
-    return true;
+/// How a fitted survey is evaluated between its samples.
+enum Fit {
+    /// Samples on a single survey line interpolate along that line.
+    Line(V),
+    /// Thin-plate weights, followed by the three plane coefficients.
+    Spline(Vec<f64>),
+    /// Inverse distance, when the spline has no solution.
+    Distance,
 }
 
-/* Normalize the horizontal coordinates before solving the thin-plate spline.
-Samples on a single survey line use linear interpolation along that line. */
+struct Surface {
+    sample: Vec<Sample>,
+    center: V,
+    scale: f64,
+    fit: Fit,
+}
 
-unsafe fn fit_surface(s: *mut Surface) {
-    let n: i32 = (*s).n;
-    if n < 2 {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*s).center = add(
-                (*s).center,
-                mul(
-                    (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).p,
-                    1.0f64 / (n as f64),
-                ),
-            );
-            i += 1;
+impl Surface {
+    fn new() -> Self {
+        Self {
+            sample: Vec::new(),
+            center: ORIGIN,
+            scale: 1.0,
+            fit: Fit::Distance,
         }
     }
-    (*s).scale = 1.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let d: V = sub(
-                    (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).p,
-                    (*s).center,
-                );
-                (*s).scale = fmax((*s).scale, fmax(fabs(d.x), fabs(d.y)));
-            }
-            i += 1;
+
+    fn add(&mut self, p: V, z: f64) {
+        if self.sample.len() >= MAX_SAMPLES
+            || fabs(p.x) > COORDINATE_LIMIT
+            || fabs(p.y) > COORDINATE_LIMIT
+            || fabs(z) > COORDINATE_LIMIT
+        {
+            return;
         }
+        self.sample.push(Sample { p, z, t: 0.0 });
     }
-    let mut xx: f64 = 0.0f64;
-    let mut xy0: f64 = 0.0f64;
-    let mut yy: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let q: V = mul(
-                    sub(
-                        (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).p,
-                        (*s).center,
-                    ),
-                    1.0f64 / (*s).scale,
-                );
-                (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).p = q;
-                xx += q.x * q.x;
-                xy0 += q.x * q.y;
-                yy += q.y * q.y;
-            }
-            i += 1;
+
+    /// Normalize the horizontal coordinates before solving the thin-plate
+    /// spline. Samples on a single survey line use linear interpolation along
+    /// that line.
+    fn solve(&mut self) {
+        let n = self.sample.len();
+        if n < 2 {
+            return;
         }
-    }
-    let mid: f64 = (xx + yy) / 2.0f64;
-    let disc: f64 = hypot((xx - yy) / 2.0f64, xy0);
-    if n == 2 || mid - disc < 1e-06f64 * (mid + disc) {
-        (*s).line = true;
-        (*s).axis = if fabs(xy0) > 1e-12f64 {
-            unit(v((mid + disc) - yy, xy0))
-        } else {
-            (if yy > xx {
-                v(0.0f64, 1.0f64)
+        for s in &self.sample {
+            self.center = add(self.center, mul(s.p, 1.0 / n as f64));
+        }
+        for s in &self.sample {
+            let d = sub(s.p, self.center);
+            self.scale = fmax(self.scale, fmax(fabs(d.x), fabs(d.y)));
+        }
+        let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+        for s in &mut self.sample {
+            let q = mul(sub(s.p, self.center), 1.0 / self.scale);
+            s.p = q;
+            xx += q.x * q.x;
+            xy += q.x * q.y;
+            yy += q.y * q.y;
+        }
+        let mid = (xx + yy) / 2.0;
+        let disc = hypot((xx - yy) / 2.0, xy);
+        if n == 2 || mid - disc < 1e-06 * (mid + disc) {
+            let axis = if fabs(xy) > 1e-12 {
+                unit(v((mid + disc) - yy, xy))
+            } else if yy > xx {
+                v(0.0, 1.0)
             } else {
-                v(1.0f64, 0.0f64)
-            })
-        };
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).t = dot(
-                    (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).p,
-                    (*s).axis,
-                );
-                i += 1;
+                v(1.0, 0.0)
+            };
+            for s in &mut self.sample {
+                s.t = dot(s.p, axis);
             }
+            self.sample.sort_by(|a, b| ascending(a.t, b.t));
+            self.fit = Fit::Line(axis);
+            return;
         }
-        qsort(
-            (&raw mut (*s).sample as *mut Sample) as *mut c_void,
-            n as usize,
-            size_of::<Sample>(),
-            order_sample as *mut c_void,
-        );
-        return;
-    }
-    let m: i32 = n + 3;
-    let bytes: usize = ((m as usize) * (m as usize) * size_of::<f64>());
-    let matrix: *mut f64 = (resize(null_mut::<c_void>(), bytes) as *mut f64);
-    memset(matrix as *mut c_void, 0, bytes);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let q: V = (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).p;
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        (*matrix.offset((i * m + j) as isize)) = basis(sub(
-                            q,
-                            (*(&raw mut (*s).sample as *mut Sample).offset(j as isize)).p,
-                        ));
-                        j += 1;
-                    }
-                }
-                *matrix.offset((i * m + i) as isize) += 1e-10f64;
-                (*matrix.offset((i * m + n) as isize)) = {
-                    let value = 1.0f64;
-                    (*matrix.offset((n * m + i) as isize)) = value;
-                    value
-                };
-                (*matrix.offset((i * m + n + 1) as isize)) = {
-                    let value = q.x;
-                    (*matrix.offset(((n + 1) * m + i) as isize)) = value;
-                    value
-                };
-                (*matrix.offset((i * m + n + 2) as isize)) = {
-                    let value = q.y;
-                    (*matrix.offset(((n + 2) * m + i) as isize)) = value;
-                    value
-                };
-                (*(&raw mut (*s).weights as *mut f64).offset(i as isize)) =
-                    (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).z;
+        let m = n + 3;
+        let mut matrix = vec![0.0; m * m];
+        let mut weights = vec![0.0; m];
+        for (i, s) in self.sample.iter().enumerate() {
+            for (j, other) in self.sample.iter().enumerate() {
+                matrix[i * m + j] = basis(sub(s.p, other.p));
             }
-            i += 1;
+            matrix[i * m + i] += 1e-10;
+            for (j, value) in [1.0, s.p.x, s.p.y].into_iter().enumerate() {
+                matrix[i * m + n + j] = value;
+                matrix[(n + j) * m + i] = value;
+            }
+            weights[i] = s.z;
+        }
+        if solve(&mut matrix, &mut weights) {
+            self.fit = Fit::Spline(weights);
         }
     }
-    (*s).spline = solve(matrix, &raw mut (*s).weights as *mut f64, m);
-    free(matrix as *mut c_void);
-}
 
-unsafe fn spline_value(s: *mut Surface, p: V) -> f64 {
-    let n: i32 = (*s).n;
-    if n == 0 {
-        return 0.0f64;
-    }
-    if n == 1 {
-        return (*(&raw mut (*s).sample as *mut Sample).offset(0isize)).z;
-    }
-    let q: V = mul(sub(p, (*s).center), 1.0f64 / (*s).scale);
-    if (*s).line {
-        let t: f64 = dot(q, (*s).axis);
-        if (t <= (*(&raw mut (*s).sample as *mut Sample).offset(0isize)).t) {
-            return (*(&raw mut (*s).sample as *mut Sample).offset(0isize)).z;
-        }
-        {
-            let mut i: i32 = 1;
-            while i < n {
-                {
-                    let a: Sample = *(&raw mut (*s).sample as *mut Sample).offset((i - 1) as isize);
-                    let b: Sample = *(&raw mut (*s).sample as *mut Sample).offset(i as isize);
+    fn value(&self, p: V) -> f64 {
+        let (first, last) = match self.sample.as_slice() {
+            [] => return 0.0,
+            [only] => return only.z,
+            [first, .., last] => (first, last),
+        };
+        let q = mul(sub(p, self.center), 1.0 / self.scale);
+        match &self.fit {
+            Fit::Line(axis) => {
+                let t = dot(q, *axis);
+                if t <= first.t {
+                    return first.z;
+                }
+                for pair in self.sample.windows(2) {
+                    let (a, b) = (pair[0], pair[1]);
                     if t <= b.t {
-                        return a.z + ((b.z - a.z) * (t - a.t)) / fmax(1e-12f64, b.t - a.t);
+                        return a.z + ((b.z - a.z) * (t - a.t)) / fmax(1e-12, b.t - a.t);
                     }
                 }
-                i += 1;
+                last.z
             }
-        }
-        return (*(&raw mut (*s).sample as *mut Sample).offset((n - 1) as isize)).z;
-    }
-    let w: *mut f64 = &raw mut (*s).weights as *mut f64;
-    let mut z: f64 = 0.0f64;
-    let mut den: f64 = 0.0f64;
-    if (*s).spline {
-        z = (*w.offset(n as isize))
-            + (*w.offset((n + 1) as isize)) * q.x
-            + (*w.offset((n + 2) as isize)) * q.y;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let d: V = sub(
-                    q,
-                    (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).p,
-                );
-                if (*s).spline {
-                    z += (*w.offset(i as isize)) * basis(d);
-                } else {
-                    let k: f64 = 1.0f64 / fmax(1e-15f64, dot(d, d));
-                    z += k * (*(&raw mut (*s).sample as *mut Sample).offset(i as isize)).z;
+            Fit::Spline(weights) => {
+                let (weights, plane) = weights.split_at(self.sample.len());
+                let mut z = plane[0] + plane[1] * q.x + plane[2] * q.y;
+                for (s, w) in self.sample.iter().zip(weights) {
+                    z += w * basis(sub(q, s.p));
+                }
+                z
+            }
+            Fit::Distance => {
+                let (mut z, mut den) = (0.0, 0.0);
+                for s in &self.sample {
+                    let d = sub(q, s.p);
+                    let k = 1.0 / fmax(1e-15, dot(d, d));
+                    z += k * s.z;
                     den += k;
                 }
+                z / den
             }
-            i += 1;
         }
     }
-    return if ((*s).spline as i32) != 0 {
-        z
-    } else {
-        (z / den)
-    };
+}
+
+/// Cut the corners of a path three times, or until it has enough points.
+fn round_corners(mut a: Vec<V>, closed: bool) -> Vec<V> {
+    for _ in 0..3 {
+        if a.len() > 2048 {
+            break;
+        }
+        let n = a.len();
+        let mut b = Vec::with_capacity(2 * n);
+        if !closed {
+            b.extend(a.first());
+        }
+        for j in 0..if closed { n } else { n.saturating_sub(1) } {
+            let p = a[j];
+            let q = a[(j + 1) % n];
+            b.push(add(mul(p, 0.75), mul(q, 0.25)));
+            b.push(add(mul(p, 0.25), mul(q, 0.75)));
+        }
+        if !closed {
+            b.extend(a.last());
+        }
+        a = b;
+    }
+    a
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_path(o: *mut Json, closed: bool) -> *mut Json {
-    let src: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    let mut a: *mut Json = if !src.is_null() && (*src).kind == ARRAY {
-        copy(src)
-    } else {
-        node(ARRAY)
-    };
-    if !flag(o, c"spline".as_ptr().cast_mut()) || count(a) < 3 {
-        return a;
+    let src = get(o, key(c"pts"));
+    if src.is_null() || (*src).kind != ARRAY {
+        return node(ARRAY);
     }
-    {
-        let mut i: i32 = 0;
-        while i < 3 && count(a) <= 2048 {
-            {
-                let b: *mut Json = node(ARRAY);
-                if !closed {
-                    push(b, copy(at(a, 0)));
-                }
-                let n: i32 = count(a);
-                {
-                    let mut j: i32 = 0;
-                    while (j < n - (if (closed as i32) != 0 { 0 } else { 1 })) {
-                        {
-                            let p: V = xy(at(a, j));
-                            let q: V = xy(at(a, (j + 1) % n));
-                            push(b, point(add(mul(p, 0.75f64), mul(q, 0.25f64))));
-                            push(b, point(add(mul(p, 0.25f64), mul(q, 0.75f64))));
-                        }
-                        j += 1;
-                    }
-                }
-                if !closed {
-                    push(b, copy(at(a, n - 1)));
-                }
-                drop(a);
-                a = b;
-            }
-            i += 1;
+    if !flag(o, key(c"spline")) || count(src) < 3 {
+        return copy(src);
+    }
+    let path = round_corners(outline_points(src), closed);
+    if closed {
+        return outline_json(&path);
+    }
+    // An open path keeps its end nodes, with everything stored in them.
+    let a = node(ARRAY);
+    push(a, copy(at(src, 0)));
+    for &p in &path[1..path.len() - 1] {
+        push(a, point(p));
+    }
+    push(a, copy(at(src, count(src) - 1)));
+    a
+}
+
+/// The points of `site_path`, without building a JSON copy.
+unsafe fn path_points(o: *mut Json, closed: bool) -> Vec<V> {
+    let src = get(o, key(c"pts"));
+    if src.is_null() || (*src).kind != ARRAY {
+        return Vec::new();
+    }
+    let points = outline_points(src);
+    if !flag(o, key(c"spline")) || points.len() < 3 {
+        return points;
+    }
+    round_corners(points, closed)
+}
+
+// These walk a path of `n` points through a lookup, so plan nodes can be
+// measured in place and the solver can use slices.
+
+fn path_length(n: usize, closed: bool, point_at: impl Fn(usize) -> V) -> f64 {
+    let mut s = 0.0;
+    for i in 1..n + usize::from(closed) {
+        s += dist(point_at(i - 1), point_at(i % n));
+    }
+    s
+}
+
+/// The point at distance `s` and the direction of travel there.
+fn path_at(n: usize, closed: bool, mut s: f64, point_at: impl Fn(usize) -> V) -> (V, V) {
+    let end = n + usize::from(closed);
+    for i in 1..end {
+        let a = point_at(i - 1);
+        let d = sub(point_at(i % n), a);
+        let len = length(d);
+        if s <= len || i + 1 == end {
+            let u = unit(d);
+            return (add(a, mul(u, clamp(s, 0.0, len))), u);
         }
+        s -= len;
     }
-    return a;
+    let start = if n != 0 { point_at(0) } else { ORIGIN };
+    (start, v(1.0, 0.0))
+}
+
+struct Projection {
+    distance: f64,
+    /// Distance along the path, or zero unless it was measured.
+    along: f64,
+    on: V,
+    segment: Option<usize>,
+}
+
+fn project(
+    n: usize,
+    closed: bool,
+    p: V,
+    measure: bool,
+    point_at: impl Fn(usize) -> V,
+) -> Projection {
+    let mut a = if n != 0 { point_at(0) } else { ORIGIN };
+    let mut found = Projection {
+        distance: f64::INFINITY,
+        along: 0.0,
+        on: a,
+        segment: None,
+    };
+    let mut best = f64::INFINITY;
+    let mut before = 0.0;
+    for i in 1..n + usize::from(closed) {
+        let b = point_at(i % n);
+        let q = nearest(p, a, b);
+        let delta = sub(p, q);
+        let d = dot(delta, delta);
+        if d < best {
+            best = d;
+            found.on = q;
+            found.segment = Some(i - 1);
+            if measure {
+                found.along = before + dist(a, q);
+            }
+        }
+        if measure {
+            before += dist(a, b);
+        }
+        a = b;
+    }
+    found.distance = sqrt(best);
+    found
+}
+
+fn line_length(line: &[V]) -> f64 {
+    path_length(line.len(), false, |i| line[i])
+}
+
+fn ring_distance(ring: &[V], p: V) -> f64 {
+    project(ring.len(), true, p, false, |i| ring[i]).distance
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_path_length(pts: *mut Json, closed: bool) -> f64 {
-    let mut s: f64 = 0.0f64;
-    {
-        let mut i: i32 = 1;
-        while (i < count(pts) + (if (closed as i32) != 0 { 1 } else { 0 })) {
-            s += dist(xy(at(pts, i - 1)), xy(at(pts, i % count(pts))));
-            i += 1;
-        }
-    }
-    return s;
+    path_length(count(pts) as usize, closed, |i| xy(at(pts, i as i32)))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn site_path_at(pts: *mut Json, closed: bool, mut s: f64, dir: *mut V) -> V {
-    let n: i32 = count(pts) + (if (closed as i32) != 0 { 1 } else { 0 });
+pub unsafe extern "C" fn site_path_at(pts: *mut Json, closed: bool, s: f64, dir: *mut V) -> V {
+    let (p, u) = path_at(count(pts) as usize, closed, s, |i| xy(at(pts, i as i32)));
     if !dir.is_null() {
-        (*dir) = v(1.0f64, 0.0f64);
+        *dir = u;
     }
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                let a: V = xy(at(pts, i - 1));
-                let d: V = sub(xy(at(pts, i % count(pts))), a);
-                let len: f64 = length(d);
-                if s <= len || i + 1 == n {
-                    let u: V = unit(d);
-                    if !dir.is_null() {
-                        (*dir) = u;
-                    }
-                    return add(a, mul(u, clamp(s, 0.0f64, len)));
-                }
-                s -= len;
-            }
-            i += 1;
-        }
-    }
-    return xy(at(pts, 0));
+    p
 }
 
 #[no_mangle]
@@ -671,149 +634,136 @@ pub unsafe extern "C" fn site_project(
     on: *mut V,
     seg: *mut i32,
 ) -> f64 {
-    let mut best: f64 = f64::INFINITY;
-    let mut acc: f64 = 0.0f64;
+    let found = project(count(pts) as usize, closed, p, !s.is_null(), |i| {
+        xy(at(pts, i as i32))
+    });
     if !s.is_null() {
-        (*s) = 0.0f64;
+        *s = found.along;
     }
     if !on.is_null() {
-        (*on) = xy(at(pts, 0));
+        *on = found.on;
     }
     if !seg.is_null() {
-        (*seg) = -1i32;
+        *seg = found.segment.map_or(-1, |i| i as i32);
     }
-    {
-        let mut i: i32 = 1;
-        while (i < count(pts) + (if (closed as i32) != 0 { 1 } else { 0 })) {
-            {
-                let a: V = xy(at(pts, i - 1));
-                let b: V = xy(at(pts, i % count(pts)));
-                let q: V = closest(p, a, b);
-                let delta: V = sub(p, q);
-                let d: f64 = dot(delta, delta);
-                if d < best {
-                    best = d;
-                    if !s.is_null() {
-                        (*s) = acc + dist(a, q);
-                    }
-                    if !on.is_null() {
-                        (*on) = q;
-                    }
-                    if !seg.is_null() {
-                        (*seg) = i - 1;
-                    }
-                }
-                if !s.is_null() {
-                    acc += dist(a, b);
-                }
-            }
-            i += 1;
+    found.distance
+}
+
+/// The layout of the elevation grid. Heights are stored separately, one row of
+/// `stride` values at a time.
+#[derive(Copy, Clone)]
+pub(crate) struct TerrainGrid {
+    pub(crate) lo: V,
+    pub(crate) dx: f64,
+    pub(crate) dy: f64,
+    pub(crate) nx: usize,
+    pub(crate) ny: usize,
+}
+
+impl TerrainGrid {
+    /// # Safety
+    /// `f` must point to a live field, whose grid sizes are positive.
+    pub(crate) unsafe fn of(f: *const TerrainField) -> Self {
+        Self {
+            lo: (*f).box_.lo,
+            dx: (*f).dx,
+            dy: (*f).dy,
+            nx: (*f).nx as usize,
+            ny: (*f).ny as usize,
         }
     }
-    return sqrt(best);
+
+    pub(crate) fn stride(&self) -> usize {
+        self.nx + 1
+    }
+
+    pub(crate) fn nodes(&self) -> usize {
+        self.stride() * (self.ny + 1)
+    }
+
+    pub(crate) fn point(&self, index: usize) -> V {
+        add(
+            self.lo,
+            v(
+                self.dx * (index % self.stride()) as f64,
+                self.dy * (index / self.stride()) as f64,
+            ),
+        )
+    }
+
+    /// The node nearest to a point, which may lie outside the grid.
+    fn index(&self, p: V) -> usize {
+        let rel = sub(p, self.lo);
+        let x = clamp(round(rel.x / self.dx), 0.0, self.nx as f64) as usize;
+        let y = clamp(round(rel.y / self.dy), 0.0, self.ny as f64) as usize;
+        x + self.stride() * y
+    }
+
+    fn value(&self, z: &[f64], p: V) -> f64 {
+        let rel = sub(p, self.lo);
+        let mut x = clamp(rel.x / self.dx, 0.0, self.nx as f64);
+        let mut y = clamp(rel.y / self.dy, 0.0, self.ny as f64);
+        let i = (x as usize).min(self.nx - 1);
+        let j = (y as usize).min(self.ny - 1);
+        let k = j * self.stride() + i;
+        let (row, next) = (&z[k..k + 2], &z[k + self.stride()..][..2]);
+        x -= i as f64;
+        y -= j as f64;
+        (row[0] * (1.0 - x) + row[1] * x) * (1.0 - y) + (next[0] * (1.0 - x) + next[1] * x) * y
+    }
 }
 
-unsafe fn grid_point(f: *mut TerrainField, index: i32) -> V {
-    return add(
-        (*f).box_.lo,
-        v(
-            (*f).dx * ((index % ((*f).nx + 1)) as f64),
-            (*f).dy * ((index / ((*f).nx + 1)) as f64),
-        ),
-    );
+/// # Safety
+/// `f` must point to a live field from `terrain_compute`. The field must not
+/// be released while the heights are in use.
+pub(crate) unsafe fn terrain_heights<'a>(f: *const TerrainField) -> &'a [f64] {
+    std::slice::from_raw_parts((*f).z, TerrainGrid::of(f).nodes())
 }
 
-unsafe fn grid_index(f: *mut TerrainField, p: V) -> i32 {
-    let rel: V = sub(p, (*f).box_.lo);
-    return (clamp(round(rel.x / (*f).dx), 0.0f64, (*f).nx as f64) as i32)
-        + ((*f).nx + 1) * (clamp(round(rel.y / (*f).dy), 0.0f64, (*f).ny as f64) as i32);
-}
-
-unsafe fn nodes(f: *mut TerrainField) -> i32 {
-    return ((*f).nx + 1) * ((*f).ny + 1);
-}
-
-unsafe fn smooth(mut x: f64) -> f64 {
-    x = clamp(x, 0.0f64, 1.0f64);
-    return x * x * (3.0f64 - 2.0f64 * x);
+fn smooth(x: f64) -> f64 {
+    let x = clamp(x, 0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terrain_value(f: *mut TerrainField, at0: V) -> f64 {
     if f.is_null() {
-        return 0.0f64;
+        return 0.0;
     }
-    let rel: V = sub(at0, (*f).box_.lo);
-    let mut x: f64 = clamp(rel.x / (*f).dx, 0.0f64, (*f).nx as f64);
-    let mut y: f64 = clamp(rel.y / (*f).dy, 0.0f64, (*f).ny as f64);
-    let i: i32 = if x >= ((*f).nx as f64) {
-        ((*f).nx - 1)
-    } else {
-        (x as i32)
-    };
-    let j: i32 = if y >= ((*f).ny as f64) {
-        ((*f).ny - 1)
-    } else {
-        (y as i32)
-    };
-    let row: *mut f64 = (*f)
-        .z
-        .offset((j * ((*f).nx + 1)) as isize)
-        .offset(i as isize);
-    let next: *mut f64 = row.offset((*f).nx as isize).offset(1isize);
-    x -= i as f64;
-    y -= j as f64;
-    return ((*row.offset(0isize)) * (1.0f64 - x) + (*row.offset(1isize)) * x) * (1.0f64 - y)
-        + ((*next.offset(0isize)) * (1.0f64 - x) + (*next.offset(1isize)) * x) * y;
+    TerrainGrid::of(f).value(terrain_heights(f), at0)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn site_height(f: *mut TerrainField, at0: V, fallback: f64) -> f64 {
-    return if !f.is_null() {
-        ((terrain_value(f, at0) + (*f).grade) - (*f).datum)
-    } else {
-        fallback
-    };
+    if f.is_null() {
+        return fallback;
+    }
+    (terrain_value(f, at0) + (*f).grade) - (*f).datum
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn landscape_height(f: *mut TerrainField, mut q: V, grade: f64) -> f64 {
     if !f.is_null() && count((*f).perimeter) >= 3 && !in_outline((*f).perimeter, q) {
-        let mut on: V = zeroed::<V>();
-        let d: f64 = site_project(
-            (*f).perimeter,
-            true,
-            q,
-            null_mut::<f64>(),
-            &raw mut on,
-            null_mut::<i32>(),
-        );
-        if d > 1e-07f64 {
-            q = add(on, mul(sub(on, q), 0.5f64 / d));
+        let mut on = ORIGIN;
+        let d = site_project((*f).perimeter, true, q, null_mut(), &mut on, null_mut());
+        if d > 1e-07 {
+            q = add(on, mul(sub(on, q), 0.5 / d));
         }
     }
-    return site_height(f, q, grade) - 0.6f64;
+    site_height(f, q, grade) - 0.6
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terrain_bottom(f: *mut TerrainField, t: *mut Json) -> f64 {
-    return ((*f).low + (*f).grade)
-        - (*f).datum
-        - 0.6f64
-        - number(t, c"skirt".as_ptr().cast_mut(), 24.0f64)
-        - 1.0f64;
+    ((*f).low + (*f).grade) - (*f).datum - 0.6 - number(t, key(c"skirt"), 24.0) - 1.0
 }
 
-unsafe fn band_z(band: *mut TerrainBand, s: f64) -> f64 {
-    let t: f64 = clamp(s / (*band).ds, 0.0f64, (*band).n as f64);
-    let k: i32 = if t >= ((*band).n as f64) {
-        ((*band).n - 1)
-    } else {
-        (t as i32)
-    };
-    return (*(*band).z.offset(k as isize))
-        + ((*(*band).z.offset((k + 1) as isize)) - (*(*band).z.offset(k as isize)))
-            * (t - (k as f64));
+/// Interpolate a profile with a height every `ds` along a path.
+fn profile_height(z: &[f64], ds: f64, s: f64) -> f64 {
+    let n = z.len() - 1;
+    let t = clamp(s / ds, 0.0, n as f64);
+    let k = (t as usize).min(n - 1);
+    z[k] + (z[k + 1] - z[k]) * (t - k as f64)
 }
 
 #[no_mangle]
@@ -823,54 +773,20 @@ pub unsafe extern "C" fn paving_height(
     pos: V,
     grade: f64,
 ) -> f64 {
-    let raise: f64 = number(paved, c"raise".as_ptr().cast_mut(), 1.0f64);
-    if !field.is_null()
-        && (is(
-            paved,
-            c"shape".as_ptr().cast_mut(),
-            c"line".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        {
-            let mut b: *mut TerrainBand = (*field).bands;
-            'cycle1: while !b.is_null() {
-                {
-                    if !(strcmp(id(paved), (*b).id) == 0) {
-                        {
-                            b = (*b).next;
-                            continue 'cycle1;
-                        }
-                    }
-                    let mut best: f64 = f64::INFINITY;
-                    let mut before: f64 = 0.0f64;
-                    let mut nearest: f64 = 0.0f64;
-                    {
-                        let mut i: i32 = 1;
-                        while i < (*b).count {
-                            {
-                                let a: V = *(*b).points.offset((i - 1) as isize);
-                                let end: V = *(*b).points.offset(i as isize);
-                                let q: V = closest(pos, a, end);
-                                let d: V = sub(q, pos);
-                                let distance: f64 = dot(d, d);
-                                if distance < best {
-                                    best = distance;
-                                    nearest = before + dist(a, q);
-                                }
-                                before += dist(a, end);
-                            }
-                            i += 1;
-                        }
-                    }
-                    return (((*field).grade + band_z(b, nearest)) - (*field).datum - 0.6f64)
-                        + raise;
-                }
-                b = (*b).next;
+    let raise = number(paved, key(c"raise"), 1.0);
+    if !field.is_null() && is(paved, key(c"shape"), key(c"line")) {
+        let name = CStr::from_ptr(id(paved));
+        let mut next = (*field).bands.cast::<TerrainBand>().as_ref();
+        while let Some(b) = next {
+            if b.id.as_c_str() == name {
+                let s = project(b.points.len(), false, pos, true, |i| b.points[i]).along;
+                let z = profile_height(&b.z, b.ds, s);
+                return (((*field).grade + z) - (*field).datum - 0.6) + raise;
             }
+            next = b.next.as_deref();
         }
     }
-    return landscape_height(field, pos, grade) + raise;
+    landscape_height(field, pos, grade) + raise
 }
 
 #[no_mangle]
@@ -878,1985 +794,1153 @@ pub unsafe extern "C" fn terrain_inside(f: *mut TerrainField, at0: V) -> bool {
     if f.is_null() {
         return false;
     }
-    let mut yes: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < count((*f).rings) {
-            if in_outline(at((*f).rings, i), at0) {
-                yes = !yes;
-            }
-            i += 1;
-        }
+    let mut yes = false;
+    for i in 0..count((*f).rings) {
+        yes ^= in_outline(at((*f).rings, i), at0);
     }
-    return yes;
+    yes
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terrain_free(field: *mut TerrainField) {
-    if field.is_null() || {
-        let place = &raw mut (*field).refs;
-        *place -= 1;
-        *place
-    } > 0
-    {
+    if field.is_null() {
         return;
     }
-    while !(*field).bands.is_null() {
-        let b: *mut TerrainBand = (*field).bands;
-        (*field).bands = (*b).next;
-        free((*b).points as *mut c_void);
-        free((*b).id as *mut c_void);
-        free((*b).z as *mut c_void);
-        free(b as *mut c_void);
+    (*field).refs -= 1;
+    if (*field).refs > 0 {
+        return;
     }
-    drop((*field).perimeter);
-    free_contours((*field).contours);
-    drop((*field).rings);
-    free((*field).z as *mut c_void);
-    free(field as *mut c_void);
+    // SAFETY: `terrain_compute` took the field, its heights and its bands from
+    // boxes, and the last reference has just been given up.
+    let nodes = TerrainGrid::of(field).nodes();
+    let field = Box::from_raw(field);
+    let heights = std::ptr::slice_from_raw_parts_mut(field.z, nodes);
+    std::mem::drop(Box::from_raw(heights));
+    if !field.bands.is_null() {
+        // Unlink one band at a time. A long list must not recurse.
+        let mut next = Some(Box::from_raw(field.bands.cast::<TerrainBand>()));
+        while let Some(mut band) = next {
+            next = band.next.take();
+        }
+    }
+    free_contours(field.contours);
+    drop(field.perimeter);
+    drop(field.rings);
 }
 
-unsafe extern "C" fn number_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: f64 = *(a as *mut f64);
-    let y: f64 = *(b as *mut f64);
-    return (((x > y) as i32) - ((x < y) as i32));
-}
-
-// Readings in the same one-inch cell contribute equally. The first
-// location is retained even when several repeated survey lines cross.
-
-unsafe fn merge_samples(pts: *mut Sample, n: i32) -> i32 {
+/// Readings in the same one-inch cell contribute equally. The first location
+/// is retained even when several repeated survey lines cross.
+fn merge_samples(samples: &mut Vec<Sample>) {
+    let n = samples.len();
     if n < 2 {
-        return n;
+        return;
     }
-    let mut cap: i32 = 8;
-    while cap < 2 * n {
-        cap *= 2;
-    }
-    let table: *mut i32 =
-        (resize(null_mut::<c_void>(), ((cap as usize) * size_of::<i32>())) as *mut i32);
-    memset(table as *mut c_void, 0, ((cap as usize) * size_of::<i32>()));
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < n {
-            {
-                let p: V = (*pts.offset(i as isize)).p;
-                if (!(fpclassify(
-                    2,
-                    1,
-                    -1i32,
-                    -2i32,
-                    0,
-                    (p.x + p.y + (*pts.offset(i as isize)).z) as f64,
-                ) <= 0)
-                    || fabs(p.x) > 10000000.0f64
-                    || fabs(p.y) > 10000000.0f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let x: i32 = floor(p.x + 0.5f64) as i32;
-                let y: i32 = floor(p.y + 0.5f64) as i32;
-                let mask: u32 = (cap as u32) - 1u32;
-                let mut k: u32 = (((x as u32) * 73856093u32) ^ ((y as u32) * 19349663u32)) & mask;
-                'cycle3: while (*table.offset(k as isize)) != 0 {
-                    let s: *mut Sample = pts.offset(((*table.offset(k as isize)) - 1) as isize);
-                    if floor((*s).p.x + 0.5f64) == (x as f64)
-                        && floor((*s).p.y + 0.5f64) == (y as f64)
-                    {
-                        (*s).t += 1.0;
-                        (*s).z += ((*pts.offset(i as isize)).z - (*s).z) / (*s).t;
-                        break 'cycle3;
-                    }
-                    k = (k + 1u32) & mask;
-                }
-                if (*table.offset(k as isize)) == 0 {
-                    (*pts.offset(used as isize)) = *pts.offset(i as isize);
-                    (*pts.offset(used as isize)).t = 1.0f64;
-                    (*table.offset(k as isize)) = {
-                        let place = &raw mut used;
-                        *place += 1;
-                        *place
-                    };
-                }
+    // Each slot holds one more than the index of a kept sample.
+    let mut table = vec![0usize; (2 * n).next_power_of_two().max(8)];
+    let mask = table.len() - 1;
+    let mut used = 0;
+    for i in 0..n {
+        let item = samples[i];
+        let p = item.p;
+        if !(p.x + p.y + item.z).is_finite()
+            || fabs(p.x) > COORDINATE_LIMIT
+            || fabs(p.y) > COORDINATE_LIMIT
+        {
+            continue;
+        }
+        let (x, y) = (floor(p.x + 0.5), floor(p.y + 0.5));
+        let hash =
+            (x as i32 as u32).wrapping_mul(73856093) ^ (y as i32 as u32).wrapping_mul(19349663);
+        let mut k = hash as usize & mask;
+        loop {
+            if table[k] == 0 {
+                samples[used] = Sample { t: 1.0, ..item };
+                used += 1;
+                table[k] = used;
+                break;
             }
-            i += 1;
+            let s = &mut samples[table[k] - 1];
+            if floor(s.p.x + 0.5) == x && floor(s.p.y + 0.5) == y {
+                s.t += 1.0;
+                s.z += (item.z - s.z) / s.t;
+                break;
+            }
+            k = (k + 1) & mask;
         }
     }
-    free(table as *mut c_void);
-    return used;
+    samples.truncate(used);
 }
 
-/* Survey samples are capped separately for smooth and linear interpolation.
-Subsample the entire survey when either budget is exceeded. */
+/// Places up to `cap` samples along the contour lines, `spacing` apart.
+struct LineSampler {
+    sample: Vec<Sample>,
+    cap: usize,
+    spacing: f64,
+}
 
-unsafe fn collect_samples(t: *mut Json, samples: *mut Sample, max: i32) -> i32 {
-    let points: *mut Json = get(t, c"points".as_ptr().cast_mut());
-    let lines: *mut Json = get(t, c"lines".as_ptr().cast_mut());
-    let mut point_limit: i32 = max;
+impl LineSampler {
+    fn push(&mut self, p: V, z: f64) {
+        if self.sample.len() < self.cap {
+            self.sample.push(Sample { p, z, t: 0.0 });
+        }
+    }
+
+    fn trace(&mut self, pts: &[V], closed: bool, z: f64) {
+        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else {
+            return;
+        };
+        self.push(first, z);
+        let mut d = self.spacing;
+        for j in 1..pts.len() + usize::from(closed) {
+            let a = pts[j - 1];
+            let delta = sub(pts[j % pts.len()], a);
+            let len = length(delta);
+            if len < 1e-06 {
+                continue;
+            }
+            while d < len - 1e-06 && self.sample.len() < self.cap {
+                self.push(add(a, mul(delta, d / len)), z);
+                d += self.spacing;
+            }
+            d -= len;
+        }
+        if !closed {
+            self.push(last, z);
+        }
+    }
+}
+
+/// Survey samples are capped separately for smooth and linear interpolation.
+/// Subsample the entire survey when either budget is exceeded.
+unsafe fn collect_samples(t: *mut Json, max: usize) -> Vec<Sample> {
+    let points = get(t, key(c"points"));
+    let lines = get(t, key(c"lines"));
+    let total = count(points) as usize;
+    let mut point_limit = max;
     if count(lines) != 0 {
-        point_limit -= fmin(
-            (max / 4) as f64,
-            fmax(8.0f64, (count(lines) as f64) * 2.0f64),
-        ) as i32;
+        point_limit -= (max / 4).min((count(lines) as usize * 2).max(8));
     }
-    let mut n: i32 = 0;
-    let used: i32 = if count(points) < point_limit {
-        count(points)
-    } else {
-        point_limit
-    };
-    {
-        let mut i: i32 = 0;
-        while i < used {
-            {
-                let index: i32 = if used == count(points) {
-                    i
-                } else {
-                    (round((((count(points) as f64) - 1.0f64) * (i as f64)) / ((used - 1) as f64))
-                        as i32)
-                };
-                let obj: *mut Json = at(points, index);
-                let p: V = pt(obj, c"p".as_ptr().cast_mut());
-                let z: f64 = num(obj, c"z".as_ptr().cast_mut());
-                if fabs(p.x) <= 10000000.0f64
-                    && fabs(p.y) <= 10000000.0f64
-                    && fabs(z) <= 10000000.0f64
-                {
-                    (*samples.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = Sample {
-                        p: p,
-                        z: z,
-                        ..zeroed()
-                    };
-                }
+    let used = total.min(point_limit);
+    let mut samples = Vec::with_capacity(used);
+    for i in 0..used {
+        let index = if used == total {
+            i
+        } else {
+            round(((total as f64 - 1.0) * i as f64) / (used - 1) as f64) as usize
+        };
+        let obj = at(points, index as i32);
+        let p = pt(obj, key(c"p"));
+        let z = num(obj, key(c"z"));
+        if fabs(p.x) <= COORDINATE_LIMIT
+            && fabs(p.y) <= COORDINATE_LIMIT
+            && fabs(z) <= COORDINATE_LIMIT
+        {
+            samples.push(Sample { p, z, t: 0.0 });
+        }
+    }
+    let room = max - samples.len();
+    if room != 0 && count(lines) != 0 {
+        // Read each line twice. Holding every smoothed line could take far
+        // more memory than the samples do.
+        let mut length = 0.0;
+        for i in 0..count(lines) {
+            let o = at(lines, i);
+            let closed = flag(o, key(c"closed"));
+            let line = path_points(o, closed);
+            length += path_length(line.len(), closed, |i| line[i]);
+        }
+        let mut sampler = LineSampler {
+            sample: Vec::new(),
+            cap: 2 * max + 2 * count(lines) as usize + 16,
+            spacing: fmax(24.0, length / fmax(8.0, room as f64)),
+        };
+        for i in 0..count(lines) {
+            if sampler.sample.len() >= sampler.cap {
+                break;
             }
-            i += 1;
+            let o = at(lines, i);
+            let closed = flag(o, key(c"closed"));
+            sampler.trace(&path_points(o, closed), closed, num(o, key(c"z")));
         }
+        let m = sampler.sample.len();
+        let kept = room.min(m);
+        samples.extend((0..kept).map(|i| sampler.sample[i * m / kept]));
     }
-    if n == max || count(lines) == 0 {
-        return merge_samples(samples, n);
-    }
-    let mut total: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(lines) {
-            {
-                let o: *mut Json = at(lines, i);
-                let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-                let line: *mut Json = site_path(o, closed);
-                total += site_path_length(line, closed);
-                drop(line);
-            }
-            i += 1;
-        }
-    }
-    let spacing: f64 = fmax(24.0f64, total / fmax(8.0f64, (max - n) as f64));
-    let cap: i32 = 2 * max + 2 * count(lines) + 16;
-    let mut m: i32 = 0;
-    let line: *mut Sample =
-        (resize(null_mut::<c_void>(), ((cap as usize) * size_of::<Sample>())) as *mut Sample);
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(lines) {
-            {
-                let o: *mut Json = at(lines, i);
-                let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-                let pts: *mut Json = site_path(o, closed);
-                let z: f64 = num(o, c"z".as_ptr().cast_mut());
-                let mut d: f64 = spacing;
-                if count(pts) == 0 || m >= cap {
-                    drop(pts);
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                (*line.offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = Sample {
-                    p: xy(at(pts, 0)),
-                    z: z,
-                    ..zeroed()
-                };
-                {
-                    let mut j: i32 = 1;
-                    'cycle4: while (j < count(pts) + (if (closed as i32) != 0 { 1 } else { 0 })) {
-                        {
-                            let a: V = xy(at(pts, j - 1));
-                            let b: V = xy(at(pts, j % count(pts)));
-                            let delta: V = sub(b, a);
-                            let len: f64 = length(delta);
-                            if len < 1e-06f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            while d < len - 1e-06f64 && m < cap {
-                                (*line.offset({
-                                    let place = &raw mut m;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                } as isize)) = Sample {
-                                    p: add(a, mul(delta, d / len)),
-                                    z: z,
-                                    ..zeroed()
-                                };
-                                d += spacing;
-                            }
-                            d -= len;
-                        }
-                        j += 1;
-                    }
-                }
-                if !closed && m < cap {
-                    (*line.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = Sample {
-                        p: xy(at(pts, count(pts) - 1)),
-                        z: z,
-                        ..zeroed()
-                    };
-                }
-                drop(pts);
-            }
-            i += 1;
-        }
-    }
-    let mut rem: i32 = max - n;
-    if rem > m {
-        rem = m;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < rem {
-            (*samples.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = *line.offset((((i as usize) * (m as usize)) / (rem as usize)) as isize);
-            i += 1;
-        }
-    }
-    free(line as *mut c_void);
-    return merge_samples(samples, n);
+    merge_samples(&mut samples);
+    samples
 }
 
-#[repr(C)]
+/// Three sample indices and their circumscribed circle.
 #[derive(Copy, Clone)]
 struct SurveyTriangle {
-    pub i: [i32; 3],
-    pub c: V,
-    pub r2: f64,
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Pair {
-    pub a: i32,
-    pub b: i32,
-}
-unsafe fn circle_fit(t: *mut SurveyTriangle, pts: *mut Sample, i: i32, j: i32, k: i32) -> bool {
-    let a: V = (*pts.offset(i as isize)).p;
-    let b: V = sub((*pts.offset(j as isize)).p, a);
-    let c: V = sub((*pts.offset(k as isize)).p, a);
-    let twice: f64 = 2.0f64 * cross(b, c);
-    if fabs(twice) < 1e-10f64 {
-        return false;
-    }
-    let delta: V = mul(
-        sub(mul(perp(b), dot(c, c)), mul(perp(c), dot(b, b))),
-        1.0f64 / twice,
-    );
-    (*t) = SurveyTriangle {
-        i: [i, j, k],
-        c: add(a, delta),
-        r2: dot(delta, delta),
-    };
-    return true;
+    i: [usize; 3],
+    c: V,
+    r2: f64,
 }
 
-unsafe extern "C" fn pair_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut Pair = a as *mut Pair;
-    let y: *mut Pair = b as *mut Pair;
-    return if (*x).a != (*y).a {
-        ((*x).a - (*y).a)
-    } else {
-        ((*x).b - (*y).b)
-    };
-}
+/// An edge between two samples. The lower index comes first.
+type Pair = [usize; 2];
 
-unsafe fn unique_edges(edges: *mut Pair, n: i32) -> i32 {
-    if n > 3 {
-        qsort(
-            edges as *mut c_void,
-            n as usize,
-            size_of::<Pair>(),
-            pair_order as *mut c_void,
+impl SurveyTriangle {
+    fn new(pts: &[V], i: usize, j: usize, k: usize) -> Option<Self> {
+        let a = pts[i];
+        let b = sub(pts[j], a);
+        let c = sub(pts[k], a);
+        let twice = 2.0 * cross(b, c);
+        if fabs(twice) < 1e-10 {
+            return None;
+        }
+        let delta = mul(
+            sub(mul(perp(b), dot(c, c)), mul(perp(c), dot(b, b))),
+            1.0 / twice,
         );
+        Some(Self {
+            i: [i, j, k],
+            c: add(a, delta),
+            r2: dot(delta, delta),
+        })
     }
-    let mut m: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            let mut j: i32 = i + 1;
-            while (j < n
-                && pair_order(
-                    edges.offset(i as isize) as *mut c_void,
-                    edges.offset(j as isize) as *mut c_void,
-                ) == 0)
-            {
-                j += 1;
-            }
-            if ((j - i) & 1) != 0 {
-                (*edges.offset({
-                    let place = &raw mut m;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } as isize)) = *edges.offset(i as isize);
-            }
-            i = j;
-        }
-    }
-    return m;
-}
 
-unsafe fn tri_edges(edges: *mut Pair, mut t: SurveyTriangle) {
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            {
-                let a: i32 = *(&raw mut t.i as *mut i32).offset(i as isize);
-                let b: i32 = *(&raw mut t.i as *mut i32).offset(((i + 1) % 3) as isize);
-                (*edges.offset(i as isize)) = if a < b {
-                    Pair { a: a, b: b }
-                } else {
-                    Pair { a: b, b: a }
-                };
-            }
-            i += 1;
-        }
+    fn edges(&self) -> [Pair; 3] {
+        let [a, b, c] = self.i;
+        [[a, b], [b, c], [c, a]].map(|[a, b]| [a.min(b), a.max(b)])
     }
 }
 
-/* Rasterize each Delaunay triangle directly into the elevation grid.
-Outside the survey hull, interpolate the closest boundary edge. */
+/// Keep the edges on the outside of a group of triangles, which appear an odd
+/// number of times.
+fn unique_edges(edges: &mut Vec<Pair>) {
+    if edges.len() > 3 {
+        edges.sort_unstable();
+    }
+    let mut kept = 0;
+    let mut i = 0;
+    while i < edges.len() {
+        let edge = edges[i];
+        let same = edges[i..].iter().take_while(|&&e| e == edge).count();
+        if same % 2 != 0 {
+            edges[kept] = edge;
+            kept += 1;
+        }
+        i += same;
+    }
+    edges.truncate(kept);
+}
 
-unsafe fn linear_grid(
-    f: *mut TerrainField,
-    pts: *mut Sample,
-    n: i32,
+/// Connect the samples into Delaunay triangles. Some triangles also use the
+/// three outer corners, which are numbered after the samples.
+fn triangulate(samples: &[Sample]) -> Option<Vec<SurveyTriangle>> {
+    let n = samples.len();
+    let mut pts: Vec<V> = samples.iter().map(|s| s.p).collect();
+    let b = bounds_of(&pts);
+    let mid = mul(add(b.lo, b.hi), 0.5);
+    let span = sub(b.hi, b.lo);
+    let r = 30.0 * fmax(1.0, fmax(span.x, span.y));
+    pts.extend([v(-r, -r), v(r, -r), v(0.0, r)].map(|q| add(mid, q)));
+    let cap = n * 3 + 16;
+    let mut tris = vec![SurveyTriangle::new(&pts, n, n + 1, n + 2)?];
+    let mut edges: Vec<Pair> = Vec::new();
+    for i in 0..n {
+        edges.clear();
+        tris.retain(|t| {
+            let delta = sub(pts[i], t.c);
+            let replaced = dot(delta, delta) < t.r2 * (1.0 + 1e-12);
+            if replaced {
+                edges.extend(t.edges());
+            }
+            !replaced
+        });
+        unique_edges(&mut edges);
+        for &[a, b] in &edges {
+            if tris.len() >= cap {
+                return None;
+            }
+            tris.extend(SurveyTriangle::new(&pts, a, b, i));
+        }
+    }
+    Some(tris)
+}
+
+/// Rasterize each Delaunay triangle directly into the elevation grid. Outside
+/// the survey hull, interpolate the closest boundary edge. A region limits the
+/// change to the nodes that carry its number.
+fn linear_grid(
+    grid: &TerrainGrid,
+    heights: &mut [f64],
+    samples: &[Sample],
     fraction: f64,
-    region: *mut i32,
-    target: i32,
+    region: Option<(&[u32], u32)>,
 ) {
+    let n = samples.len();
     if n < 3 {
         return;
     }
-    let mut b: Bounds = zeroed::<Bounds>();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            include(&raw mut b, (*pts.offset(i as isize)).p);
-            i += 1;
+    let Some(tris) = triangulate(samples) else {
+        return;
+    };
+    let stride = grid.stride();
+    let mut linear = vec![f64::NAN; grid.nodes()];
+    let mut edges: Vec<Pair> = Vec::new();
+    for t in tris.iter().filter(|t| t.i.iter().all(|&i| i < n)) {
+        edges.extend(t.edges());
+        let [u, w, q] = t.i.map(|i| samples[i]);
+        let b = bounds_of(&[u.p, w.p, q.p]);
+        let lo = grid.index(b.lo);
+        let hi = grid.index(b.hi);
+        let ab = sub(w.p, u.p);
+        let ac = sub(q.p, u.p);
+        let det = cross(ab, ac);
+        for y in lo / stride..=hi / stride {
+            for x in lo % stride..=hi % stride {
+                let index = y * stride + x;
+                let d = sub(grid.point(index), u.p);
+                let s = cross(d, ac) / det;
+                let h = cross(ab, d) / det;
+                if s >= -1e-09 && h >= -1e-09 && s + h <= 1.0 + 1e-09 {
+                    linear[index] = u.z + (w.z - u.z) * s + (q.z - u.z) * h;
+                }
+            }
         }
     }
-    let mid: V = mul(add(b.lo, b.hi), 0.5f64);
-    let span: V = sub(b.hi, b.lo);
-    let r: f64 = 30.0f64 * fmax(1.0f64, fmax(span.x, span.y));
-    (*pts.offset(n as isize)).p = add(mid, v(-r, -r));
-    (*pts.offset((n + 1) as isize)).p = add(mid, v(r, -r));
-    (*pts.offset((n + 2) as isize)).p = add(mid, v(0.0f64, r));
-    let cap: i32 = n * 3 + 16;
-    let mut m: i32 = 1;
-    let tris: *mut SurveyTriangle = (resize(
-        null_mut::<c_void>(),
-        ((cap as usize) * size_of::<SurveyTriangle>()),
-    ) as *mut SurveyTriangle);
-    let edges: *mut Pair = (resize(
-        null_mut::<c_void>(),
-        ((cap as usize) * 3usize * size_of::<Pair>()),
-    ) as *mut Pair);
-    'to_done: {
-        if !circle_fit(tris, pts, n, n + 1, n + 2) {
-            break 'to_done;
-        }
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let mut kept: i32 = 0;
-                    let mut e: i32 = 0;
-                    {
-                        let mut j: i32 = 0;
-                        while j < m {
-                            {
-                                let t: SurveyTriangle = *tris.offset(j as isize);
-                                let delta: V = sub((*pts.offset(i as isize)).p, t.c);
-                                if dot(delta, delta) < t.r2 * (1.0f64 + 1e-12f64) {
-                                    tri_edges(edges.offset(e as isize), t);
-                                    e += 3;
-                                } else {
-                                    (*tris.offset({
-                                        let place = &raw mut kept;
-                                        let old = *place;
-                                        *place += 1;
-                                        old
-                                    }
-                                        as isize)) = t;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    m = kept;
-                    e = unique_edges(edges, e);
-                    {
-                        let mut j: i32 = 0;
-                        while j < e {
-                            {
-                                if m >= cap {
-                                    break 'to_done;
-                                }
-                                if circle_fit(
-                                    tris.offset(m as isize),
-                                    pts,
-                                    (*edges.offset(j as isize)).a,
-                                    (*edges.offset(j as isize)).b,
-                                    i,
-                                ) {
-                                    m += 1;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        let z: *mut f64 = (resize(
-            null_mut::<c_void>(),
-            ((nodes(f) as usize) * size_of::<f64>()),
-        ) as *mut f64);
-        {
-            let mut i: i32 = 0;
-            while i < nodes(f) {
-                (*z.offset(i as isize)) = f32::NAN as f64;
-                i += 1;
-            }
-        }
-        let mut e: i32 = 0;
-        {
-            let mut j: i32 = 0;
-            'cycle6: while j < m {
-                {
-                    let mut t: SurveyTriangle = *tris.offset(j as isize);
-                    if (*(&raw mut t.i as *mut i32).offset(0isize)) >= n
-                        || (*(&raw mut t.i as *mut i32).offset(1isize)) >= n
-                        || (*(&raw mut t.i as *mut i32).offset(2isize)) >= n
-                    {
-                        {
-                            j += 1;
-                            continue 'cycle6;
-                        }
-                    }
-                    tri_edges(edges.offset(e as isize), t);
-                    e += 3;
-                    let u: Sample =
-                        *pts.offset(*(&raw mut t.i as *mut i32).offset(0isize) as isize);
-                    let w: Sample =
-                        *pts.offset(*(&raw mut t.i as *mut i32).offset(1isize) as isize);
-                    let q: Sample =
-                        *pts.offset(*(&raw mut t.i as *mut i32).offset(2isize) as isize);
-                    let mut box_: Bounds = zeroed::<Bounds>();
-                    include(&raw mut box_, u.p);
-                    include(&raw mut box_, w.p);
-                    include(&raw mut box_, q.p);
-                    let lo: i32 = grid_index(f, box_.lo);
-                    let hi: i32 = grid_index(f, box_.hi);
-                    let stride: i32 = (*f).nx + 1;
-                    let ab: V = sub(w.p, u.p);
-                    let ac: V = sub(q.p, u.p);
-                    let det: f64 = cross(ab, ac);
-                    {
-                        let mut y: i32 = lo / stride;
-                        while y <= hi / stride {
-                            {
-                                let mut x: i32 = lo % stride;
-                                while x <= (hi % stride) {
-                                    {
-                                        let index: i32 = y * stride + x;
-                                        let d: V = sub(grid_point(f, index), u.p);
-                                        let s: f64 = cross(d, ac) / det;
-                                        let h: f64 = cross(ab, d) / det;
-                                        if s >= (-1e-09f64)
-                                            && h >= (-1e-09f64)
-                                            && s + h <= 1.0f64 + 1e-09f64
-                                        {
-                                            (*z.offset(index as isize)) =
-                                                u.z + (w.z - u.z) * s + (q.z - u.z) * h;
-                                        }
-                                    }
-                                    x += 1;
-                                }
-                            }
-                            y += 1;
-                        }
-                    }
-                }
-                j += 1;
-            }
-        }
-        e = unique_edges(edges, e);
-        if e != 0 {
-            {
-                let mut i: i32 = 0;
-                'cycle9: while i < nodes(f) {
-                    {
-                        if !region.is_null() && (*region.offset(i as isize)) != target {
-                            {
-                                i += 1;
-                                continue 'cycle9;
-                            }
-                        }
-                        if !(fpclassify(2, 1, -1i32, -2i32, 0, *z.offset(i as isize) as f64) <= 0) {
-                            let p: V = grid_point(f, i);
-                            let mut best: f64 = f64::INFINITY;
-                            {
-                                let mut j: i32 = 0;
-                                while j < e {
-                                    {
-                                        let a: Sample =
-                                            *pts.offset((*edges.offset(j as isize)).a as isize);
-                                        let c: Sample =
-                                            *pts.offset((*edges.offset(j as isize)).b as isize);
-                                        let d: V = sub(c.p, a.p);
-                                        let t: f64 = clamp(
-                                            dot(sub(p, a.p), d) / fmax(1e-12f64, dot(d, d)),
-                                            0.0f64,
-                                            1.0f64,
-                                        );
-                                        let delta: V = sub(add(a.p, mul(d, t)), p);
-                                        let dist2: f64 = dot(delta, delta);
-                                        if dist2 < best {
-                                            best = dist2;
-                                            (*z.offset(i as isize)) = a.z + t * (c.z - a.z);
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        if (fpclassify(2, 1, -1i32, -2i32, 0, *z.offset(i as isize) as f64) <= 0) {
-                            *(*f).z.offset(i as isize) +=
-                                fraction * ((*z.offset(i as isize)) - (*(*f).z.offset(i as isize)));
-                        }
-                    }
-                    i += 1;
-                }
-            }
-        }
-        free(z as *mut c_void);
+    unique_edges(&mut edges);
+    if edges.is_empty() {
+        return;
     }
-    free(edges as *mut c_void);
-    free(tris as *mut c_void);
-}
-
-unsafe fn cut_edges(f: *mut TerrainField, pts: *mut Json, cuts: *mut u8) {
-    let stride: i32 = (*f).nx + 1;
-    {
-        let mut i: i32 = 1;
-        while i < count(pts) {
-            {
-                let mut a: V = sub(xy(at(pts, i - 1)), (*f).box_.lo);
-                let mut b: V = sub(xy(at(pts, i)), (*f).box_.lo);
-                a = v(a.x / (*f).dx, a.y / (*f).dy);
-                b = v(b.x / (*f).dx, b.y / (*f).dy);
-                {
-                    let mut k: i32 = 0;
-                    while k < 2 {
-                        {
-                            let nx: i32 = if k != 0 { (*f).ny } else { (*f).nx };
-                            let ny: i32 = if k != 0 { (*f).nx } else { (*f).ny };
-                            if fabs(a.y - b.y) > 1e-09f64 {
-                                let y0: i32 =
-                                    clamp(ceil(fmin(a.y, b.y)), 0.0f64, (ny + 1) as f64) as i32;
-                                let y1: i32 =
-                                    clamp(ceil(fmax(a.y, b.y)), 0.0f64, (ny + 1) as f64) as i32;
-                                {
-                                    let mut j: i32 = y0;
-                                    'cycle3: while j < y1 {
-                                        {
-                                            let t: f64 = ((j as f64) - a.y) / (b.y - a.y);
-                                            let x: f64 = a.x + (b.x - a.x) * t;
-                                            if (x < 0.0f64 || x >= (nx as f64)) {
-                                                {
-                                                    j += 1;
-                                                    continue 'cycle3;
-                                                }
-                                            }
-                                            let index: i32 = if k != 0 {
-                                                ((x as i32) * stride + j)
-                                            } else {
-                                                (j * stride + (x as i32))
-                                            };
-                                            {
-                                                let place = cuts.offset(index as isize);
-                                                *place = (((*place as i32)
-                                                    | (((1 << k) as u8) as i32))
-                                                    as u8);
-                                                *place
-                                            };
-                                        }
-                                        j += 1;
-                                    }
-                                }
-                            }
-                            a = v(a.y, a.x);
-                            b = v(b.y, b.x);
-                        }
-                        k += 1;
-                    }
+    for (i, (height, mut z)) in heights.iter_mut().zip(linear).enumerate() {
+        if region.is_some_and(|(region, target)| region[i] != target) {
+            continue;
+        }
+        if !z.is_finite() {
+            let p = grid.point(i);
+            let mut best = f64::INFINITY;
+            for &[a, c] in &edges {
+                let (a, c) = (samples[a], samples[c]);
+                let d = sub(c.p, a.p);
+                let t = clamp(dot(sub(p, a.p), d) / fmax(1e-12, dot(d, d)), 0.0, 1.0);
+                let delta = sub(add(a.p, mul(d, t)), p);
+                let distance = dot(delta, delta);
+                if distance < best {
+                    best = distance;
+                    z = a.z + t * (c.z - a.z);
                 }
             }
-            i += 1;
+        }
+        if z.is_finite() {
+            *height += fraction * (z - *height);
         }
     }
 }
 
-unsafe fn sample_side(line: *mut Json, q: V) -> f64 {
-    let mut on: V = zeroed::<V>();
-    let mut seg: i32 = 0;
-    site_project(line, false, q, null_mut::<f64>(), &raw mut on, &raw mut seg);
-    if seg < 0 {
-        return 0.0f64;
+/// Mark the grid edges that a break line crosses: bit 0 between a node and the
+/// next one in its row, bit 1 between a node and the one in the next row.
+fn cut_edges(grid: &TerrainGrid, pts: &[V], cuts: &mut [u8]) {
+    let stride = grid.stride();
+    let cell = |p: V| {
+        let rel = sub(p, grid.lo);
+        v(rel.x / grid.dx, rel.y / grid.dy)
+    };
+    for pair in pts.windows(2) {
+        let mut a = cell(pair[0]);
+        let mut b = cell(pair[1]);
+        for (bit, nx, ny) in [(1, grid.nx, grid.ny), (2, grid.ny, grid.nx)] {
+            if fabs(a.y - b.y) > 1e-09 {
+                let row = |y: f64| clamp(ceil(y), 0.0, (ny + 1) as f64) as usize;
+                for j in row(fmin(a.y, b.y))..row(fmax(a.y, b.y)) {
+                    let t = (j as f64 - a.y) / (b.y - a.y);
+                    let x = a.x + (b.x - a.x) * t;
+                    if x < 0.0 || x >= nx as f64 {
+                        continue;
+                    }
+                    let x = x as usize;
+                    let index = if bit == 1 {
+                        j * stride + x
+                    } else {
+                        x * stride + j
+                    };
+                    cuts[index] |= bit;
+                }
+            }
+            a = v(a.y, a.x);
+            b = v(b.y, b.x);
+        }
     }
-    return cross(sub(xy(at(line, seg + 1)), xy(at(line, seg))), sub(q, on));
 }
 
-unsafe fn break_field(
-    f: *mut TerrainField,
-    breaks: *mut Json,
-    samples: *mut Sample,
-    n: i32,
-    dense: *mut Sample,
-    m: i32,
+/// Number the areas that the cuts separate, starting from one.
+fn flood_regions(grid: &TerrainGrid, cuts: &[u8]) -> (Vec<u32>, u32) {
+    let stride = grid.stride();
+    let mut region = vec![0u32; grid.nodes()];
+    let mut queue = Vec::new();
+    let mut groups = 0;
+    for j in 0..region.len() {
+        if region[j] != 0 {
+            continue;
+        }
+        groups += 1;
+        region[j] = groups;
+        queue.clear();
+        queue.push(j);
+        let mut k = 0;
+        while k < queue.len() {
+            let q = queue[k];
+            k += 1;
+            let x = q % stride;
+            let open = [
+                (x < grid.nx && cuts[q] & 1 == 0).then_some(q + 1),
+                (q / stride < grid.ny && cuts[q] & 2 == 0).then_some(q + stride),
+                (x > 0 && cuts[q - 1] & 1 == 0).then(|| q - 1),
+                (q >= stride && cuts[q - stride] & 2 == 0).then(|| q - stride),
+            ];
+            for next in open.into_iter().flatten() {
+                if region[next] == 0 {
+                    region[next] = groups;
+                    queue.push(next);
+                }
+            }
+        }
+    }
+    (region, groups)
+}
+
+/// Positive on one side of a line, negative on the other.
+fn sample_side(line: &[V], q: V) -> f64 {
+    let found = project(line.len(), false, q, false, |i| line[i]);
+    found
+        .segment
+        .map_or(0.0, |i| cross(sub(line[i + 1], line[i]), sub(q, found.on)))
+}
+
+/// Fit each area between the break lines from the samples inside it.
+fn split_regions(
+    grid: &TerrainGrid,
+    heights: &mut [f64],
+    (region, groups): (&[u32], u32),
+    samples: &[Sample],
+    dense: &[Sample],
     fraction: f64,
 ) {
-    if count(breaks) == 0 || n < 2 {
+    let mut by_region: Vec<Option<usize>> = vec![None; groups as usize + 1];
+    let mut local: Vec<Surface> = Vec::new();
+    for s in samples {
+        let slot = &mut by_region[region[grid.index(s.p)] as usize];
+        let k = *slot.get_or_insert_with(|| {
+            local.push(Surface::new());
+            local.len() - 1
+        });
+        local[k].add(s.p, s.z);
+    }
+    for surface in &mut local {
+        surface.solve();
+    }
+    for (i, height) in heights.iter_mut().enumerate() {
+        if let Some(k) = by_region[region[i] as usize] {
+            *height = local[k].value(grid.point(i));
+        }
+    }
+    if dense.is_empty() {
         return;
     }
-    let stride: i32 = (*f).nx + 1;
-    let total: i32 = nodes(f);
-    let cuts: *mut u8 = (resize(null_mut::<c_void>(), total as usize) as *mut u8);
-    let region: *mut i32 =
-        (resize(null_mut::<c_void>(), ((total as usize) * size_of::<i32>())) as *mut i32);
-    let queue: *mut i32 =
-        (resize(null_mut::<c_void>(), ((total as usize) * size_of::<i32>())) as *mut i32);
-    memset(cuts as *mut c_void, 0, total as usize);
-    memset(
-        region as *mut c_void,
-        0,
-        ((total as usize) * size_of::<i32>()),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(breaks) {
-            cut_edges(f, at(breaks, i), cuts);
-            i += 1;
+    let mut chosen = Vec::new();
+    for k in 1..=groups {
+        if by_region[k as usize].is_none() {
+            continue;
+        }
+        chosen.clear();
+        chosen.extend(dense.iter().filter(|s| region[grid.index(s.p)] == k));
+        linear_grid(grid, heights, &chosen, fraction, Some((region, k)));
+    }
+}
+
+/// Step the surface across a break line that ends inside its area. Each side
+/// uses its own samples and blends out toward the ends of the line.
+fn step_across(
+    grid: &TerrainGrid,
+    heights: &mut [f64],
+    line: &[V],
+    len: f64,
+    samples: &[Sample],
+    dense: &[Sample],
+    fraction: f64,
+) {
+    const NEITHER: u32 = u32::MAX;
+    let mut local = [Surface::new(), Surface::new()];
+    for s in samples {
+        let sign = sample_side(line, s.p);
+        if sign >= 0.0 {
+            local[0].add(s.p, s.z);
+        }
+        if sign <= 0.0 {
+            local[1].add(s.p, s.z);
         }
     }
-    let mut groups: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        while j < total {
-            if (*region.offset(j as isize)) == 0 {
-                let mut last: i32 = 1;
-                (*queue.offset(0isize)) = j;
-                (*region.offset(j as isize)) = {
-                    let place = &raw mut groups;
-                    *place += 1;
-                    *place
-                };
-                {
-                    let mut k: i32 = 0;
-                    while k < last {
-                        {
-                            let q: i32 = *queue.offset(k as isize);
-                            let mut next: [i32; 4] = [q + 1, q + stride, q - 1, q - stride];
-                            let mut open: [bool; 4] = [
-                                ((q % stride) < (*f).nx
-                                    && ((*cuts.offset(q as isize) as i32) & 1) == 0),
-                                (q / stride < (*f).ny
-                                    && ((*cuts.offset(q as isize) as i32) & 2) == 0),
-                                (q % stride) > 0
-                                    && ((*cuts.offset((q - 1) as isize) as i32) & 1) == 0,
-                                q >= stride
-                                    && ((*cuts.offset((q - stride) as isize) as i32) & 2) == 0,
-                            ];
-                            {
-                                let mut side: i32 = 0;
-                                while side < 4 {
-                                    if (*(&raw mut open as *mut bool).offset(side as isize) as i32)
-                                        != 0
-                                        && (*region.offset(
-                                            *(&raw mut next as *mut i32).offset(side as isize)
-                                                as isize,
-                                        )) == 0
-                                    {
-                                        (*region.offset(
-                                            *(&raw mut next as *mut i32).offset(side as isize)
-                                                as isize,
-                                        )) = groups;
-                                        (*queue.offset({
-                                            let place = &raw mut last;
-                                            let old = *place;
-                                            *place += 1;
-                                            old
-                                        }
-                                            as isize)) =
-                                            *(&raw mut next as *mut i32).offset(side as isize);
-                                    }
-                                    side += 1;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
-                }
+    for surface in &mut local {
+        surface.solve();
+    }
+    let reach = fmax(120.0, len * 0.5);
+    let blend = clamp(len / 4.0, 12.0, 120.0);
+    let total = heights.len();
+    let mut graded = vec![0.0; total];
+    let mut sides = vec![NEITHER; total];
+    let mut weights = vec![0.0; total];
+    let extent = bounds_of(line);
+    let mut used = [false; 2];
+    for i in 0..total {
+        let q = grid.point(i);
+        if q.x < extent.lo.x - reach
+            || q.y < extent.lo.y - reach
+            || q.x > extent.hi.x + reach
+            || q.y > extent.hi.y + reach
+        {
+            continue;
+        }
+        let found = project(line.len(), false, q, true, |i| line[i]);
+        let (d, s) = (found.distance, found.along);
+        let Some(seg) = found.segment else {
+            continue;
+        };
+        if d >= reach || s <= 0.0 || s >= len {
+            continue;
+        }
+        let w = smooth(fmin(s, len - s) / blend) * (1.0 - smooth((2.0 * d) / reach - 1.0));
+        let right = cross(sub(line[seg + 1], line[seg]), sub(q, found.on)) < 0.0;
+        let side = usize::from(right);
+        if !local[side].sample.is_empty() {
+            sides[i] = side as u32;
+            used[side] = true;
+            weights[i] = w;
+            graded[i] = local[side].value(q);
+        }
+    }
+    if !dense.is_empty() {
+        let mut chosen = Vec::new();
+        for side in 0..2 {
+            if !used[side] {
+                continue;
             }
-            j += 1;
+            chosen.clear();
+            chosen.extend(dense.iter().filter(|s| {
+                let sign = sample_side(line, s.p);
+                if side != 0 {
+                    sign <= 0.0
+                } else {
+                    sign >= 0.0
+                }
+            }));
+            let region = Some((sides.as_slice(), side as u32));
+            linear_grid(grid, &mut graded, &chosen, fraction, region);
         }
     }
-    free(queue as *mut c_void);
-    free(cuts as *mut c_void);
-    let chosen: *mut Sample = ((if m != 0 {
-        resize(
-            null_mut::<c_void>(),
-            (((m as usize) + 3usize) * size_of::<Sample>()),
-        )
-    } else {
-        null_mut::<c_void>()
-    }) as *mut Sample);
+    for (i, height) in heights.iter_mut().enumerate() {
+        if sides[i] != NEITHER {
+            *height += weights[i] * (graded[i] - *height);
+        }
+    }
+}
+
+fn break_field(
+    grid: &TerrainGrid,
+    heights: &mut [f64],
+    breaks: &[Vec<V>],
+    samples: &[Sample],
+    dense: &[Sample],
+    fraction: f64,
+) {
+    if breaks.is_empty() || samples.len() < 2 {
+        return;
+    }
+    let mut cuts = vec![0u8; grid.nodes()];
+    for line in breaks {
+        cut_edges(grid, line, &mut cuts);
+    }
+    let (region, groups) = flood_regions(grid, &cuts);
     if groups > 1 {
-        let by_index: *mut i32 = (resize(
-            null_mut::<c_void>(),
-            (((groups as usize) + 1usize) * size_of::<i32>()),
-        ) as *mut i32);
-        memset(
-            by_index as *mut c_void,
-            0,
-            (((groups as usize) + 1usize) * size_of::<i32>()),
-        );
-        let local: *mut Surface = (resize(
-            null_mut::<c_void>(),
-            (((n as usize) + 1usize) * size_of::<Surface>()),
-        ) as *mut Surface);
-        memset(
-            local as *mut c_void,
-            0,
-            (((n as usize) + 1usize) * size_of::<Surface>()),
-        );
-        let mut fitted: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let slot: *mut i32 =
-                        by_index.offset(
-                            *region.offset(grid_index(f, (*samples.offset(i as isize)).p) as isize)
-                                as isize,
-                        );
-                    if (*slot) == 0 {
-                        (*slot) = {
-                            let place = &raw mut fitted;
-                            *place += 1;
-                            *place
-                        };
-                    }
-                    sample_at(
-                        local.offset(*slot as isize),
-                        (*samples.offset(i as isize)).p,
-                        (*samples.offset(i as isize)).z,
-                    );
-                }
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 1;
-            while i <= fitted {
-                fit_surface(local.offset(i as isize));
-                i += 1;
-            }
-        }
-        {
-            let mut i: i32 = 0;
-            while i < total {
-                {
-                    let k: i32 = *by_index.offset(*region.offset(i as isize) as isize);
-                    if k != 0 {
-                        (*(*f).z.offset(i as isize)) =
-                            spline_value(local.offset(k as isize), grid_point(f, i));
-                    }
-                }
-                i += 1;
-            }
-        }
-        {
-            let mut k: i32 = 1;
-            'cycle8: while m != 0 && k <= groups {
-                {
-                    if (*by_index.offset(k as isize)) == 0 {
-                        {
-                            k += 1;
-                            continue 'cycle8;
-                        }
-                    }
-                    let mut picked: i32 = 0;
-                    {
-                        let mut j: i32 = 0;
-                        while j < m {
-                            if (*region
-                                .offset(grid_index(f, (*dense.offset(j as isize)).p) as isize))
-                                == k
-                            {
-                                (*chosen.offset({
-                                    let place = &raw mut picked;
-                                    let old = *place;
-                                    *place += 1;
-                                    old
-                                } as isize)) = *dense.offset(j as isize);
-                            }
-                            j += 1;
-                        }
-                    }
-                    linear_grid(f, chosen, picked, fraction, region, k);
-                }
-                k += 1;
-            }
-        }
-        free(local as *mut c_void);
-        free(by_index as *mut c_void);
+        let areas = (region.as_slice(), groups);
+        split_regions(grid, heights, areas, samples, dense, fraction);
     }
-    {
-        let mut k: i32 = 0;
-        'cycle10: while k < count(breaks) {
-            {
-                let line: *mut Json = at(breaks, k);
-                let len: f64 = site_path_length(line, false);
-                if len < 1.0f64 || k >= 64 {
-                    {
-                        k += 1;
-                        continue 'cycle10;
-                    }
-                }
-                let mut dir: V = zeroed::<V>();
-                let mid: V = site_path_at(line, false, len * 0.5f64, &raw mut dir);
-                let off: V = mul(perp(dir), 1.5f64 * fmax((*f).dx, (*f).dy));
-                if (*region.offset(grid_index(f, add(mid, off)) as isize))
-                    != (*region.offset(grid_index(f, sub(mid, off)) as isize))
-                {
-                    {
-                        k += 1;
-                        continue 'cycle10;
-                    }
-                }
-                let mut local: [Surface; 2] = [zeroed::<Surface>(); 2];
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let q: V = (*samples.offset(i as isize)).p;
-                            let sign: f64 = sample_side(line, q);
-                            if sign >= 0.0f64 {
-                                sample_at(
-                                    &raw mut local as *mut Surface,
-                                    q,
-                                    (*samples.offset(i as isize)).z,
-                                );
-                            }
-                            if sign <= 0.0f64 {
-                                sample_at(
-                                    (&raw mut local as *mut Surface).offset(1isize),
-                                    q,
-                                    (*samples.offset(i as isize)).z,
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                fit_surface(&raw mut local as *mut Surface);
-                fit_surface((&raw mut local as *mut Surface).offset(1isize));
-                let reach: f64 = fmax(120.0f64, len * 0.5f64);
-                let blend: f64 = clamp(len / 4.0f64, 12.0f64, 120.0f64);
-                let mut graded: TerrainField = *f;
-                graded.z = (resize(null_mut::<c_void>(), ((total as usize) * size_of::<f64>()))
-                    as *mut f64);
-                let sides: *mut i32 =
-                    (resize(null_mut::<c_void>(), ((total as usize) * size_of::<i32>()))
-                        as *mut i32);
-                let weights: *mut f64 =
-                    (resize(null_mut::<c_void>(), ((total as usize) * size_of::<f64>()))
-                        as *mut f64);
-                let mut extent: Bounds = zeroed::<Bounds>();
-                {
-                    let mut j: i32 = 0;
-                    while j < count(line) {
-                        include(&raw mut extent, xy(at(line, j)));
-                        j += 1;
-                    }
-                }
-                let mut used: [bool; 2] = [false; 2];
-                {
-                    let mut i: i32 = 0;
-                    'cycle13: while i < total {
-                        {
-                            (*sides.offset(i as isize)) = -1i32;
-                            let q: V = grid_point(f, i);
-                            let mut on: V = zeroed::<V>();
-                            if q.x < extent.lo.x - reach
-                                || q.y < extent.lo.y - reach
-                                || q.x > extent.hi.x + reach
-                                || q.y > extent.hi.y + reach
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle13;
-                                }
-                            }
-                            let mut seg: i32 = 0;
-                            let mut s: f64 = 0.0;
-                            let d: f64 =
-                                site_project(line, false, q, &raw mut s, &raw mut on, &raw mut seg);
-                            if d >= reach || s <= 0.0f64 || s >= len || seg < 0 {
-                                {
-                                    i += 1;
-                                    continue 'cycle13;
-                                }
-                            }
-                            let w: f64 = smooth(fmin(s, len - s) / blend)
-                                * (1.0f64 - smooth((2.0f64 * d) / reach - 1.0f64));
-                            let side: i32 =
-                                ((cross(sub(xy(at(line, seg + 1)), xy(at(line, seg))), sub(q, on))
-                                    < 0.0f64) as i32);
-                            if (*(&raw mut local as *mut Surface).offset(side as isize)).n != 0 {
-                                (*sides.offset(i as isize)) = side;
-                                (*(&raw mut used as *mut bool).offset(side as isize)) = true;
-                                (*weights.offset(i as isize)) = w;
-                                (*graded.z.offset(i as isize)) = spline_value(
-                                    (&raw mut local as *mut Surface).offset(side as isize),
-                                    q,
-                                );
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                {
-                    let mut side: i32 = 0;
-                    'cycle14: while m != 0 && side < 2 {
-                        {
-                            if !(*(&raw mut used as *mut bool).offset(side as isize)) {
-                                {
-                                    side += 1;
-                                    continue 'cycle14;
-                                }
-                            }
-                            let mut picked: i32 = 0;
-                            {
-                                let mut j: i32 = 0;
-                                while j < m {
-                                    {
-                                        let sign: f64 =
-                                            sample_side(line, (*dense.offset(j as isize)).p);
-                                        if ((if side != 0 {
-                                            ((sign <= 0.0f64) as i32)
-                                        } else {
-                                            ((sign >= 0.0f64) as i32)
-                                        }) != 0)
-                                        {
-                                            (*chosen.offset({
-                                                let place = &raw mut picked;
-                                                let old = *place;
-                                                *place += 1;
-                                                old
-                                            }
-                                                as isize)) = *dense.offset(j as isize);
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            linear_grid(&raw mut graded, chosen, picked, fraction, sides, side);
-                        }
-                        side += 1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < total {
-                        if (*sides.offset(i as isize)) >= 0 {
-                            *(*f).z.offset(i as isize) += (*weights.offset(i as isize))
-                                * ((*graded.z.offset(i as isize)) - (*(*f).z.offset(i as isize)));
-                        }
-                        i += 1;
-                    }
-                }
-                free(graded.z as *mut c_void);
-                free(sides as *mut c_void);
-                free(weights as *mut c_void);
-            }
-            k += 1;
+    for line in breaks.iter().take(64) {
+        let len = line_length(line);
+        if len < 1.0 {
+            continue;
+        }
+        let (mid, dir) = path_at(line.len(), false, len * 0.5, |i| line[i]);
+        let off = mul(perp(dir), 1.5 * fmax(grid.dx, grid.dy));
+        // A line that separates two areas has already been handled.
+        if region[grid.index(add(mid, off))] == region[grid.index(sub(mid, off))] {
+            step_across(grid, heights, line, len, samples, dense, fraction);
         }
     }
-    free(chosen as *mut c_void);
-    free(region as *mut c_void);
 }
 
-unsafe fn rings_for(p: *mut Json, t: *mut Json) -> *mut Json {
-    let breaks: *mut Json = node(ARRAY);
-    let mut sets: [*mut Json; 2] = [
-        get(t, c"breaks".as_ptr().cast_mut()),
-        get(p, c"terrainWalls".as_ptr().cast_mut()),
+unsafe fn break_lines(p: *mut Json, t: *mut Json) -> Vec<Vec<V>> {
+    let mut breaks = Vec::new();
+    let sets = [
+        (get(t, key(c"breaks")), false),
+        (get(p, key(c"terrainWalls")), true),
     ];
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
+    for (set, walls) in sets {
+        for i in 0..count(set) {
+            let o = at(set, i);
+            if (!walls || is(o, key(c"kind"), key(c"retaining"))) && count(get(o, key(c"pts"))) >= 2
             {
-                let mut i: i32 = 0;
-                while (i < count(*(&raw mut sets as *mut *mut Json).offset(k as isize))) {
-                    {
-                        let o: *mut Json =
-                            at(*(&raw mut sets as *mut *mut Json).offset(k as isize), i);
-                        if (k == 0
-                            || (is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"retaining".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0)
-                            && count(get(o, c"pts".as_ptr().cast_mut())) >= 2
-                        {
-                            push(breaks, site_path(o, false));
-                        }
-                    }
-                    i += 1;
-                }
+                breaks.push(path_points(o, false));
             }
-            k += 1;
         }
     }
-    return breaks;
+    breaks
 }
 
-unsafe fn survey_grid(f: *mut TerrainField, p: *mut Json, t: *mut Json) {
-    let mut samples: [Sample; 320] = [zeroed::<Sample>(); 320];
-    let n: i32 = collect_samples(t, &raw mut samples as *mut Sample, MAX_SAMPLES);
-    let mut s: Surface = zeroed::<Surface>();
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            sample_at(
-                &raw mut s,
-                (*(&raw mut samples as *mut Sample).offset(i as isize)).p,
-                (*(&raw mut samples as *mut Sample).offset(i as isize)).z,
-            );
-            i += 1;
+unsafe fn survey_grid(grid: &TerrainGrid, p: *mut Json, t: *mut Json) -> Vec<f64> {
+    let samples = collect_samples(t, MAX_SAMPLES);
+    let mut surface = Surface::new();
+    for s in &samples {
+        surface.add(s.p, s.z);
+    }
+    surface.solve();
+    let mut heights: Vec<f64> = (0..grid.nodes())
+        .map(|i| surface.value(grid.point(i)))
+        .collect();
+    let smoothing = CStr::from_ptr(text(t, key(c"smoothing")));
+    let fraction = match smoothing.to_bytes() {
+        b"linear" => 1.0,
+        b"low" => 0.8,
+        b"medium" => 0.5,
+        _ => 0.0,
+    };
+    let mut dense = Vec::new();
+    if fraction > 0.0 {
+        dense = collect_samples(t, DENSE_SAMPLES);
+        linear_grid(grid, &mut heights, &dense, fraction, None);
+    }
+    let breaks = break_lines(p, t);
+    break_field(grid, &mut heights, &breaks, &samples, &dense, fraction);
+    let lines = get(t, key(c"lines"));
+    for i in 0..count(lines) {
+        let l = at(lines, i);
+        if !flag(l, key(c"closed")) {
+            continue;
+        }
+        let ring = path_points(l, true);
+        let z = num(l, key(c"z"));
+        for (j, height) in heights.iter_mut().enumerate() {
+            if in_ring(&ring, grid.point(j)) {
+                *height = z;
+            }
         }
     }
-    fit_surface(&raw mut s);
-    {
-        let mut i: i32 = 0;
-        while i < nodes(f) {
-            (*(*f).z.offset(i as isize)) = spline_value(&raw mut s, grid_point(f, i));
-            i += 1;
-        }
+    heights
+}
+
+unsafe fn modifier_ring(o: *mut Json) -> Vec<V> {
+    let r = num(o, key(c"r"));
+    if get(o, key(c"c")).is_null() || r <= 0.0 {
+        return path_points(o, true);
     }
-    let fraction: f64 = if (is(
-        t,
-        c"smoothing".as_ptr().cast_mut(),
-        c"linear".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        1.0f64
-    } else {
-        (if (is(
-            t,
-            c"smoothing".as_ptr().cast_mut(),
-            c"low".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            0.8f64
-        } else {
-            (if (is(
-                t,
-                c"smoothing".as_ptr().cast_mut(),
-                c"medium".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                0.5f64
-            } else {
-                0.0f64
-            })
+    let center = pt(o, key(c"c"));
+    (0..48)
+        .map(|i| {
+            let angle = (2.0 * 3.141592653589793 * i as f64) / 48.0;
+            add(center, rotate(v(r, 0.0), angle))
         })
-    };
-    let mut dense: *mut Sample = null_mut::<Sample>();
-    let mut m: i32 = 0;
-    if fraction > 0.0f64 {
-        dense = (resize(null_mut::<c_void>(), 6003usize * size_of::<Sample>()) as *mut Sample);
-        m = collect_samples(t, dense, 6000);
-        linear_grid(f, dense, m, fraction, null_mut::<i32>(), 0);
-    }
-    let breaks: *mut Json = rings_for(p, t);
-    break_field(
-        f,
-        breaks,
-        &raw mut samples as *mut Sample,
-        n,
-        dense,
-        m,
-        fraction,
-    );
-    free(dense as *mut c_void);
-    drop(breaks);
-    let lines: *mut Json = get(t, c"lines".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(lines) {
-            {
-                let l: *mut Json = at(lines, i);
-                if !flag(l, c"closed".as_ptr().cast_mut()) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let ring: *mut Json = site_path(l, true);
-                {
-                    let mut j: i32 = 0;
-                    while j < nodes(f) {
-                        if in_outline(ring, grid_point(f, j)) {
-                            (*(*f).z.offset(j as isize)) = num(l, c"z".as_ptr().cast_mut());
-                        }
-                        j += 1;
-                    }
-                }
-                drop(ring);
-            }
-            i += 1;
-        }
-    }
+        .collect()
 }
 
-unsafe fn modifier_ring(o: *mut Json) -> *mut Json {
-    if get(o, c"c".as_ptr().cast_mut()).is_null() || num(o, c"r".as_ptr().cast_mut()) <= 0.0f64 {
-        return site_path(o, true);
-    }
-    let ring: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < 48 {
-            push(
-                ring,
-                point(add(
-                    pt(o, c"c".as_ptr().cast_mut()),
-                    rotate(
-                        v(num(o, c"r".as_ptr().cast_mut()), 0.0f64),
-                        (2.0f64 * 3.141592653589793f64 * (i as f64)) / 48.0f64,
-                    ),
-                )),
-            );
-            i += 1;
-        }
-    }
-    return ring;
-}
-
-unsafe fn modifier(f: *mut TerrainField, o: *mut Json) {
-    let flat: bool = is(o, c"kind".as_ptr().cast_mut(), c"flat".as_ptr().cast_mut());
-    let hill: bool = (is(o, c"kind".as_ptr().cast_mut(), c"hill".as_ptr().cast_mut()) as i32) != 0
-        || (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"valley".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
-    let circular: bool =
-        !get(o, c"c".as_ptr().cast_mut()).is_null() && num(o, c"r".as_ptr().cast_mut()) > 0.0f64;
-    let mut center: V = pt(o, c"c".as_ptr().cast_mut());
-    let radius: f64 = num(o, c"r".as_ptr().cast_mut());
-    let ring: *mut Json = modifier_ring(o);
-    if count(ring) < 3 {
-        drop(ring);
+unsafe fn modifier(grid: &TerrainGrid, heights: &mut [f64], o: *mut Json) {
+    let kind = CStr::from_ptr(text(o, key(c"kind"))).to_bytes();
+    let flat = kind == b"flat";
+    let hill = matches!(kind, b"hill" | b"valley");
+    let radius = num(o, key(c"r"));
+    let circular = !get(o, key(c"c")).is_null() && radius > 0.0;
+    let mut center = pt(o, key(c"c"));
+    let ring = modifier_ring(o);
+    if ring.len() < 3 {
         return;
     }
-    let mut b: Bounds = zeroed::<Bounds>();
-    {
-        let mut i: i32 = 0;
-        while i < count(ring) {
-            include(&raw mut b, xy(at(ring, i)));
-            i += 1;
-        }
-    }
-    let mut depth: f64 = radius;
+    let b = bounds_of(&ring);
+    let mut depth = radius;
     if !circular {
-        let size: i32 = count(ring);
-        let q: *mut V =
-            (resize(null_mut::<c_void>(), ((size as usize) * size_of::<V>())) as *mut V);
-        {
-            let mut i: i32 = 0;
-            while i < count(ring) {
-                (*q.offset(i as isize)) = xy(at(ring, i));
-                i += 1;
-            }
-        }
-        center = polygon_label(q, size, ring_area(q, size));
-        depth = site_project(
-            ring,
-            true,
-            center,
-            null_mut::<f64>(),
-            null_mut::<V>(),
-            null_mut::<i32>(),
-        );
-        let cell: V = mul(sub(b.hi, b.lo), 1.0f64 / 14.0f64);
-        {
-            let mut i: i32 = 0;
-            while i <= 14 {
-                {
-                    let mut j: i32 = 0;
-                    while j <= 14 {
-                        {
-                            let pos: V = add(b.lo, v((i as f64) * cell.x, (j as f64) * cell.y));
-                            if inside(pos, q, size) {
-                                depth = fmax(
-                                    depth,
-                                    site_project(
-                                        ring,
-                                        true,
-                                        pos,
-                                        null_mut::<f64>(),
-                                        null_mut::<V>(),
-                                        null_mut::<i32>(),
-                                    ),
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
+        center = label_point(&ring);
+        depth = ring_distance(&ring, center);
+        let cell = mul(sub(b.hi, b.lo), 1.0 / 14.0);
+        for i in 0..=14 {
+            for j in 0..=14 {
+                let pos = add(b.lo, v(i as f64 * cell.x, j as f64 * cell.y));
+                if within(pos, &ring) {
+                    depth = fmax(depth, ring_distance(&ring, pos));
                 }
-                i += 1;
             }
         }
-        free(q as *mut c_void);
     }
-    if depth <= 1e-09f64 {
-        drop(ring);
+    if depth <= 1e-09 {
         return;
     }
-    let inner: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        ((nodes(f) as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    let mut sum: f64 = 0.0f64;
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < nodes(f) {
-            {
-                let q: V = grid_point(f, i);
-                let mut d: f64 = 0.0f64;
-                if q.x >= b.lo.x && q.x <= b.hi.x && q.y >= b.lo.y && q.y <= b.hi.y {
-                    d = (if (circular as i32) != 0 {
-                        (radius - dist(center, q))
-                    } else {
-                        (if (in_outline(ring, q) as i32) != 0 {
-                            site_project(
-                                ring,
-                                true,
-                                q,
-                                null_mut::<f64>(),
-                                null_mut::<V>(),
-                                null_mut::<i32>(),
-                            )
-                        } else {
-                            0.0f64
-                        })
-                    });
-                }
-                (*inner.offset(i as isize)) = d;
-                if d > 0.0f64 {
-                    sum += *(*f).z.offset(i as isize);
-                    n += 1;
-                }
+    // How far each node lies inside the outline. Nodes outside are not positive.
+    let inner: Vec<f64> = (0..heights.len())
+        .map(|i| {
+            let q = grid.point(i);
+            if !(q.x >= b.lo.x && q.x <= b.hi.x && q.y >= b.lo.y && q.y <= b.hi.y) {
+                0.0
+            } else if circular {
+                radius - dist(center, q)
+            } else if in_ring(&ring, q) {
+                ring_distance(&ring, q)
+            } else {
+                0.0
             }
-            i += 1;
+        })
+        .collect();
+    let mut sum = 0.0;
+    let mut n = 0;
+    for (z, &d) in heights.iter().zip(&inner) {
+        if d > 0.0 {
+            sum += z;
+            n += 1;
         }
     }
-    let height: f64 = fabs(num(o, c"height".as_ptr().cast_mut()))
-        * ((if (is(
-            o,
-            c"kind".as_ptr().cast_mut(),
-            c"valley".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"lowered".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            (-1i32)
-        } else {
-            1
-        }) as f64);
-    let level: f64 = number(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        if n != 0 {
-            (sum / (n as f64))
-        } else {
-            terrain_value(f, center)
-        },
-    );
-    let band: f64 = fmin(depth, fmax(18.0f64, depth * 0.35f64));
-    {
-        let mut i: i32 = 0;
-        while i < nodes(f) {
-            if (*inner.offset(i as isize)) > 0.0f64 {
-                let w: f64 = if (hill as i32) != 0 {
-                    ((1.0f64
-                        - cos(3.141592653589793f64
-                            * fmin(1.0f64, (*inner.offset(i as isize)) / depth)))
-                        * 0.5f64)
-                } else {
-                    smooth((*inner.offset(i as isize)) / band)
-                };
-                *(*f).z.offset(i as isize) += (if (flat as i32) != 0 {
-                    (level - (*(*f).z.offset(i as isize)))
-                } else {
-                    height
-                }) * w;
-            }
-            i += 1;
+    let average = if n != 0 {
+        sum / n as f64
+    } else {
+        grid.value(heights, center)
+    };
+    let level = number(o, key(c"elevation"), average);
+    let sign = if matches!(kind, b"valley" | b"lowered") {
+        -1.0
+    } else {
+        1.0
+    };
+    let change = fabs(num(o, key(c"height"))) * sign;
+    let band = fmin(depth, fmax(18.0, depth * 0.35));
+    for (height, d) in heights.iter_mut().zip(inner) {
+        if d > 0.0 {
+            let w = if hill {
+                (1.0 - cos(3.141592653589793 * fmin(1.0, d / depth))) * 0.5
+            } else {
+                smooth(d / band)
+            };
+            *height += (if flat { level - *height } else { change }) * w;
         }
     }
-    free(inner as *mut c_void);
-    drop(ring);
 }
 
-unsafe fn grade_path(f: *mut TerrainField, o: *mut Json) {
-    let line: *mut Json = site_path(o, false);
-    let len: f64 = site_path_length(line, false);
-    if len < 1.0f64 {
-        drop(line);
-        return;
+/// Level the ground across a path. Returns the spacing and heights of its
+/// smoothed profile.
+fn grade_line(
+    grid: &TerrainGrid,
+    heights: &mut [f64],
+    line: &[V],
+    len: f64,
+    half: f64,
+    margin: f64,
+) -> (f64, Vec<f64>) {
+    let ideal = clamp(fmin(grid.dx, grid.dy) * 0.5, 6.0, 24.0);
+    let n = clamp(ceil(len / ideal), 1.0, 8192.0) as usize;
+    let ds = len / n as f64;
+    let mut sum = 0.0;
+    let mut prefix = Vec::with_capacity(n + 2);
+    prefix.push(sum);
+    for i in 0..=n {
+        let (p, _) = path_at(line.len(), false, ds * i as f64, |i| line[i]);
+        sum += grid.value(heights, p);
+        prefix.push(sum);
     }
-    let width: f64 = num(o, c"width".as_ptr().cast_mut())
-        + ((if (flag(o, c"curb".as_ptr().cast_mut()) as i32) != 0 {
-            0
-        } else {
-            6
-        }) as f64);
-    let half: f64 = width * 0.5f64;
-    let margin: f64 = clamp(
-        num(o, c"width".as_ptr().cast_mut()) * 0.3f64,
-        18.0f64,
-        60.0f64,
-    );
-    let ideal: f64 = clamp(fmin((*f).dx, (*f).dy) * 0.5f64, 6.0f64, 24.0f64);
-    let n: i32 = clamp(ceil(len / ideal), 1.0f64, 8192.0f64) as i32;
-    let ds: f64 = len / (n as f64);
-    let prefix: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((n as usize) + 2usize) * size_of::<f64>()),
-    ) as *mut f64);
-    let height: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((n as usize) + 1usize) * size_of::<f64>()),
-    ) as *mut f64);
-    (*prefix.offset(0isize)) = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            (*prefix.offset((i + 1) as isize)) = ((*prefix.offset(i as isize))
-                + terrain_value(
-                    f,
-                    site_path_at(line, false, ds * (i as f64), null_mut::<V>()),
-                ));
-            i += 1;
+    let radius = clamp(round(half / ds), 1.0, n as f64) as usize;
+    let profile: Vec<f64> = (0..=n)
+        .map(|i| {
+            let lo = i.saturating_sub(radius);
+            let end = (i + radius).min(n) + 1;
+            (prefix[end] - prefix[lo]) / (end - lo) as f64
+        })
+        .collect();
+    let mut b = bounds_of(line);
+    let buffer = v(half + margin, half + margin);
+    b.lo = sub(b.lo, buffer);
+    b.hi = add(b.hi, buffer);
+    for (i, height) in heights.iter_mut().enumerate() {
+        let q = grid.point(i);
+        if q.x < b.lo.x || q.y < b.lo.y || q.x > b.hi.x || q.y > b.hi.y {
+            continue;
         }
-    }
-    let radius: i32 = clamp(round(half / ds), 1.0f64, n as f64) as i32;
-    {
-        let mut i: i32 = 0;
-        while i <= n {
-            {
-                let lo: i32 = if i < radius { 0 } else { (i - radius) };
-                let hi: i32 = if i + radius > n { n } else { (i + radius) };
-                (*height.offset(i as isize)) = ((*prefix.offset((hi + 1) as isize))
-                    - (*prefix.offset(lo as isize)))
-                    / (((hi + 1) - lo) as f64);
-            }
-            i += 1;
+        let found = project(line.len(), false, q, true, |i| line[i]);
+        if found.distance > half + margin {
+            continue;
         }
+        let target = profile_height(&profile, ds, found.along);
+        *height += (target - *height) * (1.0 - smooth((found.distance - half) / margin));
     }
-    let mut band: TerrainBand = TerrainBand {
-        count: count(line),
-        n: n,
-        ds: ds,
-        z: height,
-        ..zeroed()
-    };
-    let mut box_: Bounds = zeroed::<Bounds>();
-    {
-        let mut j: i32 = 0;
-        while j < count(line) {
-            include(&raw mut box_, xy(at(line, j)));
-            j += 1;
-        }
-    }
-    let buffer: V = v(half + margin, half + margin);
-    box_.lo = sub(box_.lo, buffer);
-    box_.hi = add(box_.hi, buffer);
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < nodes(f) {
-            {
-                let q: V = grid_point(f, i);
-                if q.x < box_.lo.x || q.y < box_.lo.y || q.x > box_.hi.x || q.y > box_.hi.y {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let mut s: f64 = 0.0;
-                let d: f64 = site_project(
-                    line,
-                    false,
-                    q,
-                    &raw mut s,
-                    null_mut::<V>(),
-                    null_mut::<i32>(),
-                );
-                if d > half + margin {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let target: f64 = band_z(&raw mut band, s);
-                *(*f).z.offset(i as isize) += (target - (*(*f).z.offset(i as isize)))
-                    * (1.0f64 - smooth((d - half) / margin));
-            }
-            i += 1;
-        }
-    }
-    free(prefix as *mut c_void);
-    let cost: i32 = n + 1 + band.count * 2 + 16;
-    if cost <= 1048576 - (*f).band_samples {
-        (*f).band_samples += cost;
-        let size: usize = strlen(id(o)) + 1usize;
-        band.id = (memcpy(
-            resize(null_mut::<c_void>(), size),
-            id(o) as *mut c_void,
-            size,
-        ) as *mut i8);
-        band.points = (resize(
-            null_mut::<c_void>(),
-            ((band.count as usize) * size_of::<V>()),
-        ) as *mut V);
-        {
-            let mut j: i32 = 0;
-            while j < count(line) {
-                (*band.points.offset(j as isize)) = xy(at(line, j));
-                j += 1;
-            }
-        }
-        band.next = (*f).bands;
-        (*f).bands = (resize(null_mut::<c_void>(), size_of::<TerrainBand>()) as *mut TerrainBand);
-        (*(*f).bands) = band;
-    } else {
-        free(height as *mut c_void);
-    }
-    drop(line);
+    (ds, profile)
 }
 
-unsafe fn building_pad(f: *mut TerrainField, t: *mut Json, homes: *mut Json) {
-    let mut total: f64 = 0.0f64;
-    let mut samples: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        while j < count(homes) {
-            {
-                let pts: *mut Json = at(homes, j);
-                {
-                    let mut i: i32 = 0;
-                    while i < count(pts) {
-                        {
-                            let a: V = xy(at(pts, i));
-                            let b: V = xy(at(pts, (i + 1) % count(pts)));
-                            let steps: i32 =
-                                clamp(ceil(dist(a, b) / 24.0f64), 1.0f64, 4096.0f64) as i32;
-                            {
-                                let mut k: i32 = 0;
-                                while k < steps {
-                                    {
-                                        total += terrain_value(
-                                            f,
-                                            add(a, mul(sub(b, a), (k as f64) / (steps as f64))),
-                                        );
-                                        samples += 1;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            j += 1;
-        }
+unsafe fn grade_path(
+    grid: &TerrainGrid,
+    heights: &mut [f64],
+    o: *mut Json,
+) -> Option<Box<TerrainBand>> {
+    let points = path_points(o, false);
+    let len = line_length(&points);
+    if len < 1.0 {
+        return None;
     }
-    (*f).reference = mul(add((*f).box_.lo, (*f).box_.hi), 0.5f64);
-    if samples == 0 && count((*f).perimeter) >= 3 {
-        let n: i32 = count((*f).perimeter);
-        let q: *mut V = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                (*q.offset(i as isize)) = xy(at((*f).perimeter, i));
-                i += 1;
+    let width = num(o, key(c"width"));
+    let shoulders = if flag(o, key(c"curb")) { 0.0 } else { 6.0 };
+    let half = (width + shoulders) * 0.5;
+    let margin = clamp(width * 0.3, 18.0, 60.0);
+    let (ds, z) = grade_line(grid, heights, &points, len, half, margin);
+    Some(Box::new(TerrainBand {
+        next: None,
+        id: CStr::from_ptr(id(o)).to_owned(),
+        points,
+        ds,
+        z,
+    }))
+}
+
+unsafe fn building_pad(
+    f: &mut TerrainField,
+    grid: &TerrainGrid,
+    heights: &mut [f64],
+    perimeter: &[V],
+    t: *mut Json,
+    homes: &[Vec<V>],
+) {
+    let mut total = 0.0;
+    let mut samples = 0;
+    for pts in homes {
+        for (i, &a) in pts.iter().enumerate() {
+            let b = pts[(i + 1) % pts.len()];
+            let steps = clamp(ceil(dist(a, b) / 24.0), 1.0, 4096.0) as i32;
+            for k in 0..steps {
+                let q = add(a, mul(sub(b, a), k as f64 / steps as f64));
+                total += grid.value(heights, q);
+                samples += 1;
             }
         }
-        (*f).reference = polygon_label(q, n, ring_area(q, n));
-        free(q as *mut c_void);
     }
-    (*f).datum = if samples != 0 {
-        (total / (samples as f64))
+    f.reference = mul(add(f.box_.lo, f.box_.hi), 0.5);
+    if samples == 0 && perimeter.len() >= 3 {
+        f.reference = label_point(perimeter);
+    }
+    f.datum = if samples != 0 {
+        total / samples as f64
     } else {
-        terrain_value(f, (*f).reference)
+        grid.value(heights, f.reference)
     };
-    if (is(
-        t,
-        c"elevationMode".as_ptr().cast_mut(),
-        c"reference".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && !get(
-            get(t, c"refPoint".as_ptr().cast_mut()),
-            c"x".as_ptr().cast_mut(),
-        )
-        .is_null()
-    {
-        (*f).reference = pt(t, c"refPoint".as_ptr().cast_mut());
-        (*f).datum = terrain_value(f, (*f).reference);
-    } else if is(
-        t,
-        c"elevationMode".as_ptr().cast_mut(),
-        c"contour0".as_ptr().cast_mut(),
-    ) {
-        (*f).datum = 0.0f64;
-    } else if is(
-        t,
-        c"elevationMode".as_ptr().cast_mut(),
-        c"pad".as_ptr().cast_mut(),
-    ) {
-        (*f).datum = number(t, c"datum".as_ptr().cast_mut(), (*f).datum);
+    let mode = CStr::from_ptr(text(t, key(c"elevationMode"))).to_bytes();
+    if mode == b"reference" && !get(get(t, key(c"refPoint")), key(c"x")).is_null() {
+        f.reference = pt(t, key(c"refPoint"));
+        f.datum = grid.value(heights, f.reference);
+    } else if mode == b"contour0" {
+        f.datum = 0.0;
+    } else if mode == b"pad" {
+        f.datum = number(t, key(c"datum"), f.datum);
     } else if samples != 0 {
-        let mut best: f64 = f64::INFINITY;
-        {
-            let mut i: i32 = 0;
-            while i < count(homes) {
-                {
-                    let ring: *mut Json = at(homes, i);
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(ring) {
-                            {
-                                let q: V = xy(at(ring, j));
-                                let d: f64 = fabs(terrain_value(f, q) - (*f).datum);
-                                if d < best {
-                                    best = d;
-                                    (*f).reference = q;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                i += 1;
+        let mut best = f64::INFINITY;
+        for &q in homes.iter().flatten() {
+            let d = fabs(grid.value(heights, q) - f.datum);
+            if d < best {
+                best = d;
+                f.reference = q;
             }
         }
     }
-    if !option(t, c"pad".as_ptr().cast_mut(), true) || count(homes) == 0 {
+    if !option(t, key(c"pad"), true) || homes.is_empty() {
         return;
     }
-    let margin: f64 = number(t, c"padMargin".as_ptr().cast_mut(), 60.0f64);
-    {
-        let mut i: i32 = 0;
-        while i < nodes(f) {
-            {
-                let q: V = grid_point(f, i);
-                let mut d: f64 = f64::INFINITY;
-                {
-                    let mut j: i32 = 0;
-                    'cycle8: while j < count(homes) {
-                        {
-                            let ring: *mut Json = at(homes, j);
-                            if in_outline(ring, q) {
-                                d = 0.0f64;
-                                break 'cycle8;
-                            }
-                            d = fmin(
-                                d,
-                                site_project(
-                                    ring,
-                                    true,
-                                    q,
-                                    null_mut::<f64>(),
-                                    null_mut::<V>(),
-                                    null_mut::<i32>(),
-                                ),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                (*(*f).z.offset(i as isize)) = (*f).datum
-                    + ((*(*f).z.offset(i as isize)) - (*f).datum) * smooth((d - margin) / 96.0f64);
+    let margin = number(t, key(c"padMargin"), 60.0);
+    for (i, height) in heights.iter_mut().enumerate() {
+        let q = grid.point(i);
+        let mut d = f64::INFINITY;
+        for ring in homes {
+            if in_ring(ring, q) {
+                d = 0.0;
+                break;
             }
-            i += 1;
+            d = fmin(d, ring_distance(ring, q));
         }
+        *height = f.datum + (*height - f.datum) * smooth((d - margin) / 96.0);
     }
 }
 
+/// The perimeter with the house, ponds and drawn holes cut out of it.
 unsafe fn terrain_rings(
-    f: *mut TerrainField,
+    perimeter: *mut Json,
     p: *mut Json,
     t: *mut Json,
     homes: *mut Json,
 ) -> *mut Json {
-    let outer: *mut Json = node(ARRAY);
-    let holes: *mut Json = node(ARRAY);
-    let mods: *mut Json = get(t, c"modifiers".as_ptr().cast_mut());
-    push(outer, copy((*f).perimeter));
-    if option(t, c"clipBuilding".as_ptr().cast_mut(), true) {
-        {
-            let mut i: i32 = 0;
-            while i < count(homes) {
-                push(holes, copy(at(homes, i)));
-                i += 1;
-            }
+    let outer = node(ARRAY);
+    let holes = node(ARRAY);
+    push(outer, copy(perimeter));
+    if option(t, key(c"clipBuilding"), true) {
+        for i in 0..count(homes) {
+            push(holes, copy(at(homes, i)));
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(mods) {
-            if is(
-                at(mods, i),
-                c"kind".as_ptr().cast_mut(),
-                c"hole".as_ptr().cast_mut(),
-            ) {
-                push(holes, modifier_ring(at(mods, i)));
-            }
-            i += 1;
+    let mods = get(t, key(c"modifiers"));
+    for i in 0..count(mods) {
+        if is(at(mods, i), key(c"kind"), key(c"hole")) {
+            push(holes, outline_json(&modifier_ring(at(mods, i))));
         }
     }
-    let paved: *mut Json = get(p, c"paved".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(paved) {
-            if is(
-                at(paved, i),
-                c"kind".as_ptr().cast_mut(),
-                c"pond".as_ptr().cast_mut(),
-            ) {
-                push(holes, site_path(at(paved, i), true));
-            }
-            i += 1;
+    let paved = get(p, key(c"paved"));
+    for i in 0..count(paved) {
+        if is(at(paved, i), key(c"kind"), key(c"pond")) {
+            push(holes, outline_json(&path_points(at(paved, i), true)));
         }
     }
-    let mut result: *mut Json = if count(holes) != 0 {
+    let mut result = if count(holes) != 0 {
         shape_boolean(outer, holes, SHAPE_DIFFERENCE)
     } else {
-        null_mut::<Json>()
+        null_mut()
     };
     if result.is_null() {
         result = copy(outer);
     }
     drop(outer);
     drop(holes);
-    return result;
+    result
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn terrain_compute(p: *mut Json) -> *mut TerrainField {
-    let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    let b: Bounds = site_bounds(p);
-    let size: V = sub(b.hi, b.lo);
-    if (!b.valid
-        || size.x < 1.0f64
-        || size.y < 1.0f64
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (size.x + size.y) as f64) <= 0))
-    {
-        return null_mut::<TerrainField>();
+    let t = get(p, key(c"terrain"));
+    let b = site_bounds(p);
+    let size = sub(b.hi, b.lo);
+    if !b.valid || size.x < 1.0 || size.y < 1.0 || !(size.x + size.y).is_finite() {
+        return null_mut();
     }
-    let f: *mut TerrainField =
-        (resize(null_mut::<c_void>(), size_of::<TerrainField>()) as *mut TerrainField);
-    (*f) = TerrainField {
-        box_: b,
-        refs: 1,
-        ..zeroed()
+    let target = match CStr::from_ptr(text(t, key(c"quality"))).to_bytes() {
+        b"custom" => clamp(number(t, key(c"triangles"), 32000.0) * 0.5, 100.0, 62000.0),
+        b"low" => 6000.0,
+        b"high" => 36000.0,
+        _ => 16000.0,
     };
-    let per: *mut Json = get(t, c"perimeter".as_ptr().cast_mut());
-    (*f).perimeter = if count(per) >= 3 {
-        copy(per)
-    } else {
-        box_ring(b)
-    };
-    let target: f64 = if (is(
-        t,
-        c"quality".as_ptr().cast_mut(),
-        c"custom".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        clamp(
-            number(t, c"triangles".as_ptr().cast_mut(), 32000.0f64) * 0.5f64,
-            100.0f64,
-            62000.0f64,
-        )
-    } else {
-        ((if (is(
-            t,
-            c"quality".as_ptr().cast_mut(),
-            c"low".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            6000
-        } else {
-            (if (is(
-                t,
-                c"quality".as_ptr().cast_mut(),
-                c"high".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                36000
-            } else {
-                16000
-            })
-        }) as f64)
-    };
-    let step: f64 = fmax(
-        fmax(6.0f64, fmax(size.x, size.y) / 250.0f64),
+    let step = fmax(
+        fmax(6.0, fmax(size.x, size.y) / 250.0),
         sqrt((size.x * size.y) / target),
     );
-    (*f).nx = clamp(ceil(size.x / step - 1e-09f64), 1.0f64, 250.0f64) as i32;
-    (*f).ny = clamp(ceil(size.y / step - 1e-09f64), 1.0f64, 250.0f64) as i32;
-    (*f).dx = {
-        let value = step;
-        (*f).dy = value;
-        value
+    let nx = clamp(ceil(size.x / step - 1e-09), 1.0, 250.0) as usize;
+    let ny = clamp(ceil(size.y / step - 1e-09), 1.0, 250.0) as usize;
+    let margin = mul(sub(v(step * nx as f64, step * ny as f64), size), 0.5);
+    let grid = TerrainGrid {
+        lo: sub(b.lo, margin),
+        dx: step,
+        dy: step,
+        nx,
+        ny,
     };
-    let margin: V = mul(
-        sub(v(step * ((*f).nx as f64), step * ((*f).ny as f64)), size),
-        0.5f64,
-    );
-    (*f).box_.lo = sub(b.lo, margin);
-    (*f).box_.hi = add(b.hi, margin);
-    (*f).z = (resize(
-        null_mut::<c_void>(),
-        ((nodes(f) as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    (*f).grade = number(
+    let mut grade = number(
         settings(p),
-        c"grade".as_ptr().cast_mut(),
-        number(
-            get(p, c"foundation".as_ptr().cast_mut()),
-            c"grade".as_ptr().cast_mut(),
-            -12i32 as f64,
-        ),
+        key(c"grade"),
+        number(get(p, key(c"foundation")), key(c"grade"), -12.0),
     );
-    if (is(
-        t,
-        c"elevationMode".as_ptr().cast_mut(),
-        c"reference".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (is(
-            t,
-            c"elevationMode".as_ptr().cast_mut(),
-            c"contour0".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+    if is(t, key(c"elevationMode"), key(c"reference"))
+        || is(t, key(c"elevationMode"), key(c"contour0"))
     {
-        (*f).grade = number(t, c"surfaceAt".as_ptr().cast_mut(), (*f).grade);
+        grade = number(t, key(c"surfaceAt"), grade);
     }
-    survey_grid(f, p, t);
-    let mods: *mut Json = get(t, c"modifiers".as_ptr().cast_mut());
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                let mut i: i32 = 0;
-                while i < count(mods) {
-                    {
-                        let m: *mut Json = at(mods, i);
-                        if !is(m, c"kind".as_ptr().cast_mut(), c"hole".as_ptr().cast_mut())
-                            && (is(m, c"kind".as_ptr().cast_mut(), c"flat".as_ptr().cast_mut())
-                                as i32)
-                                == pass
-                        {
-                            modifier(f, m);
-                        }
-                    }
-                    i += 1;
-                }
+    let per = get(t, key(c"perimeter"));
+    let mut f = Box::new(TerrainField {
+        box_: Bounds {
+            lo: grid.lo,
+            hi: add(b.hi, margin),
+            valid: true,
+        },
+        nx: nx as i32,
+        ny: ny as i32,
+        dx: step,
+        dy: step,
+        datum: 0.0,
+        grade,
+        low: f64::INFINITY,
+        high: f64::NEG_INFINITY,
+        z: null_mut(),
+        rings: null_mut(),
+        reference: ORIGIN,
+        refs: 1,
+        perimeter: if count(per) >= 3 {
+            copy(per)
+        } else {
+            box_ring(b)
+        },
+        contours: null_mut(),
+        bands: null_mut(),
+        band_samples: 0,
+    });
+    let perimeter = outline_points(f.perimeter);
+
+    let mut heights = survey_grid(&grid, p, t);
+    // Level areas go last so that hills cannot disturb them.
+    let mods = get(t, key(c"modifiers"));
+    for flat in [false, true] {
+        for i in 0..count(mods) {
+            let m = at(mods, i);
+            if !is(m, key(c"kind"), key(c"hole")) && is(m, key(c"kind"), key(c"flat")) == flat {
+                modifier(&grid, &mut heights, m);
             }
-            pass += 1;
         }
     }
-    let homes: *mut Json = site_footprints(p);
-    building_pad(f, t, homes);
-    let paved: *mut Json = get(p, c"paved".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(paved) {
-            {
-                let o: *mut Json = at(paved, i);
-                if (is(o, c"shape".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0
-                    && ((is(
-                        o,
-                        c"kind".as_ptr().cast_mut(),
-                        c"driveway".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        || (is(
-                            o,
-                            c"kind".as_ptr().cast_mut(),
-                            c"sidewalk".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0)
-                {
-                    grade_path(f, o);
-                }
+    let homes = site_footprints(p);
+    let footprints = outlines(homes);
+    building_pad(&mut f, &grid, &mut heights, &perimeter, t, &footprints);
+    let paved = get(p, key(c"paved"));
+    let mut bands: Option<Box<TerrainBand>> = None;
+    for i in 0..count(paved) {
+        let o = at(paved, i);
+        if !is(o, key(c"shape"), key(c"line"))
+            || !(is(o, key(c"kind"), key(c"driveway")) || is(o, key(c"kind"), key(c"sidewalk")))
+        {
+            continue;
+        }
+        if let Some(mut band) = grade_path(&grid, &mut heights, o) {
+            let cost = (band.z.len() + band.points.len() * 2 + 16) as i32;
+            if cost <= BAND_SAMPLE_LIMIT - f.band_samples {
+                f.band_samples += cost;
+                band.next = bands.take();
+                bands = Some(band);
             }
-            i += 1;
         }
     }
-    (*f).rings = terrain_rings(f, p, t, homes);
+    f.rings = terrain_rings(f.perimeter, p, t, homes);
     drop(homes);
-    (*f).low = f64::INFINITY;
-    (*f).high = -(1e+300f64 as f32) as f64;
-    let mut low: f64 = f64::INFINITY;
-    let mut high: f64 = -(1e+300f64 as f32) as f64;
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < nodes(f) {
-            {
-                (*(*f).z.offset(i as isize)) =
-                    clamp(*(*f).z.offset(i as isize), -10000000.0f64, 10000000.0f64);
-                low = fmin(low, *(*f).z.offset(i as isize));
-                high = fmax(high, *(*f).z.offset(i as isize));
-                if !in_outline((*f).perimeter, grid_point(f, i)) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                (*f).low = fmin((*f).low, *(*f).z.offset(i as isize));
-                (*f).high = fmax((*f).high, *(*f).z.offset(i as isize));
-            }
-            i += 1;
+
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (i, height) in heights.iter_mut().enumerate() {
+        let z = clamp(*height, -COORDINATE_LIMIT, COORDINATE_LIMIT);
+        *height = z;
+        low = fmin(low, z);
+        high = fmax(high, z);
+        if in_ring(&perimeter, grid.point(i)) {
+            f.low = fmin(f.low, z);
+            f.high = fmax(f.high, z);
         }
     }
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, (*f).low as f64) <= 0) {
-        (*f).low = low;
-        (*f).high = high;
+    if !f.low.is_finite() {
+        f.low = low;
+        f.high = high;
     }
-    return f;
+    // `terrain_free` takes these boxes back.
+    f.z = Box::into_raw(heights.into_boxed_slice()).cast();
+    f.bands = bands.map_or(null_mut(), Box::into_raw).cast();
+    Box::into_raw(f)
 }
 
-#[repr(C)]
+/// Where an outline edge crosses the two sides of a strip.
 #[derive(Copy, Clone)]
 struct ScanEdge {
-    pub x0: f64,
-    pub x1: f64,
-}
-unsafe extern "C" fn scan_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let p: *mut ScanEdge = a as *mut ScanEdge;
-    let q: *mut ScanEdge = b as *mut ScanEdge;
-    let x: f64 = (*p).x0 + (*p).x1;
-    let y: f64 = (*q).x0 + (*q).x1;
-    return (((x > y) as i32) - ((x < y) as i32));
+    x0: f64,
+    x1: f64,
 }
 
-unsafe fn slice_x(in_: *mut V, n: i32, out: *mut V, x: f64, right: bool) -> i32 {
-    let mut m: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            {
-                let a: V = *in_.offset(j as isize);
-                let b: V = *in_.offset(((j + 1) % n) as isize);
-                let u: bool = ((if (right as i32) != 0 {
-                    ((a.x >= x) as i32)
-                } else {
-                    ((a.x <= x) as i32)
-                }) != 0);
-                let v0: bool = ((if (right as i32) != 0 {
-                    ((b.x >= x) as i32)
-                } else {
-                    ((b.x <= x) as i32)
-                }) != 0);
-                if u {
-                    (*out.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = a;
-                }
-                if (u as i32) != (v0 as i32) {
-                    (*out.offset({
-                        let place = &raw mut m;
-                        let old = *place;
-                        *place += 1;
-                        old
-                    } as isize)) = v(x, a.y + ((x - a.x) * (b.y - a.y)) / (b.x - a.x));
-                }
-            }
-            j += 1;
+/// Keep the part of a polygon on one side of a vertical line.
+fn slice_x(polygon: &[V], x: f64, right: bool, out: &mut Vec<V>) {
+    out.clear();
+    let keep = |p: V| if right { p.x >= x } else { p.x <= x };
+    for (j, &a) in polygon.iter().enumerate() {
+        let b = polygon[(j + 1) % polygon.len()];
+        if keep(a) {
+            out.push(a);
+        }
+        if keep(a) != keep(b) {
+            out.push(v(x, a.y + ((x - a.x) * (b.y - a.y)) / (b.x - a.x)));
         }
     }
-    return m;
+}
+
+/// Divide outlines into triangles that stay within single grid cells. Without
+/// a grid, the outlines are only divided into strips at their corners.
+fn scan_triangles(grid: Option<&TerrainGrid>, rings: &[Vec<V>], mut emit: impl FnMut(V, V, V)) {
+    let mut cuts: Vec<f64> = rings.iter().flatten().map(|q| q.y).collect();
+    if cuts.len() < 3 {
+        return;
+    }
+    if let Some(grid) = grid {
+        let mut b = NO_BOUNDS;
+        for &q in rings.iter().flatten() {
+            extend(&mut b, q);
+        }
+        cuts.extend(
+            (0..=grid.ny)
+                .map(|i| grid.lo.y + i as f64 * grid.dy)
+                .filter(|&y| y > b.lo.y && y < b.hi.y),
+        );
+    }
+    cuts.sort_by(|a, b| ascending(*a, *b));
+    let mut edges: Vec<ScanEdge> = Vec::new();
+    let (mut tmp, mut out) = (Vec::with_capacity(10), Vec::with_capacity(10));
+    let mut emitted = 0;
+    for strip in cuts.windows(2) {
+        if emitted >= TRIANGLE_LIMIT {
+            break;
+        }
+        let (y0, y1) = (strip[0], strip[1]);
+        let mid = (y0 + y1) * 0.5;
+        if y1 - y0 < 1e-08 {
+            continue;
+        }
+        edges.clear();
+        for ring in rings {
+            for (j, &a) in ring.iter().enumerate() {
+                let b = ring[(j + 1) % ring.len()];
+                if (a.y > mid) == (b.y > mid) {
+                    continue;
+                }
+                let slope = (b.x - a.x) / (b.y - a.y);
+                edges.push(ScanEdge {
+                    x0: a.x + (y0 - a.y) * slope,
+                    x1: a.x + (y1 - a.y) * slope,
+                });
+            }
+        }
+        edges.sort_by(|a, b| ascending(a.x0 + a.x1, b.x0 + b.x1));
+        for pair in edges.chunks_exact(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let quad = [v(a.x0, y0), v(b.x0, y0), v(b.x1, y1), v(a.x1, y1)];
+            let mut low = fmin(a.x0, a.x1);
+            let high = fmax(b.x0, b.x1);
+            let mut k = grid.map_or(0, |g| {
+                let column = floor((low - g.lo.x) / g.dx) + 1.0;
+                clamp(column, 0.0, (g.nx + 1) as f64) as usize
+            });
+            while low < high - 1e-08 {
+                let x = match grid {
+                    Some(g) if k <= g.nx => fmin(high, g.lo.x + k as f64 * g.dx),
+                    _ => high,
+                };
+                k += 1;
+                if x <= low {
+                    continue;
+                }
+                slice_x(&quad, low, true, &mut tmp);
+                slice_x(&tmp, x, false, &mut out);
+                for l in 1..out.len().saturating_sub(1) {
+                    let (a, b, c) = (out[0], out[l], out[l + 1]);
+                    if fabs(cross(sub(b, a), sub(c, a))) < 1e-08 {
+                        continue;
+                    }
+                    emit(a, b, c);
+                    emitted += 1;
+                }
+                low = x;
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `field` and `rings` must be null or live.
+unsafe fn visit_triangles(field: *mut TerrainField, rings: *mut Json, emit: impl FnMut(V, V, V)) {
+    let mut n = 0;
+    for i in 0..count(rings) {
+        let size = count(at(rings, i));
+        if size > OUTLINE_LIMIT as i32 - n {
+            return;
+        }
+        n += size;
+    }
+    if n < 3 {
+        return;
+    }
+    let grid = (!field.is_null()).then(|| TerrainGrid::of(field));
+    scan_triangles(grid.as_ref(), &outlines(rings), emit);
 }
 
 #[no_mangle]
@@ -2866,295 +1950,26 @@ pub unsafe extern "C" fn terrain_triangles(
     visit: *mut c_void,
     context: *mut c_void,
 ) {
-    if rings.is_null() || count(rings) == 0 || visit.is_null() {
+    if visit.is_null() {
         return;
     }
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(rings) {
-            {
-                if count(at(rings, i)) > 8192 - n {
-                    return;
-                }
-                n += count(at(rings, i));
-            }
-            i += 1;
-        }
-    }
-    if n < 3 {
-        return;
-    }
-    let cuts: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((n as usize) + 252usize) * size_of::<f64>()),
-    ) as *mut f64);
-    let edges: *mut ScanEdge =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<ScanEdge>())) as *mut ScanEdge);
-    let mut m: i32 = 0;
-    let mut box_: Bounds = zeroed::<Bounds>();
-    {
-        let mut i: i32 = 0;
-        while i < count(rings) {
-            {
-                let ring: *mut Json = at(rings, i);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(ring) {
-                        {
-                            let q: V = xy(at(ring, j));
-                            (*cuts.offset({
-                                let place = &raw mut m;
-                                let old = *place;
-                                *place += 1;
-                                old
-                            } as isize)) = q.y;
-                            include(&raw mut box_, q);
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if !field.is_null() {
-        {
-            let mut i: i32 = 0;
-            while i <= (*field).ny {
-                {
-                    let y: f64 = (*field).box_.lo.y + (i as f64) * (*field).dy;
-                    if y > box_.lo.y && y < box_.hi.y {
-                        (*cuts.offset({
-                            let place = &raw mut m;
-                            let old = *place;
-                            *place += 1;
-                            old
-                        } as isize)) = y;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    qsort(
-        cuts as *mut c_void,
-        m as usize,
-        size_of::<f64>(),
-        number_order as *mut c_void,
-    );
-    let mut emitted: i32 = 0;
-    {
-        let mut i: i32 = 1;
-        'cycle5: while i < m && emitted < 1500000 {
-            {
-                let y0: f64 = *cuts.offset((i - 1) as isize);
-                let y1: f64 = *cuts.offset(i as isize);
-                let mid: f64 = (y0 + y1) * 0.5f64;
-                if y1 - y0 < 1e-08f64 {
-                    {
-                        i += 1;
-                        continue 'cycle5;
-                    }
-                }
-                let mut e: i32 = 0;
-                {
-                    let mut k: i32 = 0;
-                    while k < count(rings) {
-                        {
-                            let r: *mut Json = at(rings, k);
-                            {
-                                let mut j: i32 = 0;
-                                'cycle7: while j < count(r) {
-                                    {
-                                        let a: V = xy(at(r, j));
-                                        let b: V = xy(at(r, (j + 1) % count(r)));
-                                        if ((a.y > mid) as i32) == ((b.y > mid) as i32) {
-                                            {
-                                                j += 1;
-                                                continue 'cycle7;
-                                            }
-                                        }
-                                        let slope: f64 = (b.x - a.x) / (b.y - a.y);
-                                        (*edges.offset({
-                                            let place = &raw mut e;
-                                            let old = *place;
-                                            *place += 1;
-                                            old
-                                        }
-                                            as isize)) = ScanEdge {
-                                            x0: a.x + (y0 - a.y) * slope,
-                                            x1: a.x + (y1 - a.y) * slope,
-                                        };
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-                qsort(
-                    edges as *mut c_void,
-                    e as usize,
-                    size_of::<ScanEdge>(),
-                    scan_order as *mut c_void,
-                );
-                {
-                    let mut j: i32 = 0;
-                    while j + 1 < e {
-                        {
-                            let a: ScanEdge = *edges.offset(j as isize);
-                            let b: ScanEdge = *edges.offset((j + 1) as isize);
-                            let mut q: [V; 4] =
-                                [v(a.x0, y0), v(b.x0, y0), v(b.x1, y1), v(a.x1, y1)];
-                            let mut low: f64 = fmin(a.x0, a.x1);
-                            let high: f64 = fmax(b.x0, b.x1);
-                            let mut k: i32 = if !field.is_null() {
-                                (clamp(
-                                    floor((low - (*field).box_.lo.x) / (*field).dx) + 1.0f64,
-                                    0.0f64,
-                                    ((*field).nx + 1) as f64,
-                                ) as i32)
-                            } else {
-                                0
-                            };
-                            'cycle9: while low < high - 1e-08f64 {
-                                let x: f64 = (if !field.is_null() && k <= (*field).nx {
-                                    fmin(high, (*field).box_.lo.x + (k as f64) * (*field).dx)
-                                } else {
-                                    high
-                                });
-                                k += 1;
-                                if x <= low {
-                                    {
-                                        continue 'cycle9;
-                                    }
-                                }
-                                let mut tmp: [V; 10] = [zeroed::<V>(); 10];
-                                let mut out: [V; 10] = [zeroed::<V>(); 10];
-                                let count0: i32 = slice_x(
-                                    &raw mut q as *mut V,
-                                    4,
-                                    &raw mut tmp as *mut V,
-                                    low,
-                                    true,
-                                );
-                                let size: i32 = slice_x(
-                                    &raw mut tmp as *mut V,
-                                    count0,
-                                    &raw mut out as *mut V,
-                                    x,
-                                    false,
-                                );
-                                {
-                                    let mut l: i32 = 1;
-                                    'cycle10: while l + 1 < size {
-                                        {
-                                            if (fabs(cross(
-                                                sub(
-                                                    *(&raw mut out as *mut V).offset(l as isize),
-                                                    *(&raw mut out as *mut V).offset(0isize),
-                                                ),
-                                                sub(
-                                                    *(&raw mut out as *mut V)
-                                                        .offset((l + 1) as isize),
-                                                    *(&raw mut out as *mut V).offset(0isize),
-                                                ),
-                                            )) < 1e-08f64)
-                                            {
-                                                {
-                                                    l += 1;
-                                                    continue 'cycle10;
-                                                }
-                                            }
-                                            transmute::<
-                                                *mut c_void,
-                                                unsafe extern "C" fn(*mut c_void, V, V, V),
-                                            >(visit)(
-                                                context,
-                                                *(&raw mut out as *mut V).offset(0isize),
-                                                *(&raw mut out as *mut V).offset(l as isize),
-                                                *(&raw mut out as *mut V).offset((l + 1) as isize),
-                                            );
-                                            emitted += 1;
-                                        }
-                                        l += 1;
-                                    }
-                                }
-                                low = x;
-                            }
-                        }
-                        j += 2;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    free(edges as *mut c_void);
-    free(cuts as *mut c_void);
+    // SAFETY: callers pass a visitor with this signature and its context.
+    let visit = transmute::<*mut c_void, TriangleVisitor>(visit);
+    visit_triangles(field, rings, |a, b, c| visit(context, a, b, c));
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Ground {
-    pub field: *mut TerrainField,
-    pub scene: *mut Scene,
-    pub rgb: u32,
-}
-unsafe extern "C" fn terrain_face(ctx: *mut c_void, a: V, b: V, c: V) {
-    let g: *mut Ground = ctx as *mut Ground;
-    let mut q: [V; 3] = [a, b, c];
-    let mut points: [V3; 3] = [zeroed::<V3>(); 3];
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            (*(&raw mut points as *mut V3).offset(i as isize)) = V3 {
-                x: (*(&raw mut q as *mut V).offset(i as isize)).x,
-                y: site_height(
-                    (*g).field,
-                    *(&raw mut q as *mut V).offset(i as isize),
-                    0.0f64,
-                ) - 0.6f64,
-                z: (*(&raw mut q as *mut V).offset(i as isize)).y,
-            };
-            i += 1;
-        }
-    }
-    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-        (*(*g).scene).triangle,
-    )(
-        (*(*g).scene).user,
-        *(&raw mut points as *mut V3).offset(0isize),
-        *(&raw mut points as *mut V3).offset(2isize),
-        *(&raw mut points as *mut V3).offset(1isize),
-        (*g).rgb,
-    );
+/// # Safety
+/// `s` must be a live scene with a triangle callback.
+unsafe fn draw_face(s: *mut Scene, a: V3, b: V3, c: V3, rgb: u32) {
+    (*s).triangle.emit((*s).user, a, b, c, rgb);
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct ContourVisitor {
-    pub visit: *mut c_void,
-    pub context: *mut c_void,
-}
-unsafe extern "C" fn contour_segments(ctx: *mut c_void, q: *mut V, n: i32, z: f64, primary: bool) {
-    let v0: *mut ContourVisitor = ctx as *mut ContourVisitor;
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V, V, f64, bool)>(
-                (*v0).visit,
-            )(
-                (*v0).context,
-                *q.offset((i - 1) as isize),
-                *q.offset(i as isize),
-                z,
-                primary,
-            );
-            i += 1;
-        }
+/// A point on the finished ground, with height as the second coordinate.
+unsafe fn ground_point(f: *mut TerrainField, q: V) -> V3 {
+    V3 {
+        x: q.x,
+        y: site_height(f, q, 0.0) - 0.6,
+        z: q.y,
     }
 }
 
@@ -3165,50 +1980,35 @@ pub unsafe extern "C" fn terrain_mesh(
     contour: *mut c_void,
     context: *mut c_void,
 ) {
-    let mut f: *mut TerrainField = if !scene.is_null() {
-        (*scene).ground
+    let mut f = if scene.is_null() {
+        null_mut()
     } else {
-        null_mut::<TerrainField>()
+        (*scene).ground
     };
-    let own: bool = f.is_null();
-    if f.is_null() {
+    let own = f.is_null();
+    if own {
         f = terrain_field(p);
     }
     if f.is_null() {
         return;
     }
-    let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
+    let t = get(p, key(c"terrain"));
     if !scene.is_null() {
-        let mut g: Ground = Ground {
-            field: f,
-            scene: scene,
-            rgb: surface_finish(
-                scene,
-                t,
-                c"surface".as_ptr().cast_mut(),
-                text(t, c"material".as_ptr().cast_mut()),
-                9676396u32,
-            ),
-        };
-        terrain_triangles(
-            f,
-            (*f).rings,
-            terrain_face as *mut c_void,
-            &raw mut g as *mut c_void,
-        );
+        let material = text(t, key(c"material"));
+        let rgb = surface_finish(scene, t, key(c"surface"), material, 9676396);
+        visit_triangles(f, (*f).rings, |a, b, c| {
+            let [a, b, c] = [a, b, c].map(|q| ground_point(f, q));
+            draw_face(scene, a, c, b, rgb);
+        });
     }
     if !contour.is_null() {
-        let mut visitor: ContourVisitor = ContourVisitor {
-            visit: contour,
-            context: context,
-        };
-        terrain_contours(
-            f,
-            t,
-            units(p),
-            contour_segments as *mut c_void,
-            &raw mut visitor as *mut c_void,
-        );
+        // SAFETY: callers pass a visitor with this signature and its context.
+        let visit = transmute::<*mut c_void, SegmentVisitor>(contour);
+        visit_contours(f, t, units(p), |path, n, z, primary| {
+            for i in 1..n as usize {
+                visit(context, *path.add(i - 1), *path.add(i), z, primary);
+            }
+        });
     }
     if own {
         terrain_free(f);
@@ -3217,91 +2017,278 @@ pub unsafe extern "C" fn terrain_mesh(
 
 #[no_mangle]
 pub unsafe extern "C" fn terrain_skirt(s: *mut Scene) {
-    let f: *mut TerrainField = (*s).ground;
-    let t: *mut Json = get((*s).plan, c"terrain".as_ptr().cast_mut());
-    let depth: f64 = number(t, c"skirt".as_ptr().cast_mut(), 24.0f64);
-    if f.is_null() || depth <= 0.0f64 {
+    let f = (*s).ground;
+    let t = get((*s).plan, key(c"terrain"));
+    let depth = number(t, key(c"skirt"), 24.0);
+    if f.is_null() || depth <= 0.0 {
         return;
     }
-    let follow: bool = is(
-        t,
-        c"skirtMode".as_ptr().cast_mut(),
-        c"follow".as_ptr().cast_mut(),
-    );
-    let rgb: u32 = surface_finish(
-        s,
-        t,
-        c"skirt".as_ptr().cast_mut(),
-        text(t, c"skirtMaterial".as_ptr().cast_mut()),
-        8808003u32,
-    );
-    let bottom: f64 = ((*f).low + (*f).grade) - (*f).datum - 0.6f64 - depth;
-    {
-        let mut i: i32 = 0;
-        while i < count((*f).rings) {
-            {
-                let r: *mut Json = at((*f).rings, i);
-                {
-                    let mut j: i32 = 0;
-                    while j < count(r) {
-                        {
-                            let a: V = xy(at(r, j));
-                            let b: V = xy(at(r, (j + 1) % count(r)));
-                            let steps: i32 =
-                                clamp(ceil(dist(a, b) / fmin((*f).dx, (*f).dy)), 1.0f64, 512.0f64)
-                                    as i32;
-                            let mut last: V3 = zeroed::<V3>();
-                            let mut below: V3 = zeroed::<V3>();
-                            {
-                                let mut k: i32 = 0;
-                                while k <= steps {
-                                    {
-                                        let q: V =
-                                            add(a, mul(sub(b, a), (k as f64) / (steps as f64)));
-                                        let top: V3 = V3 {
-                                            x: q.x,
-                                            y: site_height(f, q, 0.0f64) - 0.6f64,
-                                            z: q.y,
-                                        };
-                                        let base: V3 = V3 {
-                                            x: q.x,
-                                            y: if (follow as i32) != 0 {
-                                                (top.y - depth)
-                                            } else {
-                                                bottom
-                                            },
-                                            z: q.y,
-                                        };
-                                        if k != 0 {
-                                            transmute::<
-                                                *mut c_void,
-                                                unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32),
-                                            >(
-                                                (*s).triangle
-                                            )(
-                                                (*s).user, last, top, base, rgb
-                                            );
-                                            transmute::<
-                                                *mut c_void,
-                                                unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32),
-                                            >(
-                                                (*s).triangle
-                                            )(
-                                                (*s).user, last, base, below, rgb
-                                            );
-                                        }
-                                        last = top;
-                                        below = base;
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
+    let follow = is(t, key(c"skirtMode"), key(c"follow"));
+    let material = text(t, key(c"skirtMaterial"));
+    let rgb = surface_finish(s, t, key(c"skirt"), material, 8808003);
+    let bottom = ((*f).low + (*f).grade) - (*f).datum - 0.6 - depth;
+    let spacing = fmin((*f).dx, (*f).dy);
+    for i in 0..count((*f).rings) {
+        let r = outline_points(at((*f).rings, i));
+        for (j, &a) in r.iter().enumerate() {
+            let b = r[(j + 1) % r.len()];
+            let steps = clamp(ceil(dist(a, b) / spacing), 1.0, 512.0) as i32;
+            let mut last: Option<(V3, V3)> = None;
+            for k in 0..=steps {
+                let q = add(a, mul(sub(b, a), k as f64 / steps as f64));
+                let top = ground_point(f, q);
+                let y = if follow { top.y - depth } else { bottom };
+                let base = V3 { y, ..top };
+                if let Some((last, below)) = last {
+                    draw_face(s, last, top, base, rgb);
+                    draw_face(s, last, base, below, rgb);
                 }
+                last = Some((top, base));
             }
-            i += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    fn sample(x: f64, y: f64, z: f64) -> Sample {
+        Sample {
+            p: v(x, y),
+            z,
+            t: 0.0,
+        }
+    }
+
+    fn grid(nx: usize, ny: usize, step: f64) -> TerrainGrid {
+        TerrainGrid {
+            lo: ORIGIN,
+            dx: step,
+            dy: step,
+            nx,
+            ny,
+        }
+    }
+
+    fn square(size: f64) -> Vec<V> {
+        vec![ORIGIN, v(size, 0.0), v(size, size), v(0.0, size)]
+    }
+
+    #[test]
+    fn solves_systems_that_need_pivoting() {
+        let mut a = [0.0, 2.0, 1.0, 1.0, 0.0, 3.0, 4.0, 1.0, 0.0];
+        let mut b = [7.0, 10.0, 6.0];
+        assert!(solve(&mut a, &mut b));
+        for (x, expected) in b.into_iter().zip([1.0, 2.0, 3.0]) {
+            assert!(close(x, expected));
+        }
+        assert!(!solve(&mut [1.0, 2.0, 2.0, 4.0], &mut [1.0, 2.0]));
+        assert!(solve(&mut [], &mut []));
+    }
+
+    #[test]
+    fn surface_passes_through_its_samples() {
+        let readings = [
+            (v(0.0, 0.0), 4.0),
+            (v(100.0, 10.0), -2.0),
+            (v(30.0, 90.0), 12.0),
+            (v(80.0, 70.0), 5.0),
+            (v(45.0, 40.0), 0.0),
+        ];
+        // Two samples always lie on a line. The full set needs a spline.
+        for n in [2, readings.len()] {
+            let mut s = Surface::new();
+            for &(p, z) in &readings[..n] {
+                s.add(p, z);
+            }
+            s.solve();
+            assert_eq!(matches!(s.fit, Fit::Spline(_)), n > 2);
+            for &(p, z) in &readings[..n] {
+                assert!((s.value(p) - z).abs() < 1e-4);
+            }
+        }
+        let mut s = Surface::new();
+        s.solve();
+        assert_eq!(s.value(v(5.0, 5.0)), 0.0);
+        s.add(v(COORDINATE_LIMIT * 2.0, 0.0), 1.0);
+        assert!(s.sample.is_empty());
+        s.add(ORIGIN, 9.0);
+        s.solve();
+        assert_eq!(s.value(v(5.0, 5.0)), 9.0);
+        for i in 0..2 * MAX_SAMPLES {
+            s.add(v(i as f64, 0.0), 0.0);
+        }
+        assert_eq!(s.sample.len(), MAX_SAMPLES);
+    }
+
+    #[test]
+    fn averages_repeated_readings() {
+        let mut s = vec![
+            sample(10.0, 20.0, 1.0),
+            sample(f64::NAN, 0.0, 50.0),
+            sample(-40.0, 20.0, 7.0),
+            sample(10.2, 19.9, 3.0),
+            sample(10.0, 20.0, 5.0),
+        ];
+        merge_samples(&mut s);
+        let kept: Vec<_> = s.iter().map(|s| (s.p.x, s.p.y, s.z, s.t)).collect();
+        assert_eq!(kept, [(10.0, 20.0, 3.0, 3.0), (-40.0, 20.0, 7.0, 1.0)]);
+    }
+
+    #[test]
+    fn projects_onto_open_and_closed_paths() {
+        let path = square(10.0);
+        let on = |closed, p| project(path.len(), closed, p, true, |i| path[i]);
+        let open = on(false, v(-2.0, 5.0));
+        assert_eq!(open.segment, Some(0));
+        assert!(close(open.distance, 29f64.sqrt()));
+        let ring = on(true, v(-2.0, 5.0));
+        assert_eq!(ring.segment, Some(3));
+        assert!(close(ring.distance, 2.0) && close(ring.along, 35.0));
+        let nothing = project(0, true, ORIGIN, true, |_| unreachable!());
+        assert!(nothing.segment.is_none());
+        assert_eq!(path_length(4, true, |i| path[i]), 40.0);
+        let (p, dir) = path_at(4, true, 35.0, |i| path[i]);
+        assert_eq!((p.x, p.y, dir.x, dir.y), (0.0, 5.0, 0.0, -1.0));
+    }
+
+    #[test]
+    fn rounding_keeps_the_ends_of_open_paths() {
+        let path = square(10.0);
+        let open = round_corners(path.clone(), false);
+        assert_eq!(open.len(), 32);
+        assert_eq!((open[0].x, open[0].y), (0.0, 0.0));
+        assert_eq!((open[31].x, open[31].y), (0.0, 10.0));
+        assert_eq!(round_corners(path, true).len(), 32);
+        assert!(round_corners(Vec::new(), false).is_empty());
+    }
+
+    #[test]
+    fn grid_interpolates_and_clamps() {
+        let g = grid(3, 2, 10.0);
+        let z: Vec<f64> = (0..g.nodes())
+            .map(|i| {
+                let p = g.point(i);
+                assert_eq!(g.index(p), i);
+                2.0 * p.x - p.y
+            })
+            .collect();
+        assert!(close(g.value(&z, v(12.0, 7.0)), 17.0));
+        assert!(close(g.value(&z, v(30.0, 20.0)), 40.0));
+        assert!(close(g.value(&z, v(999.0, -5.0)), 60.0));
+        assert_eq!(g.index(v(f64::NAN, -1e30)), 0);
+        assert!(g.value(&z, v(f64::NAN, 0.0)).is_finite());
+    }
+
+    #[test]
+    fn linear_interpolation_reproduces_a_plane() {
+        let g = grid(8, 8, 10.0);
+        let plane = |p: V| 3.0 + 0.25 * p.x - 0.5 * p.y;
+        let samples = [
+            v(0.0, 0.0),
+            v(80.0, 0.0),
+            v(80.0, 80.0),
+            v(0.0, 80.0),
+            v(33.0, 41.0),
+            v(57.0, 22.0),
+        ]
+        .map(|p| sample(p.x, p.y, plane(p)));
+        let mut z = vec![0.0; g.nodes()];
+        linear_grid(&g, &mut z, &samples, 1.0, None);
+        for (i, &z) in z.iter().enumerate() {
+            assert!(close(z, plane(g.point(i))));
+        }
+        // Two samples cannot form a triangle, so they leave the surface alone.
+        let before = z.clone();
+        linear_grid(&g, &mut z, &samples[..2], 1.0, None);
+        assert_eq!(z, before);
+    }
+
+    #[test]
+    fn break_lines_separate_the_grid() {
+        let g = grid(4, 4, 10.0);
+        let mut cuts = vec![0; g.nodes()];
+        cut_edges(&g, &[v(15.0, -5.0), v(15.0, 45.0)], &mut cuts);
+        let (region, groups) = flood_regions(&g, &cuts);
+        assert_eq!(groups, 2);
+        for (i, &k) in region.iter().enumerate() {
+            assert_eq!(k, if g.point(i).x < 15.0 { 1 } else { 2 });
+        }
+        let mut cuts = vec![0; g.nodes()];
+        cut_edges(&g, &[v(15.0, 5.0), v(15.0, 45.0)], &mut cuts);
+        assert_eq!(flood_regions(&g, &cuts).1, 1);
+    }
+
+    #[test]
+    fn triangles_cover_outlines_with_holes() {
+        let hole = [v(20.0, 20.0), v(45.0, 25.0), v(30.0, 60.0)];
+        let rings = [square(100.0), hole.to_vec()];
+        let g = grid(5, 5, 22.0);
+        for grid in [None, Some(&g)] {
+            let mut area = 0.0;
+            scan_triangles(grid, &rings, |a, b, c| {
+                area += cross(sub(b, a), sub(c, a)).abs() / 2.0;
+            });
+            let cut = cross(sub(hole[1], hole[0]), sub(hole[2], hole[0])) / 2.0;
+            assert!(close(area, 10000.0 - cut));
+        }
+    }
+
+    #[test]
+    fn c_interface_accepts_missing_objects() {
+        unsafe {
+            terrain_free(null_mut());
+            terrain_triangles(null_mut(), null_mut(), null_mut(), null_mut());
+            assert_eq!(terrain_value(null_mut(), ORIGIN), 0.0);
+            assert_eq!(site_height(null_mut(), ORIGIN, 4.0), 4.0);
+            assert!(!terrain_inside(null_mut(), ORIGIN));
+            assert_eq!(site_path_length(null_mut(), true), 0.0);
+            let (mut s, mut on, mut seg) = (5.0, v(5.0, 5.0), 5);
+            let d = site_project(null_mut(), true, ORIGIN, &mut s, &mut on, &mut seg);
+            assert_eq!((d, s, on.x, on.y, seg), (f64::INFINITY, 0.0, 0.0, 0.0, -1));
+        }
+    }
+
+    #[test]
+    fn released_fields_take_long_band_lists_with_them() {
+        let mut bands: Option<Box<TerrainBand>> = None;
+        for _ in 0..100000 {
+            bands = Some(Box::new(TerrainBand {
+                next: bands.take(),
+                id: CString::default(),
+                points: Vec::new(),
+                ds: 1.0,
+                z: Vec::new(),
+            }));
+        }
+        let field = Box::into_raw(Box::new(TerrainField {
+            box_: NO_BOUNDS,
+            nx: 1,
+            ny: 1,
+            dx: 10.0,
+            dy: 10.0,
+            datum: 0.0,
+            grade: 0.0,
+            low: 0.0,
+            high: 0.0,
+            z: Box::into_raw(vec![2.5; 4].into_boxed_slice()).cast(),
+            rings: null_mut(),
+            reference: ORIGIN,
+            refs: 2,
+            perimeter: null_mut(),
+            contours: null_mut(),
+            bands: bands.map_or(null_mut(), Box::into_raw).cast(),
+            band_samples: 0,
+        }));
+        unsafe {
+            terrain_free(field);
+            assert_eq!(terrain_value(field, v(3.0, 3.0)), 2.5);
+            terrain_free(field);
         }
     }
 }

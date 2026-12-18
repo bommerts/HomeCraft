@@ -4,11 +4,21 @@
 //! The desktop and its test harness pass nodes and text across the native ABI.
 //! Each mutable node owns its children, key and value through the Windows CRT.
 //! A compiled catalog instead owns a single read-only arena at the root.
+//!
+//! Raw pointers are confined to four small types. `CrtVec` owns CRT memory,
+//! `CText` borrows terminated text, `Node` borrows a tree and `Owned` is the
+//! only owner of an editable tree. Foreign pointers enter through their unsafe
+//! constructors, so parsing, encoding, lookups and hashing are safe code.
 
 use super::{Json, ARRAY, J_BOOL, NIL, NUMBER, OBJECT, STRING};
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::ffi::{c_void, CStr};
-use std::ptr::{self, null_mut};
+use std::io::Write;
+use std::marker::PhantomData;
+use std::mem::{ManuallyDrop, MaybeUninit};
+use std::ptr::{self, null_mut, NonNull};
+use std::slice;
 
 type Tree = *mut Json;
 type Text = *mut i8;
@@ -23,15 +33,6 @@ extern "C" {
     fn realloc(p: *mut c_void, bytes: usize) -> *mut c_void;
     fn free(p: *mut c_void);
     fn strcmp(a: *const i8, b: *const i8) -> i32;
-    fn strtod(s: *const i8, end: *mut *mut i8) -> f64;
-    fn __stdio_common_vsprintf(
-        options: u64,
-        buffer: Text,
-        capacity: usize,
-        format: *const i8,
-        locale: *mut c_void,
-        args: *const i8,
-    ) -> i32;
 }
 
 #[no_mangle]
@@ -43,194 +44,573 @@ pub unsafe extern "C" fn resize(p: *mut c_void, n: usize) -> *mut c_void {
     result
 }
 
-unsafe fn own_bytes(bytes: &[u8]) -> Text {
-    let p = resize(null_mut(), bytes.len() + 1).cast::<u8>();
-    ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-    *p.add(bytes.len()) = 0;
-    p.cast()
+/// An array in CRT memory. Callers across the ABI can free the result or keep
+/// growing it, which the Rust allocator would not allow.
+///
+/// `ptr` is null or a CRT allocation with room for `capacity` items, of which
+/// the first `len` are initialized.
+struct CrtVec<T: Copy> {
+    ptr: *mut T,
+    len: usize,
+    capacity: usize,
 }
 
-unsafe fn duplicate(s: Text) -> Text {
-    if s.is_null() {
-        null_mut()
-    } else {
-        own_bytes(CStr::from_ptr(s).to_bytes())
+impl<T: Copy> CrtVec<T> {
+    const fn new() -> Self {
+        Self {
+            ptr: null_mut(),
+            len: 0,
+            capacity: 0,
+        }
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        let mut result = Self::new();
+        if capacity != 0 {
+            result.reallocate(capacity);
+        }
+        result
+    }
+
+    /// # Safety
+    /// The caller transfers ownership of an array described by the invariant
+    /// above, and must not use it again until `into_raw`.
+    unsafe fn from_raw(ptr: *mut T, len: usize, capacity: usize) -> Self {
+        Self { ptr, len, capacity }
+    }
+
+    /// The caller becomes responsible for freeing the array.
+    fn into_raw(self) -> (*mut T, usize, usize) {
+        let array = ManuallyDrop::new(self);
+        (array.ptr, array.len, array.capacity)
+    }
+
+    fn reallocate(&mut self, capacity: usize) {
+        const { assert!(align_of::<T>() <= 16, "Windows x64 malloc alignment") };
+        assert!(capacity >= self.len);
+        let bytes = capacity.checked_mul(size_of::<T>()).expect("array size");
+        // SAFETY: We own `ptr`. `resize` aborts instead of returning null.
+        self.ptr = unsafe { resize(self.ptr.cast(), bytes) }.cast();
+        self.capacity = capacity;
+    }
+
+    #[inline]
+    fn spare(&self) -> usize {
+        self.capacity - self.len
+    }
+
+    #[inline]
+    fn push(&mut self, item: T) {
+        self.extend(&[item]);
+    }
+
+    /// Allocates exactly enough when full. Repeated callers reserve first.
+    #[inline]
+    fn extend(&mut self, items: &[T]) {
+        if items.is_empty() {
+            return;
+        }
+        if items.len() > self.spare() {
+            self.reallocate(self.len.checked_add(items.len()).expect("array size"));
+        }
+        // SAFETY: There is room after `len`. An exclusive borrow of this array
+        // means `items` cannot overlap it.
+        unsafe { ptr::copy_nonoverlapping(items.as_ptr(), self.ptr.add(self.len), items.len()) };
+        self.len += items.len();
     }
 }
 
+impl<T: Copy> Drop for CrtVec<T> {
+    fn drop(&mut self) {
+        // SAFETY: We own this allocation, and the CRT accepts null.
+        unsafe { free(self.ptr.cast()) };
+    }
+}
+
+/// Copy text to a terminated CRT string. The caller owns the result.
+fn own_bytes(bytes: &[u8]) -> Text {
+    let mut text = CrtVec::with_capacity(bytes.len() + 1);
+    text.extend(bytes);
+    text.push(0);
+    text.into_raw().0.cast()
+}
+
+/// Borrowed, terminated text. Unlike `&CStr` this is a single pointer, so a
+/// lookup can reject most names by their first byte without measuring them.
+#[derive(Clone, Copy)]
+struct CText<'a>(NonNull<i8>, PhantomData<&'a CStr>);
+
+impl<'a> CText<'a> {
+    /// # Safety
+    /// `s` must be null or NUL-terminated text, unchanged during `'a`.
+    #[inline]
+    unsafe fn from_raw(s: Text) -> Option<Self> {
+        NonNull::new(s).map(|s| Self(s, PhantomData))
+    }
+
+    fn as_cstr(self) -> &'a CStr {
+        // SAFETY: Both constructors guarantee terminated text for `'a`.
+        unsafe { CStr::from_ptr(self.0.as_ptr()) }
+    }
+
+    fn bytes(self) -> &'a [u8] {
+        self.as_cstr().to_bytes()
+    }
+}
+
+impl<'a> From<&'a CStr> for CText<'a> {
+    fn from(s: &'a CStr) -> Self {
+        Self(NonNull::from(s).cast(), PhantomData)
+    }
+}
+
+impl Ord for CText<'_> {
+    /// Bytewise order, matching the sorted index of a compiled catalog.
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        // SAFETY: Both constructors guarantee terminated text.
+        unsafe { strcmp(self.0.as_ptr(), other.0.as_ptr()) }.cmp(&0)
+    }
+}
+
+impl PartialOrd for CText<'_> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for CText<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        // SAFETY: Terminated text always has a first byte.
+        let same_start = unsafe { *self.0.as_ptr() == *other.0.as_ptr() };
+        same_start && self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for CText<'_> {}
+
+/// A borrowed tree, either editable or compiled. This keeps the original
+/// pointer rather than a reference, since callers may edit through a result.
+#[derive(Clone, Copy)]
+struct Node<'a>(NonNull<Json>, PhantomData<&'a Json>);
+
+impl<'a> Node<'a> {
+    /// # Safety
+    /// `j` must be null or a well-formed tree. Neither it nor anything below it
+    /// may change while the result, or anything borrowed from it, is in use.
+    #[inline]
+    unsafe fn from_raw(j: Tree) -> Option<Self> {
+        NonNull::new(j).map(|j| Self(j, PhantomData))
+    }
+
+    #[inline]
+    fn item(self) -> &'a Json {
+        // SAFETY: Guaranteed by `from_raw`.
+        unsafe { self.0.as_ref() }
+    }
+
+    #[inline]
+    fn kind(self) -> i32 {
+        self.item().kind
+    }
+
+    /// Compiled nodes have a negative capacity and can never be edited.
+    #[inline]
+    fn compiled(self) -> bool {
+        self.item().cap < 0
+    }
+
+    #[inline]
+    fn key(self) -> Option<CText<'a>> {
+        // SAFETY: A key is null or terminated text owned by this tree.
+        unsafe { CText::from_raw(self.item().key) }
+    }
+
+    #[inline]
+    fn value(self) -> Option<CText<'a>> {
+        // SAFETY: A value is null or terminated text owned by this tree.
+        unsafe { CText::from_raw(self.item().value) }
+    }
+
+    #[inline]
+    fn slots(self) -> &'a [Tree] {
+        let item = self.item();
+        if item.n <= 0 {
+            return &[];
+        }
+        // SAFETY: A well-formed node has `n` initialized child pointers.
+        unsafe { slice::from_raw_parts(item.child, item.n as usize) }
+    }
+
+    /// The resource builder leaves an empty slot where it moves a child.
+    #[inline]
+    fn children(self) -> impl Iterator<Item = Option<Node<'a>>> {
+        // SAFETY: Each slot is null or a well-formed child of this tree.
+        self.slots()
+            .iter()
+            .map(|&child| unsafe { Node::from_raw(child) })
+    }
+
+    /// Large catalog objects keep a second, sorted pointer list beside the
+    /// original list. Preserve the original order for browsing and encoding.
+    #[inline]
+    fn sorted(self) -> Option<&'a [Tree]> {
+        let item = self.item();
+        if item.cap != -1 {
+            return None;
+        }
+        let n = item.n as usize;
+        // SAFETY: A capacity of -1 marks exactly `n` further child pointers.
+        Some(unsafe { slice::from_raw_parts(item.child.add(n), n) })
+    }
+
+    #[inline]
+    fn position(self, name: CText) -> Option<usize> {
+        self.children()
+            .position(|child| child.and_then(Node::key) == Some(name))
+    }
+
+    #[inline]
+    fn get(self, name: CText) -> Option<Node<'a>> {
+        if self.kind() != OBJECT {
+            return None;
+        }
+        if let Some(sorted) = self.sorted() {
+            // SAFETY: The index holds the same children as the ordinary list.
+            let node = |child: Tree| unsafe { Node::from_raw(child) };
+            let i = sorted
+                .binary_search_by(|&child| node(child).and_then(Node::key).cmp(&Some(name)))
+                .ok()?;
+            return node(sorted[i]);
+        }
+        self.children()
+            .flatten()
+            .find(|child| child.key() == Some(name))
+    }
+
+    /// The result is always editable, including copies of compiled templates.
+    fn duplicate(self) -> Owned {
+        let item = self.item();
+        let value = self.value().map(CText::bytes);
+        let mut result = Owned::with_value(item.kind, item.number, value);
+        if let Some(key) = self.key() {
+            result.set_key(key.bytes());
+        }
+        // The source count is known, so copy directly to a single allocation.
+        let mut children = CrtVec::with_capacity(self.slots().len());
+        for child in self.children() {
+            children.push(child.map_or(null_mut(), |child| child.duplicate().into_raw()));
+        }
+        let (child, n, cap) = children.into_raw();
+        // SAFETY: We own this new node. Its children are empty slots or new
+        // trees, and their array is handed over here.
+        let copy = unsafe { result.0.as_mut() };
+        copy.child = child;
+        copy.n = n as i32;
+        copy.cap = cap as i32;
+        result
+    }
+
+    /// Hash native values directly so redraw checks need no encoded copy.
+    fn stamp(self, mut h: u64) -> u64 {
+        let item = self.item();
+        if let Some(key) = self.key() {
+            h = mix(h, key.as_cstr().to_bytes_with_nul());
+        }
+        h = mix(h, &item.kind.to_ne_bytes());
+        match (item.kind, self.value()) {
+            (NUMBER | J_BOOL, _) => mix(h, &item.number.to_ne_bytes()),
+            (STRING, Some(value)) => mix(h, value.as_cstr().to_bytes_with_nul()),
+            _ => {
+                h = mix(h, &item.n.to_ne_bytes());
+                self.children().fold(h, stamp)
+            }
+        }
+    }
+}
+
+/// A read-only part of a plan. Missing fields propagate as empty views.
+/// Neither keys nor values expose writable pointers to the calculation.
+#[derive(Clone, Copy)]
+pub(crate) struct PlanRef<'a>(Option<Node<'a>>);
+
+impl<'a> PlanRef<'a> {
+    /// # Safety
+    /// The node must be null or point to a live tree which stays unchanged
+    /// for the entire borrow, including any views derived from it.
+    #[inline]
+    pub(crate) unsafe fn from_raw(j: *mut Json) -> Self {
+        Self(unsafe { Node::from_raw(j) })
+    }
+
+    #[inline]
+    pub(crate) fn field(self, name: &CStr) -> Self {
+        Self(self.0.and_then(|node| node.get(name.into())))
+    }
+
+    pub(crate) fn settings(self) -> Self {
+        self.field(c"settings")
+    }
+
+    pub(crate) fn is_null(self) -> bool {
+        self.0.is_none()
+    }
+
+    pub(crate) fn count(self) -> i32 {
+        self.0.map_or(0, |node| node.item().n)
+    }
+
+    pub(crate) fn at(self, index: i32) -> Self {
+        let child = self
+            .0
+            .and_then(|n| n.slots().get(usize::try_from(index).ok()?))
+            .copied();
+        // SAFETY: a slot is empty or belongs to the same borrowed tree.
+        Self(child.and_then(|p| unsafe { Node::from_raw(p) }))
+    }
+
+    pub(crate) fn key(self) -> Option<&'a CStr> {
+        self.0.and_then(Node::key).map(CText::as_cstr)
+    }
+
+    pub(crate) fn text(self, name: &CStr) -> &'a CStr {
+        self.field(name)
+            .0
+            .filter(|n| n.kind() == STRING)
+            .and_then(Node::value)
+            .map_or(c"", CText::as_cstr)
+    }
+
+    pub(crate) fn is(self, name: &CStr, expected: &CStr) -> bool {
+        let value = self
+            .field(name)
+            .0
+            .filter(|n| n.kind() == STRING)
+            .and_then(Node::value);
+        value.map_or(expected.is_empty(), |s| s == expected.into())
+    }
+
+    pub(crate) fn number(self, name: &CStr, fallback: f64) -> f64 {
+        self.field(name)
+            .0
+            .filter(|n| n.kind() == NUMBER)
+            .map_or(fallback, |n| n.item().number)
+    }
+
+    pub(crate) fn num(self, name: &CStr) -> f64 {
+        self.number(name, 0.0)
+    }
+
+    pub(crate) fn option(self, name: &CStr, fallback: bool) -> bool {
+        self.field(name)
+            .0
+            .filter(|n| n.kind() == J_BOOL)
+            .map_or(fallback, |n| n.item().number != 0.0)
+    }
+
+    pub(crate) fn flag(self, name: &CStr) -> bool {
+        self.option(name, false)
+    }
+}
+
+fn mix(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h = (h ^ u64::from(b)).wrapping_mul(1099511628211);
+    }
+    h
+}
+
+fn stamp(seed: u64, node: Option<Node>) -> u64 {
+    let h = if seed == 0 {
+        14695981039346656037
+    } else {
+        seed
+    };
+    node.map_or_else(|| mix(h, b"?"), |node| node.stamp(h))
+}
+
+/// The only owner of an editable tree. Decoding holds every partial subtree
+/// here, so a malformed field releases everything read before it.
+struct Owned(NonNull<Json>);
+
+impl Owned {
+    fn with_value(kind: i32, number: f64, value: Option<&[u8]>) -> Self {
+        // SAFETY: `resize` returns enough aligned space for one node, or aborts.
+        // The node is complete before anything else can see it.
+        unsafe {
+            let j = resize(null_mut(), size_of::<Json>()).cast::<Json>();
+            j.write(Json {
+                key: null_mut(),
+                value: value.map_or(null_mut(), own_bytes),
+                number,
+                kind,
+                n: 0,
+                cap: 0,
+                child: null_mut(),
+            });
+            Self(NonNull::new_unchecked(j))
+        }
+    }
+
+    fn new(kind: i32) -> Self {
+        Self::with_value(kind, 0.0, None)
+    }
+
+    fn number(x: f64) -> Self {
+        Self::with_value(NUMBER, x, None)
+    }
+
+    fn boolean(b: bool) -> Self {
+        Self::with_value(J_BOOL, f64::from(u8::from(b)), None)
+    }
+
+    fn string(s: Option<&[u8]>) -> Self {
+        Self::with_value(STRING, 0.0, s)
+    }
+
+    fn set_key(&mut self, name: &[u8]) {
+        let name = own_bytes(name);
+        // SAFETY: We are the sole owner of this node and its current key.
+        unsafe { free(ptr::replace(&raw mut (*self.0.as_ptr()).key, name).cast()) };
+    }
+
+    /// As with the exported function, an object requires a named child.
+    fn push(&mut self, child: Owned) {
+        // SAFETY: Both trees are editable and have separate owners.
+        unsafe { push(self.0.as_ptr(), child.into_raw()) };
+    }
+
+    fn node(&self) -> Node<'_> {
+        Node(self.0, PhantomData)
+    }
+
+    fn into_raw(self) -> Tree {
+        ManuallyDrop::new(self).0.as_ptr()
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: We are the sole owner of this tree.
+        unsafe { drop(self.0.as_ptr()) }
+    }
+}
+
+// The native ABI. Callers pass null for an absent field, and otherwise pass
+// well-formed trees and terminated text. A `Node` is not used after an edit.
+
+#[inline]
+fn raw(node: Option<Node>) -> Tree {
+    node.map_or(null_mut(), |node| node.0.as_ptr())
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn node(kind: i32) -> Tree {
-    let j = resize(null_mut(), size_of::<Json>()).cast::<Json>();
-    j.write(Json {
-        key: null_mut(),
-        value: null_mut(),
-        number: 0.0,
-        kind,
-        n: 0,
-        cap: 0,
-        child: null_mut(),
-    });
-    j
+pub extern "C" fn node(kind: i32) -> Tree {
+    Owned::new(kind).into_raw()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn drop(j: Tree) {
-    if j.is_null() {
+    let Some(node) = Node::from_raw(j) else {
         return;
-    }
-    if (*j).cap < 0 {
-        if (*j).cap == i32::MIN {
+    };
+    if node.compiled() {
+        if node.item().cap == i32::MIN {
             super::files::drop_catalog(j);
         }
         return;
     }
-    if !(*j).child.is_null() {
-        for i in 0..(*j).n {
-            drop(*(*j).child.add(i as usize));
-        }
-        free((*j).child.cast());
+    for &child in node.slots() {
+        drop(child);
     }
-    if !(*j).value.is_null() {
-        free((*j).value.cast());
-    }
-    if !(*j).key.is_null() {
-        free((*j).key.cast());
-    }
+    let item = j.read();
+    free(item.child.cast());
+    free(item.value.cast());
+    free(item.key.cast());
     free(j.cast());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn push(a: Tree, c: Tree) -> Tree {
-    if !c.is_null() && (*c).cap < 0 {
+    let (list, child) = (Node::from_raw(a), Node::from_raw(c));
+    if child.is_some_and(Node::compiled) {
         return null_mut();
     }
-    if a.is_null()
-        || c.is_null()
-        || ((*a).kind != ARRAY && ((*a).kind != OBJECT || (*c).key.is_null()))
-        || (*a).n < 0
-        || (*a).n > (*a).cap
-        || (*a).n > i32::MAX / 2
-    {
+    let accepted = list.zip(child).is_some_and(|(list, child)| {
+        let item = list.item();
+        (item.kind == ARRAY || (item.kind == OBJECT && child.key().is_some()))
+            && (0..=item.cap).contains(&item.n)
+            && item.n <= i32::MAX / 2
+    });
+    if !accepted {
         drop(c);
         return null_mut();
     }
-    if (*a).n == (*a).cap {
-        (*a).cap = (2 * (*a).cap).max(4);
-        (*a).child = resize((*a).child.cast(), (*a).cap as usize * size_of::<Tree>()).cast();
+    let mut children = CrtVec::from_raw((*a).child, (*a).n as usize, (*a).cap as usize);
+    if children.spare() == 0 {
+        children.reallocate((2 * children.capacity).max(4));
     }
-    *(*a).child.add((*a).n as usize) = c;
-    (*a).n += 1;
+    children.push(c);
+    let (child, n, cap) = children.into_raw();
+    (*a).child = child;
+    (*a).n = n as i32;
+    (*a).cap = cap as i32;
     c
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn copy(j: Tree) -> Tree {
-    if j.is_null() {
-        return null_mut();
-    }
-    let c = node((*j).kind);
-    (*c).number = (*j).number;
-    (*c).key = duplicate((*j).key);
-    (*c).value = duplicate((*j).value);
-    if (*j).n > 0 {
-        // The source count is known, so copy directly to a single allocation.
-        let n = (*j).n as usize;
-        let children = resize(null_mut(), n * size_of::<Tree>()).cast::<Tree>();
-        for i in 0..n {
-            children.add(i).write(copy(*(*j).child.add(i)));
-        }
-        (*c).child = children;
-        (*c).n = (*j).n;
-        (*c).cap = (*j).n;
-    }
-    c
-}
-
-#[inline]
-unsafe fn key_index(j: Tree, key: Text) -> Option<usize> {
-    let first = *key;
-    for i in 0..(*j).n {
-        let c = *(*j).child.add(i as usize);
-        if !c.is_null() {
-            let name = (*c).key;
-            if !name.is_null() && *name == first && strcmp(name, key) == 0 {
-                return Some(i as usize);
-            }
-        }
-    }
-    None
+    Node::from_raw(j).map_or(null_mut(), |node| node.duplicate().into_raw())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn get(j: Tree, key: Text) -> Tree {
-    if j.is_null() || (*j).kind != OBJECT || key.is_null() {
-        return null_mut();
-    }
-    // Large catalog objects keep a second, sorted pointer list beside the
-    // original list. Preserve the original order for browsing and encoding.
-    if (*j).cap == -1 {
-        let mut lo = 0;
-        let mut hi = (*j).n as usize;
-        let names = (*j).child.add(hi);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let item = *names.add(mid);
-            match strcmp((*item).key, key).cmp(&0) {
-                std::cmp::Ordering::Equal => return item,
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        return null_mut();
-    }
-    match key_index(j, key) {
-        Some(i) => *(*j).child.add(i),
-        None => null_mut(),
+    match (Node::from_raw(j), CText::from_raw(key)) {
+        (Some(node), Some(name)) => raw(node.get(name)),
+        _ => null_mut(),
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn find_id(a: Tree, s: Text) -> Tree {
-    if !a.is_null() && !s.is_null() {
-        for i in 0..(*a).n {
-            let item = *(*a).child.add(i as usize);
-            let id = get(item, c"id".as_ptr().cast_mut());
-            let name = if !id.is_null() && (*id).kind == STRING {
-                (*id).value.cast_const()
-            } else {
-                c"".as_ptr()
-            };
-            if !name.is_null() && strcmp(name, s) == 0 {
-                return item;
-            }
+    let (Some(list), Some(id)) = (Node::from_raw(a), CText::from_raw(s)) else {
+        return null_mut();
+    };
+    let found = list.children().find(|item| {
+        let field = item.and_then(|item| item.get(c"id".into()));
+        match field.filter(|field| field.kind() == STRING) {
+            Some(field) => field.value() == Some(id),
+            // An item without a text ID matches an empty one.
+            None => id == c"".into(),
         }
-    }
-    null_mut()
+    });
+    raw(found.flatten())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn put(j: Tree, key: Text, c: Tree) -> Tree {
-    if !c.is_null() && (*c).cap < 0 {
+    if Node::from_raw(c).is_some_and(Node::compiled) {
         return null_mut();
     }
-    if j.is_null() || (*j).kind != OBJECT || key.is_null() || c.is_null() || (*j).cap < 0 {
+    let object = Node::from_raw(j).filter(|j| j.kind() == OBJECT && !j.compiled());
+    let (Some(object), Some(name), false) = (object, CText::from_raw(key), c.is_null()) else {
         drop(c);
         return null_mut();
-    }
-    let index = key_index(j, key);
+    };
+    let index = object.position(name);
     // The caller may pass the current key or a pointer into the old value.
-    let name = duplicate(key);
-    free((*c).key.cast());
-    (*c).key = name;
-    if let Some(i) = index {
-        let old = (*j).child.add(i).replace(c);
-        if old != c {
-            drop(old);
-        }
-        c
-    } else {
-        push(j, c)
+    let name = own_bytes(name.bytes());
+    free(ptr::replace(&raw mut (*c).key, name).cast());
+    let Some(i) = index else {
+        return push(j, c);
+    };
+    let old = (*j).child.add(i).replace(c);
+    if old != c {
+        drop(old);
     }
+    c
 }
 
 #[no_mangle]
@@ -238,18 +618,21 @@ pub unsafe extern "C" fn remove_at(a: Tree, i: i32) {
     if a.is_null() || i < 0 || i >= (*a).n || (*a).cap < 0 {
         return;
     }
-    let slot = (*a).child.add(i as usize);
-    if !(*slot).is_null() {
-        drop(*slot);
+    let i = i as usize;
+    let children = slice::from_raw_parts_mut((*a).child, (*a).n as usize);
+    let old = children[i];
+    if !old.is_null() {
+        children.copy_within(i + 1.., i);
         (*a).n -= 1;
-        ptr::copy(slot.add(1), slot, ((*a).n - i) as usize);
+        drop(old);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn unset(j: Tree, key: Text) {
-    if !j.is_null() && (*j).kind == OBJECT && !key.is_null() {
-        if let Some(i) = key_index(j, key) {
+    let object = Node::from_raw(j).filter(|j| j.kind() == OBJECT);
+    if let (Some(object), Some(name)) = (object, CText::from_raw(key)) {
+        if let Some(i) = object.position(name) {
             remove_at(j, i as i32);
         }
     }
@@ -258,54 +641,75 @@ pub unsafe extern "C" fn unset(j: Tree, key: Text) {
 #[no_mangle]
 pub unsafe extern "C" fn ensure(j: Tree, key: Text, kind: i32) -> Tree {
     let child = get(j, key);
-    if child.is_null() || (*child).kind == NIL {
-        put(j, key, node(kind))
-    } else if (*child).kind == kind {
-        child
-    } else {
-        null_mut()
+    match Node::from_raw(child).map_or(NIL, Node::kind) {
+        NIL => put(j, key, node(kind)),
+        current if current == kind => child,
+        _ => null_mut(),
     }
 }
 
-unsafe fn parent_at(mut parent: Tree, mut path: Text, create: bool) -> (Tree, Text) {
-    if path.is_null() {
-        return (null_mut(), null_mut());
-    }
-    while !parent.is_null() {
-        let mut n = 0;
-        while *path.add(n) != b'.' as i8 {
-            if *path.add(n) == 0 {
-                return (parent, path);
-            }
-            n += 1;
+/// One terminated name from a dotted path.
+struct Segment([u8; 128]);
+
+impl Segment {
+    fn new(name: &[u8]) -> Option<Self> {
+        let mut text = [0; 128];
+        // Leave room for the terminator.
+        if name.is_empty() || name.len() >= text.len() {
+            return None;
         }
-        let mut key = [0i8; 128];
-        if n == 0 || n >= key.len() {
-            return (null_mut(), null_mut());
-        }
-        ptr::copy_nonoverlapping(path, key.as_mut_ptr(), n);
-        path = path.add(n + 1);
-        parent = if create {
-            ensure(parent, key.as_mut_ptr(), OBJECT)
-        } else {
-            get(parent, key.as_mut_ptr())
-        };
+        text[..name.len()].copy_from_slice(name);
+        Some(Self(text))
     }
-    (parent, path)
+
+    fn as_cstr(&self) -> &CStr {
+        CStr::from_bytes_until_nul(&self.0).unwrap_or_default()
+    }
+}
+
+/// Follow every name but the last, and return its parent with that name. The
+/// step finds or creates a field below each parent along the way.
+fn walk_path<T>(
+    mut parent: T,
+    path: &CStr,
+    mut step: impl FnMut(T, &CStr) -> Option<T>,
+) -> Option<(T, &CStr)> {
+    let mut path = path.to_bytes_with_nul();
+    while let Some(dot) = path.iter().position(|&b| b == b'.') {
+        parent = step(parent, Segment::new(&path[..dot])?.as_cstr())?;
+        path = &path[dot + 1..];
+    }
+    Some((parent, CStr::from_bytes_until_nul(path).ok()?))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn property(root: Tree, path: Text) -> Tree {
-    let (parent, name) = parent_at(root, path, false);
-    get(parent, name)
+    let (Some(root), Some(path)) = (Node::from_raw(root), CText::from_raw(path)) else {
+        return null_mut();
+    };
+    let found = walk_path(root, path.as_cstr(), |parent, name| parent.get(name.into()));
+    raw(found.and_then(|(parent, name)| parent.get(name.into())))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn assign_property(root: Tree, path: Text, value: Tree) -> bool {
-    let (parent, name) = parent_at(root, path, true);
+    let target = NonNull::new(root)
+        .zip(CText::from_raw(path))
+        .and_then(|(root, path)| {
+            walk_path(root, path.as_cstr(), |parent, name| {
+                let name = name.as_ptr().cast_mut();
+                NonNull::new(ensure(parent.as_ptr(), name, OBJECT))
+            })
+        });
+    let Some((parent, name)) = target else {
+        // Without a parent this only releases the value.
+        put(null_mut(), null_mut(), value);
+        return false;
+    };
+    let (parent, name) = (parent.as_ptr(), name.as_ptr().cast_mut());
     if value.is_null() {
         unset(parent, name);
-        !parent.is_null()
+        true
     } else {
         !put(parent, name, value).is_null()
     }
@@ -321,6 +725,8 @@ pub unsafe extern "C" fn merge_fields(dst: Tree, src: Tree) {
     {
         return;
     }
+    // One tree may contain the other, so read the source again for each field
+    // instead of borrowing it while the destination changes.
     for i in 0..(*src).n {
         let item = *(*src).child.add(i as usize);
         let old = get(dst, (*item).key);
@@ -334,13 +740,26 @@ pub unsafe extern "C" fn merge_fields(dst: Tree, src: Tree) {
 
 #[no_mangle]
 pub unsafe extern "C" fn string_value(s: Text) -> Tree {
-    let c = node(STRING);
-    (*c).value = duplicate(s);
-    c
+    Owned::string(CText::from_raw(s).map(CText::bytes)).into_raw()
 }
 
 fn whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\n' | b'\r' | b'\t')
+}
+
+/// Trim text in place. The final byte is its terminator.
+fn trim_in_place(text: &mut [u8]) {
+    let Some(len) = text.len().checked_sub(1) else {
+        return;
+    };
+    let visible = |&b: &u8| !whitespace(b);
+    let start = text[..len].iter().position(visible).unwrap_or(len);
+    let end = text[..len]
+        .iter()
+        .rposition(visible)
+        .map_or(start, |i| i + 1);
+    text.copy_within(start..end, 0);
+    text[end - start] = 0;
 }
 
 #[no_mangle]
@@ -350,22 +769,10 @@ pub unsafe extern "C" fn trim_field(j: Tree, key: Text) -> Text {
         return c"".as_ptr().cast_mut();
     }
     let s = (*item).value;
-    if (*item).cap < 0 {
-        return s;
+    if (*item).cap >= 0 {
+        let len = CStr::from_ptr(s).count_bytes();
+        trim_in_place(slice::from_raw_parts_mut(s.cast(), len + 1));
     }
-    let bytes = CStr::from_ptr(s).to_bytes();
-    let mut start = 0;
-    let mut end = bytes.len();
-    while start < end && whitespace(bytes[start]) {
-        start += 1;
-    }
-    while end > start && whitespace(bytes[end - 1]) {
-        end -= 1;
-    }
-    if start != 0 {
-        ptr::copy(s.add(start), s, end - start);
-    }
-    *s.add(end - start) = 0;
     s
 }
 
@@ -376,64 +783,36 @@ pub unsafe extern "C" fn setstr(j: Tree, key: Text, s: Text) {
 
 #[no_mangle]
 pub unsafe extern "C" fn setnum(j: Tree, key: Text, x: f64) {
-    let c = node(NUMBER);
-    (*c).number = x;
-    put(j, key, c);
+    put(j, key, Owned::number(x).into_raw());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn update_number(value: Tree, x: f64) {
-    if !value.is_null() && (*value).cap >= 0 && (*value).kind == NUMBER && (*value).number != x {
+    let changed = |j: Node| !j.compiled() && j.kind() == NUMBER && j.item().number != x;
+    if Node::from_raw(value).is_some_and(changed) {
         // An edited coordinate must no longer serialize its original spelling.
-        free((*value).value.cast());
-        (*value).value = null_mut();
+        free(ptr::replace(&raw mut (*value).value, null_mut()).cast());
         (*value).number = x;
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn push_number(a: Tree, x: f64) {
-    if !a.is_null() && (*a).kind == ARRAY {
-        let c = node(NUMBER);
-        (*c).number = x;
-        push(a, c);
+    if Node::from_raw(a).is_some_and(|a| a.kind() == ARRAY) {
+        push(a, Owned::number(x).into_raw());
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn setbool(j: Tree, key: Text, b: bool) {
-    let c = node(J_BOOL);
-    (*c).number = u8::from(b) as f64;
-    put(j, key, c);
+    put(j, key, Owned::boolean(b).into_raw());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn number(j: Tree, key: Text, fallback: f64) -> f64 {
-    let c = get(j, key);
-    if !c.is_null() && (*c).kind == NUMBER {
-        (*c).number
-    } else {
-        fallback
-    }
-}
-
-// Hold ownership while decoding. A malformed field releases its whole partial
-// subtree, even if decoding fails several objects further down.
-struct Owned(Tree);
-
-impl Owned {
-    fn new(kind: i32) -> Self {
-        Self(unsafe { node(kind) })
-    }
-
-    fn into_raw(self) -> Tree {
-        std::mem::ManuallyDrop::new(self).0
-    }
-}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        unsafe { drop(self.0) }
+    match Node::from_raw(get(j, key)) {
+        Some(node) if node.kind() == NUMBER => node.item().number,
+        _ => fallback,
     }
 }
 
@@ -443,43 +822,49 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn consume(&mut self, b: u8) -> bool {
-        if self.rest.first() != Some(&b) {
-            return false;
-        }
-        self.rest = &self.rest[1..];
-        true
+    #[inline]
+    fn literal(&mut self, token: &[u8]) -> Option<()> {
+        self.rest = self.rest.strip_prefix(token)?;
+        Some(())
     }
 
+    #[inline]
+    fn consume(&mut self, b: u8) -> bool {
+        self.literal(&[b]).is_some()
+    }
+
+    #[inline]
     fn skip_space(&mut self) {
-        while self.rest.first().is_some_and(|&b| whitespace(b)) {
-            self.rest = &self.rest[1..];
+        while let [b, rest @ ..] = self.rest {
+            if !whitespace(*b) {
+                break;
+            }
+            self.rest = rest;
         }
     }
 
     fn hex4(&mut self) -> Option<u32> {
-        let mut code = 0;
-        for &b in self.rest.get(..4)? {
-            code = code * 16 + (b as char).to_digit(16)?;
-        }
-        self.rest = &self.rest[4..];
-        Some(code)
+        let (digits, rest) = self.rest.split_first_chunk::<4>()?;
+        self.rest = rest;
+        digits
+            .iter()
+            .try_fold(0, |code, &b| Some(code * 16 + char::from(b).to_digit(16)?))
     }
 
-    fn escape(&mut self, bytes: &mut Vec<u8>) -> Option<()> {
+    fn escape(&mut self) -> Option<char> {
         let (&code, rest) = self.rest.split_first()?;
         self.rest = rest;
-        let byte = match code {
-            b'"' | b'\\' | b'/' => code,
-            b'b' => 8,
-            b'f' => 12,
-            b'n' => b'\n',
-            b'r' => b'\r',
-            b't' => b'\t',
+        Some(match code {
+            b'"' | b'\\' | b'/' => char::from(code),
+            b'b' => '\x08',
+            b'f' => '\x0c',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
             b'u' => {
                 let mut value = self.hex4()?;
                 if (0xd800..0xdc00).contains(&value) {
-                    self.rest = self.rest.strip_prefix(br"\u")?;
+                    self.literal(br"\u")?;
                     let low = self.hex4()?;
                     if !(0xdc00..0xe000).contains(&low) {
                         return None;
@@ -487,23 +872,14 @@ impl<'a> Reader<'a> {
                     value = 0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00);
                 }
                 // Text crossing the desktop ABI cannot contain an internal NUL.
-                if value == 0 {
-                    return None;
-                }
-                let ch = char::from_u32(value)?;
-                bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
-                return Some(());
+                return char::from_u32(value).filter(|&c| c != '\0');
             }
             _ => return None,
-        };
-        bytes.push(byte);
-        Some(())
+        })
     }
 
     fn string(&mut self) -> Option<Cow<'a, [u8]>> {
-        if !self.consume(b'"') {
-            return None;
-        }
+        self.literal(b"\"")?;
         // The input passed UTF-8 validation on entry. Only escapes need a
         // temporary buffer. Most keys and values borrow directly from the file.
         let mut decoded = Vec::new();
@@ -513,25 +889,27 @@ impl<'a> Reader<'a> {
                 .iter()
                 .position(|&b| b < 32 || b == b'"' || b == b'\\')?;
             let (plain, tail) = self.rest.split_at(end);
-            self.rest = &tail[1..];
-            if tail[0] == b'"' && decoded.is_empty() {
+            let (&stop, rest) = tail.split_first()?;
+            self.rest = rest;
+            if stop == b'"' && decoded.is_empty() {
                 return Some(Cow::Borrowed(plain));
             }
             decoded.extend_from_slice(plain);
-            match tail[0] {
+            match stop {
                 b'"' => return Some(Cow::Owned(decoded)),
-                b'\\' => self.escape(&mut decoded)?,
+                b'\\' => {
+                    let c = self.escape()?;
+                    decoded.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                }
                 _ => return None,
             }
         }
     }
 
     fn digits(&mut self) -> Option<()> {
-        let before = self.rest.len();
-        while self.rest.first().is_some_and(u8::is_ascii_digit) {
-            self.rest = &self.rest[1..];
-        }
-        (before != self.rest.len()).then_some(())
+        let n = self.rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        self.rest = &self.rest[n..];
+        (n != 0).then_some(())
     }
 
     fn number(&mut self) -> Option<Owned> {
@@ -549,78 +927,59 @@ impl<'a> Reader<'a> {
             }
             self.digits()?;
         }
-        let len = start.len() - self.rest.len();
-        if len > 128 {
+        let token = &start[..start.len() - self.rest.len()];
+        if token.len() > 128 {
             return None;
         }
-        let result = Owned::new(NUMBER);
-        unsafe {
-            let j = &mut *result.0;
-            j.value = own_bytes(&start[..len]);
-            j.number = strtod(j.value, null_mut());
-            if !j.number.is_finite() {
-                return None;
-            }
-        }
-        Some(result)
+        // Like strtod, this gives the nearest double with ties to even.
+        let x: f64 = std::str::from_utf8(token).ok()?.parse().ok()?;
+        x.is_finite()
+            .then(|| Owned::with_value(NUMBER, x, Some(token)))
     }
 
-    fn container(&mut self, depth: usize, object: bool) -> Option<Owned> {
-        self.rest = &self.rest[1..];
-        let result = Owned::new(if object { OBJECT } else { ARRAY });
-        let end = if object { b'}' } else { b']' };
+    fn array(&mut self, depth: usize) -> Option<Owned> {
+        self.literal(b"[")?;
+        let mut result = Owned::new(ARRAY);
         self.skip_space();
-        if self.consume(end) {
+        if self.consume(b']') {
             return Some(result);
         }
         loop {
-            let key = if object {
-                if unsafe { (*result.0).n as usize } >= MEMBER_LIMIT {
-                    return None;
-                }
-                self.skip_space();
-                let name = self.string()?;
-                self.skip_space();
-                if !self.consume(b':') {
-                    return None;
-                }
-                Some(name)
-            } else {
-                None
-            };
-            let child = self.value(depth + 1, key.as_deref() == Some(b"supplier"))?;
-            unsafe {
-                if let Some(name) = key {
-                    let s = own_bytes(&name);
-                    (*child.0).key = s;
-                    if ((*result.0).n as usize) < SMALL_OBJECT && key_index(result.0, s).is_some() {
-                        return None;
-                    }
-                }
-                push(result.0, child.into_raw());
-            }
+            result.push(self.value(depth + 1, false)?);
             self.skip_space();
-            if self.consume(end) {
-                break;
+            if self.consume(b']') {
+                return Some(result);
             }
-            if !self.consume(b',') {
+            self.literal(b",")?;
+        }
+    }
+
+    fn object(&mut self, depth: usize) -> Option<Owned> {
+        self.literal(b"{")?;
+        let mut result = Owned::new(OBJECT);
+        self.skip_space();
+        if self.consume(b'}') {
+            return Some(result);
+        }
+        for index in 0..MEMBER_LIMIT {
+            self.skip_space();
+            let name = self.string()?;
+            self.skip_space();
+            self.literal(b":")?;
+            let mut child = self.value(depth + 1, *name == *b"supplier")?;
+            child.set_key(&name);
+            if index < SMALL_OBJECT && result.node().position(child.node().key()?).is_some() {
                 return None;
             }
-        }
-        // Sort a temporary list only for large objects, keeping the original
-        // member order intact for history and round trips.
-        if object && unsafe { (*result.0).n as usize } > SMALL_OBJECT {
-            unsafe {
-                let children =
-                    std::slice::from_raw_parts((*result.0).child, (*result.0).n as usize);
-                let mut names: Vec<_> = children.iter().map(|&child| (*child).key).collect();
-                names.sort_unstable_by(|&a, &b| strcmp(a, b).cmp(&0));
-                if names.windows(2).any(|pair| strcmp(pair[0], pair[1]) == 0) {
-                    return None;
-                }
+            result.push(child);
+            self.skip_space();
+            if self.consume(b'}') {
+                let repeated = index >= SMALL_OBJECT && has_repeated_key(result.node());
+                return (!repeated).then_some(result);
             }
+            self.literal(b",")?;
         }
-        Some(result)
+        None
     }
 
     fn value(&mut self, depth: usize, supplier: bool) -> Option<Owned> {
@@ -629,40 +988,42 @@ impl<'a> Reader<'a> {
         }
         self.remaining -= 1;
         self.skip_space();
-        match self.rest.first()? {
-            b'{' => self.container(depth, true),
-            b'[' => self.container(depth, false),
-            b'"' => {
-                // This entire token, in the supplier field only, means
-                // "unassigned" in the original materials list format.
-                let s = if supplier && self.rest.starts_with(NO_SUPPLIER) {
-                    self.rest = &self.rest[NO_SUPPLIER.len()..];
-                    Cow::Borrowed(&b"#none"[..])
-                } else {
-                    self.string()?
-                };
-                let result = Owned::new(STRING);
-                unsafe { (*result.0).value = own_bytes(&s) };
-                Some(result)
+        let first = *self.rest.first()?;
+        match first {
+            b'{' => self.object(depth),
+            b'[' => self.array(depth),
+            // This entire token, in the supplier field only, means
+            // "unassigned" in the original materials list format.
+            b'"' if supplier && self.literal(NO_SUPPLIER).is_some() => {
+                Some(Owned::string(Some(b"#none")))
             }
+            b'"' => Some(Owned::string(Some(&self.string()?))),
             b'-' | b'0'..=b'9' => self.number(),
-            b't' => {
-                self.rest = self.rest.strip_prefix(b"true")?;
-                let result = Owned::new(J_BOOL);
-                unsafe { (*result.0).number = 1.0 };
-                Some(result)
-            }
-            b'f' => {
-                self.rest = self.rest.strip_prefix(b"false")?;
-                Some(Owned::new(J_BOOL))
-            }
-            b'n' => {
-                self.rest = self.rest.strip_prefix(b"null")?;
-                Some(Owned::new(NIL))
-            }
+            b't' => self.literal(b"true").map(|()| Owned::boolean(true)),
+            b'f' => self.literal(b"false").map(|()| Owned::boolean(false)),
+            b'n' => self.literal(b"null").map(|()| Owned::new(NIL)),
             _ => None,
         }
     }
+}
+
+/// Sort a temporary list, keeping the original member order intact for history
+/// and round trips. Only large objects need this.
+fn has_repeated_key(object: Node) -> bool {
+    let mut names: Vec<_> = object.children().flatten().filter_map(Node::key).collect();
+    names.sort_unstable();
+    names.windows(2).any(|pair| pair[0] == pair[1])
+}
+
+fn read(bytes: &[u8]) -> Option<Owned> {
+    std::str::from_utf8(bytes).ok()?;
+    let mut reader = Reader {
+        rest: bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes),
+        remaining: VALUE_LIMIT,
+    };
+    let result = reader.value(0, false)?;
+    reader.skip_space();
+    reader.rest.is_empty().then_some(result)
 }
 
 #[no_mangle]
@@ -670,69 +1031,47 @@ pub unsafe extern "C" fn parse(s: Text, len: usize) -> Tree {
     if s.is_null() || len > BYTE_LIMIT {
         return null_mut();
     }
-    let bytes = std::slice::from_raw_parts(s.cast::<u8>(), len);
-    if std::str::from_utf8(bytes).is_err() {
-        return null_mut();
-    }
-    let mut reader = Reader {
-        rest: bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes),
-        remaining: VALUE_LIMIT,
-    };
-    let Some(result) = reader.value(0, false) else {
-        return null_mut();
-    };
-    reader.skip_space();
-    if reader.rest.is_empty() {
-        result.into_raw()
-    } else {
-        null_mut()
-    }
+    read(slice::from_raw_parts(s.cast(), len)).map_or(null_mut(), Owned::into_raw)
 }
 
 // Write straight to a CRT buffer so callers can free it without a copy.
-#[derive(Default)]
 struct Writer {
-    data: *mut u8,
-    len: usize,
-    capacity: usize,
+    out: CrtVec<u8>,
     values: usize,
 }
 
-impl Drop for Writer {
-    fn drop(&mut self) {
-        unsafe { free(self.data.cast()) };
-    }
-}
-
 impl Writer {
+    const fn new() -> Self {
+        Self {
+            out: CrtVec::new(),
+            values: 0,
+        }
+    }
+
     #[cold]
     fn grow(&mut self, n: usize) -> Option<()> {
-        if n > BYTE_LIMIT - self.len {
+        if n > BYTE_LIMIT - self.out.len {
             return None;
         }
-        let need = self.len + n + 1;
-        self.capacity = (need + need / 2 + 16).min(BYTE_LIMIT + 1);
-        self.data = unsafe { resize(self.data.cast(), self.capacity).cast() };
+        let need = self.out.len + n + 1;
+        self.out
+            .reallocate((need + need / 2 + 16).min(BYTE_LIMIT + 1));
         Some(())
     }
 
+    /// Always leaves room for the terminator.
     #[inline]
     fn append(&mut self, bytes: &[u8]) -> Option<()> {
-        if bytes.len() >= self.capacity - self.len {
+        if bytes.len() >= self.out.spare() {
             self.grow(bytes.len())?;
         }
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(self.len), bytes.len());
-        }
-        self.len += bytes.len();
+        self.out.extend(bytes);
         Some(())
     }
 
-    unsafe fn quote(&mut self, s: Text) -> Option<()> {
-        if s.is_null() {
-            return None;
-        }
-        let bytes = CStr::from_ptr(s).to_bytes();
+    fn quote(&mut self, s: CText) -> Option<()> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = s.bytes();
         self.append(b"\"")?;
         let mut start = 0;
         let mut non_ascii = false;
@@ -743,15 +1082,8 @@ impl Writer {
             }
             self.append(&bytes[start..i])?;
             if b < 32 {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                self.append(&[
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[(b >> 4) as usize],
-                    HEX[(b & 15) as usize],
-                ])?;
+                let (high, low) = (HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]);
+                self.append(&[b'\\', b'u', b'0', b'0', high, low])?;
             } else {
                 self.append(&[b'\\', b])?;
             }
@@ -764,100 +1096,133 @@ impl Writer {
         self.append(b"\"")
     }
 
-    unsafe fn number(&mut self, j: &Json) -> Option<()> {
-        let x = j.number;
+    fn integer(&mut self, integer: i32) -> Option<()> {
+        let mut buffer = [0u8; 11];
+        let mut i = buffer.len();
+        let mut n = integer.unsigned_abs();
+        loop {
+            i -= 1;
+            buffer[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        if integer < 0 {
+            i -= 1;
+            buffer[i] = b'-';
+        }
+        self.append(&buffer[i..])
+    }
+
+    /// Match the Windows CRT's exact `%.17g` rounding and exponent spelling:
+    /// 17 significant digits with ties to even, less any trailing zeros.
+    fn float(&mut self, x: f64) -> Option<()> {
+        // Large enough for 18 characters of mantissa and an exponent.
+        let mut buffer = [0u8; 32];
+        let mut unused = &mut buffer[..];
+        write!(unused, "{:.16e}", x.abs()).ok()?;
+        let len = 32 - unused.len();
+        let text = std::str::from_utf8(&buffer[..len]).ok()?;
+        let (mantissa, exponent) = text.split_once('e')?;
+        let exponent: i32 = exponent.parse().ok()?;
+        let (first, fraction) = mantissa.as_bytes().split_first()?;
+        let mut digits = [*first; 17];
+        digits[1..].copy_from_slice(fraction.strip_prefix(b".")?);
+        let used = digits.iter().rposition(|&b| b != b'0').map_or(1, |i| i + 1);
+
+        if x.is_sign_negative() {
+            self.append(b"-")?;
+        }
+        if (-4..0).contains(&exponent) {
+            self.append(&b"0.000"[..(1 - exponent) as usize])?;
+            return self.append(&digits[..used]);
+        }
+        let fixed = (0..17).contains(&exponent);
+        let point = if fixed { exponent as usize + 1 } else { 1 };
+        self.append(&digits[..point])?;
+        if used > point {
+            self.append(b".")?;
+            self.append(&digits[point..used])?;
+        }
+        if fixed {
+            return Some(());
+        }
+        self.append(if exponent < 0 { b"e-" } else { b"e+" })?;
+        if exponent.abs() < 10 {
+            self.append(b"0")?;
+        }
+        self.integer(exponent.abs())
+    }
+
+    fn number(&mut self, node: Node) -> Option<()> {
+        let x = node.item().number;
         if !x.is_finite() {
             return None;
         }
-        if !j.value.is_null() {
-            return self.append(CStr::from_ptr(j.value).to_bytes());
+        if let Some(spelling) = node.value() {
+            return self.append(spelling.bytes());
         }
         // Most freshly authored numbers are integer coordinates and counters.
         // This path also canonicalizes negative zero without a separate edit.
-        let mut buffer = [0u8; 48];
         let integer = x as i32;
-        if integer as f64 == x {
-            let mut i = buffer.len();
-            let mut n = integer.unsigned_abs();
-            loop {
-                i -= 1;
-                buffer[i] = b'0' + (n % 10) as u8;
-                n /= 10;
-                if n == 0 {
-                    break;
-                }
-            }
-            if integer < 0 {
-                i -= 1;
-                buffer[i] = b'-';
-            }
-            return self.append(&buffer[i..]);
+        if f64::from(integer) == x {
+            self.integer(integer)
+        } else {
+            self.float(x)
         }
-        // Match the Windows CRT's exact %.17g rounding and exponent spelling.
-        // The only argument in a Windows x64 va_list is one 8-byte double.
-        const STANDARD_SNPRINTF: u64 = 1 << 1;
-        const STANDARD_ROUNDING: u64 = 1 << 5;
-        let n = __stdio_common_vsprintf(
-            STANDARD_SNPRINTF | STANDARD_ROUNDING,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            c"%.17g".as_ptr(),
-            null_mut(),
-            ptr::from_ref(&x).cast(),
-        );
-        self.append(buffer.get(..n as usize)?)
     }
 
-    unsafe fn emit(&mut self, j: Tree, offsets: *mut usize, depth: usize) -> Option<()> {
+    /// The offsets locate each child of the root, then the end of its text.
+    fn emit(
+        &mut self,
+        node: Option<Node>,
+        mut offsets: Option<&mut [MaybeUninit<usize>]>,
+        depth: usize,
+    ) -> Option<()> {
         if depth > DEPTH_LIMIT || self.values == VALUE_LIMIT {
             return None;
         }
         self.values += 1;
-        let item = j.as_ref()?;
-        match item.kind {
-            OBJECT | ARRAY => {
-                let object = item.kind == OBJECT;
-                if item.n < 0 || (object && item.n as usize > MEMBER_LIMIT) {
+        let node = node?;
+        match node.kind() {
+            kind @ (OBJECT | ARRAY) => {
+                let object = kind == OBJECT;
+                let n = usize::try_from(node.item().n).ok()?;
+                if object && n > MEMBER_LIMIT {
                     return None;
                 }
                 self.append(if object { b"{" } else { b"[" })?;
-                for i in 0..item.n as usize {
-                    let c = *item.child.add(i);
+                for (i, child) in node.children().enumerate() {
                     if i != 0 {
                         self.append(b",")?;
                     }
-                    if !offsets.is_null() {
-                        *offsets.add(i) = self.len;
+                    if let Some(offsets) = offsets.as_deref_mut() {
+                        offsets[i].write(self.out.len);
                     }
                     if object {
-                        self.quote(c.as_ref()?.key)?;
+                        self.quote(child?.key()?)?;
                         self.append(b":")?;
                     }
-                    self.emit(c, null_mut(), depth + 1)?;
+                    self.emit(child, None, depth + 1)?;
                 }
                 self.append(if object { b"}" } else { b"]" })?;
-                if !offsets.is_null() {
-                    *offsets.add(item.n as usize) = self.len;
+                if let Some(offsets) = offsets {
+                    offsets[n].write(self.out.len);
                 }
                 Some(())
             }
             STRING => {
-                if !item.key.is_null()
-                    && !item.value.is_null()
-                    && strcmp(item.key, c"supplier".as_ptr()) == 0
-                    && strcmp(item.value, c"#none".as_ptr()) == 0
-                {
+                let supplier = node.key() == Some(c"supplier".into());
+                if supplier && node.value() == Some(c"#none".into()) {
                     self.append(NO_SUPPLIER)
                 } else {
-                    self.quote(item.value)
+                    self.quote(node.value()?)
                 }
             }
-            NUMBER => self.number(item),
-            J_BOOL => self.append(if item.number != 0.0 {
-                b"true"
-            } else {
-                b"false"
-            }),
+            NUMBER => self.number(node),
+            J_BOOL if node.item().number != 0.0 => self.append(b"true"),
+            J_BOOL => self.append(b"false"),
             _ => self.append(b"null"),
         }
     }
@@ -868,65 +1233,96 @@ pub unsafe extern "C" fn encode(j: Tree) -> Text {
     encode_fields(j, null_mut())
 }
 
+/// When present, `offsets` has room for one more entry than `j` has children.
 #[no_mangle]
 pub unsafe extern "C" fn encode_fields(j: Tree, offsets: *mut usize) -> Text {
-    let mut out = Writer::default();
-    if out.emit(j, offsets, 0).is_none() {
+    let node = Node::from_raw(j);
+    let offsets = node.filter(|_| !offsets.is_null()).map(|node| {
+        // The caller normally leaves this space uninitialized.
+        slice::from_raw_parts_mut(offsets.cast(), node.slots().len() + 1)
+    });
+    let mut writer = Writer::new();
+    if writer.emit(node, offsets, 0).is_none() {
         return null_mut();
     }
-    *out.data.add(out.len) = 0;
-    std::mem::ManuallyDrop::new(out).data.cast()
+    writer.out.push(0);
+    writer.out.into_raw().0.cast()
 }
 
-fn mix(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h = (h ^ u64::from(b)).wrapping_mul(1099511628211);
-    }
-    h
-}
-
-/// Hash native values directly so redraw checks need no encoded copy.
 #[no_mangle]
 pub unsafe extern "C" fn json_stamp(seed: u64, j: Tree) -> u64 {
-    let mut h = if seed == 0 {
-        14695981039346656037
-    } else {
-        seed
-    };
-    let Some(item) = j.as_ref() else {
-        return mix(h, b"?");
-    };
-    if !item.key.is_null() {
-        h = mix(h, CStr::from_ptr(item.key).to_bytes_with_nul());
-    }
-    h = mix(h, &item.kind.to_ne_bytes());
-    match item.kind {
-        NUMBER | J_BOOL => mix(h, &item.number.to_ne_bytes()),
-        STRING if !item.value.is_null() => mix(h, CStr::from_ptr(item.value).to_bytes_with_nul()),
-        _ => {
-            h = mix(h, &item.n.to_ne_bytes());
-            for i in 0..item.n {
-                h = json_stamp(h, *item.child.add(i as usize));
-            }
-            h
-        }
-    }
+    stamp(seed, Node::from_raw(j))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
+
+    // The CRT remains the reference for number text, but only in these tests.
+    extern "C" {
+        fn strtod(s: *const i8, end: *mut *mut i8) -> f64;
+        fn __stdio_common_vsprintf(
+            options: u64,
+            buffer: Text,
+            capacity: usize,
+            format: *const i8,
+            locale: *mut c_void,
+            args: *const i8,
+        ) -> i32;
+    }
+
+    fn crt_format(x: f64) -> Vec<u8> {
+        const STANDARD_SNPRINTF: u64 = 1 << 1;
+        const STANDARD_ROUNDING: u64 = 1 << 5;
+        let mut buffer = [0u8; 48];
+        // The only argument in a Windows x64 va_list is one 8-byte double.
+        let n = unsafe {
+            __stdio_common_vsprintf(
+                STANDARD_SNPRINTF | STANDARD_ROUNDING,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                c"%.17g".as_ptr(),
+                null_mut(),
+                ptr::from_ref(&x).cast(),
+            )
+        };
+        buffer[..n as usize].to_vec()
+    }
+
+    fn random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn text(node: Node) -> Option<Vec<u8>> {
+        let mut writer = Writer::new();
+        writer.emit(Some(node), None, 0)?;
+        writer.out.push(0);
+        let s = unsafe { CStr::from_ptr(writer.out.ptr.cast()) };
+        Some(s.to_bytes().to_vec())
+    }
+
+    fn round_trip(input: &[u8]) -> Option<Vec<u8>> {
+        text(read(input)?.node())
+    }
+
+    fn name(s: &CStr) -> Text {
+        s.as_ptr().cast_mut()
+    }
 
     #[test]
     fn preserve_original_precision_and_round_edits_like_windows() {
         unsafe {
             let input = br#"[9007199254740993,0,-0]"#;
-            let root = Owned(parse(input.as_ptr().cast_mut().cast(), input.len()));
-            assert!(!root.0.is_null());
-            let children = (*root.0).child;
+            let root = parse(input.as_ptr().cast_mut().cast(), input.len());
+            let root = Owned(NonNull::new(root).unwrap());
+            let children = (*root.0.as_ptr()).child;
             update_number(*children.add(1), 1807935514710988.25);
             let mut offsets = [0; 4];
-            let result = encode_fields(root.0, offsets.as_mut_ptr());
+            let result = encode_fields(root.0.as_ptr(), offsets.as_mut_ptr());
             assert!(!result.is_null());
             let text = CStr::from_ptr(result).to_bytes();
             assert_eq!(text, b"[9007199254740993,1807935514710988.2,-0]");
@@ -939,9 +1335,9 @@ mod tests {
     fn indexed_catalog_preserves_original_order_and_edits_only_copies() {
         unsafe {
             let input = br#"{"c":3,"a":1,"b":2}"#;
-            let root = Owned(parse(input.as_ptr().cast_mut().cast(), input.len()));
-            assert!(!root.0.is_null());
-            let j = root.0;
+            let root = parse(input.as_ptr().cast_mut().cast(), input.len());
+            let root = Owned(NonNull::new(root).unwrap());
+            let j = root.0.as_ptr();
             let p = resize((*j).child.cast(), 6 * size_of::<Tree>()).cast::<Tree>();
             (*j).child = p;
             for (i, source) in [1, 2, 0].into_iter().enumerate() {
@@ -951,9 +1347,10 @@ mod tests {
             let name = c"a".as_ptr().cast_mut();
             assert_eq!(number(j, name, 0.0), 1.0);
             assert!(get(j, c"d".as_ptr().cast_mut()).is_null());
-            let edit = Owned(copy(j));
-            setnum(edit.0, name, 9.0);
-            assert_eq!(number(edit.0, name, 0.0), 9.0);
+            let edit = Owned(NonNull::new(copy(j)).unwrap());
+            let edit = edit.0.as_ptr();
+            setnum(edit, name, 9.0);
+            assert_eq!(number(edit, name, 0.0), 9.0);
             setnum(j, name, 9.0);
             let result = encode(j);
             assert!(!result.is_null());
@@ -961,5 +1358,347 @@ mod tests {
             free(result.cast());
             (*j).cap = 6;
         }
+    }
+
+    #[test]
+    fn number_text_matches_the_windows_runtime() {
+        let mut seed = 0x9e3779b97f4a7c15;
+        let mut values = vec![
+            0.1,
+            -0.1,
+            0.5,
+            1e-4,
+            f64::from_bits(1e-4f64.to_bits() - 1),
+            1e-5,
+            1e16,
+            1e17,
+            f64::from_bits(1e17f64.to_bits() - 1),
+            123456789012345680.0,
+            2147483648.0,
+            -2147483649.0,
+            1e100,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            1807935514710988.25,
+            1807935514710988.75,
+        ];
+        for _ in 0..100_000 {
+            let bits = random(&mut seed);
+            values.push(f64::from_bits(bits));
+            // Many of these lie exactly between two 17 digit numbers.
+            values.push((bits >> 11) as f64 / 8.0);
+            values.push((bits >> 40) as f64 / 1024.0);
+        }
+        for x in values.into_iter().filter(|x| x.is_finite()) {
+            let written = text(Owned::number(x).node()).unwrap();
+            assert_eq!(written, crt_format(x), "bits {:x}", x.to_bits());
+            assert_eq!(read(&written).unwrap().node().item().number, x);
+        }
+        assert_eq!(text(Owned::number(-0.0).node()).unwrap(), b"0");
+        assert!(text(Owned::number(f64::NAN).node()).is_none());
+        assert!(text(Owned::number(f64::INFINITY).node()).is_none());
+    }
+
+    #[test]
+    fn number_values_match_the_windows_runtime() {
+        let mut seed = 0xd1b54a32d192ed03;
+        let mut tokens = [
+            "-0",
+            "0e999",
+            "-1e-999",
+            "5e-324",
+            "2.4703282292062327e-324",
+            "2.4703282292062328e-324",
+            "2.2250738585072011e-308",
+            "1.7976931348623157e308",
+            "9007199254740993",
+            "9007199254740993.0000000000000000000000000000000001",
+            "1E+2",
+        ]
+        .map(String::from)
+        .to_vec();
+        for _ in 0..50_000 {
+            let (a, b) = (random(&mut seed), random(&mut seed));
+            let exponent = (a % 640) as i32 - 330;
+            tokens.push(format!("{}.{b}e{exponent}", a % 10));
+            tokens.push(format!("{}.{}", a >> 32, b >> 44));
+        }
+        for token in tokens {
+            let expected = CString::new(token.as_str()).unwrap();
+            let expected = unsafe { strtod(expected.as_ptr(), null_mut()) };
+            let Some(root) = read(token.as_bytes()) else {
+                assert!(expected.is_infinite(), "{token}");
+                continue;
+            };
+            let x = root.node().item().number;
+            assert_eq!(x.to_bits(), expected.to_bits(), "{token}");
+            assert_eq!(text(root.node()).unwrap(), token.as_bytes());
+        }
+    }
+
+    #[test]
+    fn number_grammar_is_strict() {
+        let longest = "1".repeat(128);
+        for good in ["-0.50E+03", "10", "0.0", &longest] {
+            assert_eq!(round_trip(good.as_bytes()).unwrap(), good.as_bytes());
+        }
+        let long = "1".repeat(129);
+        for bad in [
+            "01", "-", "+1", ".5", "1.", "1e", "1e+", "1e400", "-1e400", "NaN", "inf", "0x1",
+            "--1", &long,
+        ] {
+            assert!(read(bad.as_bytes()).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn strings_decode_and_encode() {
+        for (input, output) in [
+            (r#""plain""#, r#""plain""#),
+            (r#""""#, r#""""#),
+            (r#""\"\\\/""#, r#""\"\\/""#),
+            (r#""a\b\f\n\r\tz""#, r#""a\u0008\u000c\u000a\u000d\u0009z""#),
+            (r#""\u00e9\u20AC""#, "\"\u{e9}\u{20ac}\""),
+            (r#""\ud83c\udfe0""#, "\"\u{1f3e0}\""),
+            ("\"\u{1f3e0}\\n\"", "\"\u{1f3e0}\\u000a\""),
+        ] {
+            let result = round_trip(input.as_bytes()).unwrap();
+            assert_eq!(result, output.as_bytes(), "{input}");
+        }
+        for bad in [
+            r#"""#,
+            r#""\"#,
+            r#""\x""#,
+            r#""\u12"#,
+            r#""\u12g4""#,
+            r#""\u0000""#,
+            r#""\ud800""#,
+            r#""\ud800\u0041""#,
+            r#""\udc00""#,
+            "\"a\nb\"",
+            "\"a\0b\"",
+        ] {
+            assert!(read(bad.as_bytes()).is_none(), "{bad}");
+        }
+        assert!(read(b"\"\xff\"").is_none());
+        assert!(text(Owned::string(Some(b"\xc3")).node()).is_none());
+        assert!(text(Owned::string(None).node()).is_none());
+    }
+
+    #[test]
+    fn structure_is_strict() {
+        let input =
+            b"\xef\xbb\xbf \t{ \"b\" : [ ] , \"a\" : [ 1 , { } , null , true , false ] }\r\n";
+        let output = br#"{"b":[],"a":[1,{},null,true,false]}"#;
+        assert_eq!(round_trip(input).unwrap(), output);
+        for bad in [
+            "",
+            " ",
+            "[",
+            "[1",
+            "[1,]",
+            "[,1]",
+            "[1 2]",
+            "[]]",
+            "[] []",
+            "{",
+            "{,}",
+            "{a:1}",
+            r#"{"a"}"#,
+            r#"{"a":}"#,
+            r#"{"a":1,}"#,
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":[1,{"b":[2,"c""#,
+            "tru",
+            "nul",
+            "True",
+        ] {
+            assert!(read(bad.as_bytes()).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn limits_apply_at_their_exact_boundaries() {
+        let nested = |n: usize| ["[".repeat(n), "]".repeat(n)].concat();
+        assert!(round_trip(nested(DEPTH_LIMIT + 1).as_bytes()).is_some());
+        assert!(read(nested(DEPTH_LIMIT + 2).as_bytes()).is_none());
+
+        let object = |names: Vec<usize>| {
+            let fields: Vec<_> = names.iter().map(|i| format!("\"k{i}\":0")).collect();
+            format!("{{{}}}", fields.join(","))
+        };
+        let full = object((0..MEMBER_LIMIT).collect());
+        assert_eq!(round_trip(full.as_bytes()).unwrap(), full.as_bytes());
+        assert!(read(object((0..=MEMBER_LIMIT).collect()).as_bytes()).is_none());
+        // Find duplicates on both sides of the switch to sorting.
+        for n in [2, SMALL_OBJECT, SMALL_OBJECT + 1, SMALL_OBJECT + 2, 500] {
+            assert!(read(object((0..n).collect()).as_bytes()).is_some());
+            let repeated = object((0..n - 1).chain([0]).collect());
+            assert!(read(repeated.as_bytes()).is_none(), "{n}");
+        }
+
+        let list = |n: usize| format!("[{}]", vec!["0"; n].join(","));
+        assert!(round_trip(list(VALUE_LIMIT - 1).as_bytes()).is_some());
+        assert!(read(list(VALUE_LIMIT).as_bytes()).is_none());
+
+        let mut writer = Writer::new();
+        assert!(writer.append(&vec![b' '; BYTE_LIMIT]).is_some());
+        assert!(writer.append(b" ").is_none());
+        assert_eq!(writer.out.capacity, BYTE_LIMIT + 1);
+    }
+
+    #[test]
+    fn unassigned_supplier_applies_to_one_field() {
+        let input = br#"{"supplier":"\u0000none"}"#;
+        let root = read(input).unwrap();
+        let field = root.node().get(c"supplier".into()).unwrap();
+        assert!(field.value() == Some(c"#none".into()));
+        assert_eq!(text(root.node()).unwrap(), input);
+        assert!(read(br#"{"maker":"\u0000none"}"#).is_none());
+        assert!(read(br#"["\u0000none"]"#).is_none());
+        let other = br##"{"maker":"#none"}"##;
+        assert_eq!(round_trip(other).unwrap(), other);
+    }
+
+    #[test]
+    fn edits_accept_names_from_the_tree_they_change() {
+        unsafe {
+            let root = read(br#"{"a":"b","b":2}"#).unwrap();
+            let j = root.0.as_ptr();
+            let a = get(j, name(c"a"));
+            setnum(j, (*a).value, 5.0);
+            assert_eq!(text(root.node()).unwrap(), br#"{"a":"b","b":5}"#);
+            // Both arguments belong to the child which this replaces.
+            setstr(j, (*a).key, (*a).value);
+            setbool(j, (*get(j, name(c"b"))).key, true);
+            assert_eq!(text(root.node()).unwrap(), br#"{"a":"b","b":true}"#);
+            let a = get(j, name(c"a"));
+            assert_eq!(put(j, (*a).key, a), a);
+            unset(j, (*a).key);
+            unset(j, name(c"missing"));
+            remove_at(j, 1);
+            remove_at(j, -1);
+            assert_eq!(text(root.node()).unwrap(), br#"{"b":true}"#);
+        }
+    }
+
+    #[test]
+    fn lists_grow_shrink_and_reject_unnamed_fields() {
+        unsafe {
+            let root = Owned::new(ARRAY);
+            let a = root.0.as_ptr();
+            for i in 0..9 {
+                push_number(a, f64::from(i));
+            }
+            assert_eq!(((*a).n, (*a).cap), (9, 16));
+            remove_at(a, 0);
+            remove_at(a, 7);
+            remove_at(a, 7);
+            assert_eq!(text(root.node()).unwrap(), b"[1,2,3,4,5,6,7]");
+            let object = Owned::new(OBJECT);
+            assert!(push(object.0.as_ptr(), node(NIL)).is_null());
+            assert!(push(null_mut(), node(NIL)).is_null());
+            assert!(push(a, null_mut()).is_null());
+            assert_eq!(object.node().slots().len(), 0);
+        }
+    }
+
+    #[test]
+    fn empty_slots_survive_copies_but_not_encoding() {
+        unsafe {
+            let root = read(br#"[{"id":"a"},{"id":"b"},{}]"#).unwrap();
+            let a = root.0.as_ptr();
+            let slots = (*a).child;
+            assert_eq!(find_id(a, name(c"b")), *slots.add(1));
+            assert_eq!(find_id(a, name(c"")), *slots.add(2));
+            assert!(find_id(a, name(c"c")).is_null());
+            drop(slots.replace(null_mut()));
+            assert_eq!(find_id(a, name(c"b")), *slots.add(1));
+            let twin = root.node().duplicate();
+            assert_eq!(twin.node().slots().len(), 3);
+            assert!(twin.node().children().next().unwrap().is_none());
+            assert!(text(twin.node()).is_none());
+            remove_at(a, 0);
+            assert_eq!((*a).n, 3);
+        }
+    }
+
+    #[test]
+    fn paths_create_and_remove_fields() {
+        unsafe {
+            let root = read(br#"{"a":{"b":{"c":1}},"n":null,"x":3}"#).unwrap();
+            let j = root.0.as_ptr();
+            assert_eq!((*property(j, name(c"a.b.c"))).number, 1.0);
+            let long = CString::new("k".repeat(128) + ".c").unwrap();
+            for path in [c"a.q.c", c".a", c"a..b", c"x.c", c"a.", c"", &long] {
+                assert!(property(j, name(path)).is_null(), "{path:?}");
+            }
+            assert!(property(null_mut(), name(c"a")).is_null());
+            assert!(property(j, null_mut()).is_null());
+            assert!(assign_property(j, name(c"n.p.q"), node(NIL)));
+            assert!(assign_property(j, name(c"a.b.c"), null_mut()));
+            for path in [c"x.c", c".c", &long] {
+                assert!(!assign_property(j, name(path), node(NIL)));
+                assert!(!assign_property(j, name(path), null_mut()));
+            }
+            let expected = br#"{"a":{"b":{}},"n":{"p":{"q":null}},"x":3}"#;
+            assert_eq!(text(root.node()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn merge_fields_combines_nested_objects() {
+        let dst = read(br#"{"a":{"x":1,"y":2},"b":1}"#).unwrap();
+        let src = read(br#"{"a":{"y":3.50},"b":{"c":1},"d":[2]}"#).unwrap();
+        unsafe { merge_fields(dst.0.as_ptr(), src.0.as_ptr()) };
+        let expected = br#"{"a":{"x":1,"y":3.50},"b":{"c":1},"d":[2]}"#;
+        assert_eq!(text(dst.node()).unwrap(), expected);
+    }
+
+    #[test]
+    fn trimming_keeps_the_same_allocation() {
+        unsafe {
+            for (input, output) in [
+                (c" \t a b \r\n", c"a b"),
+                (c"ab", c"ab"),
+                (c" \n ", c""),
+                (c"", c""),
+                (c"\x0c ", c"\x0c"),
+            ] {
+                let root = Owned::new(OBJECT);
+                let j = root.0.as_ptr();
+                setstr(j, name(c"s"), name(input));
+                let value = (*get(j, name(c"s"))).value;
+                assert_eq!(trim_field(j, name(c"s")), value);
+                assert_eq!(CStr::from_ptr(value), output);
+            }
+            assert_eq!(CStr::from_ptr(trim_field(null_mut(), name(c"s"))), c"");
+        }
+    }
+
+    #[test]
+    fn plan_views_preserve_missing_fields_and_array_bounds() {
+        let root = read(br#"{"wall":[{"label":"Front","width":6,"door":false}]}"#).unwrap();
+        let plan = PlanRef(Some(root.node()));
+        let walls = plan.field(c"wall");
+        assert_eq!(walls.count(), 1);
+        assert!(walls.at(-1).is_null() && walls.at(1).is_null());
+        let w = walls.at(0);
+        assert!(w.is(c"label", c"Front"));
+        assert!(w.is(c"missing", c""));
+        assert!(!w.option(c"door", true));
+        assert_eq!(w.num(c"width"), 6.0);
+        assert_eq!(w.number(c"label", 42.0), 42.0);
+        assert!(!plan.settings().flag(c"outside"));
+    }
+
+    #[test]
+    fn stamps_follow_values_rather_than_spellings() {
+        let stamp = |s: &[u8]| stamp(0, Some(read(s).unwrap().node()));
+        assert_eq!(stamp(br#"{"a":[1.0,"x"]}"#), stamp(br#"{"a":[1,"x"]}"#));
+        assert_ne!(stamp(br#"{"a":1}"#), stamp(br#"{"b":1}"#));
+        assert_ne!(stamp(br#"["ab","c"]"#), stamp(br#"["a","bc"]"#));
+        assert_ne!(stamp(b"[]"), stamp(b"{}"));
     }
 }

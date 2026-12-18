@@ -13,10 +13,7 @@ unsafe extern "C" fn measure_preview(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb:
                     -1i32,
                     -2i32,
                     0,
-                    ((*(&raw mut q as *mut V3).offset(i as isize)).x
-                        + (*(&raw mut q as *mut V3).offset(i as isize)).y
-                        + (*(&raw mut q as *mut V3).offset(i as isize)).z)
-                        as f64,
+                    (q[i as usize].x + q[i as usize].y + q[i as usize].z) as f64,
                 ) <= 0)
                 {
                     {
@@ -26,20 +23,14 @@ unsafe extern "C" fn measure_preview(ctx: *mut c_void, a: V3, b: V3, c: V3, rgb:
                 }
                 if !(*p).ground.valid {
                     (*p).low = {
-                        let value = (*(&raw mut q as *mut V3).offset(i as isize)).y;
+                        let value = q[i as usize].y;
                         (*p).high = value;
                         value
                     };
                 }
-                (*p).low = fmin((*p).low, (*(&raw mut q as *mut V3).offset(i as isize)).y);
-                (*p).high = fmax((*p).high, (*(&raw mut q as *mut V3).offset(i as isize)).y);
-                include(
-                    &raw mut (*p).ground,
-                    v(
-                        (*(&raw mut q as *mut V3).offset(i as isize)).x,
-                        (*(&raw mut q as *mut V3).offset(i as isize)).z,
-                    ),
-                );
+                (*p).low = fmin((*p).low, q[i as usize].y);
+                (*p).high = fmax((*p).high, q[i as usize].y);
+                include(&raw mut (*p).ground, v(q[i as usize].x, q[i as usize].z));
             }
             i += 1;
         }
@@ -104,7 +95,7 @@ unsafe fn room_section(model: *mut Json, rooms: *mut Faces, index: i32) -> RoomS
         finish: number(c, c"finish".as_ptr().cast_mut(), 0.5f64),
         depth: (*joist_stock(model, l, true)).depth,
         platform: fmax(1.0f64, num(above, c"floorThickness".as_ptr().cast_mut())),
-        ..zeroed()
+        ..Default::default()
     };
     snprintf(
         &raw mut d.type_ as *mut i8,
@@ -194,7 +185,7 @@ pub unsafe extern "C" fn preview_scene(
     (*p) = SpecPreview {
         plan: model,
         hosts: hosts,
-        ..zeroed()
+        ..Default::default()
     };
     return measure_model(p);
 }
@@ -207,14 +198,14 @@ pub unsafe extern "C" fn preview_model(p: *mut SpecPreview, model: *mut Json) ->
     preview_dispose(p);
     (*p).plan = model;
     (*p).ground = {
-        let value = zeroed::<Bounds>();
+        let value = Bounds::default();
         (*p).flat = value;
         value
     };
     (*p).hosts = node(OBJECT);
     (*p).frame = false;
     let ids: *mut Json = node(OBJECT);
-    (*p).room = zeroed::<RoomSection>();
+    (*p).room = RoomSection::default();
     let mut terrain: bool = false;
     let mut room: bool = false;
     let mut base: bool = false;
@@ -252,14 +243,9 @@ pub unsafe extern "C" fn preview_model(p: *mut SpecPreview, model: *mut Json) ->
                         {
                             {
                                 let mut j: i32 = 0;
-                                while (j < count(
-                                    *(&raw mut groups as *mut *mut Json).offset(g as isize),
-                                )) {
+                                while (j < count(groups[g as usize])) {
                                     {
-                                        let part: *mut Json = at(
-                                            *(&raw mut groups as *mut *mut Json).offset(g as isize),
-                                            j,
-                                        );
+                                        let part: *mut Json = at(groups[g as usize], j);
                                         if (is(part, c"levelId".as_ptr().cast_mut(), level) as i32)
                                             != 0
                                             && (g != 2
@@ -330,10 +316,9 @@ pub unsafe extern "C" fn preview_model(p: *mut SpecPreview, model: *mut Json) ->
         while (k < ((size_of::<[*mut Json; 2]>() / size_of::<*mut Json>()) as i32)) {
             {
                 let mut j: i32 = 0;
-                'cycle6: while (j < count(*(&raw mut links as *mut *mut Json).offset(k as isize))) {
+                'cycle6: while (j < count(links[k as usize])) {
                     {
-                        let child: *mut Json =
-                            at(*(&raw mut links as *mut *mut Json).offset(k as isize), j);
+                        let child: *mut Json = at(links[k as usize], j);
                         let parent: *mut i8 = text(child, c"planeId".as_ptr().cast_mut());
                         if get(ids, id(child)).is_null() && !flag(ids, parent) {
                             {
@@ -420,12 +405,12 @@ unsafe fn measure_model(p: *mut SpecPreview) -> bool {
     let mut s: Scene = Scene {
         lib: app.lib,
         plan: model,
-        triangle: measure_preview as *mut c_void,
+        triangle: Triangle::new(measure_preview),
         user: p as *mut c_void,
         framing: (*p).frame,
-        glass: measure_preview as *mut c_void,
+        glass: Triangle::new(measure_preview),
         opening_hosts: (*p).hosts,
-        ..zeroed()
+        ..Default::default()
     };
     scene_build(&raw mut s);
     if (*p).ground.valid {
@@ -618,7 +603,7 @@ unsafe fn paint_room_section(p: *mut SpecPreview, dc: *mut c_void, mut r: tagREC
     SetDCPenColor(dc, ink);
     SetBkMode(dc, 1);
     SetTextColor(dc, ink);
-    let mut lf: tagLOGFONTW = zeroed::<tagLOGFONTW>();
+    let mut lf: tagLOGFONTW = tagLOGFONTW::default();
     GetObjectW(
         if !app.font.is_null() {
             app.font

@@ -1,15 +1,18 @@
 use crate::*;
+use std::ffi::{CStr, OsString};
+use std::io::Read;
+use std::os::windows::ffi::OsStringExt;
 const MAX_ENTITIES: i32 = 500000;
 const MAX_PRODUCTS: i32 = 16384;
 const MAX_POINTS: i32 = 4096;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Refs {
     pub items: *mut i32,
     pub n: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Assembly {
     pub type_: *mut Json,
     pub set: i32,
@@ -17,14 +20,14 @@ struct Assembly {
     pub walls: [Refs; 2],
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct GuidSet {
     pub used: *mut [i8; 23],
     pub capacity: i32,
     pub unique: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Writer {
     pub file: *mut c_void,
     pub options: *mut Json,
@@ -71,9 +74,8 @@ unsafe fn append_ref(list: *mut Refs, item: i32) {
         ) as *mut i32);
     }
     (*(*list).items.offset({
-        let place = &raw mut (*list).n;
-        let old = *place;
-        *place += 1;
+        let old = (*list).n;
+        (*list).n += 1;
         old
     } as isize)) = item;
 }
@@ -101,9 +103,8 @@ unsafe fn write_refs(f: *mut c_void, list: Refs) {
 
 unsafe fn begin_entity(w: *mut Writer, name: *mut i8) -> i32 {
     if {
-        let place = &raw mut (*w).last;
-        *place += 1;
-        *place
+        (*w).last += 1;
+        (*w).last
     } > MAX_ENTITIES
         || (((*w).last % 64) == 0 && _ftelli64((*w).file) > ((32u32 * 1024u32 * 1024u32) as i64))
         || ferror((*w).file) != 0
@@ -158,9 +159,8 @@ unsafe fn quoted(f: *mut c_void, s: *mut i8) {
                     let scalar: u32 = ((65536u32
                         + ((c - 55296u32) << 10)
                         + (*p.offset({
-                            let place = &raw mut i;
-                            *place += 1;
-                            *place
+                            i += 1;
+                            i
                         } as isize) as u32))
                         - 56320u32);
                     fprintf(f, c"\\X4\\%08X\\X0\\".as_ptr().cast_mut(), scalar);
@@ -210,465 +210,456 @@ struct ObjectClass {
     pub entity: *mut i8,
     pub kind: *mut i8,
 }
-static mut classes: [ObjectClass; 70] = unsafe {
-    [
-        ObjectClass {
-            category: c"Plants".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCGEOGRAPHICELEMENT".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Outlets".as_ptr().cast_mut(),
-            terms: c"data|cat 5|cat 6|cat5|cat6|ethernet|network"
-                .as_ptr()
-                .cast_mut(),
-            entity: c"IFCOUTLET".as_ptr().cast_mut(),
-            kind: c"DATAOUTLET".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Outlets".as_ptr().cast_mut(),
-            terms: c"phone".as_ptr().cast_mut(),
-            entity: c"IFCOUTLET".as_ptr().cast_mut(),
-            kind: c"TELEPHONEOUTLET".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Outlets".as_ptr().cast_mut(),
-            terms: c"tv|coax|cable|audio|video".as_ptr().cast_mut(),
-            entity: c"IFCOUTLET".as_ptr().cast_mut(),
-            kind: c"AUDIOVISUALOUTLET".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Outlets".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCOUTLET".as_ptr().cast_mut(),
-            kind: c"POWEROUTLET".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Switches".as_ptr().cast_mut(),
-            terms: c"dimmer".as_ptr().cast_mut(),
-            entity: c"IFCSWITCHINGDEVICE".as_ptr().cast_mut(),
-            kind: c"DIMMERSWITCH".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Switches".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCSWITCHINGDEVICE".as_ptr().cast_mut(),
-            kind: c"TOGGLESWITCH".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"smoke".as_ptr().cast_mut(),
-            entity: c"IFCSENSOR".as_ptr().cast_mut(),
-            kind: c"SMOKESENSOR".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"co |carbon monoxide".as_ptr().cast_mut(),
-            entity: c"IFCSENSOR".as_ptr().cast_mut(),
-            kind: c"COSENSOR".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"bell|chime".as_ptr().cast_mut(),
-            entity: c"IFCALARM".as_ptr().cast_mut(),
-            kind: c"BELL".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"thermostat".as_ptr().cast_mut(),
-            entity: c"IFCUNITARYCONTROLELEMENT".as_ptr().cast_mut(),
-            kind: c"THERMOSTAT".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"panel|breaker|load center".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICDISTRIBUTIONBOARD".as_ptr().cast_mut(),
-            kind: c"DISTRIBUTIONBOARD".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"meter".as_ptr().cast_mut(),
-            entity: c"IFCFLOWMETER".as_ptr().cast_mut(),
-            kind: c"ENERGYMETER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"speaker".as_ptr().cast_mut(),
-            entity: c"IFCAUDIOVISUALAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"SPEAKER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"fan".as_ptr().cast_mut(),
-            entity: c"IFCFAN".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Electrical/Devices".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Lighting".as_ptr().cast_mut(),
-            terms: c"ceiling fan|fan with light".as_ptr().cast_mut(),
-            entity: c"IFCFAN".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Lighting".as_ptr().cast_mut(),
-            terms: c"flood|track|spot".as_ptr().cast_mut(),
-            entity: c"IFCLIGHTFIXTURE".as_ptr().cast_mut(),
-            kind: c"DIRECTIONSOURCE".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Lighting".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCLIGHTFIXTURE".as_ptr().cast_mut(),
-            kind: c"POINTSOURCE".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"dishwasher".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"DISHWASHER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"refrigerator|fridge|wine|beverage".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"REFRIGERATOR".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"freezer".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"FREEZER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"microwave".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"MICROWAVE".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"range hood|stove hood".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"range|cooktop|oven|stove".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"ELECTRICCOOKER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"washer".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"WASHINGMACHINE".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"dryer".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"TUMBLEDRYER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Appliances".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Plumbing".as_ptr().cast_mut(),
-            terms: c"toilet|water closet|wc ".as_ptr().cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"TOILETPAN".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Plumbing".as_ptr().cast_mut(),
-            terms: c"bidet".as_ptr().cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"BIDET".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Plumbing".as_ptr().cast_mut(),
-            terms: c"urinal".as_ptr().cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"URINAL".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Plumbing".as_ptr().cast_mut(),
-            terms: c"shower".as_ptr().cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"SHOWER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Plumbing".as_ptr().cast_mut(),
-            terms: c"tub|bath".as_ptr().cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"BATH".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Plumbing".as_ptr().cast_mut(),
-            terms: c"kitchen|bar sink|utility|farmhouse|laundry"
-                .as_ptr()
-                .cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"SINK".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Plumbing".as_ptr().cast_mut(),
-            terms: c"sink|basin|lavatory".as_ptr().cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"WASHHANDBASIN".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Plumbing".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-            terms: c"water heater".as_ptr().cast_mut(),
-            entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
-            kind: c"FREESTANDINGWATERHEATER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-            terms: c"pressure tank".as_ptr().cast_mut(),
-            entity: c"IFCTANK".as_ptr().cast_mut(),
-            kind: c"PRESSUREVESSEL".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-            terms: c"softener".as_ptr().cast_mut(),
-            entity: c"IFCTANK".as_ptr().cast_mut(),
-            kind: c"VESSEL".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-            terms: c"sump|pump".as_ptr().cast_mut(),
-            entity: c"IFCPUMP".as_ptr().cast_mut(),
-            kind: c"SUMPPUMP".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-            terms: c"floor drain".as_ptr().cast_mut(),
-            entity: c"IFCWASTETERMINAL".as_ptr().cast_mut(),
-            kind: c"FLOORWASTE".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-            terms: c"hose bib|spigot".as_ptr().cast_mut(),
-            entity: c"IFCVALVE".as_ptr().cast_mut(),
-            kind: c"DRAWOFFCOCK".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-            terms: c"shut-off|shutoff|valve".as_ptr().cast_mut(),
-            entity: c"IFCVALVE".as_ptr().cast_mut(),
-            kind: c"ISOLATING".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"air handler".as_ptr().cast_mut(),
-            entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
-            kind: c"AIRHANDLER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"condenser|heat pump|mini-split|minisplit"
-                .as_ptr()
-                .cast_mut(),
-            entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
-            kind: c"SPLITSYSTEM".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"dehumidifier".as_ptr().cast_mut(),
-            entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
-            kind: c"DEHUMIDIFIER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"boiler".as_ptr().cast_mut(),
-            entity: c"IFCBOILER".as_ptr().cast_mut(),
-            kind: c"WATER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"baseboard".as_ptr().cast_mut(),
-            entity: c"IFCSPACEHEATER".as_ptr().cast_mut(),
-            kind: c"CONVECTOR".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"radiator".as_ptr().cast_mut(),
-            entity: c"IFCSPACEHEATER".as_ptr().cast_mut(),
-            kind: c"RADIATOR".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"diffuser".as_ptr().cast_mut(),
-            entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
-            kind: c"DIFFUSER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"grille|return".as_ptr().cast_mut(),
-            entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
-            kind: c"GRILLE".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"register|supply".as_ptr().cast_mut(),
-            entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
-            kind: c"REGISTER".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"erv|hrv|heat recovery".as_ptr().cast_mut(),
-            entity: c"IFCAIRTOAIRHEATRECOVERY".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Mechanical/HVAC".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Cabinets".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"hot tub|spa".as_ptr().cast_mut(),
-            entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
-            kind: c"BATH".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"bed | bed|crib|bunk".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"BED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"sofa|loveseat|sectional|couch|futon".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"SOFA".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"desk".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"DESK".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"chair|stool|bench|recliner|ottoman".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"CHAIR".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"table|dining set|bistro".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"TABLE".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"shel|bookcase|rod".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"SHELF".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"file cabinet|filing".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"FILECABINET".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Furniture".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCFURNITURE".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Structure/Columns".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCCOLUMN".as_ptr().cast_mut(),
-            kind: c"COLUMN".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Structure".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Fireplaces".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"Shapes".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
-            kind: c"NOTDEFINED".as_ptr().cast_mut(),
-        },
-        ObjectClass {
-            category: c"".as_ptr().cast_mut(),
-            terms: c"".as_ptr().cast_mut(),
-            entity: c"IFCFURNISHINGELEMENT".as_ptr().cast_mut(),
-            kind: null_mut::<i8>(),
-        },
-    ]
-};
-unsafe fn has_term(name: *mut i8, mut terms: *mut i8) -> bool {
-    if (*terms) == 0 {
-        return true;
-    }
-    while (*terms) != 0 {
-        let len: usize = strcspn(terms, c"|".as_ptr().cast_mut());
-        {
-            let mut p: *mut i8 = name;
-            while (*p) != 0 {
-                if _strnicmp(p, terms, len) == 0
-                    && !(len == 4usize
-                        && _strnicmp(terms, c"bath".as_ptr().cast_mut(), 4usize) == 0
-                        && _strnicmp(p, c"bathroom".as_ptr().cast_mut(), 8usize) == 0)
-                {
-                    return true;
-                }
-                p = p.add(1);
-            }
-        }
-        {
-            let place = &raw mut terms;
-            *place = (*place).offset(len as isize);
-            *place
-        };
-        if (*terms) != 0 {
-            terms = terms.add(1);
-        }
-    }
-    return false;
+static mut classes: [ObjectClass; 70] = [
+    ObjectClass {
+        category: c"Plants".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCGEOGRAPHICELEMENT".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Outlets".as_ptr().cast_mut(),
+        terms: c"data|cat 5|cat 6|cat5|cat6|ethernet|network"
+            .as_ptr()
+            .cast_mut(),
+        entity: c"IFCOUTLET".as_ptr().cast_mut(),
+        kind: c"DATAOUTLET".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Outlets".as_ptr().cast_mut(),
+        terms: c"phone".as_ptr().cast_mut(),
+        entity: c"IFCOUTLET".as_ptr().cast_mut(),
+        kind: c"TELEPHONEOUTLET".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Outlets".as_ptr().cast_mut(),
+        terms: c"tv|coax|cable|audio|video".as_ptr().cast_mut(),
+        entity: c"IFCOUTLET".as_ptr().cast_mut(),
+        kind: c"AUDIOVISUALOUTLET".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Outlets".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCOUTLET".as_ptr().cast_mut(),
+        kind: c"POWEROUTLET".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Switches".as_ptr().cast_mut(),
+        terms: c"dimmer".as_ptr().cast_mut(),
+        entity: c"IFCSWITCHINGDEVICE".as_ptr().cast_mut(),
+        kind: c"DIMMERSWITCH".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Switches".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCSWITCHINGDEVICE".as_ptr().cast_mut(),
+        kind: c"TOGGLESWITCH".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"smoke".as_ptr().cast_mut(),
+        entity: c"IFCSENSOR".as_ptr().cast_mut(),
+        kind: c"SMOKESENSOR".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"co |carbon monoxide".as_ptr().cast_mut(),
+        entity: c"IFCSENSOR".as_ptr().cast_mut(),
+        kind: c"COSENSOR".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"bell|chime".as_ptr().cast_mut(),
+        entity: c"IFCALARM".as_ptr().cast_mut(),
+        kind: c"BELL".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"thermostat".as_ptr().cast_mut(),
+        entity: c"IFCUNITARYCONTROLELEMENT".as_ptr().cast_mut(),
+        kind: c"THERMOSTAT".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"panel|breaker|load center".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICDISTRIBUTIONBOARD".as_ptr().cast_mut(),
+        kind: c"DISTRIBUTIONBOARD".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"meter".as_ptr().cast_mut(),
+        entity: c"IFCFLOWMETER".as_ptr().cast_mut(),
+        kind: c"ENERGYMETER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"speaker".as_ptr().cast_mut(),
+        entity: c"IFCAUDIOVISUALAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"SPEAKER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"fan".as_ptr().cast_mut(),
+        entity: c"IFCFAN".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Electrical/Devices".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Lighting".as_ptr().cast_mut(),
+        terms: c"ceiling fan|fan with light".as_ptr().cast_mut(),
+        entity: c"IFCFAN".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Lighting".as_ptr().cast_mut(),
+        terms: c"flood|track|spot".as_ptr().cast_mut(),
+        entity: c"IFCLIGHTFIXTURE".as_ptr().cast_mut(),
+        kind: c"DIRECTIONSOURCE".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Lighting".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCLIGHTFIXTURE".as_ptr().cast_mut(),
+        kind: c"POINTSOURCE".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"dishwasher".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"DISHWASHER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"refrigerator|fridge|wine|beverage".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"REFRIGERATOR".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"freezer".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"FREEZER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"microwave".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"MICROWAVE".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"range hood|stove hood".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"range|cooktop|oven|stove".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"ELECTRICCOOKER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"washer".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"WASHINGMACHINE".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"dryer".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"TUMBLEDRYER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Appliances".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Plumbing".as_ptr().cast_mut(),
+        terms: c"toilet|water closet|wc ".as_ptr().cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"TOILETPAN".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Plumbing".as_ptr().cast_mut(),
+        terms: c"bidet".as_ptr().cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"BIDET".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Plumbing".as_ptr().cast_mut(),
+        terms: c"urinal".as_ptr().cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"URINAL".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Plumbing".as_ptr().cast_mut(),
+        terms: c"shower".as_ptr().cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"SHOWER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Plumbing".as_ptr().cast_mut(),
+        terms: c"tub|bath".as_ptr().cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"BATH".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Plumbing".as_ptr().cast_mut(),
+        terms: c"kitchen|bar sink|utility|farmhouse|laundry"
+            .as_ptr()
+            .cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"SINK".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Plumbing".as_ptr().cast_mut(),
+        terms: c"sink|basin|lavatory".as_ptr().cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"WASHHANDBASIN".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Plumbing".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
+        terms: c"water heater".as_ptr().cast_mut(),
+        entity: c"IFCELECTRICAPPLIANCE".as_ptr().cast_mut(),
+        kind: c"FREESTANDINGWATERHEATER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
+        terms: c"pressure tank".as_ptr().cast_mut(),
+        entity: c"IFCTANK".as_ptr().cast_mut(),
+        kind: c"PRESSUREVESSEL".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
+        terms: c"softener".as_ptr().cast_mut(),
+        entity: c"IFCTANK".as_ptr().cast_mut(),
+        kind: c"VESSEL".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
+        terms: c"sump|pump".as_ptr().cast_mut(),
+        entity: c"IFCPUMP".as_ptr().cast_mut(),
+        kind: c"SUMPPUMP".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
+        terms: c"floor drain".as_ptr().cast_mut(),
+        entity: c"IFCWASTETERMINAL".as_ptr().cast_mut(),
+        kind: c"FLOORWASTE".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
+        terms: c"hose bib|spigot".as_ptr().cast_mut(),
+        entity: c"IFCVALVE".as_ptr().cast_mut(),
+        kind: c"DRAWOFFCOCK".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
+        terms: c"shut-off|shutoff|valve".as_ptr().cast_mut(),
+        entity: c"IFCVALVE".as_ptr().cast_mut(),
+        kind: c"ISOLATING".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/Plumbing".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"air handler".as_ptr().cast_mut(),
+        entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
+        kind: c"AIRHANDLER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"condenser|heat pump|mini-split|minisplit"
+            .as_ptr()
+            .cast_mut(),
+        entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
+        kind: c"SPLITSYSTEM".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"dehumidifier".as_ptr().cast_mut(),
+        entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
+        kind: c"DEHUMIDIFIER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"boiler".as_ptr().cast_mut(),
+        entity: c"IFCBOILER".as_ptr().cast_mut(),
+        kind: c"WATER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"baseboard".as_ptr().cast_mut(),
+        entity: c"IFCSPACEHEATER".as_ptr().cast_mut(),
+        kind: c"CONVECTOR".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"radiator".as_ptr().cast_mut(),
+        entity: c"IFCSPACEHEATER".as_ptr().cast_mut(),
+        kind: c"RADIATOR".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"diffuser".as_ptr().cast_mut(),
+        entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
+        kind: c"DIFFUSER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"grille|return".as_ptr().cast_mut(),
+        entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
+        kind: c"GRILLE".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"register|supply".as_ptr().cast_mut(),
+        entity: c"IFCAIRTERMINAL".as_ptr().cast_mut(),
+        kind: c"REGISTER".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"erv|hrv|heat recovery".as_ptr().cast_mut(),
+        entity: c"IFCAIRTOAIRHEATRECOVERY".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Mechanical/HVAC".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCUNITARYEQUIPMENT".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Cabinets".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"hot tub|spa".as_ptr().cast_mut(),
+        entity: c"IFCSANITARYTERMINAL".as_ptr().cast_mut(),
+        kind: c"BATH".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"bed | bed|crib|bunk".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"BED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"sofa|loveseat|sectional|couch|futon".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"SOFA".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"desk".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"DESK".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"chair|stool|bench|recliner|ottoman".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"CHAIR".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"table|dining set|bistro".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"TABLE".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"shel|bookcase|rod".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"SHELF".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"file cabinet|filing".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"FILECABINET".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Furniture".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCFURNITURE".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Structure/Columns".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCCOLUMN".as_ptr().cast_mut(),
+        kind: c"COLUMN".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Structure".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Fireplaces".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"Shapes".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCBUILDINGELEMENTPROXY".as_ptr().cast_mut(),
+        kind: c"NOTDEFINED".as_ptr().cast_mut(),
+    },
+    ObjectClass {
+        category: c"".as_ptr().cast_mut(),
+        terms: c"".as_ptr().cast_mut(),
+        entity: c"IFCFURNISHINGELEMENT".as_ptr().cast_mut(),
+        kind: null_mut::<i8>(),
+    },
+];
+/// Whether `name` contains any of the terms separated by `|`, in any case. No
+/// terms match every name, and a bathroom is not a bath.
+fn contains_term(name: &[u8], terms: &[u8]) -> bool {
+    let found = |term: &[u8]| {
+        let bath = term.eq_ignore_ascii_case(b"bath");
+        name.windows(term.len()).enumerate().any(|(i, part)| {
+            let room = || {
+                let rest = name[i + 4..].get(..4);
+                rest.is_some_and(|rest| rest.eq_ignore_ascii_case(b"room"))
+            };
+            part.eq_ignore_ascii_case(term) && !(bath && room())
+        })
+    };
+    terms.is_empty()
+        || terms
+            .split(|&b| b == b'|')
+            .any(|term| !term.is_empty() && found(term))
+}
+
+unsafe fn has_term(name: *mut i8, terms: *mut i8) -> bool {
+    let terms = c_bytes(terms);
+    terms.is_empty() || contains_term(c_bytes(name), terms)
 }
 
 unsafe fn object_class(mut category: *mut i8, name: *mut i8) -> *mut ObjectClass {
@@ -699,11 +690,7 @@ unsafe fn object_entity(cls: *mut i8) -> bool {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[ObjectClass; 70]>() / size_of::<ObjectClass>()) as i32)) {
-            if strcmp(
-                (*(&raw mut classes as *mut ObjectClass).offset(i as isize)).entity,
-                cls,
-            ) == 0
-            {
+            if strcmp(classes[i as usize].entity, cls) == 0 {
                 return true;
             }
             i += 1;
@@ -712,24 +699,53 @@ unsafe fn object_entity(cls: *mut i8) -> bool {
     return false;
 }
 
-static mut alphabet: [i8; 65] = unsafe {
-    [
-        48i8, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
-        77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102, 103,
-        104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121,
-        122, 95, 36, 0,
-    ]
-};
+const GUID_DIGITS: &[u8; 64] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+
+/// Read the 22 digits of a compressed IFC GUID. They could hold 132 bits, so the
+/// first digit is at most 3.
+fn parse_guid(text: &[u8]) -> Option<u128> {
+    if text.len() != 22 || !matches!(text[0], b'0'..=b'3') {
+        return None;
+    }
+    text.iter().try_fold(0, |value, b| {
+        let digit = GUID_DIGITS.iter().position(|digit| digit == b)?;
+        Some((value << 6) | digit as u128)
+    })
+}
+
+/// Read a GUID of 32 hexadecimal digits, with or without dashes and braces.
+fn parse_uuid(text: &[u8]) -> Option<u128> {
+    let mut value = 0;
+    let mut n = 0;
+    for &b in text.iter().filter(|b| !b"-{}".contains(b)) {
+        let digit = char::from(b).to_digit(16)?;
+        n += 1;
+        if n > 32 {
+            return None;
+        }
+        value = (value << 4) | u128::from(digit);
+    }
+    (n == 32).then_some(value)
+}
+
+fn uuid_text(value: u128) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        value >> 96,
+        (value >> 80) & 0xffff,
+        (value >> 64) & 0xffff,
+        (value >> 48) & 0xffff,
+        value & 0xffff_ffff_ffff
+    )
+}
+
 unsafe fn guid_valid(s: *mut i8) -> bool {
-    return (strlen(s) == 22usize
-        && (*s.offset(0isize) as i32) >= 48
-        && (*s.offset(0isize) as i32) <= 51
-        && strspn(s, &raw mut alphabet as *mut i8) == 22usize);
+    parse_guid(c_bytes(s)).is_some()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn assign_project_id(p: *mut Json) {
-    let mut uuid: _GUID = zeroed::<_GUID>();
+    let mut uuid: _GUID = _GUID::default();
     let mut value: [u16; 40] = [0; 40];
     let mut code: [i8; 40] = [0; 40];
     if (CoCreateGuid(&raw mut uuid) >= 0
@@ -742,13 +758,11 @@ pub unsafe extern "C" fn assign_project_id(p: *mut Json) {
         {
             let mut i: i32 = 0;
             while i < 36 {
-                (*(&raw mut code as *mut i8).offset(i as isize)) =
-                    tolower((*(&raw mut value as *mut u16).offset((i + 1) as isize) as u8) as i32)
-                        as i8;
+                code[i as usize] = tolower((value[(i + 1) as usize] as u8) as i32) as i8;
                 i += 1;
             }
         }
-        (*(&raw mut code as *mut i8).offset(36isize)) = 0 as i8;
+        code[36] = 0 as i8;
         setstr(
             p,
             c"ifcProjectId".as_ptr().cast_mut(),
@@ -757,97 +771,33 @@ pub unsafe extern "C" fn assign_project_id(p: *mut Json) {
     }
 }
 
-unsafe fn compress(code: *mut i8, mut hi: u64, mut lo: u64) {
-    {
-        let mut i: i32 = 21;
-        while i >= 0 {
-            {
-                (*code.offset(i as isize)) =
-                    *(&raw mut alphabet as *mut i8).offset((lo & 63u64) as isize);
-                lo = (lo >> 6) | (hi << 58);
-                hi >>= 6;
-            }
-            i -= 1;
-        }
+/// Write a GUID as 22 compressed digits and a NUL.
+fn compress(mut value: u128) -> [i8; 23] {
+    let mut code = [0; 23];
+    for digit in code[..22].iter_mut().rev() {
+        *digit = GUID_DIGITS[(value & 63) as usize] as i8;
+        value >>= 6;
     }
-    (*code.offset(22isize)) = 0 as i8;
+    code
 }
 
 unsafe fn compress_project(uuid: *mut i8, code: *mut i8) -> bool {
-    let mut hi: u64 = 0u64;
-    let mut lo: u64 = 0u64;
-    let mut n: i32 = 0;
-    {
-        let mut p: *mut i8 = uuid;
-        'cycle1: while (*p) != 0 {
-            {
-                if !strchr(c"-{}".as_ptr().cast_mut(), *p as i32).is_null() {
-                    {
-                        p = p.add(1);
-                        continue 'cycle1;
-                    }
-                }
-                if isxdigit((*p as u8) as i32) == 0 || {
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
-                    old
-                } >= 32
-                {
-                    return false;
-                }
-                let c: i32 = tolower((*p as u8) as i32);
-                hi = (hi << 4) | (lo >> 60);
-                lo = ((lo << 4)
-                    | (((if c <= 57 { (c - 48) } else { ((c - 97) + 10) }) as u32) as u64));
-            }
-            p = p.add(1);
-        }
-    }
-    if n != 32 {
+    let Some(value) = parse_uuid(c_bytes(uuid)) else {
         return false;
-    }
-    compress(code, hi, lo);
-    return true;
+    };
+    code.cast::<[i8; 23]>().write(compress(value));
+    true
 }
 
 unsafe fn expand_project(p: *mut Json, guid: *mut i8) {
-    if !guid_valid(guid) {
+    let Some(value) = parse_guid(c_bytes(guid)) else {
         return;
-    }
-    let mut hi: u64 = 0u64;
-    let mut lo: u64 = 0u64;
-    {
-        let mut i: i32 = 0;
-        while i < 22 {
-            {
-                hi = (hi << 6) | (lo >> 58);
-                lo = ((lo << 6)
-                    | ((strchr(
-                        &raw mut alphabet as *mut i8,
-                        *guid.offset(i as isize) as i32,
-                    )
-                    .offset_from(&raw mut alphabet as *mut i8) as u32)
-                        as u64));
-            }
-            i += 1;
-        }
-    }
-    let mut uuid: [i8; 40] = [0; 40];
-    snprintf(
-        &raw mut uuid as *mut i8,
-        size_of::<[i8; 40]>(),
-        c"%08x-%04x-%04x-%04x-%012llx".as_ptr().cast_mut(),
-        (hi >> 32) as u32,
-        ((hi >> 16) as u32) & 65535u32,
-        (hi as u32) & 65535u32,
-        (lo >> 48) as u32,
-        lo & 281474976710655u64,
-    );
+    };
+    let mut uuid = uuid_text(value) + "\0";
     setstr(
         p,
         c"ifcProjectId".as_ptr().cast_mut(),
-        &raw mut uuid as *mut i8,
+        uuid.as_mut_ptr().cast(),
     );
 }
 
@@ -942,7 +892,7 @@ unsafe fn derive(seed: *mut i8, cls: *mut i8, key: *mut i8, suffix: i32, code: *
                 let len: i32 = MultiByteToWideChar(
                     65001u32,
                     0u32,
-                    *(&raw mut fields as *mut *mut i8).offset(i as isize),
+                    fields[i as usize],
                     -1i32,
                     null_mut::<u16>(),
                     0,
@@ -954,11 +904,7 @@ unsafe fn derive(seed: *mut i8, cls: *mut i8, key: *mut i8, suffix: i32, code: *
                     } else {
                         ((&raw mut tmp as *mut u16) as *mut c_void)
                     }) as *mut u16);
-                wide(
-                    value,
-                    len,
-                    *(&raw mut fields as *mut *mut i8).offset(i as isize),
-                );
+                wide(value, len, fields[i as usize]);
                 {
                     let mut j: i32 = 0;
                     while (j < len - ((i != 0) as i32)) {
@@ -989,11 +935,10 @@ unsafe fn derive(seed: *mut i8, cls: *mut i8, key: *mut i8, suffix: i32, code: *
     d ^= a;
     b = (b & 4294905855u32) | 20480u32;
     c = (c & 1073741823u32) | 2147483648u32;
-    compress(
-        code,
-        (((a as u64) << 32) | (b as u64)),
-        (((c as u64) << 32) | (d as u64)),
-    );
+    let value = [a, b, c, d]
+        .iter()
+        .fold(0u128, |value, &word| (value << 32) | u128::from(word));
+    code.cast::<[i8; 23]>().write(compress(value));
 }
 
 unsafe fn remember_guid(w: *mut GuidSet, guid: *mut i8) -> bool {
@@ -1056,13 +1001,13 @@ pub unsafe extern "C" fn prepare_ifc_copies(copies: *mut Json, move_into: *mut J
         c"ifcGuid".as_ptr().cast_mut(),
         c"ifcPlatformGuid".as_ptr().cast_mut(),
     ];
-    let mut ids: GuidSet = zeroed::<GuidSet>();
+    let mut ids: GuidSet = GuidSet::default();
     let mut plans: [*mut Json; 2] = [move_into, copies];
     {
         let mut pass: i32 = if !move_into.is_null() { 0 } else { 1 };
         while pass < 2 {
             {
-                let p: *mut Json = *(&raw mut plans as *mut *mut Json).offset(pass as isize);
+                let p: *mut Json = plans[pass as usize];
                 {
                     let mut i: i32 = 0;
                     'cycle2: while i < count(p) {
@@ -1098,9 +1043,7 @@ pub unsafe extern "C" fn prepare_ifc_copies(copies: *mut Json, move_into: *mut J
                                                         {
                                                             {
                                                                 let key: *mut i8 =
-                                                                    *(&raw mut fields
-                                                                        as *mut *mut i8)
-                                                                        .offset(k as isize);
+                                                                    fields[k as usize];
                                                                 let guid: *mut i8 = text(item, key);
                                                                 if (*guid) == 0 {
                                                                     {
@@ -1215,7 +1158,7 @@ unsafe fn group(w: *mut Writer, parent: i32, refs: *mut Refs, contained: bool) {
     }
     fputs(c");\n".as_ptr().cast_mut(), (*w).file);
     free((*refs).items as *mut c_void);
-    (*refs) = zeroed::<Refs>();
+    (*refs) = Refs::default();
 }
 
 unsafe fn position(w: *mut Writer, p: V, z: f64, dir: V) -> i32 {
@@ -1265,7 +1208,7 @@ unsafe fn local(w: *mut Writer, parent: i32, p: V, z: f64, dir: V) -> i32 {
 }
 
 unsafe fn line(w: *mut Writer, q: *mut V, n: i32, closed: bool) -> i32 {
-    let mut list: Refs = zeroed::<Refs>();
+    let mut list: Refs = Refs::default();
     {
         let mut i: i32 = 0;
         'cycle1: while i < n {
@@ -1335,7 +1278,7 @@ unsafe fn shape(w: *mut Writer, list: Refs, len: f64) -> i32 {
     write_refs((*w).file, list);
     fputs(c");\n".as_ptr().cast_mut(), (*w).file);
     if len > 0.0f64 {
-        let mut ends: [V; 2] = [zeroed::<V>(), V { x: len, y: 0.0f64 }];
+        let mut ends: [V; 2] = [V::default(), V { x: len, y: 0.0f64 }];
         let curve: i32 = line(w, &raw mut ends as *mut V, 2, false);
         let axis: i32 = entity!(
             w,
@@ -1521,7 +1464,7 @@ unsafe fn style_item(w: *mut Writer, item: i32, kind: i32) {
             },
         ]
     };
-    if (*(&raw mut (*w).style as *mut i32).offset(kind as isize)) == 0 {
+    if (*w).style[kind as usize] == 0 {
         let c: i32 = entity!(
             w,
             c"IFCCOLOURRGB".as_ptr().cast_mut(),
@@ -1537,7 +1480,7 @@ unsafe fn style_item(w: *mut Writer, item: i32, kind: i32) {
             c,
             (*((&raw mut finishes) as *mut IfcRecord473).offset(kind as isize)).transparency
         );
-        (*(&raw mut (*w).style as *mut i32).offset(kind as isize)) = entity!(
+        (*w).style[kind as usize] = entity!(
             w,
             c"IFCSURFACESTYLE".as_ptr().cast_mut(),
             c"'%s',.BOTH.,(#%d)".as_ptr().cast_mut(),
@@ -1686,49 +1629,29 @@ struct Design {
     pub name: *mut i8,
     pub fields: *mut i8,
 }
-static mut stair_design: Design = unsafe {
-    Design { name: c"O3HD_Stair".as_ptr().cast_mut(), fields: c"stype dx dy rrotation dwidth dtread dnosing drise rrisers dlength dbottom dgap douterRadius dinnerRadius rtreadAngle rsplit sturn bdown brailLeft brailRight dskirtInset drailingHeight drailHeight dtreadThickness bopenRisers bclosedBottom bfullHeight bshowArrow ssupport".as_ptr().cast_mut() }
+static mut stair_design: Design = Design { name: c"O3HD_Stair".as_ptr().cast_mut(), fields: c"stype dx dy rrotation dwidth dtread dnosing drise rrisers dlength dbottom dgap douterRadius dinnerRadius rtreadAngle rsplit sturn bdown brailLeft brailRight dskirtInset drailingHeight drailHeight dtreadThickness bopenRisers bclosedBottom bfullHeight bshowArrow ssupport".as_ptr().cast_mut() };
+static mut deck_design: Design = Design { name: c"O3HD_Deck".as_ptr().cast_mut(), fields: c"skind bslab dthickness dheight brailing drailingHeight drailOffset rsteps.edge rsteps.at dsteps.width dsteps.tread dsteps.rise rsteps.count bsteps.railLeft bsteps.railRight sdeckMaterial srailingMaterial srailingStyle dboardWidth dboardGap rboardAngle rborderPlanks bnoBorderAgainstWalls dmaxPlankLength doverhang sjoistSize djoistSpacing bbeams sbeamSize rbeamPlies sbeamPosition dbeamSpacing dbeamEdgeOffset bposts spostSize dpostSpacing bfootings bskirt smaterial".as_ptr().cast_mut() };
+static mut deck_edge_design: Design = Design { name: c"O3HD_DeckEdge".as_ptr().cast_mut(), fields: c"dheight dthickness sdeckRail.edge sdeckRail.style ddeckRail.postSpacing bdeckRail.postToBeam slabel".as_ptr().cast_mut() };
+static mut slab_design: Design = Design { name: c"O3HD_Slab".as_ptr().cast_mut(), fields: c"dfooting.depth dfooting.width dfooting.offset dfooting.chamferWidth dfooting.chamferHeight".as_ptr().cast_mut() };
+static mut paving_design: Design = Design { name: c"O3HD_Paving".as_ptr().cast_mut(), fields: c"skind sshape dwidth draise dthickness smaterial slabel bcurb dcurbHeight dcurbWidth bspline".as_ptr().cast_mut() };
+static mut fence_design: Design = Design {
+    name: c"O3HD_Fence".as_ptr().cast_mut(),
+    fields: c"sstyle dheight dpostSpacing bclosed smaterial bsmooth"
+        .as_ptr()
+        .cast_mut(),
 };
-static mut deck_design: Design = unsafe {
-    Design { name: c"O3HD_Deck".as_ptr().cast_mut(), fields: c"skind bslab dthickness dheight brailing drailingHeight drailOffset rsteps.edge rsteps.at dsteps.width dsteps.tread dsteps.rise rsteps.count bsteps.railLeft bsteps.railRight sdeckMaterial srailingMaterial srailingStyle dboardWidth dboardGap rboardAngle rborderPlanks bnoBorderAgainstWalls dmaxPlankLength doverhang sjoistSize djoistSpacing bbeams sbeamSize rbeamPlies sbeamPosition dbeamSpacing dbeamEdgeOffset bposts spostSize dpostSpacing bfootings bskirt smaterial".as_ptr().cast_mut() }
+static mut terrain_design: Design = Design { name: c"O3HD_Terrain".as_ptr().cast_mut(), fields: c"ddatum bpad dpadMargin dcontourInterval rprimaryEvery bshowContours blabelContours smaterial sskirtMaterial dskirt squality".as_ptr().cast_mut() };
+static mut opening_design: Design = Design {
+    name: c"O3HD_Opening".as_ptr().cast_mut(),
+    fields: c"sstyle bhingeAtB bswingRight bleftHand breversed soperation"
+        .as_ptr()
+        .cast_mut(),
 };
-static mut deck_edge_design: Design = unsafe {
-    Design { name: c"O3HD_DeckEdge".as_ptr().cast_mut(), fields: c"dheight dthickness sdeckRail.edge sdeckRail.style ddeckRail.postSpacing bdeckRail.postToBeam slabel".as_ptr().cast_mut() }
+static mut wall_design: Design = Design {
+    name: c"O3HD_Wall".as_ptr().cast_mut(),
+    fields: c"skind dheightB bnoRoomDef bnoLocate".as_ptr().cast_mut(),
 };
-static mut slab_design: Design = unsafe {
-    Design { name: c"O3HD_Slab".as_ptr().cast_mut(), fields: c"dfooting.depth dfooting.width dfooting.offset dfooting.chamferWidth dfooting.chamferHeight".as_ptr().cast_mut() }
-};
-static mut paving_design: Design = unsafe {
-    Design { name: c"O3HD_Paving".as_ptr().cast_mut(), fields: c"skind sshape dwidth draise dthickness smaterial slabel bcurb dcurbHeight dcurbWidth bspline".as_ptr().cast_mut() }
-};
-static mut fence_design: Design = unsafe {
-    Design {
-        name: c"O3HD_Fence".as_ptr().cast_mut(),
-        fields: c"sstyle dheight dpostSpacing bclosed smaterial bsmooth"
-            .as_ptr()
-            .cast_mut(),
-    }
-};
-static mut terrain_design: Design = unsafe {
-    Design { name: c"O3HD_Terrain".as_ptr().cast_mut(), fields: c"ddatum bpad dpadMargin dcontourInterval rprimaryEvery bshowContours blabelContours smaterial sskirtMaterial dskirt squality".as_ptr().cast_mut() }
-};
-static mut opening_design: Design = unsafe {
-    Design {
-        name: c"O3HD_Opening".as_ptr().cast_mut(),
-        fields: c"sstyle bhingeAtB bswingRight bleftHand breversed soperation"
-            .as_ptr()
-            .cast_mut(),
-    }
-};
-static mut wall_design: Design = unsafe {
-    Design {
-        name: c"O3HD_Wall".as_ptr().cast_mut(),
-        fields: c"skind dheightB bnoRoomDef bnoLocate".as_ptr().cast_mut(),
-    }
-};
-static mut plane_design: Design = unsafe {
-    Design { name: c"O3HD_RoofPlane".as_ptr().cast_mut(), fields: c"smaterial drafterDepth drafterSpacing dthickness rpitch dbaseHeight dbaseA.x dbaseA.y dbaseB.x dbaseB.y rup.x rup.y".as_ptr().cast_mut() }
-};
+static mut plane_design: Design = Design { name: c"O3HD_RoofPlane".as_ptr().cast_mut(), fields: c"smaterial drafterDepth drafterSpacing dthickness rpitch dbaseHeight dbaseA.x dbaseA.y dbaseB.x dbaseB.y rup.x rup.y".as_ptr().cast_mut() };
 unsafe fn design_field(fields: *mut *mut i8, key: *mut i8) -> i8 {
     let start: *mut i8 = *fields;
     if (*start) == 0 {
@@ -1817,12 +1740,11 @@ unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Desi
         if strcmp(spec.name, paving_design.name) == 0
             && strcmp(&raw mut key as *mut i8, c"material".as_ptr().cast_mut()) == 0
         {
-            (*(&raw mut items as *mut i32).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            items[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = value_property(
+            } as usize] = value_property(
                 w,
                 &raw mut key as *mut i8,
                 c"IFCLABEL".as_ptr().cast_mut(),
@@ -1839,24 +1761,22 @@ unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Desi
             }
         }
         if (kind as i32) == 115 && (*str(x) as i32) != 0 {
-            (*(&raw mut items as *mut i32).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            items[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = value_property(
+            } as usize] = value_property(
                 w,
                 &raw mut key as *mut i8,
                 c"IFCLABEL".as_ptr().cast_mut(),
                 str(x),
             );
         } else if (kind as i32) == 98 && (*x).kind == J_BOOL {
-            (*(&raw mut items as *mut i32).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            items[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = entity!(
+            } as usize] = entity!(
                 w,
                 c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut(),
                 c"'%s',$,IFCBOOLEAN(.%c.),$".as_ptr().cast_mut(),
@@ -1867,12 +1787,11 @@ unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Desi
             && (*x).kind == NUMBER
             && fpclassify(2, 1, -1i32, -2i32, 0, (*x).number as f64) <= 0)
         {
-            (*(&raw mut items as *mut i32).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            items[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = entity!(
+            } as usize] = entity!(
                 w,
                 c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut(),
                 c"'%s',$,%s(%.12f),$".as_ptr().cast_mut(),
@@ -1905,20 +1824,18 @@ unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Desi
             true,
         );
         if border != 0 {
-            (*(&raw mut items as *mut i32).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            items[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = border;
+            } as usize] = border;
         }
         if samples != 0 {
-            (*(&raw mut items as *mut i32).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            items[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = samples;
+            } as usize] = samples;
         }
     } else if strcmp(spec.name, fence_design.name) == 0
         || strcmp(spec.name, paving_design.name) == 0
@@ -1930,12 +1847,11 @@ unsafe fn write_design(w: *mut Writer, target: i32, o: *mut Json, mut spec: Desi
             false,
         );
         if path != 0 {
-            (*(&raw mut items as *mut i32).offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
+            items[{
+                let old = n;
+                n += 1;
                 old
-            } as isize)) = path;
+            } as usize] = path;
         }
     }
     if n != 0 {
@@ -1955,24 +1871,22 @@ unsafe fn external_property(w: *mut Writer, object: i32, name: *mut i8, type_: *
     let mut props: [i32; 2] = [0; 2];
     let mut n: i32 = 0;
     if !type_.is_null() && (*type_ as i32) != 0 {
-        (*(&raw mut props as *mut i32).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        props[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = value_property(
+        } as usize] = value_property(
             w,
             c"Reference".as_ptr().cast_mut(),
             c"IFCIDENTIFIER".as_ptr().cast_mut(),
             type_,
         );
     }
-    (*(&raw mut props as *mut i32).offset({
-        let place = &raw mut n;
-        let old = *place;
-        *place += 1;
+    props[{
+        let old = n;
+        n += 1;
         old
-    } as isize)) = entity!(
+    } as usize] = entity!(
         w,
         c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut(),
         c"'IsExternal',$,IFCBOOLEAN(.%c.),$".as_ptr().cast_mut(),
@@ -2034,7 +1948,7 @@ unsafe fn material_ref(w: *mut Writer, key: *mut i8, fallback: *mut i8) -> i32 {
 }
 
 unsafe fn layer_set(w: *mut Writer, type_: *mut Json, width: f64) -> i32 {
-    let mut layers: Refs = zeroed::<Refs>();
+    let mut layers: Refs = Refs::default();
     let source: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
     let n: i32 = count(source);
     {
@@ -2131,7 +2045,7 @@ unsafe fn wall_assembly(w: *mut Writer, ref_: i32, wall: *mut Json, mut type_: *
             type_: type_,
             set: layer_set(w, type_, width),
             thickness: width,
-            ..zeroed()
+            ..Default::default()
         };
         (*w).nsets += 1;
     }
@@ -2154,8 +2068,7 @@ unsafe fn export_assemblies(w: *mut Writer) {
                     let mut side: i32 = 0;
                     'cycle2: while side < 2 {
                         {
-                            let walls: Refs =
-                                *(&raw mut (*a).walls as *mut Refs).offset(side as isize);
+                            let walls: Refs = (*a).walls[side as usize];
                             if walls.n == 0 {
                                 {
                                     side += 1;
@@ -2508,15 +2421,14 @@ unsafe fn export_walls(w: *mut Writer, parts: *mut Refs, level: *mut Json, rooms
                 }
                 let a: V = pt(obj, c"a".as_ptr().cast_mut());
                 let u: V = unit(vec(obj));
-                let mut q: [V; 4] = [zeroed::<V>(); 4];
+                let mut q: [V; 4] = [V::default(); 4];
                 outline(walls, obj, &raw mut q as *mut V);
                 {
                     let mut j: i32 = 0;
                     while j < 4 {
                         {
-                            let d: V = sub(*(&raw mut q as *mut V).offset(j as isize), a);
-                            (*(&raw mut q as *mut V).offset(j as isize)) =
-                                v(dot(d, u), cross(u, d));
+                            let d: V = sub(q[j as usize], a);
+                            q[j as usize] = v(dot(d, u), cross(u, d));
                         }
                         j += 1;
                     }
@@ -2550,8 +2462,7 @@ unsafe fn export_walls(w: *mut Writer, parts: *mut Refs, level: *mut Json, rooms
                                     let mut k: i32 = 0;
                                     while k < 2 {
                                         {
-                                            let at0: i32 =
-                                                *(&raw mut adjacent as *mut i32).offset(k as isize);
+                                            let at0: i32 = adjacent[k as usize];
                                             let tag: *mut Json = (if at0 >= 0 && at0 < (*rooms).n {
                                                 (*(*rooms).room.offset(at0 as isize)).tag
                                             } else {
@@ -2803,7 +2714,7 @@ unsafe fn space_quantities(
 }
 
 unsafe fn export_rooms(w: *mut Writer, parts: *mut Refs, l: *mut Json, rooms: *mut Faces) {
-    let mut spaces: Refs = zeroed::<Refs>();
+    let mut spaces: Refs = Refs::default();
     {
         let mut i: i32 = 0;
         'cycle1: while i < (*rooms).n && !(*w).failed {
@@ -3045,9 +2956,9 @@ unsafe fn prism_brep(
         null_mut::<c_void>(),
         (((count(holes) as usize) + 1usize) * size_of::<Rim>()),
     ) as *mut Rim);
-    let mut upper: Refs = zeroed::<Refs>();
-    let mut lower: Refs = zeroed::<Refs>();
-    let mut faces: Refs = zeroed::<Refs>();
+    let mut upper: Refs = Refs::default();
+    let mut lower: Refs = Refs::default();
+    let mut faces: Refs = Refs::default();
     let mut nr: i32 = 0;
     {
         let mut h: i32 = -1i32;
@@ -3085,7 +2996,7 @@ unsafe fn prism_brep(
                     bottom: ids.offset(size as isize),
                     n: 0,
                 };
-                let mut last: V = zeroed::<V>();
+                let mut last: V = V::default();
                 {
                     let mut k: i32 = 0;
                     'cycle3: while k < size {
@@ -3114,9 +3025,8 @@ unsafe fn prism_brep(
                             };
                             (*r.top.offset(r.n as isize)) = shell_point(w, p, z);
                             (*r.bottom.offset({
-                                let place = &raw mut r.n;
-                                let old = *place;
-                                *place += 1;
+                                let old = r.n;
+                                r.n += 1;
                                 old
                             } as isize)) = shell_point(w, p, z - depth);
                         }
@@ -3137,9 +3047,8 @@ unsafe fn prism_brep(
                     }
                 }
                 (*rims.offset({
-                    let place = &raw mut nr;
-                    let old = *place;
-                    *place += 1;
+                    let old = nr;
+                    nr += 1;
                     old
                 } as isize)) = r;
                 append_ref(&raw mut upper, boundary(w, r.top, r.n, h >= 0));
@@ -3221,7 +3130,7 @@ unsafe fn export_roofs(w: *mut Writer, parts: *mut Refs, l: *mut Json) {
         return;
     }
     let roofs: *mut Json = get(plan(), c"roofPlanes".as_ptr().cast_mut());
-    let mut slabs: Refs = zeroed::<Refs>();
+    let mut slabs: Refs = Refs::default();
     let mut flat0: bool = true;
     {
         let mut i: i32 = 0;
@@ -3371,7 +3280,7 @@ unsafe fn export_rail(
     base: f64,
     deck: bool,
 ) {
-    let mut items: Refs = zeroed::<Refs>();
+    let mut items: Refs = Refs::default();
     let mut run: i32 = 0;
     {
         let mut i: i32 = 0;
@@ -3457,7 +3366,7 @@ unsafe fn export_rail(
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct StairParts {
     pub w: *mut Writer,
     pub o: *mut Json,
@@ -3689,50 +3598,48 @@ unsafe fn finish_stair(w: *mut Writer, parts: *mut Refs, s: *mut StairParts) {
             pub label: *mut i8,
             pub kind: *mut i8,
         }
-        static mut stairs: [IfcRecord1221; 8] = unsafe {
-            [
-                IfcRecord1221 {
-                    type_: c"straight".as_ptr().cast_mut(),
-                    label: c"Straight Stair".as_ptr().cast_mut(),
-                    kind: c"STRAIGHT_RUN_STAIR".as_ptr().cast_mut(),
-                },
-                IfcRecord1221 {
-                    type_: c"l".as_ptr().cast_mut(),
-                    label: c"L-Shaped Stair".as_ptr().cast_mut(),
-                    kind: c"QUARTER_TURN_STAIR".as_ptr().cast_mut(),
-                },
-                IfcRecord1221 {
-                    type_: c"u".as_ptr().cast_mut(),
-                    label: c"U-Shaped Stair".as_ptr().cast_mut(),
-                    kind: c"HALF_TURN_STAIR".as_ptr().cast_mut(),
-                },
-                IfcRecord1221 {
-                    type_: c"winder".as_ptr().cast_mut(),
-                    label: c"Winder Stair".as_ptr().cast_mut(),
-                    kind: c"QUARTER_WINDING_STAIR".as_ptr().cast_mut(),
-                },
-                IfcRecord1221 {
-                    type_: c"spiral".as_ptr().cast_mut(),
-                    label: c"Spiral Stair".as_ptr().cast_mut(),
-                    kind: c"SPIRAL_STAIR".as_ptr().cast_mut(),
-                },
-                IfcRecord1221 {
-                    type_: c"curved".as_ptr().cast_mut(),
-                    label: c"Curved Stair".as_ptr().cast_mut(),
-                    kind: c"CURVED_RUN_STAIR".as_ptr().cast_mut(),
-                },
-                IfcRecord1221 {
-                    type_: c"ramp".as_ptr().cast_mut(),
-                    label: c"Ramp".as_ptr().cast_mut(),
-                    kind: c"STRAIGHT_RUN_RAMP".as_ptr().cast_mut(),
-                },
-                IfcRecord1221 {
-                    type_: c"landing".as_ptr().cast_mut(),
-                    label: c"Landing".as_ptr().cast_mut(),
-                    kind: c"NOTDEFINED".as_ptr().cast_mut(),
-                },
-            ]
-        };
+        static mut stairs: [IfcRecord1221; 8] = [
+            IfcRecord1221 {
+                type_: c"straight".as_ptr().cast_mut(),
+                label: c"Straight Stair".as_ptr().cast_mut(),
+                kind: c"STRAIGHT_RUN_STAIR".as_ptr().cast_mut(),
+            },
+            IfcRecord1221 {
+                type_: c"l".as_ptr().cast_mut(),
+                label: c"L-Shaped Stair".as_ptr().cast_mut(),
+                kind: c"QUARTER_TURN_STAIR".as_ptr().cast_mut(),
+            },
+            IfcRecord1221 {
+                type_: c"u".as_ptr().cast_mut(),
+                label: c"U-Shaped Stair".as_ptr().cast_mut(),
+                kind: c"HALF_TURN_STAIR".as_ptr().cast_mut(),
+            },
+            IfcRecord1221 {
+                type_: c"winder".as_ptr().cast_mut(),
+                label: c"Winder Stair".as_ptr().cast_mut(),
+                kind: c"QUARTER_WINDING_STAIR".as_ptr().cast_mut(),
+            },
+            IfcRecord1221 {
+                type_: c"spiral".as_ptr().cast_mut(),
+                label: c"Spiral Stair".as_ptr().cast_mut(),
+                kind: c"SPIRAL_STAIR".as_ptr().cast_mut(),
+            },
+            IfcRecord1221 {
+                type_: c"curved".as_ptr().cast_mut(),
+                label: c"Curved Stair".as_ptr().cast_mut(),
+                kind: c"CURVED_RUN_STAIR".as_ptr().cast_mut(),
+            },
+            IfcRecord1221 {
+                type_: c"ramp".as_ptr().cast_mut(),
+                label: c"Ramp".as_ptr().cast_mut(),
+                kind: c"STRAIGHT_RUN_RAMP".as_ptr().cast_mut(),
+            },
+            IfcRecord1221 {
+                type_: c"landing".as_ptr().cast_mut(),
+                label: c"Landing".as_ptr().cast_mut(),
+                kind: c"NOTDEFINED".as_ptr().cast_mut(),
+            },
+        ];
         let ramp: bool = is(
             (*s).o,
             c"type".as_ptr().cast_mut(),
@@ -3745,7 +3652,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: *mut Refs, s: *mut StairParts) {
                 if is(
                     (*s).o,
                     c"type".as_ptr().cast_mut(),
-                    (*(&raw mut stairs as *mut IfcRecord1221).offset(i as isize)).type_,
+                    stairs[i as usize].type_,
                 ) {
                     k = i;
                 }
@@ -3755,7 +3662,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: *mut Refs, s: *mut StairParts) {
         let label0: *mut i8 = if ((*s).deck as i32) != 0 {
             c"Deck Steps".as_ptr().cast_mut()
         } else {
-            (*(&raw mut stairs as *mut IfcRecord1221).offset(k as isize)).label
+            stairs[k as usize].label
         };
         let pl: i32 = local(w, (*w).floor, v(0.0f64, 0.0f64), 0.0f64, v(1.0f64, 0.0f64));
         let whole: i32 = product(
@@ -3780,7 +3687,7 @@ unsafe fn finish_stair(w: *mut Writer, parts: *mut Refs, s: *mut StairParts) {
         fprintf(
             (*w).file,
             c",.%s.);\n".as_ptr().cast_mut(),
-            (*(&raw mut stairs as *mut IfcRecord1221).offset(k as isize)).kind,
+            stairs[k as usize].kind,
         );
         if !(*s).deck {
             write_design(w, whole, (*s).o, stair_design);
@@ -3814,7 +3721,7 @@ unsafe fn export_stairs(w: *mut Writer, parts: *mut Refs, l: *mut Json) {
                     w: w,
                     o: o,
                     base: num(l, c"elevation".as_ptr().cast_mut()),
-                    ..zeroed()
+                    ..Default::default()
                 };
                 stair_layout(
                     plan(),
@@ -3824,7 +3731,7 @@ unsafe fn export_stairs(w: *mut Writer, parts: *mut Refs, l: *mut Json) {
                 );
                 close_flight(&raw mut s);
                 if !(*w).failed {
-                    let mut rails: RailList = zeroed::<RailList>();
+                    let mut rails: RailList = RailList::default();
                     stair_rails(plan(), o, &raw mut rails);
                     export_rail(w, &raw mut s.parts, o, rails, s.base, false);
                     free(rails.runs as *mut c_void);
@@ -3952,7 +3859,7 @@ unsafe fn export_decks(w: *mut Writer, parts: *mut Refs, l: *mut Json, rooms: *m
                     base: base,
                     length: 11.0f64,
                     deck: true,
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let mut previous: f64 = d.top;
                 {
@@ -3975,7 +3882,7 @@ unsafe fn export_decks(w: *mut Writer, parts: *mut Refs, l: *mut Json, rooms: *m
                             let z: f64 = (*t).z - base;
                             let mut heights: [f64; 4] = [z, z, z, z];
                             let q: *mut V = &raw mut (*t).q as *mut V;
-                            let mut ring: [V; 4] = [zeroed::<V>(); 4];
+                            let mut ring: [V; 4] = [V::default(); 4];
                             memcpy(
                                 (&raw mut ring as *mut V) as *mut c_void,
                                 q as *mut c_void,
@@ -4003,8 +3910,7 @@ unsafe fn export_decks(w: *mut Writer, parts: *mut Refs, l: *mut Json, rooms: *m
                                             shift,
                                         ) > 0.0f64
                                         {
-                                            (*(&raw mut ring as *mut V).offset(k as isize)) =
-                                                *other.offset(k as isize);
+                                            ring[k as usize] = *other.offset(k as isize);
                                         }
                                         k += 1;
                                     }
@@ -4128,7 +4034,7 @@ unsafe fn export_slab(w: *mut Writer, parts: *mut Refs, slab: *mut Json) {
             i += 1;
         }
     }
-    let mut holes: Refs = zeroed::<Refs>();
+    let mut holes: Refs = Refs::default();
     let cuts: *mut Json = slab_cuts(plan(), slab);
     {
         let mut i: i32 = 0;
@@ -4206,7 +4112,7 @@ unsafe fn export_slab(w: *mut Writer, parts: *mut Refs, slab: *mut Json) {
             null_mut::<i8>(),
         );
         fputs(c",.STRIP_FOOTING.);\n".as_ptr().cast_mut(), (*w).file);
-        let mut elements: Refs = zeroed::<Refs>();
+        let mut elements: Refs = Refs::default();
         append_ref(&raw mut elements, item);
         group(w, ref_, &raw mut elements, false);
     }
@@ -4467,7 +4373,7 @@ unsafe fn export_parts(w: *mut Writer, parts: *mut Refs, l: *mut Json) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Tessellation {
     pub points: *mut V3,
     pub indices: *mut i32,
@@ -4483,7 +4389,7 @@ unsafe fn tessellation(n: i32, faces: i32) -> Tessellation {
             ((faces as usize) * 3usize * size_of::<i32>()),
         ) as *mut i32),
         limit: faces,
-        ..zeroed()
+        ..Default::default()
     };
 }
 
@@ -4493,9 +4399,8 @@ unsafe fn tess_face(t: *mut Tessellation, a: i32, b: i32, c: i32) {
     }
     let tri: *mut i32 = (*t).indices.offset(
         (3 * {
-            let place = &raw mut (*t).faces;
-            let old = *place;
-            *place += 1;
+            let old = (*t).faces;
+            (*t).faces += 1;
             old
         }) as isize,
     );
@@ -4604,8 +4509,8 @@ unsafe fn ground_mesh(w: *mut Writer, field: *mut TerrainField) -> i32 {
                             let mut k: i32 = 0;
                             'cycle4: while k < 2 {
                                 {
-                                    let mut q: [V; 3] = [zeroed::<V>(); 3];
-                                    let mut mid: V = zeroed::<V>();
+                                    let mut q: [V; 3] = [V::default(); 3];
+                                    let mut mid: V = V::default();
                                     {
                                         let mut b: i32 = 0;
                                         while b < 3 {
@@ -4614,7 +4519,7 @@ unsafe fn ground_mesh(w: *mut Writer, field: *mut TerrainField) -> i32 {
                                                     .offset(k as isize)
                                                     as *mut i32)
                                                     .offset(b as isize);
-                                                (*(&raw mut q as *mut V).offset(b as isize)) = add(
+                                                q[b as usize] = add(
                                                     (*field).box_.lo,
                                                     v(
                                                         fmin(
@@ -4627,10 +4532,7 @@ unsafe fn ground_mesh(w: *mut Writer, field: *mut TerrainField) -> i32 {
                                                         ),
                                                     ),
                                                 );
-                                                mid = add(
-                                                    mid,
-                                                    *(&raw mut q as *mut V).offset(b as isize),
-                                                );
+                                                mid = add(mid, q[b as usize]);
                                             }
                                             b += 1;
                                         }
@@ -4652,22 +4554,16 @@ unsafe fn ground_mesh(w: *mut Writer, field: *mut TerrainField) -> i32 {
                                                 if ((*vertex.offset(index as isize)) < 0) {
                                                     (*vertex.offset(index as isize)) = t.n;
                                                     (*t.points.offset({
-                                                        let place = &raw mut t.n;
-                                                        let old = *place;
-                                                        *place += 1;
+                                                        let old = t.n;
+                                                        t.n += 1;
                                                         old
                                                     }
                                                         as isize)) = V3 {
-                                                        x: (*(&raw mut q as *mut V)
-                                                            .offset(b as isize))
-                                                        .x,
-                                                        y: -(*(&raw mut q as *mut V)
-                                                            .offset(b as isize))
-                                                        .y,
+                                                        x: q[b as usize].x,
+                                                        y: -q[b as usize].y,
                                                         z: site_height(
                                                             field,
-                                                            *(&raw mut q as *mut V)
-                                                                .offset(b as isize),
+                                                            q[b as usize],
                                                             0.0f64,
                                                         ),
                                                     };
@@ -4717,12 +4613,11 @@ unsafe fn site_shape_ifc(w: *mut Writer, field: *mut TerrainField) -> i32 {
     let mut n: i32 = 0;
     let mut terrain: i32 = ground_mesh(w, field);
     if terrain != 0 {
-        (*(&raw mut reps as *mut i32).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        reps[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = representation(
+        } as usize] = representation(
             w,
             (*w).body_ctx,
             c"Body".as_ptr().cast_mut(),
@@ -4734,7 +4629,7 @@ unsafe fn site_shape_ifc(w: *mut Writer, field: *mut TerrainField) -> i32 {
         );
     }
     let lines: *mut Json = get(plan(), c"propertyLines".as_ptr().cast_mut());
-    let mut curves: Refs = zeroed::<Refs>();
+    let mut curves: Refs = Refs::default();
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(lines) {
@@ -4776,12 +4671,11 @@ unsafe fn site_shape_ifc(w: *mut Writer, field: *mut TerrainField) -> i32 {
         }
     }
     if curves.n != 0 {
-        (*(&raw mut reps as *mut i32).offset({
-            let place = &raw mut n;
-            let old = *place;
-            *place += 1;
+        reps[{
+            let old = n;
+            n += 1;
             old
-        } as isize)) = representation(
+        } as usize] = representation(
             w,
             (*w).footprint_ctx,
             c"FootPrint".as_ptr().cast_mut(),
@@ -4825,9 +4719,8 @@ unsafe fn plant_crown(
     let bottom: i32 = 1 + (RINGS - 1) * SEG;
     let mut t: Tessellation = tessellation(bottom + 1, (RINGS - 1) * SEG * 2);
     (*t.points.offset({
-        let place = &raw mut t.n;
-        let old = *place;
-        *place += 1;
+        let old = t.n;
+        t.n += 1;
         old
     } as isize)) = V3 {
         x: 0.0f64,
@@ -4847,9 +4740,8 @@ unsafe fn plant_crown(
                             let i: i32 = t.n;
                             let next: i32 = 1 + (k - 1) * SEG + ((j + 1) % SEG);
                             (*t.points.offset({
-                                let place = &raw mut t.n;
-                                let old = *place;
-                                *place += 1;
+                                let old = t.n;
+                                t.n += 1;
                                 old
                             } as isize)) = V3 {
                                 x: rx * sin(angle) * cos(a),
@@ -4874,9 +4766,8 @@ unsafe fn plant_crown(
         }
     }
     (*t.points.offset({
-        let place = &raw mut t.n;
-        let old = *place;
-        *place += 1;
+        let old = t.n;
+        t.n += 1;
         old
     } as isize)) = V3 {
         x: 0.0f64,
@@ -4898,9 +4789,8 @@ unsafe fn plant_trunk(w: *mut Writer, radius: f64, height: f64) -> i32 {
                     {
                         let a: f64 = (((i * 2) as f64) * 3.141592653589793f64) / (SEG as f64);
                         (*t.points.offset({
-                            let place = &raw mut t.n;
-                            let old = *place;
-                            *place += 1;
+                            let old = t.n;
+                            t.n += 1;
                             old
                         } as isize)) = V3 {
                             x: radius * cos(a),
@@ -4951,9 +4841,8 @@ unsafe fn paving_solid(w: *mut Writer, o: *mut Json, field: *mut TerrainField, g
                 let p: V = xy(at(ring, i));
                 if n == 0 || dist(*q.offset((n - 1) as isize), p) > 0.0001f64 {
                     (*q.offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                        let old = n;
+                        n += 1;
                         old
                     } as isize)) = p;
                 }
@@ -5082,8 +4971,8 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
     let fences: *mut Json = get(p, c"fences".as_ptr().cast_mut());
     let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
     let grade: f64 = grade_height(p);
-    let mut parts: Refs = zeroed::<Refs>();
-    let zero: V = zeroed::<V>();
+    let mut parts: Refs = Refs::default();
+    let zero: V = V::default();
     let east: V = v(1.0f64, 0.0f64);
     {
         let mut i: i32 = 0;
@@ -5152,7 +5041,7 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                 let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
                 let path: *mut Json = site_path(o, closed);
                 let n: i32 = count(path);
-                let mut solids: Refs = zeroed::<Refs>();
+                let mut solids: Refs = Refs::default();
                 let h: f64 = number(o, c"height".as_ptr().cast_mut(), 72.0f64);
                 let thick: f64 = if (is(
                     o,
@@ -5288,12 +5177,11 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                 let mut list: [i32; 2] = [0; 2];
                 let mut n: i32 = 0;
                 if (tree as i32) != 0 || (palm as i32) != 0 {
-                    (*(&raw mut list as *mut i32).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                    list[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize)) = plant_trunk(
+                    } as usize] = plant_trunk(
                         w,
                         fmax(
                             1.5f64,
@@ -5307,12 +5195,11 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
                         h * (if (palm as i32) != 0 { 0.8f64 } else { 0.45f64 }),
                     );
                 }
-                (*(&raw mut list as *mut i32).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                list[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = plant_crown(w, width * 0.5f64, d * 0.5f64, h, tree, palm);
+                } as usize] = plant_crown(w, width * 0.5f64, d * 0.5f64, h, tree, palm);
                 let pl: i32 = local(
                     w,
                     (*w).site_pl,
@@ -5356,7 +5243,7 @@ unsafe fn export_site(w: *mut Writer, field: *mut TerrainField) {
 unsafe fn ifc_header(w: *mut Writer, filename: *mut i8) {
     let f: *mut c_void = (*w).file;
     let o: *mut Json = (*w).options;
-    let mut t: _SYSTEMTIME = zeroed::<_SYSTEMTIME>();
+    let mut t: _SYSTEMTIME = _SYSTEMTIME::default();
     GetSystemTime(&raw mut t);
     let author: *mut i8 = text(o, c"author".as_ptr().cast_mut());
     let org: *mut i8 = text(o, c"organization".as_ptr().cast_mut());
@@ -5474,7 +5361,7 @@ unsafe fn building_model(
         options: o,
         materials: node(OBJECT),
         seed: text(plan(), c"ifcProjectId".as_ptr().cast_mut()),
-        ..zeroed()
+        ..Default::default()
     };
     let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
     let cfg: *mut Json = settings(plan());
@@ -5665,7 +5552,7 @@ unsafe fn building_model(
         c"$,#%d,$,$,.ELEMENT.,$,$,$);\n".as_ptr().cast_mut(),
         buildingpl,
     );
-    let mut list: Refs = zeroed::<Refs>();
+    let mut list: Refs = Refs::default();
     append_ref(&raw mut list, w.site);
     group(&raw mut w, project, &raw mut list, false);
     append_ref(&raw mut list, building);
@@ -5737,7 +5624,7 @@ unsafe fn building_model(
                 );
                 fprintf(f, c"(#%d),#%d);\n".as_ptr().cast_mut(), w.storey, qty);
                 append_ref(&raw mut list, w.storey);
-                let mut parts: Refs = zeroed::<Refs>();
+                let mut parts: Refs = Refs::default();
                 let mut rooms: Faces = detect(plan(), id(l));
                 export_walls(&raw mut w, &raw mut parts, l, &raw mut rooms);
                 export_rooms(&raw mut w, &raw mut parts, l, &raw mut rooms);
@@ -5784,7 +5671,7 @@ pub unsafe extern "C" fn write_ifc(f: *mut c_void) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn save_ifc(path: *mut u16, options: *mut Json, summary: *mut u16) -> bool {
-    let mut out: FileOutput = zeroed::<FileOutput>();
+    let mut out: FileOutput = FileOutput::default();
     let f: *mut c_void = begin_output(&raw mut out, path);
     if f.is_null() {
         return false;
@@ -5811,7 +5698,7 @@ pub unsafe extern "C" fn save_ifc(path: *mut u16, options: *mut Json, summary: *
         null_mut::<i32>(),
     ) == 0)
     {
-        (*(&raw mut filename as *mut i8).offset(0isize)) = 0 as i8;
+        filename[0] = 0 as i8;
     }
     return end_output(
         &raw mut out,
@@ -5847,21 +5734,21 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             path: c"project".as_ptr().cast_mut(),
             label: wide_ptr!("Project name"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"author".as_ptr().cast_mut(),
             label: wide_ptr!("Author"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
             path: c"organization".as_ptr().cast_mut(),
             label: wide_ptr!("Organization"),
             type_: LABEL,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Project"),
@@ -5872,7 +5759,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             min: 0.0f64,
             max: 0.0f64,
             options: c"IFC4 in meters".as_ptr().cast_mut(),
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Include"),
@@ -5880,7 +5767,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             label: wide_ptr!("Rooms, names and areas"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Include"),
@@ -5888,7 +5775,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             label: wide_ptr!("Floor slabs under rooms"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Include"),
@@ -5896,7 +5783,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             label: wide_ptr!("Roofs"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Include"),
@@ -5904,7 +5791,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             label: wide_ptr!("Stairs, ramps and landings"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Include"),
@@ -5912,7 +5799,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             label: wide_ptr!("Decks, porches and patios"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Include"),
@@ -5920,7 +5807,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             label: wide_ptr!("Fixtures, cabinets, furniture"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Include"),
@@ -5928,7 +5815,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             label: wide_ptr!("Terrain and site objects"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
         Setting {
             page: wide_ptr!("Include"),
@@ -5936,7 +5823,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
             label: wide_ptr!("Drawn slabs, piers and pads"),
             type_: CHECK_BOX,
             initial: 1.0f64,
-            ..zeroed()
+            ..Default::default()
         },
     ];
     let mut ui: Inspector = Inspector {
@@ -5945,7 +5832,7 @@ pub unsafe extern "C" fn export_ifc() -> bool {
         fields: &raw mut fields as *mut Setting,
         count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
         owner: app.main,
-        ..zeroed()
+        ..Default::default()
     };
     let mut ok: bool = true;
     if inspect_settings(&raw mut ui) {
@@ -5981,15 +5868,26 @@ pub unsafe extern "C" fn export_ifc() -> bool {
     return ok;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// One scanned value. Its text stays in the file buffer, so a large import does
+/// not copy every word. A value is followed by its children, if any, and `span`
+/// counts all of them together with the value itself.
+#[derive(Copy, Clone, Default)]
 struct Token {
-    pub raw: *mut i8,
+    raw: *const u8,
     pub len: i32,
     pub span: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
+impl Token {
+    /// The reader keeps the file buffer alive for as long as its tokens.
+    fn new(text: &[u8], span: usize) -> Self {
+        Self {
+            raw: text.as_ptr(),
+            len: text.len() as i32,
+            span: span as i32,
+        }
+    }
+}
+#[derive(Copy, Clone, Default)]
 struct Item {
     pub ref_: i32,
     pub index: i32,
@@ -6007,24 +5905,23 @@ struct Item {
     pub consumed: bool,
     pub obj: *mut Json,
 }
-#[repr(C)]
+/// A link in the list of property sets on an item. Links are numbered from 1,
+/// and 0 ends the list.
 #[derive(Copy, Clone)]
 struct Association {
     pub set: *mut Item,
     pub next: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
+/// The import owns every scanned item and value. Items point to each other and
+/// into `values`, so neither array may grow once the file has been scanned.
+#[derive(Default)]
 struct Step {
-    pub items: *mut Item,
-    pub values: *mut Token,
-    pub n: i32,
-    pub used: i32,
+    pub items: Vec<Item>,
+    pub values: Vec<Token>,
     pub budget: i32,
-    pub links: *mut Association,
-    pub nlinks: i32,
-    pub header: i32,
-    pub schema: i32,
+    pub links: Vec<Association>,
+    pub header: Option<usize>,
+    pub schema: Option<usize>,
     pub rejected: i32,
     pub vertices: i32,
     pub project: *mut Item,
@@ -6033,336 +5930,453 @@ struct Step {
     pub omissions: *mut Json,
     pub scale: f64,
     pub angle_scale: f64,
-    pub next: *mut i8,
     pub units: *mut i8,
     pub shift: V,
     pub assumed: bool,
 }
-unsafe fn eq(t: *mut Token, s: *mut i8) -> bool {
-    return !t.is_null()
-        && ((*t).len as usize) == strlen(s)
-        && _strnicmp((*t).raw, s, (*t).len as usize) == 0;
-}
 
-unsafe fn isa(e: *mut Item, s: *mut i8) -> bool {
-    return !e.is_null() && (eq(&raw mut (*e).type_, s) as i32) != 0;
-}
+/// Reading STEP physical files (ISO 10303-21), with no access to raw memory.
+#[forbid(unsafe_code)]
+mod part21 {
+    use super::{Item, Token, MAX_ENTITIES};
 
-unsafe fn space(mut p: *mut i8) -> *mut i8 {
-    loop {
-        while isspace((*p as u8) as i32) != 0 {
-            p = p.add(1);
-        }
-        if (*p.offset(0isize) as i32) != 47 || (*p.offset(1isize) as i32) != 42 {
-            return p;
-        }
-        p = strstr(p.offset(2isize), c"*/".as_ptr().cast_mut());
-        if p.is_null() {
-            return c"".as_ptr().cast_mut();
-        }
-        {
-            let place = &raw mut p;
-            *place = (*place).offset(2isize);
-            *place
-        };
-    }
-}
+    const MAX_VALUES: usize = 3_000_000;
+    const MAX_DEPTH: usize = 48;
+    /// Labels stop here, which leaves room for one more character and a NUL in
+    /// the buffers that receive them.
+    const LABEL_LIMIT: usize = 1018;
 
-unsafe fn end_quote(mut p: *mut i8) -> *mut i8 {
-    while (*p) != 0 {
-        if (*{
-            let place = &raw mut p;
-            let old = *place;
-            *place = (*place).add(1);
-            old
-        } as i32)
-            == 39
-        {
-            if (*p as i32) != 39 {
-                return p;
-            }
-            p = p.add(1);
-        }
+    /// The values and items of a file. Items are sorted by their number.
+    pub struct Index {
+        pub items: Vec<Item>,
+        pub values: Vec<Token>,
+        pub header: Option<usize>,
+        pub schema: Option<usize>,
     }
-    return null_mut::<i8>();
-}
 
-unsafe fn scan_value(s: *mut Step, depth: i32) -> bool {
-    if depth > 48 || (*s).used >= 3000000 {
-        return false;
+    /// White space in the C locale. Unlike the Rust test for ASCII white space
+    /// this includes the vertical tab.
+    fn is_space(b: u8) -> bool {
+        matches!(b, b' ' | 9..=13)
     }
-    if ((*s).used % 8192) == 0 {
-        (*s).values = (resize(
-            (*s).values as *mut c_void,
-            ((((*s).used as usize) + 8192usize) * size_of::<Token>()),
-        ) as *mut Token);
+
+    struct Scanner<'a> {
+        src: &'a [u8],
+        pos: usize,
+        values: Vec<Token>,
     }
-    let start: i32 = {
-        let place = &raw mut (*s).used;
-        let old = *place;
-        *place += 1;
-        old
-    };
-    let mut p: *mut i8 = space((*s).next);
-    let a: *mut i8 = p;
-    if (*p as i32) == 39 {
-        p = end_quote(p.offset(1isize));
-        if p.is_null() {
-            return false;
+
+    impl<'a> Scanner<'a> {
+        fn rest(&self) -> &'a [u8] {
+            &self.src[self.pos..]
         }
-    } else {
-        while (*p as i32) != 0
-            && isspace((*p as u8) as i32) == 0
-            && strchr(c"(),/;".as_ptr().cast_mut(), *p as i32).is_null()
-        {
-            p = p.add(1);
+
+        fn peek(&self) -> Option<u8> {
+            self.src.get(self.pos).copied()
         }
-    }
-    let len: i32 = p.offset_from(a) as i32;
-    p = space(p);
-    if (*p as i32) == 40 {
-        p = space(p.offset(1isize));
-        if (*p as i32) != 41 {
-            'cycle2: loop {
-                (*s).next = p;
-                if !scan_value(s, depth + 1) {
-                    return false;
+
+        fn eat(&mut self, b: u8) -> Option<()> {
+            (self.peek()? == b).then(|| self.pos += 1)
+        }
+
+        /// Keywords are matched in any case.
+        fn eat_word(&mut self, word: &[u8]) -> Option<()> {
+            let start = self.rest().get(..word.len())?;
+            start
+                .eq_ignore_ascii_case(word)
+                .then(|| self.pos += word.len())
+        }
+
+        /// Consume the bytes that satisfy `test`.
+        fn take_while(&mut self, test: impl Fn(u8) -> bool) -> &'a [u8] {
+            let rest = self.rest();
+            let len = rest.iter().position(|&b| !test(b)).unwrap_or(rest.len());
+            self.pos += len;
+            &rest[..len]
+        }
+
+        /// Skip white space and comments. An open comment runs to the end.
+        fn space(&mut self) {
+            loop {
+                self.take_while(is_space);
+                if !self.rest().starts_with(b"/*") {
+                    return;
                 }
-                p = (*s).next;
-                if (*p as i32) != 44 {
-                    break 'cycle2;
-                }
-                p = p.add(1);
+                let body = self.pos + 2;
+                self.pos = self.src[body..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(self.src.len(), |len| body + len + 2);
             }
         }
-        if (*p as i32) != 41 {
-            return false;
-        }
-        p = space(p.offset(1isize));
-    } else if len == 0 {
-        return false;
-    }
-    (*(*s).values.offset(start as isize)) = Token {
-        raw: a,
-        len: len,
-        span: (*s).used - start,
-    };
-    (*s).next = p;
-    return true;
-}
 
-unsafe extern "C" fn by_ref(a: *mut c_void, b: *mut c_void) -> i32 {
-    return (*(a as *mut Item)).ref_ - (*(b as *mut Item)).ref_;
-}
-
-unsafe fn index_file(s: *mut Step, raw: *mut i8) -> bool {
-    let mut p: *mut i8 = space(raw);
-    if _strnicmp(p, c"\xef\xbb\xbf".as_ptr().cast_mut(), 3usize) == 0 {
-        p = space(p.offset(3isize));
-    }
-    if _strnicmp(p, c"ISO-10303-21;".as_ptr().cast_mut(), 13usize) != 0 {
-        return false;
-    }
-    {
-        let place = &raw mut p;
-        *place = (*place).offset(13isize);
-        *place
-    };
-    (*s).header = {
-        let value = -1i32;
-        (*s).schema = value;
-        value
-    };
-    'cycle1: loop {
-        p = space(p);
-        if _strnicmp(p, c"DATA;".as_ptr().cast_mut(), 5usize) == 0 {
-            {
-                let place = &raw mut p;
-                *place = (*place).offset(5isize);
-                *place
-            };
-            break 'cycle1;
+        /// Consume a string, in which a doubled quote stands for a quote.
+        fn string(&mut self) -> Option<()> {
+            self.eat(b'\'')?;
+            loop {
+                self.take_while(|b| b != b'\'');
+                self.eat(b'\'')?;
+                if self.eat(b'\'').is_none() {
+                    return Some(());
+                }
+            }
         }
-        let file: bool = _strnicmp(p, c"FILE_NAME".as_ptr().cast_mut(), 9usize) == 0;
-        if (file as i32) != 0 || _strnicmp(p, c"FILE_SCHEMA".as_ptr().cast_mut(), 11usize) == 0 {
-            (*s).next = space(p.offset((if (file as i32) != 0 { 9 } else { 11 }) as isize));
-            if file {
-                (*s).header = (*s).used;
+
+        /// Scan a word, string, list or typed value, and any space after it.
+        fn value(&mut self, depth: usize) -> Option<()> {
+            if depth > MAX_DEPTH || self.values.len() >= MAX_VALUES {
+                return None;
+            }
+            let index = self.values.len();
+            self.values.push(Token::default());
+            self.space();
+            let start = self.pos;
+            if self.peek() == Some(b'\'') {
+                self.string()?;
             } else {
-                (*s).schema = (*s).used;
+                self.take_while(|b| !is_space(b) && !b"(),/;".contains(&b));
             }
-            if (*(*s).next as i32) != 40 || !scan_value(s, 0) || (*(*s).next as i32) != 59 {
-                return false;
-            }
-            p = (*s).next.offset(1isize);
-            {
-                continue 'cycle1;
-            }
-        }
-        while (*p as i32) != 0 && (*p as i32) != 59 {
-            if (*p as i32) == 39 {
-                p = end_quote(p.offset(1isize));
-                if p.is_null() {
-                    return false;
+            let text = &self.src[start..self.pos];
+            self.space();
+            if self.eat(b'(').is_some() {
+                self.space();
+                if self.peek() != Some(b')') {
+                    self.value(depth + 1)?;
+                    while self.eat(b',').is_some() {
+                        self.value(depth + 1)?;
+                    }
                 }
-            } else {
-                p = space(p.offset(1isize));
+                self.eat(b')')?;
+                self.space();
+            } else if text.is_empty() {
+                return None;
             }
+            self.values[index] = Token::new(text, self.values.len() - index);
+            Some(())
         }
-        if (*p) == 0 {
-            return false;
-        }
-        p = p.add(1);
-    }
-    'cycle3: loop {
-        p = space(p);
-        if _strnicmp(p, c"ENDSEC;".as_ptr().cast_mut(), 7usize) == 0 {
-            break 'cycle3;
-        }
-        if (*p as i32) != 35 || (*s).n >= MAX_ENTITIES {
-            return false;
-        }
-        let mut end: *mut i8 = null_mut::<i8>();
-        let ref_: i32 = strtol(p.offset(1isize), &raw mut end, 10);
-        if ref_ < 1 || ref_ >= 2147483647 {
-            return false;
-        }
-        p = space(end);
-        if (*p as i32) != 61 {
-            return false;
-        }
-        let a: *mut i8 = space(p.offset(1isize));
-        p = a;
-        while isalnum((*p as u8) as i32) != 0 || (*p as i32) == 95 {
-            p = p.add(1);
-        }
-        if a == p {
-            if (*p as i32) != 40 {
-                return false;
+
+        /// Scan the parameters that end a statement, and return their index.
+        fn parameters(&mut self) -> Option<usize> {
+            self.space();
+            if self.peek()? != b'(' {
+                return None;
             }
-            let mut depth: i32 = 1;
-            {
-                p = p.add(1);
-                while depth != 0 && (*p as i32) != 0 {
-                    if (*p as i32) == 39 {
-                        p = end_quote(p.offset(1isize));
-                        if p.is_null() {
-                            return false;
-                        }
-                    } else {
-                        if (*p as i32) == 40 {
-                            depth += 1;
-                        }
-                        if (*p as i32) == 41 {
-                            depth -= 1;
-                        }
-                        if depth > 48 || (*p as i32) == 59 {
-                            return false;
-                        }
-                        p = space(p.offset(1isize));
+            let index = self.values.len();
+            self.value(0)?;
+            self.eat(b';')?;
+            Some(index)
+        }
+
+        /// Skip a header statement that the importer does not use.
+        fn statement(&mut self) -> Option<()> {
+            loop {
+                match self.peek()? {
+                    b';' => return self.eat(b';'),
+                    b'\'' => self.string()?,
+                    _ => {
+                        self.pos += 1;
+                        self.space();
                     }
                 }
             }
-            p = space(p);
-            if depth != 0 || (*p as i32) != 59 {
-                return false;
-            }
-            p = p.add(1);
-            {
-                continue 'cycle3;
-            }
         }
-        let type_: Token = Token {
-            raw: a,
-            len: p.offset_from(a) as i32,
-            span: 1,
-        };
-        (*s).next = space(p);
-        let index: i32 = (*s).used;
-        if (*(*s).next as i32) != 40 || !scan_value(s, 0) || (*(*s).next as i32) != 59 {
-            return false;
-        }
-        p = (*s).next.offset(1isize);
-        if ((*s).n % 4096) == 0 {
-            (*s).items = (resize(
-                (*s).items as *mut c_void,
-                ((((*s).n as usize) + 4096usize) * size_of::<Item>()),
-            ) as *mut Item);
-        }
-        (*(*s).items.offset({
-            let place = &raw mut (*s).n;
-            let old = *place;
-            *place += 1;
-            old
-        } as isize)) = Item {
-            ref_: ref_,
-            index: index,
-            type_: type_,
-            ..zeroed()
-        };
-    }
-    if (*s).n == 0 {
-        return false;
-    }
-    qsort(
-        (*s).items as *mut c_void,
-        (*s).n as usize,
-        size_of::<Item>(),
-        by_ref as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < (*s).n {
-            {
-                if i != 0
-                    && (*(*s).items.offset(i as isize)).ref_
-                        == (*(*s).items.offset((i - 1) as isize)).ref_
-                {
-                    return false;
-                }
-                (*(*s).items.offset(i as isize)).args = (*s)
-                    .values
-                    .offset((*(*s).items.offset(i as isize)).index as isize);
-            }
-            i += 1;
-        }
-    }
-    return true;
-}
 
-unsafe fn nth(list: *mut Token, mut index: i32) -> *mut Token {
-    {
-        let mut it: *mut Token = if !list.is_null() {
-            list.offset(1isize)
-        } else {
-            null_mut::<Token>()
-        };
-        while (!it.is_null() && it < list.offset((*list).span as isize)) {
-            if {
-                let place = &raw mut index;
-                let old = *place;
-                *place -= 1;
-                old
-            } == 0
-            {
-                return it;
+        /// Skip an item that combines several types, after its first bracket.
+        fn combined(&mut self) -> Option<()> {
+            let mut depth = 1;
+            while depth != 0 {
+                let b = self.peek()?;
+                if b == b'\'' {
+                    self.string()?;
+                    continue;
+                }
+                match b {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                if depth > MAX_DEPTH || b == b';' {
+                    return None;
+                }
+                self.pos += 1;
+                self.space();
             }
-            {
-                let place = &raw mut it;
-                *place = (*place).offset((*it).span as isize);
-                *place
+            self.space();
+            self.eat(b';')
+        }
+
+        /// The number of an item.
+        fn number(&mut self) -> Option<i32> {
+            self.take_while(is_space);
+            let _ = self.eat(b'+');
+            let digits = self.take_while(|b| b.is_ascii_digit());
+            item_number(digits.iter().fold(0u64, |number, b| {
+                number.saturating_mul(10).saturating_add((b - b'0').into())
+            }))
+        }
+    }
+
+    /// Zero and the largest integer are not valid item numbers.
+    fn item_number(number: u64) -> Option<i32> {
+        i32::try_from(number)
+            .ok()
+            .filter(|&number| number > 0 && number != i32::MAX)
+    }
+
+    pub fn parse(src: &[u8]) -> Option<Index> {
+        let mut scan = Scanner {
+            src,
+            pos: 0,
+            values: Vec::new(),
+        };
+        scan.space();
+        if scan.eat_word(b"\xef\xbb\xbf").is_some() {
+            scan.space();
+        }
+        scan.eat_word(b"ISO-10303-21;")?;
+        let (mut header, mut schema) = (None, None);
+        loop {
+            scan.space();
+            if scan.eat_word(b"DATA;").is_some() {
+                break;
+            } else if scan.eat_word(b"FILE_NAME").is_some() {
+                header = Some(scan.parameters()?);
+            } else if scan.eat_word(b"FILE_SCHEMA").is_some() {
+                schema = Some(scan.parameters()?);
+            } else {
+                scan.statement()?;
+            }
+        }
+        let mut items: Vec<Item> = Vec::new();
+        loop {
+            scan.space();
+            if scan.eat_word(b"ENDSEC;").is_some() {
+                break;
+            }
+            if items.len() >= MAX_ENTITIES as usize {
+                return None;
+            }
+            scan.eat(b'#')?;
+            let ref_ = scan.number()?;
+            scan.space();
+            scan.eat(b'=')?;
+            scan.space();
+            let name = scan.take_while(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if name.is_empty() {
+                scan.eat(b'(')?;
+                scan.combined()?;
+                continue;
+            }
+            items.push(Item {
+                ref_,
+                index: scan.parameters()? as i32,
+                type_: Token::new(name, 1),
+                ..Default::default()
+            });
+        }
+        items.sort_unstable_by_key(|item| item.ref_);
+        if items.is_empty() || items.windows(2).any(|pair| pair[0].ref_ == pair[1].ref_) {
+            return None;
+        }
+        let mut values = scan.values;
+        let first = values.as_mut_ptr();
+        for item in &mut items {
+            item.args = first.wrapping_add(item.index as usize);
+        }
+        Some(Index {
+            items,
+            values,
+            header,
+            schema,
+        })
+    }
+
+    /// The position of each child in a value and its descendants.
+    pub fn children(list: &[Token]) -> impl Iterator<Item = usize> + '_ {
+        let mut next = 1;
+        std::iter::from_fn(move || {
+            let index = next;
+            next += list.get(index)?.span.max(1) as usize;
+            Some(index)
+        })
+    }
+
+    /// The item number in the digits of a reference.
+    pub fn reference(digits: &[u8]) -> Option<i32> {
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        item_number(std::str::from_utf8(digits).ok()?.parse().ok()?)
+    }
+
+    /// Malformed and unreasonably large numbers read as zero.
+    pub fn real(text: &[u8]) -> f64 {
+        std::str::from_utf8(text)
+            .ok()
+            .and_then(|text| text.parse::<f64>().ok())
+            .filter(|x| x.abs() <= 1e12)
+            .unwrap_or(0.0)
+    }
+
+    fn hex(digits: &[u8]) -> Option<u32> {
+        digits.iter().try_fold(0u32, |value, &b| {
+            Some((value << 4) | char::from(b).to_digit(16)?)
+        })
+    }
+
+    fn push(out: &mut Vec<u8>, c: char) {
+        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    }
+
+    /// Decode a quoted string. Other values have no label. A decoded label is
+    /// empty if it is not valid UTF-8, and a broken escape ends the label early.
+    pub fn label(text: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let [b'\'', body @ .., _] = text else {
+            return out;
+        };
+        let _ = decode(body, &mut out);
+        if std::str::from_utf8(&out).is_err() {
+            out.clear();
+        }
+        out
+    }
+
+    fn decode(mut rest: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        while !rest.is_empty() && out.len() < LABEL_LIMIT {
+            rest = match rest {
+                // The code page used by \S\ is always taken to be Latin-1.
+                [b'\\', b'P', _, b'\\', rest @ ..] => rest,
+                [b'\\', b'X', b'\\', a, b, rest @ ..] => {
+                    let c = hex(&[*a, *b]).filter(|&c| c != 0)?;
+                    push(out, char::from(c as u8));
+                    rest
+                }
+                [b'\\', b'S', b'\\', c, rest @ ..] => {
+                    push(out, char::from(c.checked_add(128)?));
+                    rest
+                }
+                [b'\\', b'X', b'2', b'\\', rest @ ..] => wide(rest, 4, out)?,
+                [b'\\', b'X', b'4', b'\\', rest @ ..] => wide(rest, 8, out)?,
+                [b'\'', b'\'', rest @ ..] => {
+                    out.push(b'\'');
+                    rest
+                }
+                [b'\\', b'\\', rest @ ..] => {
+                    out.push(b'\\');
+                    rest
+                }
+                [b, rest @ ..] => {
+                    out.push(*b);
+                    rest
+                }
+                [] => return Some(()),
             };
         }
+        Some(())
     }
-    return null_mut::<Token>();
+
+    /// Decode UTF-16 or UTF-32 digits up to their end mark, and return the text
+    /// after it. Surrogates without a partner are left out.
+    fn wide<'a>(mut rest: &'a [u8], digits: usize, out: &mut Vec<u8>) -> Option<&'a [u8]> {
+        const END: &[u8] = b"\\X0\\";
+        while rest.len() >= digits && !rest.starts_with(END) {
+            let (unit, tail) = rest.split_at(digits);
+            if digits == 8 && !unit.starts_with(b"00") {
+                return None;
+            }
+            let unit = hex(unit).filter(|unit| (1..=0x10ffff).contains(unit))?;
+            if out.len() >= LABEL_LIMIT {
+                return None;
+            }
+            rest = tail;
+            let c = if digits == 4 && (0xd800..0xdc00).contains(&unit) && rest.len() >= 4 {
+                let (low, tail) = rest.split_at(4);
+                rest = tail;
+                let pair = [unit as u16, hex(low).unwrap_or(0xffff) as u16];
+                char::decode_utf16(pair).next().and_then(Result::ok)
+            } else {
+                char::from_u32(unit)
+            };
+            if let Some(c) = c {
+                push(out, c);
+            }
+        }
+        rest.strip_prefix(END)
+    }
+}
+
+/// # Safety
+/// `s` must be NUL-terminated text that outlives the result.
+unsafe fn c_bytes<'a>(s: *const i8) -> &'a [u8] {
+    CStr::from_ptr(s).to_bytes()
+}
+
+/// The text of a token, or nothing for a missing one.
+///
+/// # Safety
+/// `t` must be null or belong to a `Step` whose file buffer outlives the result.
+unsafe fn token_text<'a>(t: *const Token) -> &'a [u8] {
+    if t.is_null() || (*t).raw.is_null() {
+        return &[];
+    }
+    std::slice::from_raw_parts((*t).raw, (*t).len as usize)
+}
+
+/// A value followed by its descendants, or nothing for a missing one.
+///
+/// # Safety
+/// `t` must be null or belong to a `Step` that outlives the result.
+unsafe fn token_list<'a>(t: *const Token) -> &'a [Token] {
+    if t.is_null() {
+        return &[];
+    }
+    std::slice::from_raw_parts(t, (*t).span as usize)
+}
+
+unsafe fn eq(t: *mut Token, s: *mut i8) -> bool {
+    !t.is_null() && token_text(t).eq_ignore_ascii_case(c_bytes(s))
+}
+
+unsafe fn isa(e: *mut Item, s: *mut i8) -> bool {
+    !e.is_null() && eq(&raw mut (*e).type_, s)
+}
+
+unsafe fn item_count(s: *mut Step) -> i32 {
+    let items = &(*s).items;
+    items.len() as i32
+}
+
+/// `i` must be less than `item_count`.
+unsafe fn item_at(s: *mut Step, i: i32) -> *mut Item {
+    let items = &mut (*s).items;
+    debug_assert!((i as usize) < items.len());
+    items.as_mut_ptr().wrapping_add(i as usize)
+}
+
+unsafe fn association(s: *mut Step, link: i32) -> Association {
+    let links = &(*s).links;
+    links[(link - 1) as usize]
+}
+
+/// The parameters of a header statement, or null if the file has none.
+unsafe fn header_value(s: *mut Step, index: Option<usize>) -> *mut Token {
+    let values = &mut (*s).values;
+    index.map_or(null_mut(), |i| values.as_mut_ptr().wrapping_add(i))
+}
+
+unsafe fn nth(list: *mut Token, index: i32) -> *mut Token {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| part21::children(token_list(list)).nth(index))
+        .map_or(null_mut(), |i| list.wrapping_add(i))
 }
 
 unsafe fn arg(e: *mut Item, index: i32) -> *mut Token {
-    return if !e.is_null() {
-        nth((*e).args, index)
-    } else {
-        null_mut::<Token>()
-    };
+    if e.is_null() {
+        return null_mut();
+    }
+    nth((*e).args, index)
 }
 
 unsafe fn real(t: *mut Token) -> f64 {
@@ -6372,237 +6386,38 @@ unsafe fn real(t: *mut Token) -> f64 {
     if (*t).span > 1 {
         return real(nth(t, 0));
     }
-    let mut buf: [i8; 65] = [0; 65];
-    memcpy(
-        (&raw mut buf as *mut i8) as *mut c_void,
-        (*t).raw as *mut c_void,
-        (*t).len as usize,
-    );
-    (*(&raw mut buf as *mut i8).offset((*t).len as isize)) = 0 as i8;
-    let mut end: *mut i8 = null_mut::<i8>();
-    let x: f64 = strtod(&raw mut buf as *mut i8, &raw mut end);
-    return (if ((*end as i32) != 0
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, x as f64) <= 0)
-        || fabs(x) > 1000000000000.0f64)
-    {
-        0.0f64
-    } else {
-        x
-    });
+    part21::real(token_text(t))
 }
 
 unsafe fn lookup(s: *mut Step, t: *mut Token) -> *mut Item {
-    if (t.is_null()
-        || (*t).len < 2
-        || (*t).len > 11
-        || (*(*t).raw as i32) != 35
-        || (*s).budget <= 0)
-    {
-        return null_mut::<Item>();
+    let [b'#', digits @ ..] = token_text(t) else {
+        return null_mut();
+    };
+    if !(1..=10).contains(&digits.len()) || (*s).budget <= 0 {
+        return null_mut();
     }
     (*s).budget -= 1;
-    let mut id0: i64 = 0i64;
-    {
-        let mut i: i32 = 1;
-        while i < (*t).len {
-            {
-                if isdigit((*(*t).raw.offset(i as isize) as u8) as i32) == 0 {
-                    return null_mut::<Item>();
-                }
-                id0 = (10i64 * id0 + (*(*t).raw.offset(i as isize) as i64)) - 48i64;
-            }
-            i += 1;
-        }
-    }
-    if id0 <= 0i64 || id0 >= 2147483647i64 {
-        return null_mut::<Item>();
-    }
-    let mut key: Item = Item {
-        ref_: id0 as i32,
-        ..zeroed()
-    };
-    return (bsearch(
-        &raw mut key as *mut c_void,
-        (*s).items as *mut c_void,
-        (*s).n as usize,
-        size_of::<Item>(),
-        by_ref as *mut c_void,
-    ) as *mut Item);
+    let items = &mut (*s).items;
+    part21::reference(digits)
+        .and_then(|number| items.binary_search_by_key(&number, |item| item.ref_).ok())
+        .map_or(null_mut(), |i| items.as_mut_ptr().wrapping_add(i))
 }
 
 unsafe fn link_to(s: *mut Step, e: *mut Item, index: i32) -> *mut Item {
     return lookup(s, arg(e, index));
 }
 
-unsafe fn hex_value(p: *mut i8, n: i32) -> i32 {
-    let mut value: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let c: i32 = toupper((*p.offset(i as isize) as u8) as i32);
-                if isxdigit(c) == 0 {
-                    return -1i32;
-                }
-                value = value * 16 + (if c <= 57 { (c - 48) } else { ((c - 65) + 10) });
-            }
-            i += 1;
-        }
-    }
-    return value;
-}
-
-unsafe fn label(t: *mut Token, out: *mut i8) {
-    memset(out as *mut c_void, 0, 1024usize);
-    if (t.is_null() || (*t).len < 2 || (*(*t).raw as i32) != 39) {
-        return;
-    }
-    let mut p: *mut i8 = (*t).raw.offset(1isize);
-    let end: *mut i8 = (*t).raw.offset((*t).len as isize).offset(-1isize);
-    let mut n: i32 = 0;
-    while p < end && n < 1018 {
-        if (*p as i32) == 92
-            && end.offset_from(p) >= 4isize
-            && (*p.offset(1isize) as i32) == 80
-            && (*p.offset(3isize) as i32) == 92
-        {
-            {
-                let place = &raw mut p;
-                *place = (*place).offset(4isize);
-                *place
-            };
-        } else if (*p as i32) == 92
-            && ((end.offset_from(p) >= 5isize
-                && (*p.offset(1isize) as i32) == 88
-                && (*p.offset(2isize) as i32) == 92)
-                || (end.offset_from(p) >= 4isize
-                    && (*p.offset(1isize) as i32) == 83
-                    && (*p.offset(2isize) as i32) == 92))
-        {
-            let c: i32 = if (*p.offset(1isize) as i32) == 88 {
-                hex_value(p.offset(3isize), 2)
-            } else {
-                (128 + ((*p.offset(3isize) as u8) as i32))
-            };
-            {
-                let place = &raw mut p;
-                *place = (*place).offset(
-                    (if (*p.offset(1isize) as i32) == 88 {
-                        5
-                    } else {
-                        4
-                    }) as isize,
-                );
-                *place
-            };
-            if c <= 0 || c > 255 {
-                return;
-            }
-            let mut ch: u16 = c as u16;
-            n += WideCharToMultiByte(
-                65001u32,
-                0u32,
-                &raw mut ch,
-                1,
-                out.offset(n as isize),
-                1023 - n,
-                null_mut::<i8>(),
-                null_mut::<i32>(),
-            );
-        } else if (*p as i32) == 92
-            && end.offset_from(p) >= 4isize
-            && (*p.offset(1isize) as i32) == 88
-            && ((*p.offset(2isize) as i32) == 50 || (*p.offset(2isize) as i32) == 52)
-            && (*p.offset(3isize) as i32) == 92
-        {
-            let digits: i32 = ((*p.offset(2isize) as i32) - 48) * 2;
-            {
-                let place = &raw mut p;
-                *place = (*place).offset(4isize);
-                *place
-            };
-            while end.offset_from(p) >= (digits as isize)
-                && strncmp(p, c"\\X0\\".as_ptr().cast_mut(), 4usize) != 0
-            {
-                if digits == 8
-                    && ((*p.offset(0isize) as i32) != 48 || (*p.offset(1isize) as i32) != 48)
-                {
-                    return;
-                }
-                let u: i32 = hex_value(p, digits);
-                if u <= 0 || u > 1114111 || n >= 1018 {
-                    return;
-                }
-                {
-                    let place = &raw mut p;
-                    *place = (*place).offset(digits as isize);
-                    *place
-                };
-                let mut pair: [u16; 2] = [u as u16, 0u16];
-                let mut size: i32 = 1;
-                if u > 65535 {
-                    (*(&raw mut pair as *mut u16).offset(0isize)) =
-                        (55296 + ((u - 65536) >> 10)) as u16;
-                    (*(&raw mut pair as *mut u16).offset(1isize)) = (56320 + (u & 1023)) as u16;
-                    size = 2;
-                } else if u >= 55296 && u <= 56319 && digits == 4 && end.offset_from(p) >= 4isize {
-                    (*(&raw mut pair as *mut u16).offset(1isize)) = hex_value(p, 4) as u16;
-                    size = 2;
-                    {
-                        let place = &raw mut p;
-                        *place = (*place).offset(4isize);
-                        *place
-                    };
-                }
-                n += WideCharToMultiByte(
-                    65001u32,
-                    128u32,
-                    &raw mut pair as *mut u16,
-                    size,
-                    out.offset(n as isize),
-                    1023 - n,
-                    null_mut::<i8>(),
-                    null_mut::<i32>(),
-                );
-            }
-            if end.offset_from(p) < 4isize || strncmp(p, c"\\X0\\".as_ptr().cast_mut(), 4usize) != 0
-            {
-                return;
-            }
-            {
-                let place = &raw mut p;
-                *place = (*place).offset(4isize);
-                *place
-            };
-        } else {
-            if (((*p as i32) == 39 || (*p as i32) == 92)
-                && p.offset(1isize) < end
-                && (*p.offset(1isize) as i32) == (*p as i32))
-            {
-                p = p.add(1);
-            }
-            (*out.offset({
-                let place = &raw mut n;
-                let old = *place;
-                *place += 1;
-                old
-            } as isize)) = *{
-                let place = &raw mut p;
-                let old = *place;
-                *place = (*place).add(1);
-                old
-            };
-        }
-    }
-    (*out.offset(n as isize)) = 0 as i8;
-    if MultiByteToWideChar(65001u32, 8u32, out, -1i32, null_mut::<u16>(), 0) == 0 {
-        (*out.offset(0isize)) = 0 as i8;
+unsafe fn label(t: *mut Token, out: &mut [i8; 1024]) {
+    out.fill(0);
+    // The last byte always stays zero.
+    for (to, from) in out[..1023].iter_mut().zip(part21::label(token_text(t))) {
+        *to = from as i8;
     }
 }
 
 unsafe fn read_id(obj: *mut Json, e: *mut Item, key: *mut i8) {
     let mut guid: [i8; 1024] = [0; 1024];
-    label(arg(e, 0), &raw mut guid as *mut i8);
+    label(arg(e, 0), &mut guid);
     if guid_valid(&raw mut guid as *mut i8) {
         setstr(obj, key, &raw mut guid as *mut i8);
     }
@@ -6617,72 +6432,38 @@ unsafe fn unpack(t: *mut Token) -> *mut Token {
 }
 
 unsafe fn specification(s: *mut Step, mut e: *mut Item, set: *mut i8, key: *mut i8) -> *mut Token {
-    {
-        let mut pass: i32 = 0;
-        while !e.is_null() && pass < 2 {
-            {
+    for _ in 0..2 {
+        if e.is_null() {
+            break;
+        }
+        let mut link = (*e).associations;
+        while link != 0 && (*s).budget > 0 {
+            (*s).budget -= 1;
+            let Association {
+                set: definition,
+                next,
+            } = association(s, link);
+            link = next;
+            if !set.is_null() && !eq(arg(definition, 2), set) {
+                continue;
+            }
+            let quantity = isa(definition, c"IFCELEMENTQUANTITY".as_ptr().cast_mut());
+            let list = arg(definition, if quantity { 5 } else { 4 });
+            for i in part21::children(token_list(list)) {
+                if (*s).budget == 0 {
+                    return null_mut();
+                }
+                let entry = lookup(s, list.wrapping_add(i));
+                if eq(arg(entry, 0), key)
+                    && (quantity || isa(entry, c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut()))
                 {
-                    let mut i: i32 = (*e).associations;
-                    'cycle2: while i != 0 && (*s).budget > 0 {
-                        {
-                            (*s).budget -= 1;
-                            let properties0: *mut Item = (*(*s).links.offset((i - 1) as isize)).set;
-                            let quantity: bool =
-                                isa(properties0, c"IFCELEMENTQUANTITY".as_ptr().cast_mut());
-                            if !set.is_null() && !eq(arg(properties0, 2), set) {
-                                {
-                                    i = (*(*s).links.offset((i - 1) as isize)).next;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let items: *mut Token =
-                                arg(properties0, if (quantity as i32) != 0 { 5 } else { 4 });
-                            {
-                                let mut t: *mut Token = if !items.is_null() {
-                                    items.offset(1isize)
-                                } else {
-                                    null_mut::<Token>()
-                                };
-                                while (!t.is_null() && t < items.offset((*items).span as isize)) {
-                                    {
-                                        if (*s).budget == 0 {
-                                            return null_mut::<Token>();
-                                        }
-                                        let property0: *mut Item = lookup(s, t);
-                                        if (eq(arg(property0, 0), key) as i32) != 0
-                                            && ((quantity as i32) != 0
-                                                || (isa(
-                                                    property0,
-                                                    c"IFCPROPERTYSINGLEVALUE".as_ptr().cast_mut(),
-                                                )
-                                                    as i32)
-                                                    != 0)
-                                        {
-                                            return arg(
-                                                property0,
-                                                if (quantity as i32) != 0 { 3 } else { 2 },
-                                            );
-                                        }
-                                    }
-                                    {
-                                        let place = &raw mut t;
-                                        *place = (*place).offset((*t).span as isize);
-                                        *place
-                                    };
-                                }
-                            }
-                        }
-                        i = (*(*s).links.offset((i - 1) as isize)).next;
-                    }
+                    return arg(entry, if quantity { 3 } else { 2 });
                 }
             }
-            {
-                pass += 1;
-                e = (*e).instance_type
-            };
         }
+        e = (*e).instance_type;
     }
-    return null_mut::<Token>();
+    null_mut()
 }
 
 unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f64 {
@@ -6715,54 +6496,49 @@ unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f6
             pub prefix: *mut i8,
             pub factor: f64,
         }
-        static mut prefixes: [IfcRecord2349; 9] = unsafe {
-            [
-                IfcRecord2349 {
-                    prefix: c"$".as_ptr().cast_mut(),
-                    factor: 1.0f64,
-                },
-                IfcRecord2349 {
-                    prefix: c".MILLI.".as_ptr().cast_mut(),
-                    factor: 0.001f64,
-                },
-                IfcRecord2349 {
-                    prefix: c".CENTI.".as_ptr().cast_mut(),
-                    factor: 0.01f64,
-                },
-                IfcRecord2349 {
-                    prefix: c".DECI.".as_ptr().cast_mut(),
-                    factor: 0.1f64,
-                },
-                IfcRecord2349 {
-                    prefix: c".KILO.".as_ptr().cast_mut(),
-                    factor: 1000.0f64,
-                },
-                IfcRecord2349 {
-                    prefix: c".MICRO.".as_ptr().cast_mut(),
-                    factor: 1e-06f64,
-                },
-                IfcRecord2349 {
-                    prefix: c".DECA.".as_ptr().cast_mut(),
-                    factor: 10.0f64,
-                },
-                IfcRecord2349 {
-                    prefix: c".HECTO.".as_ptr().cast_mut(),
-                    factor: 100.0f64,
-                },
-                IfcRecord2349 {
-                    prefix: c".NANO.".as_ptr().cast_mut(),
-                    factor: 1e-09f64,
-                },
-            ]
-        };
+        static mut prefixes: [IfcRecord2349; 9] = [
+            IfcRecord2349 {
+                prefix: c"$".as_ptr().cast_mut(),
+                factor: 1.0f64,
+            },
+            IfcRecord2349 {
+                prefix: c".MILLI.".as_ptr().cast_mut(),
+                factor: 0.001f64,
+            },
+            IfcRecord2349 {
+                prefix: c".CENTI.".as_ptr().cast_mut(),
+                factor: 0.01f64,
+            },
+            IfcRecord2349 {
+                prefix: c".DECI.".as_ptr().cast_mut(),
+                factor: 0.1f64,
+            },
+            IfcRecord2349 {
+                prefix: c".KILO.".as_ptr().cast_mut(),
+                factor: 1000.0f64,
+            },
+            IfcRecord2349 {
+                prefix: c".MICRO.".as_ptr().cast_mut(),
+                factor: 1e-06f64,
+            },
+            IfcRecord2349 {
+                prefix: c".DECA.".as_ptr().cast_mut(),
+                factor: 10.0f64,
+            },
+            IfcRecord2349 {
+                prefix: c".HECTO.".as_ptr().cast_mut(),
+                factor: 100.0f64,
+            },
+            IfcRecord2349 {
+                prefix: c".NANO.".as_ptr().cast_mut(),
+                factor: 1e-09f64,
+            },
+        ];
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[IfcRecord2349; 9]>() / size_of::<IfcRecord2349>()) as i32)) {
-                if eq(
-                    arg(e, 2),
-                    (*(&raw mut prefixes as *mut IfcRecord2349).offset(i as isize)).prefix,
-                ) {
-                    return (*(&raw mut prefixes as *mut IfcRecord2349).offset(i as isize)).factor;
+                if eq(arg(e, 2), prefixes[i as usize].prefix) {
+                    return prefixes[i as usize].factor;
                 }
                 i += 1;
             }
@@ -6777,7 +6553,7 @@ unsafe fn unit_factor(s: *mut Step, e: *mut Item, angle: bool, depth: i32) -> f6
             return x;
         }
         let mut name: [i8; 1024] = [0; 1024];
-        label(arg(e, 2), &raw mut name as *mut i8);
+        label(arg(e, 2), &mut name);
         if angle {
             if (has_term(&raw mut name as *mut i8, c"degree".as_ptr().cast_mut()) as i32) != 0
                 || _stricmp(&raw mut name as *mut i8, c"deg".as_ptr().cast_mut()) == 0
@@ -6854,14 +6630,14 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
     let cfg: *mut Json = ensure(p, c"settings".as_ptr().cast_mut(), OBJECT);
     {
         let mut i: i32 = 0;
-        'cycle1: while i < (*s).n {
+        'cycle1: while i < item_count(s) {
             {
-                let e: *mut Item = (*s).items.offset(i as isize);
+                let e: *mut Item = item_at(s, i);
                 if (isa(e, c"IFCPROJECT".as_ptr().cast_mut()) as i32) != 0 && (*s).project.is_null()
                 {
                     (*s).project = e;
                     let mut guid: [i8; 1024] = [0; 1024];
-                    label(arg(e, 0), &raw mut guid as *mut i8);
+                    label(arg(e, 0), &mut guid);
                     expand_project(p, &raw mut guid as *mut i8);
                     let a: *mut Item = link_to(s, e, 8);
                     if !a.is_null() {
@@ -6950,26 +6726,15 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
                                 } else if bytype {
                                     (*obj).instance_type = parent;
                                 } else if props {
-                                    if (*s).nlinks >= MAX_ENTITIES {
+                                    let links = &mut (*s).links;
+                                    if links.len() >= MAX_ENTITIES as usize {
                                         return false;
                                     }
-                                    if ((*s).nlinks % 1024) == 0 {
-                                        (*s).links = (resize(
-                                            (*s).links as *mut c_void,
-                                            ((((*s).nlinks as usize) + 1024usize)
-                                                * size_of::<Association>()),
-                                        )
-                                            as *mut Association);
-                                    }
-                                    (*(*s).links.offset((*s).nlinks as isize)) = Association {
+                                    links.push(Association {
                                         set: parent,
                                         next: (*obj).associations,
-                                    };
-                                    (*obj).associations = {
-                                        let place = &raw mut (*s).nlinks;
-                                        *place += 1;
-                                        *place
-                                    };
+                                    });
+                                    (*obj).associations = links.len() as i32;
                                 } else {
                                     if (aggregate as i32) != 0 || (*obj).parent.is_null() {
                                         (*obj).parent = parent;
@@ -6998,9 +6763,9 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
     }
     {
         let mut i: i32 = 0;
-        while i < (*s).n {
+        while i < item_count(s) {
             {
-                let e: *mut Item = (*s).items.offset(i as isize);
+                let e: *mut Item = item_at(s, i);
                 if !(*e).parent.is_null() && (*e).level.is_null() {
                     (*e).level = container_of(e);
                 }
@@ -7039,9 +6804,9 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
     if u.is_null() || units0.is_null() {
         {
             let mut i: i32 = 0;
-            while i < (*s).n {
+            while i < item_count(s) {
                 {
-                    let entry: *mut Item = (*s).items.offset(i as isize);
+                    let entry: *mut Item = item_at(s, i);
                     if (eq(arg(entry, 1), c".LENGTHUNIT.".as_ptr().cast_mut()) as i32) != 0
                         && (u.is_null() || !isa(entry, c"IFCSIUNIT".as_ptr().cast_mut()))
                     {
@@ -7151,7 +6916,7 @@ unsafe fn relationships(s: *mut Step, p: *mut Json) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Frame {
     pub start: V3,
     pub x: V3,
@@ -7178,15 +6943,15 @@ static mut identity: Frame = unsafe {
         },
     }
 };
-unsafe fn flat(q: V3) -> V {
+fn flat(q: V3) -> V {
     return v(q.x, -q.y);
 }
 
-unsafe fn vector_at(f: Frame, q: V3) -> V3 {
+fn vector_at(f: Frame, q: V3) -> V3 {
     return plus(plus(times(f.x, q.x), times(f.y, q.y)), times(f.z, q.z));
 }
 
-unsafe fn transform(f: Frame, q: V3) -> V3 {
+fn transform(f: Frame, q: V3) -> V3 {
     return plus(f.start, vector_at(f, q));
 }
 
@@ -7251,7 +7016,7 @@ unsafe fn placement(s: *mut Step, parent: *mut Frame, e: *mut Item, depth: i32) 
     return axes(s, parent, link_to(s, e, 1));
 }
 
-unsafe fn compose_frame(f: Frame, d: Frame) -> Frame {
+fn compose_frame(f: Frame, d: Frame) -> Frame {
     return Frame {
         start: transform(f, d.start),
         x: vector_at(f, d.x),
@@ -7327,7 +7092,7 @@ unsafe fn mapping(s: *mut Step, f: *mut Frame, op: *mut Item) -> bool {
     return true;
 }
 
-unsafe fn valid_coord(p: V3) -> bool {
+fn valid_coord(p: V3) -> bool {
     return (fpclassify(2, 1, -1i32, -2i32, 0, (p.x + p.y + p.z) as f64) <= 0
         && fabs(p.x) < 1000000000.0f64
         && fabs(p.y) < 1000000000.0f64
@@ -7335,7 +7100,7 @@ unsafe fn valid_coord(p: V3) -> bool {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Curve {
     pub points: *mut V3,
     pub n: i32,
@@ -7370,9 +7135,8 @@ unsafe fn curve_point(s: *mut Step, out: *mut Curve, q: V3) {
         ) as *mut V3);
     }
     (*(*out).points.offset({
-        let place = &raw mut (*out).n;
-        let old = *place;
-        *place += 1;
+        let old = (*out).n;
+        (*out).n += 1;
         old
     } as isize)) = q;
 }
@@ -7418,9 +7182,8 @@ unsafe fn index_curve(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve) {
                     ) as *mut V3);
                 }
                 (*points.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = coords(t, (*s).scale);
             }
@@ -7455,7 +7218,7 @@ unsafe fn index_curve(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve) {
                     (*s).budget -= 1;
                     let seq: *mut Token = nth(t, 0);
                     let arc: bool = eq(t, c"IFCARCINDEX".as_ptr().cast_mut());
-                    let mut a: [V3; 3] = [zeroed::<V3>(); 3];
+                    let mut a: [V3; 3] = [V3::default(); 3];
                     let mut k: i32 = 0;
                     {
                         let mut j: *mut Token = if !seq.is_null() {
@@ -7471,13 +7234,11 @@ unsafe fn index_curve(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve) {
                                     break 'cycle4;
                                 }
                                 if ((arc as i32) != 0 && k < 3) {
-                                    (*(&raw mut a as *mut V3).offset({
-                                        let place = &raw mut k;
-                                        let old = *place;
-                                        *place += 1;
+                                    a[{
+                                        let old = k;
+                                        k += 1;
                                         old
-                                    }
-                                        as isize)) = *points.offset(((pos as i32) - 1) as isize);
+                                    } as usize] = *points.offset(((pos as i32) - 1) as isize);
                                 } else if !arc {
                                     curve_point(
                                         s,
@@ -7497,29 +7258,24 @@ unsafe fn index_curve(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve) {
                         }
                     }
                     if (arc as i32) != 0 && k == 3 {
-                        let mut center: V = zeroed::<V>();
+                        let mut center: V = V::default();
                         let mut sweep: f64 = 0.0;
                         if !arc_geometry(
-                            flat(*(&raw mut a as *mut V3).offset(0isize)),
-                            flat(*(&raw mut a as *mut V3).offset(1isize)),
-                            flat(*(&raw mut a as *mut V3).offset(2isize)),
+                            flat(a[0]),
+                            flat(a[1]),
+                            flat(a[2]),
                             &raw mut center,
                             &raw mut sweep,
                         ) {
                             {
                                 let mut i: i32 = 0;
                                 while i < 3 {
-                                    curve_point(
-                                        s,
-                                        out,
-                                        transform(f, *(&raw mut a as *mut V3).offset(i as isize)),
-                                    );
+                                    curve_point(s, out, transform(f, a[i as usize]));
                                     i += 1;
                                 }
                             }
                         } else {
-                            let radial: V =
-                                sub(flat(*(&raw mut a as *mut V3).offset(0isize)), center);
+                            let radial: V = sub(flat(a[0]), center);
                             let steps: i32 = clamp(
                                 ceil((fabs(sweep) * 12.0f64) / 3.141592653589793f64),
                                 2.0f64,
@@ -7539,12 +7295,7 @@ unsafe fn index_curve(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve) {
                                                 V3 {
                                                     x: q.x,
                                                     y: -q.y,
-                                                    z: (*(&raw mut a as *mut V3).offset(0isize)).z
-                                                        + ((*(&raw mut a as *mut V3)
-                                                            .offset(2isize))
-                                                        .z - (*(&raw mut a as *mut V3)
-                                                            .offset(0isize))
-                                                        .z) * fraction,
+                                                    z: a[0].z + (a[2].z - a[0].z) * fraction,
                                                 },
                                             ),
                                         );
@@ -7666,7 +7417,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
                         break 'cycle2;
                     }
                     let part: *mut Item = lookup(s, t);
-                    let mut segment: Curve = zeroed::<Curve>();
+                    let mut segment: Curve = Curve::default();
                     curve_items(s, link_to(s, part, 2), f, &raw mut segment, depth + 1);
                     if eq(arg(part, 1), c".F.".as_ptr().cast_mut()) {
                         reverse_curve(&raw mut segment, 0);
@@ -7700,7 +7451,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
         let mut param: [f64; 2] = [0.0f64, 2.0f64 * 3.141592653589793f64];
         let mut has: [bool; 2] = [false; 2];
         let mut numbered: [bool; 2] = [false; 2];
-        let mut p: [V3; 2] = [zeroed::<V3>(); 2];
+        let mut p: [V3; 2] = [V3::default(); 2];
         if trimmed {
             {
                 let mut i: i32 = 0;
@@ -7721,21 +7472,14 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
                                     (*s).budget -= 1;
                                     let pt0: *mut Item = lookup(s, t);
                                     if isa(pt0, c"IFCCARTESIANPOINT".as_ptr().cast_mut()) {
-                                        (*(&raw mut p as *mut V3).offset(i as isize)) =
-                                            coords(arg(pt0, 0), (*s).scale);
-                                        (*(&raw mut has as *mut bool).offset(i as isize)) = true;
-                                    } else if !unpack(t).is_null()
-                                        && (*unpack(t)).len != 0
-                                        && !strchr(
-                                            c"+-0123456789.".as_ptr().cast_mut(),
-                                            *(*unpack(t)).raw as i32,
-                                        )
-                                        .is_null()
+                                        p[i as usize] = coords(arg(pt0, 0), (*s).scale);
+                                        has[i as usize] = true;
+                                    } else if token_text(unpack(t))
+                                        .first()
+                                        .is_some_and(|b| b"+-0123456789.".contains(b))
                                     {
-                                        (*(&raw mut param as *mut f64).offset(i as isize)) =
-                                            real(t);
-                                        (*(&raw mut numbered as *mut bool).offset(i as isize)) =
-                                            true;
+                                        param[i as usize] = real(t);
+                                        numbered[i as usize] = true;
                                     }
                                 }
                                 {
@@ -7768,11 +7512,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
             }
             let mut factor: f64 = (*s).angle_scale;
             if factor == 0.0 {
-                factor = if fabs(
-                    (*(&raw mut param as *mut f64).offset(1isize))
-                        - (*(&raw mut param as *mut f64).offset(0isize)),
-                ) > 2.0f64 * 3.141592653589793f64 + 1e-06f64
-                {
+                factor = if fabs(param[1] - param[0]) > 2.0f64 * 3.141592653589793f64 + 1e-06f64 {
                     (3.141592653589793f64 / 180.0f64)
                 } else {
                     1.0f64
@@ -7782,18 +7522,14 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
                 let mut i: i32 = 0;
                 while ((trimmed as i32) != 0 && i < 2) {
                     {
-                        if (*(&raw mut has as *mut bool).offset(i as isize) as i32) != 0
-                            && (!(*(&raw mut numbered as *mut bool).offset(i as isize))
+                        if (has[i as usize] as i32) != 0
+                            && (!numbered[i as usize]
                                 || (eq(arg(e, 4), c".CARTESIAN.".as_ptr().cast_mut()) as i32) != 0)
                         {
-                            let d: V3 = plus(
-                                *(&raw mut p as *mut V3).offset(i as isize),
-                                times(pos.start, -1i32 as f64),
-                            );
-                            (*(&raw mut param as *mut f64).offset(i as isize)) =
-                                atan2(dot3(d, pos.y) / ry, dot3(d, pos.x) / rx);
-                        } else if *(&raw mut numbered as *mut bool).offset(i as isize) {
-                            *(&raw mut param as *mut f64).offset(i as isize) *= factor;
+                            let d: V3 = plus(p[i as usize], times(pos.start, -1i32 as f64));
+                            param[i as usize] = atan2(dot3(d, pos.y) / ry, dot3(d, pos.x) / rx);
+                        } else if numbered[i as usize] {
+                            param[i as usize] *= factor;
                         } else {
                             (*out).failed = true;
                             return;
@@ -7809,12 +7545,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
             } else {
                 1
             }) as f64;
-            let mut sweep: f64 = fmod(
-                ((*(&raw mut param as *mut f64).offset(1isize))
-                    - (*(&raw mut param as *mut f64).offset(0isize)))
-                    * sign,
-                2.0f64 * 3.141592653589793f64,
-            );
+            let mut sweep: f64 = fmod((param[1] - param[0]) * sign, 2.0f64 * 3.141592653589793f64);
             if sweep < 1e-09f64 {
                 sweep += 2.0f64 * 3.141592653589793f64;
             }
@@ -7824,7 +7555,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
                 compose_frame(f, pos),
                 rx,
                 ry,
-                *(&raw mut param as *mut f64).offset(0isize),
+                param[0],
                 sweep * sign,
             );
         } else if trimmed {
@@ -7839,34 +7570,18 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
                     let mut i: i32 = 0;
                     while i < 2 {
                         {
-                            if !(*(&raw mut has as *mut bool).offset(i as isize))
-                                && (*(&raw mut numbered as *mut bool).offset(i as isize) as i32)
-                                    != 0
-                            {
-                                (*(&raw mut p as *mut V3).offset(i as isize)) = plus(
-                                    origin,
-                                    times(vector, *(&raw mut param as *mut f64).offset(i as isize)),
-                                );
-                                (*(&raw mut has as *mut bool).offset(i as isize)) = true;
+                            if !has[i as usize] && (numbered[i as usize] as i32) != 0 {
+                                p[i as usize] = plus(origin, times(vector, param[i as usize]));
+                                has[i as usize] = true;
                             }
                         }
                         i += 1;
                     }
                 }
             }
-            if (*(&raw mut has as *mut bool).offset(0isize) as i32) != 0
-                && (*(&raw mut has as *mut bool).offset(1isize) as i32) != 0
-            {
-                curve_point(
-                    s,
-                    out,
-                    transform(f, *(&raw mut p as *mut V3).offset(0isize)),
-                );
-                curve_point(
-                    s,
-                    out,
-                    transform(f, *(&raw mut p as *mut V3).offset(1isize)),
-                );
+            if (has[0] as i32) != 0 && (has[1] as i32) != 0 {
+                curve_point(s, out, transform(f, p[0]));
+                curve_point(s, out, transform(f, p[1]));
             } else {
                 curve_items(s, basis, f, out, depth + 1);
             }
@@ -7875,7 +7590,7 @@ unsafe fn curve_items(s: *mut Step, e: *mut Item, f: Frame, out: *mut Curve, dep
 }
 
 unsafe fn curve(s: *mut Step, e: *mut Item, f: Frame, points: *mut V) -> i32 {
-    let mut out: Curve = zeroed::<Curve>();
+    let mut out: Curve = Curve::default();
     curve_items(s, e, f, &raw mut out, 0);
     let mut n: i32 = 0;
     if !out.failed {
@@ -7886,9 +7601,8 @@ unsafe fn curve(s: *mut Step, e: *mut Item, f: Frame, points: *mut V) -> i32 {
                     let q: V = flat(*out.points.offset(i as isize));
                     if n == 0 || dist(q, *points.offset((n - 1) as isize)) > 1e-06f64 {
                         (*points.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         } as isize)) = q;
                     }
@@ -8086,9 +7800,8 @@ unsafe fn convex_outline(points: *mut V, n: i32) -> i32 {
                                 size -= 1;
                             }
                             (*h.offset({
-                                let place = &raw mut size;
-                                let old = *place;
-                                *place += 1;
+                                let old = size;
+                                size += 1;
                                 old
                             } as isize)) = p;
                         }
@@ -8151,7 +7864,7 @@ unsafe fn geometry(s: *mut Step, e: *mut Item, name: *mut i8) -> *mut Item {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Geometry {
     pub f: Frame,
     pub body: Frame,
@@ -8171,7 +7884,7 @@ unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: *mut Geometry) -> boo
         null_mut::<c_void>(),
         (((2 * MAX_POINTS) as usize) * size_of::<V3>()),
     ) as *mut V3);
-    let mut normals: [V3; 2] = [zeroed::<V3>(); 2];
+    let mut normals: [V3; 2] = [V3::default(); 2];
     let mut rings: [*mut Token; 2] = [null_mut::<Token>(); 2];
     let mut found: i32 = 0;
     let mut counts: [i32; 2] = [0; 2];
@@ -8251,9 +7964,8 @@ unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: *mut Geometry) -> boo
                                     break 'to_done;
                                 }
                                 (*ring.offset({
-                                    let place = &raw mut n;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = n;
+                                    n += 1;
                                     old
                                 } as isize)) = a;
                             }
@@ -8267,7 +7979,7 @@ unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: *mut Geometry) -> boo
                     if n < 3 {
                         break 'to_done;
                     }
-                    let mut normal: V3 = zeroed::<V3>();
+                    let mut normal: V3 = V3::default();
                     {
                         let mut k: i32 = 0;
                         while k < n {
@@ -8295,18 +8007,17 @@ unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: *mut Geometry) -> boo
                     if found == 2 {
                         break 'to_done;
                     }
-                    (*(&raw mut normals as *mut V3).offset(found as isize)) = if normal.z > 0.0f64 {
+                    normals[found as usize] = if normal.z > 0.0f64 {
                         normal
                     } else {
                         times(normal, -1i32 as f64)
                     };
-                    (*(&raw mut rings as *mut *mut Token).offset(found as isize)) = bounds0;
-                    (*(&raw mut counts as *mut i32).offset({
-                        let place = &raw mut found;
-                        let old = *place;
-                        *place += 1;
+                    rings[found as usize] = bounds0;
+                    counts[{
+                        let old = found;
+                        found += 1;
                         old
-                    } as isize)) = n;
+                    } as usize] = n;
                     if found == 2 {
                         break 'cycle1;
                     }
@@ -8318,20 +8029,13 @@ unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: *mut Geometry) -> boo
                 };
             }
         }
-        if (found != 2
-            || (*(&raw mut counts as *mut i32).offset(0isize))
-                != (*(&raw mut counts as *mut i32).offset(1isize))
-            || dot3(
-                *(&raw mut normals as *mut V3).offset(0isize),
-                *(&raw mut normals as *mut V3).offset(1isize),
-            ) < 0.99999f64)
-        {
+        if (found != 2 || counts[0] != counts[1] || dot3(normals[0], normals[1]) < 0.99999f64) {
             break 'to_done;
         }
         let a: *mut V3 = points;
         let b: *mut V3 = points.offset(MAX_POINTS as isize);
         let mut offset: i32 = -1i32;
-        let n: i32 = *(&raw mut counts as *mut i32).offset(0isize);
+        let n: i32 = counts[0];
         {
             let mut i: i32 = 0;
             'cycle5: while i < n {
@@ -8391,9 +8095,8 @@ unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: *mut Geometry) -> boo
         } else {
             (*a.offset(0isize))
         };
-        (*g).body.z = *(&raw mut normals as *mut V3).offset(0isize);
-        (*g).holes = *(&raw mut rings as *mut *mut Token)
-            .offset((if height > 0.0f64 { 0 } else { 1 }) as isize);
+        (*g).body.z = normals[0];
+        (*g).holes = rings[(if height > 0.0f64 { 0 } else { 1 }) as usize];
         (*g).profile = true;
         (*g).n = n;
         (*g).height = fabs(height);
@@ -8404,7 +8107,7 @@ unsafe fn faceted_slab(s: *mut Step, solid0: *mut Item, g: *mut Geometry) -> boo
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Body {
     pub g: *mut Geometry,
     pub u: V,
@@ -8446,7 +8149,7 @@ unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: *mut Body) {
         return;
     }
     let profile: *mut Item = link_to(s, e, 0);
-    let mut ring: Curve = zeroed::<Curve>();
+    let mut ring: Curve = Curve::default();
     profile_points(s, profile, identity, &raw mut ring, 0);
     if ((ring.failed as i32) != 0 || ring.n < 3) {
         free(ring.points as *mut c_void);
@@ -8542,7 +8245,7 @@ unsafe fn sweep_shape(s: *mut Step, e: *mut Item, mut f: Frame, b: *mut Body) {
     } else {
         if tapered {
             free(ring.points as *mut c_void);
-            ring = zeroed::<Curve>();
+            ring = Curve::default();
             profile_points(s, link_to(s, e, 4), identity, &raw mut ring, 0);
         }
         {
@@ -8741,7 +8444,7 @@ unsafe fn read_geometry(s: *mut Step, e: *mut Item, g: *mut Geometry, points: *m
     (*g) = Geometry {
         f: identity,
         points: points,
-        ..zeroed()
+        ..Default::default()
     };
     if !eq(arg(e, 5), c"$".as_ptr().cast_mut())
         && !placement(s, &raw mut (*g).f, link_to(s, e, 5), 0)
@@ -8765,7 +8468,7 @@ unsafe fn read_geometry(s: *mut Step, e: *mut Item, g: *mut Geometry, points: *m
     let mut b: Body = Body {
         g: g,
         u: unit(flat((*g).f.x)),
-        ..zeroed()
+        ..Default::default()
     };
     if length(b.u) < 0.5f64 {
         b.u = v(1.0f64, 0.0f64);
@@ -8869,7 +8572,7 @@ unsafe fn read_geometry(s: *mut Step, e: *mut Item, g: *mut Geometry, points: *m
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Floor {
     pub source: *mut Item,
     pub data: *mut Json,
@@ -8900,9 +8603,9 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
     let mut distinct: bool = false;
     {
         let mut i: i32 = 0;
-        'cycle1: while i < (*s).n {
+        'cycle1: while i < item_count(s) {
             {
-                let e: *mut Item = (*s).items.offset(i as isize);
+                let e: *mut Item = item_at(s, i);
                 if !(*e).level.is_null()
                     && !(*(*e).level).consumed
                     && ((wall_entity(e) as i32) != 0
@@ -8947,9 +8650,8 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                     c"'NetHeight'".as_ptr().cast_mut(),
                 )) * (*s).scale;
                 (*floors.offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                    let old = n;
+                    n += 1;
                     old
                 } as isize)) = Floor {
                     source: e,
@@ -8961,7 +8663,7 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                         0.0f64
                     },
                     has_placement: placed,
-                    ..zeroed()
+                    ..Default::default()
                 };
             }
             i += 1;
@@ -9029,9 +8731,9 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                 }
                 l.data = create(p, c"levels".as_ptr().cast_mut(), null_mut::<i8>());
                 let mut name: [i8; 1024] = [0; 1024];
-                label(arg(l.source, 2), &raw mut name as *mut i8);
+                label(arg(l.source, 2), &mut name);
                 if (*(&raw mut name as *mut i8)) == 0 {
-                    label(arg(l.source, 7), &raw mut name as *mut i8);
+                    label(arg(l.source, 7), &mut name);
                 }
                 if (*(&raw mut name as *mut i8)) == 0 {
                     snprintf(
@@ -9057,9 +8759,8 @@ unsafe fn storeys(s: *mut Step, p: *mut Json, floors: *mut Floor) -> i32 {
                     base = kept;
                 }
                 (*floors.offset({
-                    let place = &raw mut kept;
-                    let old = *place;
-                    *place += 1;
+                    let old = kept;
+                    kept += 1;
                     old
                 } as isize)) = l;
             }
@@ -9178,9 +8879,8 @@ unsafe fn heights(p: *mut Json, floors: *mut Floor, n: i32) {
                                 && num(w, c"height".as_ptr().cast_mut()) > 6.0f64
                             {
                                 (*values.offset({
-                                    let place = &raw mut k;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = k;
+                                    k += 1;
                                     old
                                 } as isize)) = num(w, c"height".as_ptr().cast_mut());
                             }
@@ -9253,9 +8953,8 @@ unsafe fn heights(p: *mut Json, floors: *mut Floor, n: i32) {
                                     == ((i != 0) as i32)
                             {
                                 (*values.offset({
-                                    let place = &raw mut k;
-                                    let old = *place;
-                                    *place += 1;
+                                    let old = k;
+                                    k += 1;
                                     old
                                 } as isize)) = num(w, c"thickness".as_ptr().cast_mut());
                             }
@@ -9325,7 +9024,7 @@ struct Extents {
 }
 unsafe fn extents(g: Geometry, u: V) -> Extents {
     let side: V = perp(u);
-    let mut b: Bounds = zeroed::<Bounds>();
+    let mut b: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < g.n {
@@ -9379,27 +9078,20 @@ unsafe fn read_control_points(s: *mut Step, list: *mut Token, survey: bool) -> *
                     return null_mut::<Json>();
                 }
                 (*s).budget -= 1;
-                (*(&raw mut x as *mut f64).offset({
-                    let place = &raw mut k;
-                    let old = *place;
-                    *place += 1;
+                x[{
+                    let old = k;
+                    k += 1;
                     old
-                } as isize)) = real(t) * (*s).scale;
+                } as usize] = real(t) * (*s).scale;
                 if k == size {
                     if count(a) >= MAX_POINTS {
                         drop(a);
                         return null_mut::<Json>();
                     }
-                    let q: V = sub(
-                        v(
-                            *(&raw mut x as *mut f64).offset(0isize),
-                            *(&raw mut x as *mut f64).offset(1isize),
-                        ),
-                        (*s).shift,
-                    );
+                    let q: V = sub(v(x[0], x[1]), (*s).shift);
                     if fabs(q.x) > 10000000.0f64
                         || fabs(q.y) > 10000000.0f64
-                        || fabs(*(&raw mut x as *mut f64).offset(2isize)) > 10000000.0f64
+                        || fabs(x[2]) > 10000000.0f64
                     {
                         drop(a);
                         return null_mut::<Json>();
@@ -9408,11 +9100,7 @@ unsafe fn read_control_points(s: *mut Step, list: *mut Token, survey: bool) -> *
                         let sample: *mut Json = push(a, node(OBJECT));
                         assign_entity_id(sample, c"points".as_ptr().cast_mut());
                         setpt(sample, c"p".as_ptr().cast_mut(), q);
-                        setnum(
-                            sample,
-                            c"z".as_ptr().cast_mut(),
-                            *(&raw mut x as *mut f64).offset(2isize),
-                        );
+                        setnum(sample, c"z".as_ptr().cast_mut(), x[2]);
                     } else {
                         push(a, point(q));
                     }
@@ -9441,17 +9129,17 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
         'cycle1: while i != 0 && (*s).budget > 0 {
             {
                 (*s).budget -= 1;
-                let ps: *mut Item = (*(*s).links.offset((i - 1) as isize)).set;
+                let ps: *mut Item = association(s, i).set;
                 if !isa(ps, c"IFCPROPERTYSET".as_ptr().cast_mut()) {
                     {
-                        i = (*(*s).links.offset((i - 1) as isize)).next;
+                        i = association(s, i).next;
                         continue 'cycle1;
                     }
                 }
-                label(arg(ps, 2), &raw mut name as *mut i8);
+                label(arg(ps, 2), &mut name);
                 if !(strcmp(&raw mut name as *mut i8, spec.name) == 0) {
                     {
-                        i = (*(*s).links.offset((i - 1) as isize)).next;
+                        i = association(s, i).next;
                         continue 'cycle1;
                     }
                 }
@@ -9466,16 +9154,15 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                     'cycle2: while (!t.is_null() && t < values.offset((*values).span as isize)) {
                         {
                             if {
-                                let place = &raw mut n;
-                                *place += 1;
-                                *place
+                                n += 1;
+                                n
                             } > 64
                                 || (*s).budget == 0
                             {
                                 break 'cycle2;
                             }
                             let prop: *mut Item = lookup(s, t);
-                            label(arg(prop, 0), &raw mut name as *mut i8);
+                            label(arg(prop, 0), &mut name);
                             let data: *mut Token = arg(prop, 2);
                             if isa(prop, c"IFCPROPERTYLISTVALUE".as_ptr().cast_mut()) {
                                 let terrain: bool = strcmp(spec.name, terrain_design.name) == 0;
@@ -9617,7 +9304,7 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                                     && (eq(data, c"IFCLABEL".as_ptr().cast_mut()) as i32) != 0
                                 {
                                     let mut caption: [i8; 1024] = [0; 1024];
-                                    label(unpack(data), &raw mut caption as *mut i8);
+                                    label(unpack(data), &mut caption);
                                     v0 = string_value(&raw mut caption as *mut i8);
                                 }
                                 if !v0.is_null() {
@@ -9635,7 +9322,7 @@ unsafe fn read_design(s: *mut Step, e: *mut Item, o: *mut Json, spec: Design) ->
                 }
                 return true;
             }
-            i = (*(*s).links.offset((i - 1) as isize)).next;
+            i = association(s, i).next;
         }
     }
     return false;
@@ -9649,16 +9336,14 @@ unsafe fn read_layer(s: *mut Step, layer: *mut Item, i: i32, width: f64) -> *mut
         pub id: *mut i8,
         pub role: *mut i8,
     }
-    static mut rules: [IfcRecord3541; 13] = unsafe {
-        [IfcRecord3541 { match_: c" air |cavity|air gap|airspace".as_ptr().cast_mut(), id: c"default".as_ptr().cast_mut(), role: c"air".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"brick".as_ptr().cast_mut(), id: c"brick-red".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stone|veneer".as_ptr().cast_mut(), id: c"stone-ledgestone".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stucco|render".as_ptr().cast_mut(), id: c"stucco-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"siding|cladding|clapboard|weatherboard|shingle".as_ptr().cast_mut(), id: c"siding-lap-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"gypsum|drywall|plasterboard|gyp|sheetrock|plaster".as_ptr().cast_mut(), id: c"drywall".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"insul|mineral wool|rockwool|rock wool|glass wool|glasswool|batt|eps|xps|polystyrene|foam".as_ptr().cast_mut(), id: c"insulation".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"osb|oriented strand".as_ptr().cast_mut(), id: c"osb".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"plywood|sheathing".as_ptr().cast_mut(), id: c"plywood".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"membrane|wrap|vapor|vapour|barrier|tyvek".as_ptr().cast_mut(), id: c"house-wrap".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stud|timber|wood|lumber|framing|softwood".as_ptr().cast_mut(), id: c"lumber-spf".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"cmu|concrete block|masonry|block".as_ptr().cast_mut(), id: c"block-concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"concrete|cement".as_ptr().cast_mut(), id: c"concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }]
-    };
+    static mut rules: [IfcRecord3541; 13] = [IfcRecord3541 { match_: c" air |cavity|air gap|airspace".as_ptr().cast_mut(), id: c"default".as_ptr().cast_mut(), role: c"air".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"brick".as_ptr().cast_mut(), id: c"brick-red".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stone|veneer".as_ptr().cast_mut(), id: c"stone-ledgestone".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stucco|render".as_ptr().cast_mut(), id: c"stucco-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"siding|cladding|clapboard|weatherboard|shingle".as_ptr().cast_mut(), id: c"siding-lap-white".as_ptr().cast_mut(), role: c"cladding".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"gypsum|drywall|plasterboard|gyp|sheetrock|plaster".as_ptr().cast_mut(), id: c"drywall".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"insul|mineral wool|rockwool|rock wool|glass wool|glasswool|batt|eps|xps|polystyrene|foam".as_ptr().cast_mut(), id: c"insulation".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"osb|oriented strand".as_ptr().cast_mut(), id: c"osb".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"plywood|sheathing".as_ptr().cast_mut(), id: c"plywood".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"membrane|wrap|vapor|vapour|barrier|tyvek".as_ptr().cast_mut(), id: c"house-wrap".as_ptr().cast_mut(), role: c"standard".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"stud|timber|wood|lumber|framing|softwood".as_ptr().cast_mut(), id: c"lumber-spf".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"cmu|concrete block|masonry|block".as_ptr().cast_mut(), id: c"block-concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }, IfcRecord3541 { match_: c"concrete|cement".as_ptr().cast_mut(), id: c"concrete".as_ptr().cast_mut(), role: c"framing".as_ptr().cast_mut() }];
     let mut name: [i8; 1024] = [0; 1024];
     let mut material: [i8; 1024] = [0; 1024];
     let mut role: [i8; 1024] = [0; 1024];
     let mut key: [i8; 2056] = [0; 2056];
-    label(arg(link_to(s, layer, 0), 0), &raw mut material as *mut i8);
-    label(arg(layer, 3), &raw mut name as *mut i8);
-    label(arg(layer, 5), &raw mut role as *mut i8);
+    label(arg(link_to(s, layer, 0), 0), &mut material);
+    label(arg(layer, 3), &mut name);
+    label(arg(layer, 5), &mut role);
     if (*(&raw mut name as *mut i8)) == 0 {
         if (*(&raw mut material as *mut i8)) != 0 {
             strcpy(&raw mut name as *mut i8, &raw mut material as *mut i8);
@@ -9685,12 +9370,9 @@ unsafe fn read_layer(s: *mut Step, layer: *mut Item, i: i32, width: f64) -> *mut
         'cycle1: while (j
             < ((size_of::<[IfcRecord3541; 13]>() / size_of::<IfcRecord3541>()) as i32))
         {
-            if has_term(
-                &raw mut key as *mut i8,
-                (*(&raw mut rules as *mut IfcRecord3541).offset(j as isize)).match_,
-            ) {
-                mat = (*(&raw mut rules as *mut IfcRecord3541).offset(j as isize)).id;
-                use_ = (*(&raw mut rules as *mut IfcRecord3541).offset(j as isize)).role;
+            if has_term(&raw mut key as *mut i8, rules[j as usize].match_) {
+                mat = rules[j as usize].id;
+                use_ = rules[j as usize].role;
                 break 'cycle1;
             }
             j += 1;
@@ -9813,12 +9495,11 @@ unsafe fn read_assembly(
                 if x < 0.0f64 || x > 2000.0f64 {
                     return null_mut::<Json>();
                 }
-                (*(&raw mut layers as *mut *mut Item).offset({
-                    let place = &raw mut n;
-                    let old = *place;
-                    *place += 1;
+                layers[{
+                    let old = n;
+                    n += 1;
                     old
-                } as isize)) = layer;
+                } as usize] = layer;
                 total += x;
             }
             {
@@ -9841,7 +9522,7 @@ unsafe fn read_assembly(
     (*s).vertices += n;
     let mut name: [i8; 1024] = [0; 1024];
     let mut key: [i8; 64] = [0; 64];
-    label(arg(set, 1), &raw mut name as *mut i8);
+    label(arg(set, 1), &mut name);
     if (*(&raw mut name as *mut i8)) == 0 {
         snprintf(
             &raw mut name as *mut i8,
@@ -9858,7 +9539,7 @@ unsafe fn read_assembly(
         let mut i: i32 = 0;
         while i < n {
             {
-                let layer: *mut Item = *(&raw mut layers as *mut *mut Item).offset(i as isize);
+                let layer: *mut Item = layers[i as usize];
                 let l: *mut Json = push(
                     stack,
                     read_layer(s, layer, i, real(arg(layer, 1)) * (*s).scale),
@@ -10000,7 +9681,7 @@ unsafe fn mid_span(g: Geometry, u: V, a: *mut V, b: *mut V) {
 
 unsafe fn wall_path(s: *mut Step, e: *mut Item, g: Geometry, q: *mut V) -> i32 {
     let list: *mut Token = shape_reps(s, e);
-    let mut path: Curve = zeroed::<Curve>();
+    let mut path: Curve = Curve::default();
     {
         let mut t: *mut Token = if !list.is_null() {
             list.offset(1isize)
@@ -10063,9 +9744,8 @@ unsafe fn wall_path(s: *mut Step, e: *mut Item, g: Geometry, q: *mut V) -> i32 {
                     let a: V = flat(*path.points.offset(i as isize));
                     if n == 0 || dist(*q.offset((n - 1) as isize), a) > 1e-05f64 {
                         (*q.offset({
-                            let place = &raw mut n;
-                            let old = *place;
-                            *place += 1;
+                            let old = n;
+                            n += 1;
                             old
                         } as isize)) = a;
                     }
@@ -10126,7 +9806,7 @@ unsafe fn import_wall(
     }
     let mut measured: f64 = 0.0f64;
     let mut move_: f64 = 0.0f64;
-    let mut center: V = zeroed::<V>();
+    let mut center: V = V::default();
     let mut sweep: f64 = 0.0f64;
     let mut arc: bool = (bend as i32) != 0
         && (arc_geometry(
@@ -10401,7 +10081,7 @@ unsafe fn heal_walls(s: *mut Step, p: *mut Json) -> bool {
     if count(walls) == 0 {
         return true;
     }
-    let mut box0: Bounds = zeroed::<Bounds>();
+    let mut box0: Bounds = Bounds::default();
     {
         let mut i: i32 = 0;
         while i < count(walls) {
@@ -10467,9 +10147,8 @@ unsafe fn heal_walls(s: *mut Step, p: *mut Json) -> bool {
                                 );
                             }
                             (*joints.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = Joint {
                                 wall: w,
@@ -10535,70 +10214,68 @@ unsafe fn guess_room(name: *mut i8) -> *mut i8 {
         pub terms: *mut i8,
         pub id: *mut i8,
     }
-    static mut rooms: [IfcRecord3941; 13] = unsafe {
-        [
-            IfcRecord3941 {
-                terms: c"bed|bdrm| br |sleep|nursery".as_ptr().cast_mut(),
-                id: c"bedroom".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"bathroom|bath| wc |toilet|lav|powder|ensuite|shower"
-                    .as_ptr()
-                    .cast_mut(),
-                id: c"bath".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"kitchen| kit ".as_ptr().cast_mut(),
-                id: c"kitchen".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"dining".as_ptr().cast_mut(),
-                id: c"dining".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"living|lounge|great room|sitting".as_ptr().cast_mut(),
-                id: c"living".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"family| den |recreation| rec |media".as_ptr().cast_mut(),
-                id: c"family".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"hall|corridor|entry|foyer|vestibule|lobby|landing|stair"
-                    .as_ptr()
-                    .cast_mut(),
-                id: c"hall".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"closet|wardrobe|storage|pantry| wic ".as_ptr().cast_mut(),
-                id: c"closet".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"laundry|mudroom|mud room".as_ptr().cast_mut(),
-                id: c"laundry".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"office|study|library".as_ptr().cast_mut(),
-                id: c"office".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"garage|carport".as_ptr().cast_mut(),
-                id: c"garage".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"porch|deck|patio|terrace|balcony|veranda"
-                    .as_ptr()
-                    .cast_mut(),
-                id: c"porch".as_ptr().cast_mut(),
-            },
-            IfcRecord3941 {
-                terms: c"utility|mech|plant room|boiler|furnace"
-                    .as_ptr()
-                    .cast_mut(),
-                id: c"utility".as_ptr().cast_mut(),
-            },
-        ]
-    };
+    static mut rooms: [IfcRecord3941; 13] = [
+        IfcRecord3941 {
+            terms: c"bed|bdrm| br |sleep|nursery".as_ptr().cast_mut(),
+            id: c"bedroom".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"bathroom|bath| wc |toilet|lav|powder|ensuite|shower"
+                .as_ptr()
+                .cast_mut(),
+            id: c"bath".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"kitchen| kit ".as_ptr().cast_mut(),
+            id: c"kitchen".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"dining".as_ptr().cast_mut(),
+            id: c"dining".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"living|lounge|great room|sitting".as_ptr().cast_mut(),
+            id: c"living".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"family| den |recreation| rec |media".as_ptr().cast_mut(),
+            id: c"family".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"hall|corridor|entry|foyer|vestibule|lobby|landing|stair"
+                .as_ptr()
+                .cast_mut(),
+            id: c"hall".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"closet|wardrobe|storage|pantry| wic ".as_ptr().cast_mut(),
+            id: c"closet".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"laundry|mudroom|mud room".as_ptr().cast_mut(),
+            id: c"laundry".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"office|study|library".as_ptr().cast_mut(),
+            id: c"office".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"garage|carport".as_ptr().cast_mut(),
+            id: c"garage".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"porch|deck|patio|terrace|balcony|veranda"
+                .as_ptr()
+                .cast_mut(),
+            id: c"porch".as_ptr().cast_mut(),
+        },
+        IfcRecord3941 {
+            terms: c"utility|mech|plant room|boiler|furnace"
+                .as_ptr()
+                .cast_mut(),
+            id: c"utility".as_ptr().cast_mut(),
+        },
+    ];
     let mut key: [i8; 1030] = [0; 1030];
     snprintf(
         &raw mut key as *mut i8,
@@ -10609,18 +10286,14 @@ unsafe fn guess_room(name: *mut i8) -> *mut i8 {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[IfcRecord3941; 13]>() / size_of::<IfcRecord3941>()) as i32)) {
-            if (has_term(
-                &raw mut key as *mut i8,
-                (*(&raw mut rooms as *mut IfcRecord3941).offset(i as isize)).terms,
-            ) as i32)
-                != 0
+            if (has_term(&raw mut key as *mut i8, rooms[i as usize].terms) as i32) != 0
                 && !find_id(
                     get(app.lib.data, c"rooms".as_ptr().cast_mut()),
-                    (*(&raw mut rooms as *mut IfcRecord3941).offset(i as isize)).id,
+                    rooms[i as usize].id,
                 )
                 .is_null()
             {
-                return (*(&raw mut rooms as *mut IfcRecord3941).offset(i as isize)).id;
+                return rooms[i as usize].id;
             }
             i += 1;
         }
@@ -10680,11 +10353,11 @@ unsafe fn import_space(
     let mut name: [i8; 1024] = [0; 1024];
     let mut type_: [i8; 1024] = [0; 1024];
     let mut ref_: [i8; 1024] = [0; 1024];
-    label(arg(e, 7), &raw mut name as *mut i8);
+    label(arg(e, 7), &mut name);
     if (*(&raw mut name as *mut i8)) == 0 {
-        label(arg(e, 2), &raw mut name as *mut i8);
+        label(arg(e, 2), &mut name);
     }
-    label(arg(e, 4), &raw mut type_ as *mut i8);
+    label(arg(e, 4), &mut type_);
     label(
         unpack(specification(
             s,
@@ -10692,7 +10365,7 @@ unsafe fn import_space(
             c"'Pset_SpaceCommon'".as_ptr().cast_mut(),
             c"'Reference'".as_ptr().cast_mut(),
         )),
-        &raw mut ref_ as *mut i8,
+        &mut ref_,
     );
     let mut candidates: [*mut i8; 3] = [
         &raw mut type_ as *mut i8,
@@ -10703,14 +10376,14 @@ unsafe fn import_space(
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32) && (*kind) == 0) {
-            kind = room_style(*(&raw mut candidates as *mut *mut i8).offset(k as isize));
+            kind = room_style(candidates[k as usize]);
             k += 1;
         }
     }
     {
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32) && (*kind) == 0) {
-            kind = guess_room(*(&raw mut candidates as *mut *mut i8).offset(k as isize));
+            kind = guess_room(candidates[k as usize]);
             k += 1;
         }
     }
@@ -10738,11 +10411,7 @@ unsafe fn import_stair(s: *mut Step, p: *mut Json, e: *mut Item, l: *mut Floor) 
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32)) {
-            if is(
-                stair,
-                c"type".as_ptr().cast_mut(),
-                *(&raw mut stair_types as *mut *mut i8).offset(i as isize),
-            ) {
+            if is(stair, c"type".as_ptr().cast_mut(), stair_types[i as usize]) {
                 valid = true;
             }
             i += 1;
@@ -10772,7 +10441,7 @@ unsafe fn import_finish(s: *mut Step, p: *mut Json, e: *mut Item, o: *mut Json, 
             c"'O3HD_Surface'".as_ptr().cast_mut(),
             c"'Finish'".as_ptr().cast_mut(),
         )),
-        &raw mut finish as *mut i8,
+        &mut finish,
     );
     if (*(&raw mut finish as *mut i8)) != 0 {
         assign_surface(p, o, slot, &raw mut finish as *mut i8);
@@ -11247,8 +10916,8 @@ unsafe fn import_object(p: *mut Json, e: *mut Item, g: Geometry, mut l: *mut Flo
     }
     let mut tag: [i8; 1024] = [0; 1024];
     let mut name: [i8; 1024] = [0; 1024];
-    label(arg(e, 7), &raw mut tag as *mut i8);
-    label(arg(e, 2), &raw mut name as *mut i8);
+    label(arg(e, 7), &mut tag);
+    label(arg(e, 2), &mut name);
     let def: *mut Json = get(
         get(app.lib.data, c"items".as_ptr().cast_mut()),
         &raw mut tag as *mut i8,
@@ -11384,7 +11053,7 @@ unsafe fn import_site(s: *mut Step, p: *mut Json) {
                             {
                                 break 'cycle2;
                             }
-                            let mut path: Curve = zeroed::<Curve>();
+                            let mut path: Curve = Curve::default();
                             curve_items(s, lookup(s, pt0), f, &raw mut path, 0);
                             if !path.failed && path.n >= 2 {
                                 let closed: bool = (path.n >= 4
@@ -11457,7 +11126,7 @@ unsafe fn import_opening(
     if fill.is_null() && wall.is_null() {
         return false;
     }
-    let mut g: Geometry = zeroed::<Geometry>();
+    let mut g: Geometry = Geometry::default();
     let mut ok: bool =
         !opening.is_null() && (read_geometry(s, opening, &raw mut g, points) as i32) != 0;
     if !fill.is_null() && (!ok || g.n == 0) {
@@ -11479,7 +11148,7 @@ unsafe fn import_opening(
                 f: old,
                 body: old,
                 points: points,
-                ..zeroed()
+                ..Default::default()
             };
         }
     }
@@ -11614,7 +11283,7 @@ unsafe fn import_opening(
     }
     setnum(o, c"sill".as_ptr().cast_mut(), fmax(0.0f64, sill));
     let mut style: [i8; 1024] = [0; 1024];
-    label(arg(fill, 7), &raw mut style as *mut i8);
+    label(arg(fill, 7), &mut style);
     if (*(&raw mut style as *mut i8) as i32) != 0
         && (is(
             find_id(
@@ -11655,32 +11324,18 @@ unsafe fn import_opening(
                 },
             );
         }
-        if !op.is_null() && (*op).len < 128 {
-            let mut operation0: [i8; 128] = [0; 128];
-            memcpy(
-                (&raw mut operation0 as *mut i8) as *mut c_void,
-                (*op).raw as *mut c_void,
-                (*op).len as usize,
-            );
-            (*(&raw mut operation0 as *mut i8).offset((*op).len as isize)) = 0 as i8;
-            if has_term(
-                &raw mut operation0 as *mut i8,
-                c"LEFT|RIGHT".as_ptr().cast_mut(),
-            ) {
+        let operation0 = token_text(op);
+        if operation0.len() < 128 {
+            if contains_term(operation0, b"LEFT|RIGHT") {
                 setbool(
                     o,
                     c"hingeAtB".as_ptr().cast_mut(),
                     dot(flat(f.x), u)
-                        * ((if (has_term(
-                            &raw mut operation0 as *mut i8,
-                            c"LEFT".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            (-1i32)
+                        * (if contains_term(operation0, b"LEFT") {
+                            -1.0f64
                         } else {
-                            1
-                        }) as f64)
+                            1.0f64
+                        })
                         > 0.0f64,
                 );
             }
@@ -11704,10 +11359,7 @@ unsafe fn furnishing(e: *mut Item) -> bool {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[ObjectClass; 70]>() / size_of::<ObjectClass>()) as i32)) {
-            if isa(
-                e,
-                (*(&raw mut classes as *mut ObjectClass).offset(i as isize)).entity,
-            ) {
+            if isa(e, classes[i as usize].entity) {
                 return true;
             }
             i += 1;
@@ -11721,25 +11373,15 @@ unsafe fn omit_item(s: *mut Step, e: *mut Item) {
         return;
     }
     (*e).consumed = true;
-    let mut key: [i8; 72] = [0; 72];
-    if ((*e).type_.len < 3
-        || (*e).type_.len >= ((size_of::<[i8; 72]>() / size_of::<i8>()) as i32)
-        || count((*s).omissions) >= 24)
-    {
-        strcpy(&raw mut key as *mut i8, c"Other".as_ptr().cast_mut());
+    let name = token_text(&raw const (*e).type_);
+    let mut key = if (3..72).contains(&name.len()) && count((*s).omissions) < 24 {
+        name.to_ascii_uppercase()
     } else {
-        memcpy(
-            (&raw mut key as *mut i8) as *mut c_void,
-            (*e).type_.raw as *mut c_void,
-            (*e).type_.len as usize,
-        );
-        _strupr(&raw mut key as *mut i8);
-    }
-    setnum(
-        (*s).omissions,
-        &raw mut key as *mut i8,
-        num((*s).omissions, &raw mut key as *mut i8) + 1.0f64,
-    );
+        b"Other".to_vec()
+    };
+    key.push(0);
+    let key: *mut i8 = key.as_mut_ptr().cast();
+    setnum((*s).omissions, key, num((*s).omissions, key) + 1.0f64);
     (*s).rejected += 1;
 }
 
@@ -11749,7 +11391,7 @@ unsafe fn is_opening(e: *mut Item) -> bool {
 }
 
 unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V) -> bool {
-    let mut floors: [Floor; 256] = [zeroed::<Floor>(); 256];
+    let mut floors: [Floor; 256] = [Floor::default(); 256];
     setnum(p, c"version".as_ptr().cast_mut(), 2.0f64);
     put(p, c"walls".as_ptr().cast_mut(), node(ARRAY));
     put(p, c"wallTypes".as_ptr().cast_mut(), node(ARRAY));
@@ -11763,9 +11405,9 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
     }
     {
         let mut i: i32 = 0;
-        'cycle1: while i < (*s).n {
+        'cycle1: while i < item_count(s) {
             {
-                let e: *mut Item = (*s).items.offset(i as isize);
+                let e: *mut Item = item_at(s, i);
                 if !wall_entity(e) {
                     {
                         i += 1;
@@ -11773,15 +11415,14 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
                     }
                 }
                 if {
-                    let place = &raw mut products;
-                    *place += 1;
-                    *place
+                    products += 1;
+                    products
                 } > MAX_PRODUCTS
                     || (*s).budget == 0
                 {
                     return false;
                 }
-                let mut g: Geometry = zeroed::<Geometry>();
+                let mut g: Geometry = Geometry::default();
                 let ok: bool = read_geometry(s, e, &raw mut g, points);
                 if !ok
                     || !import_wall(
@@ -11816,9 +11457,9 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
     import_site(s, p);
     {
         let mut i: i32 = 0;
-        'cycle2: while i < (*s).n {
+        'cycle2: while i < item_count(s) {
             {
-                let e: *mut Item = (*s).items.offset(i as isize);
+                let e: *mut Item = item_at(s, i);
                 let slab: bool = slab_type(e);
                 let stair: bool = (isa(e, c"IFCSTAIR".as_ptr().cast_mut()) as i32) != 0
                     || (isa(e, c"IFCRAMP".as_ptr().cast_mut()) as i32) != 0
@@ -11836,9 +11477,8 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
                     }
                 }
                 if {
-                    let place = &raw mut products;
-                    *place += 1;
-                    *place
+                    products += 1;
+                    products
                 } > MAX_PRODUCTS
                     || (*s).budget == 0
                     || (*s).vertices > 100000
@@ -11860,7 +11500,7 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
                         continue 'cycle2;
                     }
                 }
-                let mut g: Geometry = zeroed::<Geometry>();
+                let mut g: Geometry = Geometry::default();
                 if !read_geometry(s, e, &raw mut g, points) {
                     {
                         i += 1;
@@ -11908,9 +11548,9 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
     let mut ok: bool = true;
     {
         let mut i: i32 = 0;
-        'cycle3: while i < (*s).n {
+        'cycle3: while i < item_count(s) {
             {
-                let e: *mut Item = (*s).items.offset(i as isize);
+                let e: *mut Item = item_at(s, i);
                 if !isa(e, c"IFCSPACE".as_ptr().cast_mut())
                     && !door_item(e)
                     && !window_item(e)
@@ -11922,9 +11562,8 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
                     }
                 }
                 if {
-                    let place = &raw mut products;
-                    *place += 1;
-                    *place
+                    products += 1;
+                    products
                 } > MAX_PRODUCTS
                     || (*s).budget == 0
                     || (*s).vertices > 100000
@@ -11939,14 +11578,14 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
                         *skipped += 1;
                     }
                 } else {
-                    let mut g: Geometry = zeroed::<Geometry>();
+                    let mut g: Geometry = Geometry::default();
                     if read_geometry(s, e, &raw mut g, points) {
                         let l: *mut Floor =
                             floor_of(e, &raw mut floors as *mut Floor, n, g.f.start.z);
                         let j: i32 = l.offset_from(&raw mut floors as *mut Floor) as i32;
-                        if !(*(&raw mut ready as *mut bool).offset(j as isize)) {
+                        if !ready[j as usize] {
                             (*rooms.offset(j as isize)) = detect(p, id((*l).data));
-                            (*(&raw mut ready as *mut bool).offset(j as isize)) = true;
+                            ready[j as usize] = true;
                         }
                         (*s).vertices += g.n;
                         (*e).consumed = import_space(s, p, e, g, l, rooms.offset(j as isize));
@@ -11983,9 +11622,9 @@ unsafe fn convert(s: *mut Step, p: *mut Json, skipped: *mut i32, points: *mut V)
     }
     {
         let mut i: i32 = 0;
-        'cycle6: while i < (*s).n {
+        'cycle6: while i < item_count(s) {
             {
-                let e: *mut Item = (*s).items.offset(i as isize);
+                let e: *mut Item = item_at(s, i);
                 if ((*e).consumed as i32) != 0
                     || !(*e).contained
                     || (isa(e, c"IFCBUILDINGSTOREY".as_ptr().cast_mut()) as i32) != 0
@@ -12069,30 +11708,17 @@ unsafe fn import_report(s: *mut Step, p: *mut Json, msg: *mut u16) {
     let mut name: [i8; 1024] = [0; 1024];
     let mut program: [i8; 1024] = [0; 1024];
     let mut version: [i8; 1024] = [0; 1024];
-    label(
-        (if (*s).schema >= 0 {
-            nth(nth((*s).values.offset((*s).schema as isize), 0), 0)
-        } else {
-            null_mut::<Token>()
-        }),
-        &raw mut schema as *mut i8,
-    );
-    label(arg((*s).project, 5), &raw mut name as *mut i8);
+    label(nth(nth(header_value(s, (*s).schema), 0), 0), &mut schema);
+    label(arg((*s).project, 5), &mut name);
     if (*(&raw mut name as *mut i8)) == 0 {
-        label(arg((*s).project, 2), &raw mut name as *mut i8);
+        label(arg((*s).project, 2), &mut name);
     }
-    label(arg((*s).application, 2), &raw mut program as *mut i8);
-    label(arg((*s).application, 1), &raw mut version as *mut i8);
-    if (*(&raw mut program as *mut i8)) == 0 && (*s).header >= 0 {
-        label(
-            nth((*s).values.offset((*s).header as isize), 5),
-            &raw mut program as *mut i8,
-        );
+    label(arg((*s).application, 2), &mut program);
+    label(arg((*s).application, 1), &mut version);
+    if (*(&raw mut program as *mut i8)) == 0 {
+        label(nth(header_value(s, (*s).header), 5), &mut program);
         if (*(&raw mut program as *mut i8)) == 0 {
-            label(
-                nth((*s).values.offset((*s).header as isize), 4),
-                &raw mut program as *mut i8,
-            );
+            label(nth(header_value(s, (*s).header), 4), &mut program);
         }
     }
     let mut title: [u16; 192] = [0; 192];
@@ -12250,6 +11876,20 @@ unsafe fn import_report(s: *mut Step, p: *mut Json, msg: *mut u16) {
     );
 }
 
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Read a whole text file of a reasonable size. Text never contains a NUL.
+fn read_source(path: &std::path::Path) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if !(1..=MAX_FILE_BYTES).contains(&size) {
+        return None;
+    }
+    let mut source = Vec::with_capacity(size as usize);
+    file.take(size).read_to_end(&mut source).ok()?;
+    (source.len() as u64 == size && !source.contains(&0)).then_some(source)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn read_ifc_details(
     path: *mut u16,
@@ -12257,49 +11897,271 @@ pub unsafe extern "C" fn read_ifc_details(
     summary: *mut u16,
 ) -> *mut Json {
     (*skipped) = 0;
-    let f: *mut c_void = _wfopen(path, wide_ptr!("rb"));
-    if f.is_null() {
+    let path = OsString::from_wide(std::slice::from_raw_parts(path, wcslen(path)));
+    // The tokens point into this text, so it must outlive `s`.
+    let Some(source) = read_source(path.as_ref()) else {
         return null_mut::<Json>();
+    };
+    let Some(index) = part21::parse(&source) else {
+        return null_mut::<Json>();
+    };
+    let mut s: Step = Step {
+        items: index.items,
+        values: index.values,
+        header: index.header,
+        schema: index.schema,
+        budget: 6000000,
+        omissions: node(OBJECT),
+        ..Default::default()
+    };
+    let mut points = vec![V::default(); 2 * MAX_POINTS as usize];
+    let mut p: *mut Json = node(OBJECT);
+    if !convert(&raw mut s, p, skipped, points.as_mut_ptr()) {
+        drop(p);
+        p = null_mut::<Json>();
     }
-    let size: i64 = _filelengthi64(_fileno(f));
-    let mut p: *mut Json = null_mut::<Json>();
-    if (size > 0i64 && size <= ((32u32 * 1024u32 * 1024u32) as i64)) {
-        let raw: *mut i8 = (resize(null_mut::<c_void>(), (size as usize) + 1usize) as *mut i8);
-        (*raw.offset(size as isize)) = 0 as i8;
-        let mut s: Step = Step {
-            budget: 6000000,
-            omissions: node(OBJECT),
-            ..zeroed()
-        };
-        if fread(raw as *mut c_void, 1usize, size as usize, f) == (size as usize)
-            && memchr(raw as *mut c_void, 0, size as usize).is_null()
-            && (index_file(&raw mut s, raw) as i32) != 0
-        {
-            let points: *mut V = (resize(
-                null_mut::<c_void>(),
-                (((2 * MAX_POINTS) as usize) * size_of::<V>()),
-            ) as *mut V);
-            p = node(OBJECT);
-            if !convert(&raw mut s, p, skipped, points) {
-                drop(p);
-                p = null_mut::<Json>();
-            }
-            if !p.is_null() && !summary.is_null() {
-                import_report(&raw mut s, p, summary);
-            }
-            free(points as *mut c_void);
-        }
-        drop(s.omissions);
-        free(s.links as *mut c_void);
-        free(s.values as *mut c_void);
-        free(s.items as *mut c_void);
-        free(raw as *mut c_void);
+    if !p.is_null() && !summary.is_null() {
+        import_report(&raw mut s, p, summary);
     }
-    fclose(f);
+    drop(s.omissions);
     return p;
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn read_ifc(path: *mut u16, skipped: *mut i32) -> *mut Json {
     return read_ifc_details(path, skipped, null_mut::<u16>());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(header: &str, data: &str) -> Vec<u8> {
+        format!("ISO-10303-21;HEADER;{header}ENDSEC;DATA;{data}ENDSEC;END-ISO-10303-21;")
+            .into_bytes()
+    }
+
+    fn accepts(data: &str) -> bool {
+        part21::parse(&file("", data)).is_some()
+    }
+
+    /// Write a value back in its shortest form.
+    fn show(list: &[Token]) -> String {
+        let text = unsafe { token_text(&list[0]) };
+        let mut out = String::from_utf8(text.to_vec()).unwrap();
+        let children: Vec<String> = part21::children(list)
+            .map(|i| show(&list[i..i + list[i].span as usize]))
+            .collect();
+        if !children.is_empty() || text.is_empty() {
+            out += &format!("({})", children.join(","));
+        }
+        out
+    }
+
+    fn show_at(index: &part21::Index, start: usize) -> String {
+        show(&index.values[start..start + index.values[start].span as usize])
+    }
+
+    fn label_of(text: &[u8]) -> String {
+        String::from_utf8(part21::label(text)).unwrap()
+    }
+
+    #[test]
+    fn scan_items_comments_and_header() {
+        let source = file(
+            "FILE_DESCRIPTION(('a;b''c'),'2;1');file_name('n' , $);FILE_SCHEMA(('IFC4'));",
+            "#20 = IfcWall ( 'it''s' , /* ; ' */ ( 1.5 , ( ) ) , IFCLABEL('x') ) ;\n\
+             #3=(IFCUNIT()IFCNAMEDUNIT(*,'a;)'));\x0b# +7=IFCSITE();/**/",
+        );
+        let mut marked = b" \xef\xbb\xbf\r\n".to_vec();
+        marked.extend(&source);
+        for source in [source, marked] {
+            let index = part21::parse(&source).unwrap();
+            let items: Vec<(i32, String)> = index
+                .items
+                .iter()
+                .map(|item| (item.ref_, show_at(&index, item.index as usize)))
+                .collect();
+            let wall = "('it''s',(1.5,()),IFCLABEL('x'))".to_string();
+            assert_eq!(items, [(7, "()".to_string()), (20, wall)]);
+            assert_eq!(show_at(&index, index.header.unwrap()), "('n',$)");
+            assert_eq!(show_at(&index, index.schema.unwrap()), "(('IFC4'))");
+        }
+    }
+
+    #[test]
+    fn reject_malformed_files() {
+        assert!(accepts("#1=A();"));
+        for bad in [
+            "",
+            "#1=A()",
+            "#1=A(;",
+            "#1=A(1,);",
+            "#1=A(1 2);",
+            "#1=A('x);",
+            "#1=A(/* x);",
+            "#1 A();",
+            "#0=A();",
+            "#-1=A();",
+            "#x=A();",
+            "#2147483647=A();",
+            "#99999999999999999999999=A();",
+            "#1=A();#1=B();",
+            "#1=A();#2=(B();",
+            "#1=A();#2=(B())",
+            "1=A();",
+        ] {
+            assert!(!accepts(bad), "{bad}");
+        }
+        for bad in ["", "ISO-10303-21;", "ISO-10303-21;HEADER;'", "\u{feff}"] {
+            assert!(part21::parse(bad.as_bytes()).is_none(), "{bad}");
+        }
+        // Every shorter file must be refused without reading past its end.
+        let source = file("FILE_NAME('n');", "#1=A('it''s',(1));");
+        let end = source.len() - "END-ISO-10303-21;".len();
+        assert!(part21::parse(&source[..end]).is_some());
+        for len in 0..end {
+            assert!(part21::parse(&source[..len]).is_none(), "{len}");
+        }
+    }
+
+    #[test]
+    fn limit_nesting() {
+        let nested = |n| format!("#1=A{}1{};", "(".repeat(n), ")".repeat(n));
+        assert!(accepts(&nested(48)));
+        assert!(!accepts(&nested(49)));
+        let combined = |n| format!("#1=A();#2={}{};", "(".repeat(n), ")".repeat(n));
+        assert!(accepts(&combined(48)));
+        assert!(!accepts(&combined(49)));
+    }
+
+    #[test]
+    fn follow_references_within_budget() {
+        let source = file("", "#30=C(#10,#99,#1x);#10=A((1,2),'b',IFCREAL(2.5));");
+        let index = part21::parse(&source).unwrap();
+        let mut s = Step {
+            items: index.items,
+            values: index.values,
+            budget: 3,
+            ..Default::default()
+        };
+        let s = &raw mut s;
+        unsafe {
+            assert_eq!(item_count(s), 2);
+            let (a, c) = (item_at(s, 0), item_at(s, 1));
+            assert!(isa(a, c"a".as_ptr().cast_mut()));
+            assert_eq!(link_to(s, c, 0), a);
+            assert!(link_to(s, c, 1).is_null());
+            assert!(link_to(s, c, 2).is_null());
+            assert_eq!((*s).budget, 0);
+            assert!(link_to(s, c, 0).is_null());
+            assert!(arg(c, 3).is_null() && arg(c, -1).is_null() && arg(null_mut(), 0).is_null());
+            assert_eq!(real(nth(arg(a, 0), 1)), 2.0);
+            assert_eq!(real(arg(a, 2)), 2.5);
+            assert!(eq(arg(a, 1), c"'B'".as_ptr().cast_mut()));
+            assert!(!eq(null_mut(), c"".as_ptr().cast_mut()));
+            let mut name = [1; 1024];
+            label(arg(a, 1), &mut name);
+            assert_eq!(name[..3], [98, 0, 0]);
+            assert_eq!(name[1023], 0);
+            assert!(header_value(s, (*s).header).is_null());
+        }
+    }
+
+    #[test]
+    fn read_numbers() {
+        for (text, x) in [
+            ("1.", 1.0),
+            ("-.5", -0.5),
+            ("+2.E-3", 0.002),
+            ("1.e+12", 1e12),
+            ("1000000000001.", 0.0),
+            ("1e999", 0.0),
+            ("1.E", 0.0),
+            ("", 0.0),
+            ("$", 0.0),
+            (".T.", 0.0),
+            ("inf", 0.0),
+            ("nan", 0.0),
+        ] {
+            assert_eq!(part21::real(text.as_bytes()), x, "{text}");
+        }
+        assert_eq!(part21::reference(b"2147483646"), Some(2147483646));
+        for bad in [&b"0"[..], b"2147483647", b"+1", b"1a", b""] {
+            assert_eq!(part21::reference(bad), None);
+        }
+    }
+
+    #[test]
+    fn decode_labels() {
+        for (text, label) in [
+            (r"'plain'", "plain"),
+            (r"'it''s a \\'", r"it's a \"),
+            (r"'\X\E9\S\i\PA\!'", "\u{e9}\u{e9}!"),
+            (r"'\X2\00e920AC\X0\.'", "\u{e9}\u{20ac}."),
+            (r"'\X2\D83CDFE0\X0\'", "\u{1f3e0}"),
+            (r"'\X4\0001F3E0\X0\'", "\u{1f3e0}"),
+            (r"'a\X2\DC000062\X0\c'", "abc"),
+            (r"'a\X\00b'", "a"),
+            (r"'a\X2\00zz\X0\b'", "a"),
+            (r"'a\X4\01000000\X0\b'", "a"),
+            (r"'a\X2\0062'", "ab"),
+            (r"'a\X2\0062\X0'", "ab"),
+            (r"'\Q\'", r"\Q\"),
+            ("'\u{e9}'", "\u{e9}"),
+            ("'", ""),
+            ("''", ""),
+            ("$", ""),
+        ] {
+            assert_eq!(label_of(text.as_bytes()), label, "{text}");
+        }
+        assert_eq!(label_of(b"'\xe9t\xe9'"), "");
+        assert_eq!(label_of(b"'\xe9\\X\\zz'"), "");
+        assert_eq!(label_of(br"'a\X2\DC00zzzz\X0\'"), "a");
+        let long = format!("'{}'", "a".repeat(2000));
+        assert_eq!(label_of(long.as_bytes()).len(), 1018);
+        let long = format!(r"'{}\X2\D83CDFE0\X0\'", "a".repeat(1017));
+        assert_eq!(label_of(long.as_bytes()).len(), 1021);
+    }
+
+    #[test]
+    fn match_terms() {
+        assert!(contains_term(b"anything", b""));
+        assert!(contains_term(b"Wall OVEN", b"range|oven"));
+        assert!(contains_term(b"Corner Bath", b"tub|bath"));
+        assert!(!contains_term(b"Bathroom rug", b"tub|bath"));
+        assert!(contains_term(b"Bathroom bath", b"bath"));
+        assert!(!contains_term(b"tu", b"tub"));
+    }
+
+    #[test]
+    fn convert_guids() {
+        let uuid = "01234567-89ab-cdef-fedc-ba9876543210";
+        let value = 0x0123456789abcdeffedcba9876543210;
+        assert_eq!(parse_uuid(uuid.as_bytes()), Some(value));
+        let braced = format!("{{{uuid}}}").to_uppercase();
+        assert_eq!(parse_uuid(braced.as_bytes()), Some(value));
+        assert_eq!(uuid_text(value), uuid);
+        assert_eq!(parse_uuid(&uuid.as_bytes()[1..]), None);
+        assert_eq!(parse_uuid(format!("{uuid}0").as_bytes()), None);
+        for value in [0, 1, value, u128::MAX] {
+            let code = compress(value).map(|b| b as u8);
+            assert_eq!(code[22], 0);
+            assert_eq!(parse_guid(&code[..22]), Some(value));
+        }
+        assert_eq!(parse_guid(&[b'0'; 21]), None);
+        assert_eq!(parse_guid(b"4000000000000000000000"), None);
+        assert_eq!(parse_guid(b"0-00000000000000000000"), None);
+    }
+
+    #[test]
+    fn read_only_complete_text() {
+        let path = std::env::temp_dir().join(format!("ifc-source-{}", std::process::id()));
+        assert!(read_source(&path).is_none());
+        for (bytes, good) in [(&b"abc"[..], true), (b"", false), (b"a\0c", false)] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(read_source(&path).as_deref(), good.then_some(bytes));
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 }

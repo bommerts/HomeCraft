@@ -1,6 +1,6 @@
 use crate::*;
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Casework {
     pub s: *mut Scene,
     pub c: Cabinet,
@@ -21,7 +21,7 @@ struct Panel {
     pub lo: f64,
     pub hi: f64,
 }
-unsafe fn lift(v0: V, z: f64) -> V3 {
+fn lift(v0: V, z: f64) -> V3 {
     return V3 {
         x: v0.x,
         y: z,
@@ -47,7 +47,7 @@ unsafe fn feature(m: *mut Casework, key: *mut i8) -> bool {
     return !val.is_null() && (*val).kind == J_BOOL && (*val).number != 0.0f64;
 }
 
-unsafe fn face_xy(p: Panel, x: f64, y: f64) -> V {
+fn face_xy(p: Panel, x: f64, y: f64) -> V {
     return add(p.a, add(mul(p.u, x), mul(p.n, y)));
 }
 
@@ -191,7 +191,7 @@ unsafe fn handle(m: *mut Casework, p: Panel, face: CabinetFace, oven: bool) {
     }
     let r: f64 = if (oven as i32) != 0 { 0.45f64 } else { 0.2f64 };
     let space: f64 = if (oven as i32) != 0 { 2.25f64 } else { 1.8f64 };
-    let mut ends: [V3; 2] = [zeroed::<V3>(); 2];
+    let mut ends: [V3; 2] = [V3::default(); 2];
     {
         let mut i: i32 = 0;
         while i < 2 {
@@ -209,11 +209,11 @@ unsafe fn handle(m: *mut Casework, p: Panel, face: CabinetFace, oven: bool) {
                     } else {
                         0.0f64
                     });
-                (*(&raw mut ends as *mut V3).offset(i as isize)) = lift(face_xy(p, x, space), z);
+                ends[i as usize] = lift(face_xy(p, x, space), z);
                 cylinder_model(
                     (*m).s,
                     lift(face_xy(p, x, 0.68f64), z),
-                    *(&raw mut ends as *mut V3).offset(i as isize),
+                    ends[i as usize],
                     r,
                     r,
                     8,
@@ -223,28 +223,20 @@ unsafe fn handle(m: *mut Casework, p: Panel, face: CabinetFace, oven: bool) {
             i += 1;
         }
     }
-    cylinder_model(
-        (*m).s,
-        *(&raw mut ends as *mut V3).offset(0isize),
-        *(&raw mut ends as *mut V3).offset(1isize),
-        r,
-        r,
-        10,
-        (*m).pull,
-    );
+    cylinder_model((*m).s, ends[0], ends[1], r, r, 10, (*m).pull);
 }
 
 unsafe fn door_bevel(m: *mut Casework, p: Panel, edge: f64, depth: f64, inner: f64, inset: f64) {
     let width: f64 = p.width;
     let height: f64 = p.hi - p.lo;
-    let mut start: [V3; 4] = [zeroed::<V3>(); 4];
-    let mut end: [V3; 4] = [zeroed::<V3>(); 4];
+    let mut start: [V3; 4] = [V3::default(); 4];
+    let mut end: [V3; 4] = [V3::default(); 4];
     {
         let mut i: i32 = 0;
         while i < 4 {
             {
                 let right: bool = i == 1 || i == 2;
-                (*(&raw mut start as *mut V3).offset(i as isize)) = lift(
+                start[i as usize] = lift(
                     face_xy(
                         p,
                         if (right as i32) != 0 {
@@ -256,7 +248,7 @@ unsafe fn door_bevel(m: *mut Casework, p: Panel, edge: f64, depth: f64, inner: f
                     ),
                     p.lo + (if i >= 2 { (height - edge) } else { edge }),
                 );
-                (*(&raw mut end as *mut V3).offset(i as isize)) = lift(
+                end[i as usize] = lift(
                     face_xy(
                         p,
                         if (right as i32) != 0 {
@@ -277,10 +269,10 @@ unsafe fn door_bevel(m: *mut Casework, p: Panel, edge: f64, depth: f64, inner: f
         while i < 4 {
             model_quad(
                 (*m).s,
-                *(&raw mut start as *mut V3).offset(i as isize),
-                *(&raw mut start as *mut V3).offset(((i + 1) % 4) as isize),
-                *(&raw mut end as *mut V3).offset(((i + 1) % 4) as isize),
-                *(&raw mut end as *mut V3).offset(i as isize),
+                start[i as usize],
+                start[((i + 1) % 4) as usize],
+                end[((i + 1) % 4) as usize],
+                end[i as usize],
                 (*m).door,
             );
             i += 1;
@@ -738,7 +730,7 @@ unsafe fn basin(m: *mut Casework, b: Basin) {
 }
 
 unsafe fn shelf(s: *mut Scene, mut f: Footprint, low: f64, high: f64, inset: f64, rgb: u32) {
-    let mut q: [V; 16] = [zeroed::<V>(); 16];
+    let mut q: [V; 16] = [V::default(); 16];
     let ok: bool = inset > 0.0f64
         && (offset_ring(&raw mut f.pt as *mut V, f.n, inset, &raw mut q as *mut V) as i32) != 0;
     let pts: *mut Json = node(ARRAY);
@@ -748,9 +740,9 @@ unsafe fn shelf(s: *mut Scene, mut f: Footprint, low: f64, high: f64, inset: f64
             push(
                 pts,
                 point(if (ok as i32) != 0 {
-                    (*(&raw mut q as *mut V).offset(i as isize))
+                    q[i as usize]
                 } else {
-                    (*(&raw mut f.pt as *mut V).offset(i as isize))
+                    f.pt[i as usize]
                 }),
             );
             i += 1;
@@ -786,13 +778,11 @@ unsafe fn cabinet_trim(
     if ((c.wall as i32) != 0 || strcmp(c.family, c"tall".as_ptr().cast_mut()) == 0)
         && (feature(m, c"crown".as_ptr().cast_mut()) as i32) != 0
     {
-        static mut steps: [[f64; 3]; 3] = unsafe {
-            [
-                [0.0f64, 1.25f64, 0.6f64],
-                [1.25f64, 2.5f64, 1.5f64],
-                [2.5f64, 3.25f64, 2.4f64],
-            ]
-        };
+        static mut steps: [[f64; 3]; 3] = [
+            [0.0f64, 1.25f64, 0.6f64],
+            [1.25f64, 2.5f64, 1.5f64],
+            [2.5f64, 3.25f64, 2.4f64],
+        ];
         {
             let mut i: i32 = 0;
             while (i < ((size_of::<[[f64; 3]; 3]>() / size_of::<[f64; 3]>()) as i32)) {
@@ -988,7 +978,7 @@ unsafe fn carcass(m: *mut Casework) {
     if strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0 {
         low = fmax(z, h - clamp(c.height - 66.0f64, 12.0f64, 18.0f64));
     }
-    let mut bs: [Basin; 2] = [zeroed::<Basin>(); 2];
+    let mut bs: [Basin; 2] = [Basin::default(); 2];
     let sinks: i32 = cabinet_basins(c, &raw mut bs as *mut Basin);
     if rect {
         let fridge: bool = strcmp(c.type_, c"fridge".as_ptr().cast_mut()) == 0;
@@ -1097,14 +1087,14 @@ unsafe fn carcass(m: *mut Casework) {
             let mut i: i32 = 0;
             'cycle2: while i < f.n {
                 {
-                    if (*(&raw mut f.edge as *mut i32).offset(i as isize)) == CAB_FRONT {
+                    if f.edge[i as usize] == CAB_FRONT {
                         {
                             i += 1;
                             continue 'cycle2;
                         }
                     }
-                    let a: V = *(&raw mut f.pt as *mut V).offset(i as isize);
-                    let b: V = *(&raw mut f.pt as *mut V).offset(((i + 1) % f.n) as isize);
+                    let a: V = f.pt[i as usize];
+                    let b: V = f.pt[((i + 1) % f.n) as usize];
                     let offset: V = mul(perp(unit(sub(b, a))), board * 0.5f64);
                     bar_model(
                         s,
@@ -1262,15 +1252,12 @@ pub unsafe extern "C" fn cabinet_model(s: *mut Scene, o: *mut Json, base: f64) {
         }
     }
     free(faces as *mut c_void);
-    let mut basins: [Basin; 2] = [zeroed::<Basin>(); 2];
+    let mut basins: [Basin; 2] = [Basin::default(); 2];
     n = cabinet_basins(c, &raw mut basins as *mut Basin);
     {
         let mut i: i32 = 0;
         while i < n {
-            basin(
-                &raw mut m,
-                *(&raw mut basins as *mut Basin).offset(i as isize),
-            );
+            basin(&raw mut m, basins[i as usize]);
             i += 1;
         }
     }
@@ -1289,19 +1276,13 @@ unsafe fn floor_base(s: *mut Scene, pt0: V) -> f64 {
 #[repr(C)]
 #[derive(Copy, Clone)]
 struct TopCaps {
-    pub emit: *mut c_void,
+    pub emit: Triangle,
     pub user: *mut c_void,
 }
 unsafe extern "C" fn stone_cap(data: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
     let caps: *mut TopCaps = data as *mut TopCaps;
     if a.y == b.y && a.y == c.y {
-        transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>((*caps).emit)(
-            (*caps).user,
-            a,
-            b,
-            c,
-            rgb,
-        );
+        (*caps).emit.emit((*caps).user, a, b, c, rgb);
     }
 }
 
@@ -1405,14 +1386,14 @@ unsafe fn molded_edge(
 
 // The space between two rounded bowls can be less than the plan picking tolerance.
 
-unsafe fn inside_cap(ring: *mut Json, q: V) -> bool {
+fn inside_cap(ring: PlanRef<'_>, q: V) -> bool {
     let mut hit: bool = false;
     {
         let mut i: i32 = 0;
-        while i < count(ring) {
+        while i < ring.count() {
             {
-                let a: V = xy(at(ring, i));
-                let b: V = xy(at(ring, (i + 1) % count(ring)));
+                let a: V = ring.at(i).xy();
+                let b: V = ring.at((i + 1) % ring.count()).xy();
                 if (((a.y > q.y) as i32) != ((b.y > q.y) as i32)
                     && q.x < a.x + ((q.y - a.y) * (b.x - a.x)) / (b.y - a.y))
                 {
@@ -1480,14 +1461,14 @@ unsafe fn detailed_stone(s: *mut Scene, t: *mut Counter, lo: f64, hi: f64, rgb: 
                     'cycle2: while k < count(cut) {
                         {
                             let q: V = xy(at(cut, k));
-                            if !inside_cap(cap, q) {
+                            if !inside_cap(PlanRef::from_raw(cap), q) {
                                 ok = false;
                                 break 'cycle2;
                             }
                             {
                                 let mut j: i32 = 0;
                                 'cycle3: while j < count(cuts) {
-                                    if inside_cap(at(cuts, j), q) {
+                                    if inside_cap(PlanRef::from_raw(at(cuts, j)), q) {
                                         ok = false;
                                         break 'cycle3;
                                     }
@@ -1515,7 +1496,7 @@ unsafe fn detailed_stone(s: *mut Scene, t: *mut Counter, lo: f64, hi: f64, rgb: 
             user: (*s).user,
         };
         let previous: bool = (*s).section_solid;
-        (*s).triangle = stone_cap as *mut c_void;
+        (*s).triangle = Triangle::new(stone_cap);
         (*s).user = &raw mut caps as *mut c_void;
         solid_loop(s, cap, lo, hi, rgb, cuts);
         (*s).triangle = caps.emit;
@@ -1583,17 +1564,17 @@ unsafe fn stone(s: *mut Scene, t: *mut Counter, base: f64, rgb: u32) {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct StonePiece {
     pub q: [V3; 32],
     pub n: i32,
     pub next_cell: i32,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct SplitStone {
     pub top: *mut Counter,
-    pub emit: *mut c_void,
+    pub emit: Triangle,
     pub user: *mut c_void,
     pub stack: *mut StonePiece,
     pub count: i32,
@@ -1605,17 +1586,15 @@ unsafe fn emit_piece(split: *mut SplitStone, piece: *mut StonePiece, rgb: u32) {
         let mut i: i32 = 1;
         while i + 1 < (*piece).n {
             {
-                let a: V3 = *(&raw mut (*piece).q as *mut V3).offset(0isize);
-                let b: V3 = *(&raw mut (*piece).q as *mut V3).offset(i as isize);
-                let c: V3 = *(&raw mut (*piece).q as *mut V3).offset((i + 1) as isize);
+                let a: V3 = (*piece).q[0];
+                let b: V3 = (*piece).q[i as usize];
+                let c: V3 = (*piece).q[(i + 1) as usize];
                 let n: V3 = normal3(
                     plus(b, times(a, -1i32 as f64)),
                     plus(c, times(a, -1i32 as f64)),
                 );
                 if dot3(n, n) > 1e-18f64 {
-                    transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3, V3, u32)>(
-                        (*split).emit,
-                    )((*split).user, a, b, c, rgb);
+                    (*split).emit.emit((*split).user, a, b, c, rgb);
                 }
             }
             i += 1;
@@ -1644,9 +1623,8 @@ unsafe fn remainder_piece(s: *mut SplitStone, piece: *mut StonePiece, next: i32,
     }
     (*piece).next_cell = next;
     (*(*s).stack.offset({
-        let place = &raw mut (*s).count;
-        let old = *place;
-        *place += 1;
+        let old = (*s).count;
+        (*s).count += 1;
         old
     } as isize)) = *piece;
 }
@@ -1656,14 +1634,14 @@ unsafe extern "C" fn split_stone_triangle(data: *mut c_void, a: V3, b: V3, c: V3
     let t: *mut Counter = (*split).top;
     let mut part: StonePiece = StonePiece {
         q: {
-            let mut values = [zeroed::<V3>(); 32];
+            let mut values = [V3::default(); 32];
             values[0] = a;
             values[1] = b;
             values[2] = c;
             values
         },
         n: 3,
-        ..zeroed()
+        ..Default::default()
     };
     'cycle1: loop {
         {
@@ -1684,23 +1662,13 @@ unsafe extern "C" fn split_stone_triangle(data: *mut c_void, a: V3, b: V3, c: V3
                                         let mut k: i32 = 0;
                                         while k < part.n {
                                             {
-                                                let pt0: V3 = *(&raw mut part.q as *mut V3)
-                                                    .offset(k as isize);
-                                                (*(&raw mut h as *mut f64).offset(k as isize)) = dot(
+                                                let pt0: V3 = part.q[k as usize];
+                                                h[k as usize] = dot(
                                                     v(pt0.x, pt0.z),
-                                                    *(&raw mut (*cell).normal as *mut V)
-                                                        .offset(j as isize),
-                                                )
-                                                    - (*(&raw mut (*cell).plane as *mut f64)
-                                                        .offset(j as isize));
-                                                lo = fmin(
-                                                    lo,
-                                                    *(&raw mut h as *mut f64).offset(k as isize),
-                                                );
-                                                hi = fmax(
-                                                    hi,
-                                                    *(&raw mut h as *mut f64).offset(k as isize),
-                                                );
+                                                    (*cell).normal[j as usize],
+                                                ) - (*cell).plane[j as usize];
+                                                lo = fmin(lo, h[k as usize]);
+                                                hi = fmax(hi, h[k as usize]);
                                             }
                                             k += 1;
                                         }
@@ -1722,20 +1690,14 @@ unsafe extern "C" fn split_stone_triangle(data: *mut c_void, a: V3, b: V3, c: V3
                                                 {
                                                     let mut tri0: StonePiece = StonePiece {
                                                         q: {
-                                                            let mut values = [zeroed::<V3>(); 32];
-                                                            values[0] = *(&raw mut part.q
-                                                                as *mut V3)
-                                                                .offset(0isize);
-                                                            values[1] = *(&raw mut part.q
-                                                                as *mut V3)
-                                                                .offset((k - 1) as isize);
-                                                            values[2] = *(&raw mut part.q
-                                                                as *mut V3)
-                                                                .offset(k as isize);
+                                                            let mut values = [V3::default(); 32];
+                                                            values[0] = part.q[0];
+                                                            values[1] = part.q[(k - 1) as usize];
+                                                            values[2] = part.q[k as usize];
                                                             values
                                                         },
                                                         n: 3,
-                                                        ..zeroed()
+                                                        ..Default::default()
                                                     };
                                                     remainder_piece(split, &raw mut tri0, i, rgb);
                                                 }
@@ -1745,74 +1707,52 @@ unsafe extern "C" fn split_stone_triangle(data: *mut c_void, a: V3, b: V3, c: V3
                                         part.n = 0;
                                         break 'cycle3;
                                     }
-                                    let mut inside0: StonePiece = zeroed::<StonePiece>();
-                                    let mut rest: StonePiece = zeroed::<StonePiece>();
+                                    let mut inside0: StonePiece = StonePiece::default();
+                                    let mut rest: StonePiece = StonePiece::default();
                                     {
                                         let mut k: i32 = 0;
                                         while k < part.n {
                                             {
                                                 let m: i32 = (k + 1) % part.n;
-                                                let x: V3 = *(&raw mut part.q as *mut V3)
-                                                    .offset(k as isize);
-                                                let y: V3 = *(&raw mut part.q as *mut V3)
-                                                    .offset(m as isize);
-                                                if (*(&raw mut h as *mut f64).offset(k as isize))
-                                                    >= 0.0f64
-                                                {
-                                                    (*(&raw mut inside0.q as *mut V3).offset({
-                                                        let place = &raw mut inside0.n;
-                                                        let old = *place;
-                                                        *place += 1;
+                                                let x: V3 = part.q[k as usize];
+                                                let y: V3 = part.q[m as usize];
+                                                if h[k as usize] >= 0.0f64 {
+                                                    inside0.q[{
+                                                        let old = inside0.n;
+                                                        inside0.n += 1;
                                                         old
                                                     }
-                                                        as isize)) = x;
+                                                        as usize] = x;
                                                 }
-                                                if ((*(&raw mut h as *mut f64).offset(k as isize))
-                                                    <= 0.0f64)
-                                                {
-                                                    (*(&raw mut rest.q as *mut V3).offset({
-                                                        let place = &raw mut rest.n;
-                                                        let old = *place;
-                                                        *place += 1;
+                                                if (h[k as usize] <= 0.0f64) {
+                                                    rest.q[{
+                                                        let old = rest.n;
+                                                        rest.n += 1;
                                                         old
                                                     }
-                                                        as isize)) = x;
+                                                        as usize] = x;
                                                 }
-                                                if (((*(&raw mut h as *mut f64)
-                                                    .offset(k as isize))
-                                                    > 0.0f64
-                                                    && (*(&raw mut h as *mut f64)
-                                                        .offset(m as isize))
-                                                        < 0.0f64)
-                                                    || ((*(&raw mut h as *mut f64)
-                                                        .offset(k as isize))
-                                                        < 0.0f64
-                                                        && (*(&raw mut h as *mut f64)
-                                                            .offset(m as isize))
-                                                            > 0.0f64))
+                                                if ((h[k as usize] > 0.0f64
+                                                    && h[m as usize] < 0.0f64)
+                                                    || (h[k as usize] < 0.0f64
+                                                        && h[m as usize] > 0.0f64))
                                                 {
-                                                    let f: f64 = (*(&raw mut h as *mut f64)
-                                                        .offset(k as isize))
-                                                        / ((*(&raw mut h as *mut f64)
-                                                            .offset(k as isize))
-                                                            - (*(&raw mut h as *mut f64)
-                                                                .offset(m as isize)));
+                                                    let f: f64 = h[k as usize]
+                                                        / (h[k as usize] - h[m as usize]);
                                                     let cross0: V3 =
                                                         plus(times(x, 1.0f64 - f), times(y, f));
-                                                    (*(&raw mut inside0.q as *mut V3).offset({
-                                                        let place = &raw mut inside0.n;
-                                                        let old = *place;
-                                                        *place += 1;
+                                                    inside0.q[{
+                                                        let old = inside0.n;
+                                                        inside0.n += 1;
                                                         old
                                                     }
-                                                        as isize)) = cross0;
-                                                    (*(&raw mut rest.q as *mut V3).offset({
-                                                        let place = &raw mut rest.n;
-                                                        let old = *place;
-                                                        *place += 1;
+                                                        as usize] = cross0;
+                                                    rest.q[{
+                                                        let old = rest.n;
+                                                        rest.n += 1;
                                                         old
                                                     }
-                                                        as isize)) = cross0;
+                                                        as usize] = cross0;
                                                 }
                                             }
                                             k += 1;
@@ -1839,9 +1779,8 @@ unsafe extern "C" fn split_stone_triangle(data: *mut c_void, a: V3, b: V3, c: V3
                 break 'cycle1;
             }
             part = *(*split).stack.offset({
-                let place = &raw mut (*split).count;
-                *place -= 1;
-                *place
+                (*split).count -= 1;
+                (*split).count
             } as isize);
         }
         if false {
@@ -1859,7 +1798,7 @@ unsafe fn stone_model(s: *mut Scene, t: *mut Counter, base: f64, rgb: u32) {
         top: t,
         emit: (*s).triangle,
         user: (*s).user,
-        ..zeroed()
+        ..Default::default()
     };
     split.finish = (resize(
         null_mut::<c_void>(),
@@ -1878,7 +1817,7 @@ unsafe fn stone_model(s: *mut Scene, t: *mut Counter, base: f64, rgb: u32) {
             i += 1;
         }
     }
-    (*s).triangle = split_stone_triangle as *mut c_void;
+    (*s).triangle = Triangle::new(split_stone_triangle);
     (*s).user = &raw mut split as *mut c_void;
     stone(s, t, base, rgb);
     (*s).triangle = split.emit;
@@ -1977,10 +1916,10 @@ pub unsafe extern "C" fn kitchen_model(s: *mut Scene, level: *mut Json) {
                     base: z,
                     box_: finish0(s, c.owner, c"box".as_ptr().cast_mut(), 12697789u32),
                     door: finish0(s, c.owner, c"door".as_ptr().cast_mut(), 15987439u32),
-                    ..zeroed()
+                    ..Default::default()
                 };
                 let panel: Panel = Panel {
-                    a: *(&raw mut (*f).pts as *mut V).offset(3isize),
+                    a: (*f).pts[3],
                     u: c.u,
                     n: c.d,
                     width: (*f).width,
@@ -2029,7 +1968,7 @@ pub unsafe extern "C" fn kitchen_model(s: *mut Scene, level: *mut Json) {
                 cabinet_trim(
                     &raw mut m,
                     panel,
-                    zeroed::<CabinetEnds>(),
+                    CabinetEnds::default(),
                     -(*f).depth,
                     0.0f64,
                     -toe,

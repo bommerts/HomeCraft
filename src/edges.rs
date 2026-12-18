@@ -26,7 +26,7 @@ struct Incident {
     pub normal: V3,
 }
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Sweep {
     pub events: *mut EndPoint,
     pub edges: *mut Incident,
@@ -34,7 +34,7 @@ struct Sweep {
     pub cap: i32,
 }
 const MAX_EDGE_FACES: i32 = 500000;
-static mut tolerance: f64 = unsafe { (1.0f64 / 32.0f64) };
+static mut tolerance: f64 = (1.0f64 / 32.0f64);
 unsafe fn hash_vertex(mut hash: u32, p: V3) -> u32 {
     let mut values: [f32; 3] = [p.x as f32, p.y as f32, p.z as f32];
     {
@@ -88,9 +88,8 @@ pub unsafe extern "C" fn edge_triangle(mesh: *mut FeatureMesh, a: V3, b: V3, c: 
     }
     (*mesh).hash = hash_vertex(hash_vertex(hash_vertex((*mesh).hash, a), b), c);
     (*(*mesh).faces.offset({
-        let place = &raw mut (*mesh).n;
-        let old = *place;
-        *place += 1;
+        let old = (*mesh).n;
+        (*mesh).n += 1;
         old
     } as isize)) = FeatureFace {
         p: [a, b, c],
@@ -127,7 +126,7 @@ unsafe fn line_direction(a: V3, b: V3) -> V3 {
     let mut v0: V3 = plus(b, times(a, -1i32 as f64));
     let len: f64 = sqrt(dot3(v0, v0));
     if (len < tolerance || !(fpclassify(2, 1, -1i32, -2i32, 0, len as f64) <= 0)) {
-        return zeroed::<V3>();
+        return V3::default();
     }
     v0 = times(v0, 1.0f64 / len);
     let eps: f64 = 1e-06f64;
@@ -150,9 +149,8 @@ unsafe fn index_mesh(mesh: *mut FeatureMesh, out: *mut EdgeIndex) -> i32 {
                     let mut j: i32 = 0;
                     'cycle2: while j < 3 {
                         {
-                            let a: V3 = *(&raw mut (*f).p as *mut V3).offset(j as isize);
-                            let b: V3 =
-                                *(&raw mut (*f).p as *mut V3).offset(((j + 1) % 3) as isize);
+                            let a: V3 = (*f).p[j as usize];
+                            let b: V3 = (*f).p[((j + 1) % 3) as usize];
                             let d: V3 = line_direction(a, b);
                             if dot3(d, d) < 0.5f64 {
                                 {
@@ -172,9 +170,8 @@ unsafe fn index_mesh(mesh: *mut FeatureMesh, out: *mut EdgeIndex) -> i32 {
                                 }
                             }
                             (*out.offset({
-                                let place = &raw mut n;
-                                let old = *place;
-                                *place += 1;
+                                let old = n;
+                                n += 1;
                                 old
                             } as isize)) = EdgeIndex {
                                 key: [
@@ -207,7 +204,7 @@ unsafe fn index_mesh(mesh: *mut FeatureMesh, out: *mut EdgeIndex) -> i32 {
     return n;
 }
 
-unsafe fn at_distance(origin: V3, dir: V3, t: f64) -> V3 {
+fn at_distance(origin: V3, dir: V3, t: f64) -> V3 {
     return plus(origin, times(dir, t));
 }
 
@@ -218,7 +215,7 @@ unsafe fn crease(s: *mut Sweep, count0: i32) -> bool {
     if count0 <= 1 {
         return count0 == 1;
     }
-    let mut live: [V3; 96] = [zeroed::<V3>(); 96];
+    let mut live: [V3; 96] = [V3::default(); 96];
     let mut copies: [i32; 96] = [0; 96];
     let mut n: i32 = 0;
     {
@@ -232,7 +229,7 @@ unsafe fn crease(s: *mut Sweep, count0: i32) -> bool {
                     let mut j: i32 = 0;
                     'cycle2: while j < n {
                         {
-                            let d: f64 = dot3(v0, *(&raw mut live as *mut V3).offset(j as isize));
+                            let d: f64 = dot3(v0, live[j as usize]);
                             if d < (-0.9995f64) {
                                 opposite = j;
                                 break 'cycle2;
@@ -251,26 +248,21 @@ unsafe fn crease(s: *mut Sweep, count0: i32) -> bool {
                         *place
                     } == 0
                     {
-                        (*(&raw mut live as *mut V3).offset(opposite as isize)) = *(&raw mut live
-                            as *mut V3)
-                            .offset({
-                                let place = &raw mut n;
-                                *place -= 1;
-                                *place
-                            } as isize);
-                        (*(&raw mut copies as *mut i32).offset(opposite as isize)) =
-                            *(&raw mut copies as *mut i32).offset(n as isize);
+                        live[opposite as usize] = live[{
+                            n -= 1;
+                            n
+                        } as usize];
+                        copies[opposite as usize] = copies[n as usize];
                     }
                 } else if same >= 0 {
-                    *(&raw mut copies as *mut i32).offset(same as isize) += 1;
+                    copies[same as usize] += 1;
                 } else if (n < ((size_of::<[V3; 96]>() / size_of::<V3>()) as i32)) {
-                    (*(&raw mut live as *mut V3).offset(n as isize)) = v0;
-                    (*(&raw mut copies as *mut i32).offset({
-                        let place = &raw mut n;
-                        let old = *place;
-                        *place += 1;
+                    live[n as usize] = v0;
+                    copies[{
+                        let old = n;
+                        n += 1;
                         old
-                    } as isize)) = 1;
+                    } as usize] = 1;
                 } else {
                     return true;
                 }
@@ -279,7 +271,7 @@ unsafe fn crease(s: *mut Sweep, count0: i32) -> bool {
         }
     }
     if n <= 1 {
-        return n != 0 && (*(&raw mut copies as *mut i32).offset(0isize)) == 1;
+        return n != 0 && copies[0] == 1;
     }
     {
         let mut i: i32 = 0;
@@ -287,11 +279,7 @@ unsafe fn crease(s: *mut Sweep, count0: i32) -> bool {
             {
                 let mut j: i32 = 0;
                 while j < i {
-                    if (dot3(
-                        *(&raw mut live as *mut V3).offset(i as isize),
-                        *(&raw mut live as *mut V3).offset(j as isize),
-                    ) < cutoff)
-                    {
+                    if (dot3(live[i as usize], live[j as usize]) < cutoff) {
                         return true;
                     }
                     j += 1;
@@ -313,8 +301,8 @@ unsafe fn sweep_line(
 ) -> i32 {
     let f: *mut FeatureFace = faces.offset(((*index).index / 3) as isize);
     let j: i32 = (*index).index % 3;
-    let a: V3 = *(&raw mut (*f).p as *mut V3).offset(j as isize);
-    let b: V3 = *(&raw mut (*f).p as *mut V3).offset(((j + 1) % 3) as isize);
+    let a: V3 = (*f).p[j as usize];
+    let b: V3 = (*f).p[((j + 1) % 3) as usize];
     if n == 1 {
         transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, V3, V3)>(draw)(context, a, b);
         return 1;
@@ -343,22 +331,15 @@ unsafe fn sweep_line(
             {
                 let k: i32 = (*index.offset(i as isize)).index;
                 let face: *mut FeatureFace = faces.offset((k / 3) as isize);
-                let t: f64 = dot3(
-                    *(&raw mut (*face).p as *mut V3).offset((k % 3) as isize),
-                    dir,
-                );
-                let u: f64 = dot3(
-                    *(&raw mut (*face).p as *mut V3).offset(((k + 1) % 3) as isize),
-                    dir,
-                );
+                let t: f64 = dot3((*face).p[(k % 3) as usize], dir);
+                let u: f64 = dot3((*face).p[((k + 1) % 3) as usize], dir);
                 (*(*s).edges.offset(i as isize)) = Incident {
                     pos: -1i32,
                     normal: (*face).normal,
                 };
                 (*(*s).events.offset({
-                    let place = &raw mut num_events;
-                    let old = *place;
-                    *place += 1;
+                    let old = num_events;
+                    num_events += 1;
                     old
                 } as isize)) = EndPoint {
                     t: fmin(t, u),
@@ -366,9 +347,8 @@ unsafe fn sweep_line(
                     start: true,
                 };
                 (*(*s).events.offset({
-                    let place = &raw mut num_events;
-                    let old = *place;
-                    *place += 1;
+                    let old = num_events;
+                    num_events += 1;
                     old
                 } as isize)) = EndPoint {
                     t: fmax(t, u),
@@ -406,25 +386,22 @@ unsafe fn sweep_line(
             let here: f64 = (*(*s).events.offset(i as isize)).t;
             while (i < num_events && (*(*s).events.offset(i as isize)).t <= here + tolerance) {
                 let e: EndPoint = *(*s).events.offset({
-                    let place = &raw mut i;
-                    let old = *place;
-                    *place += 1;
+                    let old = i;
+                    i += 1;
                     old
                 } as isize);
                 let pos: i32 = (*(*s).edges.offset(e.index as isize)).pos;
                 if e.start {
                     (*(*s).edges.offset(e.index as isize)).pos = live;
                     (*(*s).active.offset({
-                        let place = &raw mut live;
-                        let old = *place;
-                        *place += 1;
+                        let old = live;
+                        live += 1;
                         old
                     } as isize)) = e.index;
                 } else if pos >= 0 {
                     let last: i32 = *(*s).active.offset({
-                        let place = &raw mut live;
-                        *place -= 1;
-                        *place
+                        live -= 1;
+                        live
                     } as isize);
                     (*(*s).active.offset(pos as isize)) = last;
                     (*(*s).edges.offset(last as isize)).pos = pos;
@@ -461,7 +438,7 @@ pub unsafe extern "C" fn feature_edges(
             (3usize * ((*mesh).n as usize) * size_of::<EdgeIndex>()),
         ) as *mut EdgeIndex);
         let n: i32 = index_mesh(mesh, index);
-        let mut s: Sweep = zeroed::<Sweep>();
+        let mut s: Sweep = Sweep::default();
         {
             let mut i: i32 = 0;
             while i < n {
@@ -494,7 +471,7 @@ pub unsafe extern "C" fn feature_edges(
     free((*mesh).faces as *mut c_void);
     (*mesh) = FeatureMesh {
         limited: (*mesh).limited,
-        ..zeroed()
+        ..Default::default()
     };
     return segments;
 }
@@ -545,7 +522,7 @@ pub unsafe extern "C" fn sketch_edge(context: *mut c_void, a: V3, b: V3) {
                 let phase: f64 = random_ink(s) * 3.141592653589793f64 * 2.0f64;
                 let phase2: f64 = random_ink(s) * 3.141592653589793f64 * 2.0f64;
                 let drift: f64 = (random_ink(s) - 0.5f64) * (*s).amplitude * 0.8f64 * (pass as f64);
-                let mut last: V3 = zeroed::<V3>();
+                let mut last: V3 = V3::default();
                 {
                     let mut j: i32 = 0;
                     while j <= pieces {

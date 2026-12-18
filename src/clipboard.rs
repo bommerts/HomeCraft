@@ -1,48 +1,46 @@
 use crate::*;
-static mut groups: [*mut i8; 40] = unsafe {
-    [
-        c"walls".as_ptr().cast_mut(),
-        c"objects".as_ptr().cast_mut(),
-        c"roomTags".as_ptr().cast_mut(),
-        c"dimensions".as_ptr().cast_mut(),
-        c"annotations".as_ptr().cast_mut(),
-        c"planSchedules".as_ptr().cast_mut(),
-        c"cadShapes".as_ptr().cast_mut(),
-        c"cadBlocks".as_ptr().cast_mut(),
-        c"cadImports".as_ptr().cast_mut(),
-        c"stairs".as_ptr().cast_mut(),
-        c"decks".as_ptr().cast_mut(),
-        c"countertops".as_ptr().cast_mut(),
-        c"backsplashes".as_ptr().cast_mut(),
-        c"beams".as_ptr().cast_mut(),
-        c"mepRuns".as_ptr().cast_mut(),
-        c"paved".as_ptr().cast_mut(),
-        c"roofPlanes".as_ptr().cast_mut(),
-        c"walkPaths".as_ptr().cast_mut(),
-        c"sunAngles".as_ptr().cast_mut(),
-        c"cameras".as_ptr().cast_mut(),
-        c"slabs".as_ptr().cast_mut(),
-        c"piers".as_ptr().cast_mut(),
-        c"ceilingPlanes".as_ptr().cast_mut(),
-        c"framingLines".as_ptr().cast_mut(),
-        c"framingMembers".as_ptr().cast_mut(),
-        c"moldingPolylines".as_ptr().cast_mut(),
-        c"cornerTrims".as_ptr().cast_mut(),
-        c"propertyLines".as_ptr().cast_mut(),
-        c"fences".as_ptr().cast_mut(),
-        c"terrainWalls".as_ptr().cast_mut(),
-        c"wallRegions".as_ptr().cast_mut(),
-        c"gableLines".as_ptr().cast_mut(),
-        c"dormers".as_ptr().cast_mut(),
-        c"skylights".as_ptr().cast_mut(),
-        c"openings".as_ptr().cast_mut(),
-        c"wires".as_ptr().cast_mut(),
-        c"terrain.lines".as_ptr().cast_mut(),
-        c"terrain.points".as_ptr().cast_mut(),
-        c"terrain.modifiers".as_ptr().cast_mut(),
-        c"terrain.breaks".as_ptr().cast_mut(),
-    ]
-};
+const GROUPS: [*mut i8; 40] = [
+    c"walls".as_ptr().cast_mut(),
+    c"objects".as_ptr().cast_mut(),
+    c"roomTags".as_ptr().cast_mut(),
+    c"dimensions".as_ptr().cast_mut(),
+    c"annotations".as_ptr().cast_mut(),
+    c"planSchedules".as_ptr().cast_mut(),
+    c"cadShapes".as_ptr().cast_mut(),
+    c"cadBlocks".as_ptr().cast_mut(),
+    c"cadImports".as_ptr().cast_mut(),
+    c"stairs".as_ptr().cast_mut(),
+    c"decks".as_ptr().cast_mut(),
+    c"countertops".as_ptr().cast_mut(),
+    c"backsplashes".as_ptr().cast_mut(),
+    c"beams".as_ptr().cast_mut(),
+    c"mepRuns".as_ptr().cast_mut(),
+    c"paved".as_ptr().cast_mut(),
+    c"roofPlanes".as_ptr().cast_mut(),
+    c"walkPaths".as_ptr().cast_mut(),
+    c"sunAngles".as_ptr().cast_mut(),
+    c"cameras".as_ptr().cast_mut(),
+    c"slabs".as_ptr().cast_mut(),
+    c"piers".as_ptr().cast_mut(),
+    c"ceilingPlanes".as_ptr().cast_mut(),
+    c"framingLines".as_ptr().cast_mut(),
+    c"framingMembers".as_ptr().cast_mut(),
+    c"moldingPolylines".as_ptr().cast_mut(),
+    c"cornerTrims".as_ptr().cast_mut(),
+    c"propertyLines".as_ptr().cast_mut(),
+    c"fences".as_ptr().cast_mut(),
+    c"terrainWalls".as_ptr().cast_mut(),
+    c"wallRegions".as_ptr().cast_mut(),
+    c"gableLines".as_ptr().cast_mut(),
+    c"dormers".as_ptr().cast_mut(),
+    c"skylights".as_ptr().cast_mut(),
+    c"openings".as_ptr().cast_mut(),
+    c"wires".as_ptr().cast_mut(),
+    c"terrain.lines".as_ptr().cast_mut(),
+    c"terrain.points".as_ptr().cast_mut(),
+    c"terrain.modifiers".as_ptr().cast_mut(),
+    c"terrain.breaks".as_ptr().cast_mut(),
+];
 #[no_mangle]
 pub unsafe extern "C" fn drawing_entity(p: *mut Json, identifier: *mut i8) -> *mut Json {
     if identifier.is_null() || (*identifier) == 0 {
@@ -52,10 +50,7 @@ pub unsafe extern "C" fn drawing_entity(p: *mut Json, identifier: *mut i8) -> *m
         let mut k: i32 = 0;
         while (k < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let o: *mut Json = find_id(
-                    property(p, *(&raw mut groups as *mut *mut i8).offset(k as isize)),
-                    identifier,
-                );
+                let o: *mut Json = find_id(property(p, GROUPS[k as usize]), identifier);
                 if !o.is_null() {
                     return o;
                 }
@@ -217,20 +212,18 @@ const DRAWING: i32 = 5;
 const STYLE: i32 = 6;
 const NOTE_TYPE: i32 = 7;
 const ASSET_COUNT: i32 = 8;
-static mut asset_keys: [*mut i8; 8] = unsafe {
-    [
-        c"textures".as_ptr().cast_mut(),
-        c"customMaterials".as_ptr().cast_mut(),
-        c"wallTypes".as_ptr().cast_mut(),
-        c"userLayers".as_ptr().cast_mut(),
-        c"cadBlockDefs".as_ptr().cast_mut(),
-        c"cadData".as_ptr().cast_mut(),
-        c"textStyles".as_ptr().cast_mut(),
-        c"noteTypes".as_ptr().cast_mut(),
-    ]
-};
+const ASSET_KEYS: [*mut i8; 8] = [
+    c"textures".as_ptr().cast_mut(),
+    c"customMaterials".as_ptr().cast_mut(),
+    c"wallTypes".as_ptr().cast_mut(),
+    c"userLayers".as_ptr().cast_mut(),
+    c"cadBlockDefs".as_ptr().cast_mut(),
+    c"cadData".as_ptr().cast_mut(),
+    c"textStyles".as_ptr().cast_mut(),
+    c"noteTypes".as_ptr().cast_mut(),
+];
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct ClipAssets {
     pub source: *mut Json,
     pub dest: *mut Json,
@@ -246,7 +239,7 @@ unsafe fn asset_list(p: *mut Json, kind: i32) -> *mut Json {
         } else {
             p
         },
-        *(&raw mut asset_keys as *mut *mut i8).offset(kind as isize),
+        ASSET_KEYS[kind as usize],
     );
 }
 
@@ -297,7 +290,7 @@ unsafe fn save_definition(assets: *mut ClipAssets, kind: i32, draft: *mut Json) 
     if kind == FINISH {
         return transfer_finish(dest, draft, (*assets).external);
     }
-    let key: *mut i8 = *(&raw mut asset_keys as *mut *mut i8).offset(kind as isize);
+    let key: *mut i8 = ASSET_KEYS[kind as usize];
     let mut parent: *mut Json = dest;
     if kind == STYLE || kind == NOTE_TYPE {
         parent = ensure(dest, c"settings".as_ptr().cast_mut(), OBJECT);
@@ -376,7 +369,7 @@ unsafe fn link_asset(
         return true;
     }
     let key: *mut i8 = original.offset(n as isize);
-    let map: *mut Json = *(&raw mut (*assets).mapped as *mut *mut Json).offset(kind as isize);
+    let map: *mut Json = (*assets).mapped[kind as usize];
     if get(map, key).is_null() {
         if ((*assets).paste as i32) != 0
             && !(*assets).external
@@ -557,12 +550,12 @@ unsafe fn transfer_assets(dest: *mut Json, source: *mut Json, paste: bool) -> bo
         paste: paste,
         external: (paste as i32) != 0
             && num(clip, c"instance".as_ptr().cast_mut()) != (app.doc.instance as f64),
-        ..zeroed()
+        ..Default::default()
     };
     {
         let mut k: i32 = 0;
         while k < ASSET_COUNT {
-            (*(&raw mut assets.mapped as *mut *mut Json).offset(k as isize)) = node(OBJECT);
+            assets.mapped[k as usize] = node(OBJECT);
             k += 1;
         }
     }
@@ -583,18 +576,11 @@ unsafe fn transfer_assets(dest: *mut Json, source: *mut Json, paste: bool) -> bo
         while ((ok as i32) != 0 && g < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32))
         {
             {
-                let items: *mut Json =
-                    get(clip, *(&raw mut groups as *mut *mut i8).offset(g as isize));
+                let items: *mut Json = get(clip, GROUPS[g as usize]);
                 ok = transfer_fields(&raw mut assets, items, ASSET_COUNT);
-                let block: bool = strcmp(
-                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                    c"cadBlocks".as_ptr().cast_mut(),
-                ) == 0;
+                let block: bool = strcmp(GROUPS[g as usize], c"cadBlocks".as_ptr().cast_mut()) == 0;
                 if (block as i32) != 0
-                    || strcmp(
-                        *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                        c"cadImports".as_ptr().cast_mut(),
-                    ) == 0
+                    || strcmp(GROUPS[g as usize], c"cadImports".as_ptr().cast_mut()) == 0
                 {
                     {
                         let mut i: i32 = 0;
@@ -621,7 +607,7 @@ unsafe fn transfer_assets(dest: *mut Json, source: *mut Json, paste: bool) -> bo
     {
         let mut k: i32 = 0;
         while k < ASSET_COUNT {
-            drop(*(&raw mut assets.mapped as *mut *mut Json).offset(k as isize));
+            drop(assets.mapped[k as usize]);
             k += 1;
         }
     }
@@ -642,18 +628,9 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
         let mut g: i32 = 0;
         'cycle1: while (g < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
             {
-                let a: *mut Json =
-                    property(p, *(&raw mut groups as *mut *mut i8).offset(g as isize));
-                let out: *mut Json = put(
-                    clip,
-                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                    node(ARRAY),
-                );
-                if strcmp(
-                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                    c"wires".as_ptr().cast_mut(),
-                ) == 0
-                {
+                let a: *mut Json = property(p, GROUPS[g as usize]);
+                let out: *mut Json = put(clip, GROUPS[g as usize], node(ARRAY));
+                if strcmp(GROUPS[g as usize], c"wires".as_ptr().cast_mut()) == 0 {
                     {
                         g += 1;
                         continue 'cycle1;
@@ -680,10 +657,8 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                     *place
                                 };
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"framingMembers".as_ptr().cast_mut(),
-                            ) == 0
+                            if strcmp(GROUPS[g as usize], c"framingMembers".as_ptr().cast_mut())
+                                == 0
                                 && strncmp(
                                     text(o, c"owner".as_ptr().cast_mut()),
                                     c"wall:".as_ptr().cast_mut(),
@@ -701,11 +676,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                     *place
                                 };
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"wallRegions".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"wallRegions".as_ptr().cast_mut()) == 0 {
                                 take = selected(host(p, o));
                             } else if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
                                 {
@@ -732,14 +703,9 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                 };
                             }
                             if (cutting as i32) != 0
-                                && (strcmp(
-                                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                    c"dormers".as_ptr().cast_mut(),
-                                ) == 0
-                                    || strcmp(
-                                        *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                        c"skylights".as_ptr().cast_mut(),
-                                    ) == 0)
+                                && (strcmp(GROUPS[g as usize], c"dormers".as_ptr().cast_mut()) == 0
+                                    || strcmp(GROUPS[g as usize], c"skylights".as_ptr().cast_mut())
+                                        == 0)
                                 && (*text(o, c"planeId".as_ptr().cast_mut()) as i32) != 0
                             {
                                 {
@@ -760,10 +726,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                 }
                             }
                             push(out, copy(o));
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"openings".as_ptr().cast_mut(),
-                            ) == 0
+                            if strcmp(GROUPS[g as usize], c"openings".as_ptr().cast_mut()) == 0
                                 && !host(p, o).is_null()
                             {
                                 setpt(
@@ -772,11 +735,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                     along(host(p, o), num(o, c"offset".as_ptr().cast_mut())),
                                 );
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"roofPlanes".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"roofPlanes".as_ptr().cast_mut()) == 0 {
                                 setnum(
                                     ensure(clip, c"roofElevations".as_ptr().cast_mut(), OBJECT),
                                     id(o),
@@ -789,12 +748,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
                                     ),
                                 );
                             }
-                            clip_appearance(
-                                clip,
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                o,
-                                o,
-                            );
+                            clip_appearance(clip, GROUPS[g as usize], o, o);
                         }
                         i += 1;
                     }
@@ -827,10 +781,7 @@ pub unsafe extern "C" fn selection_clip(cutting: bool) -> *mut Json {
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32)) {
-            total += count(get(
-                clip,
-                *(&raw mut groups as *mut *mut i8).offset(i as isize),
-            ));
+            total += count(get(clip, GROUPS[i as usize]));
             i += 1;
         }
     }
@@ -862,7 +813,7 @@ pub unsafe extern "C" fn clear_clipboard() {
     drop(app.clipboard);
     app.clipboard = null_mut::<Json>();
     free(app.paste.points as *mut c_void);
-    app.paste = zeroed::<PasteOutline>();
+    app.paste = PasteOutline::default();
 }
 
 #[no_mangle]
@@ -881,7 +832,7 @@ pub unsafe extern "C" fn copy_selection(cutting: bool) -> bool {
 pub unsafe extern "C" fn object_group_name(index: i32) -> *mut i8 {
     return (if (index >= 0 && index < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32))
     {
-        (*(&raw mut groups as *mut *mut i8).offset(index as isize))
+        GROUPS[index as usize]
     } else {
         null_mut::<i8>()
     });
@@ -901,8 +852,7 @@ pub unsafe extern "C" fn erase_group_item(group: *mut i8, o: *mut Json) {
             let mut k: i32 = 0;
             while (k < ((size_of::<[*mut i8; 2]>() / size_of::<*mut i8>()) as i32)) {
                 {
-                    let items: *mut Json =
-                        get(plan(), *(&raw mut keys as *mut *mut i8).offset(k as isize));
+                    let items: *mut Json = get(plan(), keys[k as usize]);
                     {
                         let mut j: i32 = count(items) - 1;
                         while j >= 0 {
@@ -944,10 +894,7 @@ pub unsafe extern "C" fn erase_selection() {
         let mut g: i32 = (((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32) - 1);
         while g >= 0 {
             {
-                let a: *mut Json = property(
-                    plan(),
-                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                );
+                let a: *mut Json = property(plan(), GROUPS[g as usize]);
                 {
                     let mut i: i32 = count(a) - 1;
                     'cycle3: while i >= 0 {
@@ -960,10 +907,7 @@ pub unsafe extern "C" fn erase_selection() {
                                 }
                             }
                             toggle_selection(o);
-                            erase_group_item(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                o,
-                            );
+                            erase_group_item(GROUPS[g as usize], o);
                         }
                         i -= 1;
                     }
@@ -1101,13 +1045,8 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
         while (g < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32) && (ok as i32) != 0)
         {
             {
-                let src: *mut Json =
-                    get(clip, *(&raw mut groups as *mut *mut i8).offset(g as isize));
-                let ids: *mut Json = ensure(
-                    typed,
-                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                    OBJECT,
-                );
+                let src: *mut Json = get(clip, GROUPS[g as usize]);
+                let ids: *mut Json = ensure(typed, GROUPS[g as usize], OBJECT);
                 {
                     let mut i: i32 = 0;
                     'cycle2: while i < count(src) {
@@ -1115,11 +1054,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                             let o: *mut Json = at(src, i);
                             let mut from: *mut i8 = null_mut::<i8>();
                             let mut to: *mut i8 = null_mut::<i8>();
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"wires".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"wires".as_ptr().cast_mut()) == 0 {
                                 from = wire_end(clip, items, text(o, c"from".as_ptr().cast_mut()));
                                 to = wire_end(clip, items, text(o, c"to".as_ptr().cast_mut()));
                                 if (*from) == 0 || (*to) == 0 {
@@ -1130,10 +1065,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                 }
                             }
                             if (reuse_rooms as i32) != 0
-                                && strcmp(
-                                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                    c"roomTags".as_ptr().cast_mut(),
-                                ) == 0
+                                && strcmp(GROUPS[g as usize], c"roomTags".as_ptr().cast_mut()) == 0
                             {
                                 let existing: *mut Json = existing_room(o, delta);
                                 if !existing.is_null() {
@@ -1149,21 +1081,20 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                 }
                             }
                             let c: *mut Json = (if strncmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
+                                GROUPS[g as usize],
                                 c"terrain.".as_ptr().cast_mut(),
                                 8usize,
                             ) == 0
                             {
                                 create(
                                     terrain_edit(),
-                                    (*(&raw mut groups as *mut *mut i8).offset(g as isize))
-                                        .offset(8isize),
+                                    GROUPS[g as usize].offset(8isize),
                                     null_mut::<i8>(),
                                 )
                             } else {
                                 create(
                                     p,
-                                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
+                                    GROUPS[g as usize],
                                     if !get(o, c"levelId".as_ptr().cast_mut()).is_null() {
                                         level_id()
                                     } else {
@@ -1208,28 +1139,18 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                     unset(c, c"elecWall".as_ptr().cast_mut());
                                 }
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"cameras".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"cameras".as_ptr().cast_mut()) == 0 {
                                 camera_paste(p, c, o);
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"sunAngles".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"sunAngles".as_ptr().cast_mut()) == 0 {
                                 setstr(
                                     c,
                                     c"levelId".as_ptr().cast_mut(),
                                     solar_level(p, floor_data()),
                                 );
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"framingMembers".as_ptr().cast_mut(),
-                            ) == 0
+                            if strcmp(GROUPS[g as usize], c"framingMembers".as_ptr().cast_mut())
+                                == 0
                             {
                                 let owner: *mut i8 = text(o, c"owner".as_ptr().cast_mut());
                                 let key: *mut i8 = strchr(owner, 58);
@@ -1273,18 +1194,10 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                     update_number(at(geometry, 4), (*at(geometry, 4)).number + dy);
                                 }
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"mepRuns".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"mepRuns".as_ptr().cast_mut()) == 0 {
                                 unset(c, c"auto".as_ptr().cast_mut());
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"roofPlanes".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"roofPlanes".as_ptr().cast_mut()) == 0 {
                                 setbool(c, c"auto".as_ptr().cast_mut(), false);
                                 unset(c, c"edited".as_ptr().cast_mut());
                                 unset(c, c"dormerId".as_ptr().cast_mut());
@@ -1316,11 +1229,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                         ),
                                 );
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"gableLines".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"gableLines".as_ptr().cast_mut()) == 0 {
                                 relink_gable(c, openings);
                             }
                             if !get(c, c"planeId".as_ptr().cast_mut()).is_null()
@@ -1332,11 +1241,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                     text(planes, text(c, c"planeId".as_ptr().cast_mut())),
                                 );
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"wallRegions".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"wallRegions".as_ptr().cast_mut()) == 0 {
                                 {
                                     let mut end: i32 = 0;
                                     while end < 2 {
@@ -1364,11 +1269,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                     }
                                 }
                             }
-                            if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"dimensions".as_ptr().cast_mut(),
-                            ) == 0
-                            {
+                            if strcmp(GROUPS[g as usize], c"dimensions".as_ptr().cast_mut()) == 0 {
                                 dim_detach_auto(c);
                                 translate_body(c, delta);
                             } else if (!get(c, c"n".as_ptr().cast_mut()).is_null()
@@ -1389,7 +1290,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                 if (*new_host) != 0 {
                                     setstr(c, c"wallId".as_ptr().cast_mut(), new_host);
                                 } else if strcmp(
-                                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
+                                    GROUPS[g as usize],
                                     c"openings".as_ptr().cast_mut(),
                                 ) == 0
                                 {
@@ -1406,10 +1307,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                             } else if !from.is_null() && !to.is_null() {
                                 setstr(c, c"from".as_ptr().cast_mut(), from);
                                 setstr(c, c"to".as_ptr().cast_mut(), to);
-                            } else if strcmp(
-                                *(&raw mut groups as *mut *mut i8).offset(g as isize),
-                                c"walls".as_ptr().cast_mut(),
-                            ) == 0
+                            } else if strcmp(GROUPS[g as usize], c"walls".as_ptr().cast_mut()) == 0
                             {
                                 setpt(
                                     c,
@@ -1457,7 +1355,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                             let layer: *mut i8 = text(
                                 get(
                                     get(clip, c"objectLayers".as_ptr().cast_mut()),
-                                    *(&raw mut groups as *mut *mut i8).offset(g as isize),
+                                    GROUPS[g as usize],
                                 ),
                                 id(o),
                             );
@@ -1496,8 +1394,7 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                             && j < ((size_of::<[*mut i8; 40]>() / size_of::<*mut i8>()) as i32))
                         {
                             {
-                                let group: *mut i8 =
-                                    *(&raw mut groups as *mut *mut i8).offset(j as isize);
+                                let group: *mut i8 = GROUPS[j as usize];
                                 if strcmp(type_, entity_type(group)) == 0
                                     || strcmp(type_, group) == 0
                                     || (strcmp(type_, c"mepRun".as_ptr().cast_mut()) == 0
@@ -1646,13 +1543,12 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                                             n = 0;
                                             prefix = len;
                                         }
-                                        (*(&raw mut owners as *mut *mut i8).offset({
-                                            let place = &raw mut n;
-                                            let old = *place;
-                                            *place += 1;
+                                        owners[{
+                                            let old = n;
+                                            n += 1;
                                             old
                                         }
-                                            as isize)) = str(a);
+                                            as usize] = str(a);
                                     }
                                     k += 1;
                                 }
@@ -1666,15 +1562,13 @@ unsafe fn paste_entities(delta: V, reuse_rooms: bool) -> bool {
                     let mut j: i32 = 0;
                     while j < n {
                         {
-                            let size: usize = strlen(tail)
-                                + strlen(*(&raw mut owners as *mut *mut i8).offset(j as isize))
-                                + 1usize;
+                            let size: usize = strlen(tail) + strlen(owners[j as usize]) + 1usize;
                             let key: *mut i8 = (resize(null_mut::<c_void>(), size) as *mut i8);
                             snprintf(
                                 key,
                                 size,
                                 c"%s%s".as_ptr().cast_mut(),
-                                *(&raw mut owners as *mut *mut i8).offset(j as isize),
+                                owners[j as usize],
                                 tail,
                             );
                             put(get(p, c"materials".as_ptr().cast_mut()), key, copy(m));
