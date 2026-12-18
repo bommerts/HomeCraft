@@ -1546,13 +1546,13 @@ pub unsafe extern "C" fn recovery_dialog(mut startup: bool) -> bool {
             return false;
         }
         let rows = recovery_rows(&found);
-        let n = choose_item(
-            null_mut(),
-            wide_ptr!("Recover Auto Save"),
-            rows.0,
+        let n = ChoicePrompt::read(
+            wide_str!("Recover Auto Save"),
+            PlanRef::from_raw(rows.0),
             0,
-            wide_ptr!("Review"),
-        );
+            wide_str!("Review"),
+        )
+        .show(null_mut());
         std::mem::drop(rows);
         let Some(copy) = usize::try_from(n).ok().and_then(|n| found.get(n)) else {
             return false;

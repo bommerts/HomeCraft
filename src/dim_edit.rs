@@ -1028,17 +1028,17 @@ unsafe fn choose_extension(l: *mut DimLayout, segment: bool) -> i32 {
         }
     }
     let i: i32 = (if count(rows) > 1 {
-        choose_item(
-            null_mut::<c_void>(),
+        ChoicePrompt::read(
             if (segment as i32) != 0 {
-                wide_ptr!("Select Segment")
+                wide_str!("Select Segment")
             } else {
-                wide_ptr!("Select Extension")
+                wide_str!("Select Extension")
             },
-            rows,
+            PlanRef::from_raw(rows),
             best,
-            wide_ptr!("Edit"),
+            wide_str!("Edit"),
         )
+        .show(null_mut::<c_void>())
     } else {
         (if count(rows) != 0 { 0 } else { (-1i32) })
     });

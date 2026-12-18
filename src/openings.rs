@@ -3256,13 +3256,13 @@ unsafe fn opening_default() -> i32 {
             i += 1;
         }
     }
-    let n: i32 = choose_item(
-        null_mut::<c_void>(),
-        wide_ptr!("Door and Window Defaults"),
-        rows,
+    let n: i32 = ChoicePrompt::read(
+        wide_str!("Door and Window Defaults"),
+        PlanRef::from_raw(rows),
         0,
-        wide_ptr!("Edit"),
-    );
+        wide_str!("Edit"),
+    )
+    .show(null_mut::<c_void>());
     drop(rows);
     return n;
 }
@@ -3531,13 +3531,13 @@ pub unsafe extern "C" fn opening_defaults_for(cmd: i32) {
                 types[other as usize].label,
                 c"For doors in exterior walls.".as_ptr().cast_mut(),
             );
-            let which: i32 = choose_item(
-                null_mut::<c_void>(),
-                wide_ptr!("Door Defaults"),
-                rows,
+            let which: i32 = ChoicePrompt::read(
+                wide_str!("Door Defaults"),
+                PlanRef::from_raw(rows),
                 0,
-                wide_ptr!("Edit"),
-            );
+                wide_str!("Edit"),
+            )
+            .show(null_mut::<c_void>());
             drop(rows);
             if which < 0 {
                 return;
@@ -3654,13 +3654,13 @@ pub unsafe extern "C" fn opening_specification(o: *mut Json) -> bool {
         let n: i32 = (if (visiting_specs() as i32) != 0 {
             0
         } else {
-            choose_item(
-                null_mut::<c_void>(),
-                wide_ptr!("Mulled Unit"),
-                rows,
+            ChoicePrompt::read(
+                wide_str!("Mulled Unit"),
+                PlanRef::from_raw(rows),
                 0,
-                wide_ptr!("Edit"),
+                wide_str!("Edit"),
             )
+            .show(null_mut::<c_void>())
         });
         drop(rows);
         if n == 0 {

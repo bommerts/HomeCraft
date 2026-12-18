@@ -3497,13 +3497,13 @@ unsafe fn trim_reload(d: *mut TrimEditor, mut focus: i32) {
 
 unsafe fn choose_covering(owner: *mut c_void) -> *mut Json {
     let rows: *mut Json = get(trim_data(scene_library()), c"coverings".as_ptr().cast_mut());
-    let k: i32 = choose_item(
-        owner,
-        wide_ptr!("Wall Coverings"),
-        rows,
+    let k: i32 = ChoicePrompt::read(
+        wide_str!("Wall Coverings"),
+        PlanRef::from_raw(rows),
         0,
-        wide_ptr!("Use"),
-    );
+        wide_str!("Use"),
+    )
+    .show(owner);
     return copy(get(at(rows, k), c"covering".as_ptr().cast_mut()));
 }
 
@@ -5180,13 +5180,13 @@ pub unsafe extern "C" fn molding_click(mut pos: V) -> bool {
             NAMES[profile_kind(PlanRef::from_raw(pr)) as usize],
         );
         item_rows(rows, list);
-        k = choose_item(
-            null_mut::<c_void>(),
-            wide_ptr!("Replace Moldings"),
-            rows,
+        k = ChoicePrompt::read(
+            wide_str!("Replace Moldings"),
+            PlanRef::from_raw(rows),
             k,
-            wide_ptr!("Replace"),
-        );
+            wide_str!("Replace"),
+        )
+        .show(null_mut::<c_void>());
         drop(list);
         drop(rows);
     }

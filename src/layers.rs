@@ -865,21 +865,21 @@ unsafe fn layer_props(mode: i32) {
         (if mode == LAYER_PAINT && (panel_visible(P_PROPERTIES) as i32) != 0 && current > 0 {
             current
         } else {
-            choose_item(
-                null_mut::<c_void>(),
+            ChoicePrompt::read(
                 if mode == LAYER_PAINT {
-                    wide_ptr!("Paint Layer")
+                    wide_str!("Paint Layer")
                 } else {
-                    wide_ptr!("Layer Display Options")
+                    wide_str!("Layer Display Options")
                 },
-                rows,
+                PlanRef::from_raw(rows),
                 current,
                 if mode == ENTITY_LAYER {
-                    wide_ptr!("Assign")
+                    wide_str!("Assign")
                 } else {
-                    wide_ptr!("Select")
+                    wide_str!("Select")
                 },
             )
+            .show(null_mut::<c_void>())
         });
     if choice == 0 {
         new_layer(mode == LAYER_PAINT);
@@ -949,13 +949,13 @@ unsafe fn layer_presets() {
             i += 1;
         }
     }
-    let which: i32 = choose_item(
-        null_mut::<c_void>(),
-        wide_ptr!("Saved Plan Views"),
-        rows,
+    let which: i32 = ChoicePrompt::read(
+        wide_str!("Saved Plan Views"),
+        PlanRef::from_raw(rows),
         0,
-        wide_ptr!("Continue"),
-    );
+        wide_str!("Continue"),
+    )
+    .show(null_mut::<c_void>());
     drop(rows);
     layer_set_action(which, true);
 }

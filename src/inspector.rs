@@ -48,82 +48,183 @@ pub unsafe extern "C" fn list_row(rows: *mut Json, label0: *mut i8, hint: *mut i
     return row;
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Chooser {
-    pub rows: *mut Json,
-    pub selected: i32,
-    pub title: *mut u16,
-    pub button: *mut u16,
-    pub filter: Option<FilterRows>,
-    pub layout: DialogLayout,
-}
-unsafe fn describe(h: *mut c_void, c: *mut Chooser) {
-    let row: *mut Json = at((*c).rows, list_index(h));
-    let mut hint: [u16; 1024] = [0; 1024];
-    write_wide(&mut hint, PlanRef::from_raw(row).text(c"hint"));
-    SetDlgItemTextW(
-        h,
-        12,
-        if !row.is_null() {
-            (&raw mut hint as *mut u16)
-        } else {
-            wide_ptr!("No matches")
-        },
-    );
-    EnableWindow(
-        GetDlgItem(h, 1),
-        (!row.is_null() && !flag(row, c"disabled".as_ptr().cast_mut())) as i32,
-    );
+fn chooser_caption(text: &[u16]) -> Vec<u16> {
+    text.iter()
+        .copied()
+        .take_while(|&ch| ch != 0)
+        .chain([0])
+        .collect()
 }
 
-unsafe fn filter_list(h: *mut c_void, c: *mut Chooser) {
-    let mut query: [u16; 256] = [0; 256];
-    GetDlgItemTextW(
-        h,
-        10,
-        &raw mut query as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-    );
-    SendDlgItemMessageW(h, 11, 11u32, 0u64, 0i64);
-    SendDlgItemMessageW(h, 11, 388u32, 0u64, 0i64);
-    let mut selected0: i32 = 0;
-    if let Some(filter) = (*c).filter {
-        while count((*c).rows) != 0 {
-            remove_at((*c).rows, count((*c).rows) - 1);
-        }
-        filter((*c).rows, &raw mut query as *mut u16);
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count((*c).rows) {
-            {
-                let row: *mut Json = at((*c).rows, i);
-                let mut title: [u16; 1024] = [0; 1024];
-                let mut hint: [u16; 1024] = [0; 1024];
-                write_wide(&mut title, PlanRef::from_raw(row).text(c"label"));
-                if (*c).filter.is_none()
-                    && !contains_text(&raw mut title as *mut u16, &raw mut query as *mut u16)
-                {
-                    write_wide(&mut hint, PlanRef::from_raw(row).text(c"hint"));
-                    if !contains_text(&raw mut hint as *mut u16, &raw mut query as *mut u16) {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                }
-                let index: i32 = list_add(h, &raw mut title as *mut u16, i);
-                if (*c).selected == i {
-                    selected0 = index;
-                }
-            }
-            i += 1;
+fn choice_title(text: &CStr) -> Box<[u16]> {
+    // Match the original control's 1024-unit conversion limit, including
+    // its empty result if a label does not fit. Retain only the used part.
+    let mut title = [0u16; 1024];
+    write_wide(&mut title, text);
+    let end = title.iter().position(|&ch| ch == 0).unwrap_or(1023);
+    title[..=end].into()
+}
+
+pub(crate) struct ListChoice {
+    title: Box<[u16]>,
+    hint: Box<[u16]>,
+    value: i32,
+    enabled: bool,
+}
+
+impl ListChoice {
+    pub(crate) fn new(title: &CStr, hint: &CStr, value: i32, enabled: bool) -> Self {
+        Self {
+            title: choice_title(title),
+            hint: choice_title(hint),
+            value,
+            enabled,
         }
     }
-    SendDlgItemMessageW(h, 11, 390u32, selected0 as u64, 0i64);
-    SendDlgItemMessageW(h, 11, 11u32, 1u64, 0i64);
-    InvalidateRect(GetDlgItem(h, 11), null_mut::<tagRECT>(), 1);
+
+    fn rows(source: PlanRef<'_>) -> Vec<Self> {
+        source
+            .children()
+            .enumerate()
+            .map(|(index, r)| {
+                Self::new(
+                    r.text(c"label"),
+                    r.text(c"hint"),
+                    index as i32,
+                    !r.is_null() && !r.flag(c"disabled"),
+                )
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct ChoicePrompt {
+    title: Vec<u16>,
+    button: Option<Vec<u16>>,
+    entries: Vec<ListChoice>,
+    selected: i32,
+    generate: Option<Box<dyn Fn(&[u16]) -> Vec<ListChoice>>>,
+    layout: DialogLayout,
+}
+
+impl ChoicePrompt {
+    pub(crate) fn new(
+        title: &[u16],
+        entries: Vec<ListChoice>,
+        selected: i32,
+        button: &[u16],
+    ) -> Self {
+        Self {
+            title: chooser_caption(title),
+            button: Some(chooser_caption(button)),
+            entries,
+            selected,
+            generate: None,
+            layout: DialogLayout::default(),
+        }
+    }
+
+    /// Finish reading every source before Windows starts pumping messages.
+    pub(crate) fn read(title: &[u16], source: PlanRef<'_>, selected: i32, button: &[u16]) -> Self {
+        Self::new(title, ListChoice::rows(source), selected, button)
+    }
+
+    pub(crate) fn filtered(
+        mut self,
+        generate: impl Fn(&[u16]) -> Vec<ListChoice> + 'static,
+    ) -> Self {
+        self.generate = Some(Box::new(generate));
+        self
+    }
+
+    fn entry(&self, index: i32) -> Option<&ListChoice> {
+        self.entries.get(usize::try_from(index).ok()?)
+    }
+
+    fn result(&self, code: i64) -> i32 {
+        code.checked_sub(1)
+            .and_then(|i| i32::try_from(i).ok())
+            .and_then(|i| self.entry(i))
+            .filter(|r| r.enabled)
+            .map_or(-1, |r| r.value)
+    }
+
+    /// # Safety
+    /// The owner is null or a live window on the calling editor thread.
+    pub(crate) unsafe fn show(self, owner: *mut c_void) -> i32 {
+        if visiting_specs() || !on_editor_thread() {
+            return -1;
+        }
+        let _guard = EditorGuard::enter();
+        let owner = if owner.is_null() {
+            app().main.get()
+        } else {
+            owner
+        };
+        let list = Rc::new(RefCell::new(self));
+        let callback = list.clone();
+        // SAFETY: run_dialog retires the binding before returning. A
+        // recursive change while filtering cannot reuse a partial list.
+        let code = unsafe {
+            run_dialog(owner, 206, move |window, msg, wp, lp| {
+                if !window.is_live() {
+                    return 0;
+                }
+                let Ok(mut list) = callback.try_borrow_mut() else {
+                    return 0;
+                };
+                chooser_proc(window, &mut list, msg, wp, lp)
+            })
+        };
+        let list = list.borrow();
+        list.result(code)
+    }
+}
+
+unsafe fn describe(h: *mut c_void, c: &ChoicePrompt) {
+    let entry = c.entry(list_index(h));
+    let title = entry.map_or_else(|| wide_ptr!("No matches"), |r| r.hint.as_ptr().cast_mut());
+    SetDlgItemTextW(h, 12, title);
+    EnableWindow(GetDlgItem(h, 1), entry.is_some_and(|r| r.enabled) as i32);
+}
+
+unsafe fn filter_list(window: DialogWindow<'_>, c: &mut ChoicePrompt) {
+    let h = window.handle;
+    let mut query = [0u16; 256];
+    let n = GetDlgItemTextW(h, 10, query.as_mut_ptr(), query.len() as i32);
+    if let Some(generate) = &c.generate {
+        c.entries = generate(&query[..(n as usize).min(query.len() - 1)]);
+    }
+    if !window.is_live() {
+        return;
+    }
+    SendDlgItemMessageW(h, 11, 11, 0, 0);
+    SendDlgItemMessageW(h, 11, 388, 0, 0);
+    let mut selected = 0;
+    for (index, entry) in c.entries.iter().enumerate() {
+        if !window.is_live() {
+            return;
+        }
+        if c.generate.is_none()
+            && !contains_text(entry.title.as_ptr().cast_mut(), query.as_mut_ptr())
+            && !contains_text(entry.hint.as_ptr().cast_mut(), query.as_mut_ptr())
+        {
+            continue;
+        }
+        let Ok(index) = i32::try_from(index) else {
+            break;
+        };
+        let row = list_add(h, entry.title.as_ptr().cast_mut(), index);
+        if c.selected == index {
+            selected = row;
+        }
+    }
+    if !window.is_live() {
+        return;
+    }
+    SendDlgItemMessageW(h, 11, 390, selected as u64, 0);
+    SendDlgItemMessageW(h, 11, 11, 1, 0);
+    InvalidateRect(GetDlgItem(h, 11), null_mut(), 1);
     describe(h, c);
 }
 
@@ -146,21 +247,18 @@ unsafe extern "C" fn list_keys(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-unsafe extern "C" fn chooser_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64 {
-    let mut c: *mut Chooser = (GetWindowLongPtrW(
-        h,
-        ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-    ) as *mut Chooser);
-    if msg == 272u32 {
-        c = lp as *mut Chooser;
-        SetWindowLongPtrW(
-            h,
-            ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
-            lp,
-        );
-        SetWindowTextW(h, (*c).title);
-        if !(*c).button.is_null() {
-            SetDlgItemTextW(h, 1, (*c).button);
+unsafe fn chooser_proc(
+    window: DialogWindow<'_>,
+    c: &mut ChoicePrompt,
+    msg: u32,
+    wp: u64,
+    lp: i64,
+) -> i64 {
+    let h = window.handle;
+    if msg == 272 {
+        SetWindowTextW(h, c.title.as_mut_ptr());
+        if let Some(button) = &mut c.button {
+            SetDlgItemTextW(h, 1, button.as_mut_ptr());
         }
         SendDlgItemMessageW(h, 10, 197u32, 255u64, 0i64);
         SetWindowSubclass(GetDlgItem(h, 10), list_keys, 1u64, 0u64);
@@ -186,28 +284,28 @@ unsafe extern "C" fn chooser_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                 flags: MOVE_X | MOVE_Y,
             },
         ];
-        (*c).layout = dialog_layout(h, &anchors);
-        filter_list(h, c);
+        c.layout = dialog_layout(h, &anchors);
+        filter_list(window, c);
         return 1i64;
     }
-    if !c.is_null() && (resize_dialog(h, (*c).layout, msg, wp, lp) as i32) != 0 {
+    if resize_dialog(h, c.layout, msg, wp, lp) {
         return 1i64;
     }
-    if c.is_null() || msg != 273u32 {
+    if msg != 273 {
         return 0i64;
     }
     let control: i32 = ((wp & 65535u64) as u16) as i32;
     let event: i32 = (((wp >> 16) & 65535u64) as u16) as i32;
     if control == 10 && event == 768 {
-        filter_list(h, c);
+        filter_list(window, c);
     } else if control == 11 && event == 1 {
         describe(h, c);
     } else if control == 2 {
         EndDialog(h, 0i64);
     } else if control == 1 || (control == 11 && event == 2) {
         let index: i32 = list_index(h);
-        if index >= 0 && !flag(at((*c).rows, index), c"disabled".as_ptr().cast_mut()) {
-            EndDialog(h, (index + 1) as i64);
+        if c.entry(index).is_some_and(|row| row.enabled) {
+            EndDialog(h, i64::from(index) + 1);
         }
     } else {
         return 0i64;
@@ -215,6 +313,9 @@ unsafe extern "C" fn chooser_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
     return 1i64;
 }
 
+/// # Safety
+/// The owner and terminated strings are borrowed for this call. The
+/// row array is read once before displaying the dialog.
 #[no_mangle]
 pub unsafe extern "C" fn choose_item(
     owner: *mut c_void,
@@ -223,9 +324,13 @@ pub unsafe extern "C" fn choose_item(
     initial: i32,
     button: *mut u16,
 ) -> i32 {
-    return choose_filtered(owner, title, rows, initial, button, None);
+    unsafe { choose_filtered(owner, title, rows, initial, button, None) }
 }
 
+/// # Safety
+/// All native inputs must remain valid through this synchronous call.
+/// An optional filter gets exclusive use of rows and a temporary query.
+/// Neither may be freed or retained by the filter.
 #[no_mangle]
 pub unsafe extern "C" fn choose_filtered(
     owner: *mut c_void,
@@ -235,29 +340,48 @@ pub unsafe extern "C" fn choose_filtered(
     button: *mut u16,
     filter: Option<FilterRows>,
 ) -> i32 {
-    if visiting_specs() {
-        return -1i32;
+    if rows.is_null() || visiting_specs() || !on_editor_thread() {
+        return -1;
     }
-    let mut c: Chooser = Chooser {
-        rows: rows,
-        selected: initial,
-        title: title,
-        button: button,
-        filter: filter,
-        ..Default::default()
+    // SAFETY: all strings and displayed columns are copied before dispatch.
+    let mut prompt = unsafe {
+        ChoicePrompt::read(
+            wide_units(title),
+            PlanRef::from_raw(rows),
+            initial,
+            wide_units(button),
+        )
     };
-    let r: i64 = native_dialog(
-        app().instance.get(),
-        (206u16 as u64) as *mut u16,
-        if !owner.is_null() {
-            owner
-        } else {
-            app().main.get()
-        },
-        chooser_proc,
-        &raw mut c as i64,
-    );
-    return if r > 0i64 { ((r as i32) - 1) } else { (-1i32) };
+    if button.is_null() {
+        prompt.button = None;
+    }
+    if let Some(filter) = filter {
+        prompt = prompt.filtered(move |query| {
+            // SAFETY: the modal callback borrows this native array only
+            // until the result columns have been copied.
+            unsafe { rebuild_choices(rows, query, filter) }
+        });
+    }
+    unsafe { prompt.show(owner) }
+}
+
+/// # Safety
+/// rows is an editable list lent to filter for one synchronous call.
+/// The callback must release its borrows on return.
+unsafe fn rebuild_choices(rows: *mut Json, query: &[u16], filter: FilterRows) -> Vec<ListChoice> {
+    let mut query = chooser_caption(query);
+    {
+        // SAFETY: the chooser has exclusive use between callbacks.
+        let mut edit = unsafe { PlanEdit::from_raw(rows) };
+        for index in (0..edit.view().count()).rev() {
+            edit.remove(index);
+        }
+    }
+    // SAFETY: the edit has ended. Copy labels immediately after return.
+    unsafe {
+        filter(rows, query.as_mut_ptr());
+        ListChoice::rows(PlanRef::from_raw(rows))
+    }
 }
 
 unsafe fn parse_scalar(mut s: *mut i8, value: *mut f64, factor: bool) -> bool {
@@ -3746,5 +3870,46 @@ mod inspector_session_tests {
         assert!(String::from_utf16(&clipped).is_ok());
         let name: Vec<_> = "Details".encode_utf16().collect();
         assert_eq!(page_title(&name, 2), wide_str!("Details (2)"));
+    }
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_live_enabled_item_can_be_returned_from_a_chooser() {
+        let mut source = json::Owned::from_bytes(
+            br#"[{"label":"Available","hint":"One"},{"label":"Disabled","disabled":true}]"#,
+        )
+        .unwrap();
+        let prompt = ChoicePrompt::read(wide_str!("Pick"), source.view(), 0, wide_str!("Run"));
+        source.edit().remove(0);
+        std::mem::drop(source);
+        assert_eq!(&*prompt.entry(0).unwrap().title, wide_str!("Available"));
+        assert_eq!(&*prompt.entry(0).unwrap().hint, wide_str!("One"));
+        assert_eq!(prompt.result(1), 0);
+        for value in [i64::MIN, -1, 0, 2, 3, i64::MAX] {
+            assert_eq!(prompt.result(value), -1);
+        }
+        assert!(prompt.entry(-1).is_none());
+    }
+
+    #[test]
+    fn the_native_filter_sees_empty_rows_and_a_terminated_query() {
+        unsafe extern "C" fn filter(rows: *mut Json, query: *mut u16) {
+            // SAFETY: only invoked below with a private empty array.
+            unsafe {
+                if count(rows) == 0 && wide_units(query) == [65, 66] {
+                    list_row(rows, c"Found".as_ptr().cast_mut(), null_mut());
+                }
+            }
+        }
+        let mut rows = json::Owned::from_bytes(br#"[{"label":"Old"}]"#).unwrap();
+        let mut query = chooser_caption(&[65, 66, 0, 67]);
+        // SAFETY: the callback only appends to this local array.
+        unsafe { rebuild_choices(rows.as_mut_ptr(), &mut query, filter) };
+        assert_eq!(rows.view().count(), 1);
+        assert_eq!(rows.view().at(0).text(c"label"), c"Found");
     }
 }

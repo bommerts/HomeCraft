@@ -1,5 +1,5 @@
 use crate::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 
 // Some commands have several names. Keep the original order for lookup in both directions.
 static BINDINGS: &[(&CStr, i32)] = &[
@@ -721,7 +721,7 @@ static BINDINGS: &[(&CStr, i32)] = &[
     (c"cameras.recordAlongPath", WALK_SELECTED_FILE),
 ];
 
-fn command_for(library: PlanRef<'_>, name: &[u8]) -> i32 {
+pub(crate) fn command_for(library: PlanRef<'_>, name: &[u8]) -> i32 {
     if name == b"panel.layers" {
         return DOCK_FIRST + P_LAYERS;
     }
@@ -823,193 +823,256 @@ fn standard_commands_work_before_loading_a_catalog() {
     assert_eq!(action_label(empty, -1), c"Edit plan");
 }
 
+/// A read of the current shortcut tables. No token or preference is
+/// retained across an edit, a window message, or a switch of documents.
+#[derive(Clone, Copy)]
+pub(crate) struct ShortcutMap<'a> {
+    pub(crate) library: PlanRef<'a>,
+    prefs: PlanRef<'a>,
+    view: i32,
+}
+
+impl<'a> ShortcutMap<'a> {
+    pub(crate) fn new(library: PlanRef<'a>, prefs: PlanRef<'a>, view: i32) -> Self {
+        Self {
+            library,
+            prefs,
+            view,
+        }
+    }
+
+    fn custom(self) -> PlanRef<'a> {
+        self.prefs.field(c"hotkeys")
+    }
+
+    fn bindings(self, action: PlanRef<'a>) -> PlanRef<'a> {
+        let custom = self.custom().field(action.id());
+        if custom.kind() == ARRAY {
+            return custom;
+        }
+        if self.prefs.is(c"hotkeyPreset", c"classic") {
+            let classic = action.field(c"classicKeys");
+            if !classic.is_null() {
+                return classic;
+            }
+        }
+        let keys = action.field(c"keys");
+        if !keys.is_null() {
+            keys
+        } else {
+            self.library.field(c"actionKeys").field(action.id())
+        }
+    }
+
+    pub(crate) fn caption(self, action: PlanRef<'a>) -> &'a CStr {
+        let keys = self.bindings(action);
+        let actions = self.library.field(c"actions");
+        let id = action.id();
+        for token in keys
+            .children()
+            .map(|k| k.as_text())
+            .filter(|k| !k.is_empty())
+        {
+            let taken = self.custom().children().any(|list| {
+                let Some(other) = list.key() else {
+                    return false;
+                };
+                if id == other || !has_binding(list, token) {
+                    return false;
+                }
+                let entry = actions.find_id(other);
+                !entry.is_null()
+                    && allowed(entry, self.view)
+                    && command_for(self.library, other.to_bytes())
+                        != command_for(self.library, id.to_bytes())
+            });
+            if !taken {
+                return match token.to_bytes() {
+                    b"NumAdd" => c"Num +",
+                    b"NumSub" => c"Num -",
+                    b"PageUp" => c"PgUp",
+                    b"PageDown" => c"PgDn",
+                    b"Delete" => c"Del",
+                    b"Insert" => c"Ins",
+                    _ => token,
+                };
+            }
+        }
+        c""
+    }
+
+    fn resolve(self, token: &CStr, mut selected_cad: impl FnMut() -> bool) -> i32 {
+        let actions = self.library.field(c"actions");
+        let custom = self.custom();
+        for list in custom.children() {
+            let Some(name) = list.key() else { continue };
+            if !has_binding(list, token) {
+                continue;
+            }
+            let action = actions.find_id(name);
+            if !action.is_null() && allowed(action, self.view) {
+                return command_for(self.library, action.id().to_bytes());
+            }
+        }
+        let classic = self.prefs.is(c"hotkeyPreset", c"classic");
+        let mut best = 0;
+        let mut priority = i32::MAX;
+        for action in actions.children() {
+            let mut rank = action.number(c"keyRank", 1000.) as i32;
+            if rank >= priority {
+                continue;
+            }
+            if !has_binding(action.field(c"keys"), token)
+                && !has_binding(action.field(c"silentKeys"), token)
+            {
+                if !classic
+                    || (self.view != PLAN_VIEW && action.is(c"category", c"tool"))
+                    || !has_binding(action.field(c"classicKeys"), token)
+                {
+                    continue;
+                }
+                rank = rank.saturating_add(2000);
+            }
+            if rank >= priority
+                || !custom.field(action.id()).is_null()
+                || !allowed(action, self.view)
+            {
+                continue;
+            }
+            let cmd = command_for(self.library, action.id().to_bytes());
+            if cmd == 0 || (cmd == ADD_BREAK && selected_cad()) {
+                continue;
+            }
+            best = cmd;
+            priority = rank;
+        }
+        best
+    }
+}
+
+fn has_binding(keys: PlanRef<'_>, token: &CStr) -> bool {
+    keys.children().any(|k| {
+        k.as_text()
+            .to_bytes()
+            .eq_ignore_ascii_case(token.to_bytes())
+    })
+}
+
+/// # Safety
+/// On the editor thread, supply a live action. The returned read-only
+/// array is borrowed until the action, library or preferences change.
 #[no_mangle]
 pub unsafe extern "C" fn action_keys(action: *mut Json) -> *mut Json {
-    let custom: *mut Json = get(
-        get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut()),
-        id(action),
-    );
-    if !custom.is_null() && (*custom).kind == ARRAY {
-        return custom;
+    // SAFETY: nothing dispatches between reading and resolving the keys.
+    unsafe {
+        let map = ShortcutMap::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().prefs.get()),
+            0,
+        );
+        map.bindings(PlanRef::from_raw(action)).as_ptr().cast_mut()
     }
-    let mut keys: *mut Json = (if (is(
-        app().prefs.get(),
-        c"hotkeyPreset".as_ptr().cast_mut(),
-        c"classic".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        get(action, c"classicKeys".as_ptr().cast_mut())
+}
+
+fn action_choice(keys: ShortcutMap<'_>, action: PlanRef<'_>, label: &CStr, cmd: i32) -> ListChoice {
+    let menu = action.text(c"menu");
+    let menu = if !menu.is_empty() {
+        menu
+    } else if action.is(c"category", c"tool") {
+        c"Draw"
+    } else if action.is(c"category", c"edit") {
+        c"Edit"
     } else {
-        null_mut::<Json>()
-    });
-    if keys.is_null() {
-        keys = get(action, c"keys".as_ptr().cast_mut());
-    }
-    return if !keys.is_null() {
-        keys
-    } else {
-        get(
-            get(scene_library().data, c"actionKeys".as_ptr().cast_mut()),
-            id(action),
-        )
+        c"Tools"
     };
-}
-
-unsafe fn add_action_row(rows: *mut Json, a: *mut Json, label: *mut i8, cmd: i32) {
-    let mut menu: *mut i8 = text(a, c"menu".as_ptr().cast_mut());
-    let shortcut: *mut i8 = hotkey_text(a);
-    if (*menu) == 0 {
-        menu = if (is(
-            a,
-            c"category".as_ptr().cast_mut(),
-            c"tool".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"Draw".as_ptr().cast_mut()
-        } else {
-            (if (is(
-                a,
-                c"category".as_ptr().cast_mut(),
-                c"edit".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"Edit".as_ptr().cast_mut()
-            } else {
-                c"Tools".as_ptr().cast_mut()
-            })
-        };
-    }
-    let mut name: [i8; 1024] = [0; 1024];
-    snprintf(
-        &raw mut name as *mut i8,
-        size_of::<[i8; 1024]>(),
-        c"%s   /   %s%s%s".as_ptr().cast_mut(),
-        menu,
-        label,
-        if (*shortcut as i32) != 0 {
-            c"      ".as_ptr().cast_mut()
-        } else {
-            c"".as_ptr().cast_mut()
-        },
-        shortcut,
-    );
-    let r: *mut Json = list_row(
-        rows,
-        &raw mut name as *mut i8,
-        if cmd != 0 {
-            text(a, c"hint".as_ptr().cast_mut())
-        } else {
-            c"This command is not available right now."
-                .as_ptr()
-                .cast_mut()
-        },
-    );
-    if cmd == 0 {
-        setbool(r, c"disabled".as_ptr().cast_mut(), true);
-    }
-    setnum(r, c"cmd".as_ptr().cast_mut(), cmd as f64);
-}
-
-unsafe extern "C" fn tool_rows(rows: *mut Json, query: *mut u16) {
-    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
-    let mut matches: [*mut Json; 14] = [null_mut::<Json>(); 14];
-    let n: i32 = (if (*query as i32) != 0 {
-        tool_matches(
-            query,
-            &raw mut matches as *mut *mut Json,
-            ((size_of::<[*mut Json; 14]>() / size_of::<*mut Json>()) as i32),
-        )
+    let shortcut = keys.caption(action);
+    let spacer = if shortcut.is_empty() { c"" } else { c"      " };
+    let name = joined_label(&[menu, c"   /   ", label, spacer, shortcut]);
+    let hint = if cmd != 0 {
+        action.text(c"hint")
     } else {
-        count(actions)
-    });
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let a: *mut Json = if (*query as i32) != 0 {
-                    matches[i as usize]
-                } else {
-                    at(actions, i)
-                };
-                let label: *mut i8 = text(a, c"search".as_ptr().cast_mut());
-                let cmd: i32 = command_id(id(a));
-                if (*label) == 0 || cmd == 0 || cmd == TOOL_SEARCH || cmd == EDIT_SEARCH {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                add_action_row(
-                    rows,
-                    a,
-                    label,
-                    toolbar_child_info(id(a), null_mut::<u16>(), false, null_mut::<bool>()),
-                );
-            }
-            i += 1;
-        }
-    }
+        c"This command is not available right now."
+    };
+    ListChoice::new(&name, hint, cmd, cmd != 0)
 }
 
+/// Preserve the native 1024-byte search label limit, even for a malformed
+/// input whose last UTF-8 code point crosses the boundary.
+pub(crate) fn joined_label(parts: &[&CStr]) -> CString {
+    let bytes: Vec<_> = parts
+        .iter()
+        .flat_map(|s| s.to_bytes().iter().copied())
+        .take(1023)
+        .collect();
+    CString::new(bytes).unwrap_or_default()
+}
+
+unsafe fn tool_choices(query: &[u16]) -> Vec<ListChoice> {
+    let keys = ShortcutMap::new(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(app().prefs.get()),
+        shortcut_context(),
+    );
+    let actions = keys.library.field(c"actions");
+    let indices = if query.is_empty() {
+        (0..actions.count()).collect()
+    } else {
+        matching_tools(query, keys.library, TOOL_MATCH_LIMIT as usize)
+    };
+    let mut rows = Vec::new();
+    for index in indices {
+        let a = actions.at(index);
+        let label = a.text(c"search");
+        let cmd = command_for(keys.library, a.id().to_bytes());
+        if label.is_empty() || matches!(cmd, 0 | TOOL_SEARCH | EDIT_SEARCH) {
+            continue;
+        }
+        // SAFETY: the toolbar query only checks availability on this thread.
+        let enabled = unsafe {
+            toolbar_child_info(a.id().as_ptr().cast_mut(), null_mut(), false, null_mut())
+        };
+        rows.push(action_choice(keys, a, label, enabled));
+    }
+    rows
+}
+
+/// # Safety
+/// Use the current editor thread while the command catalog is loaded.
 #[no_mangle]
 pub unsafe extern "C" fn search_action(edit: bool) -> i32 {
-    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
-    let rows: *mut Json = node(ARRAY);
-    if edit {
-        let mut list: [EditAction; 128] = [EditAction::default(); 128];
-        let n_actions: i32 = edit_actions(
-            &raw mut list as *mut EditAction,
-            ((size_of::<[EditAction; 128]>() / size_of::<EditAction>()) as i32),
-        );
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < n_actions {
-                {
-                    let item: EditAction = list[i as usize];
-                    if item.cmd == 0
-                        || !item.enabled
-                        || item.cmd == EDIT_SEARCH
-                        || item.cmd == TOOL_SEARCH
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let a: *mut Json = find_id(actions, id(item.definition));
-                    add_action_row(
-                        rows,
-                        a,
-                        text(item.definition, c"label".as_ptr().cast_mut()),
-                        item.cmd,
-                    );
-                }
-                i += 1;
-            }
-        }
+    if visiting_specs() || !on_editor_thread() {
+        return 0;
     }
-    let n: i32 = choose_filtered(
-        null_mut::<c_void>(),
-        if (edit as i32) != 0 {
-            wide_ptr!("Edit Selection")
-        } else {
-            wide_ptr!("Tool Search")
-        },
-        rows,
-        0,
-        wide_ptr!("Run"),
-        (if (edit as i32) != 0 {
-            None
-        } else {
-            Some(tool_rows)
-        }),
-    );
-    let cmd: i32 = num(at(rows, n), c"cmd".as_ptr().cast_mut()) as i32;
-    drop(rows);
-    return cmd;
+    let prompt = if edit {
+        let mut list = [EditAction::default(); 128];
+        // SAFETY: edit_actions writes at most the supplied number of entries.
+        let count = unsafe { edit_actions(list.as_mut_ptr(), list.len() as i32) };
+        let keys = ShortcutMap::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().prefs.get()),
+            shortcut_context(),
+        );
+        let actions = keys.library.field(c"actions");
+        let mut rows = Vec::new();
+        for item in list.iter().take(count.max(0) as usize) {
+            if !item.enabled || matches!(item.cmd, 0 | EDIT_SEARCH | TOOL_SEARCH) {
+                continue;
+            }
+            let def = PlanRef::from_raw(item.definition);
+            rows.push(action_choice(
+                keys,
+                actions.find_id(def.id()),
+                def.text(c"label"),
+                item.cmd,
+            ));
+        }
+        ChoicePrompt::new(wide_str!("Edit Selection"), rows, 0, wide_str!("Run"))
+    } else {
+        ChoicePrompt::new(wide_str!("Tool Search"), Vec::new(), 0, wide_str!("Run"))
+            .filtered(|query| unsafe { tool_choices(query) })
+    };
+    // SAFETY: the modal editor resolves its own default owner.
+    unsafe { prompt.show(null_mut()) }.max(0)
 }
 
 #[repr(C)]
@@ -1342,16 +1405,11 @@ pub unsafe extern "C" fn normalize_key(mut input: *mut i8, out: *mut i8) -> bool
 }
 
 unsafe fn matches_key(keys: *mut Json, key: *mut i8) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(keys) {
-            if _stricmp(str(at(keys, i)), key) == 0 {
-                return true;
-            }
-            i += 1;
-        }
+    if key.is_null() {
+        return false;
     }
-    return false;
+    // SAFETY: the legacy editor lends this key and the list for comparison.
+    unsafe { has_binding(PlanRef::from_raw(keys), CStr::from_ptr(key)) }
 }
 
 fn allowed(a: PlanRef<'_>, view: i32) -> bool {
@@ -1401,97 +1459,22 @@ pub extern "C" fn shortcut_context() -> i32 {
     };
 }
 
+/// # Safety
+/// Pass a terminated shortcut token on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn shortcut_token(view: i32, token: *mut i8) -> i32 {
-    let actions: *mut Json = get(scene_library().data, c"actions".as_ptr().cast_mut());
-    let custom: *mut Json = get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(custom) {
-            {
-                let list: *mut Json = at(custom, i);
-                if (*list).key.is_null() || !matches_key(list, token) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let action: *mut Json = find_id(actions, (*list).key);
-                if !action.is_null() && (allowed(PlanRef::from_raw(action), view) as i32) != 0 {
-                    return command_id(id(action));
-                }
-            }
-            i += 1;
-        }
+    if token.is_null() {
+        return 0;
     }
-    let classic: bool = is(
-        app().prefs.get(),
-        c"hotkeyPreset".as_ptr().cast_mut(),
-        c"classic".as_ptr().cast_mut(),
-    );
-    let mut best: i32 = 0;
-    let mut priority: i32 = 2147483647;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(actions) {
-            {
-                let a: *mut Json = at(actions, i);
-                let mut rank: i32 = number(a, c"keyRank".as_ptr().cast_mut(), 1000.0f64) as i32;
-                if rank >= priority {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if !matches_key(get(a, c"keys".as_ptr().cast_mut()), token)
-                    && !matches_key(get(a, c"silentKeys".as_ptr().cast_mut()), token)
-                {
-                    if !classic
-                        || (view != PLAN_VIEW
-                            && (is(
-                                a,
-                                c"category".as_ptr().cast_mut(),
-                                c"tool".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0)
-                        || !matches_key(get(a, c"classicKeys".as_ptr().cast_mut()), token)
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    rank += 2000;
-                }
-                if rank >= priority
-                    || !get(custom, id(a)).is_null()
-                    || !allowed(PlanRef::from_raw(a), view)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let cmd: i32 = command_id(id(a));
-                if cmd == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                if cmd == ADD_BREAK && (cad_selected(app().sel.get()) as i32) != 0 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                best = cmd;
-                priority = rank;
-            }
-            i += 1;
-        }
+    // SAFETY: binding lookup only reads the current tables and selection.
+    unsafe {
+        ShortcutMap::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().prefs.get()),
+            view,
+        )
+        .resolve(CStr::from_ptr(token), || cad_selected(app().sel.get()))
     }
-    return best;
 }
 
 #[no_mangle]
@@ -1560,76 +1543,23 @@ pub extern "C" fn alt_graph() -> bool {
     return ((GetKeyState(17) as i32) < 0 && (GetKeyState(165) as i32) < 0);
 }
 
+/// # Safety
+/// Borrow a live command on the editor thread. The result is read-only
+/// and expires on the next edit of the key bindings or command tables.
 #[no_mangle]
 pub unsafe extern "C" fn hotkey_text(a: *mut Json) -> *mut i8 {
-    let bindings0: *mut Json = action_keys(a);
-    let custom: *mut Json = get(app().prefs.get(), c"hotkeys".as_ptr().cast_mut());
-    let mut k: *mut i8 = c"".as_ptr().cast_mut();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(bindings0) {
-            {
-                let token: *mut i8 = str(at(bindings0, i));
-                if (*token) == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut taken: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(custom) {
-                        {
-                            let item: *mut Json = at(custom, j);
-                            if !(*item).key.is_null()
-                                && !(strcmp((*item).key, id(a)) == 0)
-                                && (matches_key(item, token) as i32) != 0
-                            {
-                                let other: *mut Json = find_id(
-                                    get(scene_library().data, c"actions".as_ptr().cast_mut()),
-                                    (*item).key,
-                                );
-                                if !other.is_null()
-                                    && (allowed(PlanRef::from_raw(other), shortcut_context())
-                                        as i32)
-                                        != 0
-                                    && command_id((*item).key) != command_id(id(a))
-                                {
-                                    taken = true;
-                                    break 'cycle2;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if !taken {
-                    k = token;
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
+    // SAFETY: caller keeps the action available through lookup.
+    let view = shortcut_context();
+    unsafe {
+        ShortcutMap::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(app().prefs.get()),
+            view,
+        )
+        .caption(PlanRef::from_raw(a))
+        .as_ptr()
+        .cast_mut()
     }
-    const labels: &[[*mut i8; 2]; 6] = &[
-        [c"NumAdd".as_ptr().cast_mut(), c"Num +".as_ptr().cast_mut()],
-        [c"NumSub".as_ptr().cast_mut(), c"Num -".as_ptr().cast_mut()],
-        [c"PageUp".as_ptr().cast_mut(), c"PgUp".as_ptr().cast_mut()],
-        [c"PageDown".as_ptr().cast_mut(), c"PgDn".as_ptr().cast_mut()],
-        [c"Delete".as_ptr().cast_mut(), c"Del".as_ptr().cast_mut()],
-        [c"Insert".as_ptr().cast_mut(), c"Ins".as_ptr().cast_mut()],
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[[*mut i8; 2]; 6]>() / size_of::<[*mut i8; 2]>()) as i32)) {
-            if strcmp(k, labels[i as usize][0]) == 0 {
-                return labels[i as usize][1];
-            }
-            i += 1;
-        }
-    }
-    return k;
 }
 
 static KEY_VIEWS: [i32; 4] = [PLAN_VIEW, ORBIT_VIEW, SHEETS, ESTIMATE];
@@ -3336,4 +3266,41 @@ pub unsafe extern "C" fn extra_click(p: V) -> bool {
 pub unsafe fn is_library_command(cmd: i32) -> bool {
     cmd >= LIBRARY_ITEM
         && cmd - LIBRARY_ITEM < count(get(scene_library().data, c"items".as_ptr().cast_mut()))
+}
+
+#[cfg(test)]
+mod shortcut_map_tests {
+    use super::*;
+
+    #[test]
+    fn custom_shortcuts_override_defaults_only_in_their_views() {
+        let library=json::Owned::from_bytes(br#"{"actions":[{"id":"wall","scope":"plan","keys":["K","Delete"]},{"id":"door","scope":"model","keys":["K","PageUp"]}]}"#).unwrap();
+        let prefs = json::Owned::from_bytes(br#"{"hotkeys":{"wall":["k"]}}"#).unwrap();
+        let keys = ShortcutMap::new(library.view(), prefs.view(), PLAN_VIEW);
+        let door = library.view().field(c"actions").at(1);
+        assert_eq!(keys.resolve(c"K", || false), EXTERIOR);
+        assert_eq!(keys.caption(door), c"PgUp");
+        let three = ShortcutMap {
+            view: ORBIT_VIEW,
+            ..keys
+        };
+        assert_eq!(three.resolve(c"k", || false), DOOR);
+        assert_eq!(three.caption(door), c"K");
+        assert_eq!(keys.resolve(c"Delete", || false), 0);
+    }
+
+    #[test]
+    fn classic_and_silent_keys_resolve_with_their_original_priority() {
+        let library=json::Owned::from_bytes(br#"{"actions":[{"id":"wall","category":"tool","classicKeys":["F","X"]},{"id":"door","keys":["F"],"silentKeys":["Q"]}]}"#).unwrap();
+        let prefs = json::Owned::from_bytes(br#"{"hotkeyPreset":"classic"}"#).unwrap();
+        let keys = ShortcutMap::new(library.view(), prefs.view(), PLAN_VIEW);
+        assert_eq!(keys.resolve(c"X", || false), EXTERIOR);
+        assert_eq!(keys.resolve(c"F", || false), DOOR);
+        assert_eq!(keys.resolve(c"q", || false), DOOR);
+        let model = ShortcutMap {
+            view: ORBIT_VIEW,
+            ..keys
+        };
+        assert_eq!(model.resolve(c"X", || false), 0);
+    }
 }

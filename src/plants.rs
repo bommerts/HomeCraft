@@ -1590,13 +1590,13 @@ unsafe fn hardiness_dialog() {
             i += 1;
         }
     }
-    let k: i32 = choose_item(
-        null_mut::<c_void>(),
-        wide_ptr!("Plant Hardiness Zones"),
-        rows,
+    let k: i32 = ChoicePrompt::read(
+        wide_str!("Plant Hardiness Zones"),
+        PlanRef::from_raw(rows),
         current,
-        wide_ptr!("Set site zone"),
-    );
+        wide_str!("Set site zone"),
+    )
+    .show(null_mut::<c_void>());
     drop(rows);
     if k < 0 || k > 13 {
         return;

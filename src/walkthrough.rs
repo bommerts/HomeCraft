@@ -1630,13 +1630,13 @@ pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
                 i += 1;
             }
         }
-        let index: i32 = choose_item(
-            null_mut::<c_void>(),
-            wide_ptr!("Walkthrough Paths"),
-            rows,
+        let index: i32 = ChoicePrompt::read(
+            wide_str!("Walkthrough Paths"),
+            PlanRef::from_raw(rows),
             0,
-            wide_ptr!("Choose"),
-        );
+            wide_str!("Choose"),
+        )
+        .show(null_mut::<c_void>());
         drop(rows);
         walk = at(paths, index);
     }

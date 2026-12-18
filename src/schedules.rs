@@ -2324,13 +2324,13 @@ unsafe fn send_schedule(h: *mut c_void, key: *mut i8, sum: bool) -> bool {
                 i += 1;
             }
         }
-        let which: i32 = choose_item(
-            h,
-            wide_ptr!("Send Schedule to Layout"),
-            choices,
+        let which: i32 = ChoicePrompt::read(
+            wide_str!("Send Schedule to Layout"),
+            PlanRef::from_raw(choices),
             0,
-            wide_ptr!("Place"),
-        );
+            wide_str!("Place"),
+        )
+        .show(h);
         drop(choices);
         if which < 0 {
             drop(layout);

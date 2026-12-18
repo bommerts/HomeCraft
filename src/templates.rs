@@ -2749,17 +2749,17 @@ unsafe fn manage_defaults(h: *mut c_void, metric: bool) {
             );
         }
     }
-    let choice: i32 = choose_item(
-        h,
+    let choice: i32 = ChoicePrompt::read(
         if (metric as i32) != 0 {
-            wide_ptr!("My Defaults (Metric)")
+            wide_str!("My Defaults (Metric)")
         } else {
-            wide_ptr!("My Defaults (U.S.)")
+            wide_str!("My Defaults (U.S.)")
         },
-        rows,
+        PlanRef::from_raw(rows),
         0,
-        wide_ptr!("Continue"),
-    );
+        wide_str!("Continue"),
+    )
+    .show(h);
     drop(rows);
     if  choice == 0  {
 confirm_save_defaults(h, plan(), false);

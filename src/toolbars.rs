@@ -1,5 +1,9 @@
 use crate::*;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::CString,
+    rc::Rc,
+};
 fn search_label(action: PlanRef<'_>) -> &std::ffi::CStr {
     for key in [c"search", c"toolbar"] {
         let name = action.text(key);
@@ -174,25 +178,33 @@ fn matching_actions(
     chosen.into_iter().map(|m| m.sequence).collect()
 }
 
+pub(crate) fn matching_tools(query: &[u16], library: PlanRef<'_>, limit: usize) -> Vec<i32> {
+    let Some(search) = ToolQuery::parse(query) else {
+        return Vec::new();
+    };
+    matching_actions(search, library.field(c"actions"), limit, |id| {
+        command_for(library, id.to_bytes()) != 0
+    })
+}
+
+/// # Safety
+/// Provide a terminated query and space for limit action pointers on the
+/// editor thread. Returned entries are read-only and belong to the catalog.
 #[no_mangle]
 pub unsafe extern "C" fn tool_matches(query: *mut u16, out: *mut *mut Json, limit: i32) -> i32 {
     if query.is_null() || out.is_null() || limit <= 0 {
         return 0;
     }
-    // SAFETY: the toolbar supplies a live, terminated UTF-16 query.
-    let line = std::slice::from_raw_parts(query, wcslen(query));
-    let Some(search) = ToolQuery::parse(line) else {
-        return 0;
-    };
-    let actions = get(scene_library().data, c"actions".as_ptr().cast_mut());
-    let results = matching_actions(search, PlanRef::from_raw(actions), limit as usize, |id| {
-        command_id(id.as_ptr().cast_mut()) != 0
-    });
-    // SAFETY: at most limit pointers are written into the caller's output.
-    for (i, &index) in results.iter().enumerate() {
-        out.add(i).write(at(actions, index));
+    // SAFETY: query and this catalog remain live throughout lookup.
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let actions = library.field(c"actions");
+    let matches = matching_tools(unsafe { wide_units(query) }, library, limit as usize);
+    for (i, &index) in matches.iter().enumerate() {
+        // SAFETY: at most limit results, even on a partially initialized
+        // output array. No pointer is retained in the toolbar's own state.
+        unsafe { out.add(i).write(actions.at(index).as_ptr().cast_mut()) };
     }
-    results.len() as i32
+    matches.len() as i32
 }
 
 unsafe fn toolbars() -> *mut Json {
@@ -409,8 +421,7 @@ struct Toolbars {
     parent: Cell<*mut c_void>,
     rebar: Cell<*mut c_void>,
     search: Cell<*mut c_void>,
-    results: Cell<[*mut Json; 14]>,
-    nr: Cell<i32>,
+    results: RefCell<Rc<[ToolResult]>>,
     highlight: Cell<i32>,
     stamp: Cell<u64>,
     busy: Cell<bool>,
@@ -435,8 +446,7 @@ impl Default for Toolbars {
             parent: Cell::new(Default::default()),
             rebar: Cell::new(Default::default()),
             search: Cell::new(Default::default()),
-            results: Cell::new(Default::default()),
-            nr: Cell::new(Default::default()),
+            results: RefCell::default(),
             highlight: Cell::new(Default::default()),
             stamp: Cell::new(Default::default()),
             busy: Cell::new(Default::default()),
@@ -466,8 +476,7 @@ impl Toolbars {
         self.parent.set(Default::default());
         self.rebar.set(Default::default());
         self.search.set(Default::default());
-        self.results.set(Default::default());
-        self.nr.set(Default::default());
+        self.results.replace(Rc::default());
         self.highlight.set(Default::default());
         self.stamp.set(Default::default());
         self.busy.set(Default::default());
@@ -2133,9 +2142,12 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
         return false;
     }
     let dc: *mut c_void = (*item).hDC;
-    let depth: i32 = SaveDC(dc);
+    let Some(_saved) = SavedDc::save(dc) else {
+        return false;
+    };
+    let results = bars.results.borrow().clone();
     let mut r: tagRECT = (*item).rcItem;
-    let active: bool = ((*item).itemState & 1u32) != 0u32 && bars.nr.get() != 0;
+    let active: bool = ((*item).itemState & 1u32) != 0u32 && !results.is_empty();
     SetDCBrushColor(
         dc,
         if (active as i32) != 0 {
@@ -2151,10 +2163,9 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
     let flags: u32 = (((2048 | 32768) | 4) | 32) as u32;
     r.left += ui_px(6);
     r.right -= ui_px(6);
-    if ((*item).itemID < (bars.nr.get() as u32)) {
-        let a: *mut Json = bars.results.get()[(*item).itemID as usize];
-        let available: bool = enabled(ui_command(id(a)));
-        let icon: i32 = icon_number(id(a));
+    if let Some(a) = results.get((*item).itemID as usize) {
+        let available = enabled(ui_command(a.id.as_ptr().cast_mut()));
+        let icon = icon_number(a.id.as_ptr().cast_mut());
         if !bars.icons.get().is_null() && icon >= 0 {
             ImageList_Draw(
                 bars.icons.get(),
@@ -2169,9 +2180,9 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
         let mut name: [u16; 512] = [0; 512];
         let mut path: [u16; 512] = [0; 512];
         let mut key: [u16; 96] = [0; 96];
-        wide_source(&mut name, search_name(a));
-        write_wide(&mut path, PlanRef::from_raw(a).text(c"path"));
-        wide_source(&mut key, hotkey_text(a));
+        write_wide(&mut name, &a.name);
+        write_wide(&mut path, &a.path);
+        write_wide(&mut key, &a.key);
         if (*(&raw mut key as *mut u16)) != 0 {
             DrawTextW(
                 dc,
@@ -2184,7 +2195,7 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
             if GetTextExtentPoint32W(
                 dc,
                 &raw mut key as *mut u16,
-                wcslen(&raw mut key as *mut u16) as i32,
+                query_text(&key).len() as i32,
                 &raw mut size,
             ) != 0
             {
@@ -2209,147 +2220,198 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
             },
         );
         DrawTextW(dc, &raw mut name as *mut u16, -1i32, &raw mut r, flags);
-    } else if bars.nr.get() == 0 && (*item).itemID == 0u32 {
+    } else if results.is_empty() && (*item).itemID == 0u32 {
         DrawTextW(dc, wide_ptr!("No tools found"), -1i32, &raw mut r, flags);
     }
-    RestoreDC(dc, depth);
     return true;
+}
+
+/// Search results outlive the query callback that collected them. Keep
+/// identifiers and display strings independent of the current catalog.
+struct ToolResult {
+    id: CString,
+    name: CString,
+    path: CString,
+    hint: CString,
+    key: CString,
+}
+
+fn tool_results(query: &[u16], keys: ShortcutMap<'_>) -> Rc<[ToolResult]> {
+    let actions = keys.library.field(c"actions");
+    matching_tools(query, keys.library, TOOL_MATCH_LIMIT as usize)
+        .into_iter()
+        .map(|index| {
+            let a = actions.at(index);
+            ToolResult {
+                id: a.id().to_owned(),
+                name: search_label(a).to_owned(),
+                path: a.text(c"path").to_owned(),
+                hint: a.text(c"hint").to_owned(),
+                key: keys.caption(a).to_owned(),
+            }
+        })
+        .collect()
+}
+
+fn query_text(query: &[u16]) -> &[u16] {
+    &query[..query.iter().position(|&c| c == 0).unwrap_or(query.len())]
+}
+
+fn matching_index(current: i32, down: bool, rows: usize) -> Option<i32> {
+    let count = i32::try_from(rows).ok().filter(|n| *n != 0)?;
+    let shift = if down { 1 } else { -1 };
+    Some((current.clamp(0, count - 1) + shift).rem_euclid(count))
 }
 
 unsafe fn restore_search(range: u32) {
     let bars = BARS.with(Rc::clone);
-    SetWindowTextW(bars.search.get(), bars.query.as_ptr() as *mut u16);
-    SendMessageW(bars.search.get(), 322u32, 0u64, range as i64);
+    let h = bars.search.get();
+    if h.is_null() {
+        return;
+    }
+    let mut query = bars.query.get();
+    SetWindowTextW(h, query.as_mut_ptr());
+    if h == bars.search.get() {
+        SendMessageW(h, 322, 0, i64::from(range));
+    }
 }
 
 unsafe fn highlight_result(index: i32) {
     let bars = BARS.with(Rc::clone);
-    if index < 0 || index >= bars.nr.get() {
+    let results = bars.results.borrow().clone();
+    let Some(action) = results.get(index as usize) else {
         return;
-    }
+    };
     bars.highlight.set(index);
-    let mut info: tagCOMBOBOXINFO = tagCOMBOBOXINFO {
-        cbSize: (size_of::<tagCOMBOBOXINFO>() as u32),
+    let mut info = tagCOMBOBOXINFO {
+        cbSize: size_of::<tagCOMBOBOXINFO>() as u32,
         ..Default::default()
     };
-    if GetComboBoxInfo(bars.search.get(), &raw mut info) != 0 && !info.hwndList.is_null() {
-        SendMessageW(info.hwndList, 390u32, index as u64, 0i64);
+    if GetComboBoxInfo(bars.search.get(), &mut info) != 0 && !info.hwndList.is_null() {
+        SendMessageW(info.hwndList, 390, index as u64, 0);
     }
-    let a: *mut Json = bars.results.get()[index as usize];
-    let mut hint: [u16; 1024] = [0; 1024];
-    wide_source(
+    if !Rc::ptr_eq(&results, &bars.results.borrow()) {
+        return;
+    }
+    let mut hint = [0u16; 1024];
+    write_wide(
         &mut hint,
-        if (*text(a, c"hint".as_ptr().cast_mut()) as i32) != 0 {
-            text(a, c"hint".as_ptr().cast_mut())
+        if action.hint.is_empty() {
+            &action.name
         } else {
-            search_name(a)
+            &action.hint
         },
     );
-    if !app().status.get().is_null() {
-        SetWindowTextW(app().status.get(), &raw mut hint as *mut u16);
+    let status = app().status.get();
+    if !status.is_null() {
+        SetWindowTextW(status, hint.as_mut_ptr());
     }
 }
 
 unsafe fn list_matches() {
     let bars = BARS.with(Rc::clone);
-    if (bars.editing.get() as i32) != 0 || bars.search.get().is_null() {
+    let h = bars.search.get();
+    if bars.editing.get() || h.is_null() {
         return;
     }
-    bars.editing.set(true);
-    let h: *mut c_void = bars.search.get();
-    GetWindowTextW(
-        h,
-        bars.query.as_ptr() as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+    let _editing = TemporaryCell::new(&bars.editing, true);
+    let mut query = [0u16; 256];
+    GetWindowTextW(h, query.as_mut_ptr(), query.len() as i32);
+    let range = SendMessageW(h, 320, 0, 0) as u32;
+    if h != bars.search.get() {
+        return;
+    }
+    let line = query_text(&query);
+    let has_query = line.iter().any(|&c| !search_space(c));
+    let keys = ShortcutMap::new(
+        PlanRef::from_raw(scene_library().data),
+        PlanRef::from_raw(app().prefs.get()),
+        shortcut_context(),
     );
-    let range: u32 = SendMessageW(h, 320u32, 0u64, 0i64) as u32;
-    bars.nr.set(tool_matches(
-        bars.query.as_ptr() as *mut u16,
-        bars.results.as_ptr() as *mut *mut Json,
-        ((size_of::<[*mut Json; 14]>() / size_of::<*mut Json>()) as i32),
-    ));
+    let results = tool_results(line, keys);
+    bars.query.set(query);
+    bars.results.replace(results.clone());
     bars.highlight.set(0);
-    SendMessageW(h, 331u32, 0u64, 0i64);
-    {
-        let mut i: i32 = 0;
-        while i < bars.nr.get() {
-            {
-                let a: *mut Json = bars.results.get()[i as usize];
-                let mut line: [i8; 1024] = [0; 1024];
-                let mut label: [u16; 1024] = [0; 1024];
-                snprintf(
-                    &raw mut line as *mut i8,
-                    size_of::<[i8; 1024]>(),
-                    c"%s      %s     %s".as_ptr().cast_mut(),
-                    search_name(a),
-                    text(a, c"path".as_ptr().cast_mut()),
-                    hotkey_text(a),
-                );
-                write_wide(&mut label, fixed_cstr(&line));
-                SendMessageW(h, 323u32, 0u64, (&raw mut label as *mut u16) as i64);
-            }
-            i += 1;
+    let live = || h == bars.search.get() && Rc::ptr_eq(&results, &bars.results.borrow());
+    SendMessageW(h, 331, 0, 0);
+    for item in results.iter() {
+        if !live() {
+            return;
         }
+        let line = joined_label(&[&item.name, c"      ", &item.path, c"     ", &item.key]);
+        let mut label = [0; 1024];
+        write_wide(&mut label, &line);
+        SendMessageW(h, 323, 0, label.as_ptr() as i64);
     }
-    let mut q: *mut u16 = bars.query.as_ptr() as *mut u16;
-    while search_space(*q) {
-        q = q.add(1);
+    if !live() {
+        return;
     }
-    if bars.nr.get() == 0 && (*q as i32) != 0 {
-        ((SendMessageW(h, 323u32, 0u64, wide_ptr!("No tools found") as i64) as u32) as i32);
+    if results.is_empty() && has_query {
+        SendMessageW(h, 323, 0, wide_ptr!("No tools found") as i64);
     }
-    if IsWindowVisible(h) != 0 {
-        SendMessageW(h, 335u32, (((*q as i32) != 0) as i32) as u64, 0i64);
+    if live() && IsWindowVisible(h) != 0 {
+        SendMessageW(h, 335, has_query as u64, 0);
+    }
+    if !live() {
+        return;
     }
     restore_search(range);
-    if bars.nr.get() != 0 {
-        highlight_result(0);
-    } else {
-        status();
+    if !live() {
+        return;
     }
-    bars.editing.set(false);
+    if results.is_empty() {
+        status();
+    } else {
+        highlight_result(0);
+    }
 }
 
 unsafe fn clear_search() {
     let bars = BARS.with(Rc::clone);
-    bars.editing.set(true);
-    bars.query.as_array_of_cells()[0].set(0u16);
-    bars.nr.set({
-        let value = 0;
-        bars.highlight.set(value);
-        value
-    });
-    ((SendMessageW(bars.search.get(), 335u32, 0u64, 0i64) as u32) as i32);
-    ((SendMessageW(bars.search.get(), 331u32, 0u64, 0i64) as u32) as i32);
-    SetWindowTextW(bars.search.get(), wide_ptr!(""));
-    bars.editing.set(false);
+    let _editing = TemporaryCell::new(&bars.editing, true);
+    bars.query.set([0; 256]);
+    bars.results.replace(Rc::default());
+    bars.highlight.set(0);
+    let h = bars.search.get();
+    if !h.is_null() {
+        SendMessageW(h, 335, 0, 0);
+        if h == bars.search.get() {
+            SendMessageW(h, 331, 0, 0);
+        }
+        if h == bars.search.get() {
+            SetWindowTextW(h, wide_ptr!(""));
+        }
+    }
+    std::mem::drop(_editing);
     current_view_focus();
     status();
 }
 
 unsafe fn choose_result(index: i32) {
     let bars = BARS.with(Rc::clone);
-    if index < 0 || index >= bars.nr.get() {
+    // clearing the combo dispatches notifications and may rebuild the
+    // toolbar. The selected ID belongs to this pinned result snapshot.
+    let results = bars.results.borrow().clone();
+    let Some(action) = results.get(index as usize) else {
         return;
-    }
-    let a: *mut Json = bars.results.get()[index as usize];
-    if !enabled(ui_command(id(a))) {
-        let mut label: [u16; 512] = [0; 512];
-        let mut message: [u16; 600] = [0; 600];
-        wide_source(&mut label, search_name(a));
+    };
+    if !enabled(ui_command(action.id.as_ptr().cast_mut())) {
+        let mut label = [0u16; 512];
+        let mut message = [0u16; 600];
+        write_wide(&mut label, &action.name);
         swprintf(
-            &raw mut message as *mut u16,
-            (((size_of::<[u16; 600]>() / size_of::<u16>()) as i32) as usize),
+            message.as_mut_ptr(),
+            message.len(),
             wide_ptr!("%ls is not available right now."),
-            &raw mut label as *mut u16,
+            label.as_ptr(),
         );
         if !app().status.get().is_null() {
-            SetWindowTextW(app().status.get(), &raw mut message as *mut u16);
+            SetWindowTextW(app().status.get(), message.as_mut_ptr());
         }
         return;
     }
     clear_search();
-    activate_button(null_mut::<ToolButton>(), id(a));
+    activate_button(null_mut(), action.id.as_ptr().cast_mut());
 }
 
 #[no_mangle]
@@ -2393,14 +2455,20 @@ pub unsafe extern "C" fn tools_input(m: *mut tagMSG) -> bool {
         && ((*m).hwnd == bars.search.get() || IsChild(bars.search.get(), (*m).hwnd) != 0);
     if search {
         if (*m).wParam == 40u64 || (*m).wParam == 38u64 {
-            if bars.nr.get() != 0 {
+            let results = bars.results.borrow().clone();
+            if !results.is_empty() {
                 if IsWindowVisible(bars.search.get()) != 0
                     && ((SendMessageW(bars.search.get(), 343u32, 0u64, 0i64) as u32) as i32) == 0
                 {
                     ((SendMessageW(bars.search.get(), 335u32, 1u64, 0i64) as u32) as i32);
                 }
-                let d: i32 = if (*m).wParam == 40u64 { 1 } else { (-1i32) };
-                highlight_result((bars.highlight.get() + d + bars.nr.get()) % bars.nr.get());
+                if Rc::ptr_eq(&results, &bars.results.borrow()) {
+                    if let Some(next) =
+                        matching_index(bars.highlight.get(), (*m).wParam == 40, results.len())
+                    {
+                        highlight_result(next);
+                    }
+                }
             }
             return true;
         }
@@ -2439,22 +2507,16 @@ unsafe fn field_action(btn: *mut ToolButton, notify: i32) -> bool {
         return false;
     }
     if (*btn).field == bars.search.get() {
-        if notify == 5 || (notify == 3 && (*(bars.query.as_ptr() as *mut u16) as i32) != 0) {
+        if notify == 5 || (notify == 3 && bars.query.get()[0] != 0) {
             list_matches();
         }
         if notify == 9 {
             choose_result((SendMessageW(bars.search.get(), 327u32, 0u64, 0i64) as u32) as i32);
         }
-        if notify == 8 && (*(bars.query.as_ptr() as *mut u16) as i32) != 0 {
-            bars.editing.set(true);
-            restore_search(
-                ((((((((wcslen(bars.query.as_ptr() as *mut u16) as u16) as u64) & 65535u64) as u16)
-                    as u32)
-                    | ((((((wcslen(bars.query.as_ptr() as *mut u16) as u16) as u64) & 65535u64)
-                        as u16) as u32)
-                        << 16)) as i32) as u32),
-            );
-            bars.editing.set(false);
+        if notify == 8 && bars.query.get()[0] != 0 {
+            let _editing = TemporaryCell::new(&bars.editing, true);
+            let n = query_text(&bars.query.get()).len() as u32;
+            restore_search(n | (n << 16));
         }
         if notify == 4 {
             status();
@@ -3055,22 +3117,14 @@ unsafe fn clear_bands() {
     if !bars.icons.get().is_null() {
         ImageList_Destroy(bars.icons.get());
     }
-    bars.icons.set(null_mut::<c_void>());
-    bars.ng.set({
-        let value = {
-            let value = {
-                let value = 0;
-                bars.holding.set(value);
-                value
-            };
-            bars.nr.set(value);
-            value
-        };
-        bars.n.set(value);
-        value
-    });
-    bars.search.set(null_mut::<c_void>());
-    bars.query.as_array_of_cells()[0].set(0u16);
+    bars.icons.set(null_mut());
+    bars.ng.set(0);
+    bars.n.set(0);
+    bars.holding.set(0);
+    bars.results.replace(Rc::default());
+    bars.highlight.set(0);
+    bars.search.set(null_mut());
+    bars.query.set([0; 256]);
 }
 
 unsafe fn build_bands() {
@@ -3313,5 +3367,36 @@ mod search_tests {
             assert_eq!(matched(2), [2, 1]);
             crate::drop(tree);
         }
+    }
+}
+
+#[cfg(test)]
+mod search_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn clearing_the_search_cannot_release_an_in_flight_command() {
+        let library=json::Owned::from_bytes(br#"{"actions":[{"id":"door","search":"Door","hint":"Place","path":"Tools","keys":["Insert"]}]}"#).unwrap();
+        let keys = ShortcutMap::new(library.view(), PlanRef::empty(), PLAN_VIEW);
+        let bars = Toolbars::default();
+        bars.results.replace(tool_results(&[68, 111], keys));
+        let pinned = bars.results.borrow().clone();
+        bars.results.replace(Rc::default());
+        std::mem::drop(library);
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id.as_c_str(), c"door");
+        assert_eq!(pinned[0].key.as_c_str(), c"Ins");
+        assert_eq!(pinned[0].hint.as_c_str(), c"Place");
+        assert!(bars.results.borrow().is_empty());
+    }
+
+    #[test]
+    fn arrows_wrap_only_in_nonempty_results() {
+        assert_eq!(matching_index(0, true, 0), None);
+        assert_eq!(matching_index(0, false, 14), Some(13));
+        assert_eq!(matching_index(13, true, 14), Some(0));
+        assert_eq!(matching_index(i32::MAX, true, 1), Some(0));
+        assert_eq!(query_text(&[65, 66, 0, 67]), &[65, 66]);
+        assert_eq!(query_text(&[65; 256]).len(), 256);
     }
 }

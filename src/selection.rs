@@ -1892,13 +1892,13 @@ pub unsafe extern "C" fn selection_command(cmd: i32) -> bool {
                         i += 1;
                     }
                 }
-                let n: i32 = choose_item(
-                    null_mut::<c_void>(),
-                    wide_ptr!("Align and Distribute"),
-                    rows,
+                let n: i32 = ChoicePrompt::read(
+                    wide_str!("Align and Distribute"),
+                    PlanRef::from_raw(rows),
                     0,
-                    wide_ptr!("Apply"),
-                );
+                    wide_str!("Apply"),
+                )
+                .show(null_mut::<c_void>());
                 drop(rows);
                 if n >= 0 {
                     changed(align_items(n));

@@ -349,13 +349,13 @@ unsafe fn insert_macro(
             i += 1;
         }
     }
-    let k: i32 = choose_item(
-        h,
-        wide_ptr!("Insert Text Macro"),
-        rows,
+    let k: i32 = ChoicePrompt::read(
+        wide_str!("Insert Text Macro"),
+        PlanRef::from_raw(rows),
         0,
-        wide_ptr!("Insert"),
-    );
+        wide_str!("Insert"),
+    )
+    .show(h);
     if k >= 0 {
         let mut token: [u16; 260] = [0; 260];
         write_wide(&mut token, PlanRef::from_raw(at(rows, k)).text(c"label"));
@@ -2344,13 +2344,13 @@ unsafe fn note_manager(cmd: i32) {
                 .cast_mut(),
         );
     }
-    let mut choice: i32 = choose_item(
-        null_mut::<c_void>(),
-        title,
-        rows,
+    let mut choice: i32 = ChoicePrompt::read(
+        wide_units(title),
+        PlanRef::from_raw(rows),
         initial,
-        wide_ptr!("Edit"),
-    );
+        wide_str!("Edit"),
+    )
+    .show(null_mut::<c_void>());
     if (style as i32) != 0 && choice == copy_index + 1 {
         let standard: *mut Json = property(
             scene_library().data,
@@ -2384,13 +2384,13 @@ unsafe fn note_manager(cmd: i32) {
         remove_at(rows, copy_index + 1);
         remove_at(rows, copy_index);
         remove_at(rows, 0);
-        let k: i32 = choose_item(
-            null_mut::<c_void>(),
-            wide_ptr!("Copy Text Style"),
-            rows,
+        let k: i32 = ChoicePrompt::read(
+            wide_str!("Copy Text Style"),
+            PlanRef::from_raw(rows),
             initial - 1,
-            wide_ptr!("Copy"),
-        );
+            wide_str!("Copy"),
+        )
+        .show(null_mut::<c_void>());
         source = at(list, k);
         choice = if !source.is_null() { 0 } else { (-1i32) };
     }

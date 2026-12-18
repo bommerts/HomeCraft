@@ -1326,13 +1326,13 @@ unsafe fn pick_camera() -> *mut Json {
             i += 1;
         }
     }
-    let k: i32 = choose_item(
-        null_mut::<c_void>(),
-        wide_ptr!("Saved Cameras"),
-        rows,
+    let k: i32 = ChoicePrompt::read(
+        wide_str!("Saved Cameras"),
+        PlanRef::from_raw(rows),
         0,
-        wide_ptr!("Open View"),
-    );
+        wide_str!("Open View"),
+    )
+    .show(null_mut::<c_void>());
     drop(rows);
     return at(cams, k);
 }

@@ -375,6 +375,12 @@ impl<'a> PlanRef<'a> {
         Self(self.0.and_then(|node| node.get(name.into())))
     }
 
+    /// Read-only access for the native ABI. The pointer has the same
+    /// validity as this view. It transfers no ownership.
+    pub(crate) fn as_ptr(self) -> *const Json {
+        raw(self.0)
+    }
+
     pub(crate) fn settings(self) -> Self {
         self.field(c"settings")
     }

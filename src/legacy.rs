@@ -1630,13 +1630,13 @@ pub unsafe extern "C" fn import_profile() {
         for (_, label) in &found {
             list_row(rows, key(label), null_mut::<i8>());
         }
-        pick = choose_item(
-            app().main.get(),
-            wide_ptr!("Earlier Open Architect Profiles"),
-            rows,
+        pick = ChoicePrompt::read(
+            wide_str!("Earlier Open Architect Profiles"),
+            PlanRef::from_raw(rows),
             0,
-            wide_ptr!("Review"),
-        );
+            wide_str!("Review"),
+        )
+        .show(app().main.get());
         drop(rows);
     }
     let Some(&(name, label)) = usize::try_from(pick).ok().and_then(|i| found.get(i)) else {

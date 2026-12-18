@@ -592,13 +592,13 @@ unsafe fn history() {
             i += 1;
         }
     }
-    let pos: i32 = choose_item(
-        null_mut::<c_void>(),
-        wide_ptr!("Undo History"),
-        rows,
+    let pos: i32 = ChoicePrompt::read(
+        wide_str!("Undo History"),
+        PlanRef::from_raw(rows),
         app().doc.get().current,
-        wide_ptr!("Go to Step"),
-    );
+        wide_str!("Go to Step"),
+    )
+    .show(null_mut::<c_void>());
     drop(rows);
     if pos >= 0 && pos != app().doc.get().current {
         cancel_drag();

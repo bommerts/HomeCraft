@@ -1004,21 +1004,21 @@ unsafe fn block_manager(insert: bool) {
             i += 1;
         }
     }
-    let pick0: i32 = choose_item(
-        null_mut::<c_void>(),
+    let pick0: i32 = ChoicePrompt::read(
         if (insert as i32) != 0 {
-            wide_ptr!("Insert CAD Block")
+            wide_str!("Insert CAD Block")
         } else {
-            wide_ptr!("CAD Block Management")
+            wide_str!("CAD Block Management")
         },
-        rows,
+        PlanRef::from_raw(rows),
         0,
         if (insert as i32) != 0 {
-            wide_ptr!("Insert")
+            wide_str!("Insert")
         } else {
-            wide_ptr!("Manage")
+            wide_str!("Manage")
         },
-    );
+    )
+    .show(null_mut::<c_void>());
     drop(rows);
     if pick0 < 0 {
         return;
@@ -1054,13 +1054,13 @@ unsafe fn block_manager(insert: bool) {
                     .cast_mut(),
             );
         }
-        let action: i32 = choose_item(
-            null_mut::<c_void>(),
-            wide_ptr!("Manage CAD Block"),
-            rows,
+        let action: i32 = ChoicePrompt::read(
+            wide_str!("Manage CAD Block"),
+            PlanRef::from_raw(rows),
             0,
-            wide_ptr!("Apply"),
-        );
+            wide_str!("Apply"),
+        )
+        .show(null_mut::<c_void>());
         drop(rows);
         if action == 1 {
             let draft: *mut Json = copy(d);

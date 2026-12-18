@@ -70,21 +70,21 @@ unsafe fn choose_page(
             i += 1;
         }
     }
-    let index: i32 = choose_item(
-        h,
+    let index: i32 = ChoicePrompt::read(
         if (include_master as i32) != 0 {
-            wide_ptr!("Go To Layout Page")
+            wide_str!("Go To Layout Page")
         } else {
-            wide_ptr!("Choose Layout Page")
+            wide_str!("Choose Layout Page")
         },
-        rows,
+        PlanRef::from_raw(rows),
         clamp(
             (current + (include_master as i32)) as f64,
             0.0f64,
             (count(rows) - 1) as f64,
         ) as i32,
-        wide_ptr!("Choose"),
-    );
+        wide_str!("Choose"),
+    )
+    .show(h);
     drop(rows);
     return index - (include_master as i32);
 }
@@ -1864,13 +1864,14 @@ unsafe fn edit_revision(e: *mut SheetEditor, choose: bool) {
                 i += 1;
             }
         }
-        index = choose_item(
-            (*e).owner,
-            wide_ptr!("Layout Revisions"),
-            rows,
+        index = ChoicePrompt::read(
+            wide_str!("Layout Revisions"),
+            PlanRef::from_raw(rows),
             0,
-            wide_ptr!("Edit"),
-        ) - 1;
+            wide_str!("Edit"),
+        )
+        .show((*e).owner)
+            - 1;
         drop(rows);
         if index < (-1i32) {
             return;
@@ -3893,13 +3894,13 @@ unsafe fn relink_view(e: *mut SheetEditor) {
     }
     let rows: *mut Json = node(ARRAY);
     let start: i32 = drawing_sources(o, rows);
-    let index: i32 = choose_item(
-        (*e).owner,
-        wide_ptr!("Choose a View"),
-        rows,
+    let index: i32 = ChoicePrompt::read(
+        wide_str!("Choose a View"),
+        PlanRef::from_raw(rows),
         if start < 0 { 0 } else { start },
-        wide_ptr!("Choose"),
-    );
+        wide_str!("Choose"),
+    )
+    .show((*e).owner);
     if index >= 0 && index != start {
         let key: *mut i8 = id(at(rows, index));
         if floor0 {

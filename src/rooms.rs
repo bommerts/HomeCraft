@@ -1637,13 +1637,13 @@ unsafe fn auto_rooms() {
         native(c"Apply all suggestions"),
         native(c"Apply all the suggestions above as one undo step."),
     );
-    let index = choose_item(
-        null_mut(),
-        wide_ptr!("Auto-Name Rooms"),
-        rows,
+    let index = ChoicePrompt::read(
+        wide_str!("Auto-Name Rooms"),
+        PlanRef::from_raw(rows),
         count(rows) - 1,
-        wide_ptr!("Apply"),
-    );
+        wide_str!("Apply"),
+    )
+    .show(null_mut());
     if index >= 0 {
         for i in 0..count(rows) - 1 {
             if index != count(rows) - 1 && i != index {
@@ -4912,17 +4912,17 @@ pub unsafe extern "C" fn room_command(mut cmd: i32) -> bool {
                     i += 1;
                 }
             }
-            let n: i32 = choose_item(
-                null_mut::<c_void>(),
-                wide_ptr!("Ceiling Type"),
-                rows,
+            let n: i32 = ChoicePrompt::read(
+                wide_str!("Ceiling Type"),
+                PlanRef::from_raw(rows),
                 if current > 0 {
                     (current - FLAT_CEILING)
                 } else {
                     0
                 },
-                wide_ptr!("Apply"),
-            );
+                wide_str!("Apply"),
+            )
+            .show(null_mut::<c_void>());
             drop(rows);
             if n < 0 {
                 return true;

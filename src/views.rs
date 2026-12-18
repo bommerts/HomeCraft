@@ -1866,13 +1866,13 @@ unsafe fn show_all() {
         };
         list_row(rows, text.as_ptr().cast_mut(), hint.as_ptr().cast_mut());
     }
-    let index = choose_item(
-        null_mut(),
-        wide_ptr!("Windows"),
-        rows,
+    let index = ChoicePrompt::read(
+        wide_str!("Windows"),
+        PlanRef::from_raw(rows),
         selected,
-        wide_ptr!("Activate"),
-    );
+        wide_str!("Activate"),
+    )
+    .show(null_mut());
     drop(rows);
     if let Some((slot, view)) = choices.get(index as usize) {
         if book.slot(*slot).is_some_and(|entry| entry.current(view)) {

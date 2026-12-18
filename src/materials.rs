@@ -3175,13 +3175,13 @@ unsafe fn choose_replacement(h: *mut c_void, p: *mut Json, m: *mut Json) -> i32 
         c"id".as_ptr().cast_mut(),
         c"".as_ptr().cast_mut(),
     );
-    let i: i32 = choose_item(
-        h,
-        wide_ptr!("Replace Material Throughout Plan"),
-        rows,
+    let i: i32 = ChoicePrompt::read(
+        wide_str!("Replace Material Throughout Plan"),
+        PlanRef::from_raw(rows),
         0,
-        wide_ptr!("Replace"),
-    );
+        wide_str!("Replace"),
+    )
+    .show(h);
     let mut n: i32 = 0;
     if i >= 0 {
         let key: *mut i8 = id(at(rows, i));

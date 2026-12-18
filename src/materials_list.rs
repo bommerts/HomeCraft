@@ -3724,13 +3724,13 @@ unsafe fn manage_lists(h: *mut c_void) -> *mut Json {
             );
             return null_mut::<Json>();
         }
-        let i: i32 = choose_item(
-            h,
-            wide_ptr!("Materials List Management"),
-            rows,
+        let i: i32 = ChoicePrompt::read(
+            wide_str!("Materials List Management"),
+            PlanRef::from_raw(rows),
             0,
-            wide_ptr!("Choose"),
-        );
+            wide_str!("Choose"),
+        )
+        .show(h);
         drop(rows);
         let src: *mut Json = at(lists, i);
         if src.is_null() {
@@ -3745,7 +3745,13 @@ unsafe fn manage_lists(h: *mut c_void) -> *mut Json {
         list_row(rows, c"Rename".as_ptr().cast_mut(), null_mut::<i8>());
         list_row(rows, c"Duplicate".as_ptr().cast_mut(), null_mut::<i8>());
         list_row(rows, c"Delete".as_ptr().cast_mut(), null_mut::<i8>());
-        let op: i32 = choose_item(h, wide_ptr!("Saved List"), rows, 0, wide_ptr!("OK"));
+        let op: i32 = ChoicePrompt::read(
+            wide_str!("Saved List"),
+            PlanRef::from_raw(rows),
+            0,
+            wide_str!("OK"),
+        )
+        .show(h);
         drop(rows);
         if op == 0 {
             return copy(src);
@@ -3945,13 +3951,13 @@ unsafe fn choose_scope(h: *mut c_void) -> *mut Json {
         }
     }
     drop(summary);
-    let choice: i32 = choose_item(
-        h,
-        wide_ptr!("Calculate Materials"),
-        rows,
+    let choice: i32 = ChoicePrompt::read(
+        wide_str!("Calculate Materials"),
+        PlanRef::from_raw(rows),
         0,
-        wide_ptr!("Calculate"),
-    );
+        wide_str!("Calculate"),
+    )
+    .show(h);
     if choice >= first_room && choice < count(rows) {
         let src: *mut Json = list_source(ESTIMATE);
         let room: *mut Json = at(rows, choice);
@@ -4365,13 +4371,13 @@ unsafe fn export_materials(h: *mut c_void, e: *mut ListEditor) {
             c"Text (.txt)".as_ptr().cast_mut(),
             c"Tab-delimited values".as_ptr().cast_mut(),
         );
-        format = choose_item(
-            h,
-            wide_ptr!("Export Materials List"),
-            rows,
+        format = ChoicePrompt::read(
+            wide_str!("Export Materials List"),
+            PlanRef::from_raw(rows),
             0,
-            wide_ptr!("Export"),
-        );
+            wide_str!("Export"),
+        )
+        .show(h);
         drop(rows);
         if format < 0 {
             return;
