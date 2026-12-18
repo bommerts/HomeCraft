@@ -354,6 +354,11 @@ impl<'a> PlanRef<'a> {
         self.field(c"settings")
     }
 
+    /// Identity, not value equality. Distinct walls may have the same shape.
+    pub(crate) fn same_node(self, other: Self) -> bool {
+        raw(self.0) == raw(other.0)
+    }
+
     pub(crate) fn is_null(self) -> bool {
         self.0.is_none()
     }

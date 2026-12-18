@@ -2577,16 +2577,13 @@ pub unsafe extern "C" fn slide_wall_references(p: *mut Json, w: *mut Json, start
     shift_regions(p, w, w, start, axis, dist(start, end), false);
 }
 
-unsafe fn wall_end_height(w: *mut Json, end: bool) -> f64 {
-    return if (end as i32) != 0 {
-        number(
-            w,
-            c"heightB".as_ptr().cast_mut(),
-            num(w, c"height".as_ptr().cast_mut()),
-        )
+fn wall_end_height(w: PlanRef<'_>, end: bool) -> f64 {
+    let height = w.num(c"height");
+    if end {
+        w.number(c"heightB", height)
     } else {
-        num(w, c"height".as_ptr().cast_mut())
-    };
+        height
+    }
 }
 
 unsafe fn same_data(a: *mut Json, b: *mut Json) -> bool {
@@ -3265,49 +3262,29 @@ unsafe fn joint_references(p: *mut Json, a: *mut Json, b: *mut Json, q: V) {
     }
 }
 
-unsafe fn clear_joint(walls: *mut Json, a: *mut Json, b: *mut Json, p: V, dir: V) -> bool {
-    let mut side: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if o == a
-                    || o == b
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(a, c"levelId".as_ptr().cast_mut()),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let x: V = pt(o, c"a".as_ptr().cast_mut());
-                let y: V = pt(o, c"b".as_ptr().cast_mut());
-                let start: bool = dist(p, x) < 0.5f64;
-                if !start && dist(p, y) >= 0.5f64 {
-                    if dist(p, closest(p, x, y)) < 0.5f64 {
-                        return false;
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let n: f64 = cross(dir, sub(if (start as i32) != 0 { y } else { x }, p));
-                let next: i32 = if n > 0.0f64 { 1 } else { (-1i32) };
-                if fabs(n) < 0.5f64 || (side != 0 && next != side) {
-                    return false;
-                }
-                side = next;
-            }
-            i += 1;
+fn clear_joint(walls: PlanRef<'_>, a: PlanRef<'_>, b: PlanRef<'_>, p: V, dir: V) -> bool {
+    let mut side = 0;
+    for o in walls.children() {
+        if o.same_node(a) || o.same_node(b) || !o.is(c"levelId", a.text(c"levelId")) {
+            continue;
         }
+        let x = o.point(c"a");
+        let y = o.point(c"b");
+        let start = dist(p, x) < 0.5;
+        if !start && dist(p, y) >= 0.5 {
+            if dist(p, closest(p, x, y)) < 0.5 {
+                return false;
+            }
+            continue;
+        }
+        let n = cross(dir, sub(if start { y } else { x }, p));
+        let next = if n > 0.0 { 1 } else { -1 };
+        if fabs(n) < 0.5 || (side != 0 && next != side) {
+            return false;
+        }
+        side = next;
     }
-    return true;
+    true
 }
 
 /* The kept wall keeps its direction, identity and exterior side. Requests
@@ -3347,10 +3324,10 @@ pub unsafe extern "C" fn join_wall(p: *mut Json, keep: *mut Json, other: *mut Js
     {
         return false;
     }
-    let left: f64 = wall_end_height(keep, head);
-    let right: f64 = wall_end_height(other, from_a);
-    let mid: f64 = wall_end_height(keep, !head);
-    if fabs(mid - wall_end_height(other, !from_a)) > 0.01f64
+    let left: f64 = wall_end_height(PlanRef::from_raw(keep), head);
+    let right: f64 = wall_end_height(PlanRef::from_raw(other), from_a);
+    let mid: f64 = wall_end_height(PlanRef::from_raw(keep), !head);
+    if fabs(mid - wall_end_height(PlanRef::from_raw(other), !from_a)) > 0.01f64
         || fabs((left + ((right - left) * l1) / (l1 + l2)) - mid) > 0.01f64
     {
         return false;
@@ -3361,7 +3338,13 @@ pub unsafe extern "C" fn join_wall(p: *mut Json, keep: *mut Json, other: *mut Js
     let turn: bool = dot(vec(other), axis) < 0.0f64;
     let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
     if !wall_compatible(p, keep, other)
-        || !clear_joint(walls, keep, other, q, out)
+        || !clear_joint(
+            PlanRef::from_raw(walls),
+            PlanRef::from_raw(keep),
+            PlanRef::from_raw(other),
+            q,
+            out,
+        )
         || !merge_finishes(p, keep, other, turn)
     {
         return false;
@@ -4203,20 +4186,14 @@ unsafe fn renumber(p: *mut Json) {
 
 #[no_mangle]
 pub unsafe extern "C" fn can_exchange_levels(p: *mut Json, first: i32, second: i32) -> bool {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    return first != second
-        && (is(
-            at(levels, first),
-            c"kind".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && (is(
-            at(levels, second),
-            c"kind".as_ptr().cast_mut(),
-            c"floor".as_ptr().cast_mut(),
-        ) as i32)
-            != 0;
+    can_exchange_levels_for(PlanRef::from_raw(p), first, second)
+}
+
+fn can_exchange_levels_for(p: PlanRef<'_>, first: i32, second: i32) -> bool {
+    let levels = p.field(c"levels");
+    first != second
+        && levels.at(first).is(c"kind", c"floor")
+        && levels.at(second).is(c"kind", c"floor")
 }
 
 #[no_mangle]

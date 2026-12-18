@@ -2221,23 +2221,16 @@ pub unsafe extern "C" fn accepts_treatment(o: *mut Json) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn blind_default(o: *mut Json) -> f64 {
-    let type_: *mut i8 = text(
-        get(o, c"treatments".as_ptr().cast_mut()),
-        c"blinds".as_ptr().cast_mut(),
-    );
-    return (if strcmp(type_, c"roller".as_ptr().cast_mut()) == 0 {
-        45
-    } else {
-        (if strcmp(type_, c"roman".as_ptr().cast_mut()) == 0 {
-            55
-        } else {
-            (if strcmp(type_, c"cellular".as_ptr().cast_mut()) == 0 {
-                60
-            } else {
-                100
-            })
-        })
-    }) as f64;
+    blind_default_for(PlanRef::from_raw(o))
+}
+
+fn blind_default_for(o: PlanRef<'_>) -> f64 {
+    match o.field(c"treatments").text(c"blinds").to_bytes() {
+        b"roller" => 45.0,
+        b"roman" => 55.0,
+        b"cellular" => 60.0,
+        _ => 100.0,
+    }
 }
 
 unsafe fn under_treatment(p: *mut Json, o: *mut Json) -> *mut Json {

@@ -1,1449 +1,910 @@
+//! Converts CAD linework into walls.
+//!
+//! `trace_walls` pairs parallel faces, or reads lines as wall centerlines, then
+//! joins corners and closes gaps. It works on slices and owned buffers. The
+//! remaining unsafe code reads the live plan, or is part of the C ABI and
+//! Win32 boundary.
 use crate::*;
-const MAX_SEGMENTS: i32 = 16384;
-const MAX_TRACES: i32 = 4096;
-const MAX_PAIRS: i32 = 200000;
-const MAX_WORK: i32 = 48000000;
-static mut degree: f64 = (3.141592653589793f64 / 180.0f64);
-#[repr(C)]
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::ffi::CStr;
+
+const MAX_SEGMENTS: usize = 16384;
+const MAX_TRACES: usize = 4096;
+const MAX_PAIRS: usize = 200000;
+/// Bounds the pair search on dense drawings.
+const MAX_WORK: usize = 48000000;
+const DEGREE: f64 = std::f64::consts::PI / 180.0;
+
+/// An interval along a face, measured on that face's own axis.
 #[derive(Copy, Clone)]
 struct Range {
-    pub start: f64,
-    pub end: f64,
+    start: f64,
+    end: f64,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+#[derive(Copy, Clone)]
 struct FaceLine {
-    pub a: V,
-    pub b: V,
-    pub u: V,
-    pub normal: V,
-    pub theta: f64,
-    pub offset: f64,
-    pub lo: f64,
-    pub hi: f64,
-    pub width: f64,
-    pub index: i32,
-    pub group: i32,
-    pub used: *mut Range,
-    pub n: i32,
-    pub cap: i32,
+    a: V,
+    b: V,
+    u: V,
+    normal: V,
+    theta: f64,
+    offset: f64,
+    lo: f64,
+    hi: f64,
+    width: f64,
+    /// Position in the source list. Breaks every tie while sorting.
+    index: usize,
+    group: usize,
 }
-#[repr(C)]
+
 #[derive(Copy, Clone)]
 struct Gap {
-    pub u: V,
-    pub n: V,
-    pub offset: f64,
-    pub start: f64,
-    pub end: f64,
-    pub width: f64,
+    u: V,
+    n: V,
+    offset: f64,
+    start: f64,
+    end: f64,
+    width: f64,
 }
-/* Normalize before evaluating lengths at a wall threshold. */
 
+/// Normalize before evaluating lengths at a wall threshold.
 fn trace_length(d: V) -> f64 {
-    let x: f64 = fabs(d.x);
-    let y: f64 = fabs(d.y);
-    let longest: f64 = fmax(x, y);
-    let t: f64 = if longest != 0.0 {
-        (fmin(x, y) / longest)
+    let x = d.x.abs();
+    let y = d.y.abs();
+    let longest = x.max(y);
+    let t = if longest != 0.0 {
+        x.min(y) / longest
     } else {
-        0.0f64
+        0.0
     };
-    return longest * sqrt(1.0f64 + t * t);
+    longest * (1.0 + t * t).sqrt()
 }
 
 fn trace_distance(a: V, b: V) -> f64 {
-    return trace_length(sub(a, b));
+    trace_length(sub(a, b))
 }
 
 fn precision(x: f64) -> f64 {
-    return floor(x * 100000000.0f64 + 0.5f64) / 100000000.0f64;
-}
-
-unsafe fn line_of(line: *mut FaceLine, w: WallTrace, index: i32) -> bool {
-    let d: V = sub(w.b, w.a);
-    let len: f64 = trace_length(d);
-    if (len < 1e-06f64 || !(fpclassify(2, 1, -1i32, -2i32, 0, (len + w.thickness) as f64) <= 0)) {
-        return false;
-    }
-    let mut angle: f64 = atan2(d.y, d.x);
-    if angle < 0.0f64 {
-        angle += 3.141592653589793f64;
-    }
-    if angle >= 3.141592653589793f64 - degree - 1e-10f64 {
-        angle -= 3.141592653589793f64;
-    }
-    let back: bool = dot(v(cos(angle), sin(angle)), d) < 0.0f64;
-    let a: V = if (back as i32) != 0 { w.b } else { w.a };
-    let b: V = if (back as i32) != 0 { w.a } else { w.b };
-    let u: V = v(
-        d.x / (if (back as i32) != 0 { (-len) } else { len }),
-        d.y / (if (back as i32) != 0 { (-len) } else { len }),
-    );
-    let n: V = perp(u);
-    (*line) = FaceLine {
-        a: a,
-        b: b,
-        u: u,
-        normal: n,
-        theta: precision(angle),
-        offset: dot(n, a),
-        lo: dot(u, a),
-        hi: dot(u, b),
-        width: w.thickness,
-        index: index,
-        ..Default::default()
-    };
-    return true;
-}
-
-unsafe extern "C" fn order_angle(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut FaceLine = a as *mut FaceLine;
-    let y: *mut FaceLine = b as *mut FaceLine;
-    return if (*x).theta == (*y).theta {
-        ((*x).index - (*y).index)
-    } else {
-        (if (*x).theta < (*y).theta { (-1i32) } else { 1 })
-    };
-}
-
-unsafe extern "C" fn order_offset(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut FaceLine = a as *mut FaceLine;
-    let y: *mut FaceLine = b as *mut FaceLine;
-    return if (*x).offset == (*y).offset {
-        ((*x).index - (*y).index)
-    } else {
-        (if (*x).offset < (*y).offset {
-            (-1i32)
-        } else {
-            1
-        })
-    };
-}
-
-unsafe extern "C" fn order_angle_offset(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut FaceLine = a as *mut FaceLine;
-    let y: *mut FaceLine = b as *mut FaceLine;
-    return if (*x).theta == (*y).theta {
-        order_offset(a, b)
-    } else {
-        order_angle(a, b)
-    };
-}
-
-unsafe extern "C" fn order_start(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut FaceLine = a as *mut FaceLine;
-    let y: *mut FaceLine = b as *mut FaceLine;
-    if (*x).group != (*y).group {
-        return (*x).group - (*y).group;
-    }
-    return if (*x).lo == (*y).lo {
-        ((*x).index - (*y).index)
-    } else {
-        (if (*x).lo < (*y).lo { (-1i32) } else { 1 })
-    };
-}
-
-unsafe fn in_opening(l: *mut FaceLine, gaps: *mut Gap, n: i32) -> bool {
-    let mid: V = mul(add((*l).a, (*l).b), 0.5f64);
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < n {
-            {
-                let g: Gap = *gaps.offset(k as isize);
-                if (*l).width >= g.width
-                    || fabs(dot(g.n, mid) - g.offset) > g.width * 0.5f64
-                    || fabs((*l).theta - atan2(g.u.y, g.u.x)) > degree
-                {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: f64 = dot(g.u, (*l).a);
-                let b: f64 = dot(g.u, (*l).b);
-                if fmin(a, b) >= g.start - 1.0f64 && fmax(a, b) <= g.end + 1.0f64 {
-                    return true;
-                }
-            }
-            k += 1;
-        }
-    }
-    return false;
-}
-
-/* Merge collinear fragments first. When bridging known walls, do this only
-for matching thicknesses and remove narrow trim spanning the closed gap. */
-
-unsafe fn merge_lines(walls: *mut WallTrace, count0: i32, gap: f64, bridge: bool) -> i32 {
-    if count0 == 0 {
-        return 0;
-    }
-    let lines: *mut FaceLine = (resize(
-        null_mut::<c_void>(),
-        ((count0 as usize) * size_of::<FaceLine>()),
-    ) as *mut FaceLine);
-    let gaps: *mut Gap = ((if (bridge as i32) != 0 {
-        resize(null_mut::<c_void>(), ((count0 as usize) * size_of::<Gap>()))
-    } else {
-        null_mut::<c_void>()
-    }) as *mut Gap);
-    let result: *mut WallTrace = (resize(
-        null_mut::<c_void>(),
-        ((count0 as usize) * size_of::<WallTrace>()),
-    ) as *mut WallTrace);
-    let mut n: i32 = 0;
-    let mut out: i32 = 0;
-    let mut ng: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count0 {
-            {
-                if (!bridge
-                    && trace_distance((*walls.offset(i as isize)).a, (*walls.offset(i as isize)).b)
-                        < 0.25f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if line_of(lines.offset(n as isize), *walls.offset(i as isize), i) {
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        lines as *mut c_void,
-        n as usize,
-        size_of::<FaceLine>(),
-        order_angle as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        let mut j: i32 = 0;
-        while i < n {
-            {
-                j = i + 1;
-                while (j < n
-                    && (*lines.offset(j as isize)).theta - (*lines.offset((j - 1) as isize)).theta
-                        < degree
-                            * (if (bridge as i32) != 0 {
-                                0.5f64
-                            } else {
-                                0.25f64
-                            }))
-                {
-                    j += 1;
-                }
-                let u: V = (*lines.offset(i as isize)).u;
-                let normal: V = (*lines.offset(i as isize)).normal;
-                {
-                    let mut k: i32 = i;
-                    while k < j {
-                        {
-                            let l: *mut FaceLine = lines.offset(k as isize);
-                            (*l).offset = dot(
-                                normal,
-                                if (bridge as i32) != 0 {
-                                    mul(add((*l).a, (*l).b), 0.5f64)
-                                } else {
-                                    (*l).a
-                                },
-                            );
-                            let s: f64 = dot(u, (*l).a);
-                            let t: f64 = dot(u, (*l).b);
-                            (*l).lo = fmin(s, t);
-                            (*l).hi = fmax(s, t);
-                        }
-                        k += 1;
-                    }
-                }
-                qsort(
-                    lines.offset(i as isize) as *mut c_void,
-                    (j - i) as usize,
-                    size_of::<FaceLine>(),
-                    order_offset as *mut c_void,
-                );
-                {
-                    let mut k: i32 = i;
-                    let mut m: i32 = 0;
-                    while k < j {
-                        {
-                            m = k + 1;
-                            while (m < j
-                                && (*lines.offset(m as isize)).offset
-                                    - (*lines.offset((m - 1) as isize)).offset
-                                    < (if (bridge as i32) != 0 { 0.5f64 } else { 0.1f64 })
-                                        - 1e-07f64)
-                            {
-                                m += 1;
-                            }
-                            if bridge {
-                                let mut first: [i32; 257] = [0; 257];
-                                {
-                                    let mut b: i32 = k;
-                                    while b < m {
-                                        {
-                                            let w: i32 = clamp(
-                                                floor(
-                                                    (*lines.offset(b as isize)).width * 4.0f64
-                                                        + 0.5f64,
-                                                ),
-                                                0.0f64,
-                                                256.0f64,
-                                            )
-                                                as i32;
-                                            if first[w as usize] == 0 {
-                                                first[w as usize] = b + 1;
-                                            }
-                                            (*lines.offset(b as isize)).group = first[w as usize];
-                                        }
-                                        b += 1;
-                                    }
-                                }
-                            }
-                            qsort(
-                                lines.offset(k as isize) as *mut c_void,
-                                (m - k) as usize,
-                                size_of::<FaceLine>(),
-                                order_start as *mut c_void,
-                            );
-                            {
-                                let mut h: i32 = k;
-                                let mut until: i32 = 0;
-                                while h < m {
-                                    {
-                                        until = h + 1;
-                                        let mut sum: f64 = (*lines.offset(h as isize)).offset;
-                                        while (until < m
-                                            && (*lines.offset(until as isize)).group
-                                                == (*lines.offset(h as isize)).group)
-                                        {
-                                            sum += (*lines.offset({
-                                                let old = until;
-                                                until += 1;
-                                                old
-                                            }
-                                                as isize))
-                                            .offset;
-                                        }
-                                        let c: f64 = sum / ((until - h) as f64);
-                                        let width: f64 = (*lines.offset(h as isize)).width;
-                                        let base: V = mul(normal, c);
-                                        {
-                                            let mut f: i32 = h;
-                                            let mut next: i32 = 0;
-                                            while f < until {
-                                                {
-                                                    let a: f64 = (*lines.offset(f as isize)).lo;
-                                                    let mut b: f64 = (*lines.offset(f as isize)).hi;
-                                                    next = f + 1;
-                                                    while (next < until
-                                                        && (*lines.offset(next as isize)).lo
-                                                            <= b + gap + 1e-07f64)
-                                                    {
-                                                        if (bridge as i32) != 0
-                                                            && (*lines.offset(next as isize)).lo > b
-                                                        {
-                                                            (*gaps.offset({
-                                                                let old = ng;
-                                                                ng += 1;
-                                                                old
-                                                            }
-                                                                as isize)) = Gap {
-                                                                u: u,
-                                                                n: normal,
-                                                                offset: c,
-                                                                start: b,
-                                                                end: (*lines.offset(next as isize))
-                                                                    .lo,
-                                                                width: width,
-                                                            };
-                                                        }
-                                                        b = fmax(
-                                                            b,
-                                                            (*lines.offset(next as isize)).hi,
-                                                        );
-                                                        next += 1;
-                                                    }
-                                                    (*result.offset({
-                                                        let old = out;
-                                                        out += 1;
-                                                        old
-                                                    }
-                                                        as isize)) =
-                                                        if (bridge as i32) != 0 && next == f + 1 {
-                                                            (*walls.offset(
-                                                                (*lines.offset(f as isize)).index
-                                                                    as isize,
-                                                            ))
-                                                        } else {
-                                                            WallTrace {
-                                                                a: add(mul(u, a), base),
-                                                                b: add(mul(u, b), base),
-                                                                thickness: width,
-                                                            }
-                                                        };
-                                                }
-                                                f = next;
-                                            }
-                                        }
-                                    }
-                                    h = until;
-                                }
-                            }
-                        }
-                        k = m;
-                    }
-                }
-            }
-            i = j;
-        }
-    }
-    let mut kept: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < out {
-            {
-                let mut l: FaceLine = FaceLine::default();
-                if ng == 0
-                    || ((line_of(&raw mut l, *result.offset(i as isize), i) as i32) != 0
-                        && !in_opening(&raw mut l, gaps, ng))
-                {
-                    (*walls.offset({
-                        let old = kept;
-                        kept += 1;
-                        old
-                    } as isize)) = *result.offset(i as isize);
-                }
-            }
-            i += 1;
-        }
-    }
-    free(lines as *mut c_void);
-    free(gaps as *mut c_void);
-    free(result as *mut c_void);
-    return kept;
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Match {
-    pub i: i32,
-    pub j: i32,
-    pub d: f64,
-    pub lo: f64,
-    pub hi: f64,
-}
-unsafe extern "C" fn order_pair(a: *mut c_void, b: *mut c_void) -> i32 {
-    let p: *mut Match = a as *mut Match;
-    let q: *mut Match = b as *mut Match;
-    if (*p).d != (*q).d {
-        return if (*p).d < (*q).d { (-1i32) } else { 1 };
-    }
-    let x: f64 = precision((*p).hi - (*p).lo);
-    let y: f64 = precision((*q).hi - (*q).lo);
-    if x != y {
-        return if x > y { (-1i32) } else { 1 };
-    }
-    return if (*p).i != (*q).i {
-        ((*p).i - (*q).i)
-    } else {
-        ((*p).j - (*q).j)
-    };
-}
-
-unsafe extern "C" fn order_range(a: *mut c_void, b: *mut c_void) -> i32 {
-    let p: *mut Range = a as *mut Range;
-    let q: *mut Range = b as *mut Range;
-    return (if (*p).start < (*q).start {
-        (-1i32)
-    } else {
-        (((*p).start > (*q).start) as i32)
-    });
-}
-
-unsafe fn face_position(l: *mut FaceLine, t: f64) -> V {
-    return add((*l).a, mul((*l).u, t - (*l).lo));
-}
-
-unsafe fn project(src: *mut FaceLine, dst: *mut FaceLine, part: Range) -> Range {
-    let a: f64 = dot((*dst).u, face_position(src, part.start));
-    let b: f64 = dot((*dst).u, face_position(src, part.end));
-    return Range {
-        start: fmin(a, b),
-        end: fmax(a, b),
-    };
-}
-
-unsafe fn mark_used(l: *mut FaceLine, part: Range) {
-    if (*l).n == (*l).cap {
-        (*l).cap = if (*l).cap != 0 { ((*l).cap * 2) } else { 2 };
-        (*l).used = (resize(
-            (*l).used as *mut c_void,
-            (((*l).cap as usize) * size_of::<Range>()),
-        ) as *mut Range);
-    }
-    (*(*l).used.offset({
-        let old = (*l).n;
-        (*l).n += 1;
-        old
-    } as isize)) = part;
+    (x * 100000000.0 + 0.5).floor() / 100000000.0
 }
 
 fn sixteenth(value: f64) -> f64 {
-    return floor(value * 16.0f64 + 0.5f64) / 16.0f64;
-}
-
-unsafe fn midpoint_on(a: *mut FaceLine, b: *mut FaceLine, t: f64) -> V {
-    let point0: V = face_position(a, t);
-    return add(
-        point0,
-        mul((*a).normal, 0.5f64 * dot((*a).normal, sub((*b).a, point0))),
-    );
-}
-
-unsafe fn pair_faces(walls: *mut WallTrace, count0: i32, o: TraceOptions) -> i32 {
-    let lines: *mut FaceLine = (resize(
-        null_mut::<c_void>(),
-        ((count0 as usize) * size_of::<FaceLine>()),
-    ) as *mut FaceLine);
-    let mut pairs: *mut Match = null_mut::<Match>();
-    let mut used: *mut Range = null_mut::<Range>();
-    let mut n: i32 = 0;
-    let mut np: i32 = 0;
-    let mut cap: i32 = 0;
-    let mut m: i32 = 0;
-    let mut work: i32 = MAX_WORK;
-    {
-        let mut i: i32 = 0;
-        while i < count0 {
-            {
-                let l: *mut FaceLine = lines.offset(n as isize);
-                if (line_of(l, *walls.offset(i as isize), i) as i32) != 0
-                    && ((*l).hi - (*l).lo) + 1e-07f64 >= fmin(o.minimum, o.shortest)
-                {
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        lines as *mut c_void,
-        n as usize,
-        size_of::<FaceLine>(),
-        order_angle_offset as *mut c_void,
-    );
-    'to_done: {
-        'to_overflow: {
-            {
-                let mut i: i32 = 0;
-                while i < n {
-                    {
-                        let a: *mut FaceLine = lines.offset(i as isize);
-                        {
-                            let mut j: i32 = i + 1;
-                            'cycle3: while (j < n
-                                && (*lines.offset(j as isize)).theta - (*a).theta <= degree)
-                            {
-                                {
-                                    if {
-                                        work -= 1;
-                                        work
-                                    } < 0
-                                    {
-                                        break 'to_overflow;
-                                    }
-                                    let b: *mut FaceLine = lines.offset(j as isize);
-                                    if (*b).theta == (*a).theta
-                                        && (*b).offset - (*a).offset > o.maximum + 0.5f64
-                                    {
-                                        {
-                                            j += 1;
-                                            continue 'cycle3;
-                                        }
-                                    }
-                                    let da: f64 = dot((*a).normal, (*b).a) - (*a).offset;
-                                    let db: f64 = dot((*a).normal, (*b).b) - (*a).offset;
-                                    if fabs(da - db) > 0.5f64 {
-                                        {
-                                            j += 1;
-                                            continue 'cycle3;
-                                        }
-                                    }
-                                    let d: f64 = precision(fabs((da + db) * 0.5f64));
-                                    if d < o.minimum - 0.01f64 || d > o.maximum + 0.01f64 {
-                                        {
-                                            j += 1;
-                                            continue 'cycle3;
-                                        }
-                                    }
-                                    let u: f64 = dot((*a).u, (*b).a);
-                                    let v0: f64 = dot((*a).u, (*b).b);
-                                    let start: f64 = fmax((*a).lo, fmin(u, v0));
-                                    let end: f64 = fmin((*a).hi, fmax(u, v0));
-                                    if (end - start) + 1e-07f64 < fmax(o.shortest, d) {
-                                        {
-                                            j += 1;
-                                            continue 'cycle3;
-                                        }
-                                    }
-                                    if np >= MAX_PAIRS {
-                                        break 'to_overflow;
-                                    }
-                                    if np == cap {
-                                        cap = if cap != 0 { (cap * 2) } else { 128 };
-                                        pairs = (resize(
-                                            pairs as *mut c_void,
-                                            ((cap as usize) * size_of::<Match>()),
-                                        )
-                                            as *mut Match);
-                                    }
-                                    (*pairs.offset({
-                                        let old = np;
-                                        np += 1;
-                                        old
-                                    }
-                                        as isize)) = Match {
-                                        i: i,
-                                        j: j,
-                                        d: d,
-                                        lo: start,
-                                        hi: end,
-                                    };
-                                }
-                                j += 1;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if np != 0 {
-                qsort(
-                    pairs as *mut c_void,
-                    np as usize,
-                    size_of::<Match>(),
-                    order_pair as *mut c_void,
-                );
-            }
-            used = (resize(
-                null_mut::<c_void>(),
-                (((2 * MAX_TRACES + 1) as usize) * size_of::<Range>()),
-            ) as *mut Range);
-            {
-                let mut i: i32 = 0;
-                while i < np {
-                    {
-                        let pair: Match = *pairs.offset(i as isize);
-                        let a: *mut FaceLine = lines.offset(pair.i as isize);
-                        let b: *mut FaceLine = lines.offset(pair.j as isize);
-                        let occupied: i32 = (*a).n + (*b).n;
-                        if {
-                            let place = &raw mut work;
-                            *place = (*place) - occupied;
-                            *place
-                        } < 0
-                        {
-                            break 'to_overflow;
-                        }
-                        if (*a).n != 0 {
-                            memcpy(
-                                used as *mut c_void,
-                                (*a).used as *mut c_void,
-                                (((*a).n as usize) * size_of::<Range>()),
-                            );
-                        }
-                        {
-                            let mut k: i32 = 0;
-                            while k < (*b).n {
-                                (*used.offset(((*a).n + k) as isize)) =
-                                    project(b, a, *(*b).used.offset(k as isize));
-                                k += 1;
-                            }
-                        }
-                        qsort(
-                            used as *mut c_void,
-                            occupied as usize,
-                            size_of::<Range>(),
-                            order_range as *mut c_void,
-                        );
-                        let mut start: f64 = pair.lo;
-                        {
-                            let mut k: i32 = 0;
-                            while k <= occupied && start < pair.hi {
-                                {
-                                    let end: f64 = if k == occupied {
-                                        pair.hi
-                                    } else {
-                                        fmin((*used.offset(k as isize)).start, pair.hi)
-                                    };
-                                    if (end - start) + 1e-07f64 >= fmax(o.shortest, pair.d) {
-                                        if m >= MAX_TRACES {
-                                            break 'to_overflow;
-                                        }
-                                        (*walls.offset({
-                                            let old = m;
-                                            m += 1;
-                                            old
-                                        }
-                                            as isize)) = WallTrace {
-                                            a: midpoint_on(a, b, start),
-                                            b: midpoint_on(a, b, end),
-                                            thickness: sixteenth(pair.d),
-                                        };
-                                        let occupied0: Range = Range {
-                                            start: start,
-                                            end: end,
-                                        };
-                                        mark_used(a, occupied0);
-                                        mark_used(b, project(a, b, occupied0));
-                                    }
-                                    if k < occupied {
-                                        start = fmax(start, (*used.offset(k as isize)).end);
-                                    }
-                                }
-                                k += 1;
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            break 'to_done;
-        }
-        m = -1i32;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            free((*lines.offset(i as isize)).used as *mut c_void);
-            i += 1;
-        }
-    }
-    free(lines as *mut c_void);
-    free(pairs as *mut c_void);
-    free(used as *mut c_void);
-    return m;
-}
-
-unsafe fn extend_walls(walls: *mut WallTrace, n: i32, paired: bool, join: f64) {
-    let result: *mut WallTrace = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * size_of::<WallTrace>()),
-    ) as *mut WallTrace);
-    let dirs: *mut V = (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
-    let lengths: *mut f64 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<f64>())) as *mut f64);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*result.offset(i as isize)) = *walls.offset(i as isize);
-                let d: V = sub((*walls.offset(i as isize)).b, (*walls.offset(i as isize)).a);
-                (*lengths.offset(i as isize)) = trace_length(d);
-                (*dirs.offset(i as isize)) = if (*lengths.offset(i as isize)) >= 1e-06f64 {
-                    v(
-                        d.x / (*lengths.offset(i as isize)),
-                        d.y / (*lengths.offset(i as isize)),
-                    )
-                } else {
-                    v(0.0f64, 0.0f64)
-                };
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: WallTrace = *walls.offset(i as isize);
-                let u: V = *dirs.offset(i as isize);
-                let mut best: [f64; 2] = [f64::INFINITY, f64::INFINITY];
-                let reachA: f64 = join
-                    + (if (paired as i32) != 0 {
-                        (a.thickness * 0.5f64)
-                    } else {
-                        0.0f64
-                    });
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < n {
-                        {
-                            if j == i {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let b: WallTrace = *walls.offset(j as isize);
-                            let bdir: V = *dirs.offset(j as isize);
-                            let den: f64 = cross(u, bdir);
-                            if fabs(den) < 0.2f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let reachB: f64 = join
-                                + (if (paired as i32) != 0 {
-                                    (b.thickness * 0.5f64)
-                                } else {
-                                    0.0f64
-                                });
-                            {
-                                let mut k: i32 = 0;
-                                'cycle4: while k < 2 {
-                                    {
-                                        let end: V = if k != 0 { a.b } else { a.a };
-                                        let t: f64 = cross(sub(b.a, end), bdir) / den;
-                                        if fabs(t) > reachB + 1e-07f64
-                                            || fabs(t) >= best[k as usize] - 1e-07f64
-                                            || (if k != 0 { (-t) } else { t })
-                                                > (*lengths.offset(i as isize)) * 0.5f64 + 1e-07f64
-                                        {
-                                            {
-                                                k += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        let q: V = add(end, mul(u, t));
-                                        let s: f64 = dot(sub(q, b.a), bdir);
-                                        if (s < (-reachA) - 1e-07f64
-                                            || s > (*lengths.offset(j as isize))
-                                                + reachA
-                                                + 1e-07f64)
-                                        {
-                                            {
-                                                k += 1;
-                                                continue 'cycle4;
-                                            }
-                                        }
-                                        best[k as usize] = fabs(t);
-                                        (*(if k != 0 {
-                                            (&raw mut (*result.offset(i as isize)).b)
-                                        } else {
-                                            (&raw mut (*result.offset(i as isize)).a)
-                                        })) = if best[k as usize] > 1e-06f64 { q } else { end };
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if n != 0 {
-        memcpy(
-            walls as *mut c_void,
-            result as *mut c_void,
-            ((n as usize) * size_of::<WallTrace>()),
-        );
-    }
-    free(result as *mut c_void);
-    free(dirs as *mut c_void);
-    free(lengths as *mut c_void);
-}
-
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Junction {
-    pub pos: V,
-    pub sum: V,
-    pub parent: i32,
-    pub n: i32,
-}
-unsafe fn connection(a: *mut Junction, mut i: i32) -> i32 {
-    while i != (*a.offset(i as isize)).parent {
-        (*a.offset(i as isize)).parent =
-            (*a.offset((*a.offset(i as isize)).parent as isize)).parent;
-        i = (*a.offset(i as isize)).parent;
-    }
-    return i;
-}
-
-unsafe fn join_tips(walls: *mut WallTrace, n: i32, mut tolerance: f64) {
-    tolerance += 1e-07f64;
-    let size: i32 = 2 * n;
-    let a: *mut Junction = (resize(
-        null_mut::<c_void>(),
-        ((size as usize) * size_of::<Junction>()),
-    ) as *mut Junction);
-    {
-        let mut i: i32 = 0;
-        while i < size {
-            (*a.offset(i as isize)) = Junction {
-                pos: if (i % 2) != 0 {
-                    (*walls.offset((i / 2) as isize)).b
-                } else {
-                    (*walls.offset((i / 2) as isize)).a
-                },
-                sum: V::default(),
-                parent: i,
-                n: 0,
-            };
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < size {
-            {
-                let p: V = (*a.offset(i as isize)).pos;
-                {
-                    let mut j: i32 = (i / 2 + 1) * 2;
-                    'cycle3: while j < size {
-                        {
-                            let q: V = (*a.offset(j as isize)).pos;
-                            if fabs(q.x - p.x) > tolerance
-                                || fabs(q.y - p.y) > tolerance
-                                || trace_distance(p, q) > tolerance
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let j0: i32 = connection(a, j);
-                            let i0: i32 = connection(a, i);
-                            (*a.offset(i0 as isize)).parent = j0;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < size {
-            {
-                let group: *mut Junction = a.offset(connection(a, i) as isize);
-                (*group).sum = add((*group).sum, (*a.offset(i as isize)).pos);
-                (*group).n += 1;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < size {
-            {
-                let group: *mut Junction = a.offset(connection(a, i) as isize);
-                if (*group).n > 1 {
-                    (*(if (i % 2) != 0 {
-                        (&raw mut (*walls.offset((i / 2) as isize)).b)
-                    } else {
-                        (&raw mut (*walls.offset((i / 2) as isize)).a)
-                    })) = v(
-                        (*group).sum.x / ((*group).n as f64),
-                        (*group).sum.y / ((*group).n as f64),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
-    free(a as *mut c_void);
+    (value * 16.0 + 0.5).floor() / 16.0
 }
 
 fn rounded(p: V) -> V {
-    return v(sixteenth(p.x), sixteenth(p.y));
+    v(sixteenth(p.x), sixteenth(p.y))
 }
 
+/// Orders every value, including NaN, so a sort never sees an inconsistent
+/// comparison. Both signs of zero are equal.
+fn compare(x: f64, y: f64) -> Ordering {
+    (x + 0.0).total_cmp(&(y + 0.0))
+}
+
+impl FaceLine {
+    /// Returns `None` for a point or a line that is not finite.
+    fn new(w: &WallTrace, index: usize) -> Option<Self> {
+        let d = sub(w.b, w.a);
+        let len = trace_length(d);
+        if len < 1e-06 || !(len + w.thickness).is_finite() {
+            return None;
+        }
+        let mut angle = d.y.atan2(d.x);
+        if angle < 0.0 {
+            angle += std::f64::consts::PI;
+        }
+        if angle >= std::f64::consts::PI - DEGREE - 1e-10 {
+            angle -= std::f64::consts::PI;
+        }
+        let back = dot(v(angle.cos(), angle.sin()), d) < 0.0;
+        let (a, b, len) = if back {
+            (w.b, w.a, -len)
+        } else {
+            (w.a, w.b, len)
+        };
+        let u = v(d.x / len, d.y / len);
+        let normal = perp(u);
+        Some(Self {
+            a,
+            b,
+            u,
+            normal,
+            theta: precision(angle),
+            offset: dot(normal, a),
+            lo: dot(u, a),
+            hi: dot(u, b),
+            width: w.thickness,
+            index,
+            group: 0,
+        })
+    }
+
+    fn by_angle(&self, other: &Self) -> Ordering {
+        compare(self.theta, other.theta).then(self.index.cmp(&other.index))
+    }
+
+    fn by_offset(&self, other: &Self) -> Ordering {
+        compare(self.offset, other.offset).then(self.index.cmp(&other.index))
+    }
+
+    fn by_start(&self, other: &Self) -> Ordering {
+        self.group
+            .cmp(&other.group)
+            .then(compare(self.lo, other.lo))
+            .then(self.index.cmp(&other.index))
+    }
+
+    fn position(&self, t: f64) -> V {
+        add(self.a, mul(self.u, t - self.lo))
+    }
+
+    /// Measure part of this face along another one.
+    fn project(&self, onto: &Self, part: Range) -> Range {
+        let a = dot(onto.u, self.position(part.start));
+        let b = dot(onto.u, self.position(part.end));
+        Range {
+            start: a.min(b),
+            end: a.max(b),
+        }
+    }
+
+    /// The point halfway between this face and the opposite one.
+    fn midpoint(&self, opposite: &Self, t: f64) -> V {
+        let p = self.position(t);
+        add(
+            p,
+            mul(self.normal, 0.5 * dot(self.normal, sub(opposite.a, p))),
+        )
+    }
+
+    fn in_opening(&self, gaps: &[Gap]) -> bool {
+        let mid = mul(add(self.a, self.b), 0.5);
+        gaps.iter().any(|g| {
+            if self.width >= g.width
+                || (dot(g.n, mid) - g.offset).abs() > g.width * 0.5
+                || (self.theta - g.u.y.atan2(g.u.x)).abs() > DEGREE
+            {
+                return false;
+            }
+            let a = dot(g.u, self.a);
+            let b = dot(g.u, self.b);
+            a.min(b) >= g.start - 1.0 && a.max(b) <= g.end + 1.0
+        })
+    }
+}
+
+/// Number the groups by quarter inch thickness in order of first appearance.
+fn group_widths(lines: &mut [FaceLine]) {
+    let mut first = [0; 257];
+    for (i, line) in lines.iter_mut().enumerate() {
+        let w = clamp((line.width * 4.0 + 0.5).floor(), 0.0, 256.0) as usize;
+        if first[w] == 0 {
+            first[w] = i + 1;
+        }
+        line.group = first[w];
+    }
+}
+
+/// Merge collinear fragments first. When bridging known walls, do this only
+/// for matching thicknesses and remove narrow trim spanning the closed gap.
+fn merge_lines(walls: &mut Vec<WallTrace>, gap: f64, bridge: bool) {
+    let mut lines: Vec<FaceLine> = walls
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| bridge || !(trace_distance(w.a, w.b) < 0.25))
+        .filter_map(|(i, w)| FaceLine::new(w, i))
+        .collect();
+    let mut gaps: Vec<Gap> = Vec::new();
+    let mut merged: Vec<WallTrace> = Vec::with_capacity(lines.len());
+    let angle_step = DEGREE * if bridge { 0.5 } else { 0.25 };
+    let offset_step = (if bridge { 0.5 } else { 0.1 }) - 1e-07;
+    lines.sort_unstable_by(FaceLine::by_angle);
+    for parallel in lines.chunk_by_mut(|a, b| b.theta - a.theta < angle_step) {
+        // Measure the whole group along its first line.
+        let FaceLine { u, normal, .. } = parallel[0];
+        for l in parallel.iter_mut() {
+            let p = if bridge { mul(add(l.a, l.b), 0.5) } else { l.a };
+            l.offset = dot(normal, p);
+            let s = dot(u, l.a);
+            let t = dot(u, l.b);
+            l.lo = s.min(t);
+            l.hi = s.max(t);
+        }
+        parallel.sort_unstable_by(FaceLine::by_offset);
+        for collinear in parallel.chunk_by_mut(|a, b| b.offset - a.offset < offset_step) {
+            if bridge {
+                group_widths(collinear);
+            }
+            collinear.sort_unstable_by(FaceLine::by_start);
+            for run in collinear.chunk_by(|a, b| a.group == b.group) {
+                let sum: f64 = run.iter().map(|l| l.offset).sum();
+                let offset = sum / run.len() as f64;
+                let width = run[0].width;
+                let base = mul(normal, offset);
+                let mut rest = run.iter().peekable();
+                while let Some(line) = rest.next() {
+                    let mut end = line.hi;
+                    let mut joined = false;
+                    while let Some(next) = rest.next_if(|l| l.lo <= end + gap + 1e-07) {
+                        if bridge && next.lo > end {
+                            gaps.push(Gap {
+                                u,
+                                n: normal,
+                                offset,
+                                start: end,
+                                end: next.lo,
+                                width,
+                            });
+                        }
+                        end = end.max(next.hi);
+                        joined = true;
+                    }
+                    merged.push(if bridge && !joined {
+                        walls[line.index]
+                    } else {
+                        WallTrace {
+                            a: add(mul(u, line.lo), base),
+                            b: add(mul(u, end), base),
+                            thickness: width,
+                        }
+                    });
+                }
+            }
+        }
+    }
+    if !gaps.is_empty() {
+        merged.retain(|w| FaceLine::new(w, 0).is_some_and(|l| !l.in_opening(&gaps)));
+    }
+    *walls = merged;
+}
+
+/// Two faces, as positions in the sorted list, and where they overlap.
+#[derive(Copy, Clone)]
+struct Match {
+    i: usize,
+    j: usize,
+    d: f64,
+    lo: f64,
+    hi: f64,
+}
+
+impl Match {
+    /// Prefer the thinnest wall, then the longest overlap.
+    fn by_priority(&self, other: &Self) -> Ordering {
+        let length = |m: &Self| precision(m.hi - m.lo);
+        compare(self.d, other.d)
+            .then_with(|| compare(length(other), length(self)))
+            .then(self.i.cmp(&other.i))
+            .then(self.j.cmp(&other.j))
+    }
+}
+
+/// The distance between two opposing faces and their overlap along the first.
+/// Returns `None` when they cannot form a wall.
+fn match_faces(a: &FaceLine, b: &FaceLine, o: &TraceOptions) -> Option<(f64, Range)> {
+    if b.theta == a.theta && b.offset - a.offset > o.maximum + 0.5 {
+        return None;
+    }
+    let da = dot(a.normal, b.a) - a.offset;
+    let db = dot(a.normal, b.b) - a.offset;
+    if (da - db).abs() > 0.5 {
+        return None;
+    }
+    let d = precision(((da + db) * 0.5).abs());
+    if d < o.minimum - 0.01 || d > o.maximum + 0.01 {
+        return None;
+    }
+    let s = dot(a.u, b.a);
+    let t = dot(a.u, b.b);
+    let start = a.lo.max(s.min(t));
+    let end = a.hi.min(s.max(t));
+    if (end - start) + 1e-07 < o.shortest.max(d) {
+        return None;
+    }
+    Some((d, Range { start, end }))
+}
+
+/// Returns `None` when the drawing needs too much work or makes too many walls.
+fn pair_faces(walls: &[WallTrace], o: &TraceOptions) -> Option<Vec<WallTrace>> {
+    let shortest = o.minimum.min(o.shortest);
+    let mut lines: Vec<FaceLine> = walls
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| FaceLine::new(w, i))
+        .filter(|l| (l.hi - l.lo) + 1e-07 >= shortest)
+        .collect();
+    lines.sort_unstable_by(|a, b| compare(a.theta, b.theta).then_with(|| a.by_offset(b)));
+
+    let mut work = MAX_WORK;
+    let mut pairs: Vec<Match> = Vec::new();
+    for (i, a) in lines.iter().enumerate() {
+        for (j, b) in lines.iter().enumerate().skip(i + 1) {
+            if !(b.theta - a.theta <= DEGREE) {
+                break;
+            }
+            work = work.checked_sub(1)?;
+            if let Some((d, overlap)) = match_faces(a, b, o) {
+                if pairs.len() >= MAX_PAIRS {
+                    return None;
+                }
+                pairs.push(Match {
+                    i,
+                    j,
+                    d,
+                    lo: overlap.start,
+                    hi: overlap.end,
+                });
+            }
+        }
+    }
+    pairs.sort_unstable_by(Match::by_priority);
+
+    let mut traces: Vec<WallTrace> = Vec::new();
+    // The parts of each face already assigned to a wall, on its own axis.
+    let mut used: Vec<Vec<Range>> = vec![Vec::new(); lines.len()];
+    let mut taken: Vec<Range> = Vec::new();
+    for pair in &pairs {
+        let a = &lines[pair.i];
+        let b = &lines[pair.j];
+        taken.clear();
+        taken.extend_from_slice(&used[pair.i]);
+        taken.extend(used[pair.j].iter().map(|&part| b.project(a, part)));
+        work = work.checked_sub(taken.len())?;
+        taken.sort_unstable_by(|p, q| compare(p.start, q.start));
+        let mut start = pair.lo;
+        // Visit the free space before each assigned part, then after the last.
+        for k in 0..=taken.len() {
+            if !(start < pair.hi) {
+                break;
+            }
+            let end = taken.get(k).map_or(pair.hi, |t| t.start.min(pair.hi));
+            if (end - start) + 1e-07 >= o.shortest.max(pair.d) {
+                if traces.len() >= MAX_TRACES {
+                    return None;
+                }
+                traces.push(WallTrace {
+                    a: a.midpoint(b, start),
+                    b: a.midpoint(b, end),
+                    thickness: sixteenth(pair.d),
+                });
+                let part = Range { start, end };
+                used[pair.i].push(part);
+                used[pair.j].push(a.project(b, part));
+            }
+            if let Some(t) = taken.get(k) {
+                start = start.max(t.end);
+            }
+        }
+    }
+    Some(traces)
+}
+
+/// Extend or trim each end to the nearest wall within reach. Every result is
+/// measured from the original walls, not from ends that already moved.
+fn extend_walls(walls: &mut [WallTrace], paired: bool, join: f64) {
+    let original = walls.to_vec();
+    let axes: Vec<(V, f64)> = original
+        .iter()
+        .map(|w| {
+            let d = sub(w.b, w.a);
+            let len = trace_length(d);
+            let dir = if len >= 1e-06 {
+                v(d.x / len, d.y / len)
+            } else {
+                v(0.0, 0.0)
+            };
+            (dir, len)
+        })
+        .collect();
+    let reach = |w: &WallTrace| join + if paired { w.thickness * 0.5 } else { 0.0 };
+    for (i, (wall, a)) in walls.iter_mut().zip(&original).enumerate() {
+        let (u, len) = axes[i];
+        let reach_a = reach(a);
+        let mut best = [f64::INFINITY; 2];
+        for (j, (b, &(dir, other_len))) in original.iter().zip(&axes).enumerate() {
+            let den = cross(u, dir);
+            if j == i || den.abs() < 0.2 {
+                continue;
+            }
+            let reach_b = reach(b);
+            let tips = [(a.a, 1.0, &mut wall.a), (a.b, -1.0, &mut wall.b)];
+            for ((end, inward, tip), best) in tips.into_iter().zip(&mut best) {
+                let t = cross(sub(b.a, end), dir) / den;
+                if t.abs() > reach_b + 1e-07
+                    || t.abs() >= *best - 1e-07
+                    || t * inward > len * 0.5 + 1e-07
+                {
+                    continue;
+                }
+                let q = add(end, mul(u, t));
+                let s = dot(sub(q, b.a), dir);
+                if s < -reach_a - 1e-07 || s > other_len + reach_a + 1e-07 {
+                    continue;
+                }
+                *best = t.abs();
+                *tip = if *best > 1e-06 { q } else { end };
+            }
+        }
+    }
+}
+
+/// Find the root of a junction, shortening the path on the way.
+fn connection(parents: &mut [usize], mut i: usize) -> usize {
+    while i != parents[i] {
+        parents[i] = parents[parents[i]];
+        i = parents[i];
+    }
+    i
+}
+
+/// Move wall ends that nearly touch to their average position.
+fn join_tips(walls: &mut [WallTrace], tolerance: f64) {
+    let tolerance = tolerance + 1e-07;
+    let tips: Vec<V> = walls.iter().flat_map(|w| [w.a, w.b]).collect();
+    let mut parents: Vec<usize> = (0..tips.len()).collect();
+    for (i, &p) in tips.iter().enumerate() {
+        // Skip the other end of the same wall.
+        for (j, &q) in tips.iter().enumerate().skip((i / 2 + 1) * 2) {
+            if (q.x - p.x).abs() > tolerance
+                || (q.y - p.y).abs() > tolerance
+                || trace_distance(p, q) > tolerance
+            {
+                continue;
+            }
+            let to = connection(&mut parents, j);
+            let from = connection(&mut parents, i);
+            parents[from] = to;
+        }
+    }
+    let mut sums = vec![(V::default(), 0u32); tips.len()];
+    for (i, &p) in tips.iter().enumerate() {
+        let (sum, n) = &mut sums[connection(&mut parents, i)];
+        *sum = add(*sum, p);
+        *n += 1;
+    }
+    let ends = walls.iter_mut().flat_map(|w| [&mut w.a, &mut w.b]);
+    for (i, end) in ends.enumerate() {
+        let (sum, n) = sums[connection(&mut parents, i)];
+        if n > 1 {
+            *end = v(sum.x / f64::from(n), sum.y / f64::from(n));
+        }
+    }
+}
+
+fn valid_options(o: &TraceOptions) -> bool {
+    let sum = o.minimum + o.maximum + o.thickness + o.join + o.shortest + o.gap;
+    sum.is_finite()
+        && o.minimum >= 0.1
+        && o.maximum >= o.minimum
+        && o.maximum <= 60.0
+        && o.thickness > 0.0
+        && o.thickness <= 60.0
+        && o.join >= 0.0
+        && o.shortest >= 1.0
+        && o.gap >= 0.0
+}
+
+/// Returns `None` for invalid options or when the drawing is too large.
+fn trace_walls(input: &[WallTrace], o: &TraceOptions) -> Option<Vec<WallTrace>> {
+    if input.len() > MAX_SEGMENTS || !valid_options(o) {
+        return None;
+    }
+    let Some(mut reference) = input.first() else {
+        return Some(Vec::new());
+    };
+    // Align with the longest line so that small angles don't cost precision.
+    let mut longest = 0.0;
+    for w in input {
+        let len = precision(trace_distance(w.a, w.b));
+        if len > longest {
+            longest = len;
+            reference = w;
+        }
+    }
+    let origin = reference.a;
+    let axis = unit(sub(reference.b, origin));
+    let normal = perp(axis);
+    let local = |p: V| {
+        let p = sub(p, origin);
+        v(precision(dot(p, axis)), precision(dot(p, normal)))
+    };
+    let mut walls: Vec<WallTrace> = input
+        .iter()
+        .map(|w| WallTrace {
+            a: local(w.a),
+            b: local(w.b),
+            thickness: 0.0,
+        })
+        .collect();
+    merge_lines(&mut walls, o.join, false);
+    if o.pairs {
+        walls = pair_faces(&walls, o)?;
+        merge_lines(&mut walls, o.maximum + o.join, true);
+    } else {
+        walls.retain(|w| trace_distance(w.a, w.b) + 1e-07 >= o.shortest);
+        for w in &mut walls {
+            w.thickness = o.thickness;
+        }
+    }
+    if walls.len() > MAX_TRACES {
+        return None;
+    }
+    extend_walls(&mut walls, o.pairs, o.join);
+    join_tips(&mut walls, o.join);
+    if o.gap > 0.0 {
+        merge_lines(&mut walls, o.gap, true);
+    }
+    let world = |p: V| rounded(add(origin, add(mul(axis, p.x), mul(normal, p.y))));
+    for w in &mut walls {
+        w.a = world(w.a);
+        w.b = world(w.b);
+    }
+    walls.retain(|w| trace_distance(w.a, w.b) >= 1.0);
+    Some(walls)
+}
+
+/// Returns the number of walls, or -1 for invalid or excessive input. The
+/// caller frees `*out` through the CRT. It is null when there are no walls.
+///
+/// # Safety
+/// `input` must be null or hold `n` segments. `out` must be writable and must
+/// not overlap the input.
 #[no_mangle]
 pub unsafe extern "C" fn trace_cad_walls(
     input: *mut WallTrace,
-    mut n: i32,
+    n: i32,
     options: TraceOptions,
     out: *mut *mut WallTrace,
 ) -> i32 {
-    (*out) = null_mut::<WallTrace>();
-    let o: TraceOptions = options;
-    if (n < 0
-        || n > MAX_SEGMENTS
-        || (input.is_null() && n != 0)
-        || o.minimum < 0.1f64
-        || o.maximum < o.minimum
-        || o.maximum > 60.0f64
-        || o.thickness <= 0.0f64
-        || o.thickness > 60.0f64
-        || o.join < 0.0f64
-        || o.shortest < 1.0f64
-        || o.gap < 0.0f64
-        || !(fpclassify(
-            2,
-            1,
-            -1i32,
-            -2i32,
-            0,
-            (o.minimum + o.maximum + o.thickness + o.join + o.shortest + o.gap) as f64,
-        ) <= 0))
-    {
-        return -1i32;
-    }
-    if n == 0 {
-        return 0;
-    }
-    let walls: *mut WallTrace = (resize(
-        null_mut::<c_void>(),
-        (((if n > MAX_TRACES { n } else { MAX_TRACES }) as usize) * size_of::<WallTrace>()),
-    ) as *mut WallTrace);
-    let mut ref_: i32 = 0;
-    let mut max_len: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let len: f64 = precision(trace_distance(
-                    (*input.offset(i as isize)).a,
-                    (*input.offset(i as isize)).b,
-                ));
-                if len > max_len {
-                    max_len = len;
-                    ref_ = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    let origin: V = (*input.offset(ref_ as isize)).a;
-    let axis: V = unit(sub((*input.offset(ref_ as isize)).b, origin));
-    let normal: V = perp(axis);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: V = sub((*input.offset(i as isize)).a, origin);
-                let b: V = sub((*input.offset(i as isize)).b, origin);
-                (*walls.offset(i as isize)) = WallTrace {
-                    a: v(precision(dot(a, axis)), precision(dot(a, normal))),
-                    b: v(precision(dot(b, axis)), precision(dot(b, normal))),
-                    thickness: 0.0f64,
-                };
-            }
-            i += 1;
-        }
-    }
-    n = merge_lines(walls, n, o.join, false);
-    let mut m: i32 = 0;
-    if o.pairs {
-        m = pair_faces(walls, n, o);
-        if m > 0 {
-            m = merge_lines(walls, m, o.maximum + o.join, true);
-        }
+    // SAFETY: the caller provides a writable result.
+    unsafe { out.write(null_mut()) };
+    // Check the count before borrowing that many segments.
+    let n = match usize::try_from(n) {
+        Ok(n) if n <= MAX_SEGMENTS && (n == 0 || !input.is_null()) => n,
+        _ => return -1,
+    };
+    let input = if n == 0 {
+        &[]
     } else {
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                if trace_distance((*walls.offset(i as isize)).a, (*walls.offset(i as isize)).b)
-                    + 1e-07f64
-                    >= o.shortest
-                {
-                    (*walls.offset(i as isize)).thickness = o.thickness;
-                    (*walls.offset({
-                        let old = m;
-                        m += 1;
-                        old
-                    } as isize)) = *walls.offset(i as isize);
-                }
-                i += 1;
-            }
+        // SAFETY: the pointer is not null and the caller passes `n` segments.
+        unsafe { std::slice::from_raw_parts(input, n) }
+    };
+    let Some(walls) = trace_walls(input, &options) else {
+        return -1;
+    };
+    if !walls.is_empty() {
+        // SAFETY: `resize` returns a new CRT block of at least this many bytes
+        // or ends the process. CRT blocks are aligned to 16 bytes.
+        unsafe {
+            let block = resize(null_mut(), size_of_val(walls.as_slice())).cast::<WallTrace>();
+            std::ptr::copy_nonoverlapping(walls.as_ptr(), block, walls.len());
+            out.write(block);
         }
     }
-    if m <= 0 || m > MAX_TRACES {
-        free(walls as *mut c_void);
-        return if m == 0 { 0 } else { (-1i32) };
-    }
-    extend_walls(walls, m, o.pairs, o.join);
-    join_tips(walls, m, o.join);
-    if o.gap > 0.0f64 {
-        m = merge_lines(walls, m, o.gap, true);
-    }
-    let mut count0: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < m {
-            {
-                let mut w: WallTrace = *walls.offset(i as isize);
-                w.a = rounded(add(origin, add(mul(axis, w.a.x), mul(normal, w.a.y))));
-                w.b = rounded(add(origin, add(mul(axis, w.b.x), mul(normal, w.b.y))));
-                if trace_distance(w.a, w.b) >= 1.0f64 {
-                    (*walls.offset({
-                        let old = count0;
-                        count0 += 1;
-                        old
-                    } as isize)) = w;
-                }
-            }
-            i += 1;
-        }
-    }
-    (*out) = walls;
-    return count0;
+    walls.len() as i32
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct LineSource {
-    pub imported: *mut Json,
-    pub layers: *mut Json,
-    pub options: *mut Json,
-    pub include: *mut bool,
-    pub segments: *mut WallTrace,
-    pub n: i32,
-    pub cap: i32,
-    pub too_many: bool,
-}
-unsafe fn clear_source(source: *mut LineSource) {
-    drop((*source).layers);
-    drop((*source).options);
-    free((*source).include as *mut c_void);
-    free((*source).segments as *mut c_void);
-    (*source) = LineSource::default();
+/// Frees an editable tree built for a conversion.
+struct OwnedTree(*mut Json);
+
+impl OwnedTree {
+    fn new(kind: i32) -> Self {
+        Self(node(kind))
+    }
 }
 
-unsafe fn wall_layer(mut name: *mut i8) -> bool {
-    while (*name) != 0 {
-        if _strnicmp(name, c"wall".as_ptr().cast_mut(), 4usize) == 0
-            || _strnicmp(name, c"mur".as_ptr().cast_mut(), 3usize) == 0
-            || _strnicmp(name, c"wand".as_ptr().cast_mut(), 4usize) == 0
-        {
+impl Drop for OwnedTree {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the whole tree, and null is accepted.
+        unsafe { crate::drop(self.0) };
+    }
+}
+
+/// Lines collected for tracing. Collection stops at the first one over a limit.
+#[derive(Default)]
+struct Segments {
+    lines: Vec<WallTrace>,
+    too_many: bool,
+}
+
+impl Segments {
+    /// Returns false once the source is over a limit.
+    fn add(&mut self, a: V, b: V) -> bool {
+        if dist(a, b) < 0.25 {
             return true;
         }
-        name = name.add(1);
+        if self.lines.len() >= MAX_SEGMENTS
+            || !(a.x + a.y + b.x + b.y).is_finite()
+            || length(a) > 100000000.0
+            || length(b) > 100000000.0
+        {
+            self.too_many = true;
+            return false;
+        }
+        self.lines.push(WallTrace {
+            a,
+            b,
+            thickness: 0.0,
+        });
+        true
     }
-    return false;
-}
 
-unsafe fn add_segment(source: *mut LineSource, a: V, b: V) -> bool {
-    if dist(a, b) < 0.25f64 {
-        return true;
+    fn add_path(&mut self, points: &[V], closed: bool) -> bool {
+        points.windows(2).all(|p| self.add(p[0], p[1]))
+            && match points {
+                [first, _, .., last] if closed => self.add(*last, *first),
+                _ => true,
+            }
     }
-    if ((*source).n >= MAX_SEGMENTS
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, (a.x + a.y + b.x + b.y) as f64) <= 0)
-        || length(a) > 100000000.0f64
-        || length(b) > 100000000.0f64)
-    {
-        (*source).too_many = true;
-        return false;
-    }
-    if (*source).cap == (*source).n {
-        (*source).cap = if (*source).cap != 0 {
-            ((*source).cap * 2)
+
+    fn trace(&self, o: &TraceOptions) -> Option<Vec<WallTrace>> {
+        if self.too_many {
+            None
         } else {
-            64
-        };
-        (*source).segments = (resize(
-            (*source).segments as *mut c_void,
-            (((*source).cap as usize) * size_of::<WallTrace>()),
-        ) as *mut WallTrace);
+            trace_walls(&self.lines, o)
+        }
     }
-    (*(*source).segments.offset({
-        let old = (*source).n;
-        (*source).n += 1;
-        old
-    } as isize)) = WallTrace {
-        a: a,
-        b: b,
-        thickness: 0.0f64,
-    };
-    return true;
 }
 
+fn wall_layer(name: &CStr) -> bool {
+    let name = name.to_bytes();
+    let contains = |word: &[u8]| {
+        name.windows(word.len())
+            .any(|part| part.eq_ignore_ascii_case(word))
+    };
+    contains(b"wall") || contains(b"mur") || contains(b"wand")
+}
+
+struct ImportedLines<'a> {
+    include: &'a [bool],
+    segments: &'a mut Segments,
+}
+
+/// # Safety
+/// `ctx` must be the `ImportedLines` paired with this callback, and `e` a live
+/// element with `n` points.
 unsafe extern "C" fn imported_lines(ctx: *mut c_void, e: *mut ImportElement) -> bool {
-    let s: *mut LineSource = ctx as *mut LineSource;
-    if (*e).kind != IMPORT_PATH
-        || ((*e).hatch as i32) != 0
-        || !(*(*s)
-            .include
-            .offset((num((*e).source, c"l".as_ptr().cast_mut()) as i32) as isize))
-    {
+    // SAFETY: the visitor passes its context and one element, both unshared.
+    let (s, e) = unsafe { (&mut *ctx.cast::<ImportedLines>(), &*e) };
+    if e.kind != IMPORT_PATH || e.hatch {
         return true;
     }
-    {
-        let mut i: i32 = 1;
-        while i < (*e).n {
-            if !add_segment(
-                s,
-                *(*e).points.offset((i - 1) as isize),
-                *(*e).points.offset(i as isize),
-            ) {
-                return false;
-            }
-            i += 1;
-        }
+    // SAFETY: the element borrows its source from the unchanged drawing.
+    let layer = unsafe { PlanRef::from_raw(e.source) }.num(c"l") as i32;
+    let included = usize::try_from(layer).ok().and_then(|i| s.include.get(i));
+    if included != Some(&true) || e.n <= 0 || e.points.is_null() {
+        return true;
     }
-    return (!(*e).closed
-        || (*e).n < 3
-        || (add_segment(
-            s,
-            *(*e).points.offset(((*e).n - 1) as isize),
-            *(*e).points.offset(0isize),
-        ) as i32)
-            != 0);
+    // SAFETY: a path has `n` points which live until this callback returns.
+    let points = unsafe { std::slice::from_raw_parts(e.points, e.n as usize) };
+    s.segments.add_path(points, e.closed)
 }
 
+/// # Safety
+/// `o` must be null or belong to the current plan.
 unsafe fn traceable(o: *mut Json) -> bool {
-    return (here(o) as i32) != 0
-        && ((is(o, c"kind".as_ptr().cast_mut(), c"line".as_ptr().cast_mut()) as i32) != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"polyline".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            || (is(o, c"kind".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) as i32) != 0
-            || (is(
-                o,
-                c"kind".as_ptr().cast_mut(),
-                c"polygon".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-        && get(o, c"hatchSpacing".as_ptr().cast_mut()).is_null()
-        && count(get(o, c"pts".as_ptr().cast_mut())) >= 2
-        && strcmp(entity_group(plan(), o), c"cadShapes".as_ptr().cast_mut()) == 0;
+    let item = PlanRef::from_raw(o);
+    here(o)
+        && [c"line", c"polyline", c"rect", c"polygon"]
+            .iter()
+            .any(|kind| item.is(c"kind", kind))
+        && item.field(c"hatchSpacing").is_null()
+        && item.field(c"pts").count() >= 2
+        && CStr::from_ptr(entity_group(plan(), o)) == c"cadShapes"
 }
 
-unsafe fn collect_segments(s: *mut LineSource) {
-    (*s).n = 0;
-    (*s).too_many = false;
-    if !(*s).imported.is_null() {
-        let data: *mut Json = cad_source_data(plan(), (*s).imported);
-        let layers: *mut Json = get(data, c"layers".as_ptr().cast_mut());
+/// # Safety
+/// The current plan must stay unchanged during the call.
+unsafe fn selected_segments() -> Segments {
+    let mut segments = Segments::default();
+    for i in 0..selection_count() {
+        let o = selected_at(i);
+        if !traceable(o) {
+            continue;
+        }
+        let item = PlanRef::from_raw(o);
+        let points: Vec<V> = item.field(c"pts").children().map(PlanRef::xy).collect();
+        if !segments.add_path(&points, item.flag(c"closed")) {
+            break;
+        }
+    }
+    segments
+}
+
+/// # Safety
+/// `imported` must be a drawing in the current plan, and `options` a live tree.
+unsafe fn imported_segments(imported: *mut Json, options: *mut Json) -> Segments {
+    let mut segments = Segments::default();
+    let layers = PlanRef::from_raw(cad_source_data(plan(), imported)).field(c"layers");
+    if layers.count() > IMPORT_LAYER_LIMIT {
+        segments.too_many = true;
+        return segments;
+    }
+    let include: Vec<bool> = (0..layers.count())
+        .map(|i| !cad_layer_hidden(options, layers.at(i).text(c"name").as_ptr().cast_mut()))
+        .collect();
+    if include.is_empty() {
+        return segments;
+    }
+    let mut lines = ImportedLines {
+        include: &include,
+        segments: &mut segments,
+    };
+    let complete = visit_import(
+        plan(),
+        imported,
+        false,
+        null_mut(),
+        Some(imported_lines),
+        (&raw mut lines).cast(),
+    );
+    if !complete {
+        segments.too_many = true;
+    }
+    segments
+}
+
+/// Count the outlines on each layer that could be wall lines.
+fn layer_paths(layers: PlanRef, shapes: PlanRef) -> Vec<i32> {
+    let mut counts = vec![0; usize::try_from(layers.count()).unwrap_or(0)];
+    for shape in shapes.children() {
+        let layer = shape.num(c"l");
+        if shape.is(c"t", c"pl")
+            && shape.field(c"h").is_null()
+            && shape.field(c"p").count() >= 4
+            && layer >= 0.0
+        {
+            if let Some(n) = counts.get_mut(layer as usize) {
+                *n += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// A drawing on the current floor, or the selected CAD objects when `imported`
+/// is null. The drawing belongs to the plan.
+struct LineSource {
+    imported: *mut Json,
+    layers: OwnedTree,
+    options: OwnedTree,
+    segments: Segments,
+}
+
+impl LineSource {
+    /// A source with nothing collected yet.
+    fn empty() -> Self {
+        Self {
+            imported: null_mut(),
+            layers: OwnedTree(null_mut()),
+            options: OwnedTree(null_mut()),
+            segments: Segments::default(),
+        }
+    }
+
+    /// # Safety
+    /// `imported` must be null or a drawing in the current plan. It must outlive
+    /// every use of this source.
+    unsafe fn new(imported: *mut Json) -> Self {
+        let mut source = Self::empty();
+        if !imported.is_null() {
+            source.imported = imported;
+            source.layers = OwnedTree::new(ARRAY);
+            source.options = OwnedTree::new(OBJECT);
+            if !source.list_layers() {
+                source.segments.too_many = true;
+                return source;
+            }
+        }
+        source.collect();
+        source
+    }
+
+    /// Start with the visible layers, or only those named as walls if any.
+    /// Returns false when the drawing has too many.
+    ///
+    /// # Safety
+    /// The drawing must still belong to the current plan.
+    unsafe fn list_layers(&mut self) -> bool {
+        let data = cad_source_data(plan(), self.imported);
+        let layers = get(data, c"layers".as_ptr().cast_mut());
         if count(layers) > IMPORT_LAYER_LIMIT {
-            (*s).too_many = true;
-            return;
+            return false;
         }
-        if count(layers) == 0 {
-            return;
-        }
-        (*s).include = (resize(
-            (*s).include as *mut c_void,
-            ((count(layers) as usize) * size_of::<bool>()),
-        ) as *mut bool);
-        {
-            let mut i: i32 = 0;
-            while i < count(layers) {
-                (*(*s).include.offset(i as isize)) = !cad_layer_hidden(
-                    (*s).options,
-                    text(at(layers, i), c"name".as_ptr().cast_mut()),
-                );
-                i += 1;
+        let counts = layer_paths(
+            PlanRef::from_raw(layers),
+            PlanRef::from_raw(data).field(c"shapes"),
+        );
+        let mut prefer = false;
+        for (i, &n) in (0..).zip(&counts) {
+            if n == 0 {
+                continue;
+            }
+            let l = push(self.layers.0, copy(at(layers, i)));
+            setnum(l, c"count".as_ptr().cast_mut(), f64::from(n));
+            let name = PlanRef::from_raw(l).text(c"name");
+            if wall_layer(name) && !cad_layer_hidden(self.imported, name.as_ptr().cast_mut()) {
+                prefer = true;
             }
         }
-        if !visit_import(
-            plan(),
-            (*s).imported,
-            false,
-            null_mut::<i32>(),
-            Some(imported_lines),
-            s as *mut c_void,
-        ) {
-            (*s).too_many = true;
+        let hidden = put(self.options.0, c"hidden".as_ptr().cast_mut(), node(ARRAY));
+        for layer in PlanRef::from_raw(self.layers.0).children() {
+            let name = layer.text(c"name");
+            let text = name.as_ptr().cast_mut();
+            if cad_layer_hidden(self.imported, text) || (prefer && !wall_layer(name)) {
+                push(hidden, string_value(text));
+            }
         }
-    } else {
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < selection_count() {
-                {
-                    let o: *mut Json = selected_at(i);
-                    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                    if !traceable(o) {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    {
-                        let mut j: i32 = 1;
-                        while j < count(pts) {
-                            if !add_segment(s, xy(at(pts, j - 1)), xy(at(pts, j))) {
-                                return;
-                            }
-                            j += 1;
-                        }
-                    }
-                    if (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0
-                        && count(pts) > 2
-                        && !add_segment(s, xy(at(pts, count(pts) - 1)), xy(at(pts, 0)))
-                    {
-                        return;
-                    }
-                }
-                i += 1;
+        true
+    }
+
+    /// # Safety
+    /// The drawing must still belong to the current plan.
+    unsafe fn collect(&mut self) {
+        self.segments = if self.imported.is_null() {
+            selected_segments()
+        } else {
+            imported_segments(self.imported, self.options.0)
+        };
+    }
+
+    /// Hide the layers that were converted.
+    ///
+    /// # Safety
+    /// The drawing must still belong to the current plan, with no borrow of it
+    /// in use.
+    unsafe fn hide_layers(&self) {
+        if self.imported.is_null() {
+            return;
+        }
+        let hidden = ensure(self.imported, c"hidden".as_ptr().cast_mut(), ARRAY);
+        for layer in PlanRef::from_raw(self.layers.0).children() {
+            let name = layer.text(c"name").as_ptr().cast_mut();
+            if !cad_layer_hidden(self.options.0, name) && !cad_layer_hidden(self.imported, name) {
+                push(hidden, string_value(name));
             }
         }
     }
 }
 
-unsafe fn select_source(s: *mut LineSource, imported: *mut Json) {
-    clear_source(s);
-    (*s).imported = imported;
-    if !imported.is_null() {
-        (*s).layers = node(ARRAY);
-        (*s).options = node(OBJECT);
-        let data: *mut Json = cad_source_data(plan(), imported);
-        let layers: *mut Json = get(data, c"layers".as_ptr().cast_mut());
-        let shapes: *mut Json = get(data, c"shapes".as_ptr().cast_mut());
-        if count(layers) > IMPORT_LAYER_LIMIT {
-            (*s).too_many = true;
-            return;
+/// Use the regular wall command so intersections split at crossings and
+/// existing walls or openings aren't duplicated. Roll back excessive cuts.
+/// Returns the number of walls added, or -1 when there are too many.
+///
+/// # Safety
+/// No borrow of the current plan may be in use.
+unsafe fn add_traces(walls: Option<&[WallTrace]>) -> i32 {
+    let Some(walls) = walls else {
+        return -1;
+    };
+    let mut added = 0;
+    let p = plan();
+    let existing = get(p, c"walls".as_ptr().cast_mut());
+    let before = count(existing);
+    let level = level_id();
+    for w in walls {
+        let mut free_count = 0;
+        let mut cover = null_mut();
+        let parts = wall_spans(p, level, w.a, w.b, false, &mut cover, &mut free_count);
+        free(parts.cast());
+        if free_count == 0 && !PlanRef::from_raw(cover).is(c"kind", c"divider") {
+            continue;
         }
-        let counts: *mut i32 =
-            (calloc((count(layers) as usize) + 1usize, size_of::<i32>()) as *mut i32);
-        if counts.is_null() {
-            (*s).too_many = true;
-            return;
+        if (count(existing) - before) + free_count > 8192 {
+            travel(&raw mut app.doc, 0);
+            select_one(null_mut());
+            refresh();
+            return -1;
         }
-        {
-            let mut i: i32 = 0;
-            while i < count(shapes) {
-                {
-                    let o: *mut Json = at(shapes, i);
-                    let index: f64 = num(o, c"l".as_ptr().cast_mut());
-                    if ((is(o, c"t".as_ptr().cast_mut(), c"pl".as_ptr().cast_mut()) as i32) != 0
-                        && get(o, c"h".as_ptr().cast_mut()).is_null()
-                        && count(get(o, c"p".as_ptr().cast_mut())) >= 4
-                        && index >= 0.0f64
-                        && index < (count(layers) as f64))
-                    {
-                        *counts.offset((index as i32) as isize) += 1;
-                    }
-                }
-                i += 1;
-            }
-        }
-        let mut prefer: bool = false;
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(layers) {
-                {
-                    if (*counts.offset(i as isize)) == 0 {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    let l: *mut Json = push((*s).layers, copy(at(layers, i)));
-                    setnum(
-                        l,
-                        c"count".as_ptr().cast_mut(),
-                        *counts.offset(i as isize) as f64,
-                    );
-                    let name: *mut i8 = text(l, c"name".as_ptr().cast_mut());
-                    if (wall_layer(name) as i32) != 0 && !cad_layer_hidden(imported, name) {
-                        prefer = true;
-                    }
-                }
-                i += 1;
-            }
-        }
-        free(counts as *mut c_void);
-        let hidden: *mut Json = put((*s).options, c"hidden".as_ptr().cast_mut(), node(ARRAY));
-        {
-            let mut j: i32 = 0;
-            while j < count((*s).layers) {
-                {
-                    let name: *mut i8 = text(at((*s).layers, j), c"name".as_ptr().cast_mut());
-                    if (cad_layer_hidden(imported, name) as i32) != 0
-                        || ((prefer as i32) != 0 && !wall_layer(name))
-                    {
-                        push(hidden, string_value(name));
-                    }
-                }
-                j += 1;
-            }
+        let kind = c"wall".as_ptr().cast_mut();
+        if !wall_add(p, level, w.a, w.b, w.thickness, kind).is_null() {
+            added += 1;
         }
     }
-    collect_segments(s);
-}
-
-unsafe fn hide_sources(s: *mut LineSource) {
-    if (*s).imported.is_null() {
-        return;
-    }
-    let a: *mut Json = ensure((*s).imported, c"hidden".as_ptr().cast_mut(), ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < count((*s).layers) {
-            {
-                let name: *mut i8 = text(at((*s).layers, i), c"name".as_ptr().cast_mut());
-                if !cad_layer_hidden((*s).options, name) && !cad_layer_hidden((*s).imported, name) {
-                    push(a, string_value(name));
-                }
-            }
-            i += 1;
-        }
-    }
-}
-
-/* Use the regular wall command so intersections split at crossings and
-existing walls or openings aren't duplicated. Roll back excessive cuts. */
-
-unsafe fn add_traces(walls: *mut WallTrace, n: i32) -> i32 {
-    if n <= 0 {
-        return n;
-    }
-    let mut added: i32 = 0;
-    let p: *mut Json = plan();
-    let existing: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let before: i32 = count(existing);
-    let level: *mut i8 = level_id();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n {
-            {
-                let w: WallTrace = *walls.offset(i as isize);
-                let mut free_count: i32 = 0;
-                let mut cover: *mut Json = null_mut::<Json>();
-                let free_parts: *mut FreeWallInterval = wall_spans(
-                    p,
-                    level,
-                    w.a,
-                    w.b,
-                    false,
-                    &raw mut cover,
-                    &raw mut free_count,
-                );
-                free(free_parts as *mut c_void);
-                if free_count == 0
-                    && !is(
-                        cover,
-                        c"kind".as_ptr().cast_mut(),
-                        c"divider".as_ptr().cast_mut(),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if (count(existing) - before) + free_count > 8192 {
-                    travel(&raw mut app.doc, 0);
-                    select_one(null_mut::<Json>());
-                    refresh();
-                    return -1i32;
-                }
-                if !wall_add(p, level, w.a, w.b, w.thickness, c"wall".as_ptr().cast_mut()).is_null()
-                {
-                    added += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    return added;
+    added
 }
 
 #[no_mangle]
@@ -1456,295 +917,218 @@ pub unsafe extern "C" fn walls_from_cad(
     min_length: f64,
     gap: f64,
 ) -> i32 {
-    let opt: TraceOptions = TraceOptions {
-        pairs: pairs,
-        thickness: thickness,
+    let options = TraceOptions {
+        pairs,
+        thickness,
         minimum: min_width,
         maximum: max_width,
-        join: join,
+        join,
         shortest: min_length,
-        gap: gap,
+        gap,
     };
-    let mut s: LineSource = LineSource::default();
-    select_source(
-        &raw mut s,
-        (if (here(app.sel) as i32) != 0 && !cad_source_data(plan(), app.sel).is_null() {
-            app.sel
-        } else {
-            null_mut::<Json>()
-        }),
-    );
-    let mut walls: *mut WallTrace = null_mut::<WallTrace>();
-    let n: i32 = if (s.too_many as i32) != 0 {
-        (-1i32)
-    } else {
-        trace_cad_walls(s.segments, s.n, opt, &raw mut walls)
-    };
-    let added: i32 = add_traces(walls, n);
-    free(walls as *mut c_void);
-    clear_source(&raw mut s);
-    return added;
+    let drawing = here(app.sel) && !cad_source_data(plan(), app.sel).is_null();
+    let source = LineSource::new(if drawing { app.sel } else { null_mut() });
+    add_traces(source.segments.trace(&options).as_deref())
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// The state behind the conversion dialog. Its callbacks borrow it only
+/// between calls that can run a message loop.
 struct Conversion {
-    pub draft: *mut Json,
-    pub source: LineSource,
-    pub walls: *mut WallTrace,
-    pub n: i32,
-    pub stamp: u64,
+    draft: *mut Json,
+    source: LineSource,
+    /// `None` when the source or the result is too large.
+    walls: Option<Vec<WallTrace>>,
+    /// The options behind `walls`, or zero when they are out of date.
+    stamp: u64,
 }
-unsafe fn configure_source(c: *mut Conversion, key: *mut i8) {
-    let o: *mut Json = find_id(get(plan(), c"cadImports".as_ptr().cast_mut()), key);
-    if (o != (*c).source.imported || (o.is_null() && (*c).source.segments.is_null()))
-        && (o.is_null() || (here(o) as i32) != 0)
-    {
-        select_source(&raw mut (*c).source, o);
-        (*c).stamp = 0u64;
+
+impl Conversion {
+    /// # Safety
+    /// `key` must be terminated text, and the current plan must be unchanged
+    /// since the source was read.
+    unsafe fn configure_source(&mut self, key: *mut i8) {
+        let o = find_id(get(plan(), c"cadImports".as_ptr().cast_mut()), key);
+        let unread = o.is_null() && self.source.segments.lines.is_empty();
+        if (o != self.source.imported || unread) && (o.is_null() || here(o)) {
+            self.source = LineSource::new(o);
+            self.stamp = 0;
+        }
+    }
+
+    /// # Safety
+    /// `opts` must be a live tree, with the plan as for `configure_source`.
+    unsafe fn compute(&mut self, opts: *mut Json) {
+        self.configure_source(text(opts, c"source".as_ptr().cast_mut()));
+        let stamp = json_stamp(0, opts);
+        if stamp != 0 && self.stamp == stamp {
+            return;
+        }
+        self.stamp = stamp;
+        let options = trace_options(PlanRef::from_raw(opts));
+        self.walls = self.source.segments.trace(&options);
     }
 }
 
+fn centerlines(opts: PlanRef) -> bool {
+    opts.is(c"mode", c"centerlines")
+}
+
+fn trace_options(opts: PlanRef) -> TraceOptions {
+    let a = opts.num(c"min");
+    let b = opts.num(c"max");
+    TraceOptions {
+        pairs: !centerlines(opts),
+        thickness: opts.num(c"thickness"),
+        minimum: a.min(b),
+        maximum: a.max(b),
+        join: opts.num(c"join"),
+        shortest: opts.num(c"length"),
+        gap: opts.num(c"gap"),
+    }
+}
+
+/// # Safety
+/// `ctx` must be the `Conversion` paired with this callback.
 unsafe extern "C" fn trace_controls(h: *mut c_void, changes: *mut Json, ctx: *mut c_void) {
-    let c: *mut Conversion = ctx as *mut Conversion;
-    let key: *mut i8 = if !get(changes, c"source".as_ptr().cast_mut()).is_null() {
-        text(changes, c"source".as_ptr().cast_mut())
+    let c = ctx.cast::<Conversion>();
+    let draft = (*c).draft;
+    let source = c"source".as_ptr().cast_mut();
+    let key = if get(changes, source).is_null() {
+        text(draft, source)
     } else {
-        text((*c).draft, c"source".as_ptr().cast_mut())
+        text(changes, source)
     };
-    configure_source(c, key);
-    let source: *mut LineSource = &raw mut (*c).source;
-    if ((flag(changes, c"_layers".as_ptr().cast_mut()) as i32) != 0
-        && !(*source).imported.is_null()
-        && (edit_import_layers(
-            h,
-            (*source).layers,
-            null_mut::<Json>(),
-            (*source).options,
-            CAD_MAP_WALLS,
-        ) as i32)
-            != 0)
+    let (imported, layers, options) = {
+        // SAFETY: the dialog runs on this thread and nothing else has a borrow.
+        let c = &mut *c;
+        c.configure_source(key);
+        let s = &c.source;
+        (s.imported, s.layers.0, s.options.0)
+    };
+    // The layer dialog runs a message loop, which can repaint the preview from
+    // the same context. Borrow the conversion again only after it returns.
+    if flag(changes, c"_layers".as_ptr().cast_mut())
+        && !imported.is_null()
+        && edit_import_layers(h, layers, null_mut(), options, CAD_MAP_WALLS)
     {
-        collect_segments(source);
-        (*c).stamp = 0u64;
+        let c = &mut *c;
+        c.source.collect();
+        c.stamp = 0;
     }
-    let mut page: [u16; 64] = [0; 64];
-    GetDlgItemTextW(
-        h,
-        12,
-        &raw mut page as *mut u16,
-        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-    );
-    if wcscmp(&raw mut page as *mut u16, wide_ptr!("Source")) != 0 {
+    let mut page = [0u16; 64];
+    GetDlgItemTextW(h, 12, page.as_mut_ptr(), page.len() as i32);
+    if !page.starts_with(&utf16::<7>("Source")) {
         return;
     }
-    let pairs: bool = !is(
-        if !get(changes, c"mode".as_ptr().cast_mut()).is_null() {
-            changes
-        } else {
-            (*c).draft
-        },
-        c"mode".as_ptr().cast_mut(),
-        c"centerlines".as_ptr().cast_mut(),
-    );
-    EnableWindow(GetDlgItem(h, 301), (count((*source).layers) > 0) as i32);
-    EnableWindow(GetDlgItem(h, 303), !pairs as i32);
-    EnableWindow(GetDlgItem(h, 304), pairs as i32);
-    EnableWindow(GetDlgItem(h, 305), pairs as i32);
-    EnableWindow(
-        GetDlgItem(h, 307),
-        (((*source).imported != (null_mut::<c_void>() as *mut Json)) as i32),
-    );
-}
-
-unsafe fn compute_traces(c: *mut Conversion, opts: *mut Json) {
-    configure_source(c, text(opts, c"source".as_ptr().cast_mut()));
-    let stamp: u64 = json_stamp(0u64, opts);
-    if stamp != 0 && (*c).stamp == stamp {
-        return;
-    }
-    (*c).stamp = stamp;
-    let a: f64 = num(opts, c"min".as_ptr().cast_mut());
-    let b: f64 = num(opts, c"max".as_ptr().cast_mut());
-    let o: TraceOptions = TraceOptions {
-        pairs: !is(
-            opts,
-            c"mode".as_ptr().cast_mut(),
-            c"centerlines".as_ptr().cast_mut(),
-        ),
-        thickness: num(opts, c"thickness".as_ptr().cast_mut()),
-        minimum: fmin(a, b),
-        maximum: fmax(a, b),
-        join: num(opts, c"join".as_ptr().cast_mut()),
-        shortest: num(opts, c"length".as_ptr().cast_mut()),
-        gap: num(opts, c"gap".as_ptr().cast_mut()),
-    };
-    free((*c).walls as *mut c_void);
-    (*c).walls = null_mut::<WallTrace>();
-    (*c).n = if ((*c).source.too_many as i32) != 0 {
-        (-1i32)
+    let changed_mode = !get(changes, c"mode".as_ptr().cast_mut()).is_null();
+    let pairs = !centerlines(PlanRef::from_raw(if changed_mode {
+        changes
     } else {
-        trace_cad_walls((*c).source.segments, (*c).source.n, o, &raw mut (*c).walls)
-    };
+        draft
+    }));
+    let source = &(*c).source;
+    let layered = count(source.layers.0) > 0;
+    let drawing = !source.imported.is_null();
+    EnableWindow(GetDlgItem(h, 301), i32::from(layered));
+    EnableWindow(GetDlgItem(h, 303), i32::from(!pairs));
+    EnableWindow(GetDlgItem(h, 304), i32::from(pairs));
+    EnableWindow(GetDlgItem(h, 305), i32::from(pairs));
+    EnableWindow(GetDlgItem(h, 307), i32::from(drawing));
 }
 
 fn preview_tip(pos: V, offset: V, zoom: f64) -> tagPOINT {
-    let p: V = add(offset, mul(pos, zoom));
-    return tagPOINT {
-        x: round(p.x) as i32,
-        y: round(p.y) as i32,
-    };
+    let p = add(offset, mul(pos, zoom));
+    tagPOINT {
+        x: p.x.round() as i32,
+        y: p.y.round() as i32,
+    }
 }
 
+/// `n` is `None` when the conversion is too large.
+fn trace_caption(n: Option<usize>, centerlines: bool, total: &str) -> String {
+    match n {
+        None => "Too many segments. Choose fewer layers.".into(),
+        Some(0) if centerlines => "No lines long enough.".into(),
+        Some(0) => "No wall pairs found. Check layers or spacing.".into(),
+        Some(1) => format!("1 wall\n{total} in all"),
+        Some(n) => format!("{n} walls\n{total} in all"),
+    }
+}
+
+/// # Safety
+/// `ctx` must be the `Conversion` paired with this callback, and `dc` a device
+/// context.
 unsafe extern "C" fn trace_preview(
     dc: *mut c_void,
     mut rect: tagRECT,
     draft: *mut Json,
     ctx: *mut c_void,
 ) {
-    let c: *mut Conversion = ctx as *mut Conversion;
-    compute_traces(c, draft);
-    FillRect(dc, &raw mut rect, GetSysColorBrush(5));
+    // SAFETY: painting runs on the dialog's thread, and nothing below sends a
+    // message that could reach the other callback.
+    let c = &mut *ctx.cast::<Conversion>();
+    c.compute(draft);
+    FillRect(dc, &mut rect, GetSysColorBrush(5));
     SetBkMode(dc, 1);
     SetTextColor(dc, GetSysColor(8));
-    let mut tm: tagTEXTMETRICW = tagTEXTMETRICW::default();
-    GetTextMetricsW(dc, &raw mut tm);
-    let mut message: tagRECT = rect;
-    message.top = {
-        let place = &raw mut rect.bottom;
-        *place = (*place) - 3 * (tm.tmHeight + 3);
-        *place
-    };
-    let mut caption: [u16; 384] = [0; 384];
-    let mut b: Bounds = Bounds::default();
-    let mut total: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < (*c).source.n {
-            {
-                let w: WallTrace = *(*c).source.segments.offset(i as isize);
-                include(&raw mut b, w.a);
-                include(&raw mut b, w.b);
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < (*c).n {
-            total += dist(
-                (*(*c).walls.offset(i as isize)).a,
-                (*(*c).walls.offset(i as isize)).b,
-            );
-            i += 1;
-        }
-    }
-    if (*c).n < 0 {
-        wcscpy(
-            &raw mut caption as *mut u16,
-            wide_ptr!("Too many segments. Choose fewer layers."),
-        );
-    } else if (*c).n == 0 {
-        wcscpy(
-            &raw mut caption as *mut u16,
-            if (is(
-                draft,
-                c"mode".as_ptr().cast_mut(),
-                c"centerlines".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                wide_ptr!("No lines long enough.")
-            } else {
-                wide_ptr!("No wall pairs found. Check layers or spacing.")
-            },
-        );
-    } else {
-        let mut size: [i8; 64] = [0; 64];
-        let mut distance0: [u16; 96] = [0; 96];
-        plan_length(&raw mut size as *mut i8, total, plan());
-        wide(
-            &raw mut distance0 as *mut u16,
-            ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
-            &raw mut size as *mut i8,
-        );
-        swprintf(
-            &raw mut caption as *mut u16,
-            (((size_of::<[u16; 384]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%d wall%ls\n%ls in all"),
-            (*c).n,
-            if (*c).n == 1 {
-                wide_ptr!("")
-            } else {
-                wide_ptr!("s")
-            },
-            &raw mut distance0 as *mut u16,
-        );
-    }
-    DrawTextW(
-        dc,
-        &raw mut caption as *mut u16,
-        -1i32,
-        &raw mut message,
-        ((1 | 2048) | 16) as u32,
+    let mut tm = tagTEXTMETRICW::default();
+    GetTextMetricsW(dc, &mut tm);
+    let mut message = rect;
+    rect.bottom -= 3 * (tm.tmHeight + 3);
+    message.top = rect.bottom;
+    let lines = &c.source.segments.lines;
+    let walls = c.walls.as_deref().unwrap_or_default();
+    let mut size = [0i8; 64];
+    let total = walls.iter().map(|w| dist(w.a, w.b)).sum();
+    plan_length(size.as_mut_ptr(), total, plan());
+    let caption = trace_caption(
+        c.walls.as_ref().map(Vec::len),
+        centerlines(PlanRef::from_raw(draft)),
+        &CStr::from_ptr(size.as_ptr()).to_string_lossy(),
     );
+    let mut caption: Vec<u16> = caption.encode_utf16().chain([0]).collect();
+    DrawTextW(dc, caption.as_mut_ptr(), -1, &mut message, (1 | 2048) | 16);
+    let mut b = Bounds::default();
+    for w in lines {
+        include(&mut b, w.a);
+        include(&mut b, w.b);
+    }
     if !b.valid || rect.right - rect.left < 30 || rect.bottom - rect.top < 30 {
         return;
     }
-    let save: i32 = SaveDC(dc);
+    let save = SaveDC(dc);
     IntersectClipRect(dc, rect.left, rect.top, rect.right, rect.bottom);
-    let size: V = sub(b.hi, b.lo);
-    let zoom: f64 = fmin(
-        ((rect.right - rect.left - 28) as f64) / fmax(1.0f64, size.x),
-        ((rect.bottom - rect.top - 28) as f64) / fmax(1.0f64, size.y),
-    );
-    let offset: V = sub(
+    let size = sub(b.hi, b.lo);
+    let zoom = (f64::from(rect.right - rect.left - 28) / size.x.max(1.0))
+        .min(f64::from(rect.bottom - rect.top - 28) / size.y.max(1.0));
+    let offset = sub(
         v(
-            ((rect.right + rect.left) as f64) * 0.5f64,
-            ((rect.bottom + rect.top) as f64) * 0.5f64,
+            f64::from(rect.right + rect.left) * 0.5,
+            f64::from(rect.bottom + rect.top) * 0.5,
         ),
-        mul(add(b.hi, b.lo), zoom * 0.5f64),
+        mul(add(b.hi, b.lo), zoom * 0.5),
     );
     SelectObject(dc, GetStockObject(19));
     SetDCPenColor(dc, GetSysColor(17));
-    {
-        let mut i: i32 = 0;
-        while i < (*c).source.n {
-            {
-                let w: WallTrace = *(*c).source.segments.offset(i as isize);
-                let a: tagPOINT = preview_tip(w.a, offset, zoom);
-                let end: tagPOINT = preview_tip(w.b, offset, zoom);
-                MoveToEx(dc, a.x, a.y, null_mut::<tagPOINT>());
-                LineTo(dc, end.x, end.y);
-            }
-            i += 1;
-        }
+    for w in lines {
+        let a = preview_tip(w.a, offset, zoom);
+        let end = preview_tip(w.b, offset, zoom);
+        MoveToEx(dc, a.x, a.y, null_mut());
+        LineTo(dc, end.x, end.y);
     }
     SelectObject(dc, GetStockObject(18));
-    SetDCPenColor(
-        dc,
-        ((((47u8 as i32) | (((125u8 as u16) as i32) << 8)) as u32) | ((225u8 as u32) << 16)),
-    );
-    SetDCBrushColor(
-        dc,
-        ((((162u8 as i32) | (((197u8 as u16) as i32) << 8)) as u32) | ((242u8 as u32) << 16)),
-    );
-    {
-        let mut i: i32 = 0;
-        while i < (*c).n {
-            {
-                let w: WallTrace = *(*c).walls.offset(i as isize);
-                let side: V = mul(perp(unit(sub(w.b, w.a))), w.thickness * 0.5f64);
-                let mut q: [tagPOINT; 4] = [
-                    preview_tip(add(w.a, side), offset, zoom),
-                    preview_tip(add(w.b, side), offset, zoom),
-                    preview_tip(sub(w.b, side), offset, zoom),
-                    preview_tip(sub(w.a, side), offset, zoom),
-                ];
-                Polygon(dc, &raw mut q as *mut tagPOINT, 4);
-            }
-            i += 1;
-        }
+    SetDCPenColor(dc, u32::from_le_bytes([47, 125, 225, 0]));
+    SetDCBrushColor(dc, u32::from_le_bytes([162, 197, 242, 0]));
+    for w in walls {
+        let side = mul(perp(unit(sub(w.b, w.a))), w.thickness * 0.5);
+        let mut q = [
+            add(w.a, side),
+            add(w.b, side),
+            sub(w.b, side),
+            sub(w.a, side),
+        ]
+        .map(|p| preview_tip(p, offset, zoom));
+        Polygon(dc, q.as_mut_ptr(), q.len() as i32);
     }
     if save != 0 {
         RestoreDC(dc, save);
@@ -1753,104 +1137,74 @@ unsafe extern "C" fn trace_preview(
 
 #[no_mangle]
 pub unsafe extern "C" fn cad_walls_available() -> bool {
-    let items: *mut Json = get(plan(), c"cadImports".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(items) {
-            if (here(at(items, i)) as i32) != 0 && !cad_source_data(plan(), at(items, i)).is_null()
-            {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            if traceable(selected_at(i)) {
-                return true;
-            }
-            i += 1;
-        }
-    }
-    return false;
+    let items = get(plan(), c"cadImports".as_ptr().cast_mut());
+    (0..count(items)).any(|i| {
+        let o = at(items, i);
+        here(o) && !cad_source_data(plan(), o).is_null()
+    }) || (0..selection_count()).any(|i| traceable(selected_at(i)))
+}
+
+/// Dialog choices kept for the next conversion in this session.
+#[derive(Copy, Clone)]
+struct LastChoices {
+    single: bool,
+    hide: bool,
+    minimum: f64,
+    maximum: f64,
+    gap: f64,
+}
+
+// The dialog only runs on the interface thread.
+thread_local! {
+    static LAST: Cell<LastChoices> = const {
+        Cell::new(LastChoices {
+            single: false,
+            hide: false,
+            minimum: 2.0,
+            maximum: 16.0,
+            gap: 0.0,
+        })
+    };
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn convert_cad_walls() -> bool {
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct CadWallsRecord726 {
-        pub single: bool,
-        pub hide: bool,
-        pub minimum: f64,
-        pub maximum: f64,
-        pub gap: f64,
-    }
-    static mut last: CadWallsRecord726 = CadWallsRecord726 {
-        single: false,
-        hide: false,
-        minimum: 2.0f64,
-        maximum: 16.0f64,
-        gap: 0.0f64,
+    let mut last = LAST.get();
+    let items = get(plan(), c"cadImports".as_ptr().cast_mut());
+    // Both trees outlive the dialog which borrows them.
+    let sources_tree = OwnedTree::new(ARRAY);
+    let sources = sources_tree.0;
+    let mut initial: *mut i8 = null_mut();
+    let add_source = |key: *mut i8, name: *mut i8| {
+        let entry = push(sources, node(OBJECT));
+        setstr(entry, c"id".as_ptr().cast_mut(), key);
+        setstr(entry, c"name".as_ptr().cast_mut(), name);
+        id(entry)
     };
-    let items: *mut Json = get(plan(), c"cadImports".as_ptr().cast_mut());
-    let sources: *mut Json = node(ARRAY);
-    let mut initial: *mut i8 = null_mut::<i8>();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() {
-            if traceable(selected_at(i)) {
-                let entry: *mut Json = push(sources, node(OBJECT));
-                setstr(
-                    entry,
-                    c"id".as_ptr().cast_mut(),
-                    c"_selection".as_ptr().cast_mut(),
-                );
-                setstr(
-                    entry,
-                    c"name".as_ptr().cast_mut(),
-                    c"Selected CAD objects".as_ptr().cast_mut(),
-                );
-                initial = id(entry);
-                break 'cycle1;
-            }
-            i += 1;
-        }
+    if (0..selection_count()).any(|i| traceable(selected_at(i))) {
+        initial = add_source(
+            c"_selection".as_ptr().cast_mut(),
+            c"Selected CAD objects".as_ptr().cast_mut(),
+        );
     }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(items) {
-            {
-                let o: *mut Json = at(items, i);
-                if !here(o) || cad_source_data(plan(), o).is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let entry: *mut Json = push(sources, node(OBJECT));
-                setstr(entry, c"id".as_ptr().cast_mut(), id(o));
-                setstr(
-                    entry,
-                    c"name".as_ptr().cast_mut(),
-                    text(o, c"name".as_ptr().cast_mut()),
-                );
-                if initial.is_null() || (selected(o) as i32) != 0 {
-                    initial = id(o);
-                }
-            }
-            i += 1;
+    for i in 0..count(items) {
+        let o = at(items, i);
+        if !here(o) || cad_source_data(plan(), o).is_null() {
+            continue;
+        }
+        add_source(id(o), text(o, c"name".as_ptr().cast_mut()));
+        if initial.is_null() || selected(o) {
+            initial = id(o);
         }
     }
     if initial.is_null() {
-        drop(sources);
         notice(wide_ptr!(
             "Import a drawing on this floor or select CAD lines and polylines to convert."
         ));
         return false;
     }
-    let draft: *mut Json = node(OBJECT);
+    let draft_tree = OwnedTree::new(OBJECT);
+    let draft = draft_tree.0;
     setstr(draft, c"source".as_ptr().cast_mut(), initial);
     setstr(
         draft,
@@ -2008,57 +1362,280 @@ pub unsafe extern "C" fn convert_cad_walls() -> bool {
             ..Default::default()
         },
     ];
-    let mut c: Conversion = Conversion {
-        draft: draft,
-        ..Default::default()
+    let mut c = Conversion {
+        draft,
+        source: LineSource::empty(),
+        walls: Some(Vec::new()),
+        stamp: 0,
     };
-    let mut ui: Inspector = Inspector {
+    c.configure_source(initial);
+    let context = &raw mut c;
+    let mut ui = Inspector {
         title: wide_ptr!("Convert CAD to Walls"),
         target: draft,
-        fields: &raw mut fields as *mut Setting,
-        count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
+        fields: fields.as_mut_ptr(),
+        count: fields.len() as i32,
         owner: app.main,
+        context: context.cast(),
+        on_edit: Some(trace_controls),
+        diagram: Some(trace_preview),
         ..Default::default()
     };
-    ui.context = &raw mut c as *mut c_void;
-    ui.on_edit = Some(trace_controls);
-    ui.diagram = Some(trace_preview);
-    configure_source(&raw mut c, initial);
-    let mut added: i32 = 0;
-    if inspect_settings(&raw mut ui) {
-        last.single = is(
-            draft,
-            c"mode".as_ptr().cast_mut(),
-            c"centerlines".as_ptr().cast_mut(),
-        );
-        last.minimum = num(draft, c"min".as_ptr().cast_mut());
-        last.maximum = num(draft, c"max".as_ptr().cast_mut());
-        last.gap = num(draft, c"gap".as_ptr().cast_mut());
-        last.hide = flag(draft, c"hide".as_ptr().cast_mut());
-        compute_traces(&raw mut c, draft);
-        added = add_traces(c.walls, c.n);
-        if added > 0 {
-            if last.hide {
-                hide_sources(&raw mut c.source);
-            }
-            select_one(null_mut::<Json>());
-        } else if added < 0 {
-            notice(wide_ptr!(
-                "This conversion is too large. Select fewer layers or lines."
-            ));
-        } else if c.n != 0 {
-            notice(wide_ptr!(
-                "The selected lines are already covered by walls."
-            ));
-        } else {
-            notice(wide_ptr!(
-                "No walls found. Check the drawing, layers, line type and thickness range."
-            ));
+    if !inspect_settings(&mut ui) {
+        return false;
+    }
+    // SAFETY: the dialog has closed, so its callbacks no longer use this.
+    let c = &mut *context;
+    let options = PlanRef::from_raw(draft);
+    last.single = centerlines(options);
+    last.minimum = options.num(c"min");
+    last.maximum = options.num(c"max");
+    last.gap = options.num(c"gap");
+    last.hide = options.flag(c"hide");
+    LAST.set(last);
+    c.compute(draft);
+    let added = add_traces(c.walls.as_deref());
+    if added > 0 {
+        if last.hide {
+            c.source.hide_layers();
+        }
+        select_one(null_mut());
+    } else if added < 0 {
+        notice(wide_ptr!(
+            "This conversion is too large. Select fewer layers or lines."
+        ));
+    } else if c.walls.as_ref().is_some_and(|walls| !walls.is_empty()) {
+        notice(wide_ptr!(
+            "The selected lines are already covered by walls."
+        ));
+    } else {
+        notice(wide_ptr!(
+            "No walls found. Check the drawing, layers, line type and thickness range."
+        ));
+    }
+    added > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OPTIONS: TraceOptions = TraceOptions {
+        pairs: true,
+        thickness: 6.0,
+        minimum: 2.0,
+        maximum: 16.0,
+        join: 1.0,
+        shortest: 6.0,
+        gap: 0.0,
+    };
+
+    fn line(ax: f64, ay: f64, bx: f64, by: f64) -> WallTrace {
+        WallTrace {
+            a: v(ax, ay),
+            b: v(bx, by),
+            thickness: 0.0,
         }
     }
-    clear_source(&raw mut c.source);
-    free(c.walls as *mut c_void);
-    drop(sources);
-    drop(draft);
-    return added > 0;
+
+    /// Both ends with the leftmost first. Their order follows the source line.
+    fn ends(w: &WallTrace) -> [f64; 4] {
+        let (a, b) = if w.a.x <= w.b.x {
+            (w.a, w.b)
+        } else {
+            (w.b, w.a)
+        };
+        [a.x, a.y, b.x, b.y]
+    }
+
+    #[test]
+    fn faces_become_a_joined_room() {
+        let outer = [v(0.0, 0.0), v(240.0, 0.0), v(240.0, 120.0), v(0.0, 120.0)];
+        let inner = [v(6.0, 6.0), v(234.0, 6.0), v(234.0, 114.0), v(6.0, 114.0)];
+        let mut source = Segments::default();
+        assert!(source.add_path(&outer, true) && source.add_path(&inner, true));
+        assert_eq!(source.lines.len(), 8);
+        let walls = source.trace(&OPTIONS).unwrap();
+        assert_eq!(walls.len(), 4);
+        assert!(walls.iter().all(|w| w.thickness == 6.0));
+        // Every corner is shared by exactly two walls.
+        for corner in [v(3.0, 3.0), v(237.0, 3.0), v(237.0, 117.0), v(3.0, 117.0)] {
+            let tips = walls.iter().flat_map(|w| [w.a, w.b]);
+            assert_eq!(tips.filter(|&p| dist(p, corner) < 1e-9).count(), 2);
+        }
+    }
+
+    #[test]
+    fn gaps_close_only_when_requested() {
+        let faces = [
+            line(0.0, 0.0, 240.0, 0.0),
+            line(0.0, 6.0, 100.0, 6.0),
+            line(136.0, 6.0, 240.0, 6.0),
+        ];
+        assert_eq!(trace_walls(&faces, &OPTIONS).unwrap().len(), 2);
+        let closed = TraceOptions {
+            gap: 36.0,
+            ..OPTIONS
+        };
+        let walls = trace_walls(&faces, &closed).unwrap();
+        assert_eq!(walls.len(), 1);
+        assert_eq!(ends(&walls[0]), [0.0, 3.0, 240.0, 3.0]);
+    }
+
+    #[test]
+    fn centerlines_merge_fragments_and_drop_short_lines() {
+        let single = TraceOptions {
+            pairs: false,
+            thickness: 4.5,
+            ..OPTIONS
+        };
+        let lines = [
+            line(50.0, 0.0, 120.0, 0.0),
+            line(60.0, 0.0, 0.0, 0.0),
+            line(0.0, 40.0, 3.0, 40.0),
+        ];
+        let walls = trace_walls(&lines, &single).unwrap();
+        assert_eq!(walls.len(), 1);
+        assert_eq!(ends(&walls[0]), [0.0, 0.0, 120.0, 0.0]);
+        assert_eq!(walls[0].thickness, 4.5);
+    }
+
+    #[test]
+    fn unusable_lines_are_ignored() {
+        let lines = [
+            line(f64::NAN, 0.0, 10.0, 0.0),
+            line(5.0, 5.0, 5.0, 5.0),
+            line(0.0, 0.0, 100.0, 0.0),
+            line(0.0, 4.0, 100.0, 4.0),
+        ];
+        let walls = trace_walls(&lines, &OPTIONS).unwrap();
+        assert_eq!(walls.len(), 1);
+        assert_eq!(walls[0].thickness, 4.0);
+        // An infinite line becomes the origin, which leaves nothing to trace.
+        let lines = [line(f64::INFINITY, 0.0, 0.0, 0.0), lines[2]];
+        assert!(trace_walls(&lines, &OPTIONS).unwrap().is_empty());
+    }
+
+    #[test]
+    fn limits_and_options_are_checked() {
+        let rows = |n: usize| -> Vec<WallTrace> {
+            let row = |i| line(0.0, i as f64 * 20.0, 100.0, i as f64 * 20.0);
+            (0..n).map(row).collect()
+        };
+        let single = TraceOptions {
+            pairs: false,
+            ..OPTIONS
+        };
+        let traced = trace_walls(&rows(MAX_TRACES), &single).unwrap();
+        assert_eq!(traced.len(), MAX_TRACES);
+        assert!(trace_walls(&rows(MAX_TRACES + 1), &single).is_none());
+        assert!(trace_walls(&rows(MAX_SEGMENTS + 1), &OPTIONS).is_none());
+        assert!(trace_walls(&[], &OPTIONS).unwrap().is_empty());
+        for (minimum, maximum, gap) in [
+            (0.0, 16.0, 0.0),
+            (8.0, 4.0, 0.0),
+            (2.0, 61.0, 0.0),
+            (2.0, 16.0, -1.0),
+            (f64::NAN, 16.0, 0.0),
+            (2.0, 16.0, f64::INFINITY),
+        ] {
+            let bad = TraceOptions {
+                minimum,
+                maximum,
+                gap,
+                ..OPTIONS
+            };
+            assert!(trace_walls(&[], &bad).is_none());
+        }
+    }
+
+    #[test]
+    fn exported_results_use_crt_memory() {
+        let mut faces = [line(0.0, 0.0, 100.0, 0.0), line(0.0, 6.0, 100.0, 6.0)];
+        let mut out = std::ptr::dangling_mut();
+        // SAFETY: each count matches the array, or is rejected before any read.
+        unsafe {
+            let input = faces.as_mut_ptr();
+            assert_eq!(trace_cad_walls(input, 2, OPTIONS, &mut out), 1);
+            assert_eq!(ends(&*out), [0.0, 3.0, 100.0, 3.0]);
+            free(out.cast());
+            for (input, n, expected) in [
+                (input, -1, -1),
+                (input, MAX_SEGMENTS as i32 + 1, -1),
+                (null_mut(), 1, -1),
+                (null_mut(), 0, 0),
+                (input, 1, 0),
+            ] {
+                out = std::ptr::dangling_mut();
+                assert_eq!(trace_cad_walls(input, n, OPTIONS, &mut out), expected);
+                assert!(out.is_null());
+            }
+        }
+    }
+
+    #[test]
+    fn segments_stop_at_the_limits() {
+        let mut s = Segments::default();
+        assert!(s.add_path(&[], true) && s.add_path(&[v(1.0, 1.0)], true));
+        assert!(s.add_path(&[v(0.0, 0.0), v(9.0, 0.0)], true));
+        assert_eq!(s.lines.len(), 1);
+        assert!(s.add(v(0.0, 0.0), v(0.2, 0.0)));
+        assert_eq!(s.lines.len(), 1);
+        assert!(!s.add(v(0.0, 0.0), v(2e8, 0.0)));
+        assert!(s.too_many && s.trace(&OPTIONS).is_none());
+
+        let mut s = Segments::default();
+        assert!((0..MAX_SEGMENTS).all(|_| s.add(v(0.0, 0.0), v(9.0, 0.0))));
+        assert!(!s.too_many);
+        assert!(!s.add(v(0.0, 0.0), v(9.0, 0.0)) && s.too_many);
+    }
+
+    #[test]
+    fn imported_paths_follow_their_layer() {
+        let mut points = [v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0)];
+        let mut e = ImportElement {
+            kind: IMPORT_PATH,
+            points: points.as_mut_ptr(),
+            n: 3,
+            closed: true,
+            ..Default::default()
+        };
+        let visit = |e: &mut ImportElement, include: &[bool]| {
+            let mut segments = Segments::default();
+            let mut lines = ImportedLines {
+                include,
+                segments: &mut segments,
+            };
+            // SAFETY: the context and points outlive this call. A missing source
+            // reads as layer zero.
+            assert!(unsafe { imported_lines((&raw mut lines).cast(), e) });
+            segments.lines.len()
+        };
+        assert_eq!(visit(&mut e, &[true]), 3);
+        assert_eq!(visit(&mut e, &[false]), 0);
+        assert_eq!(visit(&mut e, &[]), 0);
+        e.closed = false;
+        assert_eq!(visit(&mut e, &[true]), 2);
+        e.hatch = true;
+        assert_eq!(visit(&mut e, &[true]), 0);
+    }
+
+    #[test]
+    fn wall_layers_match_anywhere_in_any_case() {
+        for name in [c"A-WALL", c"Drywalls", c"murs", c"AussenWand", c"wawall"] {
+            assert!(wall_layer(name), "{name:?}");
+        }
+        for name in [c"", c"wa", c"Furniture", c"WAL", c"mu-r"] {
+            assert!(!wall_layer(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn captions_describe_the_result() {
+        assert_eq!(trace_caption(Some(1), false, "10'"), "1 wall\n10' in all");
+        assert_eq!(trace_caption(Some(2), true, "20'"), "2 walls\n20' in all");
+        assert_eq!(trace_caption(Some(0), true, ""), "No lines long enough.");
+        assert!(trace_caption(Some(0), false, "").starts_with("No wall pairs"));
+        assert!(trace_caption(None, true, "").starts_with("Too many"));
+    }
 }

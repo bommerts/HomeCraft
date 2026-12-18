@@ -481,31 +481,15 @@ pub unsafe extern "C" fn raised_floor(d: *mut Document, top: *mut f64, hits: *mu
     return result;
 }
 
-unsafe fn follows_height(w: *mut Json, l: *mut Json) -> bool {
-    let old: f64 = num(l, c"height".as_ptr().cast_mut());
-    return ((is(w, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-        && fabs(num(w, c"height".as_ptr().cast_mut()) - old) < 1e-06f64
-        && fabs(number(w, c"heightB".as_ptr().cast_mut(), old) - old) < 1e-06f64
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"slab-footing".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        )
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        ));
+fn follows_height(w: PlanRef<'_>, l: PlanRef<'_>) -> bool {
+    let old: f64 = l.num(c"height");
+    return (w.is(c"levelId", l.id())
+        && fabs(w.num(c"height") - old) < 1e-06f64
+        && fabs(w.number(c"heightB", old) - old) < 1e-06f64
+        && !w.is(c"kind", c"railing")
+        && !w.is(c"kind", c"slab-footing")
+        && !w.is(c"kind", c"divider")
+        && !w.is(c"kind", c"deck-railing"));
 }
 
 unsafe fn height_fits(p: *mut Json, l: *mut Json, h: f64) -> bool {
@@ -523,7 +507,8 @@ unsafe fn height_fits(p: *mut Json, l: *mut Json, h: f64) -> bool {
                 let o: *mut Json = at(ops, i);
                 if num(o, c"sill".as_ptr().cast_mut()) + num(o, c"height".as_ptr().cast_mut())
                     > h + 0.001f64
-                    && (follows_height(host(p, o), l) as i32) != 0
+                    && (follows_height(PlanRef::from_raw(host(p, o)), PlanRef::from_raw(l)) as i32)
+                        != 0
                 {
                     return false;
                 }
@@ -548,7 +533,7 @@ unsafe fn change_height(p: *mut Json, l: *mut Json, mut h: f64) {
         'cycle1: while i < count(walls) {
             {
                 let w: *mut Json = at(walls, i);
-                if !follows_height(w, l) {
+                if !follows_height(PlanRef::from_raw(w), PlanRef::from_raw(l)) {
                     {
                         i += 1;
                         continue 'cycle1;

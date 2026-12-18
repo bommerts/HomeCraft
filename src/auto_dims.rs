@@ -1137,22 +1137,11 @@ unsafe fn requested_rooms(fac: *mut Faces, where_: *mut Json) -> *mut bool {
     return active;
 }
 
-unsafe fn room_target(d: *mut Json, where_: *mut Json, generated: *mut Json) -> bool {
-    if !get(generated, text(d, c"autoRoom".as_ptr().cast_mut())).is_null() {
-        return true;
+fn room_target(d: PlanRef<'_>, where_: PlanRef<'_>, generated: PlanRef<'_>) -> bool {
+    !generated.field(d.text(c"autoRoom")).is_null() || {
+        let at = d.field(c"autoAt");
+        !at.is_null() && where_.children().any(|p| dist(p.xy(), at.xy()) < 1.0)
     }
-    if !get(d, c"autoAt".as_ptr().cast_mut()).is_null() {
-        {
-            let mut i: i32 = 0;
-            while i < count(where_) {
-                if dist(xy(at(where_, i)), pt(d, c"autoAt".as_ptr().cast_mut())) < 1.0f64 {
-                    return true;
-                }
-                i += 1;
-            }
-        }
-    }
-    return false;
 }
 
 unsafe fn signature(p: *mut Json, level: *mut i8, rooms: bool, key: *mut i8, stamp: *mut i8) {
@@ -1386,7 +1375,13 @@ unsafe fn generate(
                                 continue 'cycle4;
                             }
                         }
-                        if !replace_all && !room_target(d, where_, generated) {
+                        if !replace_all
+                            && !room_target(
+                                PlanRef::from_raw(d),
+                                PlanRef::from_raw(where_),
+                                PlanRef::from_raw(generated),
+                            )
+                        {
                             {
                                 i -= 1;
                                 continue 'cycle4;

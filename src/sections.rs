@@ -1,238 +1,258 @@
+//! Section views: clip planes, cut triangles and the filled caps on the cut.
+//!
+//! `slice_model` draws a scene through callbacks that clip every triangle.
+//! Where the first plane passes through a solid, each triangle leaves one edge
+//! in an `Outline`. Once the solid is finished its edges are welded into rings
+//! and filled. Geometry below works on slices and owned buffers; raw pointers
+//! remain only for the plan, the scene and the caller's draw callbacks.
 use crate::*;
-fn vertical_cut(a: V, u: V) -> CutPlane {
-    return CutPlane {
-        n: V3 {
-            x: u.x,
-            y: 0.0f64,
-            z: u.y,
-        },
-        k: -dot(a, u),
-    };
+use std::cmp::Ordering;
+
+/// A section has at most six planes of its own, and the sliders add three.
+const MAX_PLANES: usize = 9;
+/// `cut_triangle` callers pass six planes and room for ten points.
+const MAX_TRIANGLE_PLANES: i32 = 6;
+const MAX_TRIANGLE_POINTS: usize = 10;
+const MAX_FACE_POINTS: usize = 13;
+const MAX_CUT_EDGES: usize = 65536;
+const MAX_CUT_WORK: usize = 4194304;
+const MAX_EARTH_HOLES: usize = 4096;
+/// Marks a color as a section cap, and one that names its own poche finish.
+const CAP_COLOR: u32 = 0x20000000;
+const CAP_FINISH: u32 = 0x40000000;
+const POCHE_COLOR: u32 = 0x393633;
+const EARTH_COLOR: u32 = 0xb6a28a;
+
+/// Ordered values compare as the C comparators did, with -0 equal to 0.
+/// `total_cmp` also gives NaN a place, so a bad vertex cannot upset a sort.
+fn ascending(a: f64, b: f64) -> Ordering {
+    (a + 0.0).total_cmp(&(b + 0.0))
 }
 
+/// The clip planes of one view. A point is kept where `n . p + k >= 0`.
+#[derive(Copy, Clone, Default)]
+struct Cuts {
+    planes: [CutPlane; MAX_PLANES],
+    len: usize,
+}
+
+impl Cuts {
+    fn push(&mut self, n: V3, k: f64) {
+        self.planes[self.len] = CutPlane { n, k };
+        self.len += 1;
+    }
+
+    /// Keep the side of `a` which `u` points at.
+    fn push_vertical(&mut self, a: V, u: V) {
+        self.push(axis(u.x, 0.0, u.y), -dot(a, u));
+    }
+
+    fn as_slice(&self) -> &[CutPlane] {
+        &self.planes[..self.len]
+    }
+}
+
+fn axis(x: f64, y: f64, z: f64) -> V3 {
+    V3 { x, y, z }
+}
+
+/// `heights` is the clipY pair of the camera's section, if it has one.
+fn section_cuts(p: PlanRef, camera: PlanRef, heights: Option<[f64; 2]>, cuts: &mut Cuts) {
+    let s = camera.field(c"section");
+    let clip = camera.field(c"clip");
+    if camera.is(c"view", c"floor-overview") {
+        let level = p.field(c"levels").find_id(camera.text(c"levelId"));
+        if level.is_null() {
+            return;
+        }
+        let y = level.num(c"elevation");
+        cuts.push(axis(0.0, -1.0, 0.0), (y + level.num(c"height")) - 0.25);
+        if !camera.option(c"showLowerFloors", true) {
+            cuts.push(
+                axis(0.0, 1.0, 0.0),
+                (-y) + level.num(c"floorThickness") + 0.5,
+            );
+        }
+    } else if !s.is_null() && length(s.direction()) > 1e-6 {
+        let u = unit(s.direction());
+        let d = mul(perp(u), if s.num(c"look") == -1.0 { -1.0 } else { 1.0 });
+        let a = s.point(c"a");
+        cuts.push_vertical(a, d);
+        let back = s.num(c"backClip");
+        if back > 0.0 {
+            cuts.push_vertical(add(a, mul(d, back)), mul(d, -1.0));
+        }
+        if s.flag(c"clipSides") {
+            cuts.push_vertical(a, u);
+            cuts.push_vertical(s.point(c"b"), mul(u, -1.0));
+        }
+        if let Some([low, high]) = heights {
+            cuts.push(axis(0.0, 1.0, 0.0), -low);
+            cuts.push(axis(0.0, -1.0, 0.0), high);
+        }
+    } else if !clip.is_null() {
+        let normal = clip.field(c"normal");
+        let d = axis(normal.num(c"x"), normal.num(c"y"), normal.num(c"z"));
+        let m = dot3(d, d).sqrt();
+        if m > 1e-5 {
+            cuts.push(times(d, 1.0 / m), clip.num(c"constant") / m);
+        }
+    }
+}
+
+/// Planes set by the view sliders, measured from the sides of the model.
+fn slider_cuts(sliders: PlanRef, b: Bounds, top: f64, cuts: &mut Cuts) {
+    if sliders.flag(c"sliceX") {
+        let offset = sliders.num(c"sliceXPos");
+        if sliders.num(c"sliceXFrom") < 0.0 {
+            cuts.push(axis(-1.0, 0.0, 0.0), b.hi.x - offset);
+        } else {
+            cuts.push(axis(1.0, 0.0, 0.0), (-b.lo.x) - offset);
+        }
+    }
+    if sliders.flag(c"sliceY") {
+        let offset = sliders.num(c"sliceYPos");
+        if sliders.num(c"sliceYFrom") < 0.0 {
+            cuts.push(axis(0.0, 0.0, -1.0), b.hi.y - offset);
+        } else {
+            cuts.push(axis(0.0, 0.0, 1.0), (-b.lo.y) - offset);
+        }
+    }
+    if sliders.flag(c"sliceZ") {
+        cuts.push(axis(0.0, -1.0, 0.0), top - sliders.num(c"sliceZPos"));
+    }
+}
+
+unsafe fn read_section_cuts(p: *mut Json, camera: *mut Json) -> Cuts {
+    let ys = get(
+        get(camera, c"section".as_ptr().cast_mut()),
+        c"clipY".as_ptr().cast_mut(),
+    );
+    let height = |i| at(ys, i).as_ref().map_or(0.0, |y| y.number);
+    let heights = (count(ys) == 2).then(|| [height(0), height(1)]);
+    let mut cuts = Cuts::default();
+    section_cuts(
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(camera),
+        heights,
+        &mut cuts,
+    );
+    cuts
+}
+
+unsafe fn read_camera_cuts(p: *mut Json, camera: *mut Json) -> Cuts {
+    let mut cuts = read_section_cuts(p, camera);
+    let sliders = get(camera, c"_slices".as_ptr().cast_mut());
+    if !sliders.is_null() {
+        let mut top = 0.0;
+        let b = model_box(p, null_mut(), &mut top);
+        if b.valid {
+            slider_cuts(PlanRef::from_raw(sliders), b, top, &mut cuts);
+        }
+    }
+    cuts
+}
+
+/// Copy to a C buffer. Only the planes in use are written.
+unsafe fn store_cuts(cuts: &Cuts, planes: *mut CutPlane) -> i32 {
+    let used = cuts.as_slice();
+    if !used.is_empty() {
+        planes.copy_from(used.as_ptr(), used.len());
+    }
+    used.len() as i32
+}
+
+/// Write the planes of a section camera and return their number, at most six.
+///
+/// # Safety
+/// Both trees must be null or live, and `planes` must have room for six.
 #[no_mangle]
 pub unsafe extern "C" fn section_planes(
     p: *mut Json,
     camera: *mut Json,
     planes: *mut CutPlane,
 ) -> i32 {
-    let s: *mut Json = get(camera, c"section".as_ptr().cast_mut());
-    let clip: *mut Json = get(camera, c"clip".as_ptr().cast_mut());
-    let ys: *mut Json = get(s, c"clipY".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    if is(
-        camera,
-        c"view".as_ptr().cast_mut(),
-        c"floor-overview".as_ptr().cast_mut(),
-    ) {
-        let level: *mut Json = find_id(
-            get(p, c"levels".as_ptr().cast_mut()),
-            text(camera, c"levelId".as_ptr().cast_mut()),
-        );
-        if level.is_null() {
-            return 0;
-        }
-        let y: f64 = num(level, c"elevation".as_ptr().cast_mut());
-        (*planes.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = CutPlane {
-            n: V3 {
-                x: 0.0f64,
-                y: -1i32 as f64,
-                z: 0.0f64,
-            },
-            k: (y + num(level, c"height".as_ptr().cast_mut())) - 0.25f64,
-        };
-        if !option(camera, c"showLowerFloors".as_ptr().cast_mut(), true) {
-            (*planes.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = CutPlane {
-                n: V3 {
-                    x: 0.0f64,
-                    y: 1.0f64,
-                    z: 0.0f64,
-                },
-                k: (-y) + num(level, c"floorThickness".as_ptr().cast_mut()) + 0.5f64,
-            };
-        }
-    } else if !s.is_null() && length(vec(s)) > 1e-06f64 {
-        let u: V = unit(vec(s));
-        let d: V = mul(
-            perp(u),
-            (if num(s, c"look".as_ptr().cast_mut()) == (-1i32 as f64) {
-                (-1i32)
-            } else {
-                1
-            }) as f64,
-        );
-        let a: V = pt(s, c"a".as_ptr().cast_mut());
-        (*planes.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = vertical_cut(a, d);
-        if num(s, c"backClip".as_ptr().cast_mut()) > 0.0f64 {
-            (*planes.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = vertical_cut(
-                add(a, mul(d, num(s, c"backClip".as_ptr().cast_mut()))),
-                mul(d, -1i32 as f64),
-            );
-        }
-        if flag(s, c"clipSides".as_ptr().cast_mut()) {
-            (*planes.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = vertical_cut(a, u);
-            (*planes.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = vertical_cut(pt(s, c"b".as_ptr().cast_mut()), mul(u, -1i32 as f64));
-        }
-        if count(ys) == 2 {
-            (*planes.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = CutPlane {
-                n: V3 {
-                    x: 0.0f64,
-                    y: 1.0f64,
-                    z: 0.0f64,
-                },
-                k: -(*at(ys, 0)).number,
-            };
-            (*planes.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = CutPlane {
-                n: V3 {
-                    x: 0.0f64,
-                    y: -1i32 as f64,
-                    z: 0.0f64,
-                },
-                k: (*at(ys, 1)).number,
-            };
-        }
-    } else if !clip.is_null() {
-        let normal: *mut Json = get(clip, c"normal".as_ptr().cast_mut());
-        let d: V3 = V3 {
-            x: num(normal, c"x".as_ptr().cast_mut()),
-            y: num(normal, c"y".as_ptr().cast_mut()),
-            z: num(normal, c"z".as_ptr().cast_mut()),
-        };
-        let m: f64 = sqrt(dot3(d, d));
-        if m > 1e-05f64 {
-            (*planes.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = CutPlane {
-                n: times(d, 1.0f64 / m),
-                k: num(clip, c"constant".as_ptr().cast_mut()) / m,
-            };
-        }
-    }
-    return n;
+    store_cuts(&read_section_cuts(p, camera), planes)
 }
 
 fn side_of(p: CutPlane, q: V3) -> f64 {
-    return dot3(p.n, q) + p.k;
+    dot3(p.n, q) + p.k
 }
 
 fn intersection3(a: V3, b: V3, da: f64, db: f64) -> V3 {
-    let t: f64 = da / (da - db);
-    return plus(times(a, 1.0f64 - t), times(b, t));
+    let t = da / (da - db);
+    plus(times(a, 1.0 - t), times(b, t))
 }
 
-/* One convex polygon gains at most one vertex per clip plane. */
+/// The points of one clipped face.
+#[derive(Default)]
+struct Polygon {
+    points: [V3; MAX_FACE_POINTS],
+    len: usize,
+}
 
-unsafe fn clip_face(planes: *mut CutPlane, n: i32, a: V3, b: V3, c: V3, out: *mut V3) -> i32 {
-    if n < 0 || n > 9 {
-        return 0;
+impl Polygon {
+    /// None once the polygon is full.
+    fn push(&mut self, p: V3) -> Option<()> {
+        *self.points.get_mut(self.len)? = p;
+        self.len += 1;
+        Some(())
     }
-    (*out.offset(0isize)) = a;
-    (*out.offset(1isize)) = b;
-    (*out.offset(2isize)) = c;
-    let mut m: i32 = 3;
-    let mut scratch: [V3; 13] = [V3::default(); 13];
-    let mut in_: *mut V3 = out;
-    let mut dst: *mut V3 = &raw mut scratch as *mut V3;
-    {
-        let mut k: i32 = 0;
-        while k < n {
-            {
-                let mut r: i32 = 0;
-                let plane: CutPlane = *planes.offset(k as isize);
-                let mut prev: V3 = *in_.offset((m - 1) as isize);
-                let mut dp: f64 = side_of(plane, prev);
-                if fabs(dp) < 1e-07f64 {
-                    dp = 0.0f64;
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < m {
-                        {
-                            let mut d: f64 = side_of(plane, *in_.offset(i as isize));
-                            if fabs(d) < 1e-07f64 {
-                                d = 0.0f64;
-                            }
-                            if (d < 0.0f64 && dp > 0.0f64) || (d > 0.0f64 && dp < 0.0f64) {
-                                if r >= 13 {
-                                    return 0;
-                                }
-                                (*dst.offset({
-                                    let old = r;
-                                    r += 1;
-                                    old
-                                } as isize)) = intersection3(prev, *in_.offset(i as isize), dp, d);
-                            }
-                            if d >= 0.0f64 {
-                                if r >= 13 {
-                                    return 0;
-                                }
-                                (*dst.offset({
-                                    let old = r;
-                                    r += 1;
-                                    old
-                                } as isize)) = *in_.offset(i as isize);
-                            }
-                            dp = d;
-                            prev = *in_.offset(i as isize);
-                        }
-                        i += 1;
-                    }
-                }
-                if r < 3 {
-                    return 0;
-                }
-                let tmp: *mut V3 = dst;
-                dst = in_;
-                in_ = tmp;
-                m = r;
+
+    fn as_slice(&self) -> &[V3] {
+        &self.points[..self.len]
+    }
+
+    /// Keep the part of `face` in front of the plane.
+    fn clip(&mut self, face: &[V3], plane: CutPlane) -> Option<()> {
+        // A point on the plane counts as neither side.
+        let side = |q| {
+            let d = side_of(plane, q);
+            if d.abs() < 1e-7 {
+                0.0
+            } else {
+                d
             }
-            k += 1;
+        };
+        self.len = 0;
+        let mut prev = *face.last()?;
+        let mut dp = side(prev);
+        for &q in face {
+            let d = side(q);
+            if (d < 0.0 && dp > 0.0) || (d > 0.0 && dp < 0.0) {
+                self.push(intersection3(prev, q, dp, d))?;
+            }
+            if d >= 0.0 {
+                self.push(q)?;
+            }
+            dp = d;
+            prev = q;
         }
+        (self.len >= 3).then_some(())
     }
-    if in_ != out {
-        memcpy(
-            out as *mut c_void,
-            in_ as *mut c_void,
-            (size_of::<V3>() * (m as usize)),
-        );
-    }
-    return m;
 }
 
+/// Clip a triangle by every plane. None if nothing is left of it.
+/// One convex polygon gains at most one vertex per clip plane.
+fn clip_face(planes: &[CutPlane], face: [V3; 3]) -> Option<Polygon> {
+    if planes.len() > MAX_PLANES {
+        return None;
+    }
+    let mut kept = Polygon::default();
+    kept.points[..3].copy_from_slice(&face);
+    kept.len = 3;
+    let mut next = Polygon::default();
+    for &plane in planes {
+        next.clip(kept.as_slice(), plane)?;
+        std::mem::swap(&mut kept, &mut next);
+    }
+    Some(kept)
+}
+
+/// Clip one triangle and return the number of points left, or 0.
+///
+/// # Safety
+/// `planes` must hold `n` planes and `out` must have room for ten points.
 #[no_mangle]
 pub unsafe extern "C" fn cut_triangle(
     planes: *mut CutPlane,
@@ -242,11 +262,21 @@ pub unsafe extern "C" fn cut_triangle(
     c: V3,
     out: *mut V3,
 ) -> i32 {
-    return if n <= 6 {
-        clip_face(planes, n, a, b, c, out)
+    if !(0..=MAX_TRIANGLE_PLANES).contains(&n) {
+        return 0;
+    }
+    let planes = if n == 0 {
+        &[]
     } else {
-        0
+        std::slice::from_raw_parts(planes, n as usize)
     };
+    match clip_face(planes, [a, b, c]) {
+        Some(face) if face.len <= MAX_TRIANGLE_POINTS => {
+            out.copy_from(face.points.as_ptr(), face.len);
+            face.len as i32
+        }
+        _ => 0,
+    }
 }
 
 // Only temporary view snapshots receive the current floor limit. Saved cameras,
@@ -315,808 +345,485 @@ pub unsafe extern "C" fn render_slices(options: *mut Json, camera: *mut Json) {
     }
 }
 
-unsafe fn slider_planes(p: *mut Json, cuts: *mut Json, out: *mut CutPlane) -> i32 {
-    if cuts.is_null() {
-        return 0;
-    }
-    let mut hi: f64 = 0.0;
-    let b: Bounds = model_box(p, null_mut::<f64>(), &raw mut hi);
-    if !b.valid {
-        return 0;
-    }
-    let mut n: i32 = 0;
-    if flag(cuts, c"sliceX".as_ptr().cast_mut()) {
-        let back: bool = num(cuts, c"sliceXFrom".as_ptr().cast_mut()) < 0.0f64;
-        let offset: f64 = num(cuts, c"sliceXPos".as_ptr().cast_mut());
-        (*out.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = CutPlane {
-            n: V3 {
-                x: (if (back as i32) != 0 { (-1i32) } else { 1 }) as f64,
-                y: 0.0f64,
-                z: 0.0f64,
-            },
-            k: (if (back as i32) != 0 {
-                b.hi.x
-            } else {
-                (-b.lo.x)
-            }) - offset,
-        };
-    }
-    if flag(cuts, c"sliceY".as_ptr().cast_mut()) {
-        let back: bool = num(cuts, c"sliceYFrom".as_ptr().cast_mut()) < 0.0f64;
-        let offset: f64 = num(cuts, c"sliceYPos".as_ptr().cast_mut());
-        (*out.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = CutPlane {
-            n: V3 {
-                x: 0.0f64,
-                y: 0.0f64,
-                z: (if (back as i32) != 0 { (-1i32) } else { 1 }) as f64,
-            },
-            k: (if (back as i32) != 0 {
-                b.hi.y
-            } else {
-                (-b.lo.y)
-            }) - offset,
-        };
-    }
-    if flag(cuts, c"sliceZ".as_ptr().cast_mut()) {
-        (*out.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = CutPlane {
-            n: V3 {
-                x: 0.0f64,
-                y: -1i32 as f64,
-                z: 0.0f64,
-            },
-            k: hi - num(cuts, c"sliceZPos".as_ptr().cast_mut()),
-        };
-    }
-    return n;
-}
-
-#[repr(C)]
+/// One triangle's trace on the cut plane, running left to right.
 #[derive(Copy, Clone)]
 struct SliceEdge {
-    pub a: V,
-    pub b: V,
-    pub rgb: u32,
+    a: V,
+    b: V,
+    rgb: u32,
 }
-#[repr(C)]
+
+/// An edge over one strip: its height in the middle and at both sides.
 #[derive(Copy, Clone, Default)]
 struct Crossing {
-    pub y: f64,
-    pub lo: f64,
-    pub hi: f64,
-    pub rgb: u32,
-}
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Section {
-    pub source: *mut Scene,
-    pub solid: Triangle,
-    pub glass: Triangle,
-    pub user: *mut c_void,
-    pub planes: [CutPlane; 9],
-    pub n: i32,
-    pub group: i32,
-    pub edges: i32,
-    pub cap: i32,
-    pub poche: bool,
-    pub overflow: bool,
-    pub u: V3,
-    pub v: V3,
-    pub origin: V3,
-    pub edge: *mut SliceEdge,
-}
-unsafe fn emit_cut(s: *mut Section, fn_: Triangle, a: V3, b: V3, c: V3, rgb: u32) {
-    if fn_.is_null() {
-        return;
-    }
-    let mut pts: [V3; 13] = [V3::default(); 13];
-    let n: i32 = clip_face(
-        &raw mut (*s).planes as *mut CutPlane,
-        (*s).n,
-        a,
-        b,
-        c,
-        &raw mut pts as *mut V3,
-    );
-    {
-        let mut i: i32 = 2;
-        while i < n {
-            fn_.emit(
-                (*s).user,
-                pts[0],
-                pts[(i - 1) as usize],
-                pts[i as usize],
-                rgb,
-            );
-            i += 1;
-        }
-    }
+    y: f64,
+    lo: f64,
+    hi: f64,
+    rgb: u32,
 }
 
-unsafe fn lift_point(s: *mut Section, x: f64, y: f64) -> V3 {
-    return plus((*s).origin, plus(times((*s).u, x), times((*s).v, y)));
-}
-
-unsafe fn cut_quad(s: *mut Section, x0: f64, x1: f64, a: Crossing, b: Crossing, rgb: u32) {
-    let p: V3 = lift_point(s, x0, a.lo);
-    let q: V3 = lift_point(s, x1, a.hi);
-    let r: V3 = lift_point(s, x1, b.hi);
-    let t: V3 = lift_point(s, x0, b.lo);
-    emit_cut(s, (*s).solid, p, q, r, rgb);
-    emit_cut(s, (*s).solid, p, r, t, rgb);
-}
-
-unsafe extern "C" fn cmp_x(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut f64)) - (*(b as *mut f64));
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
-}
-
-unsafe extern "C" fn cmp_y(a: *mut c_void, b: *mut c_void) -> i32 {
-    let d: f64 = (*(a as *mut Crossing)).y - (*(b as *mut Crossing)).y;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
-}
-
-const MAX_CUT_EDGES: i32 = 65536;
-const MAX_CUT_WORK: i32 = 4194304;
-unsafe fn append_edge(s: *mut Section, a: V, b: V, rgb: u32) {
-    if (*s).edges >= MAX_CUT_EDGES {
-        (*s).overflow = true;
-        return;
-    }
-    if (*s).edges == (*s).cap {
-        (*s).cap = if (*s).cap != 0 { ((*s).cap * 2) } else { 64 };
-        (*s).edge = (resize(
-            (*s).edge as *mut c_void,
-            (((*s).cap as usize) * size_of::<SliceEdge>()),
-        ) as *mut SliceEdge);
-    }
-    (*(*s).edge.offset({
-        let old = (*s).edges;
-        (*s).edges += 1;
-        old
-    } as isize)) = SliceEdge {
-        a: if a.x < b.x { a } else { b },
-        b: if a.x < b.x { b } else { a },
-        rgb: rgb,
-    };
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone)]
 struct SliceEnd {
-    pub p: V,
-    pub edge: i32,
-}
-unsafe extern "C" fn end_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let l: *mut SliceEnd = a as *mut SliceEnd;
-    let r: *mut SliceEnd = b as *mut SliceEnd;
-    let mut d: f64 = (*l).p.x - (*r).p.x;
-    if d == 0.0f64 {
-        d = (*l).p.y - (*r).p.y;
-    }
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
+    p: V,
+    /// None once the end has been bridged to another.
+    edge: Option<usize>,
 }
 
-unsafe extern "C" fn edge_order(a: *mut c_void, b: *mut c_void) -> i32 {
-    let l: *mut SliceEdge = a as *mut SliceEdge;
-    let r: *mut SliceEdge = b as *mut SliceEdge;
-    let d: f64 = (*l).a.x - (*r).a.x;
-    return (((d > 0.0f64) as i32) - ((d < 0.0f64) as i32));
-}
+/// Connected edges, as a forest of parent indices.
+struct Components(Vec<usize>);
 
-unsafe fn root_of(parents: *mut i32, mut index: i32) -> i32 {
-    while (*parents.offset(index as isize)) != index {
-        (*parents.offset(index as isize)) =
-            *parents.offset(*parents.offset(index as isize) as isize);
-        index = *parents.offset(index as isize);
+impl Components {
+    fn root(&mut self, mut index: usize) -> usize {
+        while self.0[index] != index {
+            self.0[index] = self.0[self.0[index]];
+            index = self.0[index];
+        }
+        index
     }
-    return index;
-}
 
-unsafe fn join_edges(parents: *mut i32, i: i32, j: i32) {
-    (*parents.offset(root_of(parents, i) as isize)) = root_of(parents, j);
-}
-
-/* The cut of a closed mesh consists of rings. Weld shared triangle ends,
-bridge small seams in roof panels and discard only the open components. */
-
-unsafe fn close_rings(s: *mut Section) {
-    let n: i32 = (*s).edges;
-    let mut local: [SliceEnd; 128] = [SliceEnd::default(); 128];
-    let ends: *mut SliceEnd = ((if n <= 64 {
-        ((&raw mut local as *mut SliceEnd) as *mut c_void)
-    } else {
-        resize(
-            null_mut::<c_void>(),
-            ((n as usize) * 2usize * size_of::<SliceEnd>()),
-        )
-    }) as *mut SliceEnd);
-    let mut roots: [i32; 128] = [0; 128];
-    let parents: *mut i32 = ((if n <= 64 {
-        ((&raw mut roots as *mut i32) as *mut c_void)
-    } else {
-        resize(
-            null_mut::<c_void>(),
-            ((n as usize) * 2usize * size_of::<i32>()),
-        )
-    }) as *mut i32);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*parents.offset(i as isize)) = i;
-                (*ends.offset((2 * i) as isize)) = SliceEnd {
-                    p: (*(*s).edge.offset(i as isize)).a,
-                    edge: i,
-                };
-                (*ends.offset((2 * i + 1) as isize)) = SliceEnd {
-                    p: (*(*s).edge.offset(i as isize)).b,
-                    edge: i,
-                };
-            }
-            i += 1;
-        }
-    }
-    qsort(
-        ends as *mut c_void,
-        (n as usize) * 2usize,
-        size_of::<SliceEnd>(),
-        end_order as *mut c_void,
-    );
-    let mut loose: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < 2 * n {
-            let mut j: i32 = i + 1;
-            while (j < 2 * n
-                && dist((*ends.offset(i as isize)).p, (*ends.offset(j as isize)).p) < 1e-06f64)
-            {
-                join_edges(
-                    parents,
-                    (*ends.offset(i as isize)).edge,
-                    (*ends.offset(j as isize)).edge,
-                );
-                j += 1;
-            }
-            if ((j - i) % 2) != 0 {
-                (*ends.offset({
-                    let old = loose;
-                    loose += 1;
-                    old
-                } as isize)) = *ends.offset(i as isize);
-            }
-            i = j;
-        }
-    }
-    let mut work: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < loose {
-            {
-                if ((*ends.offset(i as isize)).edge < 0) {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let p: V = (*ends.offset(i as isize)).p;
-                let mut best: i32 = -1i32;
-                let mut gap: f64 = 1.000001f64;
-                {
-                    let mut j: i32 = i + 1;
-                    'cycle5: while (j < loose && (*ends.offset(j as isize)).p.x - p.x <= gap) {
-                        {
-                            if {
-                                work += 1;
-                                work
-                            } > MAX_CUT_WORK
-                            {
-                                (*s).overflow = true;
-                                break 'cycle5;
-                            }
-                            if ((*ends.offset(j as isize)).edge < 0) {
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let delta: f64 = dist((*ends.offset(j as isize)).p, p);
-                            if delta < gap {
-                                best = j;
-                                gap = delta;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if (*s).overflow {
-                    break 'cycle4;
-                }
-                if best < 0 {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let a: i32 = (*ends.offset(i as isize)).edge;
-                let b: i32 = (*ends.offset(best as isize)).edge;
-                join_edges(parents, a, b);
-                (*parents.offset((*s).edges as isize)) = a;
-                append_edge(
-                    s,
-                    p,
-                    (*ends.offset(best as isize)).p,
-                    (*(*s).edge.offset(a as isize)).rgb,
-                );
-                (*ends.offset(i as isize)).edge = {
-                    let value = -1i32;
-                    (*ends.offset(best as isize)).edge = value;
-                    value
-                };
-            }
-            i += 1;
-        }
-    }
-    if loose != 0 && !(*s).overflow {
-        {
-            let mut i: i32 = 0;
-            while i < (*s).edges {
-                (*parents.offset(i as isize)) = root_of(parents, i);
-                i += 1;
-            }
-        }
-        {
-            let mut j: i32 = 0;
-            while j < loose {
-                {
-                    let k: i32 = (*ends.offset(j as isize)).edge;
-                    if k >= 0 && (*parents.offset(k as isize)) >= 0 {
-                        (*parents.offset(*parents.offset(k as isize) as isize)) = -1i32;
-                    }
-                }
-                j += 1;
-            }
-        }
-        let mut kept: i32 = 0;
-        {
-            let mut i: i32 = 0;
-            while i < (*s).edges {
-                if (*parents.offset(i as isize)) >= 0
-                    && (*parents.offset(*parents.offset(i as isize) as isize)) >= 0
-                {
-                    (*(*s).edge.offset({
-                        let old = kept;
-                        kept += 1;
-                        old
-                    } as isize)) = *(*s).edge.offset(i as isize);
-                }
-                i += 1;
-            }
-        }
-        (*s).edges = kept;
-    }
-    if ends != (&raw mut local as *mut SliceEnd) {
-        free(ends as *mut c_void);
-    }
-    if parents != (&raw mut roots as *mut i32) {
-        free(parents as *mut c_void);
+    fn join(&mut self, a: usize, b: usize) {
+        let root = self.root(b);
+        let a = self.root(a);
+        self.0[a] = root;
     }
 }
 
-/* Sweep active edges so a large section does not rescan the whole mesh for
-each strip. The even-odd fill keeps holes in walls and floor slabs open. */
+/// Edges left on the cut plane by one solid.
+#[derive(Default)]
+struct Outline {
+    edges: Vec<SliceEdge>,
+    /// Set when the solid is over a limit. It is then left without a cap.
+    overflow: bool,
+}
 
-unsafe fn cap_solid(s: *mut Section) {
-    if ((*s).edges < 2 || ((*s).overflow as i32) != 0) {
-        return;
+impl Outline {
+    fn clear(&mut self) {
+        self.edges.clear();
+        self.overflow = false;
     }
-    close_rings(s);
-    if ((*s).edges < 2 || ((*s).overflow as i32) != 0) {
-        return;
-    }
-    let n: i32 = (*s).edges;
-    let mut local: [f64; 128] = [0.0; 128];
-    let xs: *mut f64 = ((if n <= 64 {
-        ((&raw mut local as *mut f64) as *mut c_void)
-    } else {
-        resize(
-            null_mut::<c_void>(),
-            ((n as usize) * 2usize * size_of::<f64>()),
-        )
-    }) as *mut f64);
-    let mut stack: [Crossing; 64] = [Crossing::default(); 64];
-    let row: *mut Crossing = ((if n <= 64 {
-        ((&raw mut stack as *mut Crossing) as *mut c_void)
-    } else {
-        resize(null_mut::<c_void>(), ((n as usize) * size_of::<Crossing>()))
-    }) as *mut Crossing);
-    let mut ids: [i32; 64] = [0; 64];
-    let active: *mut i32 = ((if n <= 64 {
-        ((&raw mut ids as *mut i32) as *mut c_void)
-    } else {
-        resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>()))
-    }) as *mut i32);
-    qsort(
-        (*s).edge as *mut c_void,
-        n as usize,
-        size_of::<SliceEdge>(),
-        edge_order as *mut c_void,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                (*xs.offset((2 * i) as isize)) = (*(*s).edge.offset(i as isize)).a.x;
-                (*xs.offset((2 * i + 1) as isize)) = (*(*s).edge.offset(i as isize)).b.x;
-            }
-            i += 1;
+
+    fn append(&mut self, a: V, b: V, rgb: u32) {
+        if self.edges.len() >= MAX_CUT_EDGES {
+            self.overflow = true;
+            return;
         }
+        let (a, b) = if a.x < b.x { (a, b) } else { (b, a) };
+        self.edges.push(SliceEdge { a, b, rgb });
     }
-    qsort(
-        xs as *mut c_void,
-        (n as usize) * 2usize,
-        size_of::<f64>(),
-        cmp_x as *mut c_void,
-    );
-    let mut next: i32 = 0;
-    let mut used: i32 = 0;
-    let mut work: i32 = 0;
-    {
-        let mut j: i32 = 1;
-        'cycle2: while j < 2 * n {
-            {
-                let x: f64 = *xs.offset((j - 1) as isize);
-                let z: f64 = *xs.offset(j as isize);
-                let mid: f64 = (x + z) * 0.5f64;
-                if z - x < 1e-06f64 {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
+
+    /// The cut of a closed mesh consists of rings. Weld shared triangle ends,
+    /// bridge small seams in roof panels and discard only the open components.
+    fn close_rings(&mut self) {
+        let mut parts = Components((0..self.edges.len()).collect());
+        let mut ends: Vec<SliceEnd> = Vec::with_capacity(self.edges.len() * 2);
+        for (i, e) in self.edges.iter().enumerate() {
+            let edge = Some(i);
+            ends.extend([SliceEnd { p: e.a, edge }, SliceEnd { p: e.b, edge }]);
+        }
+        ends.sort_by(|l, r| ascending(l.p.x, r.p.x).then(ascending(l.p.y, r.p.y)));
+
+        // An odd number of ends at one place leaves one of them loose.
+        let mut loose: Vec<SliceEnd> = Vec::new();
+        let mut rest = ends.as_slice();
+        while let Some((&first, others)) = rest.split_first() {
+            let shared = others
+                .iter()
+                .take_while(|end| dist(first.p, end.p) < 1e-6)
+                .count();
+            for end in &others[..shared] {
+                if let (Some(a), Some(b)) = (first.edge, end.edge) {
+                    parts.join(a, b);
                 }
-                while (next < n && (*(*s).edge.offset(next as isize)).a.x < mid) {
-                    (*active.offset({
-                        let old = used;
-                        used += 1;
-                        old
-                    } as isize)) = {
-                        let old = next;
-                        next += 1;
-                        old
-                    };
+            }
+            if shared % 2 == 0 {
+                loose.push(first);
+            }
+            rest = &others[shared..];
+        }
+
+        // Bridge each loose end to the closest one within an inch.
+        let mut work = 0;
+        for i in 0..loose.len() {
+            let SliceEnd { p, edge: Some(a) } = loose[i] else {
+                continue;
+            };
+            let mut best = None;
+            let mut gap = 1.000001;
+            for (j, end) in loose.iter().enumerate().skip(i + 1) {
+                // Not `>`, so that a NaN ends the search.
+                if !(end.p.x - p.x <= gap) {
+                    break;
                 }
-                work += used;
+                work += 1;
                 if work > MAX_CUT_WORK {
-                    break 'cycle2;
+                    self.overflow = true;
+                    return;
                 }
-                let mut hits: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    'cycle4: while i < used {
-                        {
-                            let e: SliceEdge =
-                                *(*s).edge.offset(*active.offset(i as isize) as isize);
-                            if e.b.x <= mid {
-                                {
-                                    i += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            let slope: f64 = (e.b.y - e.a.y) / (e.b.x - e.a.x);
-                            (*active.offset(hits as isize)) = *active.offset(i as isize);
-                            (*row.offset({
-                                let old = hits;
-                                hits += 1;
-                                old
-                            } as isize)) = Crossing {
-                                y: e.a.y + slope * (mid - e.a.x),
-                                lo: e.a.y + slope * (x - e.a.x),
-                                hi: e.a.y + slope * (z - e.a.x),
-                                rgb: e.rgb,
-                            };
-                        }
-                        i += 1;
-                    }
-                }
-                used = hits;
-                if (hits % 2) != 0 {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                qsort(
-                    row as *mut c_void,
-                    hits as usize,
-                    size_of::<Crossing>(),
-                    cmp_y as *mut c_void,
-                );
-                {
-                    let mut k: i32 = 1;
-                    while k < hits {
-                        if (*row.offset(k as isize)).y - (*row.offset((k - 1) as isize)).y
-                            > 1e-05f64
-                        {
-                            let code: u32 = if ((*row.offset(k as isize)).rgb & 1073741824u32) != 0
-                            {
-                                (*row.offset(k as isize)).rgb
-                            } else {
-                                (*row.offset((k - 1) as isize)).rgb
-                            };
-                            cut_quad(
-                                s,
-                                x,
-                                z,
-                                *row.offset((k - 1) as isize),
-                                *row.offset(k as isize),
-                                536870912u32
-                                    | (if (code & 1073741824u32) != 0 {
-                                        code
-                                    } else {
-                                        3749427u32
-                                    }),
-                            );
-                        }
-                        k += 2;
-                    }
+                let Some(b) = end.edge else {
+                    continue;
+                };
+                let delta = dist(end.p, p);
+                if delta < gap {
+                    best = Some((j, b));
+                    gap = delta;
                 }
             }
-            j += 1;
+            let Some((j, b)) = best else {
+                continue;
+            };
+            parts.join(a, b);
+            parts.0.push(a);
+            self.append(p, loose[j].p, self.edges[a].rgb);
+            if self.overflow {
+                return;
+            }
+            loose[i].edge = None;
+            loose[j].edge = None;
         }
+        if loose.is_empty() {
+            return;
+        }
+
+        let mut open = vec![false; self.edges.len()];
+        for k in loose.iter().filter_map(|end| end.edge) {
+            open[parts.root(k)] = true;
+        }
+        let mut index = 0;
+        self.edges.retain(|_| {
+            let keep = !open[parts.root(index)];
+            index += 1;
+            keep
+        });
     }
-    if xs != (&raw mut local as *mut f64) {
-        free(xs as *mut c_void);
-    }
-    if row != (&raw mut stack as *mut Crossing) {
-        free(row as *mut c_void);
-    }
-    if active != (&raw mut ids as *mut i32) {
-        free(active as *mut c_void);
+
+    /// Close the rings and fill them with quads between two crossings, each
+    /// spanning the given strip from left to right.
+    ///
+    /// Sweep active edges so a large section does not rescan the whole mesh
+    /// for each strip. The even-odd fill keeps holes in walls and floor slabs
+    /// open.
+    fn fill(&mut self, mut quad: impl FnMut(f64, f64, [Crossing; 2], u32)) {
+        if self.edges.len() < 2 || self.overflow {
+            return;
+        }
+        self.close_rings();
+        if self.edges.len() < 2 || self.overflow {
+            return;
+        }
+        self.edges.sort_by(|l, r| ascending(l.a.x, r.a.x));
+        let mut xs: Vec<f64> = self.edges.iter().flat_map(|e| [e.a.x, e.b.x]).collect();
+        xs.sort_unstable_by(|a, b| ascending(*a, *b));
+
+        let mut waiting = self.edges.as_slice();
+        let mut active: Vec<SliceEdge> = Vec::new();
+        let mut row: Vec<Crossing> = Vec::new();
+        let mut work = 0;
+        for strip in xs.windows(2) {
+            let (x, z) = (strip[0], strip[1]);
+            let mid = (x + z) * 0.5;
+            if z - x < 1e-6 {
+                continue;
+            }
+            while let Some((&e, later)) = waiting.split_first() {
+                if !(e.a.x < mid) {
+                    break;
+                }
+                active.push(e);
+                waiting = later;
+            }
+            work += active.len();
+            if work > MAX_CUT_WORK {
+                return;
+            }
+            active.retain(|e| !(e.b.x <= mid));
+            if active.len() % 2 != 0 {
+                continue;
+            }
+            row.clear();
+            row.extend(active.iter().map(|e| {
+                let slope = (e.b.y - e.a.y) / (e.b.x - e.a.x);
+                Crossing {
+                    y: e.a.y + slope * (mid - e.a.x),
+                    lo: e.a.y + slope * (x - e.a.x),
+                    hi: e.a.y + slope * (z - e.a.x),
+                    rgb: e.rgb,
+                }
+            }));
+            row.sort_by(|l, r| ascending(l.y, r.y));
+            for pair in row.chunks_exact(2) {
+                let (below, above) = (pair[0], pair[1]);
+                if above.y - below.y > 1e-5 {
+                    let code = if above.rgb & CAP_FINISH != 0 {
+                        above.rgb
+                    } else {
+                        below.rgb
+                    };
+                    let finish = if code & CAP_FINISH != 0 {
+                        code
+                    } else {
+                        POCHE_COLOR
+                    };
+                    quad(x, z, [below, above], CAP_COLOR | finish);
+                }
+            }
+        }
     }
 }
 
-unsafe fn slice_face(s: *mut Section, a: V3, b: V3, c: V3, rgb: u32) {
-    if (*s).group != (*(*s).source).cut_index {
-        cap_solid(s);
-        (*s).group = (*(*s).source).cut_index;
-        (*s).edges = 0;
-        (*s).overflow = false;
-    }
-    let mut pts: [V3; 3] = [a, b, c];
-    let mut q: [V3; 2] = [V3::default(); 2];
-    let mut m: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            {
-                let p: V3 = pts[i as usize];
-                let r: V3 = pts[((i + 1) % 3) as usize];
-                let dp: f64 = side_of((*s).planes[0], p);
-                let dr: f64 = side_of((*s).planes[0], r);
-                if (((dp > 0.0f64) as i32) != ((dr > 0.0f64) as i32) && m < 2) {
-                    q[{
-                        let old = m;
-                        m += 1;
-                        old
-                    } as usize] = intersection3(p, r, dp, dr);
-                }
-            }
-            i += 1;
+/// Axes of the cut plane, with `x` along `u` and `y` along `v`.
+#[derive(Copy, Clone, Default)]
+struct CutFrame {
+    u: V3,
+    v: V3,
+    origin: V3,
+}
+
+impl CutFrame {
+    fn new(cut: CutPlane) -> Self {
+        let up = if cut.n.y.abs() > 0.9999 {
+            axis(0.0, 0.0, 1.0)
+        } else {
+            axis(0.0, 1.0, 0.0)
+        };
+        let u = normalized(normal3(cut.n, up));
+        Self {
+            u,
+            v: normal3(u, cut.n),
+            origin: times(cut.n, -cut.k),
         }
     }
-    if m != 2 {
+
+    fn lift(&self, x: f64, y: f64) -> V3 {
+        plus(self.origin, plus(times(self.u, x), times(self.v, y)))
+    }
+
+    /// Two triangles over the strip between a lower and an upper crossing.
+    fn quad(&self, x0: f64, x1: f64, [a, b]: [Crossing; 2]) -> [[V3; 3]; 2] {
+        let p = self.lift(x0, a.lo);
+        let q = self.lift(x1, a.hi);
+        let r = self.lift(x1, b.hi);
+        let t = self.lift(x0, b.lo);
+        [[p, q, r], [p, r, t]]
+    }
+
+    /// The line where a triangle passes through the plane.
+    fn trace(&self, plane: CutPlane, face: [V3; 3]) -> Option<(V, V)> {
+        let mut q = [V3::default(); 2];
+        let mut m = 0;
+        for (i, &p) in face.iter().enumerate() {
+            let r = face[(i + 1) % 3];
+            let dp = side_of(plane, p);
+            let dr = side_of(plane, r);
+            if (dp > 0.0) != (dr > 0.0) && m < 2 {
+                q[m] = intersection3(p, r, dp, dr);
+                m += 1;
+            }
+        }
+        if m != 2 {
+            return None;
+        }
+        let [x, y] = q.map(|p| v(dot3(p, self.u), dot3(p, self.v)));
+        (dist(x, y) > 1e-7).then_some((x, y))
+    }
+}
+
+/// Where the clipped triangles go.
+#[derive(Copy, Clone, Default)]
+struct Output {
+    solid: Triangle,
+    glass: Triangle,
+    user: *mut c_void,
+}
+
+/// The context of the cutting callbacks while a scene is drawn.
+#[derive(Default)]
+struct Section {
+    source: *mut Scene,
+    out: Output,
+    cuts: Cuts,
+    frame: CutFrame,
+    poche: bool,
+    /// The solid which `outline` belongs to.
+    group: i32,
+    outline: Outline,
+}
+
+/// # Safety
+/// `draw` must be null or accept `user` as its context.
+unsafe fn emit_cut(cuts: &Cuts, draw: Triangle, user: *mut c_void, face: [V3; 3], rgb: u32) {
+    if draw.is_null() {
         return;
     }
-    let x: V = v(dot3(q[0], (*s).u), dot3(q[0], (*s).v));
-    let y: V = v(dot3(q[1], (*s).u), dot3(q[1], (*s).v));
-    if dist(x, y) > 1e-07f64 {
-        append_edge(s, x, y, rgb);
+    if let Some(kept) = clip_face(cuts.as_slice(), face) {
+        let (first, rest) = (kept.points[0], &kept.as_slice()[1..]);
+        for side in rest.windows(2) {
+            draw.emit(user, first, side[0], side[1], rgb);
+        }
+    }
+}
+
+impl Section {
+    /// # Safety
+    /// The output callbacks must accept their context.
+    unsafe fn cut_quad(&self, x0: f64, x1: f64, sides: [Crossing; 2], rgb: u32) {
+        for face in self.frame.quad(x0, x1, sides) {
+            emit_cut(&self.cuts, self.out.solid, self.out.user, face, rgb);
+        }
+    }
+
+    /// Fill the finished outline and start a new one.
+    ///
+    /// # Safety
+    /// The output callbacks must accept their context.
+    unsafe fn cap_solid(&mut self) {
+        let mut outline = std::mem::take(&mut self.outline);
+        outline.fill(|x, z, sides, rgb| self.cut_quad(x, z, sides, rgb));
+        outline.clear();
+        self.outline = outline;
+    }
+
+    /// # Safety
+    /// The source scene must be live and the output must accept its context.
+    unsafe fn slice_face(&mut self, face: [V3; 3], rgb: u32) {
+        let group = (*self.source).cut_index;
+        if self.group != group {
+            self.cap_solid();
+            self.group = group;
+        }
+        if let Some((a, b)) = self.frame.trace(self.cuts.planes[0], face) {
+            self.outline.append(a, b, rgb);
+        }
     }
 }
 
 unsafe extern "C" fn cut_only(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    slice_face(arg as *mut Section, a, b, c, rgb);
+    (*arg.cast::<Section>()).slice_face([a, b, c], rgb);
 }
 
 unsafe extern "C" fn cut_mesh(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    let s: *mut Section = arg as *mut Section;
-    if ((*s).poche as i32) != 0
-        && ((*(*s).source).section_solid as i32) != 0
-        && (rgb & 134217728u32) == 0
-    {
-        slice_face(s, a, b, c, rgb);
+    let s = &mut *arg.cast::<Section>();
+    if s.poche && (*s.source).section_solid && (rgb & 134217728u32) == 0 {
+        s.slice_face([a, b, c], rgb);
     }
-    emit_cut(s, (*s).solid, a, b, c, rgb);
+    emit_cut(&s.cuts, s.out.solid, s.out.user, [a, b, c], rgb);
 }
 
 unsafe extern "C" fn cut_glass(arg: *mut c_void, a: V3, b: V3, c: V3, rgb: u32) {
-    let s: *mut Section = arg as *mut Section;
-    emit_cut(s, (*s).glass, a, b, c, rgb);
+    let s = &*arg.cast::<Section>();
+    emit_cut(&s.cuts, s.out.glass, s.out.user, [a, b, c], rgb);
 }
 
-/* Soil on the cut plane stops at excavated rooms. Include room outlines
-from every basement to preserve stepped foundations and deep pits. */
+/// Part of the cut line inside an excavated room, dug down to `top`.
+#[derive(Copy, Clone)]
+struct Hole {
+    range: Range1,
+    top: f64,
+}
 
-unsafe fn cut_earth(s: *mut Section) {
-    let p: *mut Json = (*(*s).source).plan;
+/// Report the strips of soil between `lo` and `hi` with the top of each.
+fn earth_strips(
+    lo: f64,
+    hi: f64,
+    grade: f64,
+    holes: &[Hole],
+    mut strip: impl FnMut(f64, f64, f64),
+) {
+    let mut xs = vec![lo, hi];
+    xs.extend(holes.iter().flat_map(|h| [h.range.lo, h.range.hi]));
+    xs.sort_unstable_by(|a, b| ascending(*a, *b));
+    for side in xs.windows(2) {
+        let (x, z) = (side[0], side[1]);
+        if z - x < 0.001 {
+            continue;
+        }
+        let mid = (z + x) * 0.5;
+        let top = holes
+            .iter()
+            .filter(|h| mid > h.range.lo && mid < h.range.hi)
+            .fold(grade, |top, h| top.min(h.top));
+        strip(x, z, top);
+    }
+}
+
+/// Soil on the cut plane stops at excavated rooms. Include room outlines
+/// from every basement to preserve stepped foundations and deep pits.
+///
+/// # Safety
+/// The source scene and its plan must be live, and the output callbacks must
+/// accept their context.
+unsafe fn cut_earth(s: &mut Section) {
+    let p: *mut Json = (*s.source).plan;
     let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let b: Bounds = model_box(p, null_mut::<f64>(), null_mut::<f64>());
+    let b: Bounds = model_box(p, null_mut(), null_mut());
     if !b.valid {
         return;
     }
-    let u: V = v((*s).u.x, (*s).u.z);
-    let dir: V = v((*s).planes[0].n.x, (*s).planes[0].n.z);
-    let t: f64 = -(*s).planes[0].k;
-    let grade: f64 = grade_height(p);
-    let mut lo: f64 = 10000000000.0f64;
-    let mut hi: f64 = -10000000000.0f64;
-    let mut low: f64 = grade - 60.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let x: f64 = dot(
-                    u,
-                    v(
-                        if (i & 1) != 0 { b.lo.x } else { b.hi.x },
-                        if (i & 2) != 0 { b.lo.y } else { b.hi.y },
-                    ),
-                );
-                lo = fmin(lo, x - 250.0f64);
-                hi = fmax(hi, x + 250.0f64);
-            }
-            i += 1;
+    let cut = s.cuts.planes[0];
+    let u = v(s.frame.u.x, s.frame.u.z);
+    let dir = v(cut.n.x, cut.n.z);
+    let t = -cut.k;
+    let grade = grade_height(p);
+    let mut lo: f64 = 1e10;
+    let mut hi: f64 = -1e10;
+    for x in [b.lo.x, b.hi.x] {
+        for y in [b.lo.y, b.hi.y] {
+            let x = dot(u, v(x, y));
+            lo = lo.min(x - 250.0);
+            hi = hi.max(x + 250.0);
         }
     }
-    #[repr(C)]
-    #[derive(Copy, Clone)]
-    struct Hole {
-        pub range: Range1,
-        pub top: f64,
-    }
-    let holes: *mut Hole =
-        (resize(null_mut::<c_void>(), 4096usize * size_of::<Hole>()) as *mut Hole);
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                if num(l, c"elevation".as_ptr().cast_mut()) >= grade - 12.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let top: f64 = num(l, c"elevation".as_ptr().cast_mut())
-                    - num(l, c"floorThickness".as_ptr().cast_mut())
-                    - 1.0f64;
-                low = fmin(low, top - 36.0f64);
-                let mut f: Faces = detect(p, id(l));
-                {
-                    let mut j: i32 = 0;
-                    while j < f.n && used < 4096 {
-                        {
-                            let mut r: [Range1; 256] = [Range1::default(); 256];
-                            let n: i32 = line_intervals(
-                                (*f.room.offset(j as isize)).p,
-                                (*f.room.offset(j as isize)).n,
-                                u,
-                                dir,
-                                t,
-                                &raw mut r as *mut Range1,
-                                ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32),
-                            );
-                            {
-                                let mut k: i32 = 0;
-                                while k < n && used < 4096 {
-                                    (*holes.offset({
-                                        let old = used;
-                                        used += 1;
-                                        old
-                                    }
-                                        as isize)) = Hole {
-                                        range: r[k as usize],
-                                        top: top,
-                                    };
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut f);
-            }
-            i += 1;
+    let mut low = grade - 60.0;
+    let mut holes: Vec<Hole> = Vec::new();
+    for i in 0..count(levels) {
+        let l = at(levels, i);
+        let level = PlanRef::from_raw(l);
+        if level.num(c"elevation") >= grade - 12.0 {
+            continue;
         }
-    }
-    let x: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((used as usize) * 2usize + 2usize) * size_of::<f64>()),
-    ) as *mut f64);
-    (*x.offset(0isize)) = lo;
-    (*x.offset(1isize)) = hi;
-    {
-        let mut i: i32 = 0;
-        while i < used {
-            {
-                (*x.offset((2 * i + 2) as isize)) = (*holes.offset(i as isize)).range.lo;
-                (*x.offset((2 * i + 3) as isize)) = (*holes.offset(i as isize)).range.hi;
+        let top = level.num(c"elevation") - level.num(c"floorThickness") - 1.0;
+        low = low.min(top - 36.0);
+        let mut f: Faces = detect(p, id(l));
+        let rooms = if f.room.is_null() || f.n <= 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(f.room, f.n as usize)
+        };
+        for room in rooms {
+            if holes.len() >= MAX_EARTH_HOLES {
+                break;
             }
-            i += 1;
+            let mut ranges = [Range1::default(); 256];
+            let n = line_intervals(
+                room.p,
+                room.n,
+                u,
+                dir,
+                t,
+                ranges.as_mut_ptr(),
+                ranges.len() as i32,
+            );
+            let space = MAX_EARTH_HOLES - holes.len();
+            let found = ranges.iter().take((n.max(0) as usize).min(space));
+            holes.extend(found.map(|&range| Hole { range, top }));
         }
+        free_faces(&mut f);
     }
-    qsort(
-        x as *mut c_void,
-        2usize + (used as usize) * 2usize,
-        size_of::<f64>(),
-        cmp_x as *mut c_void,
-    );
-    (*s).origin = plus((*s).origin, times((*s).planes[0].n, 0.08f64));
-    {
-        let mut i: i32 = 1;
-        'cycle6: while i < 2 * used + 2 {
-            {
-                if ((*x.offset(i as isize)) - (*x.offset((i - 1) as isize)) < 0.001f64) {
-                    {
-                        i += 1;
-                        continue 'cycle6;
-                    }
-                }
-                let mid: f64 = ((*x.offset(i as isize)) + (*x.offset((i - 1) as isize))) * 0.5f64;
-                let mut top: f64 = grade;
-                {
-                    let mut k: i32 = 0;
-                    while k < used {
-                        if (mid > (*holes.offset(k as isize)).range.lo
-                            && mid < (*holes.offset(k as isize)).range.hi)
-                        {
-                            top = fmin(top, (*holes.offset(k as isize)).top);
-                        }
-                        k += 1;
-                    }
-                }
-                cut_quad(
-                    s,
-                    *x.offset((i - 1) as isize),
-                    *x.offset(i as isize),
-                    Crossing {
-                        y: low,
-                        lo: low,
-                        hi: low,
-                        ..Default::default()
-                    },
-                    Crossing {
-                        y: top,
-                        lo: top,
-                        hi: top,
-                        ..Default::default()
-                    },
-                    11969162u32,
-                );
-            }
-            i += 1;
-        }
-    }
-    free(holes as *mut c_void);
-    free(x as *mut c_void);
+    // Keep the soil just behind the caps.
+    s.frame.origin = plus(s.frame.origin, times(cut.n, 0.08));
+    let level_at = |y| Crossing {
+        y,
+        lo: y,
+        hi: y,
+        rgb: 0,
+    };
+    let s = &*s;
+    earth_strips(lo, hi, grade, &holes, |x, z, top| {
+        s.cut_quad(x, z, [level_at(low), level_at(top)], EARTH_COLOR)
+    });
 }
 
-/* The distant ground is a view surface. It never enters building bounds,
-takeoffs, section cuts, or model exports. */
-
+/// The distant ground is a view surface. It never enters building bounds,
+/// takeoffs, section cuts, or model exports.
 #[no_mangle]
 pub unsafe extern "C" fn draw_ground(
     s: *mut Scene,
@@ -1215,18 +922,17 @@ pub unsafe extern "C" fn draw_ground(
     return true;
 }
 
+/// Write every plane of a camera and return their number, at most nine.
+///
+/// # Safety
+/// Both trees must be null or live, and `planes` must have room for nine.
 #[no_mangle]
 pub unsafe extern "C" fn camera_cuts(
     p: *mut Json,
     camera: *mut Json,
     planes: *mut CutPlane,
 ) -> i32 {
-    let n: i32 = section_planes(p, camera, planes);
-    return n + slider_planes(
-        p,
-        get(camera, c"_slices".as_ptr().cast_mut()),
-        planes.offset(n as isize),
-    );
+    store_cuts(&read_camera_cuts(p, camera), planes)
 }
 
 #[no_mangle]
@@ -1311,63 +1017,270 @@ pub unsafe extern "C" fn slice_model(
         view.ceilings = false;
         view.omit_roofs = true;
     }
-    let mut sec: Section = Section {
-        source: &raw mut view,
-        solid: (*s).triangle,
-        glass: (*s).glass,
-        user: (*s).user,
-        ..Default::default()
-    };
-    sec.n = camera_cuts((*s).plan, camera, &raw mut sec.planes as *mut CutPlane);
-    if sec.n != 0 {
-        sec.poche = option(camera, c"poche".as_ptr().cast_mut(), true);
-        if (sec.poche as i32) != 0 && !get(camera, c"section".as_ptr().cast_mut()).is_null() {
-            view.cut_only = Triangle::new(cut_only);
-        }
-        let cut: CutPlane = sec.planes[0];
-        sec.origin = times(cut.n, -cut.k);
-        sec.u = normalized(normal3(
-            cut.n,
-            if fabs(cut.n.y) > 0.9999f64 {
-                V3 {
-                    x: 0.0f64,
-                    y: 0.0f64,
-                    z: 1.0f64,
-                }
-            } else {
-                V3 {
-                    x: 0.0f64,
-                    y: 1.0f64,
-                    z: 0.0f64,
-                }
-            },
-        ));
-        sec.v = normal3(sec.u, cut.n);
-        view.user = &raw mut sec as *mut c_void;
-        view.triangle = Triangle::new(cut_mesh);
-        if !(*s).glass.is_null() {
-            view.glass = Triangle::new(cut_glass);
-        }
-    }
-    draw(&raw mut view);
-    (*s).turning_plants = view.turning_plants;
-    if sec.n == 0 {
+    let cuts = read_camera_cuts((*s).plan, camera);
+    if cuts.len == 0 {
+        draw(&raw mut view);
+        (*s).turning_plants = view.turning_plants;
         return;
     }
-    cap_solid(&raw mut sec);
-    if !get(camera, c"section".as_ptr().cast_mut()).is_null()
+    let sectioned = !get(camera, c"section".as_ptr().cast_mut()).is_null();
+    let mut sec = Section {
+        out: Output {
+            solid: (*s).triangle,
+            glass: (*s).glass,
+            user: (*s).user,
+        },
+        frame: CutFrame::new(cuts.planes[0]),
+        cuts,
+        poche: option(camera, c"poche".as_ptr().cast_mut(), true),
+        ..Default::default()
+    };
+    // The scene and the section point at each other while drawing. Each is
+    // reached through one pointer until the scene is done with its callbacks.
+    let context = &raw mut sec;
+    if sec.poche && sectioned {
+        view.cut_only = Triangle::new(cut_only);
+    }
+    view.user = context.cast();
+    view.triangle = Triangle::new(cut_mesh);
+    if !(*s).glass.is_null() {
+        view.glass = Triangle::new(cut_glass);
+    }
+    let source = &raw mut view;
+    (*context).source = source;
+    draw(source);
+    (*s).turning_plants = (*source).turning_plants;
+    let sec = &mut *context;
+    sec.cap_solid();
+    if sectioned
         && !is(
             camera,
             c"view".as_ptr().cast_mut(),
             c"wall-elevation".as_ptr().cast_mut(),
         )
     {
-        cut_earth(&raw mut sec);
+        cut_earth(sec);
     }
-    free(sec.edge as *mut c_void);
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn build_view(s: *mut Scene, camera: *mut Json) {
     slice_model(s, camera, scene_build);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plane(x: f64, y: f64, z: f64, k: f64) -> CutPlane {
+        CutPlane {
+            n: axis(x, y, z),
+            k,
+        }
+    }
+
+    fn outline(rings: &[&[(f64, f64)]], rgb: u32) -> Outline {
+        let mut out = Outline::default();
+        for ring in rings {
+            for (i, a) in ring.iter().enumerate() {
+                let b = ring[(i + 1) % ring.len()];
+                out.append(v(a.0, a.1), v(b.0, b.1), rgb);
+            }
+        }
+        out
+    }
+
+    /// Filled area and the colors used.
+    fn filled(mut out: Outline) -> (f64, Vec<u32>) {
+        let (mut area, mut colors) = (0.0, Vec::new());
+        out.fill(|x, z, [a, b], rgb| {
+            area += (z - x) * ((b.lo - a.lo) + (b.hi - a.hi)) * 0.5;
+            colors.push(rgb);
+        });
+        colors.dedup();
+        (area, colors)
+    }
+
+    const SQUARE: [(f64, f64); 4] = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+
+    #[test]
+    fn clipping_keeps_the_front_and_rejects_the_rest() {
+        let face = [
+            axis(0.0, 0.0, 0.0),
+            axis(10.0, 0.0, 0.0),
+            axis(0.0, 10.0, 0.0),
+        ];
+        assert_eq!(clip_face(&[], face).unwrap().len, 3);
+        let kept = clip_face(&[plane(-1.0, 0.0, 0.0, 5.0)], face).unwrap();
+        assert_eq!(kept.len, 4);
+        assert!(kept.as_slice().iter().all(|p| p.x <= 5.0));
+        assert!(clip_face(&[plane(1.0, 0.0, 0.0, -20.0)], face).is_none());
+        // Touching the plane at one corner leaves no face.
+        assert!(clip_face(&[plane(1.0, 0.0, 0.0, -10.0)], face).is_none());
+        // A face on the plane survives whole.
+        assert_eq!(
+            clip_face(&[plane(0.0, 0.0, 1.0, 0.0)], face).unwrap().len,
+            3
+        );
+        assert!(clip_face(&[plane(0.0, 0.0, 1.0, 0.0); 10], face).is_none());
+    }
+
+    #[test]
+    fn cut_triangle_checks_the_plane_count() {
+        let mut planes = [plane(1.0, 0.0, 0.0, -2.75); 7];
+        let (a, b, c) = (
+            axis(-5.0, 20.0, 22.0),
+            axis(10.0, 20.0, 22.0),
+            axis(10.0, 30.0, 22.0),
+        );
+        let mut out = [V3::default(); MAX_TRIANGLE_POINTS];
+        let mut cut =
+            |p: *mut CutPlane, n| unsafe { cut_triangle(p, n, a, b, c, out.as_mut_ptr()) };
+        assert_eq!(cut(null_mut(), 0), 3);
+        assert_eq!(cut(planes.as_mut_ptr(), -1), 0);
+        assert_eq!(cut(planes.as_mut_ptr(), 7), 0);
+        assert_eq!(cut(planes.as_mut_ptr(), 6), 4);
+        assert!(out[..4].iter().all(|p| p.x >= 2.74999));
+    }
+
+    #[test]
+    fn caps_fill_rings_and_leave_holes_open() {
+        let hole = [(2.0, 2.0), (5.0, 2.0), (5.0, 6.0), (2.0, 6.0)];
+        let (area, colors) = filled(outline(&[&SQUARE, &hole], 1));
+        assert!((area - 88.0).abs() < 1e-9);
+        assert_eq!(colors, [CAP_COLOR | POCHE_COLOR]);
+        let (_, colors) = filled(outline(&[&SQUARE], CAP_FINISH | 7));
+        assert_eq!(colors, [CAP_COLOR | CAP_FINISH | 7]);
+    }
+
+    #[test]
+    fn small_seams_are_bridged_and_open_parts_dropped() {
+        // The last corner stops half an inch short of the first.
+        let mut out = Outline::default();
+        let seam = [
+            (0.0, 0.5),
+            (0.0, 10.0),
+            (10.0, 10.0),
+            (10.0, 0.0),
+            (0.0, 0.0),
+        ];
+        for side in seam.windows(2) {
+            out.append(v(side[0].0, side[0].1), v(side[1].0, side[1].1), 0);
+        }
+        // This line belongs to no ring.
+        out.append(v(20.0, 0.0), v(40.0, 5.0), 0);
+        out.close_rings();
+        assert_eq!(out.edges.len(), 5);
+        assert!((filled(out).0 - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn large_outlines_stop_at_the_edge_limit() {
+        let mut out = Outline::default();
+        for _ in 0..=MAX_CUT_EDGES {
+            out.append(v(0.0, 0.0), v(1.0, 0.0), 0);
+        }
+        assert_eq!(out.edges.len(), MAX_CUT_EDGES);
+        assert!(out.overflow);
+        out.fill(|_, _, _, _| panic!("an outline over the limit has no cap"));
+        out.clear();
+        assert!(out.edges.is_empty() && !out.overflow);
+    }
+
+    #[test]
+    fn damaged_vertices_do_not_stop_the_sort() {
+        let mut out = outline(&[&SQUARE], 0);
+        for i in 0..200 {
+            let bad = [f64::NAN, f64::INFINITY, -f64::NAN, i as f64][i % 4];
+            out.append(v(bad, i as f64), v(i as f64, bad), 0);
+        }
+        out.fill(|_, _, _, _| {});
+    }
+
+    #[test]
+    fn traces_run_along_the_cut_plane() {
+        let cut = plane(1.0, 0.0, 0.0, -4.0);
+        let frame = CutFrame::new(cut);
+        let face = [
+            axis(0.0, 0.0, 0.0),
+            axis(8.0, 0.0, 0.0),
+            axis(8.0, 8.0, 0.0),
+        ];
+        let (a, b) = frame.trace(cut, face).unwrap();
+        assert!((dist(a, b) - 4.0).abs() < 1e-9);
+        for p in [a, b] {
+            assert!(side_of(cut, frame.lift(p.x, p.y)).abs() < 1e-9);
+        }
+        assert!(frame.trace(plane(1.0, 0.0, 0.0, 4.0), face).is_none());
+    }
+
+    #[test]
+    fn soil_stops_at_the_deepest_room() {
+        let hole = |lo, hi, top| Hole {
+            range: Range1 { lo, hi },
+            top,
+        };
+        let holes = [hole(10.0, 30.0, -50.0), hole(20.0, 40.0, -90.0)];
+        let mut strips = Vec::new();
+        earth_strips(0.0, 100.0, -2.0, &holes, |x, z, top| {
+            strips.push((x, z, top))
+        });
+        let expected = [
+            (0.0, 10.0, -2.0),
+            (10.0, 20.0, -50.0),
+            (20.0, 30.0, -90.0),
+            (30.0, 40.0, -90.0),
+            (40.0, 100.0, -2.0),
+        ];
+        assert_eq!(strips, expected);
+    }
+
+    unsafe extern "C" fn count_faces(user: *mut c_void, a: V3, b: V3, c: V3, _: u32) {
+        assert!([a, b, c].iter().all(|p| p.x >= 5.0 - 1e-6));
+        *user.cast::<usize>() += 1;
+    }
+
+    #[test]
+    fn callbacks_cap_each_solid_once() {
+        let cut = plane(1.0, 0.0, 0.0, -5.0);
+        let mut faces = 0usize;
+        let mut scene = Scene {
+            section_solid: true,
+            ..Default::default()
+        };
+        let source = &raw mut scene;
+        let mut cuts = Cuts::default();
+        cuts.push(cut.n, cut.k);
+        let mut sec = Section {
+            source,
+            out: Output {
+                solid: Triangle::new(count_faces),
+                user: (&raw mut faces).cast(),
+                ..Default::default()
+            },
+            frame: CutFrame::new(cut),
+            cuts,
+            poche: true,
+            ..Default::default()
+        };
+        let context: *mut c_void = (&raw mut sec).cast();
+        // The four sides of a beam which crosses the plane.
+        let ring = [(0.0, 0.0), (0.0, 4.0), (4.0, 4.0), (4.0, 0.0)];
+        for solid in 1..=2 {
+            unsafe { (*source).cut_index = solid };
+            for (i, p) in ring.iter().enumerate() {
+                let q = ring[(i + 1) % 4];
+                let at = |x, r: (f64, f64)| axis(x, r.0, r.1);
+                unsafe {
+                    cut_only(context, at(0.0, *p), at(10.0, *p), at(10.0, q), 0);
+                    cut_only(context, at(0.0, *p), at(10.0, q), at(0.0, q), 0);
+                }
+            }
+        }
+        // Starting the second solid filled the first.
+        let first = unsafe { *(*context.cast::<Section>()).out.user.cast::<usize>() };
+        assert!(first > 0);
+        unsafe { (*context.cast::<Section>()).cap_solid() };
+        assert_eq!(faces, first * 2);
+    }
 }

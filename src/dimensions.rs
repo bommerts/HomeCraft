@@ -1,86 +1,60 @@
 use crate::*;
 /* Matching array slots refer to the same measured feature, even when the display is sorted. */
 
-#[no_mangle]
-pub unsafe extern "C" fn dim_count(d: *mut Json) -> i32 {
-    let d = PlanRef::from_raw(d);
-
-    return if (d.is(c"kind", c"angular") as i32) != 0 {
+fn point_count(d: PlanRef<'_>) -> i32 {
+    if d.is(c"kind", c"angular") {
         3
     } else {
-        (2 + d.field(c"mid").count())
-    };
+        2 + d.field(c"mid").count()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dim_count(d: *mut Json) -> i32 {
+    point_count(PlanRef::from_raw(d))
+}
+
+enum Position {
+    Named(&'static std::ffi::CStr),
+    Middle(i32),
+}
+
+fn position(d: PlanRef<'_>, i: i32) -> Position {
+    if i == 0 {
+        return Position::Named(c"a");
+    }
+    if d.is(c"kind", c"angular") {
+        return Position::Named(if i == 2 { c"c" } else { c"b" });
+    }
+    if i == point_count(d) - 1 {
+        Position::Named(c"b")
+    } else {
+        Position::Middle(i.saturating_sub(1))
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_point(d: *mut Json, i: i32) -> V {
-    return if i == 0 {
-        pt(d, c"a".as_ptr().cast_mut())
-    } else {
-        (if i == dim_count(d) - 1 {
-            pt(
-                d,
-                if (is(
-                    d,
-                    c"kind".as_ptr().cast_mut(),
-                    c"angular".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"c".as_ptr().cast_mut()
-                } else {
-                    c"b".as_ptr().cast_mut()
-                },
-            )
-        } else {
-            (if (is(
-                d,
-                c"kind".as_ptr().cast_mut(),
-                c"angular".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                pt(d, c"b".as_ptr().cast_mut())
-            } else {
-                xy(at(get(d, c"mid".as_ptr().cast_mut()), i - 1))
-            })
-        })
-    };
+    let d = PlanRef::from_raw(d);
+    match position(d, i) {
+        Position::Named(key) => d.point(key),
+        Position::Middle(index) => d.field(c"mid").at(index).xy(),
+    }
+}
+
+fn set_position(d: &mut PlanEdit<'_>, i: i32, p: V) {
+    if !(0..point_count(d.view())).contains(&i) {
+        return;
+    }
+    match position(d.view(), i) {
+        Position::Named(key) => d.set_point(key, p),
+        Position::Middle(index) => d.field(c"mid").at(index).set_xy(p),
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_set_point(d: *mut Json, i: i32, p: V) {
-    let n: i32 = dim_count(d);
-    if i < 0 || i >= n {
-        return;
-    }
-    if i == 0 {
-        setpt(d, c"a".as_ptr().cast_mut(), p);
-    } else if i == n - 1 {
-        setpt(
-            d,
-            if (is(
-                d,
-                c"kind".as_ptr().cast_mut(),
-                c"angular".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"c".as_ptr().cast_mut()
-            } else {
-                c"b".as_ptr().cast_mut()
-            },
-            p,
-        );
-    } else if is(
-        d,
-        c"kind".as_ptr().cast_mut(),
-        c"angular".as_ptr().cast_mut(),
-    ) {
-        setpt(d, c"b".as_ptr().cast_mut(), p);
-    } else {
-        setxy(at(get(d, c"mid".as_ptr().cast_mut()), i - 1), p);
-    }
+    set_position(&mut PlanEdit::from_raw(d), i, p)
 }
 
 unsafe fn slots(d: *mut Json, key: *mut i8, n: i32) -> *mut Json {
@@ -134,67 +108,42 @@ pub unsafe extern "C" fn dim_extension(d: *mut Json, i: i32) -> *mut Json {
     return e;
 }
 
+pub(crate) fn dimension_axis(d: PlanRef<'_>) -> V {
+    match d.text(c"kind").to_bytes() {
+        b"horizontal" => v(1., 0.),
+        b"vertical" => v(0., 1.),
+        b"linear" => rotate(v(1., 0.), d.num(c"dir")),
+        _ => unit(d.direction()),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn dim_axis(d: *mut Json) -> V {
-    let d = PlanRef::from_raw(d);
+    dimension_axis(PlanRef::from_raw(d))
+}
 
-    if d.is(c"kind", c"horizontal") {
-        return v(1.0f64, 0.0f64);
+fn fix_axis(d: &mut PlanEdit<'_>) {
+    let kind = d.view().field(c"kind");
+    if !kind.is_null() && kind.as_text() != c"aligned" {
+        return;
     }
-    if d.is(c"kind", c"vertical") {
-        return v(0.0f64, 1.0f64);
+    let u = dimension_axis(d.view());
+    if fabs(u.y) < 1e-9 {
+        d.set_text(c"kind", c"horizontal");
+    } else if fabs(u.x) < 1e-9 {
+        d.set_text(c"kind", c"vertical");
+    } else {
+        d.set_text(c"kind", c"linear");
+        d.set_number(c"dir", atan2(u.y, u.x));
     }
-    if d.is(c"kind", c"linear") {
-        return rotate(v(1.0f64, 0.0f64), d.num(c"dir"));
+    if dot(u, dimension_axis(d.view())) < 0. {
+        d.set_number(c"offset", -d.view().num(c"offset"));
     }
-    return unit(d.direction());
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn dim_fix_axis(d: *mut Json) {
-    if (is(
-        d,
-        c"kind".as_ptr().cast_mut(),
-        c"angular".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        || (!get(d, c"kind".as_ptr().cast_mut()).is_null()
-            && !is(
-                d,
-                c"kind".as_ptr().cast_mut(),
-                c"aligned".as_ptr().cast_mut(),
-            ))
-    {
-        return;
-    }
-    let u: V = dim_axis(d);
-    if fabs(u.y) < 1e-09f64 {
-        setstr(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"horizontal".as_ptr().cast_mut(),
-        );
-    } else if fabs(u.x) < 1e-09f64 {
-        setstr(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"vertical".as_ptr().cast_mut(),
-        );
-    } else {
-        setstr(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"linear".as_ptr().cast_mut(),
-        );
-        setnum(d, c"dir".as_ptr().cast_mut(), atan2(u.y, u.x));
-    }
-    if dot(u, dim_axis(d)) < 0.0f64 {
-        setnum(
-            d,
-            c"offset".as_ptr().cast_mut(),
-            -num(d, c"offset".as_ptr().cast_mut()),
-        );
-    }
+    fix_axis(&mut PlanEdit::from_raw(d))
 }
 
 #[no_mangle]
@@ -237,75 +186,42 @@ pub unsafe extern "C" fn dim_insert(d: *mut Json, q: V, anchor: *mut Json) -> i3
     return n - 1;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dim_remove(d: *mut Json, index: i32) -> bool {
-    let n: i32 = dim_count(d);
-    if (n <= 2
-        || index < 0
-        || index >= n
-        || (is(
-            d,
-            c"kind".as_ptr().cast_mut(),
-            c"angular".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-    {
+fn remove_position(d: &mut PlanEdit<'_>, index: i32) -> bool {
+    let n = point_count(d.view());
+    if n <= 2 || !(0..n).contains(&index) || d.view().is(c"kind", c"angular") {
         return false;
     }
-    dim_fix_axis(d);
-    let normal: V = perp(dim_axis(d));
-    let prev: V = pt(d, c"a".as_ptr().cast_mut());
-    let mid: *mut Json = get(d, c"mid".as_ptr().cast_mut());
-    if index == 0 {
-        setpt(d, c"a".as_ptr().cast_mut(), xy(at(mid, 0)));
-    } else if index == n - 1 {
-        setpt(d, c"b".as_ptr().cast_mut(), xy(at(mid, n - 3)));
+    fix_axis(d);
+    let normal = perp(dimension_axis(d.view()));
+    let prev = d.view().point(c"a");
+    let middle = (index - 1).clamp(0, n - 3);
+    if index == 0 || index == n - 1 {
+        let next = d.view().field(c"mid").at(middle).xy();
+        d.set_point(if index == 0 { c"a" } else { c"b" }, next);
     }
-    remove_at(
-        mid,
-        if index == 0 {
-            0
-        } else {
-            (if index == n - 1 { (n - 3) } else { (index - 1) })
-        },
-    );
-    if count(mid) == 0 {
-        unset(d, c"mid".as_ptr().cast_mut());
+    d.field(c"mid").remove(middle);
+    if d.view().field(c"mid").count() == 0 {
+        d.unset(c"mid");
     }
-    let mut keys: [*mut i8; 2] = [c"anchors".as_ptr().cast_mut(), c"exts".as_ptr().cast_mut()];
-    {
-        let mut k: i32 = 0;
-        while k < 2 {
-            {
-                let a: *mut Json = get(d, keys[k as usize]);
-                if index < count(a) {
-                    remove_at(a, index);
-                }
-                let mut used: bool = false;
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < count(a) {
-                        if (*at(a, i)).kind == OBJECT {
-                            used = true;
-                            break 'cycle2;
-                        }
-                        i += 1;
-                    }
-                }
-                if !used {
-                    unset(d, keys[k as usize]);
-                }
-            }
-            k += 1;
+    for key in [c"anchors", c"exts"] {
+        d.field(key).remove(index);
+        if !d
+            .view()
+            .field(key)
+            .children()
+            .any(|child| child.kind() == OBJECT)
+        {
+            d.unset(key);
         }
     }
-    setnum(
-        d,
-        c"offset".as_ptr().cast_mut(),
-        num(d, c"offset".as_ptr().cast_mut())
-            + dot(sub(prev, pt(d, c"a".as_ptr().cast_mut())), normal),
-    );
-    return true;
+    let shift = dot(sub(prev, d.view().point(c"a")), normal);
+    d.set_number(c"offset", d.view().num(c"offset") + shift);
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dim_remove(d: *mut Json, index: i32) -> bool {
+    remove_position(&mut PlanEdit::from_raw(d), index)
 }
 
 #[no_mangle]
@@ -1462,4 +1378,28 @@ pub unsafe extern "C" fn dim_bounds(p: *mut Json, d: *mut Json) -> Bounds {
     }
     free_dim_layout(&raw mut l);
     return b;
+}
+
+#[cfg(test)]
+mod point_tests {
+    use super::*;
+    #[test]
+    fn removing_the_first_point_preserves_the_dimension_line_and_slots() {
+        let source=br#"{"a":{"x":20,"y":5,"custom":1},"b":{"x":0,"y":5},"offset":3,"mid":[{"x":10,"y":6}],"anchors":[null,{"k":"wpt"},null],"exts":[{},null,null]}"#;
+        // SAFETY: this is a private editable tree. All views end before release.
+        unsafe {
+            let p = parse(source.as_ptr().cast_mut().cast(), source.len());
+            assert!(!p.is_null());
+            assert!(!dim_remove(p, 3));
+            assert!(dim_remove(p, 0));
+            assert!(!dim_remove(p, 0));
+            let d = PlanRef::from_raw(p);
+            assert_eq!(d.num(c"offset"), -4.);
+            assert_eq!(d.field(c"a").num(c"custom"), 1.);
+            assert_eq!(d.point(c"a").x, 10.);
+            assert!(d.field(c"anchors").at(0).is(c"k", c"wpt"));
+            assert!(d.field(c"mid").is_null() && d.field(c"exts").is_null());
+            drop(p);
+        }
+    }
 }

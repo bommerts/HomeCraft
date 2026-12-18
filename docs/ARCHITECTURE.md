@@ -38,6 +38,17 @@ read-only allocation shared by all its nodes.
 before replacing the destination.
 
 Geometry and terrain calculations work on slices and owned buffers.
+Each joist bay owns its floor panels, including their corner, edge and
+rim data. Support cuts finish before panels are grouped. A shared open
+edge joins two panels, while a bearing edge keeps them separate.
+Dimension hits keep their anchors until ranking finishes. Ranking moves
+rejected hits to the end so the caller can release each anchor once.
+
+Walkthroughs build paths in Rust vectors. The finished route owns its
+sample arrays, but its keys still refer to the original plan points.
+Keep those points alive until playback ends and call `release_route`
+before reusing the route, including after a rejected path.
+
 DXF records use offsets into owned text. The drawing and its layer data
 must remain live and unchanged while the importer builds the new objects.
 Plant meshes are shared while drawing. The cache keeps up to 256 meshes

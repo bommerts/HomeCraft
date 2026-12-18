@@ -481,85 +481,122 @@ pub unsafe extern "C" fn dim_resolve(
     return fabs((*result).x) < 10000000.0f64 && fabs((*result).y) < 10000000.0f64;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn dim_split(p: *mut Json, left: *mut Json, right: *mut Json, cut: f64) {
-    let dims: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-    let notes: *mut Json = get(p, c"annotations".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(dims) {
-            {
-                let a: *mut Json = get(at(dims, i), c"anchors".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(a) {
-                        {
-                            let x: *mut Json = at(a, j);
-                            if !is(x, c"w".as_ptr().cast_mut(), id(left)) {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if (is(x, c"k".as_ptr().cast_mut(), c"wend".as_ptr().cast_mut()) as i32)
-                                != 0
-                                && (is(x, c"end".as_ptr().cast_mut(), c"b".as_ptr().cast_mut())
-                                    as i32)
-                                    != 0
-                            {
-                                setstr(x, c"w".as_ptr().cast_mut(), id(right));
-                            }
-                            if (is(x, c"k".as_ptr().cast_mut(), c"wpt".as_ptr().cast_mut()) as i32)
-                                != 0
-                                && num(x, c"s".as_ptr().cast_mut()) > cut
-                            {
-                                setstr(x, c"w".as_ptr().cast_mut(), id(right));
-                                setnum(
-                                    x,
-                                    c"s".as_ptr().cast_mut(),
-                                    num(x, c"s".as_ptr().cast_mut()) - cut,
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+// A wall may belong to the plan being modified. Keep its identity and
+// geometry independent of the tree before taking an exclusive edit.
+struct WallReference {
+    id: std::ffi::CString,
+    start: V,
+    direction: V,
+}
+
+impl WallReference {
+    fn read(wall: PlanRef<'_>) -> Self {
+        Self {
+            id: wall.id().to_owned(),
+            start: wall.point(c"a"),
+            direction: wall.direction(),
         }
     }
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(notes) {
-            {
-                let o: *mut Json = at(notes, i);
-                let target: *mut Json = get(o, c"target".as_ptr().cast_mut());
-                if !is(o, c"kind".as_ptr().cast_mut(), c"label".as_ptr().cast_mut())
-                    || !is(
-                        target,
-                        c"type".as_ptr().cast_mut(),
-                        c"wall".as_ptr().cast_mut(),
-                    )
-                    || !is(target, c"id".as_ptr().cast_mut(), id(left))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if dot(
-                    sub(
-                        pt(o, c"tip".as_ptr().cast_mut()),
-                        pt(left, c"a".as_ptr().cast_mut()),
-                    ),
-                    unit(vec(left)),
-                ) > cut
-                {
-                    setstr(target, c"id".as_ptr().cast_mut(), id(right));
-                }
-            }
-            i += 1;
+}
+
+fn edit_anchors(plan: &mut PlanEdit<'_>, mut edit: impl FnMut(&mut PlanEdit<'_>, PlanRef<'_>)) {
+    let (mut dimensions, openings) = plan.field_with(c"dimensions", c"openings");
+    for i in 0..dimensions.view().count() {
+        let mut dimension = dimensions.at(i);
+        let mut anchors = dimension.field(c"anchors");
+        for j in 0..anchors.view().count() {
+            edit(&mut anchors.at(j), openings);
         }
+    }
+}
+
+fn move_targets(
+    plan: &mut PlanEdit<'_>,
+    from: &std::ffi::CStr,
+    to: &std::ffi::CStr,
+    accept: impl Fn(PlanRef<'_>) -> bool,
+) {
+    let mut notes = plan.field(c"annotations");
+    for i in 0..notes.view().count() {
+        let mut note = notes.at(i);
+        let target = note.view().field(c"target");
+        if target.is(c"type", c"wall") && target.is(c"id", from) && accept(note.view()) {
+            note.field(c"target").set_text(c"id", to);
+        }
+    }
+}
+
+fn split_references(
+    plan: &mut PlanEdit<'_>,
+    left: WallReference,
+    right: &std::ffi::CStr,
+    cut: f64,
+) {
+    edit_anchors(plan, |anchor, _| {
+        let a = anchor.view();
+        if !a.is(c"w", &left.id) {
+            return;
+        }
+        if a.is(c"k", c"wend") && a.is(c"end", c"b") {
+            anchor.set_text(c"w", right);
+        } else if a.is(c"k", c"wpt") && a.num(c"s") > cut {
+            let offset = a.num(c"s") - cut;
+            anchor.set_text(c"w", right);
+            anchor.set_number(c"s", offset);
+        }
+    });
+    let axis = unit(left.direction);
+    move_targets(plan, &left.id, right, |note| {
+        note.is(c"kind", c"label") && dot(sub(note.point(c"tip"), left.start), axis) > cut
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dim_split(p: *mut Json, left: *mut Json, right: *mut Json, cut: f64) {
+    let left = WallReference::read(PlanRef::from_raw(left));
+    let right = PlanRef::from_raw(right).id().to_owned();
+    split_references(&mut PlanEdit::from_raw(p), left, &right, cut);
+}
+
+fn transfer_references(
+    plan: &mut PlanEdit<'_>,
+    from: WallReference,
+    to: Option<&std::ffi::CStr>,
+    origin: V,
+    axis: V,
+) {
+    let reverse = dot(from.direction, axis) < 0.;
+    edit_anchors(plan, |anchor, openings| {
+        let a = anchor.view();
+        if reverse && a.is(c"k", c"open") {
+            let opening = openings.find_id(a.text(c"o"));
+            if !opening.is(c"wallId", &from.id) {
+                return;
+            }
+            if !a.is(c"at", c"c") {
+                let at = if a.is(c"at", c"s0") { c"s1" } else { c"s0" };
+                anchor.set_text(c"at", at);
+            }
+        } else if (a.is(c"k", c"wpt") || a.is(c"k", c"wend")) && a.is(c"w", &from.id) {
+            if a.is(c"k", c"wpt") {
+                let pt = add(from.start, mul(unit(from.direction), a.num(c"s")));
+                anchor.set_number(c"s", dot(sub(pt, origin), axis));
+            } else if reverse {
+                let end = if a.is(c"end", c"a") { c"b" } else { c"a" };
+                anchor.set_text(c"end", end);
+            }
+            if let Some(to) = to {
+                anchor.set_text(c"w", to);
+            }
+        } else {
+            return;
+        }
+        if reverse {
+            anchor.set_number(c"side", -anchor.view().num(c"side"));
+        }
+    });
+    if let Some(to) = to {
+        move_targets(plan, &from.id, to, |_| true);
     }
 }
 
@@ -571,132 +608,15 @@ pub unsafe extern "C" fn dim_transfer(
     origin: V,
     axis: V,
 ) {
-    let dims: *mut Json = get(p, c"dimensions".as_ptr().cast_mut());
-    let notes: *mut Json = get(p, c"annotations".as_ptr().cast_mut());
-    let reverse: bool = dot(vec(from), axis) < 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(dims) {
-            {
-                let a: *mut Json = get(at(dims, i), c"anchors".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(a) {
-                        {
-                            let x: *mut Json = at(a, j);
-                            if (is(x, c"k".as_ptr().cast_mut(), c"open".as_ptr().cast_mut()) as i32)
-                                != 0
-                                && (reverse as i32) != 0
-                            {
-                                let o: *mut Json = find_id(
-                                    get(p, c"openings".as_ptr().cast_mut()),
-                                    text(x, c"o".as_ptr().cast_mut()),
-                                );
-                                if !is(o, c"wallId".as_ptr().cast_mut(), id(from)) {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                if !is(x, c"at".as_ptr().cast_mut(), c"c".as_ptr().cast_mut()) {
-                                    setstr(
-                                        x,
-                                        c"at".as_ptr().cast_mut(),
-                                        if (is(
-                                            x,
-                                            c"at".as_ptr().cast_mut(),
-                                            c"s0".as_ptr().cast_mut(),
-                                        ) as i32)
-                                            != 0
-                                        {
-                                            c"s1".as_ptr().cast_mut()
-                                        } else {
-                                            c"s0".as_ptr().cast_mut()
-                                        },
-                                    );
-                                }
-                            } else if ((is(x, c"k".as_ptr().cast_mut(), c"wpt".as_ptr().cast_mut())
-                                as i32)
-                                != 0
-                                || (is(x, c"k".as_ptr().cast_mut(), c"wend".as_ptr().cast_mut())
-                                    as i32)
-                                    != 0)
-                                && (is(x, c"w".as_ptr().cast_mut(), id(from)) as i32) != 0
-                            {
-                                if is(x, c"k".as_ptr().cast_mut(), c"wpt".as_ptr().cast_mut()) {
-                                    setnum(
-                                        x,
-                                        c"s".as_ptr().cast_mut(),
-                                        dot(
-                                            sub(
-                                                along(from, num(x, c"s".as_ptr().cast_mut())),
-                                                origin,
-                                            ),
-                                            axis,
-                                        ),
-                                    );
-                                } else if reverse {
-                                    setstr(
-                                        x,
-                                        c"end".as_ptr().cast_mut(),
-                                        if (is(
-                                            x,
-                                            c"end".as_ptr().cast_mut(),
-                                            c"a".as_ptr().cast_mut(),
-                                        ) as i32)
-                                            != 0
-                                        {
-                                            c"b".as_ptr().cast_mut()
-                                        } else {
-                                            c"a".as_ptr().cast_mut()
-                                        },
-                                    );
-                                }
-                                if from != to {
-                                    setstr(x, c"w".as_ptr().cast_mut(), id(to));
-                                }
-                            } else {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if reverse {
-                                setnum(
-                                    x,
-                                    c"side".as_ptr().cast_mut(),
-                                    -num(x, c"side".as_ptr().cast_mut()),
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    if from != to {
-        {
-            let mut i: i32 = 0;
-            while i < count(notes) {
-                {
-                    let ref_: *mut Json = get(at(notes, i), c"target".as_ptr().cast_mut());
-                    if (is(
-                        ref_,
-                        c"type".as_ptr().cast_mut(),
-                        c"wall".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                        && (is(ref_, c"id".as_ptr().cast_mut(), id(from)) as i32) != 0
-                    {
-                        setstr(ref_, c"id".as_ptr().cast_mut(), id(to));
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
+    let next = (from != to).then(|| PlanRef::from_raw(to).id().to_owned());
+    let old = WallReference::read(PlanRef::from_raw(from));
+    transfer_references(
+        &mut PlanEdit::from_raw(p),
+        old,
+        next.as_deref(),
+        origin,
+        axis,
+    );
 }
 
 unsafe fn note_layers(p: *mut Json) {
@@ -979,104 +899,86 @@ pub unsafe extern "C" fn dim_hit(list: *mut DimHits, q: V, owned: *mut Json, cen
             (((*list).cap as usize) * size_of::<DimHit>()),
         ) as *mut DimHit);
     }
-    (*(*list).hits.offset({
-        let old = (*list).n;
-        (*list).n += 1;
-        old
-    } as isize)) = DimHit {
+    // SAFETY: growth above made room for one more initialized hit.
+    (*list).hits.add((*list).n as usize).write(DimHit {
         p: q,
         anchor: owned,
-        center: center,
+        center,
         ..Default::default()
-    };
+    });
+    (*list).n += 1;
+}
+
+impl DimHits {
+    /// # Safety
+    /// The list must own its initialized prefix, with no other access while borrowed.
+    unsafe fn entries(&mut self) -> &mut [DimHit] {
+        if self.n <= 0 {
+            return &mut [];
+        }
+        std::slice::from_raw_parts_mut(self.hits, self.n as usize)
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn free_dim_hits(list: *mut DimHits) {
-    {
-        let mut i: i32 = 0;
-        while i < (*list).n {
-            drop((*(*list).hits.offset(i as isize)).anchor);
-            i += 1;
-        }
+    let list = &mut *list;
+    for hit in list.entries() {
+        drop(hit.anchor);
     }
-    free((*list).hits as *mut c_void);
-    (*list) = DimHits::default();
+    free(list.hits.cast());
+    *list = DimHits::default();
 }
 
-unsafe extern "C" fn hit_position(a: *mut c_void, b: *mut c_void) -> i32 {
-    let x: *mut DimHit = a as *mut DimHit;
-    let y: *mut DimHit = b as *mut DimHit;
-    return if (*x).along < (*y).along {
-        (-1i32)
-    } else {
-        (if (*x).along > (*y).along {
-            1
+/// Sort by position, keeping ties in input order. Move every discarded hit
+/// into the tail so its anchor is released exactly once by the caller.
+fn rank_dimensions(
+    hits: &mut [DimHit],
+    start: V,
+    axis: V,
+    nearest: bool,
+    same_kind: impl Fn(&DimHit, &DimHit) -> bool,
+) -> usize {
+    for (i, h) in hits.iter_mut().enumerate() {
+        let delta = sub(h.p, start);
+        h.along = dot(delta, axis);
+        h.away = fabs(cross(axis, delta));
+        h.order = i as i32;
+    }
+    hits.sort_unstable_by(|a, b| {
+        (a.along + 0.0)
+            .total_cmp(&(b.along + 0.0))
+            .then(a.order.cmp(&b.order))
+    });
+    let mut kept = 0usize;
+    for i in 0..hits.len() {
+        let x = &hits[i];
+        if kept != 0 && fabs(hits[kept - 1].along - x.along) < 0.25 {
+            let old = &hits[kept - 1];
+            if (old.anchor.is_null() && !x.anchor.is_null())
+                || (nearest && x.away < old.away - 0.01 && same_kind(x, old))
+            {
+                hits.swap(kept - 1, i);
+            }
         } else {
-            ((*x).order - (*y).order)
-        })
-    };
+            hits.swap(kept, i);
+            kept += 1;
+        }
+    }
+    kept
 }
 
 unsafe fn sort_hits(list: *mut DimHits, start: V, axis: V, nearest: bool) {
-    {
-        let mut i: i32 = 0;
-        while i < (*list).n {
-            {
-                let h: *mut DimHit = (*list).hits.offset(i as isize);
-                (*h).along = dot(sub((*h).p, start), axis);
-                (*h).away = fabs(cross(axis, sub((*h).p, start)));
-                (*h).order = i;
-            }
-            i += 1;
-        }
+    let list = &mut *list;
+    let hits = list.entries();
+    let kept = rank_dimensions(hits, start, axis, nearest, |x, old| {
+        // SAFETY: all anchors are still owned by the list during ranking.
+        PlanRef::from_raw(x.anchor).is(c"k", PlanRef::from_raw(old.anchor).text(c"k"))
+    });
+    for hit in &mut hits[kept..] {
+        drop(std::mem::take(&mut hit.anchor));
     }
-    if (*list).n < 2 {
-        return;
-    }
-    qsort(
-        (*list).hits as *mut c_void,
-        (*list).n as usize,
-        size_of::<DimHit>(),
-        hit_position as *mut c_void,
-    );
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < (*list).n {
-            {
-                let x: DimHit = *(*list).hits.offset(i as isize);
-                if (n != 0
-                    && fabs((*(*list).hits.offset((n - 1) as isize)).along - x.along) < 0.25f64)
-                {
-                    let old: *mut DimHit = (*list).hits.offset(n as isize).offset(-1isize);
-                    if (((*old).anchor.is_null() && !x.anchor.is_null())
-                        || ((nearest as i32) != 0
-                            && (is(
-                                x.anchor,
-                                c"k".as_ptr().cast_mut(),
-                                text((*old).anchor, c"k".as_ptr().cast_mut()),
-                            ) as i32)
-                                != 0
-                            && x.away < (*old).away - 0.01f64))
-                    {
-                        drop((*old).anchor);
-                        (*old) = x;
-                    } else {
-                        drop(x.anchor);
-                    }
-                } else {
-                    (*(*list).hits.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = x;
-                }
-            }
-            i += 1;
-        }
-    }
-    (*list).n = n;
+    list.n = kept as i32;
 }
 
 #[no_mangle]
@@ -1129,51 +1031,41 @@ pub unsafe extern "C" fn dim_from_hits(
         }
         setnum(d, c"dir".as_ptr().cast_mut(), atan2(axis.y, axis.x));
     }
-    setpt(d, c"a".as_ptr().cast_mut(), (*hits.offset(0isize)).p);
-    setpt(
-        d,
-        c"b".as_ptr().cast_mut(),
-        (*hits.offset((n - 1) as isize)).p,
-    );
-    setnum(
-        d,
-        c"offset".as_ptr().cast_mut(),
-        floor(dot(sub(line, (*hits.offset(0isize)).p), perp(dim_axis(d))) * 1000.0f64 + 0.5f64)
-            / 1000.0f64,
-    );
+    // SAFETY: the caller supplies the initialized prefix of the hit list.
+    let hits = std::slice::from_raw_parts(hits, n as usize);
+    let mut dimension = PlanEdit::from_raw(d);
+    dimension.set_point(c"a", hits[0].p);
+    dimension.set_point(c"b", hits[hits.len() - 1].p);
+    let offset = dot(sub(line, hits[0].p), perp(dimension_axis(dimension.view())));
+    dimension.set_number(c"offset", floor(offset * 1000. + 0.5) / 1000.);
     if !widths {
-        setbool(d, c"wallWidths".as_ptr().cast_mut(), false);
+        dimension.set_flag(c"wallWidths", false);
     }
-    if strcmp(tool, c"running".as_ptr().cast_mut()) == 0 {
-        setbool(d, c"running".as_ptr().cast_mut(), true);
+    if !tool.is_null() && std::ffi::CStr::from_ptr(tool) == c"running" {
+        dimension.set_flag(c"running", true);
     }
-    {
-        let mut i: i32 = 1;
-        while i < n - 1 {
-            push(
-                ensure(d, c"mid".as_ptr().cast_mut(), ARRAY),
-                point((*hits.offset(i as isize)).p),
-            );
-            i += 1;
+    if hits.len() > 2 {
+        dimension.default_array(c"mid");
+        let mut middle = dimension.field(c"mid");
+        for hit in &hits[1..hits.len() - 1] {
+            middle.append_object().set_xy(hit.p);
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                if !(*hits.offset(i as isize)).anchor.is_null() {
-                    dim_set_option(
-                        d,
-                        c"anchors".as_ptr().cast_mut(),
-                        i,
-                        copy((*hits.offset(i as isize)).anchor),
-                    );
-                }
-                if (centers as i32) != 0 && ((*hits.offset(i as isize)).center as i32) != 0 {
-                    setbool(dim_extension(d, i), c"center".as_ptr().cast_mut(), true);
-                }
-            }
-            i += 1;
+    for (i, hit) in hits.iter().enumerate() {
+        if !hit.anchor.is_null() {
+            dim_set_option(
+                d,
+                c"anchors".as_ptr().cast_mut(),
+                i as i32,
+                copy(hit.anchor),
+            );
+        }
+        if centers && hit.center {
+            setbool(
+                dim_extension(d, i as i32),
+                c"center".as_ptr().cast_mut(),
+                true,
+            );
         }
     }
     return d;
@@ -1599,37 +1491,6 @@ unsafe fn locate_wall(
     }
 }
 
-unsafe fn joint(walls: *mut Json, w: *mut Json, q: V) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let t: *mut Json = at(walls, i);
-                if (w != t
-                    && (is(
-                        w,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(t, c"levelId".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                    && dist(
-                        q,
-                        closest(
-                            q,
-                            pt(t, c"a".as_ptr().cast_mut()),
-                            pt(t, c"b".as_ptr().cast_mut()),
-                        ),
-                    ) < 0.5f64)
-                {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn locate_dims(
     p: *mut Json,
@@ -1727,9 +1588,9 @@ pub unsafe extern "C" fn locate_dims(
                             let mut j: i32 = 0;
                             'cycle3: while j < 2 {
                                 {
-                                    if joint(
-                                        walls,
-                                        w,
+                                    if wall_joint_at(
+                                        PlanRef::from_raw(walls),
+                                        PlanRef::from_raw(w),
                                         pt(
                                             w,
                                             if j != 0 {
@@ -2411,4 +2272,103 @@ pub unsafe extern "C" fn resize_dimension(
     }
     free(moved as *mut c_void);
     return ok;
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    #[test]
+    fn ranking_keeps_ties_and_partitions_discarded_hits() {
+        let input =
+            [(2., 2.), (0., 4.), (0., 3.), (0.1, 2.), (0.3, 8.), (2., 1.)].map(|(x, y)| DimHit {
+                p: v(x, y),
+                ..Default::default()
+            });
+        let mut hits = input;
+        let kept = rank_dimensions(&mut hits, v(0., 0.), v(1., 0.), true, |_, _| true);
+        assert_eq!(
+            hits[..kept].iter().map(|h| h.order).collect::<Vec<_>>(),
+            [3, 5]
+        );
+        let mut order = hits.map(|h| h.order);
+        order.sort();
+        assert_eq!(order, [0, 1, 2, 3, 4, 5]);
+        let mut hits = input;
+        let kept = rank_dimensions(&mut hits, v(0., 0.), v(1., 0.), false, |_, _| true);
+        assert_eq!(
+            hits[..kept].iter().map(|h| h.order).collect::<Vec<_>>(),
+            [1, 4, 0]
+        );
+    }
+
+    fn with_plan(edit: impl FnOnce(&mut PlanEdit<'_>)) {
+        let source = br#"{
+            "dimensions":[{"anchors":[
+                {"k":"wend","w":"left","end":"b","side":1},
+                {"k":"wpt","w":"left","s":40,"side":-1},
+                {"k":"wpt","w":"left","s":70},
+                {"k":"open","o":"door","at":"s0","side":1},
+                {"k":"open","o":"door","at":"c","side":1},
+                {"k":"open","o":"other","at":"s1","side":1}
+            ]}],
+            "openings":[{"id":"door","wallId":"left"},{"id":"other","wallId":"next"}],
+            "annotations":[
+                {"kind":"label","tip":{"x":51},"target":{"type":"wall","id":"left"}},
+                {"kind":"label","tip":{"x":50},"target":{"type":"wall","id":"left"}},
+                {"kind":"label","tip":{"x":55},"target":{"type":"room","id":"left"}}
+            ]
+        }"#;
+        // SAFETY: the parsed tree has one owner and no views escape the closure.
+        unsafe {
+            let plan = parse(source.as_ptr().cast_mut().cast(), source.len());
+            assert!(!plan.is_null());
+            edit(&mut PlanEdit::from_raw(plan));
+            drop(plan);
+        }
+    }
+
+    fn left() -> WallReference {
+        WallReference {
+            id: c"left".to_owned(),
+            start: v(10., 0.),
+            direction: v(100., 0.),
+        }
+    }
+
+    #[test]
+    fn split_keeps_points_and_labels_on_the_cut() {
+        with_plan(|plan| {
+            split_references(plan, left(), c"right", 40.);
+            let a = plan.view().field(c"dimensions").at(0).field(c"anchors");
+            assert!(a.at(0).is(c"w", c"right"));
+            assert!(a.at(1).is(c"w", c"left"));
+            assert_eq!(a.at(1).num(c"s"), 40.);
+            assert!(a.at(2).is(c"w", c"right"));
+            assert_eq!(a.at(2).num(c"s"), 30.);
+            let notes = plan.view().field(c"annotations");
+            assert!(notes.at(0).field(c"target").is(c"id", c"right"));
+            assert!(notes.at(1).field(c"target").is(c"id", c"left"));
+            assert!(notes.at(2).field(c"target").is(c"id", c"left"));
+        });
+    }
+
+    #[test]
+    fn reversal_swaps_ends_and_preserves_the_door_center() {
+        with_plan(|plan| {
+            transfer_references(plan, left(), Some(c"merged"), v(110., 0.), v(-1., 0.));
+            let a = plan.view().field(c"dimensions").at(0).field(c"anchors");
+            assert!(a.at(0).is(c"end", c"a"));
+            assert!(a.at(0).is(c"w", c"merged"));
+            assert_eq!(a.at(1).num(c"s"), 60.);
+            assert_eq!(a.at(1).num(c"side"), 1.);
+            assert!(a.at(3).is(c"at", c"s1"));
+            assert!(a.at(4).is(c"at", c"c"));
+            assert_eq!(a.at(4).num(c"side"), -1.);
+            assert_eq!(a.at(5).num(c"side"), 1.);
+            let notes = plan.view().field(c"annotations");
+            assert!(notes.at(1).field(c"target").is(c"id", c"merged"));
+            assert!(notes.at(2).field(c"target").is(c"id", c"left"));
+        });
+    }
 }

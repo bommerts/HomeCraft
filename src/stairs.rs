@@ -1360,33 +1360,20 @@ pub unsafe extern "C" fn stair_well(p: *mut Json, o: *mut Json, upper: *mut Json
 
 #[no_mangle]
 pub unsafe extern "C" fn through_floor(p: *mut Json, o: *mut Json, index: i32) -> bool {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let upper: *mut Json = at(levels, index);
-    let lower: *mut Json = at(levels, index - 1);
-    let down: bool = (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0
-        && get(o, c"bottom".as_ptr().cast_mut()).is_null()
-        && !is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        );
-    return !upper.is_null()
-        && (is(
-            o,
-            c"levelId".as_ptr().cast_mut(),
-            id(if (down as i32) != 0 { upper } else { lower }),
-        ) as i32)
-            != 0
-        && (option(o, c"autoStairwell".as_ptr().cast_mut(), true) as i32) != 0
+    through_floor_for(PlanRef::from_raw(p), PlanRef::from_raw(o), index)
+}
+
+fn through_floor_for(p: PlanRef<'_>, o: PlanRef<'_>, index: i32) -> bool {
+    let levels = p.field(c"levels");
+    let upper = levels.at(index);
+    let lower = levels.at(index.saturating_sub(1));
+    let down = o.flag(c"down") && o.field(c"bottom").is_null() && !o.is(c"type", c"landing");
+    let start = if down { upper } else { lower };
+    !upper.is_null()
+        && o.is(c"levelId", start.id())
+        && o.option(c"autoStairwell", true)
         && (!down
-            || (!lower.is_null()
-                && ((is(
-                    lower,
-                    c"kind".as_ptr().cast_mut(),
-                    c"floor".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    || num(lower, c"height".as_ptr().cast_mut()) >= 72.0f64)));
+            || (!lower.is_null() && (lower.is(c"kind", c"floor") || lower.num(c"height") >= 72.0)))
 }
 
 #[no_mangle]

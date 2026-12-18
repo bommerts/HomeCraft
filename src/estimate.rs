@@ -5108,22 +5108,33 @@ unsafe fn other_lines(p: *mut Json, rows: *mut Json, level: *mut i8) {
     );
 }
 
+const AMOUNT_KEYS: [&std::ffi::CStr; 5] = [
+    c"material",
+    c"markupAmount",
+    c"laborAmount",
+    c"equipmentAmount",
+    c"subtotal",
+];
+
+fn price_row(row: &mut PlanEdit<'_>) {
+    let r = row.view();
+    let qty = r.num(c"qty") + r.num(c"extra");
+    let material = qty * r.num(c"unitCost");
+    let markup = material * r.num(c"markup") / 100.;
+    let labor = qty * r.num(c"labor");
+    let equipment = qty * r.num(c"equipment");
+    let subtotal = material + markup + labor + equipment;
+    for (key, amount) in AMOUNT_KEYS
+        .into_iter()
+        .zip([material, markup, labor, equipment, subtotal])
+    {
+        row.set_number(key, amount);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn line_amounts(r: *mut Json) {
-    let n: f64 = num(r, c"qty".as_ptr().cast_mut()) + num(r, c"extra".as_ptr().cast_mut());
-    let mat: f64 = n * num(r, c"unitCost".as_ptr().cast_mut());
-    let markup: f64 = (mat * num(r, c"markup".as_ptr().cast_mut())) / 100.0f64;
-    let labor: f64 = n * num(r, c"labor".as_ptr().cast_mut());
-    let equipment: f64 = n * num(r, c"equipment".as_ptr().cast_mut());
-    setnum(r, c"material".as_ptr().cast_mut(), mat);
-    setnum(r, c"markupAmount".as_ptr().cast_mut(), markup);
-    setnum(r, c"laborAmount".as_ptr().cast_mut(), labor);
-    setnum(r, c"equipmentAmount".as_ptr().cast_mut(), equipment);
-    setnum(
-        r,
-        c"subtotal".as_ptr().cast_mut(),
-        mat + markup + labor + equipment,
-    );
+    price_row(&mut PlanEdit::from_raw(r));
 }
 
 const CATEGORIES: [*mut i8; 22] = [
@@ -5550,72 +5561,34 @@ unsafe fn price_line(p: *mut Json, r: *mut Json, catalog: bool) {
     line_amounts(r);
 }
 
+fn summarize(report: &mut PlanEdit<'_>, tax: f64) {
+    let mut totals = [0.0; AMOUNT_KEYS.len()];
+    let mut missing = 0;
+    for row in report.view().field(c"rows").children() {
+        missing += i32::from(row.flag(c"missing"));
+        for (sum, key) in totals.iter_mut().zip(AMOUNT_KEYS) {
+            *sum += row.num(key);
+        }
+    }
+    for (key, amount) in AMOUNT_KEYS.into_iter().zip(totals) {
+        if !amount.is_finite() {
+            report.set_flag(c"limited", true);
+        }
+        report.set_number(key, amount);
+    }
+    report.set_number(c"missing", missing as f64);
+    report.set_number(c"taxRate", tax);
+    report.set_number(c"tax", totals[0] * tax / 100.);
+    let total = report.view().num(c"subtotal") + report.view().num(c"tax");
+    report.set_number(c"total", total);
+    if !report.view().num(c"total").is_finite() {
+        report.set_flag(c"limited", true);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn list_summary(report: *mut Json, tax: f64) {
-    let rows: *mut Json = get(report, c"rows".as_ptr().cast_mut());
-    let mut keys: [*mut i8; 5] = [
-        c"material".as_ptr().cast_mut(),
-        c"markupAmount".as_ptr().cast_mut(),
-        c"laborAmount".as_ptr().cast_mut(),
-        c"equipmentAmount".as_ptr().cast_mut(),
-        c"subtotal".as_ptr().cast_mut(),
-    ];
-    let mut total: [f64; 5] = [0.0; 5];
-    let mut missing: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(rows) {
-            {
-                let r: *mut Json = at(rows, i);
-                if flag(r, c"missing".as_ptr().cast_mut()) {
-                    missing += 1;
-                }
-                {
-                    let mut j: i32 = 0;
-                    while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                        total[j as usize] += num(r, keys[j as usize]);
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut j: i32 = 0;
-        while (j < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                if !(fpclassify(2, 1, -1i32, -2i32, 0, total[j as usize] as f64) <= 0) {
-                    setbool(report, c"limited".as_ptr().cast_mut(), true);
-                }
-                setnum(report, keys[j as usize], total[j as usize]);
-            }
-            j += 1;
-        }
-    }
-    setnum(report, c"missing".as_ptr().cast_mut(), missing as f64);
-    setnum(report, c"taxRate".as_ptr().cast_mut(), tax);
-    setnum(
-        report,
-        c"tax".as_ptr().cast_mut(),
-        (total[0] * tax) / 100.0f64,
-    );
-    setnum(
-        report,
-        c"total".as_ptr().cast_mut(),
-        num(report, c"subtotal".as_ptr().cast_mut()) + num(report, c"tax".as_ptr().cast_mut()),
-    );
-    if !(fpclassify(
-        2,
-        1,
-        -1i32,
-        -2i32,
-        0,
-        num(report, c"total".as_ptr().cast_mut()) as f64,
-    ) <= 0)
-    {
-        setbool(report, c"limited".as_ptr().cast_mut(), true);
-    }
+    summarize(&mut PlanEdit::from_raw(report), tax);
 }
 
 unsafe extern "C" fn category_order(x: *mut c_void, y: *mut c_void) -> i32 {
@@ -8753,4 +8726,28 @@ pub unsafe extern "C" fn estimate_csv(f: *mut c_void) -> bool {
     fprintf(f, c"Subtotal,,,,,,,,,,,,,,,%.2f\r\nTax on materials,,,,,,,,,,,,,,,%.2f\r\nTotal (USD),,,,,,,,,,,,,,,%.2f\r\n".as_ptr().cast_mut(), num(report, c"subtotal".as_ptr().cast_mut()), num(report, c"tax".as_ptr().cast_mut()), num(report, c"total".as_ptr().cast_mut()));
     drop(report);
     return ferror(f) == 0;
+}
+
+#[cfg(test)]
+mod amount_tests {
+    use super::*;
+
+    #[test]
+    fn tax_applies_only_to_material_including_extra_quantity() {
+        let input = br#"{"rows":[{"qty":4,"extra":1,"unitCost":10,"markup":10,"labor":6,"equipment":2},{"missing":true}]}"#;
+        // SAFETY: the test owns the tree and releases it after the last view.
+        unsafe {
+            let p = parse(input.as_ptr().cast_mut().cast(), input.len());
+            assert!(!p.is_null());
+            let mut report = PlanEdit::from_raw(p);
+            price_row(&mut report.field(c"rows").at(0));
+            summarize(&mut report, 6.);
+            let r = report.view();
+            assert_eq!(r.num(c"subtotal"), 95.);
+            assert_eq!(r.num(c"tax"), 3.);
+            assert_eq!(r.num(c"total"), 98.);
+            assert_eq!(r.num(c"missing"), 1.);
+            drop(p);
+        }
+    }
 }

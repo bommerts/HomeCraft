@@ -2344,60 +2344,29 @@ pub unsafe extern "C" fn roof_at(
     return result;
 }
 
-unsafe fn same_plane(a: *mut Json, b: *mut Json) -> bool {
-    if !is(
-        a,
-        c"levelId".as_ptr().cast_mut(),
-        text(b, c"levelId".as_ptr().cast_mut()),
-    ) || fabs(num(a, c"pitch".as_ptr().cast_mut()) - num(b, c"pitch".as_ptr().cast_mut()))
-        > 1e-06f64
-        || fabs(
-            num(a, c"baseHeight".as_ptr().cast_mut()) - num(b, c"baseHeight".as_ptr().cast_mut()),
-        ) > 0.01f64
-        || dist(
-            pt(a, c"up".as_ptr().cast_mut()),
-            pt(b, c"up".as_ptr().cast_mut()),
-        ) > 1e-06f64
+fn same_plane(a: PlanRef<'_>, b: PlanRef<'_>) -> bool {
+    if !a.is(c"levelId", b.text(c"levelId"))
+        || fabs(a.num(c"pitch") - b.num(c"pitch")) > 1e-06f64
+        || fabs(a.num(c"baseHeight") - b.num(c"baseHeight")) > 0.01f64
+        || dist(a.point(c"up"), b.point(c"up")) > 1e-06f64
     {
         return false;
     }
-    let ring: *mut Json = get(a, c"outline".as_ptr().cast_mut());
-    let other: *mut Json = get(b, c"outline".as_ptr().cast_mut());
-    let n: i32 = count(ring);
-    if n != count(other) {
-        return false;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let mut j: i32 = 0;
-                while j < n && dist(xy(at(ring, j)), xy(at(other, (i + j) % n))) < 0.01f64 {
-                    j += 1;
-                }
-                if j == n {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
+    let ring = a.field(c"outline");
+    let other = b.field(c"outline");
+    let n = ring.count();
+    // The same boundary can start at any vertex.
+    n == other.count()
+        && (0..n).any(|i| (0..n).all(|j| dist(ring.at(j).xy(), other.at((i + j) % n).xy()) < 0.01))
 }
 
-unsafe fn retained(s: *mut Json, r: *mut Json) -> bool {
-    return !flag(r, c"auto".as_ptr().cast_mut())
-        && (!get(r, c"dormerId".as_ptr().cast_mut()).is_null()
-            || (option(
-                s,
-                if (flag(r, c"edited".as_ptr().cast_mut()) as i32) != 0 {
-                    c"roofRetainEdited".as_ptr().cast_mut()
-                } else {
-                    c"roofRetainManual".as_ptr().cast_mut()
-                },
-                true,
-            ) as i32)
-                != 0);
+fn retained(s: PlanRef<'_>, r: PlanRef<'_>) -> bool {
+    let key = if r.flag(c"edited") {
+        c"roofRetainEdited"
+    } else {
+        c"roofRetainManual"
+    };
+    !r.flag(c"auto") && (!r.field(c"dormerId").is_null() || s.option(key, true))
 }
 
 unsafe fn masked(s: *mut Json, r: *mut Json, planes: *mut Json) -> bool {
@@ -2416,7 +2385,7 @@ unsafe fn masked(s: *mut Json, r: *mut Json, planes: *mut Json) -> bool {
         'cycle2: while i < count(planes) {
             {
                 let o: *mut Json = at(planes, i);
-                if !retained(s, o)
+                if !retained(PlanRef::from_raw(s), PlanRef::from_raw(o))
                     || !is(
                         o,
                         c"levelId".as_ptr().cast_mut(),
@@ -2546,7 +2515,9 @@ pub unsafe extern "C" fn rebuild_roofs(p: *mut Json, style: *mut i8, fallback: *
                                 let r: *mut Json = at(planes, j);
                                 if (flag(r, c"auto".as_ptr().cast_mut()) as i32) != 0
                                     && find_id(out, id(r)).is_null()
-                                    && (same_plane(o, r) as i32) != 0
+                                    && (same_plane(PlanRef::from_raw(o), PlanRef::from_raw(r))
+                                        as i32)
+                                        != 0
                                 {
                                     setstr(o, c"id".as_ptr().cast_mut(), id(r));
                                     break 'cycle4;
@@ -2565,7 +2536,7 @@ pub unsafe extern "C" fn rebuild_roofs(p: *mut Json, style: *mut i8, fallback: *
         'cycle5: while i >= 0 {
             {
                 let r: *mut Json = at(planes, i);
-                if retained(s, r) {
+                if retained(PlanRef::from_raw(s), PlanRef::from_raw(r)) {
                     {
                         i -= 1;
                         continue 'cycle5;
@@ -4001,7 +3972,9 @@ unsafe fn build_options() {
                 while i < count(planes) {
                     {
                         let plane: *mut Json = at(planes, i);
-                        if !flag(plane, c"auto".as_ptr().cast_mut()) && !retained(temp, plane) {
+                        if !flag(plane, c"auto".as_ptr().cast_mut())
+                            && !retained(PlanRef::from_raw(temp), PlanRef::from_raw(plane))
+                        {
                             discard = true;
                         }
                     }

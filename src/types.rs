@@ -2358,10 +2358,23 @@ pub unsafe extern "C" fn along(w: *mut Json, s: f64) -> V {
     PlanRef::from_raw(w).along(s)
 }
 
+impl PlanEdit<'_> {
+    pub(crate) fn set_xy(&mut self, p: V) {
+        self.set_number(c"x", p.x);
+        self.set_number(c"y", p.y);
+    }
+
+    pub(crate) fn set_point(&mut self, key: &std::ffi::CStr, p: V) {
+        if self.view().field(key).kind() != OBJECT {
+            self.replace_object(key);
+        }
+        self.field(key).set_xy(p);
+    }
+}
+
 #[inline]
 pub unsafe extern "C" fn setxy(j: *mut Json, p: V) {
-    setnum(j, c"x".as_ptr().cast_mut(), p.x);
-    setnum(j, c"y".as_ptr().cast_mut(), p.y);
+    PlanEdit::from_raw(j).set_xy(p);
 }
 
 #[repr(C)]

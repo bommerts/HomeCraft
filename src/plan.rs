@@ -1001,18 +1001,30 @@ unsafe fn owner(d: *mut Draw, o: *mut Json) {
     owner_layer(d, o, null_mut::<i8>());
 }
 
-/// Copies a point list into a new buffer the caller frees.
-unsafe fn points(a: *mut Json) -> *mut V {
-    // SAFETY: the list is part of the plan, which no one edits while drawing.
-    let a = unsafe { PlanRef::from_raw(a) };
-    let n = a.count();
-    let q: *mut V = resize(null_mut(), n.max(0) as usize * size_of::<V>()).cast();
-    // SAFETY: `q` holds `n` slots. Each is written once before anyone reads it.
-    let out = unsafe { raw_slice_mut(q.cast::<std::mem::MaybeUninit<V>>(), n) };
-    for (i, slot) in out.iter_mut().enumerate() {
-        slot.write(a.at(i as i32).xy());
+/// Copy the outline before invoking any drawing callbacks.
+unsafe fn points(a: *mut Json) -> Vec<V> {
+    // SAFETY: the caller keeps the list live and unchanged during the copy.
+    let list = unsafe { PlanRef::from_raw(a) };
+    let mut out = Vec::with_capacity(list.count().max(0) as usize);
+    out.extend(list.children().map(|point| point.xy()));
+    out
+}
+
+fn preview_ring(q: &mut Vec<V>, handle: i32, a: V, b: V) {
+    if handle < 100 {
+        for point in q {
+            *point = add(*point, sub(b, a));
+        }
+    } else {
+        let i = ((handle - 100) / 2) as usize;
+        if i < q.len() {
+            if handle % 2 != 0 {
+                q.insert(i + 1, b);
+            } else {
+                q[i] = b;
+            }
+        }
     }
-    q
 }
 
 /* Translucent catalog colors are composited against the paper before GDI drawing. */
@@ -2426,38 +2438,29 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
                 } else {
                     fill
                 };
-                let mut local: [V; 65] = [V::default(); 65];
-                let mut q: *mut V = &raw mut local as *mut V;
-                let mut n: i32 = 0;
-                if is(a, c"k".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) {
-                    let from: f64 = num(a, c"a0".as_ptr().cast_mut());
-                    let mut sweep: f64 = num(a, c"a1".as_ptr().cast_mut()) - from;
-                    if fabs(sweep) < 2.0f64 * 3.141592653589793f64 - 1e-05f64 {
-                        if ((flag(a, c"ccw".as_ptr().cast_mut()) as i32) != 0 && sweep < 0.0f64) {
-                            sweep += 2.0f64 * 3.141592653589793f64;
+                let primitive = PlanRef::from_raw(a);
+                let mut arc = [V::default(); 33];
+                let mut poly;
+                let q = if primitive.is(c"k", c"arc") {
+                    let from = primitive.num(c"a0");
+                    let mut sweep = primitive.num(c"a1") - from;
+                    if sweep.abs() < std::f64::consts::TAU - 1e-5 {
+                        if primitive.flag(c"ccw") && sweep < 0.0 {
+                            sweep += std::f64::consts::TAU;
                         }
-                        if !flag(a, c"ccw".as_ptr().cast_mut()) && sweep > 0.0f64 {
-                            sweep -= 2.0f64 * 3.141592653589793f64;
-                        }
-                    }
-                    n = 33;
-                    {
-                        let mut j: i32 = 0;
-                        while j < n {
-                            (*q.offset(j as isize)) = add(
-                                pt(a, c"c".as_ptr().cast_mut()),
-                                rotate(
-                                    v(num(a, c"r".as_ptr().cast_mut()), 0.0f64),
-                                    from + (sweep * (j as f64)) / ((n - 1) as f64),
-                                ),
-                            );
-                            j += 1;
+                        if !primitive.flag(c"ccw") && sweep > 0.0 {
+                            sweep -= std::f64::consts::TAU;
                         }
                     }
-                } else if is(a, c"k".as_ptr().cast_mut(), c"poly".as_ptr().cast_mut()) {
-                    let pts: *mut Json = get(a, c"pts".as_ptr().cast_mut());
-                    n = count(pts);
-                    q = points(pts);
+                    let center = primitive.point(c"c");
+                    let radius = v(primitive.num(c"r"), 0.0);
+                    for (i, point) in arc.iter_mut().enumerate() {
+                        *point = add(center, rotate(radius, from + sweep * i as f64 / 32.0));
+                    }
+                    &mut arc[..]
+                } else if primitive.is(c"k", c"poly") {
+                    poly = points(get(a, c"pts".as_ptr().cast_mut()));
+                    &mut poly[..]
                 } else if is(a, c"k".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
                     let c: V = pt(a, c"at".as_ptr().cast_mut());
                     let mut label: *mut i8 = text((*d).switches, id(o));
@@ -2472,32 +2475,22 @@ unsafe fn symbol(d: *mut Draw, w: *mut Json, o: *mut Json) {
                         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                             | ((38u8 as u32) << 16)),
                     );
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < n {
-                        (*q.offset(j as isize)) = add(
-                            p,
-                            add(
-                                mul(axis, (*q.offset(j as isize)).x * sx),
-                                mul(normal, (*q.offset(j as isize)).y * sy),
-                            ),
-                        );
-                        j += 1;
-                    }
+                    &mut [][..]
+                } else {
+                    &mut [][..]
+                };
+                for point in q.iter_mut() {
+                    *point = add(p, add(mul(axis, point.x * sx), mul(normal, point.y * sy)));
                 }
                 path(
                     d,
-                    q,
-                    n,
-                    (flag(a, c"closed".as_ptr().cast_mut()) as i32) != 0 || fill != 4294967295u32,
+                    q.as_mut_ptr(),
+                    q.len() as i32,
+                    flag(a, c"closed".as_ptr().cast_mut()) || fill != u32::MAX,
                     line,
                     fill,
                     1,
                 );
-                if q != (&raw mut local as *mut V) {
-                    free(q as *mut c_void);
-                }
             }
             i += 1;
         }
@@ -5334,20 +5327,42 @@ pub unsafe extern "C" fn draw_roof_example(
                         continue 'cycle4;
                     }
                 }
-                let mut q: *mut V = points(outline);
-                path(&raw mut d, q, count(outline), true, ink, 4294967295u32, 1);
+                let mut q = points(outline);
+                path(
+                    &raw mut d,
+                    q.as_mut_ptr(),
+                    count(outline),
+                    true,
+                    ink,
+                    4294967295u32,
+                    1,
+                );
                 if count(outline) < 256 && count(planes) < 256 {
-                    pitch_arrow(&raw mut d, plane, q, count(outline), ink, degrees);
+                    pitch_arrow(
+                        &raw mut d,
+                        plane,
+                        q.as_mut_ptr(),
+                        count(outline),
+                        ink,
+                        degrees,
+                    );
                 }
-                free(q as *mut c_void);
+
                 {
                     let mut j: i32 = 0;
                     while j < count(holes) {
                         {
                             let loop_: *mut Json = at(holes, j);
-                            q = points(loop_);
-                            path(&raw mut d, q, count(loop_), true, ink, 4294967295u32, 1);
-                            free(q as *mut c_void);
+                            let mut q = points(loop_);
+                            path(
+                                &raw mut d,
+                                q.as_mut_ptr(),
+                                count(loop_),
+                                true,
+                                ink,
+                                4294967295u32,
+                                1,
+                            );
                         }
                         j += 1;
                     }
@@ -5435,9 +5450,9 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                 }
                 owner(d, o);
                 let pts: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-                let q: *mut V = points(pts);
+                let mut q = points(pts);
                 if (*d).dc.is_null() {
-                    path(d, q, count(pts), true, ink, 4294967295u32, 1);
+                    path(d, q.as_mut_ptr(), count(pts), true, ink, 4294967295u32, 1);
                 } else {
                     (*d).has_roof = true;
                     if (*d).selected {
@@ -5467,7 +5482,7 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                         );
                     }
                 }
-                free(q as *mut c_void);
+
                 let holes: *mut Json = if !get(r, c"childCuts".as_ptr().cast_mut()).is_null() {
                     get(r, c"cutouts".as_ptr().cast_mut())
                 } else {
@@ -5478,9 +5493,16 @@ unsafe fn roof_plan(d: *mut Draw, planes: *mut Json) {
                     while j < count(holes) {
                         {
                             let loop_: *mut Json = at(holes, j);
-                            let cut: *mut V = points(loop_);
-                            path(d, cut, count(loop_), true, ink, 4294967295u32, 1);
-                            free(cut as *mut c_void);
+                            let mut cut = points(loop_);
+                            path(
+                                d,
+                                cut.as_mut_ptr(),
+                                count(loop_),
+                                true,
+                                ink,
+                                4294967295u32,
+                                1,
+                            );
                         }
                         j += 1;
                     }
@@ -5787,38 +5809,37 @@ unsafe fn deck_plan(d: *mut Draw, mut deck: Deck) {
     free_deck(&raw mut deck);
 }
 
+fn offset_sides(points: &[V], half: f64, mut output: impl FnMut(usize, V, V)) {
+    for (i, &point) in points.iter().enumerate() {
+        let off = if points.len() > 1 {
+            let normal = |j: usize| perp(unit(sub(points[j + 1], points[j])));
+            let a = normal(i.saturating_sub(1));
+            let b = normal(i.min(points.len() - 2));
+            let sum = add(a, b);
+            if length(sum) < 1e-6 {
+                mul(a, half)
+            } else {
+                let m = unit(sum);
+                mul(m, half / dot(a, m).max(0.25))
+            }
+        } else {
+            V::default()
+        };
+        output(i, add(point, off), sub(point, off));
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn run_offsets(q: *mut V, n: i32, half: f64, left: *mut V, right: *mut V) {
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let mut off: V = V::default();
-                if n > 1 {
-                    let j: i32 = if i != 0 { (i - 1) } else { 0 };
-                    let k: i32 = if i + 1 < n { i } else { (n - 2) };
-                    let a: V = perp(unit(sub(
-                        *q.offset((j + 1) as isize),
-                        *q.offset(j as isize),
-                    )));
-                    let b: V = perp(unit(sub(
-                        *q.offset((k + 1) as isize),
-                        *q.offset(k as isize),
-                    )));
-                    let sum: V = add(a, b);
-                    if length(sum) < 1e-06f64 {
-                        off = mul(a, half);
-                    } else {
-                        let m: V = unit(sum);
-                        off = mul(m, half / fmax(0.25f64, dot(a, m)));
-                    }
-                }
-                (*left.offset(i as isize)) = add(*q.offset(i as isize), off);
-                (*right.offset(i as isize)) = sub(*q.offset(i as isize), off);
-            }
-            i += 1;
-        }
+    if left.is_null() || right.is_null() {
+        return;
     }
+    // SAFETY: the native caller supplies n points and two distinct outputs
+    // with n writable slots each. The inputs are never overwritten.
+    offset_sides(raw_slice(q, n), half, |i, l, r| {
+        left.add(i).write(l);
+        right.add(i).write(r);
+    });
 }
 
 unsafe fn flex_edge(d: *mut Draw, a: V, b: V, width: f64, col: u32) {
@@ -5855,7 +5876,7 @@ unsafe fn flex_edge(d: *mut Draw, a: V, b: V, width: f64, col: u32) {
 
 unsafe fn duct_hatch(
     d: *mut Draw,
-    corners: *mut V,
+    corners: &mut [V; 4],
     u: V,
     mut spacing: f64,
     supply: bool,
@@ -5871,7 +5892,7 @@ unsafe fn duct_hatch(
     if !(*d).writer.is_null() {
         dxf_pattern(
             (*d).writer,
-            corners,
+            corners.as_mut_ptr(),
             4,
             col,
             atan2(normal.y, normal.x) + 3.141592653589793f64 / 2.0f64,
@@ -5887,10 +5908,7 @@ unsafe fn duct_hatch(
         let mut k: i32 = 0;
         while k < 4 {
             {
-                distances[k as usize] = dot(
-                    sub(*corners.offset(k as isize), *corners.offset(0isize)),
-                    normal,
-                );
+                distances[k as usize] = dot(sub(corners[k as usize], corners[0]), normal);
                 lo = fmin(lo, distances[k as usize]);
                 hi = fmax(hi, distances[k as usize]);
             }
@@ -5933,14 +5951,8 @@ unsafe fn duct_hatch(
                                 n += 1;
                                 old
                             } as usize] = pixel(add(
-                                *corners.offset(k as isize),
-                                mul(
-                                    sub(
-                                        *corners.offset(next as isize),
-                                        *corners.offset(k as isize),
-                                    ),
-                                    t,
-                                ),
+                                corners[k as usize],
+                                mul(sub(corners[next as usize], corners[k as usize]), t),
                             ));
                         }
                         k += 1;
@@ -5957,86 +5969,52 @@ unsafe fn duct_hatch(
     DeleteObject(pen);
 }
 
-unsafe fn duct_plan(d: *mut Draw, o: *mut Json, q: *mut V, n: i32, col: u32) {
-    let width: f64 = run_width(o);
-    let half: f64 = width * 0.5f64;
-    let flex: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"flex-duct".as_ptr().cast_mut(),
-    );
-    let left: *mut V = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * 2usize * size_of::<V>()),
-    ) as *mut V);
-    let right: *mut V = left.offset(n as isize);
-    run_offsets(q, n, half, left, right);
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                let mut corners: [V; 4] = [
-                    *left.offset((i - 1) as isize),
-                    *left.offset(i as isize),
-                    *right.offset(i as isize),
-                    *right.offset((i - 1) as isize),
-                ];
-                if (*d).dc.is_null() {
-                    path(d, &raw mut corners as *mut V, 4, true, col, col, 1);
-                } else {
-                    if !flex {
-                        duct_hatch(
-                            d,
-                            &raw mut corners as *mut V,
-                            unit(sub(*q.offset(i as isize), *q.offset((i - 1) as isize))),
-                            clamp(width * 0.45f64, 2.5f64, 8.0f64),
-                            is(
-                                o,
-                                c"kind".as_ptr().cast_mut(),
-                                c"supply-duct".as_ptr().cast_mut(),
-                            ),
-                            col,
-                        );
-                    } else {
-                        flex_edge(
-                            d,
-                            *left.offset((i - 1) as isize),
-                            *left.offset(i as isize),
-                            width,
-                            col,
-                        );
-                        flex_edge(
-                            d,
-                            *right.offset((i - 1) as isize),
-                            *right.offset(i as isize),
-                            width,
-                            col,
-                        );
-                    }
-                }
-            }
-            i += 1;
+unsafe fn duct_plan(d: *mut Draw, o: *mut Json, q: &mut [V], col: u32) {
+    let n = q.len();
+    if n < 2 {
+        return;
+    }
+    let width = run_width(o);
+    let kind = PlanRef::from_raw(o).text(c"kind");
+    let flex = kind == c"flex-duct";
+    let supply = kind == c"supply-duct";
+    let mut sides = vec![V::default(); 2 * n];
+    let (left, right) = sides.split_at_mut(n);
+    offset_sides(q, width * 0.5, |i, l, r| {
+        left[i] = l;
+        right[i] = r;
+    });
+    for i in 1..n {
+        let mut corners = [left[i - 1], left[i], right[i], right[i - 1]];
+        if (*d).dc.is_null() {
+            path(d, corners.as_mut_ptr(), 4, true, col, col, 1);
+        } else if flex {
+            flex_edge(d, left[i - 1], left[i], width, col);
+            flex_edge(d, right[i - 1], right[i], width, col);
+        } else {
+            duct_hatch(
+                d,
+                &mut corners,
+                unit(sub(q[i], q[i - 1])),
+                clamp(width * 0.45, 2.5, 8.0),
+                supply,
+                col,
+            );
         }
     }
     if !flex && !(*d).dc.is_null() {
-        path(d, left, n, false, col, 4294967295u32, 1);
-        path(d, right, n, false, col, 4294967295u32, 1);
+        path(d, left.as_mut_ptr(), n as i32, false, col, u32::MAX, 1);
+        path(d, right.as_mut_ptr(), n as i32, false, col, u32::MAX, 1);
         if !is(o, c"shape".as_ptr().cast_mut(), c"rect".as_ptr().cast_mut()) {
-            let save: i32 = (*d).dash;
+            let save = (*d).dash;
             (*d).dash = 3;
-            path(d, q, n, false, col, 4294967295u32, 1);
+            path(d, q.as_mut_ptr(), n as i32, false, col, u32::MAX, 1);
             (*d).dash = save;
         }
     }
-    segment(d, *left.offset(0isize), *right.offset(0isize), col, 1);
-    segment(
-        d,
-        *left.offset((n - 1) as isize),
-        *right.offset((n - 1) as isize),
-        col,
-        1,
-    );
-    free(left as *mut c_void);
+    for i in [0, n - 1] {
+        segment(d, left[i], right[i], col, 1);
+    }
 }
 
 unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
@@ -6046,7 +6024,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
     if n < 2 {
         return;
     }
-    let q: *mut V = points(pts);
+    let mut q = points(pts);
     let duct: bool = is(
         info,
         c"family".as_ptr().cast_mut(),
@@ -6058,7 +6036,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         rgb(color(text(info, c"color".as_ptr().cast_mut()), 2254506u32))
     };
     if duct {
-        duct_plan(d, o, q, n, col);
+        duct_plan(d, o, &mut q, col);
     } else {
         let save: i32 = (*d).dash;
         if !get(info, c"dash".as_ptr().cast_mut()).is_null() {
@@ -6076,7 +6054,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         }
         path(
             d,
-            q,
+            q.as_mut_ptr(),
             n,
             false,
             col,
@@ -6093,7 +6071,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
             {
                 let mut i: i32 = 1;
                 while i < n - 1 {
-                    disk_plan(d, *q.offset(i as isize), radius, col, col, 1);
+                    disk_plan(d, q[i as usize], radius, col, col, 1);
                     i += 1;
                 }
             }
@@ -6103,7 +6081,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
                     if (tees & (1 << i)) != 0 {
                         disk_plan(
                             d,
-                            *q.offset((if i != 0 { (n - 1) } else { 0 }) as isize),
+                            q[(if i != 0 { (n - 1) } else { 0 }) as usize],
                             radius * 1.15f64,
                             col,
                             col,
@@ -6119,7 +6097,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         let mut i: i32 = 0;
         'cycle3: while i < 2 {
             {
-                let at0: V = *q.offset((if i != 0 { (n - 1) } else { 0 }) as isize);
+                let at0: V = q[(if i != 0 { (n - 1) } else { 0 }) as usize];
                 let rise: *mut i8 = if i != 0 {
                     c"riseEnd".as_ptr().cast_mut()
                 } else {
@@ -6190,7 +6168,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         let mut i: i32 = 1;
         while i < n {
             {
-                let a: f64 = dist(*q.offset((i - 1) as isize), *q.offset(i as isize));
+                let a: f64 = dist(q[(i - 1) as usize], q[i as usize]);
                 total += a;
                 if a > len {
                     len = a;
@@ -6212,8 +6190,8 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         / fmax(0.01f64, tool_zoom())
         + ((if (duct as i32) != 0 { 3 } else { 5 }) as f64);
     if len > 2.0f64 * margin {
-        let a: V = *q.offset((longest - 1) as isize);
-        let mut u: V = unit(sub(*q.offset(longest as isize), a));
+        let a: V = q[(longest - 1) as usize];
+        let mut u: V = unit(sub(q[longest as usize], a));
         let frac: f64 = if (is(o, c"kind".as_ptr().cast_mut(), c"hot".as_ptr().cast_mut()) as i32)
             != 0
         {
@@ -6257,7 +6235,7 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
         caption(
             d,
             add(
-                *q.offset((n - 1) as isize),
+                q[(n - 1) as usize],
                 v(20.0f64 / tool_zoom(), (-16i32 as f64) / tool_zoom()),
             ),
             &raw mut length0 as *mut i8,
@@ -6265,7 +6243,6 @@ unsafe fn run_plan(d: *mut Draw, o: *mut Json, tees: i32, preview: bool) {
             palette.line,
         );
     }
-    free(q as *mut c_void);
 }
 
 #[no_mangle]
@@ -6528,9 +6505,62 @@ unsafe fn beam_plan(d: *mut Draw, o: *mut Json, preview: bool) {
     }
 }
 
-unsafe extern "C" fn compare_intersections(a: *mut c_void, b: *mut c_void) -> i32 {
-    let diff: f64 = (*(a as *mut f64)) - (*(b as *mut f64));
-    return (((diff > 0.0f64) as i32) - ((diff < 0.0f64) as i32));
+// Half-open edge crossings prevent counting a shared vertex twice.
+fn hatch_lines(
+    points: &[V],
+    angle: f64,
+    spacing: f64,
+    zoom: f64,
+    budget: &mut i32,
+    mut draw: impl FnMut(V, V),
+) -> bool {
+    let Some(&last) = points.last() else {
+        return false;
+    };
+    let limit = (*budget / points.len() as i32).min(8192);
+    if limit <= 0 {
+        return false;
+    }
+    let axis = rotate(v(1.0, 0.0), angle);
+    let normal = perp(axis);
+    let mut lo = dot(points[0], normal);
+    let mut hi = lo;
+    for &p in &points[1..] {
+        let y = dot(p, normal);
+        lo = lo.min(y);
+        hi = hi.max(y);
+    }
+    let step = (1.0 / zoom.max(0.001))
+        .max(spacing)
+        .max((hi - lo) / limit as f64);
+    let start = (lo / step).ceil() * step;
+    let mut cuts = Vec::with_capacity(points.len());
+    for k in 0..limit {
+        let y = start + k as f64 * step;
+        if y >= hi {
+            break;
+        }
+        *budget -= points.len() as i32;
+        cuts.clear();
+        let mut b = last;
+        for &a in points {
+            let da = dot(a, normal);
+            let db = dot(b, normal);
+            if (da <= y) != (db <= y) {
+                cuts.push(dot(a, axis) + (y - da) / (db - da) * dot(sub(b, a), axis));
+            }
+            b = a;
+        }
+        cuts.sort_unstable_by(f64::total_cmp);
+        let origin = mul(normal, y);
+        for pair in cuts.chunks_exact(2) {
+            draw(
+                add(origin, mul(axis, pair[0])),
+                add(origin, mul(axis, pair[1])),
+            );
+        }
+    }
+    true
 }
 
 unsafe fn draw_cad_hatch(d: *mut Draw, e: *mut ImportElement, ink: u32) {
@@ -6553,101 +6583,19 @@ unsafe fn draw_cad_hatch(d: *mut Draw, e: *mut ImportElement, ink: u32) {
         path(d, (*e).points, (*e).n, true, ink, 4294967295u32, 1);
         return;
     }
-    let axis: V = rotate(v(1.0f64, 0.0f64), (*e).angle);
-    let normal: V = perp(axis);
-    let mut lo: f64 = dot(*(*e).points.offset(0isize), normal);
-    let mut hi: f64 = lo;
-    {
-        let mut i: i32 = 1;
-        while i < (*e).n {
-            {
-                let y: f64 = dot(*(*e).points.offset(i as isize), normal);
-                lo = fmin(lo, y);
-                hi = fmax(hi, y);
-            }
-            i += 1;
-        }
+    let mut budget = (*d).hatch_budget;
+    let points = raw_slice((*e).points, (*e).n);
+    if !hatch_lines(
+        points,
+        (*e).angle,
+        (*e).spacing,
+        tool_zoom(),
+        &mut budget,
+        |a, b| segment(d, a, b, ink, 1),
+    ) {
+        path(d, (*e).points, (*e).n, true, ink, u32::MAX, 1);
     }
-    let limit: i32 = fmin(8192.0f64, ((*d).hatch_budget / (*e).n) as f64) as i32;
-    if limit == 0 {
-        path(d, (*e).points, (*e).n, true, ink, 4294967295u32, 1);
-        return;
-    }
-    let step: f64 = fmax(
-        fmax(1.0f64 / fmax(0.001f64, tool_zoom()), (*e).spacing),
-        (hi - lo) / (limit as f64),
-    );
-    let start: f64 = ceil(lo / step) * step;
-    let cuts: *mut f64 =
-        (resize(null_mut::<c_void>(), (((*e).n as usize) * size_of::<f64>())) as *mut f64);
-    {
-        let mut k: i32 = 0;
-        'cycle2: while k < limit {
-            {
-                let y: f64 = start + (k as f64) * step;
-                if y >= hi {
-                    break 'cycle2;
-                }
-                (*d).hatch_budget -= (*e).n;
-                let mut count0: i32 = 0;
-                {
-                    let mut i: i32 = 0;
-                    let mut j: i32 = (*e).n - 1;
-                    'cycle3: while i < (*e).n {
-                        {
-                            let a: V = *(*e).points.offset(i as isize);
-                            let b: V = *(*e).points.offset(j as isize);
-                            let a0: f64 = dot(a, normal);
-                            let b0: f64 = dot(b, normal);
-                            if (((a0 <= y) as i32) == ((b0 <= y) as i32)) {
-                                {
-                                    j = {
-                                        let old = i;
-                                        i += 1;
-                                        old
-                                    };
-                                    continue 'cycle3;
-                                }
-                            }
-                            (*cuts.offset({
-                                let old = count0;
-                                count0 += 1;
-                                old
-                            } as isize)) =
-                                dot(a, axis) + ((y - a0) / (b0 - a0)) * dot(sub(b, a), axis);
-                        }
-                        j = {
-                            let old = i;
-                            i += 1;
-                            old
-                        };
-                    }
-                }
-                qsort(
-                    cuts as *mut c_void,
-                    count0 as usize,
-                    size_of::<f64>(),
-                    compare_intersections as *mut c_void,
-                );
-                let origin: V = mul(normal, y);
-                {
-                    let mut i: i32 = 1;
-                    while i < count0 {
-                        segment(
-                            d,
-                            add(origin, mul(axis, *cuts.offset((i - 1) as isize))),
-                            add(origin, mul(axis, *cuts.offset(i as isize))),
-                            ink,
-                            1,
-                        );
-                        i += 2;
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    free(cuts as *mut c_void);
+    (*d).hatch_budget = budget;
 }
 
 unsafe extern "C" fn imported_primitive(ctx: *mut c_void, e: *mut ImportElement) -> bool {
@@ -7369,30 +7317,25 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: *mut V, n: i32, pattern: i32, c:
         );
         return;
     }
-    let mut small: [tagPOINT; 96] = [tagPOINT::default(); 96];
-    let p: *mut tagPOINT =
-        ((if (n <= ((size_of::<[tagPOINT; 96]>() / size_of::<tagPOINT>()) as i32)) {
-            ((&raw mut small as *mut tagPOINT) as *mut c_void)
-        } else {
-            resize(null_mut::<c_void>(), ((n as usize) * size_of::<tagPOINT>()))
-        }) as *mut tagPOINT);
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            (*p.offset(j as isize)) = pixel(*vertices.offset(j as isize));
-            j += 1;
-        }
+    let vertices = raw_slice(vertices, n);
+    let mut small = [tagPOINT::default(); 96];
+    let mut large;
+    let pixels = if vertices.len() <= small.len() {
+        &mut small[..vertices.len()]
+    } else {
+        large = vec![tagPOINT::default(); vertices.len()];
+        &mut large[..]
+    };
+    for (slot, &point) in pixels.iter_mut().zip(vertices) {
+        *slot = pixel(point);
     }
     let brush: *mut c_void = CreateHatchBrush(pattern, display_color(d, c));
     let old: *mut c_void = SelectObject((*d).dc, brush);
     let pen: *mut c_void = SelectObject((*d).dc, GetStockObject(8));
-    Polygon((*d).dc, p, n);
+    Polygon((*d).dc, pixels.as_mut_ptr(), pixels.len() as i32);
     SelectObject((*d).dc, old);
     SelectObject((*d).dc, pen);
     DeleteObject(brush);
-    if p != (&raw mut small as *mut tagPOINT) {
-        free(p as *mut c_void);
-    }
 }
 
 unsafe fn elevation_mark(d: *mut Draw, p: V, radius: f64, c: u32, reference: bool) {
@@ -7581,16 +7524,15 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
     let mut box_: [V; 4] = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
     let show: bool = object_visible(plan(), t, c"terrain".as_ptr().cast_mut(), false);
     if (show as i32) != 0 && (count(per) >= 3 || (b.valid as i32) != 0) {
-        let q: *mut V = if count(per) >= 3 {
-            points(per)
+        let mut outline;
+        let vertices = if count(per) >= 3 {
+            outline = points(per);
+            outline.as_mut_slice()
         } else {
-            (&raw mut box_ as *mut V)
+            &mut box_[..]
         };
-        let n: i32 = if q == (&raw mut box_ as *mut V) {
-            4
-        } else {
-            count(per)
-        };
+        let q = vertices.as_mut_ptr();
+        let n = vertices.len() as i32;
         owner(d, t);
         let dash: i32 = (*d).dash;
         (*d).dash = if (is(
@@ -7655,9 +7597,6 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                 13,
                 c,
             );
-        }
-        if q != (&raw mut box_ as *mut V) {
-            free(q as *mut c_void);
         }
     }
     if !cleared
@@ -7734,18 +7673,18 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                                     }
                                 }
                             }
-                            let q: *mut V = points(pts);
+                            let mut q = points(pts);
                             let n: i32 = count(pts);
                             let col: u32 = rgb(7031334u32);
                             if k == 0 {
-                                modifier_plan(d, o, q, n);
+                                modifier_plan(d, o, q.as_mut_ptr(), n);
                             } else if n >= 2 {
                                 let total: f64 = site_path_length(pts, closed);
                                 let dash: i32 = (*d).dash;
                                 (*d).dash = if k == 2 { 2 } else { 3 };
                                 path(
                                     d,
-                                    q,
+                                    q.as_mut_ptr(),
                                     n,
                                     closed,
                                     col,
@@ -7806,7 +7745,7 @@ unsafe fn terrain_plan(d: *mut Draw, t: *mut Json) {
                                     }
                                 }
                             }
-                            free(q as *mut c_void);
+
                             drop(pts);
                         }
                         i += 1;
@@ -7998,14 +7937,14 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
         return;
     }
     let closed: bool = (flag(o, c"closed".as_ptr().cast_mut()) as i32) != 0 && n >= 3;
-    let q: *mut V = points(pts);
+    let mut q = points(pts);
     let ink: u32 = rgb(9190186u32);
     let dash: i32 = (*d).dash;
     (*d).dash = 3;
-    path(d, q, n, closed, ink, 4294967295u32, 2);
+    path(d, q.as_mut_ptr(), n, closed, ink, 4294967295u32, 2);
     (*d).dash = dash;
     let area: f64 = if (closed as i32) != 0 {
-        ring_area(q, n)
+        ring_area(q.as_mut_ptr(), n)
     } else {
         0.0f64
     };
@@ -8082,7 +8021,7 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
                     let mut k: i32 = 0;
                     while (k < ((size_of::<[V; 12]>() / size_of::<V>()) as i32)) {
                         mark[k as usize] = add(
-                            *q.offset(j as isize),
+                            q[j as usize],
                             rotate(
                                 v(3.2f64 / tool_zoom(), 0.0f64),
                                 ((2.0f64 * 3.141592653589793f64 * (k as f64))
@@ -8104,8 +8043,8 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
                 if j == n - 1 && !closed {
                     break 'cycle2;
                 }
-                let a: V = *q.offset(j as isize);
-                let b: V = *q.offset(((j + 1) % n) as isize);
+                let a: V = q[j as usize];
+                let b: V = q[((j + 1) % n) as usize];
                 let mut u: V = unit(sub(b, a));
                 let len: f64 = dist(a, b);
                 if !option(o, c"showBearings".as_ptr().cast_mut(), true) || len < 1.0f64 {
@@ -8174,7 +8113,7 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
     }
     styled_caption(
         d,
-        add(*q.offset(0isize), v(space * 2.0f64, (-space) * 1.1f64)),
+        add(q[0], v(space * 2.0f64, (-space) * 1.1f64)),
         c"P.O.B.".as_ptr().cast_mut(),
         px((size as f64) * 0.85f64),
         ink,
@@ -8184,7 +8123,7 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
         false,
     );
     if closed {
-        let center: V = parcel_label(q, n, area, space);
+        let center: V = parcel_label(q.as_mut_ptr(), n, area, space);
         let mut measure: [i8; 64] = [0; 64];
         let mut land: [i8; 64] = [0; 64];
         format_area(&raw mut measure as *mut i8, fabs(area), units(plan()));
@@ -8234,12 +8173,11 @@ unsafe fn property_plan(d: *mut Draw, o: *mut Json) {
             true,
         );
     }
-    free(q as *mut c_void);
 }
 
 unsafe fn site_preview_plan(d: *mut Draw, pts: *mut Json) {
     let outline: *mut Json = site_preview(pts);
-    let q: *mut V = points(outline);
+    let mut q = points(outline);
     let closed: bool = (site_shape_tool(app.variant) as i32) != 0
         || app.variant == DRIVE
         || app.variant == SIDEWALK
@@ -8250,7 +8188,7 @@ unsafe fn site_preview_plan(d: *mut Draw, pts: *mut Json) {
     (*d).dash = 4;
     path(
         d,
-        q,
+        q.as_mut_ptr(),
         count(outline),
         closed,
         palette.line,
@@ -8262,7 +8200,7 @@ unsafe fn site_preview_plan(d: *mut Draw, pts: *mut Json) {
         1,
     );
     (*d).dash = dash;
-    free(q as *mut c_void);
+
     drop(outline);
 }
 
@@ -8309,17 +8247,16 @@ unsafe fn fence_plan(d: *mut Draw, o: *mut Json) {
         })
     };
     if layout.n == 0 {
-        let p: *mut V = points(get(o, c"pts".as_ptr().cast_mut()));
+        let mut p = points(get(o, c"pts".as_ptr().cast_mut()));
         path(
             d,
-            p,
+            p.as_mut_ptr(),
             count(get(o, c"pts".as_ptr().cast_mut())),
             flag(o, c"closed".as_ptr().cast_mut()),
             col,
             4294967295u32,
             1,
         );
-        free(p as *mut c_void);
     }
     {
         let mut j: i32 = 0;
@@ -8490,7 +8427,7 @@ unsafe fn site_plan(d: *mut Draw) {
                             owner(d, o);
                             if k == 0 {
                                 let ring: *mut Json = site_polygon(o);
-                                let q: *mut V = points(ring);
+                                let mut q = points(ring);
                                 let base: u32 = plan_color(
                                     app.lib,
                                     plan(),
@@ -8500,7 +8437,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                 let fill: u32 = rgb(((base >> 1) & 8355711u32) + 8355711u32);
                                 path(
                                     d,
-                                    q,
+                                    q.as_mut_ptr(),
                                     count(ring),
                                     true,
                                     ((((111u8 as i32) | (((104u8 as u16) as i32) << 8)) as u32)
@@ -8515,18 +8452,18 @@ unsafe fn site_plan(d: *mut Draw) {
                                 if count(ring) != 0 {
                                     caption(
                                         d,
-                                        *q.offset(0isize),
+                                        q[0],
                                         text(o, c"label".as_ptr().cast_mut()),
                                         12,
                                         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
                                             | ((38u8 as u32) << 16)),
                                     );
                                 }
-                                free(q as *mut c_void);
+
                                 drop(ring);
                             } else if k == 1 {
                                 let line: *mut Json = site_path(o, false);
-                                let q: *mut V = points(line);
+                                let mut q = points(line);
                                 let w: i32 = px(clamp(
                                     num(o, c"thickness".as_ptr().cast_mut()) * tool_zoom(),
                                     1.0f64,
@@ -8534,7 +8471,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                 ));
                                 path(
                                     d,
-                                    q,
+                                    q.as_mut_ptr(),
                                     count(line),
                                     false,
                                     ((((98u8 as i32) | (((85u8 as u16) as i32) << 8)) as u32)
@@ -8545,7 +8482,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                 if !(*d).dc.is_null() {
                                     path(
                                         d,
-                                        q,
+                                        q.as_mut_ptr(),
                                         count(line),
                                         false,
                                         ((((216u8 as i32) | (((211u8 as u16) as i32) << 8))
@@ -8597,7 +8534,7 @@ unsafe fn site_plan(d: *mut Draw) {
                                         }
                                     }
                                 }
-                                free(q as *mut c_void);
+
                                 drop(line);
                             } else if k == 3 {
                                 fence_plan(d, o);
@@ -8634,9 +8571,9 @@ unsafe fn locate_living(f: *mut Faces) {
         }
     }
     if !largest.is_null() && fabs(area) > 1e-06f64 {
-        let q: *mut V = points(largest);
+        let mut q = points(largest);
         let n: i32 = count(largest);
-        let c: V = polygon_label(q, n, area);
+        let c: V = polygon_label(q.as_mut_ptr(), n, area);
         let mut d: Draw = caption_obstacles();
         d.collect = true;
         {
@@ -8679,7 +8616,7 @@ unsafe fn locate_living(f: *mut Faces) {
                     'cycle4: while (j < ((size_of::<[f64; 5]>() / size_of::<f64>()) as i32)) {
                         {
                             let p: V = add(c, v(dx[j as usize], dy[i as usize]));
-                            if !inside(p, q, n) {
+                            if !inside(p, q.as_mut_ptr(), n) {
                                 {
                                     j += 1;
                                     continue 'cycle4;
@@ -8732,7 +8669,6 @@ unsafe fn locate_living(f: *mut Faces) {
             }
         }
         (*f).living_valid = true;
-        free(q as *mut c_void);
     }
     drop(rings);
 }
@@ -8858,47 +8794,30 @@ unsafe fn header_lines(d: *mut Draw, ops: *mut Json) {
 
 /* Use the same direction, inset and beam spacing as the 3D ceiling. */
 
-unsafe fn ceiling_span(d: *mut Draw, q: *mut V, n: i32, normal: V, offset: f64, half_width: f64) {
-    let dir: V = perp(normal);
-    let origin: V = mul(normal, offset);
-    let ring: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            push(ring, point(*q.offset(i as isize)));
-            i += 1;
-        }
+unsafe fn ceiling_span(d: *mut Draw, points: &[V], normal: V, offset: f64, half_width: f64) {
+    if !(3..=8192).contains(&points.len()) {
+        return;
     }
-    let spans: *mut Range1 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<Range1>())) as *mut Range1);
-    let runs: i32 = ring_spans(
-        ring,
+    let dir = perp(normal);
+    let origin = mul(normal, offset);
+    let spans = crate::geometry::line_spans(
+        points.iter().copied(),
         origin,
-        dir,
-        -1000000000.0f64,
-        1000000000.0f64,
-        spans,
-        n,
+        unit(dir),
+        Range1 { lo: -1e9, hi: 1e9 },
+        points.len(),
     );
-    (*d).dash = if half_width > 0.0f64 { 1 } else { 3 };
-    {
-        let mut i: i32 = 0;
-        while i < runs {
-            {
-                let a: V = add(origin, mul(dir, (*spans.offset(i as isize)).lo));
-                let b: V = add(origin, mul(dir, (*spans.offset(i as isize)).hi));
-                let off: V = mul(normal, half_width);
-                segment(d, add(a, off), add(b, off), rgb(7104347u32), 1);
-                if half_width > 0.0f64 {
-                    segment(d, sub(a, off), sub(b, off), rgb(7104347u32), 1);
-                }
-            }
-            i += 1;
+    (*d).dash = if half_width > 0.0 { 1 } else { 3 };
+    for span in spans {
+        let a = add(origin, mul(dir, span.lo));
+        let b = add(origin, mul(dir, span.hi));
+        let off = mul(normal, half_width);
+        segment(d, add(a, off), add(b, off), rgb(7104347), 1);
+        if half_width > 0.0 {
+            segment(d, sub(a, off), sub(b, off), rgb(7104347), 1);
         }
     }
     (*d).dash = 0;
-    free(spans as *mut c_void);
-    drop(ring);
 }
 
 unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) {
@@ -8916,15 +8835,16 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
         0.1f64,
         1200.0f64,
     );
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * 2usize * size_of::<V>()),
-    ) as *mut V);
-    let top: *mut V = q.offset(n as isize);
+    if n < 3 {
+        return;
+    }
+    let mut outlines = vec![V::default(); n as usize * 2];
+    let (q, top) = outlines.split_at_mut(n as usize);
     let ink: u32 = rgb(7104347u32);
-    if offset_ring((*r).p, n, width, q) {
+    let outline = raw_slice((*r).p, n);
+    if offset_outline(outline, width, q) {
         (*d).dash = 1;
-        path(d, q, n, true, ink, 4294967295u32, 1);
+        path(d, q.as_mut_ptr(), n, true, ink, 4294967295u32, 1);
         (*d).dash = 0;
         if (tray as i32) != 0
             && (is(
@@ -8933,9 +8853,8 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
                 c"sloped".as_ptr().cast_mut(),
             ) as i32)
                 != 0
-            && (offset_ring(
-                (*r).p,
-                n,
+            && offset_outline(
+                outline,
                 width
                     + clamp(
                         number(spec, c"trayRise".as_ptr().cast_mut(), 12.0f64),
@@ -8943,16 +8862,15 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
                         1200.0f64,
                     ),
                 top,
-            ) as i32)
-                != 0
+            )
         {
             (*d).dash = 1;
-            path(d, top, n, true, ink, 4294967295u32, 1);
+            path(d, top.as_mut_ptr(), n, true, ink, 4294967295u32, 1);
             (*d).dash = 0;
             {
                 let mut j: i32 = 0;
                 while j < n {
-                    segment(d, *q.offset(j as isize), *top.offset(j as isize), ink, 1);
+                    segment(d, q[j as usize], top[j as usize], ink, 1);
                     j += 1;
                 }
             }
@@ -8978,7 +8896,6 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
                                 ceiling_span(
                                     d,
                                     q,
-                                    n,
                                     axis,
                                     lo + ((hi - lo) * (j as f64)) / (divisions as f64),
                                     width * 0.5f64,
@@ -8993,7 +8910,6 @@ unsafe fn ceiling_grid(d: *mut Draw, r: *mut Room, spec: *mut Json, tray: bool) 
             }
         }
     }
-    free(q as *mut c_void);
 }
 
 unsafe fn ceiling_arrow(d: *mut Draw, r: *mut Room, a: V, b: V, head: f64) {
@@ -9060,7 +8976,7 @@ unsafe fn vault_guides(d: *mut Draw, r: *mut Room, spec: *mut Json, vaulted: boo
             false,
         );
     } else {
-        ceiling_span(d, (*r).p, (*r).n, axis, lo + t * 0.5f64, 0.0f64);
+        ceiling_span(d, raw_slice((*r).p, (*r).n), axis, lo + t * 0.5f64, 0.0f64);
         {
             let mut j: i32 = -1i32;
             while j <= 1 {
@@ -9117,9 +9033,9 @@ unsafe fn ceiling_source(r: *mut Room) -> *mut i8 {
                         continue 'cycle2;
                     }
                 }
-                let q: *mut V = points(ring);
-                let hit: bool = overlaps_room(r, q, count(ring));
-                free(q as *mut c_void);
+                let mut q = points(ring);
+                let hit: bool = overlaps_room(r, q.as_mut_ptr(), count(ring));
+
                 if hit {
                     return c"CATHEDRAL CLG (ROOF)".as_ptr().cast_mut();
                 }
@@ -9870,10 +9786,10 @@ unsafe fn foundation_plan(d: *mut Draw) {
             while i < count(rings) {
                 {
                     let ring: *mut Json = at(rings, i);
-                    let q: *mut V = points(ring);
+                    let mut q = points(ring);
                     path(
                         d,
-                        q,
+                        q.as_mut_ptr(),
                         count(ring),
                         true,
                         ((((131u8 as i32) | (((127u8 as u16) as i32) << 8)) as u32)
@@ -9884,19 +9800,15 @@ unsafe fn foundation_plan(d: *mut Draw) {
                     if (is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) as i32) != 0
                         && (visible(p, c"footings".as_ptr().cast_mut(), false) as i32) != 0
                     {
-                        let inner: *mut V = (resize(
-                            null_mut::<c_void>(),
-                            ((count(ring) as usize) * size_of::<V>()),
-                        ) as *mut V);
-                        if offset_ring(
-                            q,
-                            count(ring),
+                        let mut inner = vec![V::default(); q.len()];
+                        if offset_outline(
+                            &q,
                             number(f, c"footingWidth".as_ptr().cast_mut(), 16.0f64),
-                            inner,
+                            &mut inner,
                         ) {
                             path(
                                 d,
-                                inner,
+                                inner.as_mut_ptr(),
                                 count(ring),
                                 true,
                                 ((((148u8 as i32) | (((145u8 as u16) as i32) << 8)) as u32)
@@ -9905,9 +9817,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                                 1,
                             );
                         }
-                        free(inner as *mut c_void);
                     }
-                    free(q as *mut c_void);
                 }
                 i += 1;
             }
@@ -10057,11 +9967,11 @@ unsafe fn foundation_plan(d: *mut Draw) {
                             }
                         }
                         owner(d, o);
-                        let q: *mut V = points(pts);
+                        let mut q = points(pts);
                         let n: i32 = count(pts);
                         path(
                             d,
-                            q,
+                            q.as_mut_ptr(),
                             n,
                             true,
                             ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32)
@@ -10080,19 +9990,16 @@ unsafe fn foundation_plan(d: *mut Draw) {
                             && !foot.is_null()
                             && (visible(p, c"footings".as_ptr().cast_mut(), false) as i32) != 0
                         {
-                            let edge: *mut V =
-                                (resize(null_mut::<c_void>(), (size_of::<V>() * (n as usize)))
-                                    as *mut V);
-                            if offset_ring(
-                                q,
-                                n,
+                            let mut edge = vec![V::default(); q.len()];
+                            if offset_outline(
+                                &q,
                                 num(foot, c"width".as_ptr().cast_mut())
                                     - num(foot, c"offset".as_ptr().cast_mut()),
-                                edge,
+                                &mut edge,
                             ) {
                                 path(
                                     d,
-                                    edge,
+                                    edge.as_mut_ptr(),
                                     n,
                                     true,
                                     ((((137u8 as i32) | (((132u8 as u16) as i32) << 8)) as u32)
@@ -10102,17 +10009,16 @@ unsafe fn foundation_plan(d: *mut Draw) {
                                 );
                             }
                             if num(foot, c"offset".as_ptr().cast_mut()) != 0.0
-                                && (offset_ring(
-                                    q,
-                                    n,
+                                && (offset_outline(
+                                    &q,
                                     -num(foot, c"offset".as_ptr().cast_mut()),
-                                    edge,
+                                    &mut edge,
                                 ) as i32)
                                     != 0
                             {
                                 path(
                                     d,
-                                    edge,
+                                    edge.as_mut_ptr(),
                                     n,
                                     true,
                                     ((((137u8 as i32) | (((132u8 as u16) as i32) << 8)) as u32)
@@ -10121,9 +10027,7 @@ unsafe fn foundation_plan(d: *mut Draw) {
                                     1,
                                 );
                             }
-                            free(edge as *mut c_void);
                         }
-                        free(q as *mut c_void);
                     }
                     i += 1;
                 }
@@ -10858,10 +10762,10 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
             {
                 let b: Basin = basins[j as usize];
                 let pts: *mut Json = basin_outline(c, b, 0.0f64);
-                let q: *mut V = points(pts);
+                let mut q = points(pts);
                 path(
                     d,
-                    q,
+                    q.as_mut_ptr(),
                     count(pts),
                     true,
                     ink,
@@ -10869,7 +10773,7 @@ unsafe fn cabinet_plan(d: *mut Draw, o: *mut Json) {
                         | ((227u8 as u32) << 16)),
                     1,
                 );
-                free(q as *mut c_void);
+
                 drop(pts);
                 if b.show_faucet {
                     let tap: V = cabinet_xy(c, b.faucet.x, b.faucet.y);
@@ -11129,11 +11033,11 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                         o
                     }),
                 );
-                let q: *mut V = points((*t).outline);
+                let mut q = points((*t).outline);
                 let n: i32 = count((*t).outline);
                 path(
                     d,
-                    q,
+                    q.as_mut_ptr(),
                     n,
                     true,
                     edge,
@@ -11149,13 +11053,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                     let mut j: i32 = 0;
                     while !(*t).waterfall.is_null() && j < n {
                         if *(*t).waterfall.offset(j as isize) {
-                            segment(
-                                d,
-                                *q.offset(j as isize),
-                                *q.offset(((j + 1) % n) as isize),
-                                edge,
-                                3,
-                            );
+                            segment(d, q[j as usize], q[((j + 1) % n) as usize], edge, 3);
                         }
                         j += 1;
                     }
@@ -11165,7 +11063,7 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                     {
                         let mut j: i32 = 0;
                         while j < n {
-                            include(&raw mut box_, *q.offset(j as isize));
+                            include(&raw mut box_, q[j as usize]);
                             j += 1;
                         }
                     }
@@ -11177,7 +11075,6 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                         edge,
                     );
                 }
-                free(q as *mut c_void);
             }
             i += 1;
         }
@@ -11199,10 +11096,10 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                 }
                 owner(d, o);
                 let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-                let q: *mut V = points(pts);
+                let mut q = points(pts);
                 path(
                     d,
-                    q,
+                    q.as_mut_ptr(),
                     count(pts),
                     true,
                     edge,
@@ -11210,7 +11107,6 @@ unsafe fn kitchen_plan(d: *mut Draw) {
                         | ((255u8 as u32) << 16)),
                     1,
                 );
-                free(q as *mut c_void);
             }
             i += 1;
         }
@@ -11805,12 +11701,12 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                                         continue 'cycle2;
                                     }
                                 }
-                                let q: *mut V = points(loop_);
-                                path(d, q, n, true, shade, fill, 1);
+                                let mut q = points(loop_);
+                                path(d, q.as_mut_ptr(), n, true, shade, fill, 1);
                                 if !(*d).writer.is_null() {
                                     dxf_pattern(
                                         (*d).writer,
-                                        q,
+                                        q.as_mut_ptr(),
                                         n,
                                         shade,
                                         (-3.141592653589793f64) * 0.25f64,
@@ -11818,19 +11714,7 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                                         false,
                                     );
                                 } else if !(*d).dc.is_null() && !(*d).measuring && !(*d).selected {
-                                    let poly: *mut tagPOINT = (resize(
-                                        null_mut::<c_void>(),
-                                        ((n as usize) * size_of::<tagPOINT>()),
-                                    )
-                                        as *mut tagPOINT);
-                                    {
-                                        let mut k: i32 = 0;
-                                        while k < n {
-                                            (*poly.offset(k as isize)) =
-                                                pixel(*q.offset(k as isize));
-                                            k += 1;
-                                        }
-                                    }
+                                    let mut poly: Vec<_> = q.iter().map(|&p| pixel(p)).collect();
                                     let br: *mut c_void = CreateHatchBrush(
                                         3,
                                         (if (app.monochrome as i32) != 0 {
@@ -11844,14 +11728,12 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                                     let old: *mut c_void = SelectObject((*d).dc, br);
                                     let pen: *mut c_void = SelectObject((*d).dc, GetStockObject(8));
                                     let mode: i32 = SetBkMode((*d).dc, 1);
-                                    Polygon((*d).dc, poly, n);
+                                    Polygon((*d).dc, poly.as_mut_ptr(), n);
                                     SetBkMode((*d).dc, mode);
                                     SelectObject((*d).dc, pen);
                                     SelectObject((*d).dc, old);
                                     DeleteObject(br);
-                                    free(poly as *mut c_void);
                                 }
-                                free(q as *mut c_void);
                             }
                             j += 1;
                         }
@@ -13408,17 +13290,16 @@ unsafe fn draw_all(d: *mut Draw) {
                     }
                     owner_layer(d, o, c"roof".as_ptr().cast_mut());
                     let pts: *mut Json = get(r, c"outline".as_ptr().cast_mut());
-                    let q: *mut V = points(pts);
+                    let mut q = points(pts);
                     pitch_arrow(
                         d,
                         r,
-                        q,
+                        q.as_mut_ptr(),
                         count(pts),
                         ((((77u8 as i32) | (((91u8 as u16) as i32) << 8)) as u32)
                             | ((120u8 as u32) << 16)),
                         flag(settings(plan()), c"roofPitchDegrees".as_ptr().cast_mut()),
                     );
-                    free(q as *mut c_void);
                 }
                 i += 1;
             }
@@ -16607,45 +16488,17 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 }
                 drop(draft);
             } else if !ring.is_null() {
-                let mut q: *mut V = points(ring);
-                let mut n: i32 = count(ring);
-                if app.handle >= 100 {
-                    let mut index: i32 = (app.handle - 100) / 2;
-                    if index < n {
-                        if (app.handle % 2) != 0 {
-                            q = (resize(
-                                q as *mut c_void,
-                                (((n as usize) + 1usize) * size_of::<V>()),
-                            ) as *mut V);
-                            memmove(
-                                q.offset(index as isize).offset(2isize) as *mut c_void,
-                                q.offset(index as isize).offset(1isize) as *mut c_void,
-                                (((n as usize) - (index as usize) - 1usize) * size_of::<V>()),
-                            );
-                            index += 1;
-                            n += 1;
-                        }
-                        (*q.offset(index as isize)) = b;
-                    }
-                } else {
-                    {
-                        let mut j: i32 = 0;
-                        while j < n {
-                            (*q.offset(j as isize)) = add(*q.offset(j as isize), sub(b, a));
-                            j += 1;
-                        }
-                    }
-                }
+                let mut q = points(ring);
+                preview_ring(&mut q, app.handle, a, b);
                 path(
                     &raw mut d,
-                    q,
-                    n,
+                    q.as_mut_ptr(),
+                    q.len() as i32,
                     !open_edit_path(app.sel),
                     palette.line,
-                    4294967295u32,
+                    u32::MAX,
                     2,
                 );
-                free(q as *mut c_void);
             } else if !app.drag_copy && (kitchen_item(app.sel) as i32) != 0 {
                 let draft: *mut Json = copy(app.sel);
                 let fits: bool = drag_kitchen_item(draft, sub(b, a), app.drag_ctrl, app.drag_shift);
@@ -17453,5 +17306,61 @@ mod path_tests {
         assert!(!label_clear(boxes, &mut more, label(10.5, false)));
         assert_eq!(more, 3);
         assert_eq!(*budget, 0);
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+    #[test]
+    fn drag_inserts_after_last_vertex_and_ignores_stale_handles() {
+        let mut q = vec![v(0., 0.), v(2., 0.)];
+        preview_ring(&mut q, 103, V::default(), v(3., 4.));
+        preview_ring(&mut q, 102, V::default(), v(4., 5.));
+        preview_ring(&mut q, i32::MAX, V::default(), V::default());
+        preview_ring(&mut q, 0, v(1., 1.), v(2., 0.));
+        assert_eq!(
+            q.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(),
+            [(1., -1.), (5., 4.), (4., 3.)]
+        );
+    }
+
+    #[test]
+    fn duct_offsets_include_corners_and_reversals() {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        offset_sides(
+            &[v(0., 0.), v(4., 0.), v(4., 8.), v(4., 0.)],
+            1.,
+            |_, a, b| {
+                left.push(a);
+                right.push(b)
+            },
+        );
+        assert!(dist(left[1], v(3., 1.)) < 1e-9);
+        assert!(dist(right[1], v(5., -1.)) < 1e-9);
+        assert!(dist(left[2], v(3., 8.)) < 1e-9);
+        assert!(dist(right[3], v(3., 0.)) < 1e-9);
+    }
+
+    #[test]
+    fn concave_hatch_pairs_edges_and_obeys_work_limit() {
+        let q = [
+            v(0., 0.),
+            v(6., 0.),
+            v(6., 4.),
+            v(4., 4.),
+            v(4., 2.),
+            v(2., 2.),
+            v(2., 4.),
+            v(0., 4.),
+        ];
+        let mut budget = 16;
+        let mut rows = Vec::new();
+        assert!(hatch_lines(&q, 0., 1., 1., &mut budget, |a, b| rows
+            .push((a.x, b.x, a.y))));
+        assert_eq!(rows, [(0., 6., 0.), (0., 2., 2.), (4., 6., 2.)]);
+        assert_eq!(budget, 0);
+        assert!(!hatch_lines(&q, 0., 1., 1., &mut budget, |_, _| panic!()));
     }
 }

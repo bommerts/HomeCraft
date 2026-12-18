@@ -1571,120 +1571,46 @@ pub unsafe extern "C" fn build_polygon(center: V, sides: i32, by: *mut i8, size:
 /* A loose end can meet another loose end, or meet a wall at a T.
 Leave already joined endpoints and the centers of openings in place. */
 
-unsafe fn connected(walls: *mut Json, w: *mut Json, p: V) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if (w != o
-                    && (is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(w, c"levelId".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                    && dist(
-                        p,
-                        closest(
-                            p,
-                            pt(o, c"a".as_ptr().cast_mut()),
-                            pt(o, c"b".as_ptr().cast_mut()),
-                        ),
-                    ) < 0.5f64)
-                {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
+pub(crate) fn wall_joint_at(walls: PlanRef<'_>, w: PlanRef<'_>, p: V) -> bool {
+    let level = w.text(c"levelId");
+    walls.children().any(|o| {
+        !w.same_node(o)
+            && o.is(c"levelId", level)
+            && dist(p, closest(p, o.point(c"a"), o.point(c"b"))) < 0.5
+    })
 }
 
-unsafe fn carried_on(walls: *mut Json, w: *mut Json, q: V) -> bool {
-    let u: V = unit(sub(
-        q,
-        pt(
-            w,
-            if dist(q, pt(w, c"a".as_ptr().cast_mut())) < 0.01f64 {
-                c"b".as_ptr().cast_mut()
-            } else {
-                c"a".as_ptr().cast_mut()
-            },
-        ),
-    ));
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if o == w
-                    || !is(
-                        o,
-                        c"levelId".as_ptr().cast_mut(),
-                        text(w, c"levelId".as_ptr().cast_mut()),
-                    )
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle2: while k < 2 {
-                        {
-                            if dist(
-                                q,
-                                pt(
-                                    o,
-                                    if k != 0 {
-                                        c"b".as_ptr().cast_mut()
-                                    } else {
-                                        c"a".as_ptr().cast_mut()
-                                    },
-                                ),
-                            ) >= 0.01f64
-                            {
-                                {
-                                    k += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let d: V = unit(sub(
-                                pt(
-                                    o,
-                                    if k != 0 {
-                                        c"a".as_ptr().cast_mut()
-                                    } else {
-                                        c"b".as_ptr().cast_mut()
-                                    },
-                                ),
-                                q,
-                            ));
-                            if dot(u, d) > 0.0f64 && fabs(cross(u, d)) < 0.0001f64 {
-                                return true;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
+fn carried_on(walls: PlanRef<'_>, w: PlanRef<'_>, q: V) -> bool {
+    let other = if dist(q, w.point(c"a")) < 0.01 {
+        c"b"
+    } else {
+        c"a"
+    };
+    let u = unit(sub(q, w.point(other)));
+    walls.children().any(|o| {
+        if o.same_node(w) || !o.is(c"levelId", w.text(c"levelId")) {
+            return false;
         }
-    }
-    return false;
+        let a = o.point(c"a");
+        let b = o.point(c"b");
+        [(a, b), (b, a)].into_iter().any(|(start, end)| {
+            if dist(q, start) >= 0.01 {
+                return false;
+            }
+            let d = unit(sub(end, q));
+            dot(u, d) > 0.0 && fabs(cross(u, d)) < 0.0001
+        })
+    })
 }
 
 unsafe fn along_wall(walls: *mut Json, wall: *mut Json, q: V) -> bool {
     let a: V = pt(wall, c"a".as_ptr().cast_mut());
     let b: V = pt(wall, c"b".as_ptr().cast_mut());
     if dist(q, a) < 1e-08f64 {
-        return carried_on(walls, wall, a);
+        return carried_on(PlanRef::from_raw(walls), PlanRef::from_raw(wall), a);
     }
     if dist(q, b) < 1e-08f64 {
-        return carried_on(walls, wall, b);
+        return carried_on(PlanRef::from_raw(walls), PlanRef::from_raw(wall), b);
     }
     return true;
 }
@@ -1820,7 +1746,7 @@ pub unsafe extern "C" fn repair_connections(p: *mut Json, level: *mut i8, tolera
                                     c"b".as_ptr().cast_mut()
                                 },
                             );
-                            if connected(walls, w, pt0) {
+                            if wall_joint_at(PlanRef::from_raw(walls), PlanRef::from_raw(w), pt0) {
                                 {
                                     end += 1;
                                     continue 'cycle2;
@@ -1869,7 +1795,13 @@ pub unsafe extern "C" fn repair_connections(p: *mut Json, level: *mut i8, tolera
                                                     let q: V = if k != 0 { b } else { a };
                                                     let d: f64 = dist(pt0, q);
                                                     if d >= best
-                                                        || (connected(walls, o, q) as i32) != 0
+                                                        || (wall_joint_at(
+                                                            PlanRef::from_raw(walls),
+                                                            PlanRef::from_raw(o),
+                                                            q,
+                                                        )
+                                                            as i32)
+                                                            != 0
                                                     {
                                                         {
                                                             k += 1;

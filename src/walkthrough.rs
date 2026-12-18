@@ -1,23 +1,526 @@
 use crate::*;
+use std::ffi::CStr;
+
+/// Fields of a key frame, in the order of EYE, PITCH and HEADING.
+const TRACKS: [&CStr; 3] = [c"eyeHeight", c"pitch", c"angle"];
+
+/// Most vertices on one smoothed path.
+const PATH_LIMIT: usize = 65536;
+
+/// Tallest step a walker can take up or down without stairs.
+const STEP_LIMIT: f64 = 14.0001;
+
 fn blend(a: V, b: V, ta: f64, tb: f64, t: f64) -> V {
-    return add(a, mul(sub(b, a), (t - ta) / (tb - ta)));
+    add(a, mul(sub(b, a), (t - ta) / (tb - ta)))
 }
 
 fn spline(a: V, b: V, c: V, d: V, frac: f64) -> V {
-    let t1: f64 = sqrt(dist(a, b));
-    let t2: f64 = t1 + sqrt(dist(b, c));
-    let t3: f64 = t2 + sqrt(dist(c, d));
-    let t: f64 = t1 + frac * (t2 - t1);
-    let ab: V = blend(a, b, 0.0f64, t1, t);
-    let bc: V = blend(b, c, t1, t2, t);
-    let cd: V = blend(c, d, t2, t3, t);
-    return blend(
-        blend(ab, bc, 0.0f64, t2, t),
+    let t1 = dist(a, b).sqrt();
+    let t2 = t1 + dist(b, c).sqrt();
+    let t3 = t2 + dist(c, d).sqrt();
+    let t = t1 + frac * (t2 - t1);
+    let ab = blend(a, b, 0.0, t1, t);
+    let bc = blend(b, c, t1, t2, t);
+    let cd = blend(c, d, t2, t3, t);
+    blend(
+        blend(ab, bc, 0.0, t2, t),
         blend(bc, cd, t1, t3, t),
         t1,
         t2,
         t,
-    );
+    )
+}
+
+/// A control point which survived the removal of repeated points.
+struct Control<'a> {
+    /// Position in the plan's own list of points.
+    index: i32,
+    point: PlanRef<'a>,
+}
+
+/// A path being calculated. Keys carry no plan pointers until they are
+/// published, and a closing key has no control point of its own.
+#[derive(Default)]
+struct Trace<'a> {
+    points: Vec<V>,
+    along: Vec<f64>,
+    keys: Vec<Key>,
+    controls: Vec<Control<'a>>,
+    length: f64,
+    duration: f64,
+    closed: bool,
+}
+
+const BLANK_KEY: Key = Key {
+    distance: 0.0,
+    arrival: 0.0,
+    departure: 0.0,
+    value: [0.0; 3],
+    speed: 0.0,
+    point: null_mut(),
+};
+
+impl<'a> Trace<'a> {
+    /// Smooth and time the path. A rejected path keeps what was calculated.
+    fn build(&mut self, walk: PlanRef<'a>) -> bool {
+        self.follow(walk) && self.length >= 1.0 && self.schedule(walk)
+    }
+
+    fn follow(&mut self, walk: PlanRef<'a>) -> bool {
+        let list = walk.field(c"points");
+        if !(2..=4096).contains(&list.count()) {
+            return false;
+        }
+        let mut corners: Vec<V> = Vec::with_capacity(list.count() as usize);
+        for index in 0..list.count() {
+            let point = list.at(index);
+            let p = point.xy();
+            if p.x.abs() > 10000000.0 || p.y.abs() > 10000000.0 {
+                return false;
+            }
+            if corners.last().map_or(true, |&q| dist(p, q) > 0.5) {
+                corners.push(p);
+                self.controls.push(Control { index, point });
+            }
+        }
+        if corners.len() < 2 {
+            return false;
+        }
+        let closed = walk.flag(c"closed");
+        if closed && corners.len() > 2 && dist(corners[0], corners[corners.len() - 1]) <= 0.5 {
+            corners.pop();
+            self.controls.pop();
+        }
+        let n = corners.len();
+        self.closed = closed && n > 2;
+        let legs = if self.closed { n } else { n - 1 };
+        self.keys = vec![BLANK_KEY; legs + 1];
+
+        let steps = |i: usize| (dist(corners[i], corners[(i + 1) % n]) / 3.0).ceil() as usize;
+        let mut capacity = 1;
+        for i in 0..legs {
+            if steps(i) > PATH_LIMIT - capacity {
+                return false;
+            }
+            capacity += steps(i);
+        }
+        self.points.reserve_exact(capacity);
+        self.along.reserve_exact(capacity);
+
+        let mut last = corners[0];
+        self.points.push(last);
+        self.along.push(0.0);
+        for i in 0..legs {
+            let b = corners[i];
+            let c = corners[(i + 1) % n];
+            // An open path extends straight past both ends.
+            let a = match i {
+                0 if self.closed => corners[n - 1],
+                0 => sub(mul(b, 2.0), c),
+                _ => corners[i - 1],
+            };
+            let d = if self.closed || i + 2 < n {
+                corners[(i + 2) % n]
+            } else {
+                sub(mul(c, 2.0), b)
+            };
+            let count = steps(i);
+            for k in 1..=count {
+                let p = if k == count {
+                    c
+                } else {
+                    spline(a, b, c, d, k as f64 / count as f64)
+                };
+                let gap = dist(last, p);
+                if gap < 0.0001 {
+                    continue;
+                }
+                self.length += gap;
+                self.along.push(self.length);
+                self.points.push(p);
+                last = p;
+            }
+            self.keys[i + 1].distance = self.length;
+        }
+        true
+    }
+
+    /// Set when the camera reaches and leaves every key, and where it looks.
+    fn schedule(&mut self, walk: PlanRef<'_>) -> bool {
+        let defaults = [walk.number(c"eyeHeight", 60.0), walk.num(c"pitch"), 0.0];
+        let mut speed = walk.number(c"speed", 36.0);
+        let mut angle = 0.0;
+        let last = self.keys.len() - 1;
+        for i in 0..=last {
+            let frame = self.controls.get(i).map(|c| c.point.field(c"key"));
+            let read = |name: &CStr, fallback: f64| {
+                frame.map_or(fallback, |frame| frame.number(name, fallback))
+            };
+            if i > 0 {
+                if speed <= 0.0 || speed > 100000.0 {
+                    return false;
+                }
+                self.duration += (self.keys[i].distance - self.keys[i - 1].distance) / speed;
+            }
+            let arrival = self.duration;
+            self.duration += clamp(read(c"pause", 0.0), 0.0, 86400.0);
+            let changed_speed = read(c"speed", 0.0);
+            if changed_speed > 0.0 {
+                speed = changed_speed;
+            }
+            let end = if i == 0 || !self.closed {
+                defaults
+            } else {
+                self.keys[0].value
+            };
+            let key = &mut self.keys[i];
+            key.arrival = arrival;
+            key.departure = self.duration;
+            key.speed = speed;
+            for (h, name) in TRACKS.into_iter().enumerate() {
+                let mut value = read(name, f64::NAN);
+                if value.is_finite() && h == HEADING as usize {
+                    angle += short_turn(value - angle);
+                    value = angle;
+                }
+                if !value.is_finite() && (i == 0 || i == last) {
+                    value = end[h];
+                }
+                key.value[h] = value;
+            }
+        }
+        for h in 0..TRACKS.len() {
+            fill_gaps(&mut self.keys, h);
+        }
+        self.duration > 0.0 && self.duration < 10000000.0
+    }
+}
+
+/// The same turn in degrees, by the shorter way around.
+fn short_turn(degrees: f64) -> f64 {
+    let d = degrees % 360.0;
+    if d > 180.0 {
+        d - 360.0
+    } else if d < -180.0 {
+        d + 360.0
+    } else {
+        d
+    }
+}
+
+/// Spread a setting evenly by distance over keys which do not define it.
+fn fill_gaps(keys: &mut [Key], track: usize) {
+    let mut from = 0;
+    for to in 1..keys.len() {
+        let b = keys[to];
+        if !b.value[track].is_finite() {
+            continue;
+        }
+        let a = keys[from];
+        for key in &mut keys[from + 1..to] {
+            let t = (key.distance - a.distance) / (b.distance - a.distance);
+            key.value[track] = a.value[track] + t * (b.value[track] - a.value[track]);
+        }
+        from = to;
+    }
+}
+
+/// The closest place on a path.
+#[derive(Clone, Copy)]
+struct Nearest {
+    gap: f64,
+    point: V,
+    along: f64,
+}
+
+/// The smoothed direction of the camera between frames.
+#[derive(Clone, Copy, Default)]
+struct Heading {
+    yaw: f64,
+    started: bool,
+}
+
+/// Settings which hold for a whole run.
+struct Shot {
+    elevation: f64,
+    /// A fixed point to look at, and its height above the floor.
+    focus: Option<(V, f64)>,
+}
+
+impl Shot {
+    fn read(plan: PlanRef<'_>, walk: PlanRef<'_>) -> Self {
+        let level = plan.field(c"levels").find_id(walk.text(c"levelId"));
+        let focus = walk.field(c"focus");
+        Self {
+            elevation: level.num(c"elevation"),
+            focus: (!focus.is_null()).then(|| {
+                let eye = walk.number(c"eyeHeight", 60.0);
+                (focus.xy(), walk.number(c"focusHeight", eye))
+            }),
+        }
+    }
+}
+
+/// A read-only view of a finished route.
+#[derive(Clone, Copy)]
+struct Course<'a> {
+    points: &'a [V],
+    along: &'a [f64],
+    feet: &'a [f64],
+    keys: &'a [Key],
+    length: f64,
+    duration: f64,
+    closed: bool,
+}
+
+/// # Safety
+/// A non-null pointer with a positive count must refer to that many
+/// initialized values which stay unchanged for the lifetime of the slice.
+unsafe fn route_slice<'a, T>(p: *const T, n: i32) -> &'a [T] {
+    match usize::try_from(n) {
+        // SAFETY: guaranteed by the caller.
+        Ok(n) if n > 0 && !p.is_null() => unsafe { core::slice::from_raw_parts(p, n) },
+        _ => &[],
+    }
+}
+
+impl<'a> Course<'a> {
+    /// # Safety
+    /// The route must be null or live, with arrays matching its counts. The
+    /// arrays must not change or be released while the view is in use. The
+    /// heading fields are not borrowed.
+    unsafe fn from_raw(r: *const Route) -> Self {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let r = if r.is_null() { Route::default() } else { *r };
+            Self {
+                points: route_slice(r.pts, r.n),
+                along: route_slice(r.cum, r.n),
+                feet: route_slice(r.feet, r.n),
+                keys: route_slice(r.keys, r.controls),
+                length: r.length,
+                duration: r.duration,
+                closed: r.closed,
+            }
+        }
+    }
+
+    /// The first vertex of the stretch holding a distance along the path.
+    /// There must be at least two vertices.
+    fn stretch(self, d: f64) -> usize {
+        self.along[1..self.along.len() - 1].partition_point(|&at| !(at > d))
+    }
+
+    /// A position and the direction of travel there.
+    fn position(self, d: f64) -> (V, V) {
+        if self.points.len() < 2 || self.along.len() < 2 || !(self.length > 0.0) {
+            return (v(0.0, 0.0), v(1.0, 0.0));
+        }
+        let d = if self.closed { d % self.length } else { d };
+        let d = clamp(d, 0.0, self.length);
+        let k = self.stretch(d);
+        let (a, b) = (self.points[k], self.points[k + 1]);
+        (
+            blend(a, b, self.along[k], self.along[k + 1], d),
+            unit(sub(b, a)),
+        )
+    }
+
+    /// The sampled walking surface, if this route has one.
+    fn ground(self, d: f64) -> Option<f64> {
+        if self.feet.len() < 2 || self.along.len() < 2 {
+            return None;
+        }
+        let d = if self.closed { d % self.length } else { d };
+        let k = self.stretch(d);
+        let (from, to) = (self.along[k], self.along[k + 1]);
+        let t = clamp((d - from) / (to - from).max(1e-8), 0.0, 1.0);
+        Some(self.feet[k] + (self.feet[k + 1] - self.feet[k]) * t)
+    }
+
+    /// Camera settings at a time, holding still during a pause.
+    fn sample(self, t: f64) -> Key {
+        let [first, rest @ ..] = self.keys else {
+            return BLANK_KEY;
+        };
+        let Some(inner) = rest.len().checked_sub(1) else {
+            return *first;
+        };
+        let k = rest[..inner].partition_point(|key| key.arrival <= t);
+        let (mut key, next) = (self.keys[k], self.keys[k + 1]);
+        if t <= key.departure {
+            return key;
+        }
+        if t >= next.arrival {
+            return next;
+        }
+        let f = (t - key.departure) / (next.arrival - key.departure);
+        key.distance += f * (next.distance - key.distance);
+        for (value, to) in key.value.iter_mut().zip(next.value) {
+            *value += f * (to - *value);
+        }
+        key
+    }
+
+    /// Eye and target at a time. `dt` is the time since the previous frame.
+    fn pose(self, shot: &Shot, heading: &mut Heading, time: f64, dt: f64) -> (V3, V3) {
+        use std::f64::consts::PI;
+        let key = self.sample(clamp(time, 0.0, self.duration));
+        let s = key.distance;
+        let (here, tangent) = self.position(s);
+        let feet = self.ground(s).unwrap_or(shot.elevation);
+        let eye = V3 {
+            x: here.x,
+            y: feet + key.value[EYE as usize],
+            z: here.y,
+        };
+        if let Some((focus, height)) = shot.focus {
+            let target = V3 {
+                x: focus.x,
+                y: feet + height,
+                z: focus.y,
+            };
+            return (eye, target);
+        }
+        // Look a few steps ahead, so the camera turns before each corner.
+        let mut ahead = if self.closed || s + 54.0 <= self.length {
+            sub(self.position(s + 54.0).0, here)
+        } else {
+            tangent
+        };
+        if length(ahead) < 0.0001 {
+            ahead = tangent;
+        }
+        let yaw = ahead.y.atan2(ahead.x);
+        if !heading.started || s <= 0.0 || dt <= 0.0 {
+            heading.yaw = yaw;
+        } else {
+            // SAFETY: a pure calculation on two numbers.
+            let delta = unsafe { remainder(yaw - heading.yaw, 2.0 * PI) };
+            heading.yaw += delta * (1.0 - (-7.0 * dt).exp());
+        }
+        heading.started = true;
+        let angle = heading.yaw - key.value[HEADING as usize] * PI / 180.0;
+        let pitch = clamp(key.value[PITCH as usize], -80.0, 80.0) * PI / 180.0;
+        let target = V3 {
+            x: eye.x + 100.0 * angle.cos(),
+            y: eye.y + 100.0 * pitch.tan(),
+            z: eye.z + 100.0 * angle.sin(),
+        };
+        (eye, target)
+    }
+
+    /// Rebuild the camera turn for an arbitrary slider position. Only the last
+    /// few seconds contribute appreciably to the exponential smoothing.
+    fn seek(self, shot: &Shot, heading: &mut Heading, time: f64, fps: i32) -> (V3, V3) {
+        let rate = clamp(f64::from(fps), 1.0, 120.0);
+        let time = clamp(time, 0.0, self.duration);
+        let last = (time * rate - 1e-8).ceil();
+        heading.started = false;
+        if shot.focus.is_none() {
+            let mut k = (last - 4.0 * rate).max(0.0);
+            while k < last {
+                self.pose(shot, heading, k / rate, 1.0 / rate);
+                k += 1.0;
+            }
+        }
+        self.pose(shot, heading, time, 1.0 / rate)
+    }
+
+    fn nearest(self, pos: V) -> Option<Nearest> {
+        let mut best: Option<Nearest> = None;
+        for (ends, &start) in self.points.windows(2).zip(self.along) {
+            let point = closest(pos, ends[0], ends[1]);
+            let gap = dist(point, pos);
+            if gap < best.map_or(f64::INFINITY, |best| best.gap) {
+                best = Some(Nearest {
+                    gap,
+                    point,
+                    along: start + dist(ends[0], point),
+                });
+            }
+        }
+        best
+    }
+
+    /// Give a new key the camera settings already in effect at its place.
+    fn fill_frame(self, frame: &mut PlanEdit<'_>, at: f64) {
+        let Some((first, rest)) = self.keys.split_first() else {
+            return;
+        };
+        let k = rest
+            .iter()
+            .take_while(|key| key.distance <= at + 1e-9)
+            .count();
+        let a = if k == 0 { first } else { &rest[k - 1] };
+        let b = rest.get(k).unwrap_or(a);
+        let t = clamp(
+            (at - a.distance) / (b.distance - a.distance).max(1e-8),
+            0.0,
+            1.0,
+        );
+        for (h, name) in TRACKS.into_iter().enumerate() {
+            let value = a.value[h] + (b.value[h] - a.value[h]) * t;
+            let scale = if h == EYE as usize { 100.0 } else { 10.0 };
+            frame.default_number(name, (value * scale + 0.5).floor() / scale);
+        }
+        frame.default_number(c"speed", (a.speed * 100.0 + 0.5).floor() / 100.0);
+    }
+
+    /// The key whose stop is closest in time. A closing key is the first one.
+    fn nearest_key(self, time: f64) -> i32 {
+        let mut nearest = 0;
+        let mut distance = f64::INFINITY;
+        for (i, key) in self.keys.iter().enumerate() {
+            let delta = (clamp(time, key.arrival, key.departure) - time).abs();
+            if delta < distance {
+                distance = delta;
+                nearest = if key.point.is_null() { 0 } else { i as i32 };
+            }
+        }
+        nearest
+    }
+
+    /// The time of the next or previous stop, or of that end of the path.
+    fn adjacent_key(self, time: f64, previous: bool, framed: impl Fn(&Key) -> bool) -> f64 {
+        let mut dest = if previous { 0.0 } else { self.duration };
+        for (i, key) in self.keys.iter().enumerate() {
+            let end = i == 0 || i + 1 == self.keys.len();
+            let closer = if previous {
+                key.arrival < time - 0.001 && key.arrival > dest
+            } else {
+                key.arrival > time + 0.001 && key.arrival < dest
+            };
+            if closer && (end || framed(key)) {
+                dest = key.arrival;
+            }
+        }
+        dest
+    }
+}
+
+/// The highest usable surface within reach of the walker.
+fn highest(surfaces: impl Iterator<Item = f64>, low: f64, high: f64) -> Option<f64> {
+    surfaces
+        .filter(|h| h.is_finite() && *h >= low && *h <= high)
+        .reduce(f64::max)
+}
+
+/// Copy to an array which `release_route` can free. Empty arrays are null.
+fn crt_array<T: Copy>(items: &[T]) -> *mut T {
+    if items.is_empty() {
+        return null_mut();
+    }
+    // The Windows x64 CRT guarantees 16-byte alignment for this storage.
+    const {
+        assert!(std::mem::align_of::<T>() <= 16 && size_of::<T>() != 0);
+    }
+    // SAFETY: resize returns aligned room for every item, or aborts.
+    unsafe {
+        let p = resize(null_mut(), core::mem::size_of_val(items)).cast::<T>();
+        core::ptr::copy_nonoverlapping(items.as_ptr(), p, items.len());
+        p
+    }
 }
 
 #[no_mangle]
@@ -29,351 +532,51 @@ pub unsafe extern "C" fn release_route(r: *mut Route) {
     (*r) = Route::default();
 }
 
-unsafe fn set_timing(walk: *mut Json, r: *mut Route) -> bool {
-    let mut speed: f64 = number(walk, c"speed".as_ptr().cast_mut(), 36.0f64);
-    let mut angle: f64 = 0.0f64;
-    let mut defaults: [f64; 3] = [
-        number(walk, c"eyeHeight".as_ptr().cast_mut(), 60.0f64),
-        num(walk, c"pitch".as_ptr().cast_mut()),
-        0.0f64,
-    ];
-    let mut names: [*mut i8; 3] = [
-        c"eyeHeight".as_ptr().cast_mut(),
-        c"pitch".as_ptr().cast_mut(),
-        c"angle".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while i < (*r).controls {
-            {
-                let k: *mut Key = (*r).keys.offset(i as isize);
-                let key: *mut Json = get((*k).point, c"key".as_ptr().cast_mut());
-                let pause: f64 = num(key, c"pause".as_ptr().cast_mut());
-                if i != 0 {
-                    if speed <= 0.0f64 || speed > 100000.0f64 {
-                        return false;
-                    }
-                    (*r).duration += ((*k).distance - (*k.offset(-1i32 as isize)).distance) / speed;
-                }
-                (*k).arrival = (*r).duration;
-                (*r).duration += clamp(pause, 0.0f64, 86400.0f64);
-                (*k).departure = (*r).duration;
-                if num(key, c"speed".as_ptr().cast_mut()) > 0.0f64 {
-                    speed = num(key, c"speed".as_ptr().cast_mut());
-                }
-                (*k).speed = speed;
-                {
-                    let mut h: i32 = 0;
-                    while h < 3 {
-                        {
-                            let mut val: f64 = number(key, names[h as usize], f32::NAN as f64);
-                            if (fpclassify(2, 1, -1i32, -2i32, 0, val as f64) <= 0 && h == HEADING)
-                            {
-                                let d: f64 = fmod(val - angle, 360.0f64);
-                                angle += (if d > 180.0f64 {
-                                    (d - 360.0f64)
-                                } else {
-                                    (if (d < (-180i32 as f64)) {
-                                        (d + 360.0f64)
-                                    } else {
-                                        d
-                                    })
-                                });
-                                val = angle;
-                            }
-                            if (!(fpclassify(2, 1, -1i32, -2i32, 0, val as f64) <= 0) && i == 0) {
-                                val = defaults[h as usize];
-                            }
-                            if (!(fpclassify(2, 1, -1i32, -2i32, 0, val as f64) <= 0)
-                                && i == (*r).controls - 1)
-                            {
-                                val = if ((*r).closed as i32) != 0 {
-                                    (*(*r).keys.offset(0isize)).value[h as usize]
-                                } else {
-                                    defaults[h as usize]
-                                };
-                            }
-                            (*k).value[h as usize] = val;
-                        }
-                        h += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut h: i32 = 0;
-        while h < 3 {
-            {
-                let mut prev: i32 = 0;
-                {
-                    let mut i: i32 = 1;
-                    'cycle4: while i < (*r).controls {
-                        {
-                            let a: *mut Key = (*r).keys.offset(prev as isize);
-                            let b: *mut Key = (*r).keys.offset(i as isize);
-                            if !(fpclassify(2, 1, -1i32, -2i32, 0, (*b).value[h as usize] as f64)
-                                <= 0)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            {
-                                let mut k: i32 = prev + 1;
-                                while k < i {
-                                    {
-                                        let t: f64 = ((*(*r).keys.offset(k as isize)).distance
-                                            - (*a).distance)
-                                            / ((*b).distance - (*a).distance);
-                                        (*(*r).keys.offset(k as isize)).value[h as usize] = (*a)
-                                            .value[h as usize]
-                                            + t * ((*b).value[h as usize] - (*a).value[h as usize]);
-                                    }
-                                    k += 1;
-                                }
-                            }
-                            prev = i;
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            h += 1;
-        }
-    }
-    return (*r).duration > 0.0f64 && (*r).duration < 10000000.0f64;
-}
-
-unsafe fn sample_key(r: *mut Route, t: f64) -> Key {
-    let mut a: i32 = 0;
-    let mut b: i32 = (*r).controls - 1;
-    while b - a > 1 {
-        let mid: i32 = (a + b) / 2;
-        if ((*(*r).keys.offset(mid as isize)).arrival <= t) {
-            a = mid;
-        } else {
-            b = mid;
-        }
-    }
-    let mut k: Key = *(*r).keys.offset(a as isize);
-    let mut next: Key = *(*r).keys.offset(b as isize);
-    if t <= k.departure {
-        return k;
-    }
-    if t >= next.arrival {
-        return next;
-    }
-    let f: f64 = (t - k.departure) / (next.arrival - k.departure);
-    k.distance += f * (next.distance - k.distance);
-    {
-        let mut i: i32 = 0;
-        while i < 3 {
-            k.value[i as usize] += f * (next.value[i as usize] - k.value[i as usize]);
-            i += 1;
-        }
-    }
-    return k;
-}
-
+/// Fill an empty route. The caller releases it, even for a rejected path.
+/// Its keys refer to the points of `walk`.
 #[no_mangle]
 pub unsafe extern "C" fn path_curve(walk: *mut Json, r: *mut Route) -> bool {
+    let mut trace = Trace::default();
+    let ready = trace.build(PlanRef::from_raw(walk));
     let list: *mut Json = get(walk, c"points".as_ptr().cast_mut());
-    if count(list) < 2 || count(list) > 4096 {
-        return false;
+    for (key, control) in trace.keys.iter_mut().zip(&trace.controls) {
+        key.point = at(list, control.index);
     }
-    let q: *mut V = (resize(
-        null_mut::<c_void>(),
-        ((count(list) as usize) * size_of::<V>()),
-    ) as *mut V);
-    (*r).keys = (calloc((count(list) as usize) + 1usize, size_of::<Key>()) as *mut Key);
-    if (*r).keys.is_null() {
-        free(q as *mut c_void);
-        return false;
-    }
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(list) {
-            {
-                let pt0: V = xy(at(list, i));
-                if fabs(pt0.x) > 10000000.0f64 || fabs(pt0.y) > 10000000.0f64 {
-                    free(q as *mut c_void);
-                    return false;
-                }
-                if n == 0 || dist(pt0, *q.offset((n - 1) as isize)) > 0.5f64 {
-                    (*(*r).keys.offset(n as isize)).point = at(list, i);
-                    (*q.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = pt0;
-                }
-            }
-            i += 1;
-        }
-    }
-    if n < 2 {
-        free(q as *mut c_void);
-        return false;
-    }
-    if ((flag(walk, c"closed".as_ptr().cast_mut()) as i32) != 0
-        && n > 2
-        && dist(*q.offset(0isize), *q.offset((n - 1) as isize)) <= 0.5f64)
-    {
-        n -= 1;
-    }
-    (*r).closed = (flag(walk, c"closed".as_ptr().cast_mut()) as i32) != 0 && n > 2;
-    (*r).controls = n + ((*r).closed as i32);
-    if (*r).closed {
-        (*(*r).keys.offset(n as isize)).point = null_mut::<Json>();
-    }
-    let mut capacity: i32 = 1;
-    {
-        let mut i: i32 = 0;
-        while i < (*r).controls - 1 {
-            {
-                let steps: i32 =
-                    ceil(dist(*q.offset(i as isize), *q.offset(((i + 1) % n) as isize)) / 3.0f64)
-                        as i32;
-                if steps > 65536 - capacity {
-                    free(q as *mut c_void);
-                    return false;
-                }
-                capacity += steps;
-            }
-            i += 1;
-        }
-    }
-    (*r).pts = (resize(null_mut::<c_void>(), ((capacity as usize) * size_of::<V>())) as *mut V);
-    (*r).cum = (resize(
-        null_mut::<c_void>(),
-        ((capacity as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    (*(*r).pts.offset(0isize)) = *q.offset(0isize);
-    (*(*r).cum.offset(0isize)) = 0.0f64;
-    (*r).n = 1;
-    {
-        let mut i: i32 = 0;
-        while (i
-            < (if ((*r).closed as i32) != 0 {
-                n
-            } else {
-                (n - 1)
-            }))
-        {
-            {
-                let b: V = *q.offset(i as isize);
-                let c: V = *q.offset(((i + 1) % n) as isize);
-                let a: V = if i != 0 {
-                    (*q.offset((i - 1) as isize))
-                } else {
-                    (if ((*r).closed as i32) != 0 {
-                        (*q.offset((n - 1) as isize))
-                    } else {
-                        sub(mul(b, 2.0f64), c)
-                    })
-                };
-                let d: V = (if i + 2 < n {
-                    (*q.offset((i + 2) as isize))
-                } else {
-                    (if ((*r).closed as i32) != 0 {
-                        (*q.offset(((i + 2) % n) as isize))
-                    } else {
-                        sub(mul(c, 2.0f64), b)
-                    })
-                });
-                let steps: i32 = ceil(dist(b, c) / 3.0f64) as i32;
-                {
-                    let mut k: i32 = 1;
-                    'cycle4: while k <= steps {
-                        {
-                            let p: V = if k == steps {
-                                c
-                            } else {
-                                spline(a, b, c, d, (k as f64) / (steps as f64))
-                            };
-                            let len: f64 = dist(*(*r).pts.offset(((*r).n - 1) as isize), p);
-                            if len < 0.0001f64 {
-                                {
-                                    k += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            (*r).length += len;
-                            (*(*r).cum.offset((*r).n as isize)) = (*r).length;
-                            (*(*r).pts.offset({
-                                let old = (*r).n;
-                                (*r).n += 1;
-                                old
-                            } as isize)) = p;
-                        }
-                        k += 1;
-                    }
-                }
-                (*(*r).keys.offset((i + 1) as isize)).distance = (*r).length;
-            }
-            i += 1;
-        }
-    }
-    free(q as *mut c_void);
-    return (*r).length >= 1.0f64 && (set_timing(walk, r) as i32) != 0;
+    (*r).pts = crt_array(&trace.points);
+    (*r).cum = crt_array(&trace.along);
+    (*r).keys = crt_array(&trace.keys);
+    (*r).n = trace.points.len() as i32;
+    (*r).controls = trace.keys.len() as i32;
+    (*r).length = trace.length;
+    (*r).duration = trace.duration;
+    (*r).closed = trace.closed;
+    ready
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_curve(walk: *mut Json, points: *mut *mut V, n: *mut i32) -> f64 {
     let mut r: Route = Route::default();
-    let duration: f64 = if (path_curve(walk, &raw mut r) as i32) != 0 {
+    let duration: f64 = if path_curve(walk, &raw mut r) {
         r.duration
     } else {
-        0.0f64
+        0.0
     };
     if !points.is_null() && !n.is_null() {
         (*points) = r.pts;
-        (*n) = if duration > 0.0f64 { r.n } else { 0 };
+        (*n) = if duration > 0.0 { r.n } else { 0 };
         r.pts = null_mut::<V>();
     }
     release_route(&raw mut r);
-    return duration;
+    duration
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn route_position(r: *mut Route, mut d: f64, tangent: *mut V) -> V {
-    if r.is_null() || (*r).n < 2 || !((*r).length > 0.0f64) {
-        if !tangent.is_null() {
-            (*tangent) = v(1.0f64, 0.0f64);
-        }
-        return v(0.0f64, 0.0f64);
-    }
-    if (*r).closed {
-        d = fmod(d, (*r).length);
-    }
-    d = clamp(d, 0.0f64, (*r).length);
-    let mut a: i32 = 0;
-    let mut b: i32 = (*r).n - 1;
-    while b - a > 1 {
-        let k: i32 = (a + b) / 2;
-        if (*(*r).cum.offset(k as isize)) > d {
-            b = k;
-        } else {
-            a = k;
-        }
-    }
+pub unsafe extern "C" fn route_position(r: *mut Route, d: f64, tangent: *mut V) -> V {
+    let (here, direction) = Course::from_raw(r).position(d);
     if !tangent.is_null() {
-        (*tangent) = unit(sub(
-            *(*r).pts.offset(b as isize),
-            *(*r).pts.offset(a as isize),
-        ));
+        tangent.write(direction);
     }
-    return blend(
-        *(*r).pts.offset(a as isize),
-        *(*r).pts.offset(b as isize),
-        *(*r).cum.offset(a as isize),
-        *(*r).cum.offset(b as isize),
-        d,
-    );
+    here
 }
 
 /* Sample floor heights once per run, including the walking surfaces of
@@ -395,195 +598,110 @@ pub unsafe extern "C" fn route_heights(p: *mut Json, walk: *mut Json, r: *mut Ro
     if base.is_null() || count(levels) > 256 {
         return;
     }
-    let rooms: *mut Faces = (calloc(count(levels) as usize, size_of::<Faces>()) as *mut Faces);
-    if rooms.is_null() {
-        return;
-    }
-    let boxes: *mut Bounds = (resize(
-        null_mut::<c_void>(),
-        (((count(stairs) as usize) + 1usize) * size_of::<Bounds>()),
-    ) as *mut Bounds);
-    {
-        let mut i: i32 = 0;
-        while i < count(stairs) {
-            (*boxes.offset(i as isize)) =
-                stair_layout(p, at(stairs, i), None, null_mut::<c_void>()).box_;
-            i += 1;
-        }
-    }
-    let mut platforms: *mut Deck = null_mut::<Deck>();
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                (*rooms.offset(i as isize)) = detect(p, id(l));
-                {
-                    let mut j: i32 = -count(decks);
-                    'cycle3: while (j < (*rooms.offset(i as isize)).n && used < 1024) {
-                        {
-                            let o: *mut Json = (if j < 0 {
-                                at(decks, (-1i32) - j)
-                            } else {
-                                (*(*rooms.offset(i as isize)).room.offset(j as isize)).tag
-                            });
-                            if !is(o, c"levelId".as_ptr().cast_mut(), id(l))
-                                || (j >= 0 && !is_platform(p, o))
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let mut deck: Deck = walking_deck(p, o, rooms.offset(i as isize), j);
-                            if deck.n != 0 {
-                                if (used % 16) == 0 {
-                                    platforms = (resize(
-                                        platforms as *mut c_void,
-                                        (((used as usize) + 16usize) * size_of::<Deck>()),
-                                    )
-                                        as *mut Deck);
-                                }
-                                (*platforms.offset({
-                                    let old = used;
-                                    used += 1;
-                                    old
-                                } as isize)) = deck;
-                            } else {
-                                free_deck(&raw mut deck);
-                            }
-                        }
-                        j += 1;
-                    }
-                }
+    let boxes: Vec<Bounds> = (0..count(stairs))
+        .map(|i| stair_layout(p, at(stairs, i), None, null_mut::<c_void>()).box_)
+        .collect();
+    let mut rooms: Vec<Faces> = (0..count(levels))
+        .map(|i| detect(p, id(at(levels, i))))
+        .collect();
+    let mut platforms: Vec<Deck> = Vec::new();
+    for (i, faces) in rooms.iter_mut().enumerate() {
+        let level: *mut Json = at(levels, i as i32);
+        // Drawn decks come first, as negative numbers, then platform rooms.
+        for j in -count(decks)..faces.n {
+            if platforms.len() >= 1024 {
+                break;
             }
-            i += 1;
+            let o: *mut Json = if j < 0 {
+                at(decks, -1 - j)
+            } else {
+                (*faces.room.offset(j as isize)).tag
+            };
+            if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) || (j >= 0 && !is_platform(p, o)) {
+                continue;
+            }
+            let mut deck: Deck = walking_deck(p, o, faces, j);
+            if deck.n != 0 {
+                platforms.push(deck);
+            } else {
+                free_deck(&raw mut deck);
+            }
         }
     }
-    let mut feet: f64 = num(base, c"elevation".as_ptr().cast_mut());
     let grade: f64 = number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p));
     let site: *mut WalkSite = walk_site(p);
-    (*r).feet = (resize(null_mut::<c_void>(), (((*r).n as usize) * size_of::<f64>())) as *mut f64);
-    {
-        let mut k: i32 = 0;
-        while k < (*r).n {
-            {
-                let q: V = *(*r).pts.offset(k as isize);
-                let mut best: f64 = -(1e+300f64 as f32) as f64;
-                let limit: f64 = feet + 14.0001f64;
+    let mut feet: f64 = num(base, c"elevation".as_ptr().cast_mut());
+    let points = route_slice((*r).pts, (*r).n);
+    let mut heights: Vec<f64> = Vec::with_capacity(points.len());
+    for (k, &q) in points.iter().enumerate() {
+        let limit = feet + STEP_LIMIT;
+        let treads = boxes.iter().enumerate().filter_map(|(i, b)| {
+            let near = b.valid
+                && !(q.x < b.lo.x - 0.01
+                    || q.x > b.hi.x + 0.01
+                    || q.y < b.lo.y - 0.01
+                    || q.y > b.hi.y + 0.01);
+            near.then(|| stair_surface(p, at(stairs, i as i32), q, feet))
+        });
+        let mut surface = highest(treads, feet - STEP_LIMIT, limit);
+        if surface.is_none() {
+            let floors = rooms.iter_mut().enumerate().filter_map(|(i, faces)| {
+                let room = room_at(faces, q);
+                if room < 0 {
+                    return None;
+                }
+                let tag: *mut Json = (*faces.room.offset(room as isize)).tag;
+                if is_platform(p, tag)
+                    || is(
+                        tag,
+                        c"type".as_ptr().cast_mut(),
+                        c"open-below".as_ptr().cast_mut(),
+                    )
                 {
-                    let mut i: i32 = 0;
-                    'cycle5: while i < count(levels) {
-                        {
-                            let level: *mut Json = at(levels, i);
-                            let room: i32 = room_at(rooms.offset(i as isize), q);
-                            if room < 0 {
-                                {
-                                    i += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let tag: *mut Json =
-                                (*(*rooms.offset(i as isize)).room.offset(room as isize)).tag;
-                            if (is_platform(p, tag) as i32) != 0
-                                || (is(
-                                    tag,
-                                    c"type".as_ptr().cast_mut(),
-                                    c"open-below".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            let h: f64 = num(level, c"elevation".as_ptr().cast_mut())
-                                + room_offset(p, level, rooms.offset(i as isize), q);
-                            if h <= limit && h > best {
-                                best = h;
-                            }
-                        }
-                        i += 1;
-                    }
+                    return None;
                 }
-                {
-                    let mut i: i32 = 0;
-                    while i < used {
-                        {
-                            let h: f64 = deck_at(platforms.offset(i as isize), q);
-                            if h <= limit && h > best {
-                                best = h;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                let mut step: f64 = -(1e+300f64 as f32) as f64;
-                {
-                    let mut i: i32 = 0;
-                    'cycle7: while i < count(stairs) {
-                        {
-                            let b: Bounds = *boxes.offset(i as isize);
-                            if !b.valid
-                                || q.x < b.lo.x - 0.01f64
-                                || q.x > b.hi.x + 0.01f64
-                                || q.y < b.lo.y - 0.01f64
-                                || q.y > b.hi.y + 0.01f64
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle7;
-                                }
-                            }
-                            let h: f64 = stair_surface(p, at(stairs, i), q, feet);
-                            if h <= limit && h >= feet - 14.0001f64 && h > step {
-                                step = h;
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                if (fpclassify(2, 1, -1i32, -2i32, 0, step as f64) <= 0) {
-                    best = step;
-                }
-                if (fpclassify(2, 1, -1i32, -2i32, 0, best as f64) <= 0) {
-                    feet = best;
-                } else if !site.is_null() {
-                    let surface: f64 =
-                        walk_site_height(site, q, if k != 0 { limit } else { f64::INFINITY });
-                    if (fpclassify(2, 1, -1i32, -2i32, 0, surface as f64) <= 0) {
-                        feet = surface;
-                    } else if grade <= limit {
-                        feet = grade;
-                    }
-                } else if grade <= limit {
-                    feet = grade;
-                }
-                (*(*r).feet.offset(k as isize)) = feet;
-            }
-            k += 1;
+                let level: *mut Json = at(levels, i as i32);
+                Some(num(level, c"elevation".as_ptr().cast_mut()) + room_offset(p, level, faces, q))
+            });
+            let decks = platforms.iter_mut().map(|deck| deck_at(deck, q));
+            surface = highest(floors.chain(decks), f64::NEG_INFINITY, limit);
         }
+        if surface.is_none() && !site.is_null() {
+            let reach = if k != 0 { limit } else { f64::INFINITY };
+            surface = Some(walk_site_height(site, q, reach)).filter(|h| h.is_finite());
+        }
+        if surface.is_none() && grade <= limit {
+            surface = Some(grade);
+        }
+        feet = surface.unwrap_or(feet);
+        heights.push(feet);
     }
+    (*r).feet = crt_array(&heights);
     walk_site_free(site);
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            free_faces(rooms.offset(i as isize));
-            i += 1;
-        }
+    for faces in &mut rooms {
+        free_faces(faces);
     }
-    {
-        let mut i: i32 = 0;
-        while i < used {
-            free_deck(platforms.offset(i as isize));
-            i += 1;
-        }
+    for deck in &mut platforms {
+        free_deck(deck);
     }
-    free(platforms as *mut c_void);
-    free(rooms as *mut c_void);
-    free(boxes as *mut c_void);
+}
+
+/// Run a camera motion, keeping the route's heading up to date.
+unsafe fn film(
+    r: *mut Route,
+    eye: *mut V3,
+    target: *mut V3,
+    motion: impl FnOnce(Course<'_>, &mut Heading) -> (V3, V3),
+) {
+    let mut heading = Heading {
+        yaw: (*r).yaw,
+        started: (*r).started,
+    };
+    let (from, to) = motion(Course::from_raw(r), &mut heading);
+    (*r).yaw = heading.yaw;
+    (*r).started = heading.started;
+    eye.write(from);
+    target.write(to);
 }
 
 #[no_mangle]
@@ -596,196 +714,26 @@ pub unsafe extern "C" fn route_pose(
     position: *mut V3,
     target: *mut V3,
 ) {
-    let mut key: Key = sample_key(r, clamp(time, 0.0f64, (*r).duration));
-    let s: f64 = key.distance;
-    let mut tangent: V = V::default();
-    let here0: V = route_position(r, s, &raw mut tangent);
-    let l: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(walk, c"levelId".as_ptr().cast_mut()),
-    );
-    let mut feet: f64 = num(l, c"elevation".as_ptr().cast_mut());
-    let eye: f64 = key.value[EYE as usize];
-    if !(*r).feet.is_null() {
-        let mut a: i32 = 0;
-        let mut b: i32 = (*r).n - 1;
-        let along0: f64 = if ((*r).closed as i32) != 0 {
-            fmod(s, (*r).length)
-        } else {
-            s
-        };
-        while b - a > 1 {
-            let m: i32 = (a + b) / 2;
-            if (*(*r).cum.offset(m as isize)) > along0 {
-                b = m;
-            } else {
-                a = m;
-            }
-        }
-        let fraction: f64 = clamp(
-            (along0 - (*(*r).cum.offset(a as isize)))
-                / fmax(
-                    1e-08f64,
-                    (*(*r).cum.offset(b as isize)) - (*(*r).cum.offset(a as isize)),
-                ),
-            0.0f64,
-            1.0f64,
-        );
-        feet = (*(*r).feet.offset(a as isize))
-            + ((*(*r).feet.offset(b as isize)) - (*(*r).feet.offset(a as isize))) * fraction;
-    }
-    (*position) = V3 {
-        x: here0.x,
-        y: feet + eye,
-        z: here0.y,
-    };
-    if !get(walk, c"focus".as_ptr().cast_mut()).is_null() {
-        let focus: V = pt(walk, c"focus".as_ptr().cast_mut());
-        (*target) = V3 {
-            x: focus.x,
-            y: feet
-                + number(
-                    walk,
-                    c"focusHeight".as_ptr().cast_mut(),
-                    number(walk, c"eyeHeight".as_ptr().cast_mut(), 60.0f64),
-                ),
-            z: focus.y,
-        };
-        return;
-    }
-    let mut dir: V = (if (((*r).closed as i32) != 0 || s + 54.0f64 <= (*r).length) {
-        sub(route_position(r, s + 54.0f64, null_mut::<V>()), here0)
-    } else {
-        tangent
+    let shot = Shot::read(PlanRef::from_raw(p), PlanRef::from_raw(walk));
+    film(r, position, target, |course, heading| {
+        course.pose(&shot, heading, time, dt)
     });
-    if length(dir) < 0.0001f64 {
-        dir = tangent;
-    }
-    let yaw: f64 = atan2(dir.y, dir.x);
-    let delta: f64 = remainder(yaw - (*r).yaw, 2.0f64 * 3.141592653589793f64);
-    if !(*r).started || s <= 0.0f64 || dt <= 0.0f64 {
-        (*r).yaw = yaw;
-    } else {
-        (*r).yaw += delta * (1.0f64 - exp((-7i32 as f64) * dt));
-    }
-    (*r).started = true;
-    let angle: f64 = (*r).yaw - (key.value[HEADING as usize] * 3.141592653589793f64) / 180.0f64;
-    (*target) = plus(
-        *position,
-        V3 {
-            x: 100.0f64 * cos(angle),
-            y: 100.0f64
-                * tan((clamp(key.value[PITCH as usize], -80i32 as f64, 80.0f64)
-                    * 3.141592653589793f64)
-                    / 180.0f64),
-            z: 100.0f64 * sin(angle),
-        },
-    );
 }
-
-/* Rebuild the camera turn for an arbitrary slider position. Only the last
-few seconds contribute appreciably to the exponential smoothing. */
 
 #[no_mangle]
 pub unsafe extern "C" fn route_seek(
     p: *mut Json,
     walk: *mut Json,
     r: *mut Route,
-    mut time: f64,
+    time: f64,
     fps: i32,
     eye: *mut V3,
     target: *mut V3,
 ) {
-    let rate: f64 = clamp(fps as f64, 1.0f64, 120.0f64);
-    time = clamp(time, 0.0f64, (*r).duration);
-    let last: f64 = ceil(time * rate - 1e-08f64);
-    (*r).started = false;
-    if get(walk, c"focus".as_ptr().cast_mut()).is_null() {
-        {
-            let mut k: f64 = fmax(0.0f64, last - 4.0f64 * rate);
-            while k < last {
-                route_pose(p, walk, r, k / rate, 1.0f64 / rate, eye, target);
-                k += 1.0;
-            }
-        }
-    }
-    route_pose(p, walk, r, time, 1.0f64 / rate, eye, target);
-}
-
-unsafe fn fill_frame(key: *mut Json, r: *mut Route, at0: f64) {
-    let mut k: i32 = 0;
-    while (k + 1 < (*r).controls
-        && (*(*r).keys.offset((k + 1) as isize)).distance <= at0 + 1e-09f64)
-    {
-        k += 1;
-    }
-    let mut a: Key = *(*r).keys.offset(k as isize);
-    let mut b: Key = (if k + 1 < (*r).controls {
-        (*(*r).keys.offset((k + 1) as isize))
-    } else {
-        a
+    let shot = Shot::read(PlanRef::from_raw(p), PlanRef::from_raw(walk));
+    film(r, eye, target, |course, heading| {
+        course.seek(&shot, heading, time, fps)
     });
-    let t: f64 = clamp(
-        (at0 - a.distance) / fmax(1e-08f64, b.distance - a.distance),
-        0.0f64,
-        1.0f64,
-    );
-    let mut names: [*mut i8; 3] = [
-        c"eyeHeight".as_ptr().cast_mut(),
-        c"pitch".as_ptr().cast_mut(),
-        c"angle".as_ptr().cast_mut(),
-    ];
-    {
-        let mut j: i32 = 0;
-        'cycle2: while j < 3 {
-            {
-                if !get(key, names[j as usize]).is_null() {
-                    {
-                        j += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let v0: f64 = a.value[j as usize] + (b.value[j as usize] - a.value[j as usize]) * t;
-                let unit0: f64 = (if j == EYE { 100 } else { 10 }) as f64;
-                setnum(key, names[j as usize], floor(v0 * unit0 + 0.5f64) / unit0);
-            }
-            j += 1;
-        }
-    }
-    if get(key, c"speed".as_ptr().cast_mut()).is_null() {
-        setnum(
-            key,
-            c"speed".as_ptr().cast_mut(),
-            floor(a.speed * 100.0f64 + 0.5f64) / 100.0f64,
-        );
-    }
-}
-
-unsafe fn nearest_path_point(r: *mut Route, pos: V, hit: *mut V, along: *mut f64) -> f64 {
-    let mut best: f64 = f64::INFINITY;
-    {
-        let mut k: i32 = 1;
-        while k < (*r).n {
-            {
-                let p: V = closest(
-                    pos,
-                    *(*r).pts.offset((k - 1) as isize),
-                    *(*r).pts.offset(k as isize),
-                );
-                let d: f64 = dist(p, pos);
-                if d < best {
-                    best = d;
-                    (*hit) = p;
-                    if !along.is_null() {
-                        (*along) = (*(*r).cum.offset((k - 1) as isize))
-                            + dist(*(*r).pts.offset((k - 1) as isize), p);
-                    }
-                }
-            }
-            k += 1;
-        }
-    }
-    return best;
 }
 
 unsafe fn key_tolerance() -> f64 {
@@ -794,8 +742,84 @@ unsafe fn key_tolerance() -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn walk_key_preview(r: *mut Route, hit: *mut V) -> bool {
-    return app.variant == WALK_KEY_ADD
-        && nearest_path_point(r, app.mouse, hit, null_mut::<f64>()) <= key_tolerance();
+    if app.variant != WALK_KEY_ADD {
+        return false;
+    }
+    let Some(nearest) = Course::from_raw(r).nearest(app.mouse) else {
+        return false;
+    };
+    hit.write(nearest.point);
+    nearest.gap <= key_tolerance()
+}
+
+/// The index of a node in its own list.
+unsafe fn slot_of(list: *mut Json, item: *mut Json) -> Option<i32> {
+    (0..count(list)).find(|&i| at(list, i) == item)
+}
+
+/// Add, or erase, the key frame nearest to a position. Returns the index of
+/// its point, or -1. The course must have been traced from this path.
+unsafe fn place_key(
+    walk: *mut Json,
+    course: Course<'_>,
+    pos: V,
+    erase: bool,
+    values: *mut Json,
+    tolerance: f64,
+) -> i32 {
+    let Some(hit) = course.nearest(pos).filter(|hit| !(hit.gap > tolerance)) else {
+        return -1;
+    };
+    let pts: *mut Json = get(walk, c"points".as_ptr().cast_mut());
+    let mut best = if erase { tolerance } else { 6.00001 };
+    let mut found: *mut Json = null_mut();
+    for key in course.keys.iter().filter(|key| !key.point.is_null()) {
+        let gap = if erase {
+            dist(xy(key.point), pos)
+        } else {
+            (key.distance - hit.along).abs()
+        };
+        if gap <= best && (!erase || !get(key.point, c"key".as_ptr().cast_mut()).is_null()) {
+            best = gap;
+            found = key.point;
+        }
+    }
+    let index = if !found.is_null() {
+        slot_of(pts, found)
+    } else if erase || count(pts) >= 4096 {
+        None
+    } else {
+        let next = course.keys.iter().find(|key| !(key.distance < hit.along));
+        let index = next
+            .filter(|key| !key.point.is_null())
+            .and_then(|key| slot_of(pts, key.point))
+            .unwrap_or(count(pts));
+        let round = |x: f64| (x * 1000.0 + 0.5).floor() / 1000.0;
+        if push(pts, point(v(round(hit.point.x), round(hit.point.y)))).is_null() {
+            return -1;
+        }
+        // SAFETY: the list owns `n` initialized slots, and none are borrowed.
+        let slots = core::slice::from_raw_parts_mut((*pts).child, count(pts) as usize);
+        slots[index as usize..].rotate_right(1);
+        Some(index)
+    };
+    let Some(index) = index else {
+        return -1;
+    };
+    let q: *mut Json = at(pts, index);
+    if erase {
+        unset(q, c"key".as_ptr().cast_mut());
+        return index;
+    }
+    let mut key: *mut Json = ensure(q, c"key".as_ptr().cast_mut(), OBJECT);
+    if key.is_null() {
+        key = put(q, c"key".as_ptr().cast_mut(), node(OBJECT));
+    }
+    course.fill_frame(&mut PlanEdit::from_raw(key), hit.along);
+    if count(values) != 0 {
+        merge_fields(key, values);
+    }
+    index
 }
 
 #[no_mangle]
@@ -807,110 +831,20 @@ pub unsafe extern "C" fn walk_key_at(
     tolerance: f64,
 ) -> i32 {
     let mut r: Route = Route::default();
-    let mut s: f64 = 0.0f64;
-    let mut best: f64 = 0.0;
-    let mut hit: V = pos;
-    if !path_curve(walk, &raw mut r)
-        || nearest_path_point(&raw mut r, pos, &raw mut hit, &raw mut s) > tolerance
-    {
-        release_route(&raw mut r);
-        return -1i32;
-    }
-    let pts: *mut Json = get(walk, c"points".as_ptr().cast_mut());
-    let mut index: i32 = -1i32;
-    let mut insert: i32 = 0;
-    best = if (erase0 as i32) != 0 {
-        tolerance
+    let index = if path_curve(walk, &raw mut r) {
+        place_key(
+            walk,
+            Course::from_raw(&raw const r),
+            pos,
+            erase0,
+            values,
+            tolerance,
+        )
     } else {
-        6.00001f64
+        -1
     };
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < r.controls {
-            {
-                let p: *mut Json = (*r.keys.offset(k as isize)).point;
-                if p.is_null() {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let gap: f64 = if (erase0 as i32) != 0 {
-                    dist(xy(p), pos)
-                } else {
-                    fabs((*r.keys.offset(k as isize)).distance - s)
-                };
-                if gap <= best && (!erase0 || !get(p, c"key".as_ptr().cast_mut()).is_null()) {
-                    best = gap;
-                    index = k;
-                }
-            }
-            k += 1;
-        }
-    }
-    if index >= 0 {
-        let point0: *mut Json = (*r.keys.offset(index as isize)).point;
-        {
-            let mut i: i32 = 0;
-            'cycle2: while i < count(pts) {
-                if at(pts, i) == point0 {
-                    index = i;
-                    break 'cycle2;
-                }
-                i += 1;
-            }
-        }
-    }
-    if !erase0 && index < 0 {
-        if count(pts) >= 4096 {
-            release_route(&raw mut r);
-            return -1i32;
-        }
-        while (insert < r.controls && (*r.keys.offset(insert as isize)).distance < s) {
-            insert += 1;
-        }
-        index = count(pts);
-        if (insert < r.controls && !(*r.keys.offset(insert as isize)).point.is_null()) {
-            {
-                let mut i: i32 = 0;
-                'cycle4: while i < count(pts) {
-                    if at(pts, i) == (*r.keys.offset(insert as isize)).point {
-                        index = i;
-                        break 'cycle4;
-                    }
-                    i += 1;
-                }
-            }
-        }
-        hit = v(
-            floor(hit.x * 1000.0f64 + 0.5f64) / 1000.0f64,
-            floor(hit.y * 1000.0f64 + 0.5f64) / 1000.0f64,
-        );
-        let new_point: *mut Json = push(pts, point(hit));
-        memmove(
-            (*pts).child.offset(index as isize).offset(1isize) as *mut c_void,
-            (*pts).child.offset(index as isize) as *mut c_void,
-            (((count(pts) - index - 1) as usize) * size_of::<*mut Json>()),
-        );
-        (*(*pts).child.offset(index as isize)) = new_point;
-    }
-    if index >= 0 {
-        let q: *mut Json = at(pts, index);
-        if erase0 {
-            unset(q, c"key".as_ptr().cast_mut());
-        } else {
-            let mut key: *mut Json = ensure(q, c"key".as_ptr().cast_mut(), OBJECT);
-            if key.is_null() {
-                key = put(q, c"key".as_ptr().cast_mut(), node(OBJECT));
-            }
-            fill_frame(key, &raw mut r, s);
-            if count(values) != 0 {
-                merge_fields(key, values);
-            }
-        }
-    }
     release_route(&raw mut r);
-    return index;
+    index
 }
 
 #[repr(C)]
@@ -1179,59 +1113,18 @@ unsafe fn edit_key_values(
 
 #[no_mangle]
 pub unsafe extern "C" fn nearest_walk_key(r: *mut Route, time: f64) -> i32 {
-    let mut nearest: i32 = 0;
-    let mut distance: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        while i < (*r).controls {
-            {
-                let k: Key = *(*r).keys.offset(i as isize);
-                let delta: f64 = fabs(clamp(time, k.arrival, k.departure) - time);
-                if delta < distance {
-                    distance = delta;
-                    nearest = if !k.point.is_null() { i } else { 0 };
-                }
-            }
-            i += 1;
-        }
-    }
-    return nearest;
+    Course::from_raw(r).nearest_key(time)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn adjacent_walk_key(r: *mut Route, time: f64, previous: bool) -> f64 {
-    let mut dest: f64 = if (previous as i32) != 0 {
-        0.0f64
-    } else {
-        (*r).duration
-    };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*r).controls {
-            {
-                let k: Key = *(*r).keys.offset(i as isize);
-                if i != 0
-                    && i + 1 < (*r).controls
-                    && count(get(k.point, c"key".as_ptr().cast_mut())) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if ((if (previous as i32) != 0 {
-                    ((k.arrival < time - 0.001f64 && k.arrival > dest) as i32)
-                } else {
-                    ((k.arrival > time + 0.001f64 && k.arrival < dest) as i32)
-                }) != 0)
-                {
-                    dest = k.arrival;
-                }
-            }
-            i += 1;
-        }
-    }
-    return dest;
+    Course::from_raw(r).adjacent_key(time, previous, |key| {
+        // SAFETY: a route is used only while the path it was traced from lives.
+        unsafe { PlanRef::from_raw(key.point) }
+            .field(c"key")
+            .count()
+            != 0
+    })
 }
 
 #[no_mangle]
@@ -1722,4 +1615,257 @@ pub unsafe extern "C" fn walk_command(cmd: i32) -> bool {
         start_variant(SELECT_TOOL, cmd, data);
     }
     return true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Doc(*mut Json);
+
+    impl Doc {
+        fn new(source: &str) -> Self {
+            // SAFETY: the reader copies the text and returns an owned tree.
+            let tree = unsafe { parse(source.as_ptr().cast_mut().cast(), source.len()) };
+            assert!(!tree.is_null(), "invalid test plan: {source}");
+            Self(tree)
+        }
+
+        fn view(&self) -> PlanRef<'_> {
+            // SAFETY: edits happen only while no view is in use.
+            unsafe { PlanRef::from_raw(self.0) }
+        }
+    }
+
+    impl Drop for Doc {
+        fn drop(&mut self) {
+            // SAFETY: this is the only owner.
+            unsafe { crate::drop(self.0) }
+        }
+    }
+
+    impl Trace<'_> {
+        fn course(&self) -> Course<'_> {
+            Course {
+                points: &self.points,
+                along: &self.along,
+                feet: &[],
+                keys: &self.keys,
+                length: self.length,
+                duration: self.duration,
+                closed: self.closed,
+            }
+        }
+    }
+
+    fn traced(doc: &Doc) -> Trace<'_> {
+        let mut trace = Trace::default();
+        assert!(trace.build(doc.view()));
+        trace
+    }
+
+    #[track_caller]
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+    }
+
+    const SQUARE: &str = r#"{"closed":true,"speed":40,"points":[
+        {"x":0,"y":0},{"x":120,"y":0},{"x":120,"y":120},{"x":0,"y":120},{"x":0.1,"y":0}]}"#;
+
+    #[test]
+    fn keys_time_pauses_and_speed_changes() {
+        let doc = Doc::new(
+            r#"{"speed":30,"eyeHeight":60,"points":[{"x":0,"y":0},
+            {"x":60,"y":0,"key":{"pause":2,"speed":60}},{"x":90,"y":0},
+            {"x":120,"y":0,"key":{"eyeHeight":80}}]}"#,
+        );
+        let trace = traced(&doc);
+        let course = trace.course();
+        close(trace.length, 120.0);
+        close(trace.duration, 5.0);
+        close(trace.keys[1].arrival, 2.0);
+        close(trace.keys[1].departure, 4.0);
+        close(trace.keys[2].value[EYE as usize], 75.0);
+        let stops = [
+            (1.0, 30.0),
+            (2.0, 60.0),
+            (3.5, 60.0),
+            (4.5, 90.0),
+            (9.0, 120.0),
+        ];
+        for (time, along) in stops {
+            close(course.sample(time).distance, along);
+        }
+    }
+
+    #[test]
+    fn turns_take_the_short_way() {
+        close(short_turn(350.0), -10.0);
+        close(short_turn(-190.0), 170.0);
+        close(short_turn(740.0), 20.0);
+        let doc = Doc::new(
+            r#"{"points":[{"x":0,"y":0,"key":{"angle":350}},{"x":50,"y":0},
+            {"x":100,"y":0,"key":{"angle":10}}]}"#,
+        );
+        for (key, angle) in traced(&doc).keys.iter().zip([-10.0, 0.0, 10.0]) {
+            close(key.value[HEADING as usize], angle);
+        }
+    }
+
+    #[test]
+    fn closed_paths_wrap_without_a_gap() {
+        let doc = Doc::new(SQUARE);
+        let trace = traced(&doc);
+        let course = trace.course();
+        // The repeated last point is dropped and the first one closes the path.
+        assert!(trace.closed);
+        assert_eq!((trace.controls.len(), trace.keys.len()), (4, 5));
+        assert_eq!(trace.keys[4].value, trace.keys[0].value);
+        close(
+            dist(trace.points[0], trace.points[trace.points.len() - 1]),
+            0.0,
+        );
+        assert!(trace.along.windows(2).all(|pair| pair[0] < pair[1]));
+        for d in [0.0, 10.0, 200.0] {
+            let (here, _) = course.position(d);
+            let (again, _) = course.position(d + trace.length);
+            close(dist(here, again), 0.0);
+        }
+    }
+
+    #[test]
+    fn unusable_paths_are_rejected() {
+        for source in [
+            r#"{}"#,
+            r#"{"points":[{"x":0,"y":0}]}"#,
+            r#"{"points":[{"x":0,"y":0},{"x":0.2,"y":0}]}"#,
+            r#"{"points":[{"x":0,"y":0},{"x":0.8,"y":0}]}"#,
+            r#"{"points":[{"x":0,"y":0},{"x":20000000,"y":0}]}"#,
+            r#"{"points":[{"x":0,"y":0},{"x":1000000,"y":0}]}"#,
+            r#"{"speed":0,"points":[{"x":0,"y":0},{"x":100,"y":0}]}"#,
+        ] {
+            let doc = Doc::new(source);
+            assert!(!Trace::default().build(doc.view()), "{source}");
+            let mut n = -1;
+            let mut points = null_mut();
+            // SAFETY: the caller owns the returned array.
+            unsafe {
+                assert_eq!(walk_curve(doc.0, &raw mut points, &raw mut n), 0.0);
+                free(points.cast());
+            }
+            assert_eq!(n, 0);
+        }
+    }
+
+    #[test]
+    fn seeking_matches_playing_up_to_the_frame() {
+        let doc = Doc::new(SQUARE);
+        let trace = traced(&doc);
+        let course = trace.course();
+        let shot = Shot {
+            elevation: 108.0,
+            focus: None,
+        };
+        let mut playing = Heading::default();
+        let last = (trace.duration * 30.0).floor() as i32;
+        let mut played = Default::default();
+        for i in 0..=last {
+            played = course.pose(&shot, &mut playing, f64::from(i) / 30.0, 1.0 / 30.0);
+        }
+        let mut seeking = Heading::default();
+        let sought = course.seek(&shot, &mut seeking, f64::from(last) / 30.0, 30);
+        close(played.0.x, sought.0.x);
+        close(played.0.y, 168.0);
+        close(played.1.x, sought.1.x);
+        close(played.1.z, sought.1.z);
+    }
+
+    #[test]
+    fn a_focus_fixes_the_target_and_ground_lifts_the_eye() {
+        let plan = Doc::new(r#"{"levels":[{"id":"a"},{"id":"b","elevation":100}]}"#);
+        let doc = Doc::new(
+            r#"{"levelId":"b","speed":10,"eyeHeight":50,"focus":{"x":7,"y":9},
+            "points":[{"x":0,"y":0},{"x":100,"y":0}]}"#,
+        );
+        let trace = traced(&doc);
+        let shot = Shot::read(plan.view(), doc.view());
+        let mut heading = Heading::default();
+        let (eye, target) = trace.course().pose(&shot, &mut heading, 5.0, 0.0);
+        close(eye.x, 50.0);
+        close(eye.y, 150.0);
+        close(target.x, 7.0);
+        close(target.y, 150.0);
+        close(target.z, 9.0);
+        assert!(!heading.started);
+
+        let feet: Vec<f64> = trace.along.iter().map(|d| d * 0.5).collect();
+        let course = Course {
+            feet: &feet,
+            ..trace.course()
+        };
+        close(course.ground(50.0).unwrap(), 25.0);
+        close(course.pose(&shot, &mut heading, 5.0, 0.0).0.y, 75.0);
+    }
+
+    #[test]
+    fn walkers_use_the_highest_surface_in_reach() {
+        let surfaces = [f64::NEG_INFINITY, 0.0, 12.0, 40.0, f64::NAN];
+        let pick = |low, high| highest(surfaces.into_iter(), low, high);
+        assert_eq!(pick(f64::NEG_INFINITY, 14.0), Some(12.0));
+        assert_eq!(pick(13.0, 39.0), None);
+        assert_eq!(pick(12.0, 12.0), Some(12.0));
+    }
+
+    #[test]
+    fn routes_survive_the_native_interface() {
+        let doc = Doc::new(r#"{"speed":10,"points":[{"x":0,"y":0},{"x":0,"y":90}]}"#);
+        // SAFETY: the path outlives the route, which is released once.
+        unsafe {
+            let mut tangent = v(0.0, 0.0);
+            let here = route_position(null_mut(), 5.0, &raw mut tangent);
+            assert_eq!((here.x, here.y, tangent.x, tangent.y), (0.0, 0.0, 1.0, 0.0));
+
+            let mut r = Route::default();
+            assert!(path_curve(doc.0, &raw mut r));
+            assert_eq!((r.n, r.controls), (31, 2));
+            let points = get(doc.0, c"points".as_ptr().cast_mut());
+            assert_eq!((*r.keys.add(1)).point, at(points, 1));
+            let here = route_position(&raw mut r, 45.0, &raw mut tangent);
+            close(here.y, 45.0);
+            close(tangent.y, 1.0);
+            assert_eq!(nearest_walk_key(&raw mut r, 8.0), 1);
+            close(adjacent_walk_key(&raw mut r, 4.0, false), 9.0);
+            close(adjacent_walk_key(&raw mut r, 4.0, true), 0.0);
+            release_route(&raw mut r);
+            assert!(r.pts.is_null() && r.keys.is_null() && r.n == 0);
+        }
+    }
+
+    #[test]
+    fn a_new_key_is_inserted_in_path_order() {
+        let doc = Doc::new(
+            r#"{"speed":10,"points":[{"x":0,"y":0},{"x":100,"y":0,"key":{"eyeHeight":70}},
+            {"x":200,"y":0}]}"#,
+        );
+        let edit = |x: f64, erase: bool| {
+            // SAFETY: no view is in use during the edit.
+            unsafe { walk_key_at(doc.0, v(x, 3.0), erase, null_mut(), 5.0) }
+        };
+        let xs = || -> Vec<f64> {
+            let points = doc.view().field(c"points");
+            (0..points.count())
+                .map(|i| points.at(i).num(c"x"))
+                .collect()
+        };
+        assert_eq!(edit(50.0, false), 1);
+        assert_eq!(xs(), [0.0, 50.0, 100.0, 200.0]);
+        let key = doc.view().field(c"points").at(1).field(c"key");
+        assert_eq!((key.num(c"eyeHeight"), key.num(c"speed")), (65.0, 10.0));
+        // A nearby control point is reused, and only framed ones are erased.
+        assert_eq!(edit(197.0, false), 3);
+        assert_eq!(edit(50.0, true), 1);
+        assert_eq!(edit(50.0, true), -1);
+        assert_eq!(edit(500.0, false), -1);
+        assert_eq!(xs().len(), 4);
+    }
 }

@@ -217,21 +217,6 @@ impl Out<'_> {
         unsafe { setstr(self.as_mut_ptr(), cptr(key), value.map_or(null_mut(), cptr)) }
     }
 
-    fn set_num(&mut self, key: &CStr, x: f64) {
-        // SAFETY: setnum copies the key, and put ignores a null node.
-        unsafe { setnum(self.as_mut_ptr(), cptr(key), x) }
-    }
-
-    fn set_xy(&mut self, p: V) {
-        self.set_num(c"x", p.x);
-        self.set_num(c"y", p.y);
-    }
-
-    fn set_pt(&mut self, key: &CStr, p: V) {
-        // SAFETY: setpt copies the key into this exclusively edited node.
-        unsafe { setpt(self.as_mut_ptr(), cptr(key), p) }
-    }
-
     fn set_rgb(&mut self, key: &CStr, rgb: u32) {
         let hex = CString::new(format!("#{:06x}", rgb & 0xFF_FFFF)).unwrap_or_default();
         self.set_text(key, &hex);
@@ -578,7 +563,7 @@ fn chain_lines(mut a: Out) {
             values.push_num(p.y);
         }
         if closed {
-            o.set_num(c"closed", 1.0);
+            o.set_number(c"closed", 1.0);
         }
         a.push(shape);
     });
@@ -717,7 +702,7 @@ impl<'a> Drawing<'a> {
         let l = self.src.layer(e.layer);
         let mut s = out.append_object();
         let index = self.indices.get(slot(e.layer)).copied().unwrap_or(-1);
-        s.set_num(c"l", index as f64);
+        s.set_number(c"l", index as f64);
         if e.rgb != crate::scene::parse_color(l.text(c"color").to_bytes(), true).unwrap_or(2039583)
         {
             s.set_rgb(c"c", e.rgb);
@@ -727,7 +712,7 @@ impl<'a> Drawing<'a> {
             s.set_text(c"dash", dash);
         }
         if e.weight >= 0 && e.weight as f64 != l.number(c"lw", -1.0) {
-            s.set_num(c"lw", e.weight as f64);
+            s.set_number(c"lw", e.weight as f64);
         }
         s.set_text(c"t", kind);
         s
@@ -736,9 +721,9 @@ impl<'a> Drawing<'a> {
     fn pack_arc(&mut self, out: &mut Out, e: Item, c: V, r: f64, end: f64, sweep: f64) {
         let mut o = self.pack_shape(out, e, c"ar");
         o.set_xy(self.packed_pos(c));
-        o.set_num(c"r", round3(r * self.scale));
-        o.set_num(c"a0", round5(-end));
-        o.set_num(c"a1", round5(-end + sweep.abs()));
+        o.set_number(c"r", round3(r * self.scale));
+        o.set_number(c"a0", round5(-end));
+        o.set_number(c"a1", round5(-end + sweep.abs()));
         self.charge(o.len() + 1);
     }
 
@@ -758,10 +743,10 @@ impl<'a> Drawing<'a> {
             path.push_num(p.y);
         }
         if whole && e.closed {
-            o.set_num(c"closed", 1.0);
+            o.set_number(c"closed", 1.0);
         }
         if e.fill {
-            o.set_num(c"fill", 1.0);
+            o.set_number(c"fill", 1.0);
         }
         if e.hatch {
             let mut h = o.array(c"h");
@@ -806,10 +791,10 @@ impl<'a> Drawing<'a> {
             let mut s = self.pack_shape(out, e, kind);
             s.set_xy(self.packed_pos(e.anchor));
             if e.kind == IMPORT_LABEL {
-                s.set_num(c"h", round3(e.height * self.scale));
+                s.set_number(c"h", round3(e.height * self.scale));
                 s.set_str(c"s", e.label());
                 if e.angle != 0.0 {
-                    s.set_num(c"r", round5(-e.angle));
+                    s.set_number(c"r", round5(-e.angle));
                 }
                 if e.align != 0 {
                     s.set_text(c"ha", if e.align == 1 { c"c" } else { c"r" });
@@ -818,9 +803,9 @@ impl<'a> Drawing<'a> {
                     s.set_text(c"va", if e.baseline == 1 { c"m" } else { c"t" });
                 }
             } else if e.kind == IMPORT_CIRCLE {
-                s.set_num(c"r", round3(e.radius * self.scale));
+                s.set_number(c"r", round3(e.radius * self.scale));
                 if e.fill {
-                    s.set_num(c"fill", 1.0);
+                    s.set_number(c"fill", 1.0);
                 }
             }
             self.charge(s.len() + 1);
@@ -834,7 +819,7 @@ impl<'a> Drawing<'a> {
         }
         let mut data = Doc::new(OBJECT);
         let mut out = data.edit();
-        out.set_num(c"v", 2.0);
+        out.set_number(c"v", 2.0);
         out.set_str(c"id", key);
         out.set_str(c"name", name);
         out.set_text(c"units", self.unit_id);
@@ -852,7 +837,7 @@ impl<'a> Drawing<'a> {
                 o.set_text(c"dash", l.text(c"dash"));
             }
             if !l.field(c"lw").is_null() {
-                o.set_num(c"lw", l.num(c"lw"));
+                o.set_number(c"lw", l.num(c"lw"));
             }
             self.charge(o.len() + 1);
         }
@@ -871,10 +856,10 @@ impl<'a> Drawing<'a> {
         if self.options.option(c"join", true) {
             chain_lines(shapes);
         }
-        out.set_num(c"count", self.count as f64);
+        out.set_number(c"count", self.count as f64);
         let size = mul(sub(self.ext.hi, self.ext.lo), self.scale);
-        out.set_num(c"w", round3(size.x));
-        out.set_num(c"h", round3(size.y));
+        out.set_number(c"w", round3(size.x));
+        out.set_number(c"h", round3(size.y));
         Some(data)
     }
 }
@@ -967,8 +952,8 @@ impl Drawing<'_> {
             self.failed = true;
         }
         let mut o = t.create(c"points", None);
-        o.set_pt(c"p", p);
-        o.set_num(c"z", height);
+        o.set_point(c"p", p);
+        o.set_number(c"z", height);
     }
 
     /// Plan positions along a path, with arcs flattened.
@@ -1073,7 +1058,7 @@ impl Drawing<'_> {
                 }
                 let mut o = out.create(c"lines", None);
                 o.array(c"pts");
-                o.set_num(c"z", z);
+                o.set_number(c"z", z);
                 if e.closed && pts.len() > 2 {
                     o.set_flag(c"closed", true);
                 }
@@ -1211,14 +1196,14 @@ impl<'a, 's> Editable<'_, 'a, 's> {
                 l.number(c"lw", -1.0)
             };
             if weight >= 0.0 {
-                o.set_num(c"weight", clamp(weight / 25.0, 0.25, 24.0));
+                o.set_number(c"weight", clamp(weight / 25.0, 0.25, 24.0));
             }
             if e.fill {
                 o.set_rgb(c"fill", e.rgb);
             }
             if e.hatch {
-                o.set_num(c"hatchAngle", -e.angle);
-                o.set_num(c"hatchSpacing", e.spacing * self.job.scale);
+                o.set_number(c"hatchAngle", -e.angle);
+                o.set_number(c"hatchSpacing", e.spacing * self.job.scale);
             }
         }
         Some((o, self.job))
@@ -1283,10 +1268,10 @@ impl<'a, 's> Editable<'_, 'a, 's> {
             let Some((mut o, job)) = self.make_shape(e, c"text", 0) else {
                 return;
             };
-            o.set_pt(c"at", job.plan_pos(e.anchor));
+            o.set_point(c"at", job.plan_pos(e.anchor));
             o.set_str(c"text", e.label());
-            o.set_num(c"size", e.height * scale);
-            o.set_num(c"angle", -e.angle);
+            o.set_number(c"size", e.height * scale);
+            o.set_number(c"angle", -e.angle);
             let align = match e.align {
                 1 => c"center",
                 2 => c"right",
@@ -1316,11 +1301,11 @@ impl<'a, 's> Editable<'_, 'a, 's> {
             };
             o.field(c"pts").push_point(job.plan_pos(e.anchor));
             if e.ellipse {
-                o.set_num(c"rx", e.radius * scale);
-                o.set_num(c"ry", e.height * scale);
-                o.set_num(c"rot", -e.angle);
+                o.set_number(c"rx", e.radius * scale);
+                o.set_number(c"ry", e.height * scale);
+                o.set_number(c"rot", -e.angle);
             } else if e.kind != IMPORT_POINT {
-                o.set_num(c"r", e.radius * scale);
+                o.set_number(c"r", e.radius * scale);
             }
         }
     }

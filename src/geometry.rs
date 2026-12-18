@@ -320,7 +320,7 @@ pub unsafe extern "C" fn clip_polygon(
 }
 
 /// Center and signed sweep of the circular arc through three points.
-fn arc_through(start: V, mid: V, end: V) -> Option<(V, f64)> {
+pub(crate) fn arc_through(start: V, mid: V, end: V) -> Option<(V, f64)> {
     let a = sub(mid, start);
     let b = sub(end, start);
     let det = cross(a, b) * 2.0;
@@ -544,17 +544,40 @@ fn offset_fits(points: &[V], moved: &[V], inset: f64) -> bool {
         .all(|(side, new)| !reversed(side, new) && !(inset > 0.0 && !contains(points, new.0)))
 }
 
+fn signed_inset(points: &[V], inset: f64) -> Option<f64> {
+    if !(3..=8192).contains(&points.len()) {
+        return None;
+    }
+    let area = doubled_area(points.iter().copied());
+    if fabs(area) < 0.001 {
+        return None;
+    }
+    Some(if area < 0.0 { -inset } else { inset })
+}
+
+pub(crate) fn offset_outline(points: &[V], inset: f64, out: &mut [V]) -> bool {
+    let Some(amount) = signed_inset(points, inset) else {
+        return false;
+    };
+    let Some(out) = out.get_mut(..points.len()) else {
+        return false;
+    };
+    for (slot, point) in out.iter_mut().zip(offset_corners(points, amount)) {
+        *slot = point;
+    }
+    offset_fits(points, out, inset)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn offset_ring(points: *mut V, n: i32, inset: f64, out: *mut V) -> bool {
     if !(3..=8192).contains(&n) {
         return false;
     }
     let points = input(points, n, out, n);
-    let area = doubled_area(points.iter().copied());
-    if fabs(area) < 0.001 {
+    let Some(amount) = signed_inset(&points, inset) else {
         return false;
-    }
-    let amount = if area < 0.0 { -inset } else { inset };
+    };
+    // Native callers can supply uninitialized output.
     for (slot, p) in output(out, n)
         .iter_mut()
         .zip(offset_corners(&points, amount))
@@ -1786,7 +1809,7 @@ pub unsafe extern "C" fn region_spans(
     spans.len() as i32
 }
 
-fn label_point(ring: &[V], area: f64) -> V {
+pub(crate) fn label_point(ring: &[V], area: f64) -> V {
     let Some(&first) = ring.first() else {
         return v(0.0, 0.0);
     };
@@ -2299,7 +2322,7 @@ pub unsafe extern "C" fn in_outline(ring: *mut Json, q: V) -> bool {
 /* Intersection with an infinite line, including collinear boundary edges. */
 
 /// Project the ring on the line, pair the crossings, then merge what overlaps.
-fn line_spans(
+pub(crate) fn line_spans(
     points: impl Iterator<Item = V>,
     origin: V,
     u: V,

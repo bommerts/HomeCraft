@@ -661,47 +661,27 @@ pub unsafe extern "C" fn normalize_mep(p: *mut Json, migration: bool) {
 
 #[no_mangle]
 pub unsafe extern "C" fn run_height(p: *mut Json, o: *mut Json) -> f64 {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let l: *mut Json = at(levels, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(l)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if is(
-                    o,
-                    c"elevation".as_ptr().cast_mut(),
-                    c"ceiling".as_ptr().cast_mut(),
-                ) {
-                    return num(l, c"height".as_ptr().cast_mut())
-                        + 0.5f64
-                            * number(
-                                at(levels, i + 1),
-                                c"floorThickness".as_ptr().cast_mut(),
-                                number(settings(p), c"floorThickness".as_ptr().cast_mut(), 12.0f64),
-                            );
-                }
-                return if (is(
-                    o,
-                    c"elevation".as_ptr().cast_mut(),
-                    c"custom".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    number(o, c"z".as_ptr().cast_mut(), 48.0f64)
-                } else {
-                    ((-0.5f64) * number(l, c"floorThickness".as_ptr().cast_mut(), 12.0f64))
-                };
-            }
-            i += 1;
+    run_height_for(PlanRef::from_raw(p), PlanRef::from_raw(o))
+}
+
+fn run_height_for(p: PlanRef<'_>, o: PlanRef<'_>) -> f64 {
+    let levels = p.field(c"levels");
+    for (i, level) in levels.children().enumerate() {
+        if !o.is(c"levelId", level.id()) {
+            continue;
         }
+        if o.is(c"elevation", c"ceiling") {
+            let default = p.settings().number(c"floorThickness", 12.0);
+            return level.num(c"height")
+                + 0.5 * levels.at(i as i32 + 1).number(c"floorThickness", default);
+        }
+        return if o.is(c"elevation", c"custom") {
+            o.number(c"z", 48.0)
+        } else {
+            -0.5 * level.number(c"floorThickness", 12.0)
+        };
     }
-    return 0.0f64;
+    0.0
 }
 
 unsafe fn run_path(p: *mut Json, o: *mut Json, path: *mut *mut V3) -> i32 {
@@ -807,25 +787,22 @@ pub unsafe extern "C" fn run_length(p: *mut Json, o: *mut Json) -> f64 {
 
 #[no_mangle]
 pub unsafe extern "C" fn run_elbows(o: *mut Json) -> i32 {
-    let mut n: i32 = (((get(o, c"riseStart".as_ptr().cast_mut())
-        != (null_mut::<c_void>() as *mut Json)) as i32)
-        + ((get(o, c"riseEnd".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)) as i32));
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 1;
-        while i < count(pts) - 1 {
-            {
-                let b: V = xy(at(pts, i));
-                let u: V = unit(sub(b, xy(at(pts, i - 1))));
-                let w: V = unit(sub(xy(at(pts, i + 1)), b));
-                if dot(u, w) < cos(3.141592653589793f64 / 180.0f64) {
-                    n += 1;
-                }
-            }
-            i += 1;
+    run_elbows_for(PlanRef::from_raw(o))
+}
+
+fn run_elbows_for(o: PlanRef<'_>) -> i32 {
+    let mut n =
+        i32::from(!o.field(c"riseStart").is_null()) + i32::from(!o.field(c"riseEnd").is_null());
+    let pts = o.field(c"pts");
+    for i in 1..pts.count() - 1 {
+        let b = pts.at(i).xy();
+        let u = unit(sub(b, pts.at(i - 1).xy()));
+        let w = unit(sub(pts.at(i + 1).xy(), b));
+        if dot(u, w) < cos(std::f64::consts::PI / 180.0) {
+            n += 1;
         }
     }
-    return n;
+    n
 }
 
 #[repr(C)]

@@ -1988,15 +1988,11 @@ struct TemplatePreview {
     pub living: f64,
     pub garage: f64,
 }
-unsafe fn floor_wall(w: *mut Json, l: *mut Json) -> bool {
+fn floor_wall(w: PlanRef<'_>, l: PlanRef<'_>) -> bool {
     return !l.is_null()
-        && (is(w, c"levelId".as_ptr().cast_mut(), id(l)) as i32) != 0
-        && !flag(w, c"foundationAuto".as_ptr().cast_mut())
-        && !is(
-            w,
-            c"kind".as_ptr().cast_mut(),
-            c"foundation".as_ptr().cast_mut(),
-        );
+        && w.is(c"levelId", l.id())
+        && !w.flag(c"foundationAuto")
+        && !w.is(c"kind", c"foundation");
 }
 
 unsafe fn plant_radius(o: *mut Json, site: *mut Json) -> f64 {
@@ -2069,7 +2065,7 @@ unsafe fn preview_template(v0: *mut TemplatePreview, p: *mut Json) {
                 {
                     let mut j: i32 = 0;
                     'cycle2: while j < count(walls) {
-                        if floor_wall(at(walls, j), l) {
+                        if floor_wall(PlanRef::from_raw(at(walls, j)), PlanRef::from_raw(l)) {
                             found = true;
                             break 'cycle2;
                         }
@@ -2135,7 +2131,7 @@ unsafe fn preview_template(v0: *mut TemplatePreview, p: *mut Json) {
         'cycle4: while i < count(walls) {
             {
                 let w: *mut Json = at(walls, i);
-                if !floor_wall(w, (*v0).main) {
+                if !floor_wall(PlanRef::from_raw(w), PlanRef::from_raw((*v0).main)) {
                     {
                         i += 1;
                         continue 'cycle4;
@@ -2416,7 +2412,7 @@ unsafe fn paint_template(dc: *mut c_void, mut r: tagRECT, v0: *mut TemplatePrevi
         while i < count(walls) {
             {
                 let w: *mut Json = at(walls, i);
-                if (floor_wall(w, (*v0).main) as i32) != 0
+                if (floor_wall(PlanRef::from_raw(w), PlanRef::from_raw((*v0).main)) as i32) != 0
                     && !is(
                         w,
                         c"kind".as_ptr().cast_mut(),
@@ -2454,7 +2450,7 @@ unsafe fn paint_template(dc: *mut c_void, mut r: tagRECT, v0: *mut TemplatePrevi
             {
                 let op: *mut Json = at(ops, i);
                 let w: *mut Json = host(p, op);
-                if !floor_wall(w, (*v0).main) {
+                if !floor_wall(PlanRef::from_raw(w), PlanRef::from_raw((*v0).main)) {
                     {
                         i += 1;
                         continue 'cycle7;

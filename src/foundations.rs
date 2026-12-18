@@ -2062,95 +2062,64 @@ pub unsafe extern "C" fn apply_foundation(p: *mut Json, options: *mut Json) -> b
 
 #[no_mangle]
 pub unsafe extern "C" fn sill_depth(p: *mut Json, w: *mut Json) -> f64 {
-    if !is(
-        w,
-        c"kind".as_ptr().cast_mut(),
-        c"foundation".as_ptr().cast_mut(),
-    ) || !option(
-        w,
-        c"sillPlate".as_ptr().cast_mut(),
-        option(
-            get(p, c"foundation".as_ptr().cast_mut()),
-            c"sillPlate".as_ptr().cast_mut(),
-            true,
-        ),
-    ) {
+    sill_depth_for(PlanRef::from_raw(p), PlanRef::from_raw(w))
+}
+
+fn sill_depth_for(p: PlanRef<'_>, w: PlanRef<'_>) -> f64 {
+    if !w.is(c"kind", c"foundation")
+        || !w.option(
+            c"sillPlate",
+            p.field(c"foundation").option(c"sillPlate", true),
+        )
+    {
         return 0.0f64;
     }
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let l: *mut Json = find_id(levels, text(w, c"levelId".as_ptr().cast_mut()));
+    let levels: PlanRef<'_> = p.field(c"levels");
+    let l: PlanRef<'_> = levels.find_id(w.text(c"levelId"));
     if l.is_null()
-        || l == at(levels, count(levels) - 1)
-        || num(w, c"height".as_ptr().cast_mut()) < num(l, c"height".as_ptr().cast_mut()) - 0.01f64
+        || l.same_node(levels.at(levels.count() - 1))
+        || w.num(c"height") < l.num(c"height") - 0.01f64
     {
         return 0.0f64;
     }
     return clamp(
-        clamp(
-            number(w, c"sillHeight".as_ptr().cast_mut(), 1.5f64),
-            0.0f64,
-            12.0f64,
-        ) * clamp(
-            round(number(w, c"sillCount".as_ptr().cast_mut(), 1.0f64)),
-            1.0f64,
-            4.0f64,
-        ),
+        clamp(w.number(c"sillHeight", 1.5f64), 0.0f64, 12.0f64)
+            * clamp(round(w.number(c"sillCount", 1.0f64)), 1.0f64, 4.0f64),
         0.0f64,
-        fmax(num(w, c"height".as_ptr().cast_mut()) - 1.0f64, 0.0f64),
+        fmax(w.num(c"height") - 1.0f64, 0.0f64),
     );
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn footing_offset(p: *mut Json, w: *mut Json) -> f64 {
-    let mut offset: f64 = num(w, c"footingOffset".as_ptr().cast_mut());
-    if is(
-        w,
-        c"footingAlign".as_ptr().cast_mut(),
-        c"outside".as_ptr().cast_mut(),
-    ) {
-        offset = (number(
-            w,
-            c"footingWidth".as_ptr().cast_mut(),
-            number(
-                get(p, c"foundation".as_ptr().cast_mut()),
-                c"footingWidth".as_ptr().cast_mut(),
-                16.0f64,
-            ),
-        ) - num(w, c"thickness".as_ptr().cast_mut()))
-            * 0.5f64;
-    } else if is(
-        w,
-        c"footingAlign".as_ptr().cast_mut(),
-        c"main".as_ptr().cast_mut(),
-    ) {
-        let type_: *mut Json = find_id(
-            get(p, c"wallTypes".as_ptr().cast_mut()),
-            text(w, c"typeId".as_ptr().cast_mut()),
-        );
-        let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-        let main: i32 = clamp(
-            number(type_, c"main".as_ptr().cast_mut(), -1i32 as f64),
-            -1i32 as f64,
-            count(layers) as f64,
-        ) as i32;
-        offset = 0.0f64;
-        if main >= 0 && main < count(layers) {
-            {
-                let mut i: i32 = 0;
-                while i < count(layers) {
-                    {
-                        let t: f64 =
-                            fmax(0.0f64, num(at(layers, i), c"thickness".as_ptr().cast_mut()));
-                        if i != main {
-                            offset += (((if i < main { 1 } else { (-1i32) }) as f64) * t * 0.5f64);
-                        }
-                    }
-                    i += 1;
-                }
-            }
+    footing_offset_for(PlanRef::from_raw(p), PlanRef::from_raw(w))
+}
+
+fn footing_offset_for(p: PlanRef<'_>, w: PlanRef<'_>) -> f64 {
+    if w.is(c"footingAlign", c"outside") {
+        let width = p.field(c"foundation").number(c"footingWidth", 16.0);
+        return (w.number(c"footingWidth", width) - w.num(c"thickness")) * 0.5;
+    }
+    if !w.is(c"footingAlign", c"main") {
+        return w.num(c"footingOffset");
+    }
+    let kind = p.field(c"wallTypes").find_id(w.text(c"typeId"));
+    let layers = kind.field(c"layers");
+    let main = clamp(kind.number(c"main", -1.0), -1.0, layers.count() as f64) as i32;
+    if !(0..layers.count()).contains(&main) {
+        return 0.0;
+    }
+    let mut offset = 0.0;
+    for (i, layer) in layers.children().enumerate() {
+        let half = fmax(0.0, layer.num(c"thickness")) * 0.5;
+        if i < main as usize {
+            offset += half;
+        }
+        if i > main as usize {
+            offset -= half;
         }
     }
-    return offset;
+    offset
 }
 
 #[no_mangle]

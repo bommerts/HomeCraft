@@ -1,7 +1,6 @@
 use crate::*;
 use std::alloc::{alloc_zeroed, Layout};
 use std::sync::{Mutex, PoisonError};
-use sun_shade::SunShade;
 /* Pixel colors are kept in display RGB for the Windows bitmap and OpenGL
 previews. The path tracer converts the sampled sky to light intensity. */
 
@@ -825,32 +824,6 @@ pub unsafe extern "C" fn draw_reflections(eye: V3) {
         m.texture = 0;
     }
     glPopAttrib();
-}
-
-mod sun_shade {
-    use crate::{sun_visibility, SunMap, V3};
-
-    /// A finished shadow map that workers can share.
-    #[derive(Copy, Clone)]
-    pub struct SunShade<'a>(&'a SunMap);
-    // SAFETY: SunShade::new requires the heights to stay allocated and unchanged
-    // for 'a, so concurrent access through the raw pointer only reads.
-    unsafe impl Sync for SunShade<'_> {}
-
-    impl<'a> SunShade<'a> {
-        /// # Safety
-        /// `map.height_map` must be null or hold `width * height` initialized
-        /// heights that stay allocated and unchanged for `'a`.
-        pub unsafe fn new(map: &'a SunMap) -> Self {
-            SunShade(map)
-        }
-
-        pub fn visibility(&self, point: V3) -> f64 {
-            // SAFETY: new established the buffer size. The callee only reads, and
-            // it checks the position against that size before every lookup.
-            unsafe { sun_visibility(core::ptr::from_ref(self.0).cast_mut(), point) }
-        }
-    }
 }
 
 /// Settings for one frame. The pixel buffers are passed separately so that the

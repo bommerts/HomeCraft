@@ -2049,30 +2049,20 @@ pub unsafe extern "C" fn flip_switch(p: *mut Json, o: *mut Json) -> bool {
     return any;
 }
 
-unsafe fn schedule_device_kind(o: *mut Json) -> i32 {
-    let mut names: [*mut i8; 5] = [
-        c"outlet".as_ptr().cast_mut(),
-        c"jack".as_ptr().cast_mut(),
-        c"switch".as_ptr().cast_mut(),
-        c"light".as_ptr().cast_mut(),
-        c"fan".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-            if is(o, c"kind".as_ptr().cast_mut(), names[i as usize]) {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    return ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32);
+fn schedule_device_kind(o: PlanRef<'_>) -> i32 {
+    let names = [c"outlet", c"jack", c"switch", c"light", c"fan"];
+    let kind = o.text(c"kind");
+    names
+        .iter()
+        .position(|&name| kind == name)
+        .unwrap_or(names.len()) as i32
 }
 
 unsafe extern "C" fn by_device(a: *mut c_void, b: *mut c_void) -> i32 {
     let x: *mut Json = *(a as *mut *mut Json);
     let y: *mut Json = *(b as *mut *mut Json);
-    let difference: i32 = schedule_device_kind(x) - schedule_device_kind(y);
+    let difference: i32 =
+        schedule_device_kind(PlanRef::from_raw(x)) - schedule_device_kind(PlanRef::from_raw(y));
     return if difference != 0 {
         difference
     } else {

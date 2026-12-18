@@ -1210,54 +1210,41 @@ fn midpoint(a: V, b: V) -> V {
     return mul(add(a, b), 0.5f64);
 }
 
-unsafe fn layout_positions(
-    r: Range1,
-    spacing: f64,
-    width: f64,
-    ref_: f64,
-    positions: *mut f64,
-    cap: i32,
-) -> i32 {
-    if r.hi - r.lo < 0.5f64 || cap < 1 {
-        return 0;
+/// Most members laid out across one platform or roof plane.
+const LAYOUT_LIMIT: usize = 8192;
+
+/// Member centers across `r`: one flush with each end and the rest on the
+/// spacing grid through `ref_`. Never returns more than `cap` positions.
+fn layout_positions(r: Range1, spacing: f64, width: f64, ref_: f64, cap: usize) -> Vec<f64> {
+    if r.hi - r.lo < 0.5 || cap < 1 {
+        return Vec::new();
     }
     if r.hi - r.lo < width {
-        (*positions.offset(0isize)) = (r.lo + r.hi) * 0.5f64;
-        return 1;
+        return vec![(r.lo + r.hi) * 0.5];
     }
-    let first: f64 = r.lo + width * 0.5f64;
-    let last: f64 = r.hi - width * 0.5f64;
-    let mut n: i32 = 0;
-    (*positions.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = first;
-    let mut x: f64 = ref_ + ceil(((first + width * 0.99f64) - ref_) / spacing - 1e-09f64) * spacing;
+    let gap = width * 0.99;
+    let first = r.lo + width * 0.5;
+    let last = r.hi - width * 0.5;
+    let mut prev = first;
+    let mut positions = vec![first];
+    let mut x = ref_ + ceil(((first + gap) - ref_) / spacing - 1e-09) * spacing;
     if ref_ == r.lo {
         x = fmax(x, r.lo + spacing);
     }
-    'cycle1: while x < last - width * 0.99f64 && n < cap - 1 {
-        if x - (*positions.offset((n - 1) as isize)) >= width * 0.99f64 {
-            (*positions.offset({
-                let old = n;
-                n += 1;
-                old
-            } as isize)) = x;
+    while x < last - gap && positions.len() < cap - 1 {
+        if x - prev >= gap {
+            positions.push(x);
+            prev = x;
         }
         if x + spacing <= x {
-            break 'cycle1;
+            break;
         }
         x += spacing;
     }
-    if (n < cap && last - (*positions.offset((n - 1) as isize)) >= width * 0.99f64) {
-        (*positions.offset({
-            let old = n;
-            n += 1;
-            old
-        } as isize)) = last;
+    if positions.len() < cap && last - prev >= gap {
+        positions.push(last);
     }
-    return n;
+    positions
 }
 
 fn floor_enabled(p: PlanRef<'_>, l: PlanRef<'_>, index: i32) -> bool {
@@ -1615,68 +1602,118 @@ const PANEL_INSIDE: i32 = 1;
 const PANEL_BEARING: i32 = 2;
 const PANEL_LIMIT: i32 = 2048;
 const PANEL_VERTICES: i32 = 65536;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Default)]
 struct FloorPanel {
-    pub p: *mut V,
-    pub inset: *mut V,
-    pub kind: *mut i32,
-    pub n: i32,
-    pub root: i32,
-    pub box_: Bounds,
-    pub next: *mut FloorPanel,
+    p: Vec<V>,
+    kind: Vec<i32>,
+    inset: Vec<V>,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+
+#[derive(Default)]
 struct JoistBay {
-    pub first: *mut FloorPanel,
-    pub last: *mut FloorPanel,
-    pub largest: *mut FloorPanel,
+    panels: Vec<FloorPanel>,
+    largest: usize,
     pub dir: V,
     pub marker: *mut Json,
     pub key: i32,
     pub center: f64,
     pub ref_: f64,
 }
-#[repr(C)]
 #[derive(Copy, Clone)]
 struct EdgeHit {
-    pub t: f64,
-    pub edge: i32,
+    t: f64,
+    edge: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 struct JoistRun {
-    pub lo: f64,
-    pub hi: f64,
-    pub first: i32,
-    pub last: i32,
+    lo: f64,
+    hi: f64,
+    first: i32,
+    last: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+/// Scratch lists reused for every joist line of a platform. Their size is
+/// bounded by the panel vertices and the support count.
+#[derive(Default)]
 struct BayWork {
-    pub hits: *mut EdgeHit,
-    pub runs: *mut JoistRun,
-    pub cuts: *mut f64,
+    hits: Vec<EdgeHit>,
+    runs: Vec<JoistRun>,
+    cuts: Vec<f64>,
 }
 
-unsafe fn make_panel(n: i32) -> FloorPanel {
-    let mut out: FloorPanel = FloorPanel {
-        n: n,
-        ..Default::default()
-    };
-    out.p = (resize(null_mut::<c_void>(), (((n + 2) as usize) * size_of::<V>())) as *mut V);
-    out.kind = (resize(
-        null_mut::<c_void>(),
-        (((n + 2) as usize) * size_of::<i32>()),
-    ) as *mut i32);
-    return out;
+/// Views `n` items, or nothing for a null or empty list.
+///
+/// # Safety
+/// A non-null `p` must hold `n` initialized items that outlive the slice and
+/// are not written while it is in use.
+unsafe fn list<'a, T>(p: *const T, n: i32) -> &'a [T] {
+    if p.is_null() || n <= 0 {
+        return &[];
+    }
+    // SAFETY: the caller guarantees `n` live items.
+    unsafe { core::slice::from_raw_parts(p, n as usize) }
 }
 
-unsafe fn free_panel(panel: FloorPanel) {
-    free(panel.p as *mut c_void);
-    free(panel.inset as *mut c_void);
-    free(panel.kind as *mut c_void);
+/// The lines that carry a platform's joists.
+///
+/// # Safety
+/// The platform's supports must stay live and unchanged while in use.
+unsafe fn bearings<'a>(g: *mut Platform) -> &'a [Support] {
+    // SAFETY: `supports` holds `supports_n` items.
+    unsafe { list((*g).supports, (*g).supports_n) }
+}
+
+impl FloorPanel {
+    fn outline(&self) -> &[V] {
+        if self.inset.is_empty() {
+            &self.p
+        } else {
+            &self.inset
+        }
+    }
+
+    fn open_edges(&self) -> impl Iterator<Item = (V, V)> + '_ {
+        ring_sides(&self.p)
+            .zip(&self.kind)
+            .filter_map(|(edge, &kind)| (kind == PANEL_INSIDE).then_some(edge))
+    }
+
+    fn vertex(&mut self, point: V) -> Option<usize> {
+        if let Some(i) = self.p.iter().position(|&p| dist(p, point) < 0.0001) {
+            return Some(i);
+        }
+        let i =
+            ring_sides(&self.p).position(|(a, b)| dist(point, closest(point, a, b)) <= 0.0001)?;
+        self.p.insert(i + 1, point);
+        self.kind.insert(i + 1, self.kind[i]);
+        Some(i + 1)
+    }
+
+    fn side(&self, start: usize, end: usize) -> Self {
+        let n = self.p.len();
+        let len = 1 + (end + n - start) % n;
+        let mut p = Vec::with_capacity(len);
+        let mut kind = Vec::with_capacity(len);
+        for i in 0..len {
+            let j = (start + i) % n;
+            p.push(self.p[j]);
+            kind.push(if i + 1 == len {
+                PANEL_BEARING
+            } else {
+                self.kind[j]
+            });
+        }
+        Self {
+            p,
+            kind,
+            inset: Vec::new(),
+        }
+    }
+}
+
+/// The sides of a closed ring, starting with the one at the first corner.
+fn ring_sides(points: &[V]) -> impl Iterator<Item = (V, V)> + '_ {
+    let ends = points.iter().cycle().skip(1);
+    points.iter().copied().zip(ends.copied())
 }
 
 fn shared_edge(a: V, b: V, c: V, d: V) -> f64 {
@@ -1689,608 +1726,274 @@ fn shared_edge(a: V, b: V, c: V, d: V) -> f64 {
     return fmin(dist(a, b), fmax(x, y)) - fmax(0.0f64, fmin(x, y));
 }
 
-unsafe fn matching_edges(a: *mut FloorPanel, b: *mut FloorPanel) -> bool {
-    if (*a).box_.hi.x < (*b).box_.lo.x - 1.0f64
-        || (*a).box_.hi.y < (*b).box_.lo.y - 1.0f64
-        || (*b).box_.hi.x < (*a).box_.lo.x - 1.0f64
-        || (*b).box_.hi.y < (*a).box_.lo.y - 1.0f64
+fn matching_edges(a: &FloorPanel, b: &FloorPanel, x: Bounds, y: Bounds) -> bool {
+    if x.hi.x < y.lo.x - 1.0
+        || x.hi.y < y.lo.y - 1.0
+        || y.hi.x < x.lo.x - 1.0
+        || y.hi.y < x.lo.y - 1.0
     {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*a).n {
-            {
-                if (*(*a).kind.offset(i as isize)) != PANEL_INSIDE {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < (*b).n {
-                        if (*(*b).kind.offset(j as isize)) == PANEL_INSIDE
-                            && shared_edge(
-                                *(*a).p.offset(i as isize),
-                                *(*a).p.offset(((i + 1) % (*a).n) as isize),
-                                *(*b).p.offset(j as isize),
-                                *(*b).p.offset(((j + 1) % (*b).n) as isize),
-                            ) > 1.0f64
-                        {
-                            return true;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
+    a.open_edges()
+        .any(|(p, q)| b.open_edges().any(|(r, s)| shared_edge(p, q, r, s) > 1.0))
 }
 
-unsafe fn panel_root(panels: *mut FloorPanel, mut i: i32) -> i32 {
-    while i != (*panels.offset(i as isize)).root {
-        (*panels.offset(i as isize)).root =
-            (*panels.offset((*panels.offset(i as isize)).root as isize)).root;
-        i = (*panels.offset(i as isize)).root;
+fn panel_root(parents: &mut [usize], mut i: usize) -> usize {
+    while parents[i] != i {
+        parents[i] = parents[parents[i]];
+        i = parents[i];
     }
-    return i;
-}
-
-unsafe fn panel_vertex(a: *mut FloorPanel, point0: V) -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < (*a).n {
-            if (dist(*(*a).p.offset(i as isize), point0) < 0.0001f64) {
-                return i;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < (*a).n {
-            {
-                if dist(
-                    point0,
-                    closest(
-                        point0,
-                        *(*a).p.offset(i as isize),
-                        *(*a).p.offset(((i + 1) % (*a).n) as isize),
-                    ),
-                ) > 0.0001f64
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let j: i32 = i + 1;
-                memmove(
-                    (*a).p.offset(j as isize).offset(1isize) as *mut c_void,
-                    (*a).p.offset(j as isize) as *mut c_void,
-                    ((((*a).n - j) as usize) * size_of::<V>()),
-                );
-                memmove(
-                    (*a).kind.offset(j as isize).offset(1isize) as *mut c_void,
-                    (*a).kind.offset(j as isize) as *mut c_void,
-                    ((((*a).n - j) as usize) * size_of::<i32>()),
-                );
-                (*(*a).p.offset(j as isize)) = point0;
-                (*(*a).kind.offset(j as isize)) = *(*a).kind.offset(i as isize);
-                (*a).n += 1;
-                return j;
-            }
-            i += 1;
-        }
-    }
-    return -1i32;
-}
-
-unsafe fn panel_side(a: FloorPanel, start: i32, end: i32) -> FloorPanel {
-    let n: i32 = 1 + (((end - start) + a.n) % a.n);
-    let side: FloorPanel = make_panel(n);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let j: i32 = (start + i) % a.n;
-                (*side.p.offset(i as isize)) = *a.p.offset(j as isize);
-                (*side.kind.offset(i as isize)) = if i + 1 == n {
-                    PANEL_BEARING
-                } else {
-                    (*a.kind.offset(j as isize))
-                };
-            }
-            i += 1;
-        }
-    }
-    return side;
+    i
 }
 
 /* Cut one interior chord at a time. A partial beam must not slice
 through another leg of a concave room beyond the beam's endpoints. */
 
-unsafe fn divide_panel(
-    panel: *mut FloorPanel,
+/// Where the line through `s` meets the sides of a ring, sorted along it.
+fn support_hits(corners: &[V], s: Support, t: &mut Vec<f64>) {
+    let u = unit(sub(s.b, s.a));
+    t.clear();
+    for (p, q) in ring_sides(corners) {
+        let a = sub(p, s.a);
+        let b = sub(q, s.a);
+        let x = cross(u, a);
+        let y = cross(u, b);
+        if fabs(x) < 1e-07 {
+            t.push(dot(a, u));
+        } else if fabs(y) >= 1e-07 && (x < 0.0) != (y < 0.0) {
+            t.push(dot(interpolate(a, b, x / (x - y)), u));
+        }
+    }
+    t.sort_unstable_by(|a, b| by_offset(*a, *b));
+}
+
+fn divide_panel(
+    panel: &FloorPanel,
     s: Support,
-    other: *mut FloorPanel,
-    t: *mut f64,
-) -> bool {
-    let mut hits: i32 = 0;
-    let n: i32 = (*panel).n;
-    let u: V = unit(sub(s.b, s.a));
-    let len: f64 = dist(s.a, s.b);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let a: V = sub(*(*panel).p.offset(i as isize), s.a);
-                let b: V = sub(*(*panel).p.offset(((i + 1) % n) as isize), s.a);
-                let x: f64 = cross(u, a);
-                let y: f64 = cross(u, b);
-                if fabs(x) < 1e-07f64 {
-                    (*t.offset({
-                        let old = hits;
-                        hits += 1;
-                        old
-                    } as isize)) = dot(a, u);
-                } else if (fabs(y) >= 1e-07f64 && ((x < 0.0f64) as i32) != ((y < 0.0f64) as i32)) {
-                    (*t.offset({
-                        let old = hits;
-                        hits += 1;
-                        old
-                    } as isize)) = dot(interpolate(a, b, x / (x - y)), u);
-                }
-            }
-            i += 1;
+    hits: &mut Vec<f64>,
+) -> Option<(FloorPanel, FloorPanel)> {
+    let u = unit(sub(s.b, s.a));
+    let len = dist(s.a, s.b);
+    support_hits(&panel.p, s, hits);
+    for pair in hits.windows(2) {
+        let (lo, hi) = (pair[0], pair[1]);
+        if hi - lo < 0.5 || lo < -12.0 || hi > len + 12.0 {
+            continue;
+        }
+        let a = add(s.a, mul(u, lo));
+        let b = add(s.a, mul(u, hi));
+        let mid = midpoint(a, b);
+        if !contains(&panel.p, mid)
+            || ring_sides(&panel.p)
+                .any(|(p, q)| dist(mid, closest(mid, p, q)) < s.width * 0.5 + 3.0)
+        {
+            continue;
+        }
+        let n = panel.p.len();
+        let mut work = FloorPanel {
+            p: Vec::with_capacity(n + 2),
+            kind: Vec::with_capacity(n + 2),
+            inset: Vec::new(),
+        };
+        work.p.extend_from_slice(&panel.p);
+        work.kind.extend_from_slice(&panel.kind);
+        let Some(mut x) = work.vertex(a) else {
+            continue;
+        };
+        let Some(y) = work.vertex(b) else {
+            continue;
+        };
+        // Inserting the second corner can move the first one forward.
+        if dist(work.p[x], a) > 0.0001 {
+            x += 1;
+        }
+        let left = work.side(x, y);
+        let right = work.side(y, x);
+        if left.p.len() >= 3
+            && right.p.len() >= 3
+            && outline_area(&left.p) > 1.0
+            && outline_area(&right.p) > 1.0
+        {
+            return Some((left, right));
         }
     }
-    if hits < 2 {
-        return false;
-    }
-    // SAFETY: `t` is this function's buffer and its first `hits` values were
-    // written above.
-    unsafe { core::slice::from_raw_parts_mut(t, hits as usize) }
-        .sort_unstable_by(|a, b| by_offset(*a, *b));
-    {
-        let mut i: i32 = 1;
-        'cycle2: while i < hits {
-            {
-                if ((*t.offset(i as isize)) - (*t.offset((i - 1) as isize)) < 0.5f64
-                    || (*t.offset((i - 1) as isize)) < (-12i32 as f64)
-                    || (*t.offset(i as isize)) > len + 12.0f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let a: V = add(s.a, mul(u, *t.offset((i - 1) as isize)));
-                let b: V = add(s.a, mul(u, *t.offset(i as isize)));
-                let mid: V = midpoint(a, b);
-                if !inside(mid, (*panel).p, n) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut clear: bool = true;
-                {
-                    let mut j: i32 = 0;
-                    while (j < n && (clear as i32) != 0) {
-                        if (dist(
-                            mid,
-                            closest(
-                                mid,
-                                *(*panel).p.offset(j as isize),
-                                *(*panel).p.offset(((j + 1) % n) as isize),
-                            ),
-                        ) < s.width * 0.5f64 + 3.0f64)
-                        {
-                            clear = false;
-                        }
-                        j += 1;
-                    }
-                }
-                if !clear {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut work: FloorPanel = make_panel(n);
-                memcpy(
-                    work.p as *mut c_void,
-                    (*panel).p as *mut c_void,
-                    ((n as usize) * size_of::<V>()),
-                );
-                memcpy(
-                    work.kind as *mut c_void,
-                    (*panel).kind as *mut c_void,
-                    ((n as usize) * size_of::<i32>()),
-                );
-                let mut x: i32 = panel_vertex(&raw mut work, a);
-                let y: i32 = panel_vertex(&raw mut work, b);
-                if x >= 0 && y >= 0 {
-                    if dist(*work.p.offset(x as isize), a) > 0.0001f64 {
-                        x += 1;
-                    }
-                    let left: FloorPanel = panel_side(work, x, y);
-                    let right: FloorPanel = panel_side(work, y, x);
-                    if left.n >= 3
-                        && right.n >= 3
-                        && ring_area(left.p, left.n) > 1.0f64
-                        && ring_area(right.p, right.n) > 1.0f64
-                    {
-                        free_panel(*panel);
-                        (*panel) = left;
-                        (*other) = right;
-                        free_panel(work);
-                        return true;
-                    }
-                    free_panel(left);
-                    free_panel(right);
-                }
-                free_panel(work);
-            }
-            i += 1;
-        }
-    }
-    return false;
+    None
 }
 
-unsafe fn panel_groups(
-    g: *mut Platform,
-    rings: *mut Json,
-    panels: *mut FloorPanel,
-    bays: *mut JoistBay,
-    work: *mut BayWork,
-    num_panels: *mut i32,
-) -> i32 {
-    let mut n: i32 = 0;
-    let mut points: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(rings) {
+/// Split at supports first. A support that only crosses one leg of a
+/// concave room must not cut the rest of the room.
+fn panel_groups(rings: PlanRef<'_>, supports: &[Support]) -> Option<Vec<JoistBay>> {
+    let mut panels = Vec::new();
+    let mut points = 0;
+    for ring in rings.children() {
+        let n = ring.count();
+        if n < 3 {
+            continue;
+        }
+        if panels.len() >= PANEL_LIMIT as usize || n > PANEL_VERTICES - points {
+            return None;
+        }
+        points += n;
+        let mut panel = FloorPanel::default();
+        panel.p.reserve_exact(n as usize);
+        panel.kind.reserve_exact(n as usize);
+        for corner in ring.children() {
+            panel.p.push(corner.xy());
+            panel.kind.push(if corner.flag(c"outer") {
+                PANEL_BOUNDARY
+            } else {
+                PANEL_INSIDE
+            });
+        }
+        for ((a, b), kind) in ring_sides(&panel.p).zip(&mut panel.kind) {
+            if *kind == PANEL_INSIDE
+                && supports
+                    .iter()
+                    .any(|s| shared_edge(a, b, s.a, s.b) > 0.5 * dist(a, b))
             {
-                let ring: *mut Json = at(rings, i);
-                if count(ring) < 3 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if n >= PANEL_LIMIT || count(ring) > PANEL_VERTICES - points {
-                    (*(*g).f).limited = true;
-                    break 'cycle1;
-                }
-                let pc: *mut FloorPanel = panels.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize);
-                (*pc) = make_panel(count(ring));
-                points += (*pc).n;
-                {
-                    let mut k: i32 = 0;
-                    while k < count(ring) {
-                        {
-                            (*(*pc).p.offset(k as isize)) = xy(at(ring, k));
-                            (*(*pc).kind.offset(k as isize)) =
-                                if (flag(at(ring, k), c"outer".as_ptr().cast_mut()) as i32) != 0 {
-                                    PANEL_BOUNDARY
-                                } else {
-                                    PANEL_INSIDE
-                                };
-                        }
-                        k += 1;
-                    }
-                }
-                {
-                    let mut k: i32 = 0;
-                    'cycle3: while k < (*pc).n {
-                        {
-                            if (*(*pc).kind.offset(k as isize)) != PANEL_INSIDE {
-                                {
-                                    k += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            let a: V = *(*pc).p.offset(k as isize);
-                            let b: V = *(*pc).p.offset(((k + 1) % (*pc).n) as isize);
-                            {
-                                let mut j: i32 = 0;
-                                'cycle4: while j < (*g).supports_n {
-                                    {
-                                        let s: Support = *(*g).supports.offset(j as isize);
-                                        if shared_edge(a, b, s.a, s.b) > 0.5f64 * dist(a, b) {
-                                            (*(*pc).kind.offset(k as isize)) = PANEL_BEARING;
-                                            break 'cycle4;
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        k += 1;
-                    }
-                }
+                *kind = PANEL_BEARING;
             }
-            i += 1;
         }
+        panels.push(panel);
     }
-    let tmp: *mut f64 = (resize(
-        null_mut::<c_void>(),
-        (((points + 4 * PANEL_LIMIT + 1) as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    {
-        let mut i: i32 = 0;
-        while i < (*g).supports_n && !(*(*g).f).limited {
-            {
-                {
-                    let mut j: i32 = 0;
-                    'cycle6: while j < n {
-                        {
-                            let mut extra: FloorPanel = FloorPanel::default();
-                            if !divide_panel(
-                                panels.offset(j as isize),
-                                *(*g).supports.offset(i as isize),
-                                &raw mut extra,
-                                tmp,
-                            ) {
-                                {
-                                    j += 1;
-                                    continue 'cycle6;
-                                }
-                            }
-                            if n >= PANEL_LIMIT || points > PANEL_VERTICES - 4 {
-                                free_panel(extra);
-                                (*(*g).f).limited = true;
-                                break 'cycle6;
-                            }
-                            (*panels.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = extra;
-                            points += 4;
-                            j -= 1;
-                        }
-                        j += 1;
-                    }
-                }
+    let mut hits = Vec::new();
+    for &support in supports {
+        let mut j = 0;
+        while j < panels.len() {
+            let Some((left, right)) = divide_panel(&panels[j], support, &mut hits) else {
+                j += 1;
+                continue;
+            };
+            if panels.len() >= PANEL_LIMIT as usize || points > PANEL_VERTICES - 4 {
+                return None;
             }
-            i += 1;
+            // Retry the shortened panel against this support.
+            panels[j] = left;
+            panels.push(right);
+            points += 4;
         }
     }
-    free(tmp as *mut c_void);
-    (*num_panels) = n;
-    if ((*(*g).f).limited as i32) != 0 || n == 0 {
-        return 0;
-    }
-    (*work).hits = (resize(
-        null_mut::<c_void>(),
-        ((points as usize) * size_of::<EdgeHit>()),
-    ) as *mut EdgeHit);
-    (*work).runs = (resize(
-        null_mut::<c_void>(),
-        ((points as usize) * size_of::<JoistRun>()),
-    ) as *mut JoistRun);
-    (*work).cuts = (resize(
-        null_mut::<c_void>(),
-        ((((*g).supports_n + 2) as usize) * size_of::<f64>()),
-    ) as *mut f64);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let pc: *mut FloorPanel = panels.offset(i as isize);
-                (*pc).root = i;
-                {
-                    let mut j: i32 = 0;
-                    while j < (*pc).n {
-                        include(&raw mut (*pc).box_, *(*pc).p.offset(j as isize));
-                        j += 1;
-                    }
-                }
-                {
-                    let mut j: i32 = 0;
-                    while j < i {
-                        {
-                            let x: i32 = panel_root(panels, i);
-                            let y: i32 = panel_root(panels, j);
-                            if x != y && (matching_edges(pc, panels.offset(j as isize)) as i32) != 0
-                            {
-                                (*panels.offset(x as isize)).root = y;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let indices: *mut i32 =
-        (resize(null_mut::<c_void>(), ((n as usize) * size_of::<i32>())) as *mut i32);
-    let mut used: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            (*indices.offset(i as isize)) = -1i32;
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let root: i32 = panel_root(panels, i);
-                if ((*indices.offset(root as isize)) < 0) {
-                    (*indices.offset(root as isize)) = used;
-                    (*bays.offset({
-                        let old = used;
-                        used += 1;
-                        old
-                    } as isize)) = JoistBay::default();
-                }
-                let bay: *mut JoistBay = bays.offset(*indices.offset(root as isize) as isize);
-                let pc: *mut FloorPanel = panels.offset(i as isize);
-                if !(*bay).last.is_null() {
-                    (*(*bay).last).next = pc;
-                } else {
-                    (*bay).first = pc;
-                }
-                (*bay).last = pc;
-                if (*bay).largest.is_null()
-                    || ring_area((*pc).p, (*pc).n)
-                        > ring_area((*(*bay).largest).p, (*(*bay).largest).n)
-                {
-                    (*bay).largest = pc;
-                }
-            }
-            i += 1;
-        }
-    }
-    free(indices as *mut c_void);
-    return used;
+    Some(group_bays(panels))
 }
 
-unsafe fn bay_runs(bay: *mut JoistBay, work: *mut BayWork, origin: V, u: V) -> i32 {
-    let runs: *mut JoistRun = (*work).runs;
-    let hits: *mut EdgeHit = (*work).hits;
-    let mut n: i32 = 0;
-    {
-        let mut pc: *mut FloorPanel = (*bay).first;
-        while !pc.is_null() {
-            {
-                let pts: *mut V = if !(*pc).inset.is_null() {
-                    (*pc).inset
-                } else {
-                    (*pc).p
-                };
-                let mut k: i32 = 0;
-                {
-                    let mut j: i32 = 0;
-                    while j < (*pc).n {
-                        {
-                            let a: V = sub(*pts.offset(j as isize), origin);
-                            let b: V = sub(*pts.offset(((j + 1) % (*pc).n) as isize), origin);
-                            let x: f64 = cross(u, a);
-                            let y: f64 = cross(u, b);
-                            if ((x > 0.0f64) as i32) != ((y > 0.0f64) as i32) {
-                                (*hits.offset({
-                                    let old = k;
-                                    k += 1;
-                                    old
-                                } as isize)) = EdgeHit {
-                                    t: dot(interpolate(a, b, x / (x - y)), u),
-                                    edge: *(*pc).kind.offset(j as isize),
-                                };
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if k > 1 {
-                    // SAFETY: `hits` is the work buffer and its first `k`
-                    // entries were written above.
-                    unsafe { core::slice::from_raw_parts_mut(hits, k as usize) }
-                        .sort_unstable_by(|a, b| by_offset(a.t, b.t));
-                }
-                {
-                    let mut j: i32 = 1;
-                    while j < k {
-                        if (*hits.offset(j as isize)).t - (*hits.offset((j - 1) as isize)).t
-                            > 1e-06f64
-                        {
-                            (*runs.offset({
-                                let old = n;
-                                n += 1;
-                                old
-                            } as isize)) = JoistRun {
-                                lo: (*hits.offset((j - 1) as isize)).t,
-                                hi: (*hits.offset(j as isize)).t,
-                                first: (*hits.offset((j - 1) as isize)).edge,
-                                last: (*hits.offset(j as isize)).edge,
-                            };
-                        }
-                        j += 2;
-                    }
-                }
+/// Components sharing an open edge form one bay. Keep input order within
+/// each bay and use the first largest panel for its label.
+fn group_bays(panels: Vec<FloorPanel>) -> Vec<JoistBay> {
+    let mut parents: Vec<_> = (0..panels.len()).collect();
+    let mut bounds = Vec::with_capacity(panels.len());
+    for (i, panel) in panels.iter().enumerate() {
+        let mut b = Bounds::default();
+        for &corner in &panel.p {
+            grow(&mut b, corner);
+        }
+        bounds.push(b);
+        for j in 0..i {
+            let x = panel_root(&mut parents, i);
+            let y = panel_root(&mut parents, j);
+            if x != y && matching_edges(panel, &panels[j], b, bounds[j]) {
+                parents[x] = y;
             }
-            pc = (*pc).next;
         }
     }
-    if n > 1 {
-        // SAFETY: `runs` is the work buffer and its first `n` entries were
-        // written above.
-        unsafe { core::slice::from_raw_parts_mut(runs, n as usize) }
-            .sort_unstable_by(|a, b| by_offset(a.lo, b.lo));
-    }
-    let mut m: i32 = 0;
-    {
-        let mut j: i32 = 0;
-        while j < n {
-            {
-                if (m != 0
-                    && (*runs.offset(j as isize)).lo
-                        <= (*runs.offset((m - 1) as isize)).hi + 0.6f64)
-                {
-                    if (*runs.offset(j as isize)).hi > (*runs.offset((m - 1) as isize)).hi {
-                        (*runs.offset((m - 1) as isize)).hi = (*runs.offset(j as isize)).hi;
-                        (*runs.offset((m - 1) as isize)).last = (*runs.offset(j as isize)).last;
-                    }
-                } else {
-                    (*runs.offset({
-                        let old = m;
-                        m += 1;
-                        old
-                    } as isize)) = *runs.offset(j as isize);
-                }
-            }
-            j += 1;
+    let mut bays = Vec::new();
+    let mut bay_of = vec![None; panels.len()];
+    for (i, panel) in panels.into_iter().enumerate() {
+        let root = panel_root(&mut parents, i);
+        let index = *bay_of[root].get_or_insert_with(|| {
+            bays.push(JoistBay::default());
+            bays.len() - 1
+        });
+        let bay = &mut bays[index];
+        if bay.panels.is_empty()
+            || outline_area(&panel.p) > outline_area(&bay.panels[bay.largest].p)
+        {
+            bay.largest = bay.panels.len();
         }
+        bay.panels.push(panel);
     }
-    return m;
+    bays
 }
 
-unsafe fn bay_span(bay: *mut JoistBay, dir: V) -> Range1 {
-    let mut r: Range1 = Range1 {
+/// Adds the parts of the line through `origin` along `u` that lie inside one
+/// panel. `hits` is scratch space.
+fn panel_runs(
+    corners: &[V],
+    kinds: &[i32],
+    origin: V,
+    u: V,
+    hits: &mut Vec<EdgeHit>,
+    runs: &mut Vec<JoistRun>,
+) {
+    hits.clear();
+    for ((p, q), &edge) in ring_sides(corners).zip(kinds) {
+        let a = sub(p, origin);
+        let b = sub(q, origin);
+        let x = cross(u, a);
+        let y = cross(u, b);
+        if (x > 0.0) != (y > 0.0) {
+            hits.push(EdgeHit {
+                t: dot(interpolate(a, b, x / (x - y)), u),
+                edge,
+            });
+        }
+    }
+    hits.sort_unstable_by(|a, b| by_offset(a.t, b.t));
+    for pair in hits.chunks_exact(2) {
+        if pair[1].t - pair[0].t > 1e-06 {
+            runs.push(JoistRun {
+                lo: pair[0].t,
+                hi: pair[1].t,
+                first: pair[0].edge,
+                last: pair[1].edge,
+            });
+        }
+    }
+}
+
+/// Sorts the runs and joins those that touch or nearly touch.
+fn join_runs(runs: &mut Vec<JoistRun>) {
+    runs.sort_unstable_by(|a, b| by_offset(a.lo, b.lo));
+    runs.dedup_by(|run, kept| {
+        let joined = run.lo <= kept.hi + 0.6;
+        if joined && run.hi > kept.hi {
+            kept.hi = run.hi;
+            kept.last = run.last;
+        }
+        joined
+    });
+}
+
+/// Fills `work.runs` with the parts of a joist line that lie inside the bay.
+fn bay_runs(bay: &JoistBay, work: &mut BayWork, origin: V, u: V) {
+    let BayWork { hits, runs, .. } = work;
+    runs.clear();
+    for pc in &bay.panels {
+        panel_runs(pc.outline(), &pc.kind, origin, u, hits, runs);
+    }
+    join_runs(runs);
+}
+
+/// Grows `r` to take in the points measured along `dir`.
+fn extend_span(r: &mut Range1, points: &[V], dir: V) {
+    for &p in points {
+        let t = dot(p, dir);
+        r.lo = fmin(r.lo, t);
+        r.hi = fmax(r.hi, t);
+    }
+}
+
+fn bay_span(bay: &JoistBay, dir: V) -> Range1 {
+    let mut r = Range1 {
         lo: f64::INFINITY,
-        hi: -(1e+300f64 as f32) as f64,
+        hi: f64::NEG_INFINITY,
     };
-    {
-        let mut pc: *mut FloorPanel = (*bay).first;
-        while !pc.is_null() {
-            {
-                let pts: *mut V = if !(*pc).inset.is_null() {
-                    (*pc).inset
-                } else {
-                    (*pc).p
-                };
-                {
-                    let mut j: i32 = 0;
-                    while j < (*pc).n {
-                        {
-                            let t: f64 = dot(*pts.offset(j as isize), dir);
-                            r.lo = fmin(r.lo, t);
-                            r.hi = fmax(r.hi, t);
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            pc = (*pc).next;
-        }
+    for pc in &bay.panels {
+        extend_span(&mut r, pc.outline(), dir);
     }
-    return r;
+    r
 }
 
-unsafe fn direction_line(g: *mut Platform, bay: *mut JoistBay) -> *mut Json {
+unsafe fn direction_line(g: *mut Platform, bay: &JoistBay) -> *mut Json {
     let lines: *mut Json = get((*g).p, c"framingLines".as_ptr().cast_mut());
     {
         let mut i: i32 = 0;
@@ -2313,14 +2016,8 @@ unsafe fn direction_line(g: *mut Platform, bay: *mut JoistBay) -> *mut Json {
                     pt(o, c"a".as_ptr().cast_mut()),
                     pt(o, c"b".as_ptr().cast_mut()),
                 );
-                {
-                    let mut pc: *mut FloorPanel = (*bay).first;
-                    while !pc.is_null() {
-                        if inside(mid, (*pc).p, (*pc).n) {
-                            return o;
-                        }
-                        pc = (*pc).next;
-                    }
+                if bay.panels.iter().any(|pc| contains(&pc.p, mid)) {
+                    return o;
                 }
             }
             i += 1;
@@ -2350,6 +2047,11 @@ unsafe fn add_joist(g: *mut Platform, a: V, b: V, role: *mut i8, width: f64) {
     frame_add((*g).f, m);
 }
 
+/// Most openings handled along one joist or rafter line.
+const GAP_LIMIT: usize = 256;
+
+/// Writes the parts of a line taken by openings, widened by `offset` and sorted
+/// by their start, and returns how many there are. Stops once `out` is full.
 unsafe fn hole_gaps(
     holes: *mut Json,
     origin: V,
@@ -2357,128 +2059,69 @@ unsafe fn hole_gaps(
     lo: f64,
     hi: f64,
     offset: f64,
-    out: *mut Range1,
-    cap: i32,
-) -> i32 {
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(holes) {
-            {
-                let q: *mut Json = at(holes, i);
-                if n >= cap {
-                    break 'cycle1;
-                }
-                let k: i32 = ring_spans(q, origin, dir, lo, hi, out.offset(n as isize), cap - n);
-                {
-                    let mut j: i32 = 0;
-                    while j < k {
-                        {
-                            (*out.offset(n as isize)).lo -= offset;
-                            (*out.offset(n as isize)).hi += offset;
-                            n += 1;
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    out: &mut [Range1],
+) -> usize {
+    let mut n: usize = 0;
+    for i in 0..count(holes) {
+        let room = &mut out[n..];
+        if room.is_empty() {
+            break;
         }
-    }
-    {
-        let mut i: i32 = 1;
-        while i < n {
-            {
-                let x: Range1 = *out.offset(i as isize);
-                let mut j: i32 = i;
-                while (j != 0 && x.lo < (*out.offset((j - 1) as isize)).lo) {
-                    (*out.offset(j as isize)) = *out.offset((j - 1) as isize);
-                    j -= 1;
-                }
-                (*out.offset(j as isize)) = x;
-            }
-            i += 1;
+        let (start, cap) = (room.as_mut_ptr(), room.len() as i32);
+        // SAFETY: at most `cap` spans are written to `room`.
+        let found = ring_spans(at(holes, i), origin, dir, lo, hi, start, cap) as usize;
+        for gap in &mut room[..found] {
+            gap.lo -= offset;
+            gap.hi += offset;
         }
+        n += found;
     }
-    return n;
+    out[..n].sort_by(|a, b| by_offset(a.lo, b.lo));
+    n
 }
 
-unsafe fn cut_supports(
-    g: *mut Platform,
-    a: V,
-    u: V,
-    lo: f64,
-    hi: f64,
-    cuts: *mut f64,
-    cap: i32,
-) -> i32 {
-    let mut n: i32 = 0;
-    (*cuts.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = lo;
-    (*cuts.offset({
-        let old = n;
-        n += 1;
-        old
-    } as isize)) = hi;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*g).supports_n && n < cap {
-            {
-                let s: Support = *(*g).supports.offset(i as isize);
-                let d: V = unit(sub(s.b, s.a));
-                let den: f64 = cross(u, d);
-                let clear: f64 = s.width * 0.5f64 + 3.0f64;
-                if fabs(den) < 0.42f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = cross(sub(s.a, a), d) / den;
-                let r: f64 = cross(sub(s.a, a), u) / den;
-                if (t > lo + clear
-                    && t < hi - clear
-                    && r > (-2i32 as f64)
-                    && r < dist(s.a, s.b) + 2.0f64)
-                {
-                    (*cuts.offset({
-                        let old = n;
-                        n += 1;
-                        old
-                    } as isize)) = t;
-                }
-            }
-            i += 1;
+/// The parts of `lo..hi` at least 6 inches long that the sorted `gaps` leave.
+fn clear_spans(lo: f64, hi: f64, gaps: &[Range1]) -> impl Iterator<Item = Range1> + '_ {
+    let mut start = lo;
+    let ends = gaps.iter().copied().map(Some).chain([None]);
+    ends.filter_map(move |gap| {
+        let part = Range1 {
+            lo: start,
+            hi: gap.map_or(hi, |gap| fmin(hi, gap.lo)),
+        };
+        if let Some(gap) = gap {
+            start = fmax(start, gap.hi);
+        }
+        (part.hi - part.lo >= 6.0).then_some(part)
+    })
+}
+
+/// Fills `cuts` with the ends of a joist line and the places where it crosses a
+/// support, sorted and more than an inch apart. The two ends are always kept
+/// unless they coincide.
+fn cut_supports(supports: &[Support], a: V, u: V, lo: f64, hi: f64, cuts: &mut Vec<f64>) {
+    cuts.clear();
+    cuts.extend([lo, hi]);
+    for s in supports {
+        let d = unit(sub(s.b, s.a));
+        let den = cross(u, d);
+        let clear = s.width * 0.5 + 3.0;
+        if fabs(den) < 0.42 {
+            continue;
+        }
+        let t = cross(sub(s.a, a), d) / den;
+        let r = cross(sub(s.a, a), u) / den;
+        if t > lo + clear && t < hi - clear && r > -2.0 && r < dist(s.a, s.b) + 2.0 {
+            cuts.push(t);
         }
     }
-    // SAFETY: the caller's `cuts` holds `cap` values and the first `n` were
-    // written above.
-    n = sort_offsets(unsafe { core::slice::from_raw_parts_mut(cuts, n as usize) }) as i32;
-    let mut m: i32 = 1;
-    {
-        let mut i: i32 = 1;
-        while i + 1 < n {
-            if (*cuts.offset(i as isize)) - (*cuts.offset((m - 1) as isize)) > 1.0f64 {
-                (*cuts.offset({
-                    let old = m;
-                    m += 1;
-                    old
-                } as isize)) = *cuts.offset(i as isize);
-            }
-            i += 1;
-        }
+    sort_offsets_vec(cuts);
+    if cuts.len() < 2 {
+        return;
     }
-    if n > 1 {
-        (*cuts.offset({
-            let old = m;
-            m += 1;
-            old
-        } as isize)) = *cuts.offset((n - 1) as isize);
-    }
-    return m;
+    let end = cuts.pop();
+    cuts.dedup_by(|cut, kept| !(*cut - *kept > 1.0));
+    cuts.extend(end);
 }
 
 fn forward_span(mut u: V) -> V {
@@ -2488,305 +2131,189 @@ fn forward_span(mut u: V) -> V {
     return u;
 }
 
-unsafe fn choose_span(g: *mut Platform, bay: *mut JoistBay, work: *mut BayWork) -> V {
-    if !(*bay).marker.is_null() {
-        return forward_span(unit(vec((*bay).marker)));
-    }
-    let mut dirs: [V; 72] = [V::default(); 72];
-    let mut weight: [f64; 72] = [0.0; 72];
-    let mut count0: i32 = 0;
-    {
-        let mut pc: *mut FloorPanel = (*bay).first;
-        while !pc.is_null() {
-            {
-                let mut i: i32 = 0;
-                'cycle2: while i < (*pc).n {
-                    {
-                        let delta: V = sub(
-                            *(*pc).p.offset(((i + 1) % (*pc).n) as isize),
-                            *(*pc).p.offset(i as isize),
-                        );
-                        let len: f64 = length(delta);
-                        if len < 6.0f64 {
-                            {
-                                i += 1;
-                                continue 'cycle2;
-                            }
-                        }
-                        let dir: V = forward_span(unit(delta));
-                        let mut j: i32 = 0;
-                        while (j < count0 && fabs(cross(dirs[j as usize], dir)) >= 0.04998f64) {
-                            j += 1;
-                        }
-                        if j == count0 {
-                            if (count0 >= ((size_of::<[V; 72]>() / size_of::<V>()) as i32)) {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            dirs[{
-                                let old = count0;
-                                count0 += 1;
-                                old
-                            } as usize] = dir;
-                        }
-                        weight[j as usize] += len;
-                    }
-                    i += 1;
-                }
-            }
-            pc = (*pc).next;
+/// Two directions this close to parallel count as one.
+fn same_axis(a: V, b: V) -> bool {
+    !(fabs(cross(a, b)) >= 0.04998)
+}
+
+/// Adds the side lengths of a ring to the totals kept for each direction. At
+/// most 72 directions are kept, and sides under 6 inches are ignored.
+fn tally_directions(corners: &[V], dirs: &mut Vec<(V, f64)>) {
+    for (a, b) in ring_sides(corners) {
+        let delta = sub(b, a);
+        let len = length(delta);
+        if len < 6.0 {
+            continue;
+        }
+        let dir = forward_span(unit(delta));
+        if let Some((_, total)) = dirs.iter_mut().find(|(d, _)| same_axis(*d, dir)) {
+            *total += len;
+        } else if dirs.len() < 72 {
+            dirs.push((dir, len));
         }
     }
-    if count0 == 0 {
-        dirs[{
-            let old = count0;
-            count0 += 1;
-            old
-        } as usize] = v(1.0f64, 0.0f64);
+}
+
+/// The two directions with the longest sides, each with its perpendicular.
+fn span_choices(mut dirs: Vec<(V, f64)>) -> Vec<V> {
+    if dirs.is_empty() {
+        dirs.push((v(1.0, 0.0), 0.0));
     }
-    let mut choices: [V; 4] = [V::default(); 4];
-    let mut nc: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < 2 && i < count0 {
-            {
-                let mut best: i32 = 0;
-                {
-                    let mut j: i32 = 1;
-                    while j < count0 {
-                        if weight[j as usize] > weight[best as usize] + 1e-07f64 {
-                            best = j;
-                        }
-                        j += 1;
-                    }
-                }
-                weight[best as usize] = -1i32 as f64;
-                {
-                    let mut k: i32 = 0;
-                    while k < 2 {
-                        {
-                            let u: V = if k != 0 {
-                                forward_span(perp(dirs[best as usize]))
-                            } else {
-                                dirs[best as usize]
-                            };
-                            let mut j: i32 = 0;
-                            while (j < nc && fabs(cross(choices[j as usize], u)) >= 0.04998f64) {
-                                j += 1;
-                            }
-                            if j == nc {
-                                choices[{
-                                    let old = nc;
-                                    nc += 1;
-                                    old
-                                } as usize] = u;
-                            }
-                        }
-                        k += 1;
-                    }
-                }
+    let mut choices: Vec<V> = Vec::with_capacity(4);
+    for _ in 0..dirs.len().min(2) {
+        let mut best = 0;
+        for j in 1..dirs.len() {
+            if dirs[j].1 > dirs[best].1 + 1e-07 {
+                best = j;
             }
-            i += 1;
         }
+        dirs[best].1 = -1.0;
+        let dir = dirs[best].0;
+        for u in [dir, forward_span(perp(dir))] {
+            if !choices.iter().any(|&choice| same_axis(choice, u)) {
+                choices.push(u);
+            }
+        }
+    }
+    choices
+}
+
+unsafe fn choose_span(g: *mut Platform, bay: &JoistBay, work: &mut BayWork) -> V {
+    if !bay.marker.is_null() {
+        return forward_span(unit(vec(bay.marker)));
+    }
+    let supports: &[Support] = bearings(g);
+    let mut dirs: Vec<(V, f64)> = Vec::new();
+    for pc in &bay.panels {
+        tally_directions(&pc.p, &mut dirs);
     }
     let mut best_max: f64 = f64::INFINITY;
     let mut best_mean: f64 = f64::INFINITY;
     let mut chosen: V = v(1.0f64, 0.0f64);
-    {
-        let mut k: i32 = 0;
-        while k < nc {
-            {
-                let u: V = choices[k as usize];
-                let axis: V = perp(u);
-                let r: Range1 = bay_span(bay, axis);
-                let step: f64 = fmax(6.0f64, (r.hi - r.lo) / 48.0f64);
-                let mut longest: f64 = 0.0f64;
-                let mut total: f64 = 0.0f64;
-                let mut n: i32 = 0;
-                {
-                    let mut sample: i32 = 0;
-                    'cycle9: while sample < 48 {
-                        {
-                            let t: f64 = r.lo + ((sample as f64) + 0.5f64) * step;
-                            if t >= r.hi {
-                                break 'cycle9;
-                            }
-                            let origin: V = mul(axis, t);
-                            let m: i32 = bay_runs(bay, work, origin, u);
-                            {
-                                let mut j: i32 = 0;
-                                while j < m {
-                                    {
-                                        let run: JoistRun = *(*work).runs.offset(j as isize);
-                                        let c: i32 = cut_supports(
-                                            g,
-                                            origin,
-                                            u,
-                                            run.lo,
-                                            run.hi,
-                                            (*work).cuts,
-                                            (*g).supports_n + 2,
-                                        );
-                                        {
-                                            let mut i: i32 = 1;
-                                            while i < c {
-                                                {
-                                                    let len: f64 = (*(*work)
-                                                        .cuts
-                                                        .offset(i as isize))
-                                                        - (*(*work).cuts.offset((i - 1) as isize));
-                                                    longest = fmax(longest, len);
-                                                    total += len;
-                                                    n += 1;
-                                                }
-                                                i += 1;
-                                            }
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        sample += 1;
-                    }
-                }
-                let mean: f64 = if n != 0 { (total / (n as f64)) } else { 0.0f64 };
-                let key: f64 = round(longest / 3.0f64);
-                if key < best_max || (key == best_max && mean < best_mean - 0.5f64) {
-                    chosen = u;
-                    best_max = key;
-                    best_mean = mean;
+    for u in span_choices(dirs) {
+        let axis: V = perp(u);
+        let r: Range1 = bay_span(bay, axis);
+        let step: f64 = fmax(6.0f64, (r.hi - r.lo) / 48.0f64);
+        let mut longest: f64 = 0.0f64;
+        let mut total: f64 = 0.0f64;
+        let mut n: i32 = 0;
+        for sample in 0..48 {
+            let t: f64 = r.lo + (f64::from(sample) + 0.5f64) * step;
+            if t >= r.hi {
+                break;
+            }
+            let origin: V = mul(axis, t);
+            bay_runs(bay, work, origin, u);
+            for run in &work.runs {
+                cut_supports(supports, origin, u, run.lo, run.hi, &mut work.cuts);
+                for pair in work.cuts.windows(2) {
+                    let len = pair[1] - pair[0];
+                    longest = fmax(longest, len);
+                    total += len;
+                    n += 1;
                 }
             }
-            k += 1;
+        }
+        let mean: f64 = if n != 0 { total / f64::from(n) } else { 0.0 };
+        let key: f64 = round(longest / 3.0f64);
+        if key < best_max || (key == best_max && mean < best_mean - 0.5f64) {
+            chosen = u;
+            best_max = key;
+            best_mean = mean;
         }
     }
     return chosen;
 }
 
-unsafe fn prepare_bay(g: *mut Platform, bay: *mut JoistBay, work: *mut BayWork) {
-    (*bay).marker = direction_line(g, bay);
-    let dir: V = {
-        let value = choose_span(g, bay, work);
-        (*bay).dir = value;
-        value
-    };
+unsafe fn prepare_bay(g: *mut Platform, bay: &mut JoistBay, work: &mut BayWork) {
+    bay.marker = direction_line(g, bay);
+    let dir: V = choose_span(g, bay, work);
+    bay.dir = dir;
     let angle: f64 = (atan2(dir.y, dir.x) * 180.0f64) / 3.141592653589793f64;
-    (*bay).key = (round(fmod(angle + 360.0f64, 180.0f64)) as i32) % 180;
-    (*bay).ref_ = bay_span(bay, perp(dir)).lo;
-    let mut vertices: i32 = 0;
-    {
-        let mut pc: *mut FloorPanel = (*bay).first;
-        while !pc.is_null() {
-            {
-                vertices += (*pc).n;
-                {
-                    let mut j: i32 = 0;
-                    while j < (*pc).n {
-                        (*bay).center += dot(*(*pc).p.offset(j as isize), dir);
-                        j += 1;
-                    }
-                }
-            }
-            pc = (*pc).next;
+    bay.key = (round(fmod(angle + 360.0f64, 180.0f64)) as i32) % 180;
+    bay.ref_ = bay_span(bay, perp(dir)).lo;
+    let mut center: f64 = bay.center;
+    let mut vertices: usize = 0;
+    for pc in &bay.panels {
+        let corners = &pc.p;
+        vertices += corners.len();
+        for &corner in corners {
+            center += dot(corner, dir);
         }
     }
-    (*bay).center /= vertices as f64;
+    bay.center = center / vertices as f64;
+}
+
+/// The grid reference shared by the bays that run the same way as bay `i`, and
+/// how many of those come before it along the joists.
+fn bay_alignment(bays: &[JoistBay], i: usize) -> (f64, i32) {
+    let bay = &bays[i];
+    let mut ref_ = bay.ref_;
+    let mut parity = 0;
+    for (j, other) in bays.iter().enumerate() {
+        if i == j || bay.key != other.key {
+            continue;
+        }
+        ref_ = fmin(ref_, other.ref_);
+        if other.center < bay.center - 0.01 || (fabs(other.center - bay.center) <= 0.01 && j < i) {
+            parity += 1;
+        }
+    }
+    (ref_, parity)
 }
 
 unsafe fn frame_joist_line(
     g: *mut Platform,
-    bay: *mut JoistBay,
-    work: *mut BayWork,
+    bay: &JoistBay,
+    work: &mut BayWork,
     padded: *mut Json,
     pos: f64,
     interior: bool,
     shifted: bool,
 ) {
-    let u: V = (*bay).dir;
+    let u: V = bay.dir;
     let axis: V = perp(u);
-    let mut holes: [Range1; 256] = [Range1::default(); 256];
+    let role: *mut i8 = if (*g).group == FRAME_FLOOR {
+        c"floor-joist".as_ptr().cast_mut()
+    } else {
+        c"ceiling-joist".as_ptr().cast_mut()
+    };
+    let supports: &[Support] = bearings(g);
+    let lap: f64 = (*g).lap;
+    let mut holes = [Range1::default(); GAP_LIMIT];
     let origin: V = mul(axis, pos);
-    let n: i32 = bay_runs(bay, work, origin, u);
-    {
-        let mut i: i32 = 0;
-        while i < n && !(*(*g).f).limited {
-            {
-                let r: JoistRun = *(*work).runs.offset(i as isize);
-                let cuts: *mut f64 = (*work).cuts;
-                let m: i32 = cut_supports(g, origin, u, r.lo, r.hi, cuts, (*g).supports_n + 2);
-                {
-                    let mut j: i32 = 1;
-                    while j < m {
-                        {
-                            let mut a: f64 = *cuts.offset((j - 1) as isize);
-                            let mut b: f64 = *cuts.offset(j as isize);
-                            let side: f64 =
-                                if (interior as i32) != 0 && (*g).lap != 0.0 && (j & 1) == 0 {
-                                    (((if (shifted as i32) != 0 { (-1i32) } else { 1 }) as f64)
-                                        * (*(*g).stock).width)
-                                } else {
-                                    0.0f64
-                                };
-                            let line: V = add(origin, mul(axis, side));
-                            if j > 1 || r.first == PANEL_BEARING {
-                                a -= (*g).lap;
-                            }
-                            if j + 1 < m || r.last == PANEL_BEARING {
-                                b += (*g).lap;
-                            }
-                            let h: i32 = hole_gaps(
-                                padded,
-                                line,
-                                u,
-                                a,
-                                b,
-                                0.01f64,
-                                &raw mut holes as *mut Range1,
-                                ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32),
-                            );
-                            if (h >= ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32)) {
-                                (*(*g).f).limited = true;
-                                return;
-                            }
-                            let mut x: f64 = a;
-                            {
-                                let mut k: i32 = 0;
-                                while k <= h {
-                                    {
-                                        let y: f64 = (if k < h {
-                                            fmin(b, holes[k as usize].lo)
-                                        } else {
-                                            b
-                                        });
-                                        if y - x >= 6.0f64 {
-                                            add_joist(
-                                                g,
-                                                add(line, mul(u, x)),
-                                                add(line, mul(u, y)),
-                                                if (*g).group == FRAME_FLOOR {
-                                                    c"floor-joist".as_ptr().cast_mut()
-                                                } else {
-                                                    c"ceiling-joist".as_ptr().cast_mut()
-                                                },
-                                                0.0f64,
-                                            );
-                                        }
-                                        if k < h {
-                                            x = fmax(x, holes[k as usize].hi);
-                                        }
-                                    }
-                                    k += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
+    bay_runs(bay, work, origin, u);
+    for r in &work.runs {
+        if (*(*g).f).limited {
+            break;
+        }
+        cut_supports(supports, origin, u, r.lo, r.hi, &mut work.cuts);
+        let pieces = work.cuts.len() - 1;
+        for (j, pair) in work.cuts.windows(2).enumerate() {
+            let (mut a, mut b) = (pair[0], pair[1]);
+            // Every second piece sits beside its neighbors so the ends can lap.
+            let side: f64 = if interior && lap != 0.0 && j % 2 == 1 {
+                (if shifted { -1.0 } else { 1.0 }) * (*(*g).stock).width
+            } else {
+                0.0
+            };
+            let line: V = add(origin, mul(axis, side));
+            if j > 0 || r.first == PANEL_BEARING {
+                a -= lap;
             }
-            i += 1;
+            if j + 1 < pieces || r.last == PANEL_BEARING {
+                b += lap;
+            }
+            let h = hole_gaps(padded, line, u, a, b, 0.01f64, &mut holes);
+            if h >= GAP_LIMIT {
+                (*(*g).f).limited = true;
+                return;
+            }
+            for part in clear_spans(a, b, &holes[..h]) {
+                let start: V = add(line, mul(u, part.lo));
+                let end: V = add(line, mul(u, part.hi));
+                add_joist(g, start, end, role, 0.0f64);
+            }
         }
     }
 }
@@ -2856,342 +2383,201 @@ unsafe fn block_between(
 /* Set back only the outside edges crossed by the joists. Parallel
 sides and the edge of an adjoining room do not take a rim board. */
 
-unsafe fn rim_joists(g: *mut Platform, bay: *mut JoistBay) {
+/// Corners where each side, given as a point and a direction, meets the side
+/// before it.
+fn side_corners(sides: &[(V, V)]) -> Vec<V> {
+    let before = sides.iter().cycle().skip(sides.len().saturating_sub(1));
+    sides
+        .iter()
+        .zip(before)
+        .map(|(&(base, dir), &(last, along))| {
+            let prev = add(last, mul(along, dot(sub(base, last), along)));
+            lines_meet(prev, along, base, dir)
+        })
+        .collect()
+}
+
+unsafe fn rim_joists(g: *mut Platform, bay: &mut JoistBay) {
     if !(*g).rims {
         return;
     }
-    {
-        let mut pc: *mut FloorPanel = (*bay).first;
-        while !pc.is_null() {
-            {
-                let n: i32 = (*pc).n;
-                (*pc).inset =
-                    (resize(null_mut::<c_void>(), ((n as usize) * size_of::<V>())) as *mut V);
-                let base: *mut V = (resize(
-                    null_mut::<c_void>(),
-                    ((n as usize) * 2usize * size_of::<V>()),
-                ) as *mut V);
-                let dir: *mut V = base.offset(n as isize);
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while i < n {
-                        {
-                            let a: V = *(*pc).p.offset(i as isize);
-                            let b: V = *(*pc).p.offset(((i + 1) % n) as isize);
-                            let u: V = unit(sub(b, a));
-                            (*dir.offset(i as isize)) = u;
-                            (*base.offset(i as isize)) = a;
-                            if ((*(*pc).kind.offset(i as isize)) != PANEL_BOUNDARY
-                                || fabs(cross((*bay).dir, u)) < 0.5f64)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let off: V = mul(perp(u), 0.75f64);
-                            (*base.offset(i as isize)) = add(a, mul(off, 2.0f64));
-                            if dist(a, b) < 2.0f64 {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let prev: V =
-                                unit(sub(a, *(*pc).p.offset((((i + n) - 1) % n) as isize)));
-                            let next: V = unit(sub(*(*pc).p.offset(((i + 2) % n) as isize), b));
-                            let x: V = lines_meet(a, prev, add(a, off), u);
-                            let y: V = lines_meet(b, next, add(b, off), u);
-                            if dot(sub(y, x), u) > 1.0f64 {
-                                add_joist(g, x, y, c"rim-joist".as_ptr().cast_mut(), 1.5f64);
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < n {
-                        {
-                            let j: i32 = ((i + n) - 1) % n;
-                            let prev: V = add(
-                                *base.offset(j as isize),
-                                mul(
-                                    *dir.offset(j as isize),
-                                    dot(
-                                        sub(*base.offset(i as isize), *base.offset(j as isize)),
-                                        *dir.offset(j as isize),
-                                    ),
-                                ),
-                            );
-                            (*(*pc).inset.offset(i as isize)) = lines_meet(
-                                prev,
-                                *dir.offset(j as isize),
-                                *base.offset(i as isize),
-                                *dir.offset(i as isize),
-                            );
-                        }
-                        i += 1;
-                    }
-                }
-                free(base as *mut c_void);
+    for pc in &mut bay.panels {
+        let corners = &pc.p;
+        let n = corners.len();
+        let mut sides: Vec<(V, V)> = Vec::with_capacity(n);
+        for (i, ((a, b), &kind)) in ring_sides(corners).zip(&pc.kind).enumerate() {
+            let u: V = unit(sub(b, a));
+            if kind != PANEL_BOUNDARY || fabs(cross(bay.dir, u)) < 0.5f64 {
+                sides.push((a, u));
+                continue;
             }
-            pc = (*pc).next;
+            let off: V = mul(perp(u), 0.75f64);
+            sides.push((add(a, mul(off, 2.0f64)), u));
+            if dist(a, b) < 2.0f64 {
+                continue;
+            }
+            let prev: V = unit(sub(a, corners[(i + n - 1) % n]));
+            let next: V = unit(sub(corners[(i + 2) % n], b));
+            let x: V = lines_meet(a, prev, add(a, off), u);
+            let y: V = lines_meet(b, next, add(b, off), u);
+            if dot(sub(y, x), u) > 1.0f64 {
+                add_joist(g, x, y, c"rim-joist".as_ptr().cast_mut(), 1.5f64);
+            }
         }
+        pc.inset = side_corners(&sides);
     }
 }
 
-unsafe fn opening_in_bay(bay: *mut JoistBay, hole: *mut Json) -> bool {
-    {
-        let mut pc: *mut FloorPanel = (*bay).first;
-        while !pc.is_null() {
+/// True when segments `a`-`b` and `x`-`y` cross.
+fn segments_cross(a: V, b: V, x: V, y: V) -> bool {
+    let ab = sub(b, a);
+    let d = sub(y, x);
+    (cross(ab, sub(x, a)) > 0.0) != (cross(ab, sub(y, a)) > 0.0)
+        && (cross(d, sub(a, x)) > 0.0) != (cross(d, sub(b, x)) > 0.0)
+}
+
+/// The corners of a saved ring.
+unsafe fn ring_corners(ring: *mut Json) -> Vec<V> {
+    (0..count(ring)).map(|i| xy(at(ring, i))).collect()
+}
+
+unsafe fn opening_in_bay(bay: &JoistBay, hole: *mut Json) -> bool {
+    let opening: Vec<V> = ring_corners(hole);
+    for pc in &bay.panels {
+        let outline: &[V] = pc.outline();
+        for (a, b) in ring_sides(&opening) {
+            if inside(a, outline.as_ptr().cast_mut(), outline.len() as i32)
+                || ring_sides(outline).any(|(x, y)| segments_cross(a, b, x, y))
             {
-                let p: *mut V = if !(*pc).inset.is_null() {
-                    (*pc).inset
-                } else {
-                    (*pc).p
-                };
-                {
-                    let mut i: i32 = 0;
-                    while i < count(hole) {
-                        {
-                            let a: V = xy(at(hole, i));
-                            let b: V = xy(at(hole, (i + 1) % count(hole)));
-                            if inside(a, p, (*pc).n) {
-                                return true;
-                            }
-                            let ab: V = sub(b, a);
-                            {
-                                let mut j: i32 = 0;
-                                while j < (*pc).n {
-                                    {
-                                        let x: V = *p.offset(j as isize);
-                                        let y: V = *p.offset(((j + 1) % (*pc).n) as isize);
-                                        let d: V = sub(y, x);
-                                        if ((cross(ab, sub(x, a)) > 0.0f64) as i32)
-                                            != ((cross(ab, sub(y, a)) > 0.0f64) as i32)
-                                            && ((cross(d, sub(a, x)) > 0.0f64) as i32)
-                                                != ((cross(d, sub(b, x)) > 0.0f64) as i32)
-                                        {
-                                            return true;
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                        }
-                        i += 1;
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    while i < (*pc).n {
-                        if in_outline(hole, *p.offset(i as isize)) {
-                            return true;
-                        }
-                        i += 1;
-                    }
-                }
+                return true;
             }
-            pc = (*pc).next;
+        }
+        if outline.iter().any(|&p| in_outline(hole, p)) {
+            return true;
         }
     }
     return false;
 }
 
+/// Moves every side of a ring with the given area out by 3 inches.
+fn pad_ring(points: &[V], area: f64) -> Vec<V> {
+    let n = points.len();
+    let sign = if area > 0.0 { -3.0 } else { 3.0 };
+    (0..n)
+        .map(|i| {
+            let a = points[i];
+            let u = unit(sub(a, points[(i + n - 1) % n]));
+            let d = unit(sub(points[(i + 1) % n], a));
+            lines_meet(add(a, mul(perp(u), sign)), u, add(a, mul(perp(d), sign)), d)
+        })
+        .collect()
+}
+
 unsafe fn padded_opening(hole: *mut Json) -> *mut Json {
-    let n: i32 = count(hole);
-    let points: *mut V = (resize(
-        null_mut::<c_void>(),
-        ((n as usize) * 2usize * size_of::<V>()),
-    ) as *mut V);
-    let offset: *mut V = points.offset(n as isize);
-    {
-        let mut i: i32 = 0;
-        while i < count(hole) {
-            (*points.offset(i as isize)) = xy(at(hole, i));
-            i += 1;
-        }
-    }
-    if !offset_ring(points, n, -3i32 as f64, offset) {
-        let sign: f64 = (if ring_area(points, n) > 0.0f64 {
-            (-3i32)
-        } else {
-            3
-        }) as f64;
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                {
-                    let a: V = *points.offset(i as isize);
-                    let u: V = unit(sub(a, *points.offset((((i + n) - 1) % n) as isize)));
-                    let d: V = unit(sub(*points.offset(((i + 1) % n) as isize), a));
-                    (*offset.offset(i as isize)) =
-                        lines_meet(add(a, mul(perp(u), sign)), u, add(a, mul(perp(d), sign)), d);
-                }
-                i += 1;
-            }
-        }
+    let mut points: Vec<V> = ring_corners(hole);
+    let n: i32 = points.len() as i32;
+    let mut offset: Vec<V> = vec![V::default(); points.len()];
+    // SAFETY: both lists hold `n` corners.
+    if !offset_ring(points.as_mut_ptr(), n, -3.0, offset.as_mut_ptr()) {
+        let area = ring_area(points.as_mut_ptr(), n);
+        offset = pad_ring(&points, area);
     }
     let ring: *mut Json = node(ARRAY);
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            push(ring, point(*offset.offset(i as isize)));
-            i += 1;
-        }
+    for &corner in &offset {
+        push(ring, point(corner));
     }
-    free(points as *mut c_void);
     return ring;
 }
 
+/// Most trimmer joists placed beside the openings of one bay.
+const TRIMMER_LIMIT: usize = 512;
+
+/// Frames the openings of a bay, adds their padded outlines to `padded` and
+/// returns the trimmer positions across the joists.
 unsafe fn trim_holes(
     g: *mut Platform,
-    bay: *mut JoistBay,
-    work: *mut BayWork,
+    bay: &JoistBay,
+    work: &mut BayWork,
     padded: *mut Json,
-    trimmer: *mut f64,
-    cap: i32,
-) -> i32 {
-    let mut n: i32 = 0;
-    let dir: V = (*bay).dir;
+) -> Vec<f64> {
+    let mut trimmer: Vec<f64> = Vec::new();
+    let dir: V = bay.dir;
     let axis: V = perp(dir);
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < count((*g).holes) {
-            {
-                let hole: *mut Json = at((*g).holes, k);
-                let slab: bool = flag(at(hole, 0), c"slab".as_ptr().cast_mut());
-                if count(hole) < 3 || !opening_in_bay(bay, hole) {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if count(hole) > 8192 {
-                    (*(*g).f).limited = true;
-                    break 'cycle1;
-                }
-                push(padded, padded_opening(hole));
-                let sign: f64 = (if polygon_signed_area(hole) > 0.0f64 {
-                    (-1i32)
-                } else {
-                    1
-                }) as f64;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(hole) {
-                        {
-                            let a: V = xy(at(hole, j));
-                            let b: V = xy(at(hole, (j + 1) % count(hole)));
-                            let u: V = unit(sub(b, a));
-                            if dist(a, b) < 6.0f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            {
-                                let mut side: i32 = 0;
-                                while side < 2 {
-                                    {
-                                        let off: V =
-                                            mul(perp(u), sign * (0.75f64 + (side as f64) * 1.5f64));
-                                        if fabs(dot(dir, u)) > 0.7f64 {
-                                            if n < cap {
-                                                (*trimmer.offset({
-                                                    let old = n;
-                                                    n += 1;
-                                                    old
-                                                }
-                                                    as isize)) = dot(add(a, off), axis);
-                                            } else {
-                                                (*(*g).f).limited = true;
-                                            }
-                                        } else {
-                                            let start: V = add(a, off);
-                                            let m: i32 = bay_runs(bay, work, start, u);
-                                            {
-                                                let mut i: i32 = 0;
-                                                while i < m {
-                                                    {
-                                                        let lo: f64 = fmax(
-                                                            0.0f64,
-                                                            (*(*work).runs.offset(i as isize)).lo,
-                                                        );
-                                                        let hi: f64 = fmin(
-                                                            dist(a, b),
-                                                            (*(*work).runs.offset(i as isize)).hi,
-                                                        );
-                                                        if hi - lo
-                                                            > (if (slab as i32) != 0 {
-                                                                6.0f64
-                                                            } else {
-                                                                0.75f64
-                                                            })
-                                                        {
-                                                            add_joist(
-                                                                g,
-                                                                add(start, mul(u, lo - 0.01f64)),
-                                                                add(start, mul(u, hi + 0.01f64)),
-                                                                c"hole-header".as_ptr().cast_mut(),
-                                                                1.5f64,
-                                                            );
-                                                        }
-                                                    }
-                                                    i += 1;
-                                                }
-                                            }
-                                        }
-                                    }
-                                    side += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            k += 1;
+    for k in 0..count((*g).holes) {
+        let hole: *mut Json = at((*g).holes, k);
+        let slab: bool = flag(at(hole, 0), c"slab".as_ptr().cast_mut());
+        if count(hole) < 3 || !opening_in_bay(bay, hole) {
+            continue;
         }
-    }
-    // SAFETY: `trimmer` is this function's buffer and its first `n` values
-    // were written above.
-    n = sort_offsets(unsafe { core::slice::from_raw_parts_mut(trimmer, n as usize) }) as i32;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let origin: V = mul(axis, *trimmer.offset(i as isize));
-                let m: i32 = bay_runs(bay, work, origin, dir);
-                {
-                    let mut j: i32 = 0;
-                    while j < m {
+        if count(hole) > 8192 {
+            (*(*g).f).limited = true;
+            break;
+        }
+        push(padded, padded_opening(hole));
+        let sign: f64 = if polygon_signed_area(hole) > 0.0f64 {
+            -1.0
+        } else {
+            1.0
+        };
+        let shortest: f64 = if slab { 6.0 } else { 0.75 };
+        for (a, b) in ring_sides(&ring_corners(hole)) {
+            let u: V = unit(sub(b, a));
+            if dist(a, b) < 6.0f64 {
+                continue;
+            }
+            for side in [0.0, 1.0] {
+                let off: V = mul(perp(u), sign * (0.75f64 + side * 1.5f64));
+                let start: V = add(a, off);
+                if fabs(dot(dir, u)) > 0.7f64 {
+                    if trimmer.len() < TRIMMER_LIMIT {
+                        trimmer.push(dot(start, axis));
+                    } else {
+                        (*(*g).f).limited = true;
+                    }
+                    continue;
+                }
+                bay_runs(bay, work, start, u);
+                for run in &work.runs {
+                    let lo: f64 = fmax(0.0f64, run.lo);
+                    let hi: f64 = fmin(dist(a, b), run.hi);
+                    if hi - lo > shortest {
                         add_joist(
                             g,
-                            add(origin, mul(dir, (*(*work).runs.offset(j as isize)).lo)),
-                            add(origin, mul(dir, (*(*work).runs.offset(j as isize)).hi)),
-                            c"trimmer-joist".as_ptr().cast_mut(),
+                            add(start, mul(u, lo - 0.01f64)),
+                            add(start, mul(u, hi + 0.01f64)),
+                            c"hole-header".as_ptr().cast_mut(),
                             1.5f64,
                         );
-                        j += 1;
                     }
                 }
             }
-            i += 1;
         }
     }
-    return n;
+    sort_offsets_vec(&mut trimmer);
+    for &position in &trimmer {
+        let origin: V = mul(axis, position);
+        bay_runs(bay, work, origin, dir);
+        for run in &work.runs {
+            add_joist(
+                g,
+                add(origin, mul(dir, run.lo)),
+                add(origin, mul(dir, run.hi)),
+                c"trimmer-joist".as_ptr().cast_mut(),
+                1.5f64,
+            );
+        }
+    }
+    trimmer
 }
 
 unsafe fn frame_bay(
     mut g: Platform,
-    bay: *mut JoistBay,
-    work: *mut BayWork,
+    bay: &mut JoistBay,
+    work: &mut BayWork,
     ref_: f64,
     parity: i32,
 ) {
-    let marker: *mut Json = (*bay).marker;
+    let marker: *mut Json = bay.marker;
     if !marker.is_null() {
         if (*text(marker, c"size".as_ptr().cast_mut()) as i32) != 0
             && !is(
@@ -3216,117 +2602,74 @@ unsafe fn frame_bay(
     } else {
         g.z += (*g.stock).depth * 0.5f64;
     }
-    let dir: V = (*bay).dir;
+    let dir: V = bay.dir;
     let axis: V = perp(dir);
     rim_joists(&raw mut g, bay);
     let span: Range1 = bay_span(bay, axis);
-    let positions: *mut f64 =
-        (resize(null_mut::<c_void>(), 8192usize * size_of::<f64>()) as *mut f64);
-    let mut trimmer: [f64; 512] = [0.0; 512];
-    let n: i32 = layout_positions(span, g.spacing, (*g.stock).width, ref_, positions, 8192);
-    if n >= 8192 {
+    let positions = layout_positions(span, g.spacing, (*g.stock).width, ref_, LAYOUT_LIMIT);
+    if positions.len() >= LAYOUT_LIMIT {
         (*g.f).limited = true;
     }
     let padded: *mut Json = node(ARRAY);
-    let trim: i32 = trim_holes(
-        &raw mut g,
-        bay,
-        work,
-        padded,
-        &raw mut trimmer as *mut f64,
-        ((size_of::<[f64; 512]>() / size_of::<f64>()) as i32),
-    );
+    let trimmer: Vec<f64> = trim_holes(&raw mut g, bay, work, padded);
+    let width: f64 = (*g.stock).width;
     let mut prev: i32 = -1i32;
     let mut prev_end: i32 = -1i32;
     let mut placed: i32 = 0;
     let mut longest: f64 = 0.0f64;
     let mut prev_pos: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < n && !(*g.f).limited {
-            {
-                let mut t: f64 = *positions.offset(i as isize);
-                let mut skip: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < trim {
-                        if (fabs(t - trimmer[j as usize]) < (*g.stock).width + 0.25f64) {
-                            skip = true;
-                            break 'cycle2;
-                        }
-                        j += 1;
-                    }
-                }
-                if skip {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let interior: bool = fmin(t - span.lo, span.hi - t) > (*g.stock).width * 1.5f64;
-                let shifted: bool = (interior as i32) != 0 && g.lap != 0.0 && (parity & 1) != 0;
-                if shifted {
-                    t += (*g.stock).width;
-                }
-                let before: i32 = (*g.f).n;
-                frame_joist_line(&raw mut g, bay, work, padded, t, interior, shifted);
-                let end: i32 = (*g.f).n;
-                if end == before {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                {
-                    let mut j: i32 = before;
-                    while j < end {
-                        longest = fmax(longest, timber_length((*g.f).items.offset(j as isize)));
-                        j += 1;
-                    }
-                }
-                if (g.blocks as i32) != 0 && prev >= 0 {
-                    block_between(
-                        &raw mut g,
-                        dir,
-                        axis,
-                        prev,
-                        prev_end,
-                        before,
-                        end,
-                        placed - 1,
-                        prev_pos,
-                        t,
-                    );
-                }
-                prev = before;
-                prev_end = end;
-                prev_pos = t;
-                placed += 1;
-            }
-            i += 1;
+    for &position in &positions {
+        if (*g.f).limited {
+            break;
         }
+        let mut t: f64 = position;
+        if trimmer.iter().any(|&x| fabs(t - x) < width + 0.25) {
+            continue;
+        }
+        let interior: bool = fmin(t - span.lo, span.hi - t) > width * 1.5f64;
+        let shifted: bool = interior && g.lap != 0.0 && (parity & 1) != 0;
+        if shifted {
+            t += width;
+        }
+        let before: i32 = (*g.f).n;
+        frame_joist_line(&raw mut g, bay, work, padded, t, interior, shifted);
+        let end: i32 = (*g.f).n;
+        if end == before {
+            continue;
+        }
+        for j in before..end {
+            longest = fmax(longest, timber_length((*g.f).items.offset(j as isize)));
+        }
+        if g.blocks && prev >= 0 {
+            block_between(
+                &raw mut g,
+                dir,
+                axis,
+                prev,
+                prev_end,
+                before,
+                end,
+                placed - 1,
+                prev_pos,
+                t,
+            );
+        }
+        prev = before;
+        prev_end = end;
+        prev_pos = t;
+        placed += 1;
     }
     drop(padded);
-    free(positions as *mut c_void);
     if marker.is_null() && prev >= 0 {
-        let pc: *mut FloorPanel = (*bay).largest;
-        let mut center: V = V::default();
-        let region: *mut Json = node(ARRAY);
-        {
-            let mut j: i32 = 0;
-            while j < (*pc).n {
-                {
-                    center = add(
-                        center,
-                        mul(*(*pc).p.offset(j as isize), 1.0f64 / ((*pc).n as f64)),
-                    );
-                    push(region, point(*(*pc).p.offset(j as isize)));
-                }
-                j += 1;
-            }
+        let corners = &bay.panels[bay.largest].p;
+        let mut center = V::default();
+        let region = node(ARRAY);
+        for &corner in corners {
+            center = add(center, mul(corner, 1.0 / corners.len() as f64));
+            push(region, point(corner));
         }
-        if !inside(center, (*pc).p, (*pc).n) {
-            center = polygon_label((*pc).p, (*pc).n, ring_area((*pc).p, (*pc).n));
+        if !contains(corners, center) {
+            center = label_point(corners, outline_area(corners));
         }
         let mut note: FrameNote = FrameNote {
             pos: center,
@@ -3537,83 +2880,34 @@ unsafe fn platform_group(
         ..Default::default()
     };
     find_supports(&raw mut g, !ceiling && below.is_null());
-    let panels: *mut FloorPanel = (resize(
-        null_mut::<c_void>(),
-        ((PANEL_LIMIT as usize) * size_of::<FloorPanel>()),
-    ) as *mut FloorPanel);
-    let bays: *mut JoistBay = (resize(
-        null_mut::<c_void>(),
-        ((PANEL_LIMIT as usize) * size_of::<JoistBay>()),
-    ) as *mut JoistBay);
-    let mut work: BayWork = BayWork::default();
-    let mut pieces: i32 = 0;
-    let n: i32 = panel_groups(
-        &raw mut g,
-        lines,
-        panels,
-        bays,
-        &raw mut work,
-        &raw mut pieces,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            prepare_bay(&raw mut g, bays.offset(i as isize), &raw mut work);
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n && !(*f).limited {
-            {
-                let bay: *mut JoistBay = bays.offset(i as isize);
-                let mut ref_: f64 = (*bay).ref_;
-                let mut parity: i32 = 0;
-                {
-                    let mut j: i32 = 0;
-                    'cycle3: while j < n {
-                        {
-                            if i == j || (*bay).key != (*bays.offset(j as isize)).key {
-                                {
-                                    j += 1;
-                                    continue 'cycle3;
-                                }
-                            }
-                            ref_ = fmin(ref_, (*bays.offset(j as isize)).ref_);
-                            if ((*bays.offset(j as isize)).center < (*bay).center - 0.01f64
-                                || (fabs((*bays.offset(j as isize)).center - (*bay).center)
-                                    <= 0.01f64
-                                    && j < i))
-                            {
-                                parity += 1;
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                if g.ref_ {
-                    ref_ = dot(g.reference, perp((*bay).dir));
-                }
-                if ceiling {
-                    g.z = num(l, c"elevation".as_ptr().cast_mut()) + height;
-                }
-                frame_bay(g, bay, &raw mut work, ref_, parity);
+    let mut work = BayWork::default();
+    let mut bays = if (*f).limited {
+        Vec::new()
+    } else {
+        match panel_groups(PlanRef::from_raw(lines), bearings(&raw mut g)) {
+            Some(bays) => bays,
+            None => {
+                (*f).limited = true;
+                Vec::new()
             }
-            i += 1;
         }
+    };
+    for bay in &mut bays {
+        prepare_bay(&raw mut g, bay, &mut work);
     }
-    {
-        let mut i: i32 = 0;
-        while i < pieces {
-            free_panel(*panels.offset(i as isize));
-            i += 1;
+    for i in 0..bays.len() {
+        if (*f).limited {
+            break;
         }
+        let (mut ref_, parity) = bay_alignment(&bays, i);
+        if g.ref_ {
+            ref_ = dot(g.reference, perp(bays[i].dir));
+        }
+        if ceiling {
+            g.z = num(l, c"elevation".as_ptr().cast_mut()) + height;
+        }
+        frame_bay(g, &mut bays[i], &mut work, ref_, parity);
     }
-    free(work.hits as *mut c_void);
-    free(work.runs as *mut c_void);
-    free(work.cuts as *mut c_void);
-    free(panels as *mut c_void);
-    free(bays as *mut c_void);
     free(g.supports as *mut c_void);
     drop(lines);
     drop(holes);
@@ -4311,51 +3605,26 @@ unsafe fn rafter_interval(layout: RoofLayout, x: f64, lo: f64, hi: f64, index: i
 unsafe fn rafter_line(layout: RoofLayout, x: f64, index: i32, target: f64) {
     let g: PitchFrame = layout.plane;
     let origin: V = mul(g.t, x);
-    let mut spans: [Range1; 256] = [Range1::default(); 256];
-    let mut cuts: [Range1; 256] = [Range1::default(); 256];
+    let mut spans = [Range1::default(); GAP_LIMIT];
+    let mut cuts = [Range1::default(); GAP_LIMIT];
     let n: i32 = ring_spans(
         g.ring,
         origin,
         g.u,
         -10000000.0f64,
         10000000.0f64,
-        &raw mut spans as *mut Range1,
-        ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32),
+        spans.as_mut_ptr(),
+        spans.len() as i32,
     );
     {
         let mut i: i32 = 0;
         while i < n && !(*layout.f).limited {
             {
                 let r: Range1 = spans[i as usize];
-                let k: i32 = hole_gaps(
-                    roof_openings(g.o),
-                    origin,
-                    g.u,
-                    r.lo,
-                    r.hi,
-                    3.0f64,
-                    &raw mut cuts as *mut Range1,
-                    ((size_of::<[Range1; 256]>() / size_of::<Range1>()) as i32),
-                );
-                let mut cursor: f64 = r.lo;
-                {
-                    let mut j: i32 = 0;
-                    while j <= k {
-                        {
-                            let end: f64 = if j == k {
-                                r.hi
-                            } else {
-                                fmin(cuts[j as usize].lo, r.hi)
-                            };
-                            if end - cursor >= 6.0f64 {
-                                rafter_interval(layout, x, cursor, end, index);
-                            }
-                            if j < k {
-                                cursor = fmax(cursor, cuts[j as usize].hi);
-                            }
-                        }
-                        j += 1;
-                    }
+                let openings: *mut Json = roof_openings(g.o);
+                let k = hole_gaps(openings, origin, g.u, r.lo, r.hi, 3.0f64, &mut cuts);
+                for part in clear_spans(r.lo, r.hi, &cuts[..k]) {
+                    rafter_interval(layout, x, part.lo, part.hi, index);
                 }
                 if (index < 0
                     && !g.truss
@@ -4492,36 +3761,25 @@ unsafe fn roof_plane_frame(layout: RoofLayout, reference: V) {
     } else {
         span.lo
     };
-    let positions: *mut f64 =
-        (resize(null_mut::<c_void>(), size_of::<f64>() * 8192usize) as *mut f64);
-    let n: i32 = layout_positions(span, layout.spacing, 1.5f64, ref_, positions, 8192);
-    if n >= 8192 {
+    let positions = layout_positions(span, layout.spacing, 1.5f64, ref_, LAYOUT_LIMIT);
+    let n = positions.len();
+    if n >= LAYOUT_LIMIT {
         (*layout.f).limited = true;
     }
     if n > 0 && span.lo - across.lo > 3.0f64 {
-        rafter_line(
-            layout,
-            across.lo + 0.75f64,
-            -1i32,
-            *positions.offset((if n > 1 { 1 } else { 0 }) as isize),
-        );
+        let next: f64 = positions[usize::from(n > 1)];
+        rafter_line(layout, across.lo + 0.75f64, -1i32, next);
     }
-    {
-        let mut i: i32 = 0;
-        while i < n && !(*layout.f).limited {
-            rafter_line(layout, *positions.offset(i as isize), i, 0.0f64);
-            i += 1;
+    for (i, &x) in positions.iter().enumerate() {
+        if (*layout.f).limited {
+            break;
         }
+        rafter_line(layout, x, i as i32, 0.0f64);
     }
     if n > 0 && across.hi - span.hi > 3.0f64 {
-        rafter_line(
-            layout,
-            across.hi - 0.75f64,
-            -1i32,
-            *positions.offset((if n > 1 { (n - 2) } else { 0 }) as isize),
-        );
+        let next: f64 = positions[n.saturating_sub(2)];
+        rafter_line(layout, across.hi - 0.75f64, -1i32, next);
     }
-    free(positions as *mut c_void);
     roof_hole_headers(layout);
     let mut note: FrameNote = FrameNote {
         pos: on_slope(g, (span.hi + span.lo) * 0.5f64, (run.lo + run.hi) * 0.5f64),
@@ -5841,5 +5099,248 @@ mod tests {
         assert!(pf.opening_covers(9.0, 1.5));
         assert!(!pf.opening_covers(8.0, 1.5));
         assert!(pf.opening_covers(15.0, 0.0));
+    }
+
+    const SQUARE: [V; 4] = [
+        V { x: 0.0, y: 0.0 },
+        V { x: 100.0, y: 0.0 },
+        V { x: 100.0, y: 60.0 },
+        V { x: 0.0, y: 60.0 },
+    ];
+
+    fn range(lo: f64, hi: f64) -> Range1 {
+        Range1 { lo, hi }
+    }
+
+    fn support(x: f64, y0: f64, y1: f64) -> Support {
+        Support {
+            a: v(x, y0),
+            b: v(x, y1),
+            width: 4.0,
+        }
+    }
+
+    fn joist_cuts(supports: &[Support], lo: f64, hi: f64) -> Vec<f64> {
+        // Stale values must not leak into the next line.
+        let mut cuts = vec![-99.0; 8];
+        cut_supports(supports, v(0.0, 30.0), v(1.0, 0.0), lo, hi, &mut cuts);
+        cuts
+    }
+
+    #[test]
+    fn cut_supports_sorts_and_merges_crossings() {
+        let supports = [
+            support(80.0, 0.0, 60.0),
+            support(40.0, 0.0, 60.0),
+            support(40.8, 0.0, 60.0),
+            support(60.0, 60.0, 0.0),
+        ];
+        assert_eq!(
+            joist_cuts(&supports, 0.0, 100.0),
+            vec![0.0, 40.0, 60.0, 80.0, 100.0]
+        );
+    }
+
+    #[test]
+    fn cut_supports_skips_supports_that_do_not_carry_the_line() {
+        let parallel = Support {
+            a: v(0.0, 30.0),
+            b: v(100.0, 30.0),
+            width: 4.0,
+        };
+        let supports = [
+            parallel,
+            support(5.0, 0.0, 60.0),
+            support(95.0, 0.0, 60.0),
+            support(50.0, 33.0, 60.0),
+        ];
+        assert_eq!(joist_cuts(&supports, 0.0, 100.0), vec![0.0, 100.0]);
+        assert_eq!(joist_cuts(&[], 0.0, 100.0), vec![0.0, 100.0]);
+        // A support that stops within 2 inches of the line still carries it.
+        let near = [support(50.0, 31.5, 60.0)];
+        assert_eq!(joist_cuts(&near, 0.0, 100.0), vec![0.0, 50.0, 100.0]);
+    }
+
+    #[test]
+    fn cut_supports_keeps_both_ends_of_a_short_line() {
+        assert_eq!(joist_cuts(&[], 3.0, 3.5), vec![3.0, 3.5]);
+        assert_eq!(joist_cuts(&[], 3.0, 3.005), vec![3.0]);
+    }
+
+    #[test]
+    fn panel_runs_reports_the_kind_of_each_end() {
+        let kinds = [PANEL_INSIDE, PANEL_BEARING, PANEL_INSIDE, PANEL_BOUNDARY];
+        let (mut hits, mut runs) = (Vec::new(), Vec::new());
+        let u = v(1.0, 0.0);
+        panel_runs(&SQUARE, &kinds, v(0.0, 30.0), u, &mut hits, &mut runs);
+        let whole = JoistRun {
+            lo: 0.0,
+            hi: 100.0,
+            first: PANEL_BOUNDARY,
+            last: PANEL_BEARING,
+        };
+        assert_eq!(runs, vec![whole]);
+        panel_runs(&SQUARE, &kinds, v(0.0, 90.0), u, &mut hits, &mut runs);
+        assert_eq!(runs.len(), 1);
+    }
+
+    #[test]
+    fn join_runs_merges_near_runs_and_keeps_the_far_end() {
+        let run = |lo, hi, first, last| JoistRun {
+            lo,
+            hi,
+            first,
+            last,
+        };
+        let mut runs = vec![
+            run(50.5, 80.0, 3, 4),
+            run(0.0, 50.0, 1, 2),
+            run(10.0, 20.0, 5, 6),
+            run(81.0, 90.0, 7, 8),
+        ];
+        join_runs(&mut runs);
+        assert_eq!(runs, vec![run(0.0, 80.0, 1, 4), run(81.0, 90.0, 7, 8)]);
+        runs.clear();
+        join_runs(&mut runs);
+        assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn clear_spans_leaves_out_gaps_and_short_pieces() {
+        let parts = |gaps: &[Range1]| -> Vec<(f64, f64)> {
+            clear_spans(0.0, 100.0, gaps)
+                .map(|r| (r.lo, r.hi))
+                .collect()
+        };
+        assert_eq!(parts(&[]), vec![(0.0, 100.0)]);
+        let nested = [range(20.0, 60.0), range(30.0, 40.0), range(65.0, 70.0)];
+        assert_eq!(parts(&nested), vec![(0.0, 20.0), (70.0, 100.0)]);
+        assert!(parts(&[range(-5.0, 120.0)]).is_empty());
+    }
+
+    #[test]
+    fn layout_positions_follows_the_grid_and_the_cap() {
+        let layout = |r, ref_, cap| layout_positions(r, 16.0, 1.5, ref_, cap);
+        assert_eq!(
+            layout(range(0.0, 48.0), 0.0, 99),
+            vec![0.75, 16.0, 32.0, 47.25]
+        );
+        assert_eq!(
+            layout(range(0.0, 48.0), 8.0, 99),
+            vec![0.75, 8.0, 24.0, 40.0, 47.25]
+        );
+        assert_eq!(layout(range(0.0, 1.0), 0.0, 99), vec![0.5]);
+        assert!(layout(range(0.0, 0.4), 0.0, 99).is_empty());
+        assert!(layout(range(0.0, 48.0), 0.0, 0).is_empty());
+        assert_eq!(layout(range(0.0, 1.0e6), 0.0, 8).len(), 8);
+    }
+
+    #[test]
+    fn dividing_a_panel_preserves_area_and_bearing_edges() {
+        let panel = FloorPanel {
+            p: SQUARE.to_vec(),
+            kind: vec![PANEL_INSIDE; 4],
+            ..Default::default()
+        };
+        for support in [support(40., -1., 61.), support(40., 61., -1.)] {
+            let (a, b) = divide_panel(&panel, support, &mut Vec::new()).unwrap();
+            assert_eq!(outline_area(&a.p) + outline_area(&b.p), 6000.);
+            assert_eq!(a.kind.last(), Some(&PANEL_BEARING));
+            assert_eq!(b.kind.last(), Some(&PANEL_BEARING));
+            assert_eq!(group_bays(vec![a, b]).len(), 2);
+        }
+        assert!(divide_panel(&panel, support(2., 0., 60.), &mut Vec::new()).is_none());
+        assert!(divide_panel(&panel, support(40., 0., 15.), &mut Vec::new()).is_none());
+    }
+
+    #[test]
+    fn open_edges_join_bays_but_corners_do_not() {
+        let panel = |x: f64, y: f64, width: f64| FloorPanel {
+            p: SQUARE.map(|p| v(p.x * width / 100. + x, p.y + y)).to_vec(),
+            kind: vec![PANEL_INSIDE; 4],
+            ..Default::default()
+        };
+        let bays = group_bays(vec![
+            panel(0., 0., 50.),
+            panel(150., 60., 100.),
+            panel(50., 0., 100.),
+        ]);
+        assert_eq!(bays.len(), 2);
+        assert_eq!(bays[0].panels.len(), 2);
+        assert_eq!(bays[0].largest, 1);
+        assert_eq!(bays[1].panels.len(), 1);
+    }
+
+    #[test]
+    fn support_hits_are_sorted_and_reset() {
+        let mut t = vec![7.0; 3];
+        support_hits(&SQUARE, support(50.0, 80.0, -20.0), &mut t);
+        assert_eq!(t, vec![20.0, 80.0]);
+        support_hits(&SQUARE, support(150.0, 0.0, 60.0), &mut t);
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn span_choices_prefers_the_longest_sides() {
+        let mut dirs = Vec::new();
+        tally_directions(&SQUARE, &mut dirs);
+        assert_eq!(dirs.len(), 2);
+        assert_eq!((dirs[0].1, dirs[1].1), (200.0, 120.0));
+        let choices = span_choices(dirs);
+        assert_eq!(choices.len(), 2);
+        assert_eq!((choices[0].x, choices[0].y), (1.0, 0.0));
+        // Without usable sides the joists run along x or y.
+        assert_eq!(span_choices(Vec::new()).len(), 2);
+    }
+
+    #[test]
+    fn bay_alignment_uses_only_bays_that_run_the_same_way() {
+        let bay = |key, center, ref_| JoistBay {
+            key,
+            center,
+            ref_,
+            ..Default::default()
+        };
+        let bays = [
+            bay(0, 10.0, 5.0),
+            bay(90, 0.0, -50.0),
+            bay(0, 10.0, 3.0),
+            bay(0, 2.0, 9.0),
+        ];
+        assert_eq!(bay_alignment(&bays, 0), (3.0, 1));
+        assert_eq!(bay_alignment(&bays, 1), (-50.0, 0));
+        assert_eq!(bay_alignment(&bays, 2), (3.0, 2));
+        assert_eq!(bay_alignment(&bays, 3), (3.0, 0));
+    }
+
+    #[test]
+    fn side_corners_rebuilds_a_ring() {
+        let sides: Vec<(V, V)> = ring_sides(&SQUARE)
+            .map(|(a, b)| (a, unit(sub(b, a))))
+            .collect();
+        let corners = side_corners(&sides);
+        assert_eq!(corners.len(), 4);
+        for (a, b) in corners.iter().zip(&SQUARE) {
+            assert!(dist(*a, *b) < 1e-9);
+        }
+        assert!(side_corners(&[]).is_empty());
+    }
+
+    #[test]
+    fn segments_cross_needs_both_to_straddle() {
+        let (a, b) = (v(0.0, 0.0), v(10.0, 0.0));
+        assert!(segments_cross(a, b, v(5.0, -5.0), v(5.0, 5.0)));
+        assert!(!segments_cross(a, b, v(15.0, -5.0), v(15.0, 5.0)));
+        assert!(!segments_cross(a, b, v(0.0, 2.0), v(10.0, 2.0)));
+    }
+
+    #[test]
+    fn list_accepts_null_and_empty() {
+        // SAFETY: null and empty lists are always accepted.
+        unsafe {
+            assert!(list(null_mut::<V>(), 3).is_empty());
+            assert!(list(SQUARE.as_ptr(), 0).is_empty());
+            assert_eq!(list(SQUARE.as_ptr(), 4).len(), 4);
+        }
     }
 }

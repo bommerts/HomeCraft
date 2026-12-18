@@ -1,18 +1,15 @@
 use crate::*;
-unsafe fn control(pts: *mut Json, i: i32, closed: bool) -> V {
-    let n: i32 = count(pts);
-    return xy(at(
-        pts,
-        (if (closed as i32) != 0 {
-            ((i + n) % n)
-        } else {
-            (if i < 0 {
-                0
-            } else {
-                (if i >= n { (n - 1) } else { i })
-            })
-        }),
-    ));
+fn control(pts: PlanRef<'_>, i: i32, closed: bool) -> V {
+    let n = pts.count();
+    if n == 0 {
+        return V::default();
+    }
+    let index = if closed {
+        i.rem_euclid(n)
+    } else {
+        i.clamp(0, n - 1)
+    };
+    pts.at(index).xy()
 }
 
 fn spline_at(a: V, b: V, c: V, d: V, t: f64) -> V {
@@ -182,10 +179,10 @@ pub unsafe extern "C" fn include_cad(box_: *mut Bounds, shape: *mut Json) {
             let mut j: i32 = 0;
             while (j < (if (closed as i32) != 0 { n } else { (n - 1) })) {
                 {
-                    let p: V = control(pts, j - 1, closed);
-                    let q: V = control(pts, j, closed);
-                    let r: V = control(pts, j + 1, closed);
-                    let s: V = control(pts, j + 2, closed);
+                    let p: V = control(PlanRef::from_raw(pts), j - 1, closed);
+                    let q: V = control(PlanRef::from_raw(pts), j, closed);
+                    let r: V = control(PlanRef::from_raw(pts), j + 1, closed);
+                    let s: V = control(PlanRef::from_raw(pts), j + 2, closed);
                     let u: V = mul(sub(r, p), 0.5f64);
                     let w: V = mul(sub(s, q), 0.5f64);
                     let diff: V = sub(r, q);
@@ -376,10 +373,10 @@ pub unsafe extern "C" fn cad_path(o: *mut Json, detail: i32) -> CadPath {
             let mut i: i32 = 0;
             while i < spans {
                 {
-                    let p0: V = control(pts, i - 1, path0.closed);
-                    let p1: V = control(pts, i, path0.closed);
-                    let p2: V = control(pts, i + 1, path0.closed);
-                    let p3: V = control(pts, i + 2, path0.closed);
+                    let p0: V = control(PlanRef::from_raw(pts), i - 1, path0.closed);
+                    let p1: V = control(PlanRef::from_raw(pts), i, path0.closed);
+                    let p2: V = control(PlanRef::from_raw(pts), i + 1, path0.closed);
+                    let p3: V = control(PlanRef::from_raw(pts), i + 2, path0.closed);
                     {
                         let mut k: i32 = 0;
                         while k < per {
