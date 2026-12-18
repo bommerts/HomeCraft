@@ -749,6 +749,62 @@ pub unsafe extern "C" fn begin_output(out: *mut FileOutput, target: *mut u16) ->
     stream
 }
 
+/// Temporary access to a CRT stream. There is no safe way to construct
+/// an output from an arbitrary handle or to close it through a writer.
+pub(crate) struct NativeOutput {
+    file: std::ptr::NonNull<c_void>,
+    failed: std::cell::Cell<bool>,
+}
+
+impl NativeOutput {
+    /// # Safety
+    /// The caller must keep the writable binary FILE open, exclusively
+    /// reserved for this writer, until the closure returns.
+    pub(crate) unsafe fn with<R>(file: *mut c_void, write: impl FnOnce(&Self) -> R) -> Option<R> {
+        let out = Self {
+            file: std::ptr::NonNull::new(file)?,
+            failed: std::cell::Cell::new(false),
+        };
+        Some(write(&out))
+    }
+
+    pub(crate) fn bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() || self.failed.get() {
+            return;
+        }
+        // SAFETY: fwrite reads the initialized slice synchronously. The
+        // enclosing call keeps this FILE live and reserved for output.
+        let n = unsafe {
+            fwrite(
+                bytes.as_ptr().cast_mut().cast(),
+                1,
+                bytes.len(),
+                self.file.as_ptr(),
+            )
+        };
+        if n != bytes.len() {
+            self.failed.set(true);
+        }
+    }
+
+    pub(crate) fn print(&self, args: std::fmt::Arguments<'_>) {
+        if !self.failed.get() {
+            self.bytes(args.to_string().as_bytes());
+        }
+    }
+
+    pub(crate) fn ok(&self) -> bool {
+        // SAFETY: the same open CRT stream is borrowed throughout.
+        !self.failed.get() && unsafe { ferror(self.file.as_ptr()) } == 0
+    }
+
+    pub(crate) fn position(&self) -> Option<i64> {
+        // SAFETY: the stream stays open for this entire borrow.
+        let pos = unsafe { _ftelli64(self.file.as_ptr()) };
+        (pos >= 0 && self.ok()).then_some(pos)
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn close_output(stream: *mut c_void, written: bool) -> bool {
     let ok = written && ferror(stream) == 0 && fflush(stream) == 0 && _commit(_fileno(stream)) == 0;

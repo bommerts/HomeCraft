@@ -419,6 +419,24 @@ pub unsafe extern "C" fn save_image_rows(
     })
 }
 
+/// Encode a borrowed bitmap for PDF and expose only the initialized
+/// portion of the PNG. Readers cannot retain the locked storage.
+pub(crate) fn with_rgb_png<R>(
+    factory: &Com<IWICImagingFactory>,
+    width: i32,
+    height: i32,
+    pixels: &[u8],
+    read: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    let spec = ImageSpec::new(width, height, PlanRef::empty())?;
+    let mut rows = MemoryRows::new(pixels, width, height)?;
+    // SAFETY: the borrowed factory is live in its apartment. A new
+    // private stream stays owned until after the read lock is released.
+    let mut stream = unsafe { image_stream(factory.ptr(), spec, &mut rows)? };
+    let data = unsafe { StreamBytes::lock(&mut stream)? };
+    Some(read(data.bytes()))
+}
+
 /// # Safety
 /// The caller supplies a live WIC factory and a complete BGRA image and
 /// receives one stream reference, to be released on the same apartment.

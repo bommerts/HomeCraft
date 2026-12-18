@@ -1,440 +1,350 @@
+//! PDF construction uses owned page state, checked EMF records and bounded
+//! blocks. Only the host stream, page recording and glyph outlines need FFI.
+#![deny(unsafe_op_in_unsafe_fn)]
+
 use crate::*;
+use std::ffi::CStr;
+
 const OBJECT_LIMIT: i32 = 8192;
-const IMAGE_LIMIT: i32 = 2048;
-const MAX_CLIP_DEPTH: i32 = 64;
-#[repr(C)]
-#[derive(Copy, Clone)]
+const IMAGE_LIMIT: usize = 2048;
+const MAX_CLIP_DEPTH: usize = 64;
+const BLOCK_BYTES: usize = 32768;
+const HASH_SIZE: usize = 16384;
+const MAX_STREAM: usize = 128 * 1024 * 1024;
+const MAX_FILE: i64 = 512 * 1024 * 1024;
+
 struct PdfImage {
-    pub hash: u64,
-    pub obj: i32,
-    pub w: i32,
-    pub h: i32,
+    hash: u64,
+    obj: i32,
+    w: i32,
+    h: i32,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct Pdf {
-    pub file: *mut c_void,
-    pub offsets: [i64; 8193],
-    pub n: i32,
-    pub font: i32,
-    pub info: i32,
-    pub factory: *mut IWICImagingFactory,
-    pub images: [PdfImage; 2048],
-    pub nimages: i32,
-    pub style: SheetStyle,
+
+struct Pdf<'a> {
+    file: &'a NativeOutput,
+    offsets: Vec<i64>,
+    n: i32,
+    font: i32,
+    info: i32,
+    factory: &'a Com<IWICImagingFactory>,
+    images: Vec<PdfImage>,
+    style: SheetStyle,
 }
-#[repr(C)]
+
 #[derive(Copy, Clone, Default)]
 struct PdfPen {
-    pub color: u32,
-    pub width: f64,
-    pub style: i32,
-    pub n: i32,
-    pub dash: [u32; 8],
+    color: u32,
+    width: f64,
+    style: i32,
+    n: usize,
+    dash: [u32; 8],
 }
-#[repr(C)]
+
 #[derive(Copy, Clone, Default)]
 struct PdfBrush {
-    pub color: u32,
-    pub none: bool,
+    color: u32,
+    none: bool,
 }
-#[repr(C)]
+
 #[derive(Copy, Clone, Default)]
 struct PdfFont {
-    pub size: i32,
-    pub angle: i32,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
+    size: i32,
+    angle: i32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-union PdfObjectPart0 {
-    pub brush: PdfBrush,
-    pub pen: PdfPen,
-    pub font: PdfFont,
+
+#[derive(Copy, Clone, Default)]
+enum PdfObject {
+    #[default]
+    Empty,
+    Brush(PdfBrush),
+    Pen(PdfPen),
+    Font(PdfFont),
 }
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct PdfObject {
-    pub type_: i32,
-    pub anon: PdfObjectPart0,
-}
-#[repr(C)]
+
 #[derive(Copy, Clone, Default)]
 struct PdfState {
-    pub origin: V,
-    pub window: V,
-    pub extent: V,
-    pub viewport: V,
-    pub pos: V,
-    pub pen: PdfPen,
-    pub brush: PdfBrush,
-    pub font: PdfFont,
-    pub text: u32,
-    pub bg: u32,
-    pub align: u32,
-    pub mode: i32,
-    pub fill: i32,
-    pub clip: tagRECT,
-}
-const BLOCK_BYTES: i32 = 32768;
-const HASH_SIZE: i32 = 16384;
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct PdfStream {
-    pub out: *mut c_void,
-    pub length_id: i32,
-    pub start: i64,
-    pub bits: u32,
-    pub count: u32,
-    pub sum1: u32,
-    pub sum2: u32,
-    pub size: u32,
-    pub total: u32,
-    pub compressed: bool,
-    pub failed: bool,
-    pub buffer: [u8; 32768],
-    pub head: [u16; 16384],
-    pub prev: [u16; 32768],
-}
-unsafe fn stream_bits(s: *mut PdfStream, code: u32, n: u32) {
-    (*s).bits |= code << (*s).count;
-    (*s).count += n;
-    while (*s).count >= 8u32 {
-        fputc(((*s).bits & 255u32) as i32, (*s).out);
-        (*s).bits >>= 8;
-        (*s).count -= 8u32;
-    }
+    origin: V,
+    window: V,
+    extent: V,
+    viewport: V,
+    pos: V,
+    pen: PdfPen,
+    brush: PdfBrush,
+    font: PdfFont,
+    text: u32,
+    bg: u32,
+    align: u32,
+    mode: i32,
+    fill: i32,
+    clip: tagRECT,
 }
 
-unsafe fn huffman(s: *mut PdfStream, mut code: u32, n: u32) {
-    let mut reverse: u32 = 0u32;
-    {
-        let mut i: u32 = 0u32;
-        while i < n {
-            {
-                reverse = reverse * 2u32 + (code & 1u32);
-                code >>= 1;
-            }
-            i += 1;
+/// Fixed Huffman blocks, with an independent 32 KiB dictionary per block.
+/// Only checksum and partial-byte state carry over between blocks.
+struct Deflater {
+    bits: u32,
+    count: u32,
+    sum1: u32,
+    sum2: u32,
+    head: Vec<u16>,
+    prev: Vec<u16>,
+    encoded: Vec<u8>,
+}
+
+impl Deflater {
+    fn new() -> Self {
+        Self {
+            bits: 0,
+            count: 0,
+            sum1: 1,
+            sum2: 0,
+            head: vec![0; HASH_SIZE],
+            prev: vec![0; BLOCK_BYTES],
+            encoded: Vec::with_capacity(2 * BLOCK_BYTES),
         }
     }
-    stream_bits(s, reverse, n);
-}
 
-unsafe fn literal(s: *mut PdfStream, symbol: u32) {
-    if symbol <= 143u32 {
-        huffman(s, 48u32 + symbol, 8u32);
-    } else if symbol <= 255u32 {
-        huffman(s, (400u32 + symbol) - 144u32, 9u32);
-    } else if symbol <= 279u32 {
-        huffman(s, symbol - 256u32, 7u32);
-    } else {
-        huffman(s, (192u32 + symbol) - 280u32, 8u32);
-    }
-}
-
-unsafe fn repeat_bytes(s: *mut PdfStream, length0: u32, distance: u32) {
-    static LENGTHS: [u32; 29] = [
-        3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 13u32, 15u32, 17u32, 19u32, 23u32,
-        27u32, 31u32, 35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32, 131u32, 163u32,
-        195u32, 227u32, 258u32,
-    ];
-    let mut k: u32 = 0u32;
-    while (k < 28u32 && length0 >= LENGTHS[(k + 1u32) as usize]) {
-        k += 1;
-    }
-    literal(s, 257u32 + k);
-    if k >= 8u32 && k < 28u32 {
-        stream_bits(s, length0 - LENGTHS[k as usize], k / 4u32 - 1u32);
-    }
-    let offset: u32 = distance - 1u32;
-    if offset < 4u32 {
-        huffman(s, offset, 5u32);
-    } else {
-        let mut extra: u32 = 1u32;
-        while (offset >> extra) >= 4u32 {
-            extra += 1;
-        }
-        huffman(s, extra * 2u32 + (offset >> extra), 5u32);
-        stream_bits(s, offset & ((1u32 << extra) - 1u32), extra);
-    }
-}
-
-unsafe fn hash_position(s: *mut PdfStream, pos: u32) -> u32 {
-    let b: *mut u8 = (&raw mut (*s).buffer as *mut u8).offset(pos as isize);
-    let key: u32 = (((*b.offset(0isize) as u32) * 251u32 + (*b.offset(1isize) as u32)) * 251u32
-        + (*b.offset(2isize) as u32))
-        & ((HASH_SIZE - 1) as u32);
-    let last: u32 = (*s).head[key as usize] as u32;
-    (*s).prev[pos as usize] = last as u16;
-    (*s).head[key as usize] = (pos + 1u32) as u16;
-    return last;
-}
-
-unsafe fn deflate_block(s: *mut PdfStream, last: bool) {
-    let data: *mut u8 = &raw mut (*s).buffer as *mut u8;
-    {
-        let mut i: u32 = 0u32;
-        while i < (*s).size {
-            {
-                (*s).sum1 += *data.offset(i as isize) as u32;
-                if (*s).sum1 >= 65521u32 {
-                    (*s).sum1 -= 65521u32;
-                }
-                (*s).sum2 += (*s).sum1;
-                if (*s).sum2 >= 65521u32 {
-                    (*s).sum2 -= 65521u32;
-                }
-            }
-            i += 1;
+    fn bits(&mut self, code: u32, n: u32) {
+        self.bits |= code << self.count;
+        self.count += n;
+        while self.count >= 8 {
+            self.encoded.push(self.bits as u8);
+            self.bits >>= 8;
+            self.count -= 8;
         }
     }
-    stream_bits(s, if (last as i32) != 0 { 3u32 } else { 2u32 }, 3u32);
-    memset(
-        (&raw mut (*s).head as *mut u16) as *mut c_void,
-        0,
-        size_of::<[u16; 16384]>(),
-    );
-    let mut i: u32 = 0u32;
-    while i + 2u32 < (*s).size {
-        let mut match_: u32 = hash_position(s, i);
-        let mut best: u32 = 2u32;
-        let mut distance: u32 = 0u32;
-        let limit: u32 = if (*s).size - i > 258u32 {
-            258u32
+
+    fn huffman(&mut self, code: u32, n: u32) {
+        self.bits(code.reverse_bits() >> (32 - n), n);
+    }
+
+    fn literal(&mut self, symbol: u32) {
+        match symbol {
+            0..=143 => self.huffman(48 + symbol, 8),
+            144..=255 => self.huffman(400 + symbol - 144, 9),
+            256..=279 => self.huffman(symbol - 256, 7),
+            _ => self.huffman(192 + symbol - 280, 8),
+        }
+    }
+
+    fn repeat(&mut self, length: usize, distance: usize) {
+        const LENGTHS: [usize; 29] = [
+            3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99,
+            115, 131, 163, 195, 227, 258,
+        ];
+        let k = LENGTHS.partition_point(|&min| min <= length) - 1;
+        self.literal(257 + k as u32);
+        if (8..28).contains(&k) {
+            self.bits((length - LENGTHS[k]) as u32, k as u32 / 4 - 1);
+        }
+        let offset = distance as u32 - 1;
+        if offset < 4 {
+            self.huffman(offset, 5);
         } else {
-            ((*s).size - i)
-        };
-        {
-            let mut attempts: i32 = 0;
-            'cycle3: while attempts < 12 && match_ != 0 {
-                {
-                    let at0: u32 = match_ - 1u32;
-                    let mut run: u32 = 0u32;
-                    if (*data.offset((at0 + best) as isize) as i32)
-                        == (*data.offset((i + best) as isize) as i32)
-                    {
-                        while (run < limit
-                            && (*data.offset((at0 + run) as isize) as i32)
-                                == (*data.offset((i + run) as isize) as i32))
-                        {
-                            run += 1;
-                        }
-                        if run > best {
-                            best = run;
-                            distance = i - at0;
-                            if best == limit {
-                                break 'cycle3;
-                            }
+            let extra = offset.ilog2() - 1;
+            self.huffman(extra * 2 + (offset >> extra), 5);
+            self.bits(offset & ((1 << extra) - 1), extra);
+        }
+    }
+
+    fn remember(&mut self, data: &[u8], pos: usize) -> u16 {
+        let key = ((data[pos] as usize * 251 + data[pos + 1] as usize) * 251
+            + data[pos + 2] as usize)
+            & (HASH_SIZE - 1);
+        let prev = self.head[key];
+        self.prev[pos] = prev;
+        self.head[key] = (pos + 1) as u16;
+        prev
+    }
+
+    fn block(&mut self, data: &[u8], last: bool) -> &[u8] {
+        assert!(data.len() <= BLOCK_BYTES);
+        self.encoded.clear();
+        for &byte in data {
+            self.sum1 = (self.sum1 + u32::from(byte)) % 65521;
+            self.sum2 = (self.sum2 + self.sum1) % 65521;
+        }
+        self.bits(if last { 3 } else { 2 }, 3);
+        self.head.fill(0);
+        let mut pos = 0;
+        while pos + 2 < data.len() {
+            let mut candidate = self.remember(data, pos);
+            let limit = (data.len() - pos).min(258);
+            let mut best = 2;
+            let mut distance = 0;
+            for _ in 0..12 {
+                if candidate == 0 {
+                    break;
+                }
+                let at = usize::from(candidate) - 1;
+                if data[at + best] == data[pos + best] {
+                    let mut run = 0;
+                    while run < limit && data[at + run] == data[pos + run] {
+                        run += 1;
+                    }
+                    if run > best {
+                        best = run;
+                        distance = pos - at;
+                        if best == limit {
+                            break;
                         }
                     }
-                    match_ = (*s).prev[at0 as usize] as u32;
                 }
-                attempts += 1;
+                candidate = self.prev[at];
+            }
+            if distance == 0 {
+                self.literal(u32::from(data[pos]));
+                pos += 1;
+            } else {
+                self.repeat(best, distance);
+                for index in pos + 1..(pos + best).min(data.len() - 2) {
+                    self.remember(data, index);
+                }
+                pos += best;
             }
         }
-        if distance != 0 {
-            repeat_bytes(s, best, distance);
-            {
-                let mut k: u32 = 1u32;
-                while k < best && i + k + 2u32 < (*s).size {
-                    hash_position(s, i + k);
-                    k += 1;
-                }
+        for &byte in &data[pos..] {
+            self.literal(u32::from(byte));
+        }
+        self.literal(256);
+        if last {
+            if self.count != 0 {
+                self.bits(0, 8 - self.count);
             }
-            i += best;
-        } else {
-            literal(
-                s,
-                *data.offset({
-                    let old = i;
-                    i += 1;
-                    old
-                } as isize) as u32,
-            );
+            self.encoded
+                .extend_from_slice(&(self.sum2 as u16).to_be_bytes());
+            self.encoded
+                .extend_from_slice(&(self.sum1 as u16).to_be_bytes());
         }
+        &self.encoded
     }
-    while i < (*s).size {
-        literal(
-            s,
-            *data.offset({
-                let old = i;
-                i += 1;
-                old
-            } as isize) as u32,
-        );
-    }
-    literal(s, 256u32);
-    if last {
-        if (*s).count != 0 {
-            stream_bits(s, 0u32, 8u32 - (*s).count);
-        }
-        fputc(((*s).sum2 >> 8) as i32, (*s).out);
-        fputc(((*s).sum2 & 255u32) as i32, (*s).out);
-        fputc(((*s).sum1 >> 8) as i32, (*s).out);
-        fputc(((*s).sum1 & 255u32) as i32, (*s).out);
-    }
-    (*s).size = 0u32;
 }
 
-unsafe fn stream_flush(s: *mut PdfStream, last: bool) {
-    if (*s).failed {
-        return;
+struct PdfStream<'a> {
+    out: &'a NativeOutput,
+    length_id: i32,
+    start: Option<i64>,
+    total: usize,
+    failed: bool,
+    buffer: Vec<u8>,
+    deflater: Option<Deflater>,
+}
+
+impl<'a> PdfStream<'a> {
+    fn new(out: &'a NativeOutput, length_id: i32) -> Self {
+        Self {
+            out,
+            length_id,
+            start: None,
+            total: 0,
+            failed: false,
+            buffer: Vec::with_capacity(BLOCK_BYTES),
+            deflater: None,
+        }
     }
-    if !(*s).compressed {
-        (*s).compressed = !last || (*s).size >= 12288u32;
-        fprintf(
-            (*s).out,
-            c"/Length %d 0 R %s>>\nstream\n".as_ptr().cast_mut(),
-            (*s).length_id,
-            if ((*s).compressed as i32) != 0 {
-                c"/Filter /FlateDecode ".as_ptr().cast_mut()
-            } else {
-                c"".as_ptr().cast_mut()
-            },
-        );
-        (*s).start = _ftelli64((*s).out);
-        if (*s).start < 0i64 {
-            (*s).failed = true;
+
+    fn flush(&mut self, last: bool) {
+        if self.failed {
             return;
         }
-        if (*s).compressed {
-            fputc(120, (*s).out);
-            fputc(1, (*s).out);
-            (*s).sum1 = 1u32;
-        }
-    }
-    if (*s).compressed {
-        deflate_block(s, last);
-    } else if fwrite(
-        (&raw mut (*s).buffer as *mut u8) as *mut c_void,
-        1usize,
-        (*s).size as usize,
-        (*s).out,
-    ) != ((*s).size as usize)
-    {
-        (*s).failed = true;
-    }
-    let end: i64 = _ftelli64((*s).out);
-    if end < (*s).start || end > 512i64 * 1024i64 * 1024i64 || ferror((*s).out) != 0 {
-        (*s).failed = true;
-    }
-}
-
-unsafe fn stream_data(s: *mut PdfStream, data: *mut c_void, mut n: usize) {
-    if n > ((128u32 * 1024u32 * 1024u32 - (*s).total) as usize) {
-        (*s).failed = true;
-        return;
-    }
-    (*s).total += n as u32;
-    let mut src: *mut u8 = data as *mut u8;
-    while !(*s).failed && n != 0 {
-        if (*s).size == (BLOCK_BYTES as u32) {
-            stream_flush(s, false);
-            if (*s).failed {
+        if self.start.is_none() {
+            let compressed = !last || self.buffer.len() >= 12288;
+            let filter = if compressed {
+                "/Filter /FlateDecode "
+            } else {
+                ""
+            };
+            self.out.print(format_args!(
+                "/Length {} 0 R {filter}>>\nstream\n",
+                self.length_id
+            ));
+            self.start = self.out.position();
+            if self.start.is_none() {
+                self.failed = true;
                 return;
             }
+            if compressed {
+                self.out.bytes(&[120, 1]);
+                self.deflater = Some(Deflater::new());
+            }
         }
-        let space: u32 = (BLOCK_BYTES as u32) - (*s).size;
-        let chunk: u32 = if n > (space as usize) {
-            space
+        match &mut self.deflater {
+            Some(deflater) => self.out.bytes(deflater.block(&self.buffer, last)),
+            None => self.out.bytes(&self.buffer),
+        }
+        self.buffer.clear();
+        self.failed = !matches!((self.start, self.out.position()),
+            (Some(start), Some(end)) if (start..=MAX_FILE).contains(&end));
+    }
+
+    fn bytes(&mut self, mut data: &[u8]) {
+        if data.len() > MAX_STREAM - self.total {
+            self.failed = true;
+            return;
+        }
+        self.total += data.len();
+        while !data.is_empty() && !self.failed {
+            if self.buffer.len() == BLOCK_BYTES {
+                self.flush(false);
+                if self.failed {
+                    return;
+                }
+            }
+            let count = data.len().min(BLOCK_BYTES - self.buffer.len());
+            self.buffer.extend_from_slice(&data[..count]);
+            data = &data[count..];
+        }
+    }
+
+    fn print(&mut self, args: std::fmt::Arguments<'_>) {
+        if self.failed {
+            return;
+        }
+        // Keep the 511-byte limit of the original line formatter.
+        let line = args.to_string();
+        if line.len() >= 512 {
+            self.failed = true;
         } else {
-            (n as u32)
+            self.bytes(line.as_bytes());
+        }
+    }
+
+    fn finish(&mut self, doc: &mut Pdf<'_>) -> bool {
+        self.flush(true);
+        let (Some(start), Some(end)) = (self.start, self.out.position()) else {
+            return false;
         };
-        memcpy(
-            (&raw mut (*s).buffer as *mut u8).offset((*s).size as isize) as *mut c_void,
-            src as *mut c_void,
-            chunk as usize,
-        );
-        (*s).size += chunk;
-        {
-            let place = &raw mut src;
-            *place = (*place).offset(chunk as isize);
-            *place
-        };
-        n -= chunk as usize;
+        let len = end - start;
+        if self.failed || !(1..=MAX_STREAM as i64).contains(&len) {
+            return false;
+        }
+        self.out.bytes(b"\nendstream\nendobj\n");
+        if !doc.object(self.length_id) {
+            return false;
+        }
+        self.out.print(format_args!("{len}\nendobj\n"));
+        self.out.ok()
     }
 }
 
-unsafe fn stream_char(c: i32, s: *mut PdfStream) {
-    let mut b: u8 = c as u8;
-    stream_data(s, &raw mut b as *mut c_void, 1usize);
-}
-
-unsafe fn stream_text(text0: *mut i8, s: *mut PdfStream) {
-    stream_data(s, text0 as *mut c_void, strlen(text0));
-}
-
-macro_rules! stream_format {
-    ($stream:expr,$fmt:expr $(,$arg:expr)*) => {{
-        let dest = $stream;
-        let mut line = [0i8; 512];
-        let n = snprintf(line.as_mut_ptr(), line.len(), $fmt $(,$arg)*);
-        if n < 0 || n as usize >= line.len() { (*dest).failed = true; }
-        else { stream_data(dest, line.as_mut_ptr().cast(), n as usize); }
-    }}
-}
-#[repr(C)]
-#[derive(Copy, Clone)]
-struct PdfPage {
-    pub doc: *mut Pdf,
-    pub stream: PdfStream,
-    pub objects: *mut PdfObject,
-    pub handles: u32,
-    pub state: PdfState,
-    pub stack: [PdfState; 64],
-    pub depth: i32,
-    pub w: i32,
-    pub h: i32,
-    pub last_clip: tagRECT,
-    pub strokes: i32,
-    pub clipped: bool,
-    pub scan_images: bool,
-    pub failed: bool,
-    pub referenced: [bool; 2048],
-    pub raster: *mut i32,
-    pub nraster: i32,
-    pub next: i32,
-    pub measure: *mut c_void,
-}
-unsafe fn object(pdf: *mut Pdf, index: i32) -> bool {
-    if (index < 1 || index > OBJECT_LIMIT || (*pdf).offsets[index as usize] != 0) {
-        return false;
-    }
-    let pos: i64 = _ftelli64((*pdf).file);
-    if pos < 0i64 || pos > 512i64 * 1024i64 * 1024i64 {
-        return false;
-    }
-    (*pdf).offsets[index as usize] = pos;
-    if (*pdf).n < index {
-        (*pdf).n = index;
-    }
-    return fprintf((*pdf).file, c"%d 0 obj\n".as_ptr().cast_mut(), index) > 0;
-}
-
-unsafe fn next_obj(pdf: *mut Pdf) -> i32 {
-    return if (object(pdf, (*pdf).n + 1) as i32) != 0 {
-        (*pdf).n
-    } else {
-        0
-    };
-}
-
-unsafe fn finish_stream(d: *mut Pdf, s: *mut PdfStream) -> bool {
-    stream_flush(s, true);
-    let bytes: i64 = _ftelli64((*s).out) - (*s).start;
-    if (((*s).failed as i32) != 0 || bytes <= 0i64 || bytes > ((128u32 * 1024u32 * 1024u32) as i64))
-    {
-        return false;
-    }
-    fputs(c"\nendstream\nendobj\n".as_ptr().cast_mut(), (*s).out);
-    if !object(d, (*s).length_id) {
-        return false;
-    }
-    fprintf((*s).out, c"%lld\nendobj\n".as_ptr().cast_mut(), bytes);
-    return ferror((*s).out) == 0;
+struct PdfPage<'p, 'a> {
+    doc: &'p mut Pdf<'a>,
+    stream: PdfStream<'a>,
+    objects: Vec<PdfObject>,
+    state: PdfState,
+    stack: Vec<PdfState>,
+    w: i32,
+    h: i32,
+    last_clip: tagRECT,
+    strokes: i32,
+    clipped: bool,
+    referenced: Vec<bool>,
+    raster: Vec<usize>,
+    next: usize,
+    measure: MemoryDc,
 }
 
 fn encode_pdf_string(data: &[u8], mut write: impl FnMut(&[u8])) {
@@ -471,388 +381,285 @@ fn encode_pdf_string(data: &[u8], mut write: impl FnMut(&[u8])) {
     write(&buffer[..=used]);
 }
 
-unsafe fn pdf_string(f: *mut c_void, s: *mut PdfStream, data: &[u8]) {
-    encode_pdf_string(data, |bytes| {
-        // Both output paths synchronously read the buffer.
-        let ptr = bytes.as_ptr().cast_mut().cast();
-        if s.is_null() {
-            unsafe {
-                fwrite(ptr, 1, bytes.len(), f);
-            }
-        } else {
-            unsafe {
-                stream_data(s, ptr, bytes.len());
-            }
-        }
-    });
-}
-
-unsafe fn title_string(f: *mut c_void, title: *mut i8) {
-    let mut w: [u16; 1024] = [0; 1024];
-    wide_source(&mut w, title);
-    if strspn(
-        title,
-        c"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ -.,()/\\:_+"
-            .as_ptr()
-            .cast_mut(),
-    ) == strlen(title)
-        && strlen(title) < 1024usize
+fn title_string(f: &NativeOutput, title: &CStr) {
+    let bytes = title.to_bytes();
+    if bytes.len() < 1024
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b" -.,()/\\:_+".contains(b))
     {
-        pdf_string(f, null_mut(), std::ffi::CStr::from_ptr(title).to_bytes());
+        encode_pdf_string(bytes, |part| f.bytes(part));
     } else {
-        fputs(c"<FEFF".as_ptr().cast_mut(), f);
-        {
-            let mut i: i32 = 0;
-            while w[i as usize] != 0 {
-                fprintf(f, c"%04x".as_ptr().cast_mut(), w[i as usize] as i32);
-                i += 1;
-            }
+        let mut wide = [0; 1024];
+        write_wide(&mut wide, title);
+        f.bytes(b"<FEFF");
+        for unit in wide.into_iter().take_while(|&ch| ch != 0) {
+            f.print(format_args!("{unit:04x}"));
         }
-        fputc(62, f);
+        f.bytes(b">");
     }
 }
 
-unsafe fn finish_pdf(d: *mut Pdf, layout: *mut Json) -> bool {
-    let f: *mut c_void = (*d).file;
-    const faces: &[*mut i8; 4] = &[
-        c"Helvetica".as_ptr().cast_mut(),
-        c"Helvetica-Bold".as_ptr().cast_mut(),
-        c"Helvetica-Oblique".as_ptr().cast_mut(),
-        c"Helvetica-BoldOblique".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                if !object(d, (*d).font + i) {
-                    return false;
-                }
-                fprintf(f, c"<< /Type /Font /Subtype /Type1 /BaseFont /%s /Encoding /WinAnsiEncoding >>\nendobj\n".as_ptr().cast_mut(),  faces[i as usize] );
-            }
-            i += 1;
+impl Pdf<'_> {
+    fn object(&mut self, index: i32) -> bool {
+        if !(1..=OBJECT_LIMIT).contains(&index) || self.offsets[index as usize] != 0 {
+            return false;
         }
+        let Some(pos) = self.file.position().filter(|&n| n <= MAX_FILE) else {
+            return false;
+        };
+        self.offsets[index as usize] = pos;
+        self.n = self.n.max(index);
+        self.file.print(format_args!("{index} 0 obj\n"));
+        self.file.ok()
     }
-    if !object(d, (*d).info) {
-        return false;
-    }
-    let block: *mut Json = get(layout, c"titleBlock".as_ptr().cast_mut());
-    let name: *mut i8 = text(block, c"project".as_ptr().cast_mut());
-    fputs(
-        c"<< /Producer (Open Architect) /Title ".as_ptr().cast_mut(),
-        f,
-    );
-    title_string(
-        f,
-        if (*name as i32) != 0 {
-            name
-        } else {
-            c"Construction Sheets".as_ptr().cast_mut()
-        },
-    );
-    let author: *mut i8 = if (*text(block, c"designer".as_ptr().cast_mut()) as i32) != 0 {
-        text(block, c"designer".as_ptr().cast_mut())
-    } else {
-        text(block, c"company".as_ptr().cast_mut())
-    };
-    if (*author) != 0 {
-        fputs(c" /Author ".as_ptr().cast_mut(), f);
-        title_string(f, author);
-    }
-    let mut now: _SYSTEMTIME = _SYSTEMTIME::default();
-    GetSystemTime(&raw mut now);
-    fprintf(
-        f,
-        c" /CreationDate (D:%04u%02u%02u%02u%02u%02uZ) >>\nendobj\n"
-            .as_ptr()
-            .cast_mut(),
-        now.wYear as i32,
-        now.wMonth as i32,
-        now.wDay as i32,
-        now.wHour as i32,
-        now.wMinute as i32,
-        now.wSecond as i32,
-    );
-    let xref: i64 = _ftelli64(f);
-    if xref < 0i64 || xref > 512i64 * 1024i64 * 1024i64 {
-        return false;
-    }
-    fprintf(
-        f,
-        c"xref\n0 %d\n0000000000 65535 f\r\n".as_ptr().cast_mut(),
-        (*d).n + 1,
-    );
-    {
-        let mut i: i32 = 1;
-        while i <= (*d).n {
-            {
-                if ((*d).offsets[i as usize] <= 0i64) {
-                    return false;
-                }
-                fprintf(
-                    f,
-                    c"%010lld 00000 n\r\n".as_ptr().cast_mut(),
-                    (*d).offsets[i as usize],
-                );
-            }
-            i += 1;
-        }
-    }
-    fprintf(
-        f,
-        c"trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%lld\n%%%%EOF\n"
-            .as_ptr()
-            .cast_mut(),
-        (*d).n + 1,
-        (*d).info,
-        xref,
-    );
-    return ferror(f) == 0;
-}
 
-unsafe fn rgb(f: *mut PdfStream, c: u32, stroke: bool) {
-    let op: *mut i8 = if (stroke as i32) != 0 {
-        c"RG".as_ptr().cast_mut()
-    } else {
-        c"rg".as_ptr().cast_mut()
-    };
-    if c == 0 {
-        stream_format!(f, c"0 0 0 %s\n".as_ptr().cast_mut(), op);
-    } else if (c
-        == ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32) | ((255u8 as u32) << 16)))
-    {
-        stream_format!(f, c"1 1 1 %s\n".as_ptr().cast_mut(), op);
-    } else {
-        stream_format!(
+    fn next_object(&mut self) -> Option<i32> {
+        self.object(self.n + 1).then_some(self.n)
+    }
+
+    fn finish(&mut self, block: PlanRef<'_>) -> bool {
+        let f = self.file;
+        const FACES: [&str; 4] = [
+            "Helvetica",
+            "Helvetica-Bold",
+            "Helvetica-Oblique",
+            "Helvetica-BoldOblique",
+        ];
+        for (i, name) in FACES.iter().enumerate() {
+            if !self.object(self.font + i as i32) {
+                return false;
+            }
+            f.print(format_args!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} /Encoding /WinAnsiEncoding >>\nendobj\n"));
+        }
+        if !self.object(self.info) {
+            return false;
+        }
+        let name = block.text(c"project");
+        f.bytes(b"<< /Producer (Open Architect) /Title ");
+        title_string(
             f,
-            c"%.4f %.4f %.4f %s\n".as_ptr().cast_mut(),
-            ((((((c as u64) & (255u64)) as u8) as i32) as f64) / 255.0f64),
-            (((((((((c as u16) as i32) >> 8) as u64) & (255u64)) as u8) as i32) as f64) / 255.0f64),
-            (((((((c >> 16) as u64) & (255u64)) as u8) as i32) as f64) / 255.0f64),
-            op
+            if name.is_empty() {
+                c"Construction Sheets"
+            } else {
+                name
+            },
         );
+        let designer = block.text(c"designer");
+        let author = if designer.is_empty() {
+            block.text(c"company")
+        } else {
+            designer
+        };
+        if !author.is_empty() {
+            f.bytes(b" /Author ");
+            title_string(f, author);
+        }
+        let mut now = _SYSTEMTIME::default();
+        // SAFETY: Windows initializes this caller-owned UTC timestamp.
+        unsafe {
+            GetSystemTime(&mut now);
+        }
+        f.print(format_args!(
+            " /CreationDate (D:{:04}{:02}{:02}{:02}{:02}{:02}Z) >>\nendobj\n",
+            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+        ));
+        let Some(xref) = f.position().filter(|&n| n <= MAX_FILE) else {
+            return false;
+        };
+        let size = self.n as usize + 1;
+        f.print(format_args!("xref\n0 {size}\n0000000000 65535 f\r\n"));
+        for &pos in &self.offsets[1..size] {
+            if pos <= 0 {
+                return false;
+            }
+            f.print(format_args!("{pos:010} 00000 n\r\n"));
+        }
+        f.print(format_args!(
+            "trailer\n<< /Size {size} /Root 1 0 R /Info {} 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            self.info
+        ));
+        f.ok()
     }
 }
 
-unsafe fn point_pdf(s: *mut PdfState, x: f64, y: f64) -> V {
-    return v(
-        (*s).origin.x + ((x - (*s).window.x) * (*s).viewport.x) / (*s).extent.x,
-        (*s).origin.y + ((y - (*s).window.y) * (*s).viewport.y) / (*s).extent.y,
-    );
+fn rgb(f: &mut PdfStream<'_>, color: u32, stroke: bool) {
+    let op = if stroke { "RG" } else { "rg" };
+    match color {
+        0 => f.print(format_args!("0 0 0 {op}\n")),
+        0xffffff => f.print(format_args!("1 1 1 {op}\n")),
+        _ => {
+            let [r, g, b, _] = color.to_le_bytes().map(|x| f64::from(x) / 255.);
+            f.print(format_args!("{r:.4} {g:.4} {b:.4} {op}\n"));
+        }
+    }
 }
 
-unsafe fn clip_rect(s: *mut PdfState, r: _RECTL) -> tagRECT {
-    let lo: V = point_pdf(s, r.left as f64, r.top as f64);
-    let hi: V = point_pdf(s, r.right as f64, r.bottom as f64);
-    return tagRECT {
+fn point_pdf(s: &PdfState, x: f64, y: f64) -> V {
+    v(
+        s.origin.x + ((x - s.window.x) * s.viewport.x) / s.extent.x,
+        s.origin.y + ((y - s.window.y) * s.viewport.y) / s.extent.y,
+    )
+}
+
+fn clip_rect(s: &PdfState, r: _RECTL) -> tagRECT {
+    let lo = point_pdf(s, r.left as f64, r.top as f64);
+    let hi = point_pdf(s, r.right as f64, r.bottom as f64);
+    tagRECT {
         left: round(lo.x) as i32,
         top: round(lo.y) as i32,
         right: round(hi.x) as i32,
         bottom: round(hi.y) as i32,
-    };
-}
-
-unsafe fn flush_lines(p: *mut PdfPage) {
-    if (*p).strokes != 0 {
-        stream_text(c"S\n".as_ptr().cast_mut(), &raw mut (*p).stream);
-        (*p).strokes = 0;
     }
 }
 
-unsafe fn clipping(p: *mut PdfPage) -> bool {
-    let mut r: tagRECT = (*p).state.clip;
-    if IsRectEmpty(&raw mut r) != 0 {
+fn rect_size(r: tagRECT) -> (i64, i64) {
+    (
+        i64::from(r.right) - i64::from(r.left),
+        i64::from(r.bottom) - i64::from(r.top),
+    )
+}
+
+fn flush_lines(p: &mut PdfPage<'_, '_>) {
+    if p.strokes != 0 {
+        p.stream.bytes(b"S\n");
+        p.strokes = 0;
+    }
+}
+
+fn clipping(p: &mut PdfPage<'_, '_>) -> bool {
+    let r = p.state.clip;
+    let (width, height) = rect_size(r);
+    if width <= 0 || height <= 0 {
         return false;
     }
-    if !(*p).clipped || EqualRect(&raw mut r, &raw mut (*p).last_clip) == 0 {
+    let prev = p.last_clip;
+    if !p.clipped
+        || (r.left, r.top, r.right, r.bottom) != (prev.left, prev.top, prev.right, prev.bottom)
+    {
         flush_lines(p);
-        if (*p).clipped {
-            stream_text(c"Q\n".as_ptr().cast_mut(), &raw mut (*p).stream);
+        if p.clipped {
+            p.stream.bytes(b"Q\n");
         }
-        stream_format!(
-            (&raw mut (*p).stream),
-            c"q %ld %ld %ld %ld re W n\n".as_ptr().cast_mut(),
-            (r).left,
-            (r).top,
-            ((r).right - (r).left),
-            ((r).bottom - (r).top)
-        );
-        (*p).last_clip = r;
-        (*p).clipped = true;
+        p.stream.print(format_args!(
+            "q {} {} {width} {height} re W n\n",
+            r.left, r.top
+        ));
+        p.last_clip = r;
+        p.clipped = true;
     }
-    return true;
+    true
 }
 
-unsafe fn pen_style(p: *mut PdfPage) {
-    let mut pen: PdfPen = (*p).state.pen;
-    let f: *mut PdfStream = &raw mut (*p).stream;
+fn pen_style(p: &mut PdfPage<'_, '_>) {
+    let pen = p.state.pen;
+    let f = &mut p.stream;
     rgb(f, pen.color, true);
-    let width: f64 = if ((*(*p).doc).style.fine as i32) != 0 {
-        fmin(pen.width, (0.13f64 * 102.0f64) / 25.4f64)
+    let width = if p.doc.style.fine {
+        pen.width.min(0.13 * 102.0 / 25.4)
     } else {
         pen.width
     };
-    stream_format!(f, c"%.3f w ".as_ptr().cast_mut(), fmax(0.35f64, width));
-    'cases1: {
-        match pen.style {
-            1 => {
-                stream_text(c"[6 4] 0 d\n".as_ptr().cast_mut(), f);
+    f.print(format_args!("{:.3} w ", width.max(0.35)));
+    match pen.style {
+        1 => f.bytes(b"[6 4] 0 d\n"),
+        2 => f.bytes(b"[1 3] 0 d\n"),
+        3 => f.bytes(b"[6 3 1 3] 0 d\n"),
+        4 => f.bytes(b"[6 3 1 3 1 3] 0 d\n"),
+        7 => {
+            f.bytes(b"[");
+            for length in pen.dash.iter().take(pen.n) {
+                f.print(format_args!("{} ", (*length).max(1)));
             }
-            2 => {
-                stream_text(c"[1 3] 0 d\n".as_ptr().cast_mut(), f);
-            }
-            3 => {
-                stream_text(c"[6 3 1 3] 0 d\n".as_ptr().cast_mut(), f);
-            }
-            4 => {
-                stream_text(c"[6 3 1 3 1 3] 0 d\n".as_ptr().cast_mut(), f);
-            }
-            7 => {
-                stream_char(91, f);
-                {
-                    let mut k: i32 = 0;
-                    while k < pen.n {
-                        stream_format!(
-                            f,
-                            c"%lu ".as_ptr().cast_mut(),
-                            (if ((*((&raw mut (pen).dash) as *mut u32).offset(k as isize)) != 0) {
-                                (*((&raw mut (pen).dash) as *mut u32).offset(k as isize))
-                            } else {
-                                (1u32)
-                            })
-                        );
-                        k += 1;
-                    }
-                }
-                stream_text(c"] 0 d\n".as_ptr().cast_mut(), f);
-            }
-            _ => {
-                stream_text(c"[] 0 d\n".as_ptr().cast_mut(), f);
-            }
+            f.bytes(b"] 0 d\n");
         }
+        _ => f.bytes(b"[] 0 d\n"),
     }
 }
 
-unsafe fn begin_shape(p: *mut PdfPage, closed: bool) -> bool {
+fn begin_shape(p: &mut PdfPage<'_, '_>, closed: bool) -> bool {
     flush_lines(p);
     if !clipping(p) {
         return false;
     }
-    let fill: bool = (closed as i32) != 0 && !(*p).state.brush.none;
-    let stroke: bool = (*p).state.pen.style != 5;
+    let fill = closed && !p.state.brush.none;
+    let stroke = p.state.pen.style != 5;
     if stroke {
         pen_style(p);
     }
     if fill {
-        rgb(&raw mut (*p).stream, (*p).state.brush.color, false);
+        rgb(&mut p.stream, p.state.brush.color, false);
     }
-    return (stroke as i32) != 0 || (fill as i32) != 0;
+    stroke || fill
 }
 
-unsafe fn end_shape(p: *mut PdfPage, closed: bool) {
-    let fill: bool = (closed as i32) != 0 && !(*p).state.brush.none;
-    let stroke: bool = (*p).state.pen.style != 5;
+fn end_shape(p: &mut PdfPage<'_, '_>, closed: bool) {
+    let fill = closed && !p.state.brush.none;
+    let stroke = p.state.pen.style != 5;
     if closed {
-        stream_text(c"h ".as_ptr().cast_mut(), &raw mut (*p).stream);
+        p.stream.bytes(b"h ");
     }
-    stream_text(
-        if (fill as i32) != 0 {
-            (if (stroke as i32) != 0 {
-                c"B".as_ptr().cast_mut()
-            } else {
-                c"f".as_ptr().cast_mut()
-            })
-        } else {
-            c"S".as_ptr().cast_mut()
-        },
-        &raw mut (*p).stream,
-    );
-    if (fill as i32) != 0 && (*p).state.fill != 2 {
-        stream_char(42, &raw mut (*p).stream);
+    p.stream.bytes(if !fill {
+        b"S"
+    } else if stroke {
+        b"B"
+    } else {
+        b"f"
+    });
+    if fill && p.state.fill != 2 {
+        p.stream.bytes(b"*");
     }
-    stream_char(10, &raw mut (*p).stream);
+    p.stream.bytes(b"\n");
 }
 
-unsafe fn line_to(p: *mut PdfPage, pt: _POINTL) {
-    let s: *mut PdfState = &raw mut (*p).state;
-    let end: V = point_pdf(s, pt.x as f64, pt.y as f64);
-    if (*s).pen.style != 5 && (clipping(p) as i32) != 0 {
-        if (*p).strokes == 0 {
+fn line_to(p: &mut PdfPage<'_, '_>, x: i32, y: i32) {
+    let end = point_pdf(&p.state, x as f64, y as f64);
+    if p.state.pen.style != 5 && clipping(p) {
+        if p.strokes == 0 {
             pen_style(p);
         }
-        stream_format!(
-            (&raw mut (*p).stream),
-            c"%.0f %.0f m %.0f %.0f l\n".as_ptr().cast_mut(),
-            ((*s).pos).x,
-            ((*s).pos).y,
-            (end).x,
-            (end).y
-        );
-        if {
-            (*p).strokes += 1;
-            (*p).strokes
-        } >= 512
-        {
+        let start = p.state.pos;
+        p.stream.print(format_args!(
+            "{:.0} {:.0} m {:.0} {:.0} l\n",
+            start.x, start.y, end.x, end.y
+        ));
+        p.strokes += 1;
+        if p.strokes >= 512 {
             flush_lines(p);
         }
     }
-    (*s).pos = end;
+    p.state.pos = end;
 }
 
-unsafe fn rectangle_pdf(p: *mut PdfPage, r: _RECTL, ellipse: bool) {
+fn rectangle_pdf(p: &mut PdfPage<'_, '_>, r: _RECTL, ellipse: bool) {
     if !begin_shape(p, true) {
         return;
     }
-    let a: V = point_pdf(&raw mut (*p).state, r.left as f64, r.top as f64);
-    let b: V = point_pdf(&raw mut (*p).state, r.right as f64, r.bottom as f64);
+    let a = point_pdf(&p.state, r.left as f64, r.top as f64);
+    let b = point_pdf(&p.state, r.right as f64, r.bottom as f64);
     if !ellipse {
-        stream_format!(
-            (&raw mut (*p).stream),
-            c"%.0f %.0f %.0f %.0f re ".as_ptr().cast_mut(),
-            (a).x,
-            (a).y,
-            ((b).x - (a).x),
-            ((b).y - (a).y)
-        );
+        p.stream.print(format_args!(
+            "{:.0} {:.0} {:.0} {:.0} re ",
+            a.x,
+            a.y,
+            b.x - a.x,
+            b.y - a.y
+        ));
     } else {
-        let c: V = mul(add(a, b), 0.5f64);
-        let radius: V = mul(sub(b, a), 0.5f64);
-        let mut axis: V = V {
-            x: radius.x,
-            y: 0.0f64,
-        };
-        let mut tangent: V = V {
-            x: 0.0f64,
-            y: radius.y,
-        };
-        stream_format!(
-            (&raw mut (*p).stream),
-            c"%.3f %.3f m\n".as_ptr().cast_mut(),
-            (b).x,
-            (c).y
-        );
-        {
-            let mut i: i32 = 0;
-            while i < 4 {
-                {
-                    let p1: V = add(c, add(axis, mul(tangent, 0.55228475f64)));
-                    let p2: V = add(c, add(tangent, mul(axis, 0.55228475f64)));
-                    let end: V = add(c, tangent);
-                    stream_format!(
-                        (&raw mut (*p).stream),
-                        c"%.3f %.3f %.3f %.3f %.3f %.3f c\n".as_ptr().cast_mut(),
-                        (p1).x,
-                        (p1).y,
-                        (p2).x,
-                        (p2).y,
-                        (end).x,
-                        (end).y
-                    );
-                    let next: V = mul(axis, -1i32 as f64);
-                    axis = tangent;
-                    tangent = next;
-                }
-                i += 1;
-            }
+        let c = mul(add(a, b), 0.5);
+        let radius = mul(sub(b, a), 0.5);
+        let mut axis = v(radius.x, 0.);
+        let mut tangent = v(0., radius.y);
+        p.stream.print(format_args!("{:.3} {:.3} m\n", b.x, c.y));
+        for _ in 0..4 {
+            let p1 = add(c, add(axis, mul(tangent, 0.55228475)));
+            let p2 = add(c, add(tangent, mul(axis, 0.55228475)));
+            let end = add(c, tangent);
+            p.stream.print(format_args!(
+                "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n",
+                p1.x, p1.y, p2.x, p2.y, end.x, end.y
+            ));
+            (axis, tangent) = (tangent, mul(axis, -1.));
         }
     }
     end_shape(p, true);
@@ -874,47 +681,37 @@ fn poly_points(words: &[u32], compact: bool) -> Option<impl Iterator<Item = (f64
     }))
 }
 
-unsafe fn poly_pdf(p: *mut PdfPage, words: &[u32]) -> bool {
-    let short_points = words[0] >= 85;
-    let kind = if short_points {
-        words[0] - 85 + 2
-    } else {
-        words[0]
+fn poly_pdf(p: &mut PdfPage<'_, '_>, words: &[u32]) -> bool {
+    let Some(&kind) = words.first() else {
+        return false;
     };
+    let compact = kind >= 85;
+    let kind = if compact { kind - 85 + 2 } else { kind };
     let closed = kind == 3;
     let curve = matches!(kind, 2 | 5);
     let to = matches!(kind, 6 | 5);
-    let Some(points) = poly_points(words, short_points) else {
+    let Some(points) = poly_points(words, compact) else {
         return false;
     };
     if !begin_shape(p, closed) {
         return true;
     }
     if to {
-        stream_format!(
-            (&raw mut (*p).stream),
-            c"%.0f %.0f m ".as_ptr().cast_mut(),
-            (((*p).state).pos).x,
-            (((*p).state).pos).y
-        );
+        p.stream
+            .print(format_args!("{:.0} {:.0} m ", p.state.pos.x, p.state.pos.y));
     }
     for (i, (x, y)) in points.enumerate() {
-        let pt = point_pdf(&raw mut (*p).state, x, y);
-        stream_format!(
-            (&raw mut (*p).stream),
-            c"%.0f %.0f ".as_ptr().cast_mut(),
-            pt.x,
-            pt.y
-        );
+        let pt = point_pdf(&p.state, x, y);
+        p.stream.print(format_args!("{:.0} {:.0} ", pt.x, pt.y));
         if i == 0 && !to {
-            stream_text(c"m ".as_ptr().cast_mut(), &raw mut (*p).stream);
+            p.stream.bytes(b"m ");
         } else if !curve {
-            stream_text(c"l ".as_ptr().cast_mut(), &raw mut (*p).stream);
+            p.stream.bytes(b"l ");
         } else if (i + usize::from(to)) % 3 == 0 {
-            stream_text(c"c ".as_ptr().cast_mut(), &raw mut (*p).stream);
+            p.stream.bytes(b"c ");
         }
         if to {
-            (*p).state.pos = pt;
+            p.state.pos = pt;
         }
     }
     end_shape(p, closed);
@@ -1050,167 +847,176 @@ fn label_width(units: &mut [u16], bold: bool, upper: bool) -> f64 {
     f64::from(width) / 1000.0
 }
 
+pub(crate) fn paper_width(text: &CStr, bold: bool, upper: bool) -> f64 {
+    let mut local = [0u16; 256];
+    let mut units = windows_units(text);
+    let mut count = 0;
+    for unit in units.by_ref().take(local.len()) {
+        local[count] = unit;
+        count += 1;
+    }
+    if count < local.len() {
+        return label_width(&mut local[..count], bold, upper);
+    }
+    let mut all = Vec::from(local);
+    all.extend(units.take(65537 - count));
+    if all.len() > 65536 {
+        return 360.0;
+    }
+    label_width(&mut all, bold, upper)
+}
+
 /// # Safety
-/// The supplied string must be null or a readable, terminated UTF-8 string.
+/// The argument must be null or a valid terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn paper_text_width(s: *mut i8, bold: bool, upper: bool) -> f64 {
     if s.is_null() {
-        return 0.0;
+        return 0.;
     }
-    let mut local = [0u16; 256];
-    // Keep Windows' handling of malformed UTF-8. Length includes the terminator.
-    let mut n =
-        unsafe { MultiByteToWideChar(65001, 0, s, -1, local.as_mut_ptr(), local.len() as i32) };
-    let mut large;
-    let text = if n > 0 {
-        &mut local[..]
-    } else {
-        n = unsafe { MultiByteToWideChar(65001, 0, s, -1, null_mut(), 0) };
-        if !(1..=65537).contains(&n) {
-            return 360.0;
-        }
-        large = vec![0; n as usize];
-        n = unsafe { MultiByteToWideChar(65001, 0, s, -1, large.as_mut_ptr(), n) };
-        &mut large[..]
-    };
-    label_width(
-        &mut text[..n.saturating_sub(1).max(0) as usize],
-        bold,
-        upper,
-    )
+    // SAFETY: the source is borrowed for measurement only.
+    paper_width(unsafe { CStr::from_ptr(s) }, bold, upper)
 }
 
-/* When the standard fonts do not cover a label, keep the original UTF-16
-value as ActualText and draw its native outlines in the same text frame. */
+/// A selected font and the corresponding GDI outline path on a private DC.
+struct GlyphTrace<'a> {
+    dc: &'a mut MemoryDc,
+    font: std::ptr::NonNull<c_void>,
+    previous: std::ptr::NonNull<c_void>,
+}
 
-unsafe fn outline_label(
-    p: *mut PdfPage,
-    s: *mut u16,
-    n: i32,
+impl<'a> GlyphTrace<'a> {
+    fn select(dc: &'a mut MemoryDc, style: PdfFont) -> Option<Self> {
+        // SAFETY: all options are fixed and the face name is a static
+        // terminated string. The memory DC remains borrowed until Drop.
+        let font = std::ptr::NonNull::new(unsafe {
+            CreateFontW(
+                -256,
+                0,
+                0,
+                0,
+                if style.bold { 700 } else { 400 },
+                style.italic as u32,
+                0,
+                0,
+                1,
+                4,
+                0,
+                4,
+                0,
+                wide_ptr!("Segoe UI"),
+            )
+        })?;
+        // SAFETY: the font and memory DC belong to this thread.
+        let old = unsafe { SelectObject(dc.raw(), font.as_ptr()) };
+        let Some(previous) = std::ptr::NonNull::new(old).filter(|p| p.as_ptr() as isize != -1)
+        else {
+            // SAFETY: selection failed, so the font is not in use.
+            unsafe {
+                DeleteObject(font.as_ptr());
+            }
+            return None;
+        };
+        Some(Self { dc, font, previous })
+    }
+
+    fn path(&mut self, text: &[u16], glyphs: bool) -> Option<(i32, Vec<tagPOINT>, Vec<u8>)> {
+        let dc = self.dc.raw();
+        let input = text.as_ptr().cast_mut();
+        let n = i32::try_from(text.len()).ok()?;
+        let mut ext = tagSIZE::default();
+        // SAFETY: both measurement APIs read the same n code units, as
+        // glyph indices or UTF-16. GDI does not retain the input or output.
+        let count = unsafe {
+            SetTextAlign(dc, 24);
+            SetBkMode(dc, 1);
+            let measured = if glyphs {
+                GetTextExtentPointI(dc, input, n, &mut ext)
+            } else {
+                GetTextExtentPoint32W(dc, input, n, &mut ext)
+            };
+            if measured == 0
+                || ext.cx <= 0
+                || BeginPath(dc) == 0
+                || ExtTextOutW(
+                    dc,
+                    0,
+                    0,
+                    if glyphs { 16 } else { 0 },
+                    null_mut(),
+                    input,
+                    n as u32,
+                    null_mut(),
+                ) == 0
+                || EndPath(dc) == 0
+            {
+                return None;
+            }
+            GetPath(dc, null_mut(), null_mut(), 0)
+        };
+        if !(1..1_000_000).contains(&count) {
+            return None;
+        }
+        let mut points = vec![tagPOINT::default(); count as usize];
+        let mut kinds = vec![0; count as usize];
+        // SAFETY: the two owned output slices both hold count entries.
+        if unsafe { GetPath(dc, points.as_mut_ptr(), kinds.as_mut_ptr(), count) } != count {
+            return None;
+        }
+        Some((ext.cx, points, kinds))
+    }
+}
+
+impl Drop for GlyphTrace<'_> {
+    fn drop(&mut self) {
+        // SAFETY: discard any partial path and deselect the owned font
+        // before deletion. The DC still belongs to this guard's caller.
+        unsafe {
+            AbortPath(self.dc.raw());
+            SelectObject(self.dc.raw(), self.previous.as_ptr());
+            DeleteObject(self.font.as_ptr());
+        }
+    }
+}
+
+fn outline_label(
+    dc: &mut MemoryDc,
+    style: PdfFont,
+    f: &mut PdfStream<'_>,
+    text: &[u16],
     width: f64,
     size: f64,
     glyphs: bool,
 ) -> bool {
-    let style: PdfFont = (*p).state.font;
-    let dc: *mut c_void = (*p).measure;
-    let font: *mut c_void = CreateFontW(
-        -256i32,
-        0,
-        0,
-        0,
-        if (style.bold as i32) != 0 { 700 } else { 400 },
-        style.italic as u32,
-        0u32,
-        0u32,
-        1u32,
-        4u32,
-        0u32,
-        4u32,
-        0u32,
-        wide_ptr!("Segoe UI"),
-    );
-    let old: *mut c_void = if !font.is_null() {
-        SelectObject(dc, font)
-    } else {
-        null_mut::<c_void>()
-    };
-    if old.is_null() {
-        if !font.is_null() {
-            DeleteObject(font);
-        }
+    let Some((cx, points, kinds)) =
+        GlyphTrace::select(dc, style).and_then(|mut trace| trace.path(text, glyphs))
+    else {
         return false;
-    }
-    SetTextAlign(dc, (24 | 0) as u32);
-    SetBkMode(dc, 1);
-    let mut ext: tagSIZE = tagSIZE::default();
-    let mut ok: bool = (if (glyphs as i32) != 0 {
-        ((GetTextExtentPointI(dc, s, n, &raw mut ext) != 0) as i32)
-    } else {
-        ((GetTextExtentPoint32W(dc, s, n, &raw mut ext) != 0) as i32)
-    }) != 0;
-    ok = ((ok as i32) != 0
-        && ext.cx > 0
-        && BeginPath(dc) != 0
-        && ExtTextOutW(
-            dc,
-            0,
-            0,
-            (if (glyphs as i32) != 0 { 16 } else { 0 }) as u32,
-            null_mut::<tagRECT>(),
-            s,
-            n as u32,
-            null_mut::<i32>(),
-        ) != 0
-        && EndPath(dc) != 0);
-    let np: i32 = (if (ok as i32) != 0 {
-        GetPath(dc, null_mut::<tagPOINT>(), null_mut::<u8>(), 0)
-    } else {
-        0
-    });
-    ok = np > 0 && np < 1000000;
-    let points: *mut tagPOINT = ((if (ok as i32) != 0 {
-        calloc(np as usize, size_of::<tagPOINT>())
-    } else {
-        null_mut::<c_void>()
-    }) as *mut tagPOINT);
-    let types: *mut u8 = ((if (ok as i32) != 0 {
-        calloc(np as usize, 1usize)
-    } else {
-        null_mut::<c_void>()
-    }) as *mut u8);
-    ok = !points.is_null() && !types.is_null() && GetPath(dc, points, types, np) == np;
-    if ok {
-        let f: *mut PdfStream = &raw mut (*p).stream;
-        stream_format!(
-            f,
-            c"q %.8f 0 0 %.8f 0 0 cm\n".as_ptr().cast_mut(),
-            (width / ((ext).cx as f64)),
-            (size / 256.0f64)
-        );
-        {
-            let mut i: i32 = 0;
-            while i < np {
-                {
-                    let kind: i32 = (*types.offset(i as isize) as i32) & (!1);
-                    if kind == 4 && i + 2 < np {
-                        {
-                            let mut j: i32 = 0;
-                            while j < 3 {
-                                stream_format!(
-                                    f,
-                                    c"%ld %ld ".as_ptr().cast_mut(),
-                                    (*(points).offset((i + j) as isize)).x,
-                                    (*(points).offset((i + j) as isize)).y
-                                );
-                                j += 1;
-                            }
-                        }
-                        stream_text(c"c\n".as_ptr().cast_mut(), f);
-                        i += 2;
-                    } else {
-                        stream_format!(
-                            f,
-                            c"%ld %ld %c\n".as_ptr().cast_mut(),
-                            (*(points).offset(i as isize)).x,
-                            (*(points).offset(i as isize)).y,
-                            (if (kind == 6) { 109 } else { 108 })
-                        );
-                    }
-                    if ((*types.offset(i as isize) as i32) & 1) != 0 {
-                        stream_text(c"h\n".as_ptr().cast_mut(), f);
-                    }
-                }
-                i += 1;
+    };
+    f.print(format_args!(
+        "q {:.8} 0 0 {:.8} 0 0 cm\n",
+        width / f64::from(cx),
+        size / 256.0
+    ));
+    let mut i = 0;
+    while i < points.len() {
+        let kind = kinds[i] & !1;
+        if kind == 4 && i + 2 < points.len() {
+            for pt in &points[i..i + 3] {
+                f.print(format_args!("{} {} ", pt.x, pt.y));
             }
+            f.bytes(b"c\n");
+            i += 2;
+        } else {
+            let op = if kind == 6 { 'm' } else { 'l' };
+            f.print(format_args!("{} {} {op}\n", points[i].x, points[i].y));
         }
-        stream_text(c"f Q\n".as_ptr().cast_mut(), f);
+        if kinds[i] & 1 != 0 {
+            f.bytes(b"h\n");
+        }
+        i += 1;
     }
-    free(types as *mut c_void);
-    free(points as *mut c_void);
-    AbortPath(dc);
-    SelectObject(dc, old);
-    DeleteObject(font);
-    return ok;
+    f.bytes(b"f Q\n");
+    true
 }
 
 fn record_text(words: &[u32], offset: u32, count: usize) -> Option<&[u16]> {
@@ -1223,975 +1029,670 @@ fn record_text(words: &[u32], offset: u32, count: usize) -> Option<&[u16]> {
     units.get(start..start.checked_add(count)?)
 }
 
-unsafe fn text_pdf(p: *mut PdfPage, words: &[u32]) -> bool {
-    if std::mem::size_of_val(words) < size_of::<tagEMREXTTEXTOUTA>() {
-        return false;
-    }
-    // SAFETY: the fixed header was checked above and only contains DWORD-aligned fields.
-    let t = unsafe { &(*words.as_ptr().cast::<tagEMREXTTEXTOUTA>()).emrtext };
-    if t.nChars == 0 || !clipping(p) {
-        return true;
-    }
-    if t.nChars > 65535 {
-        return false;
-    }
-    let n = t.nChars as usize;
-    let Some(text) = record_text(words, t.offString, n) else {
+// Negate in the integer domain to keep a zero rotation positive in PDF
+// matrices. Widen first so even a malformed minimum LONG is representable.
+fn font_angle(angle: i32) -> f64 {
+    (-i64::from(angle)) as f64 * (std::f64::consts::PI / 1800.)
+}
+
+fn text_pdf(p: &mut PdfPage<'_, '_>, words: &[u32]) -> bool {
+    let first = offset_of!(tagEMREXTTEXTOUTA, emrtext) / 4;
+    let Some(&[x, y, count, offset, options, l, t, r, b, dx, ..]) = words.get(first..) else {
         return false;
     };
-    let mut width = 0.0;
-    if t.offDx != 0 && t.offDx % 4 == 0 {
-        let start = t.offDx as usize / 4;
-        if let Some(dx) = words.get(start..start + n) {
-            width = dx.iter().map(|&v| f64::from(v as i32)).sum();
-        }
+    if count == 0 || !clipping(p) {
+        return true;
     }
-    let s = &raw mut (*p).state;
-    let glyphs = t.fOptions & 16 != 0;
-    let mut unicode = glyphs;
-    let mut advance0 = 0.0;
-    let mut buf = Vec::new();
-    if buf.try_reserve_exact(n).is_err() {
+    if count > 65535 {
         return false;
     }
+    let n = count as usize;
+    let Some(text) = record_text(words, offset, n) else {
+        return false;
+    };
+    let mut width: f64 = 0.;
+    if dx != 0 && dx % 4 == 0 {
+        let start = dx as usize / 4;
+        if let Some(distances) = words.get(start..start + n) {
+            width = distances.iter().map(|&v| f64::from(v as i32)).sum();
+        }
+    }
+    let s = &p.state;
+    let glyphs = options & 16 != 0;
+    let mut unicode = glyphs;
+    let mut advance0 = 0.0;
+    let mut buf = Vec::with_capacity(n);
     for &ch in text {
         let byte = if glyphs {
             b'?'
         } else {
             win_char(ch, &mut unicode)
         };
-        advance0 += f64::from(advance(byte, (*s).font.bold));
+        advance0 += f64::from(advance(byte, s.font.bold));
         buf.push(byte);
     }
-    let size: f64 =
-        clamp((*s).font.size as f64, 1.0f64, 10000.0f64) * fabs((*s).viewport.y / (*s).extent.y);
-    let normal: f64 = (size * advance0) / 1000.0f64;
-    width = if width > 0.0f64 {
-        (width * fabs((*s).viewport.x / (*s).extent.x))
+    let size = clamp(s.font.size as f64, 1., 10000.) * (s.viewport.y / s.extent.y).abs();
+    let normal = size * advance0 / 1000.;
+    width = if width > 0. {
+        width * (s.viewport.x / s.extent.x).abs()
     } else {
         normal
     };
-    let angle: f64 = (-(*s).font.angle as f64) * (3.141592653589793f64 / 1800.0f64);
-    let c: f64 = cos(angle);
-    let sn: f64 = sin(angle);
-    let mut pos: V = point_pdf(s, t.ptlReference.x as f64, t.ptlReference.y as f64);
-    let horizontal: u32 = (*s).align & 6u32;
-    let vertical: u32 = (*s).align & 24u32;
-    let x: f64 = if horizontal == 6u32 {
-        ((-width) * 0.5f64)
-    } else {
-        (if horizontal == 2u32 { (-width) } else { 0.0f64 })
+    let angle = font_angle(s.font.angle);
+    let c = cos(angle);
+    let sn = sin(angle);
+    let origin = point_pdf(s, f64::from(x as i32), f64::from(y as i32));
+    let x = match s.align & 6 {
+        6 => -width * 0.5,
+        2 => -width,
+        _ => 0.,
     };
-    let y: f64 = if vertical == 24u32 {
-        0.0f64
-    } else {
-        (if vertical == 8u32 {
-            ((-0.24f64) * size)
-        } else {
-            (1.04f64 * size)
-        })
+    let y = match s.align & 24 {
+        24 => 0.,
+        8 => -0.24 * size,
+        _ => 1.04 * size,
     };
-    pos = add(pos, v(x * c - y * sn, x * sn + y * c));
-    let f: *mut PdfStream = &raw mut (*p).stream;
-    stream_text(c"q\n".as_ptr().cast_mut(), f);
-    if (t.fOptions & 4u32) != 0 {
-        let clip: tagRECT = clip_rect(s, t.rcl);
-        stream_format!(
-            f,
-            c"%ld %ld %ld %ld re W n\n".as_ptr().cast_mut(),
-            (clip).left,
-            (clip).top,
-            ((clip).right - (clip).left),
-            ((clip).bottom - (clip).top)
-        );
+    let pos = add(origin, v(x * c - y * sn, x * sn + y * c));
+    let f = &mut p.stream;
+    f.bytes(b"q\n");
+    if options & 4 != 0 {
+        let clip = clip_rect(s, rect(l, t, r, b));
+        let (w, h) = rect_size(clip);
+        f.print(format_args!("{} {} {w} {h} re W n\n", clip.left, clip.top));
     }
-    stream_format!(
-        f,
-        c"%.7f %.7f %.7f %.7f %.3f %.3f cm\n".as_ptr().cast_mut(),
-        c,
-        sn,
-        (-sn),
-        c,
-        (pos).x,
-        (pos).y
-    );
-    if (*s).mode == 2 {
-        rgb(f, (*s).bg, false);
-        stream_format!(
-            f,
-            c"0 %.3f %.3f %.3f re f\n".as_ptr().cast_mut(),
-            ((-size) * 1.04f64),
-            width,
-            (size * 1.31f64)
-        );
+    f.print(format_args!(
+        "{c:.7} {sn:.7} {:.7} {c:.7} {:.3} {:.3} cm\n",
+        -sn, pos.x, pos.y
+    ));
+    if s.mode == 2 {
+        rgb(f, s.bg, false);
+        f.print(format_args!(
+            "0 {:.3} {width:.3} {:.3} re f\n",
+            -size * 1.04,
+            size * 1.31
+        ));
     }
-    rgb(f, (*s).text, false);
-    if (unicode as i32) != 0 && !glyphs {
-        stream_text(c"/Span << /ActualText <FEFF".as_ptr().cast_mut(), f);
+    rgb(f, s.text, false);
+    if unicode && !glyphs {
+        f.bytes(b"/Span << /ActualText <FEFF");
         for &ch in text {
-            stream_format!(f, c"%04X".as_ptr().cast_mut(), i32::from(ch));
+            f.print(format_args!("{ch:04X}"));
         }
-        stream_text(c"> >> BDC\n".as_ptr().cast_mut(), f);
+        f.bytes(b"> >> BDC\n");
     }
-    let outlined: bool = (unicode as i32) != 0
-        && (outline_label(p, text.as_ptr().cast_mut(), n as i32, width, size, glyphs) as i32) != 0;
+    let outlined = unicode && outline_label(&mut p.measure, s.font, f, text, width, size, glyphs);
     if !glyphs || !outlined {
-        let font: i32 = 1 + ((*s).font.bold as i32) + 2 * ((*s).font.italic as i32);
-        stream_format!(
-            f,
-            c"BT /F%d %.3f Tf %.6f 0 0 -1 0 0 Tm %d Tr "
-                .as_ptr()
-                .cast_mut(),
-            font,
-            size,
-            (width / fmax(0.01f64, normal)),
-            (if ((outlined as i32) != 0) { 3 } else { 0 })
-        );
-        pdf_string(null_mut(), f, &buf);
-        stream_text(c" Tj ET\n".as_ptr().cast_mut(), f);
+        let font = 1 + s.font.bold as i32 + 2 * s.font.italic as i32;
+        let mode = if outlined { 3 } else { 0 };
+        f.print(format_args!(
+            "BT /F{font} {size:.3} Tf {:.6} 0 0 -1 0 0 Tm {mode} Tr ",
+            width / normal.max(0.01)
+        ));
+        encode_pdf_string(&buf, |bytes| f.bytes(bytes));
+        f.bytes(b" Tj ET\n");
     }
-    if (unicode as i32) != 0 && !glyphs {
-        stream_text(c"EMC\n".as_ptr().cast_mut(), f);
+    if unicode && !glyphs {
+        f.bytes(b"EMC\n");
     }
-    if (*s).font.underline {
-        stream_format!(
-            f,
-            c"0 %.3f %.3f %.3f re f\n".as_ptr().cast_mut(),
-            (size * 0.12f64),
-            width,
-            (size * 0.055f64)
-        );
+    if s.font.underline {
+        f.print(format_args!(
+            "0 {:.3} {width:.3} {:.3} re f\n",
+            size * 0.12,
+            size * 0.055
+        ));
     }
-    stream_text(c"Q\n".as_ptr().cast_mut(), f);
-    return true;
+    f.bytes(b"Q\n");
+    true
 }
 
-unsafe fn image_stream(
-    f: *mut c_void,
-    png: *mut u8,
-    bytes: usize,
+/// Walk a WIC PNG twice, once for the PDF byte count and once for output.
+/// The IDAT payload is already compressed with the required predictor.
+fn png_data(png: &[u8], width: i32, height: i32, mut write: impl FnMut(&[u8])) -> Option<usize> {
+    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let mut first = true;
+    let mut total = 0usize;
+    loop {
+        let size = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let kind = rest.get(4..8)?;
+        let body = rest.get(8..)?.get(..size)?;
+        // Skip the four-byte CRC only after verifying its storage.
+        rest = rest.get(8..)?.get(size..)?.get(4..)?;
+        if first {
+            if kind != b"IHDR"
+                || body.len() != 13
+                || body[..4] != width.to_be_bytes()
+                || body[4..8] != height.to_be_bytes()
+                || body[8..] != [8, 2, 0, 0, 0]
+            {
+                return None;
+            }
+            first = false;
+        } else if kind == b"IDAT" {
+            total = total.checked_add(size)?;
+            write(body);
+        } else if kind == b"IEND" {
+            return (size == 0 && total > 0).then_some(total);
+        }
+    }
+}
+
+fn image_stream(f: &NativeOutput, png: &[u8], w: i32, h: i32, mask: i32) -> bool {
+    let Some(payload) = png_data(png, w, h, |_| {}) else {
+        return false;
+    };
+    f.print(format_args!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 "));
+    if mask != 0 {
+        f.print(format_args!("/SMask {mask} 0 R "));
+    }
+    f.print(format_args!("/Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns {w} /Colors 3 /BitsPerComponent 8 >> /Length {payload} >>\nstream\n"));
+    if png_data(png, w, h, |bytes| f.bytes(bytes)) != Some(payload) {
+        return false;
+    }
+    f.bytes(b"\nendstream\nendobj\n");
+    f.position().is_some_and(|end| end < MAX_FILE)
+}
+
+struct Raster {
     w: i32,
     h: i32,
-    mask: i32,
-) -> bool {
-    if (bytes < 33usize
-        || (*png.offset(24isize) as i32) != 8
-        || (*png.offset(25isize) as i32) != 2
-        || (*png.offset(28isize) as i32) != 0)
-    {
-        return false;
-    }
-    let mut payload: usize = 0usize;
-    {
-        let mut pass: i32 = 0;
-        while pass < 2 {
-            {
-                if pass != 0 {
-                    fprintf(f, c"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 ".as_ptr().cast_mut(), w, h);
-                    if mask != 0 {
-                        fprintf(f, c"/SMask %d 0 R ".as_ptr().cast_mut(), mask);
-                    }
-                    fprintf(f, c"/Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns %d /Colors 3 /BitsPerComponent 8 >> /Length %zu >>\nstream\n".as_ptr().cast_mut(), w, payload);
-                }
-                {
-                    let mut pos: usize = 8usize;
-                    while pos + 12usize <= bytes {
-                        let q: *mut u8 = png.offset(pos as isize);
-                        let size: usize = (((((*q.offset(0isize) as usize) << 24)
-                            | ((*q.offset(1isize) as usize) << 16))
-                            | ((*q.offset(2isize) as usize) << 8))
-                            | (*q.offset(3isize) as usize));
-                        if size > bytes - pos - 12usize {
-                            return false;
-                        }
-                        if memcmp(
-                            q.offset(4isize) as *mut c_void,
-                            c"IDAT".as_ptr().cast_mut() as *mut c_void,
-                            4usize,
-                        ) == 0
-                        {
-                            if pass == 0 {
-                                payload += size;
-                            } else if fwrite(q.offset(8isize) as *mut c_void, 1usize, size, f)
-                                != size
-                            {
-                                return false;
-                            }
-                        }
-                        pos += size + 12usize;
-                    }
-                }
-            }
-            pass += 1;
-        }
-    }
-    fputs(c"\nendstream\nendobj\n".as_ptr().cast_mut(), f);
-    return payload != 0 && ferror(f) == 0 && _ftelli64(f) < 512i64 * 1024i64 * 1024i64;
+    pixels: Vec<u8>,
+    transparent: bool,
 }
 
-unsafe fn embed_image(d: *mut Pdf, pixels: *mut u8, w: i32, h: i32, alpha: bool) -> i32 {
-    let bytes: usize = (w as usize) * (h as usize);
-    // SAFETY: bitmap_record allocated and initialized all four channels.
-    let rgba = unsafe { std::slice::from_raw_parts(pixels, 4 * bytes) };
-    let hash = crate::fnv64(14695981039346656037, rgba.iter().copied());
-    {
-        let mut i: i32 = 0;
-        while i < (*d).nimages {
-            {
-                let im: *mut PdfImage = (&raw mut (*d).images as *mut PdfImage).offset(i as isize);
-                if (*im).hash == hash && (*im).w == w && (*im).h == h {
-                    return i;
-                }
-            }
-            i += 1;
+impl Raster {
+    /// Decode 24- or 32-bit DIB rows, respecting DWORD stride, orientation
+    /// and the premultiplied channels on EMR_ALPHABLEND records.
+    fn decode(info: &[u8], bits: &[u8], alpha: bool) -> Option<Self> {
+        let header = info.get(..size_of::<tagBITMAPINFOHEADER>())?;
+        let w = i32::from_le_bytes(header[4..8].try_into().ok()?);
+        let signed_height = i32::from_le_bytes(header[8..12].try_into().ok()?);
+        let h = signed_height.checked_abs()?;
+        if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
+            return None;
         }
-    }
-    if (*d).nimages >= IMAGE_LIMIT {
-        return -1i32;
-    }
-    let mut mask: i32 = 0;
-    if alpha {
-        mask = next_obj(d);
-        if mask == 0 || mask >= OBJECT_LIMIT {
-            return -1i32;
-        }
-        let s: *mut PdfStream = (calloc(1usize, size_of::<PdfStream>()) as *mut PdfStream);
-        if s.is_null() {
-            return -1i32;
-        }
-        (*s).out = (*d).file;
-        (*s).length_id = mask + 1;
-        fprintf((*d).file, c"<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceGray /BitsPerComponent 8 ".as_ptr().cast_mut(), w, h);
-        let mut part: [u8; 4096] = [0; 4096];
-        {
-            let mut i: usize = 0usize;
-            while !(*s).failed && i < bytes {
-                let n: usize = if bytes - i < size_of::<[u8; 4096]>() {
-                    (bytes - i)
+        let bpp = match u16::from_le_bytes(header[14..16].try_into().ok()?) {
+            24 => 3,
+            32 => 4,
+            _ => return None,
+        };
+        let row_bytes = w as usize * bpp;
+        let stride = (row_bytes + 3) & !3;
+        let source = bits.get(..stride * h as usize)?;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(w as usize * h as usize * 4).ok()?;
+        let mut transparent = false;
+        for y in 0..h as usize {
+            let row = if signed_height < 0 {
+                y
+            } else {
+                h as usize - 1 - y
+            };
+            let start = stride * row;
+            for pixel in source[start..start + row_bytes].chunks_exact(bpp) {
+                let opacity = if alpha && bpp == 4 { pixel[3] } else { 255 };
+                if opacity == 255 {
+                    pixels.extend_from_slice(&pixel[..3]);
                 } else {
-                    size_of::<[u8; 4096]>()
-                };
-                {
-                    let mut j: usize = 0usize;
-                    while j < n {
-                        part[j as usize] = *pixels.offset((4usize * (i + j) + 3usize) as isize);
-                        j += 1;
+                    transparent = true;
+                    let a = u32::from(opacity);
+                    for &ch in &pixel[..3] {
+                        let value = (u32::from(ch) * 255 + a / 2).checked_div(a).unwrap_or(0);
+                        pixels.push(value.min(255) as u8);
                     }
                 }
-                stream_data(s, (&raw mut part as *mut u8) as *mut c_void, n);
-                i += n;
+                pixels.push(opacity);
             }
         }
-        let ok: bool = finish_stream(d, s);
-        free(s as *mut c_void);
-        if !ok {
-            return -1i32;
+        Some(Self {
+            w,
+            h,
+            pixels,
+            transparent,
+        })
+    }
+
+    fn record(words: &[u32]) -> Option<Self> {
+        let (start, alpha) = match words.first()? {
+            81 => (offset_of!(tagEMRSTRETCHDIBITS, offBmiSrc), false),
+            114 => (offset_of!(tagEMRALPHABLEND, offBmiSrc), true),
+            _ => return None,
+        };
+        let min = if alpha {
+            size_of::<tagEMRALPHABLEND>()
+        } else {
+            size_of::<tagEMRSTRETCHDIBITS>()
+        };
+        let bytes = bgra_bytes(words);
+        if bytes.len() < min {
+            return None;
         }
+        let &[info, info_size, bits, bits_size, ..] = words.get(start / 4..)? else {
+            return None;
+        };
+        let section = |offset: u32, len: u32| {
+            if (offset as usize) < min {
+                return None;
+            }
+            bytes.get(offset as usize..)?.get(..len as usize)
+        };
+        Self::decode(section(info, info_size)?, section(bits, bits_size)?, alpha)
     }
-    let obj: i32 = next_obj(d);
-    if obj == 0 {
-        return -1i32;
-    }
-    let s: *mut IStream = bitmap_png((*d).factory, pixels, w as u32, h as u32, false);
-    let mut stat: tagSTATSTG = zeroed::<tagSTATSTG>();
-    let mut memory: *mut c_void = null_mut::<c_void>();
-    let mut ok: bool = (!s.is_null()
-        && ((*(*s).lpVtbl).Stat)(s, &raw mut stat, STATFLAG_NONAME as u32) >= 0
-        && GetHGlobalFromStream(s, &raw mut memory) >= 0);
-    let data: *mut u8 = ((if (ok as i32) != 0 {
-        GlobalLock(memory)
-    } else {
-        null_mut::<c_void>()
-    }) as *mut u8);
-    if !data.is_null() {
-        ok = image_stream((*d).file, data, stat.cbSize.QuadPart as usize, w, h, mask);
-        GlobalUnlock(memory);
-    } else {
-        ok = false;
-    }
-    if !s.is_null() {
-        ((*(*s).lpVtbl).Release)(s);
-    }
-    if !ok {
-        return -1i32;
-    }
-    (*d).images[(*d).nimages as usize] = PdfImage {
-        hash: hash,
-        obj: obj,
-        w: w,
-        h: h,
-    };
-    return {
-        let old = (*d).nimages;
-        (*d).nimages += 1;
-        old
-    };
 }
 
-unsafe fn bitmap_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
-    let alpha: bool = (*rec).iType == 114u32;
-    let a: *mut tagEMRALPHABLEND = rec as *mut tagEMRALPHABLEND;
-    let b: *mut tagEMRSTRETCHDIBITS = rec as *mut tagEMRSTRETCHDIBITS;
-    if !(*p).scan_images {
-        if (*p).next >= (*p).nraster {
-            return false;
+impl Pdf<'_> {
+    fn embed(&mut self, image: Raster) -> Option<usize> {
+        let Raster {
+            w,
+            h,
+            pixels,
+            transparent,
+        } = image;
+        let hash = crate::fnv64(14695981039346656037, pixels.iter().copied());
+        if let Some(i) = self
+            .images
+            .iter()
+            .position(|im| (im.hash, im.w, im.h) == (hash, w, h))
+        {
+            return Some(i);
         }
-        let index: i32 = *(*p).raster.offset({
-            let old = (*p).next;
-            (*p).next += 1;
-            old
-        } as isize);
-        if !clipping(p) {
+        if self.images.len() >= IMAGE_LIMIT {
+            return None;
+        }
+        let mut mask = 0;
+        if transparent {
+            mask = self.next_object()?;
+            if mask >= OBJECT_LIMIT {
+                return None;
+            }
+            self.file.print(format_args!("<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceGray /BitsPerComponent 8 "));
+            let mut stream = PdfStream::new(self.file, mask + 1);
+            let mut part = [0; 4096];
+            for chunk in pixels.chunks(4 * part.len()) {
+                for (dst, pixel) in part.iter_mut().zip(chunk.chunks_exact(4)) {
+                    *dst = pixel[3];
+                }
+                stream.bytes(&part[..chunk.len() / 4]);
+                if stream.failed {
+                    return None;
+                }
+            }
+            if !stream.finish(self) {
+                return None;
+            }
+        }
+        let obj = self.next_object()?;
+        if !with_rgb_png(self.factory, w, h, &pixels, |png| {
+            image_stream(self.file, png, w, h, mask)
+        })? {
+            return None;
+        }
+        let index = self.images.len();
+        self.images.push(PdfImage { hash, obj, w, h });
+        Some(index)
+    }
+}
+
+fn bitmap_bounds(state: &PdfState, words: &[u32]) -> Option<(V, V)> {
+    let kind = *words.first()?;
+    let (min, extent) = match kind {
+        81 => (
+            size_of::<tagEMRSTRETCHDIBITS>(),
+            offset_of!(tagEMRSTRETCHDIBITS, cxDest),
+        ),
+        114 => (
+            size_of::<tagEMRALPHABLEND>(),
+            offset_of!(tagEMRALPHABLEND, cxDest),
+        ),
+        76 => (size_of::<tagEMRBITBLT>(), offset_of!(tagEMRBITBLT, cxDest)),
+        _ => return None,
+    };
+    if std::mem::size_of_val(words) < min {
+        return None;
+    }
+    let &[x, y, ..] = words.get(offset_of!(tagEMRBITBLT, xDest) / 4..)? else {
+        return None;
+    };
+    let &[w, h, ..] = words.get(extent / 4..)? else {
+        return None;
+    };
+    let (x, y) = (x as i32 as f64, y as i32 as f64);
+    Some((
+        point_pdf(state, x, y),
+        point_pdf(state, x + w as i32 as f64, y + h as i32 as f64),
+    ))
+}
+
+impl PdfPage<'_, '_> {
+    fn scan(&mut self, words: &[u32]) -> bool {
+        if !matches!(words.first(), Some(81 | 114)) {
             return true;
         }
-        let from: V = point_pdf(&raw mut (*p).state, (*a).xDest as f64, (*a).yDest as f64);
-        let to: V = point_pdf(
-            &raw mut (*p).state,
-            ((*a).xDest
-                + (if (alpha as i32) != 0 {
-                    (*a).cxDest
-                } else {
-                    (*b).cxDest
-                })) as f64,
-            ((*a).yDest
-                + (if (alpha as i32) != 0 {
-                    (*a).cyDest
-                } else {
-                    (*b).cyDest
-                })) as f64,
-        );
-        stream_format!(
-            (&raw mut (*p).stream),
-            c"q %.2f 0 0 %.2f %.2f %.2f cm /Im%d Do Q\n"
-                .as_ptr()
-                .cast_mut(),
-            ((to).x - (from).x),
-            ((from).y - (to).y),
-            (from).x,
-            (to).y,
-            (index + 1)
-        );
-        return true;
-    }
-    let info: u32 = if (alpha as i32) != 0 {
-        (*a).offBmiSrc
-    } else {
-        (*b).offBmiSrc
-    };
-    let bits: u32 = if (alpha as i32) != 0 {
-        (*a).offBitsSrc
-    } else {
-        (*b).offBitsSrc
-    };
-    if ((info as usize) + size_of::<tagBITMAPINFOHEADER>() > ((*rec).nSize as usize)
-        || bits >= (*rec).nSize
-        || (*p).nraster >= 2048 * 2)
-    {
-        return false;
-    }
-    let bi: *mut tagBITMAPINFOHEADER =
-        (rec as *mut u8).offset(info as isize) as *mut tagBITMAPINFOHEADER;
-    let w: i32 = (*bi).biWidth;
-    let h: i32 = abs((*bi).biHeight);
-    if (w <= 0
-        || h <= 0
-        || w > 8192
-        || h > 8192
-        || (((*bi).biBitCount as i32) != 32 && ((*bi).biBitCount as i32) != 24))
-    {
-        return false;
-    }
-    let bpp: i32 = ((*bi).biBitCount as i32) / 8;
-    let stride: i32 = (w * bpp + 3) & (!3);
-    if (stride as usize) * (h as usize) + (bits as usize) > ((*rec).nSize as usize) {
-        return false;
-    }
-    let pixels: *mut u8 = malloc((w as usize) * (h as usize) * 4usize) as *mut u8;
-    if pixels.is_null() {
-        return false;
-    }
-    let mut transparent: bool = false;
-    {
-        let mut y: i32 = 0;
-        while y < h {
-            {
-                let mut src: *mut u8 = (rec as *mut u8).offset(bits as isize).offset(
-                    ((stride * (if (*bi).biHeight < 0 { y } else { (h - y - 1) })) as isize),
-                );
-                let mut dst: *mut u8 =
-                    pixels.offset(((y as usize) * (w as usize) * 4usize) as isize);
-                {
-                    let mut x: i32 = 0;
-                    while x < w {
-                        {
-                            let opacity: i32 = if (alpha as i32) != 0 && bpp == 4 {
-                                (*src.offset(3isize) as i32)
-                            } else {
-                                255
-                            };
-                            if opacity != 255 {
-                                transparent = true;
-                            }
-                            {
-                                let mut j: i32 = 0;
-                                while j < 3 {
-                                    (*dst.offset(j as isize)) = (if opacity != 0 {
-                                        ((clamp(
-                                            (((*src.offset(j as isize) as i32) * 255 + opacity / 2)
-                                                / opacity)
-                                                as f64,
-                                            0.0f64,
-                                            255.0f64,
-                                        ) as u8) as i32)
-                                    } else {
-                                        0
-                                    })
-                                        as u8;
-                                    j += 1;
-                                }
-                            }
-                            (*dst.offset(3isize)) = opacity as u8;
-                        }
-                        {
-                            {
-                                x += 1;
-                                {
-                                    let place = &raw mut src;
-                                    *place = (*place).offset(bpp as isize);
-                                    *place
-                                }
-                            };
-                            {
-                                let place = &raw mut dst;
-                                *place = (*place).offset(4isize);
-                                *place
-                            }
-                        };
-                    }
-                }
-            }
-            y += 1;
+        if self.raster.len() >= 2 * IMAGE_LIMIT {
+            return false;
         }
+        let Some(index) = Raster::record(words).and_then(|r| self.doc.embed(r)) else {
+            return false;
+        };
+        self.raster.push(index);
+        self.referenced[index] = true;
+        true
     }
-    let index: i32 = embed_image((*p).doc, pixels, w, h, transparent);
-    free(pixels as *mut c_void);
-    if index < 0 {
-        return false;
+
+    fn bitmap(&mut self, words: &[u32]) -> bool {
+        let Some(&index) = self.raster.get(self.next) else {
+            return false;
+        };
+        self.next += 1;
+        let Some((from, to)) = bitmap_bounds(&self.state, words) else {
+            return false;
+        };
+        if clipping(self) {
+            self.stream.print(format_args!(
+                "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /Im{} Do Q\n",
+                to.x - from.x,
+                from.y - to.y,
+                from.x,
+                to.y,
+                index + 1
+            ));
+        }
+        true
     }
-    (*(*p).raster.offset({
-        let old = (*p).nraster;
-        (*p).nraster += 1;
-        old
-    } as isize)) = index;
-    (*p).referenced[index as usize] = true;
-    return true;
 }
 
-unsafe fn object_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD, words: &[u32]) -> bool {
-    let s: *mut PdfState = &raw mut (*p).state;
-    let Some(&key) = words.get(2) else {
-        return false;
-    };
-    if (*rec).iType == 37u32 && (key & 2147483648u32) != 0 {
-        let stock: u32 = key & 2147483647u32;
-        if stock <= 5u32 || stock == 18u32 {
-            let shade: u8 = (if stock == 4u32 {
-                0
-            } else {
-                (if stock == 3u32 {
-                    64
-                } else {
-                    (if stock == 2u32 {
-                        128
-                    } else {
-                        (if stock == 1u32 { 192 } else { 255 })
-                    })
-                })
-            }) as u8;
-            (*s).brush = PdfBrush {
-                color: ((((shade as i32) | (((shade as u16) as i32) << 8)) as u32)
-                    | ((shade as u32) << 16)),
-                none: stock == 5u32,
+fn stock_object(state: &mut PdfState, stock: u32) {
+    match stock {
+        0..=5 | 18 => {
+            let shade: u32 = match stock {
+                4 => 0,
+                3 => 64,
+                2 => 128,
+                1 => 192,
+                _ => 255,
             };
-        } else if stock <= 8u32 || stock == 19u32 {
-            (*s).pen = PdfPen {
-                color: (if stock == 6u32 {
-                    ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                        | ((255u8 as u32) << 16))
-                } else {
-                    0u32
-                }),
-                width: 1.0f64,
-                style: if stock == 8u32 { 5 } else { 0 },
+            state.brush = PdfBrush {
+                color: shade * 0x010101,
+                none: stock == 5,
+            };
+        }
+        6..=8 | 19 => {
+            state.pen = PdfPen {
+                color: if stock == 6 { 0xffffff } else { 0 },
+                width: 1.,
+                style: if stock == 8 { 5 } else { 0 },
                 ..Default::default()
-            };
-        } else {
-            (*s).font = PdfFont {
+            }
+        }
+        _ => {
+            state.font = PdfFont {
                 size: 12,
                 ..Default::default()
-            };
-        }
-        return true;
-    }
-    if key >= (*p).handles {
-        return false;
-    }
-    let o: *mut PdfObject = (*p).objects.offset(key as isize);
-    'cases1: {
-        match (*rec).iType {
-            38 => {
-                let pen: *mut tagLOGPEN = &raw mut (*(rec as *mut tagEMRCREATEPEN)).lopn;
-                (*o).type_ = 1;
-                (*o).anon.pen = PdfPen {
-                    color: (*pen).lopnColor,
-                    width: fmax(0.4f64, (*pen).lopnWidth.x as f64),
-                    style: ((*pen).lopnStyle & 15u32) as i32,
-                    ..Default::default()
-                };
-                break 'cases1;
             }
-            95 => {
-                let start = offset_of!(tagEMREXTCREATEPEN, elp) / 4;
-                let Some(&[style, width, _, color, _, count, ref remaining @ ..]) =
-                    words.get(start..)
-                else {
-                    return false;
-                };
-                let mut pen = PdfPen {
-                    color,
-                    width: f64::from(width),
-                    style: (style & 15) as i32,
-                    ..Default::default()
-                };
-                let count = count as usize;
-                if count > pen.dash.len() || count > remaining.len() {
-                    return false;
-                }
-                pen.n = count as i32;
-                pen.dash[..count].copy_from_slice(&remaining[..count]);
-                (*o).type_ = 1;
-                (*o).anon.pen = pen;
-                break 'cases1;
-            }
-            39 => {
-                let brush: *mut tagLOGBRUSH32 =
-                    &raw mut (*(rec as *mut tagEMRCREATEBRUSHINDIRECT)).lb;
-                (*o).type_ = 2;
-                (*o).anon.brush = PdfBrush {
-                    color: (*brush).lbColor,
-                    none: (*brush).lbStyle == 1u32,
-                };
-                break 'cases1;
-            }
-            82 => {
-                let font: *mut tagLOGFONTW = &raw mut (*(rec as *mut tagEMREXTCREATEFONTINDIRECTW))
-                    .elfw
-                    .elfLogFont;
-                (*o).type_ = 6;
-                (*o).anon.font = PdfFont {
-                    size: abs((*font).lfHeight),
-                    angle: (*font).lfEscapement,
-                    bold: (*font).lfWeight >= 600,
-                    italic: ((*font).lfItalic as i32) != 0,
-                    underline: ((*font).lfUnderline as i32) != 0,
-                };
-                break 'cases1;
-            }
-            37 => {
-                if (*o).type_ == 1 {
-                    (*s).pen = (*o).anon.pen;
-                } else if (*o).type_ == 2 {
-                    (*s).brush = (*o).anon.brush;
-                } else if (*o).type_ == 6 {
-                    (*s).font = (*o).anon.font;
-                } else {
-                    return false;
-                }
-            }
-            40 => {
-                (*o).type_ = 0;
-            }
-            _ => {}
         }
     }
-    return true;
 }
 
-unsafe fn translate_record(p: *mut PdfPage, rec: *mut tagENHMETARECORD) -> bool {
-    let bytes = (*rec).nSize as usize;
-    if bytes < size_of::<tagEMR>() || bytes % 4 != 0 {
-        return false;
-    }
-    // SAFETY: EnumEnhMetaFile passes a DWORD-aligned record with nSize
-    // bytes, valid until the callback returns. No slice escapes the callback.
-    let words = unsafe { core::slice::from_raw_parts(rec.cast::<u32>(), bytes / 4) };
-    let params = &words[2..];
-    let needed = match (*rec).iType {
-        10 | 12 | 9 | 11 | 27 => 2,
-        17 | 18 | 19 | 22 | 24 | 25 | 34 => 1,
-        _ => 0,
+fn object_record(state: &mut PdfState, objects: &mut [PdfObject], words: &[u32]) -> Option<()> {
+    let &[kind, _, key, ref data @ ..] = words else {
+        return None;
     };
-    if params.len() < needed {
-        return false;
+    if kind == 37 && key & 0x80000000 != 0 {
+        stock_object(state, key & 0x7fffffff);
+        return Some(());
     }
-    let s: *mut PdfState = &raw mut (*p).state;
-    if (*p).scan_images {
-        return (if (*rec).iType == 81u32 || (*rec).iType == 114u32 {
-            (bitmap_record(p, rec) as i32)
-        } else {
-            1
-        }) != 0;
-    }
-    if (*rec).iType != 54u32 && (*rec).iType != 27u32 {
-        flush_lines(p);
-    }
-    'cases1: {
-        match (*rec).iType {
-            1 | 14 | 21 | 13 | 70 | 20 | 58 | 16 => {
-                return true;
-            }
-            33 => {
-                if (*p).depth >= MAX_CLIP_DEPTH {
-                    return false;
-                }
-                (*p).stack[{
-                    let old = (*p).depth;
-                    (*p).depth += 1;
-                    old
-                } as usize] = *s;
-            }
-            34 => {
-                let n: i32 = params[0] as i32;
-                if n >= 0 || n < (-(*p).depth) {
-                    return false;
-                }
-                (*p).depth += n;
-                (*s) = (*p).stack[(*p).depth as usize];
-                break 'cases1;
-            }
-            38 | 95 | 39 | 82 | 37 | 40 => {
-                return object_record(p, rec, words);
-            }
-            17 => {
-                return params[0] == 8u32 || params[0] == 1u32;
-            }
-            10 | 12 | 9 | 11 => {
-                let value: V = v((params[0] as i32) as f64, (params[1] as i32) as f64);
-                if (*rec).iType == 10u32 {
-                    (*s).window = value;
-                } else if (*rec).iType == 12u32 {
-                    (*s).origin = value;
-                } else if value.x == 0.0 || value.y == 0.0 {
-                    return false;
-                } else if (*rec).iType == 9u32 {
-                    (*s).extent = value;
-                } else {
-                    (*s).viewport = value;
-                }
-                break 'cases1;
-            }
-            30 => {
-                let mut r: tagRECT = clip_rect(s, (*(rec as *mut tagEMREXCLUDECLIPRECT)).rclClip);
-                IntersectRect(&raw mut (*s).clip, &raw mut (*s).clip, &raw mut r);
-                break 'cases1;
-            }
-            75 => {
-                let r: *mut tagEMREXTSELECTCLIPRGN = rec as *mut tagEMREXTSELECTCLIPRGN;
-                if (*r).iMode != 5u32 && (*r).iMode != 1u32 {
-                    return false;
-                }
-                let mut box_: tagRECT = tagRECT {
-                    left: 0,
-                    top: 0,
-                    right: (*p).w,
-                    bottom: (*p).h,
-                };
-                if (*r).cbRgnData != 0 {
-                    let header: *mut _RGNDATAHEADER =
-                        (&raw mut (*r).RgnData as *mut u8) as *mut _RGNDATAHEADER;
-                    if (*header).nCount > 1u32 {
-                        return false;
-                    }
-                    box_ = (*header).rcBound;
-                }
-                if (*r).iMode == 5u32 {
-                    (*s).clip = box_;
-                } else {
-                    IntersectRect(&raw mut (*s).clip, &raw mut (*s).clip, &raw mut box_);
-                }
-                break 'cases1;
-            }
-            19 => {
-                (*s).fill = params[0] as i32;
-            }
-            18 => {
-                (*s).mode = params[0] as i32;
-            }
-            22 => {
-                (*s).align = params[0];
-            }
-            24 => {
-                (*s).text = params[0];
-            }
-            25 => {
-                (*s).bg = params[0];
-            }
-            84 => {
-                return text_pdf(p, words);
-            }
-            43 | 42 => {
-                rectangle_pdf(
-                    p,
-                    (*(rec as *mut tagEMRELLIPSE)).rclBox,
-                    (*rec).iType == 42u32,
-                );
-            }
-            27 => {
-                (*s).pos = point_pdf(s, (params[0] as i32) as f64, (params[1] as i32) as f64);
-            }
-            54 => {
-                line_to(p, (*(rec as *mut tagEMRLINETO)).ptl);
-            }
-            3 | 4 | 6 | 2 | 5 | 86 | 87 | 89 | 85 | 88 => {
-                return poly_pdf(p, words);
-            }
-            76 => {
-                let r: *mut tagEMRBITBLT = rec as *mut tagEMRBITBLT;
-                if (*r).dwRop != 15728673u32 && (*r).dwRop != 16711778u32 && (*r).dwRop != 66u32 {
-                    return false;
-                }
-                if clipping(p) {
-                    let a: V = point_pdf(s, (*r).xDest as f64, (*r).yDest as f64);
-                    let b: V = point_pdf(
-                        s,
-                        ((*r).xDest + (*r).cxDest) as f64,
-                        ((*r).yDest + (*r).cyDest) as f64,
-                    );
-                    rgb(
-                        &raw mut (*p).stream,
-                        (if (*r).dwRop == 16711778u32 {
-                            ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                                | ((255u8 as u32) << 16))
-                        } else {
-                            (if (*r).dwRop == 66u32 {
-                                0u32
-                            } else {
-                                (*s).brush.color
-                            })
-                        }),
-                        false,
-                    );
-                    stream_format!(
-                        (&raw mut (*p).stream),
-                        c"%.0f %.0f %.0f %.0f re f\n".as_ptr().cast_mut(),
-                        (a).x,
-                        (a).y,
-                        ((b).x - (a).x),
-                        ((b).y - (a).y)
-                    );
-                }
-                break 'cases1;
-            }
-            81 | 114 => {
-                return bitmap_record(p, rec);
-            }
-            _ => {
-                return false;
-            }
+    let object = objects.get_mut(key as usize)?;
+    match kind {
+        38 => {
+            let &[style, width, _, color, ..] = data else {
+                return None;
+            };
+            *object = PdfObject::Pen(PdfPen {
+                color,
+                width: f64::from(width as i32).max(0.4),
+                style: (style & 15) as i32,
+                ..Default::default()
+            });
         }
+        95 => {
+            let start = offset_of!(tagEMREXTCREATEPEN, elp) / 4;
+            let &[style, width, _, color, _, count, ref remaining @ ..] = words.get(start..)?
+            else {
+                return None;
+            };
+            let mut pen = PdfPen {
+                color,
+                width: f64::from(width),
+                style: (style & 15) as i32,
+                n: count as usize,
+                ..Default::default()
+            };
+            pen.dash
+                .get_mut(..pen.n)?
+                .copy_from_slice(remaining.get(..pen.n)?);
+            *object = PdfObject::Pen(pen);
+        }
+        39 => {
+            let &[style, color, _, ..] = data else {
+                return None;
+            };
+            *object = PdfObject::Brush(PdfBrush {
+                color,
+                none: style == 1,
+            });
+        }
+        82 => {
+            // LOGFONTW is the first part of EXTLOGFONTW. Its flags share
+            // one little-endian DWORD, immediately after the font weight.
+            let &[height, _, escapement, _, weight, flags, ..] = data else {
+                return None;
+            };
+            *object = PdfObject::Font(PdfFont {
+                size: (height as i32).checked_abs()?,
+                angle: escapement as i32,
+                bold: weight as i32 >= 600,
+                italic: flags & 0xff != 0,
+                underline: flags & 0xff00 != 0,
+            });
+        }
+        37 => match *object {
+            PdfObject::Pen(pen) => state.pen = pen,
+            PdfObject::Brush(brush) => state.brush = brush,
+            PdfObject::Font(font) => state.font = font,
+            PdfObject::Empty => return None,
+        },
+        40 => *object = PdfObject::Empty,
+        _ => return None,
     }
-    return true;
+    Some(())
 }
 
-unsafe extern "system" fn write_record(
-    dc: *mut c_void,
-    table: *mut tagHANDLETABLE,
-    rec: *mut tagENHMETARECORD,
-    handles: i32,
-    user: i64,
-) -> i32 {
-    dc;
-    table;
-    handles;
-    let p: *mut PdfPage = user as *mut PdfPage;
-    if !translate_record(p, rec)
-        || ((*p).stream.failed as i32) != 0
-        || ferror((*(*p).doc).file) != 0
-    {
-        (*p).failed = true;
-        return 0;
+fn rect(l: u32, t: u32, r: u32, b: u32) -> _RECTL {
+    _RECTL {
+        left: l as i32,
+        top: t as i32,
+        right: r as i32,
+        bottom: b as i32,
     }
-    return 1;
 }
 
-unsafe fn write_page(p: *mut PdfPage, emf: *mut c_void, index: i32, b: PaperFrame) -> bool {
-    let d: *mut Pdf = (*p).doc;
-    let f: *mut c_void = (*d).file;
-    let resources: i32 = (*d).n + 1;
-    let contents: i32 = resources + 1;
-    let length_id: i32 = resources + 2;
-    let width: f64 = b.w * 72.0f64;
-    let height: f64 = b.h * 72.0f64;
-    if !object(d, index + 3) {
-        return false;
+fn intersect(a: tagRECT, b: tagRECT) -> tagRECT {
+    let area = tagRECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    if area.right <= area.left || area.bottom <= area.top {
+        tagRECT::default()
+    } else {
+        area
     }
-    fprintf(f, c"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.5f %.5f] /Resources %d 0 R /Contents %d 0 R >>\nendobj\n".as_ptr().cast_mut(), width, height, resources, contents);
-    (*d).n = length_id;
-    (*p).scan_images = true;
-    if (EnumEnhMetaFile(
-        null_mut::<c_void>(),
-        emf,
-        write_record,
-        p as *mut c_void,
-        null_mut::<tagRECT>(),
-    ) == 0
-        || ((*p).failed as i32) != 0)
-    {
-        return false;
-    }
-    if !object(d, resources) {
-        return false;
-    }
-    fputs(c"<< /Font << ".as_ptr().cast_mut(), f);
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            fprintf(f, c"/F%d %d 0 R ".as_ptr().cast_mut(), i + 1, (*d).font + i);
-            i += 1;
-        }
-    }
-    fputs(c">> ".as_ptr().cast_mut(), f);
-    if (*p).nraster != 0 {
-        fputs(c"/XObject << ".as_ptr().cast_mut(), f);
-        {
-            let mut i: i32 = 0;
-            while i < (*d).nimages {
-                if (*p).referenced[i as usize] {
-                    fprintf(
-                        f,
-                        c"/Im%d %d 0 R ".as_ptr().cast_mut(),
-                        i + 1,
-                        (*d).images[i as usize].obj,
-                    );
-                }
-                i += 1;
-            }
-        }
-        fputs(c">> ".as_ptr().cast_mut(), f);
-    }
-    fputs(c">>\nendobj\n".as_ptr().cast_mut(), f);
-    if !object(d, contents) {
-        return false;
-    }
-    fputs(c"<< ".as_ptr().cast_mut(), f);
-    let content: *mut PdfStream = &raw mut (*p).stream;
-    (*content).length_id = length_id;
-    stream_format!(
-        content,
-        c"q %.9f 0 0 %.9f 0 %.5f cm 1 j 1 J\n".as_ptr().cast_mut(),
-        (width / ((*p).w as f64)),
-        ((-height) / ((*p).h as f64)),
-        height
-    );
-    (*p).scan_images = false;
-    if (!output_records(
-        null_mut::<c_void>(),
-        emf,
-        null_mut::<tagRECT>(),
-        (*d).style,
-        Some(write_record),
-        p as *mut c_void,
-    ) || ((*p).failed as i32) != 0
-        || (*p).next != (*p).nraster)
-    {
-        return false;
-    }
-    flush_lines(p);
-    if (*p).clipped {
-        stream_text(c"Q\n".as_ptr().cast_mut(), content);
-    }
-    stream_char(81, content);
-    return finish_stream(d, content);
 }
 
-unsafe fn record_page(d: *mut Pdf, layout: *mut Json, s: *mut Json, index: i32) -> bool {
-    if s.is_null()
-        || get(s, c"items".as_ptr().cast_mut()).is_null()
-        || (*get(s, c"items".as_ptr().cast_mut())).kind != ARRAY
-        || count(get(s, c"items".as_ptr().cast_mut())) > 2048
-    {
-        return false;
-    }
-    let b: PaperFrame = sheet_frame(layout, s);
-    let w: i32 = round(b.w * 102.0f64) as i32;
-    let h: i32 = round(b.h * 102.0f64) as i32;
-    let dc: *mut c_void = CreateEnhMetaFileW(
-        null_mut::<c_void>(),
-        null_mut::<u16>(),
-        null_mut::<tagRECT>(),
-        null_mut::<u16>(),
-    );
-    if dc.is_null() {
-        return false;
-    }
-    let mut ok: bool = draw_page(
-        dc,
-        layout,
-        s,
+fn clip_region(params: &[u32], current: tagRECT, w: i32, h: i32) -> Option<tagRECT> {
+    let &[size, mode, ref region @ ..] = params else {
+        return None;
+    };
+    let clip = if size == 0 {
         tagRECT {
             left: 0,
             top: 0,
             right: w,
             bottom: h,
-        },
-        null_mut::<Json>(),
-    );
-    let emf: *mut c_void = CloseEnhMetaFile(dc);
-    if emf.is_null() {
-        return false;
+        }
+    } else {
+        if size < size_of::<_RGNDATAHEADER>() as u32
+            || size as usize > std::mem::size_of_val(region)
+        {
+            return None;
+        }
+        let &[_, _, count, _, l, t, r, b, ..] = region else {
+            return None;
+        };
+        if count > 1 {
+            return None;
+        }
+        tagRECT {
+            left: l as i32,
+            top: t as i32,
+            right: r as i32,
+            bottom: b as i32,
+        }
+    };
+    match mode {
+        5 => Some(clip),
+        1 => Some(intersect(current, clip)),
+        _ => None,
     }
-    let mut header: tagENHMETAHEADER = tagENHMETAHEADER::default();
-    ok = ((ok as i32) != 0
-        && GetEnhMetaFileHeader(emf, (size_of::<tagENHMETAHEADER>() as u32), &raw mut header) != 0
-        && header.nBytes < 128u32 * 1024u32 * 1024u32);
-    if ok {
-        let p: *mut PdfPage = (calloc(1usize, size_of::<PdfPage>()) as *mut PdfPage);
-        if !p.is_null() {
-            (*p).w = w;
-            (*p).h = h;
-            (*p).doc = d;
-            (*p).stream.out = (*d).file;
-            (*p).handles = header.nHandles as u32;
-            (*p).objects =
-                (calloc((*p).handles as usize, size_of::<PdfObject>()) as *mut PdfObject);
-            (*p).raster = (calloc((2048 * 2) as usize, size_of::<i32>()) as *mut i32);
-            (*p).measure = CreateCompatibleDC(null_mut::<c_void>());
-            (*p).state = PdfState {
-                extent: V {
-                    x: 1.0f64,
-                    y: 1.0f64,
-                },
-                viewport: V {
-                    x: 1.0f64,
-                    y: 1.0f64,
-                },
+}
+
+impl PdfPage<'_, '_> {
+    fn translate(&mut self, words: &[u32]) -> Option<()> {
+        let &[kind, bytes, ref params @ ..] = words else {
+            return None;
+        };
+        if bytes as usize != std::mem::size_of_val(words) {
+            return None;
+        }
+        if !matches!(kind, 54 | 27) {
+            flush_lines(self);
+        }
+        let s = &mut self.state;
+        match kind {
+            1 | 14 | 21 | 13 | 70 | 20 | 58 | 16 => {}
+            33 => {
+                if self.stack.len() >= MAX_CLIP_DEPTH {
+                    return None;
+                }
+                self.stack.push(*s);
+            }
+            34 => {
+                let delta = *params.first()? as i32;
+                if delta >= 0 {
+                    return None;
+                }
+                let depth = self
+                    .stack
+                    .len()
+                    .checked_sub(delta.unsigned_abs() as usize)?;
+                *s = *self.stack.get(depth)?;
+                self.stack.truncate(depth);
+            }
+            38 | 95 | 39 | 82 | 37 | 40 => object_record(s, &mut self.objects, words)?,
+            17 => {
+                if !matches!(params.first(), Some(1 | 8)) {
+                    return None;
+                }
+            }
+            10 | 12 | 9 | 11 | 27 | 54 => {
+                let &[x, y, ..] = params else {
+                    return None;
+                };
+                let value = v(x as i32 as f64, y as i32 as f64);
+                match kind {
+                    10 => s.window = value,
+                    12 => s.origin = value,
+                    27 => s.pos = point_pdf(s, value.x, value.y),
+                    54 => line_to(self, x as i32, y as i32),
+                    _ if value.x == 0. || value.y == 0. => return None,
+                    9 => s.extent = value,
+                    _ => s.viewport = value,
+                }
+            }
+            30 | 42 | 43 => {
+                let &[l, t, r, b, ..] = params else {
+                    return None;
+                };
+                let bounds = rect(l, t, r, b);
+                if kind == 30 {
+                    s.clip = intersect(s.clip, clip_rect(s, bounds));
+                } else {
+                    rectangle_pdf(self, bounds, kind == 42);
+                }
+            }
+            75 => s.clip = clip_region(params, s.clip, self.w, self.h)?,
+            19 => s.fill = *params.first()? as i32,
+            18 => s.mode = *params.first()? as i32,
+            22 => s.align = *params.first()?,
+            24 => s.text = *params.first()?,
+            25 => s.bg = *params.first()?,
+            84 => text_pdf(self, words).then_some(())?,
+            2..=6 | 85..=89 => poly_pdf(self, words).then_some(())?,
+            76 => {
+                let color = match *words.get(offset_of!(tagEMRBITBLT, dwRop) / 4)? {
+                    16711778 => 0xffffff,
+                    66 => 0,
+                    15728673 => s.brush.color,
+                    _ => return None,
+                };
+                let (a, b) = bitmap_bounds(s, words)?;
+                if clipping(self) {
+                    rgb(&mut self.stream, color, false);
+                    self.stream.print(format_args!(
+                        "{:.0} {:.0} {:.0} {:.0} re f\n",
+                        a.x,
+                        a.y,
+                        b.x - a.x,
+                        b.y - a.y
+                    ));
+                }
+            }
+            81 | 114 => self.bitmap(words).then_some(())?,
+            _ => return None,
+        }
+        (!self.stream.failed && self.doc.file.ok()).then_some(())
+    }
+}
+
+impl<'p, 'a> PdfPage<'p, 'a> {
+    fn new(doc: &'p mut Pdf<'a>, emf: &SheetMetafile, w: i32, h: i32) -> Option<Self> {
+        let header = emf.header()?;
+        if header.nBytes as usize >= MAX_STREAM {
+            return None;
+        }
+        let stream = PdfStream::new(doc.file, doc.n + 3);
+        Some(Self {
+            doc,
+            stream,
+            w,
+            h,
+            objects: vec![PdfObject::Empty; header.nHandles as usize],
+            state: PdfState {
+                extent: v(1., 1.),
+                viewport: v(1., 1.),
                 pen: PdfPen {
-                    color: 0u32,
-                    width: 1.0f64,
-                    style: 0,
+                    width: 1.,
                     ..Default::default()
                 },
                 brush: PdfBrush {
-                    color: ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                        | ((255u8 as u32) << 16)),
-                    ..Default::default()
+                    color: 0xffffff,
+                    none: false,
                 },
                 font: PdfFont {
                     size: 12,
                     ..Default::default()
                 },
-                bg: ((((255u8 as i32) | (((255u8 as u16) as i32) << 8)) as u32)
-                    | ((255u8 as u32) << 16)),
+                bg: 0xffffff,
                 mode: 2,
                 fill: 1,
                 clip: tagRECT {
@@ -2201,25 +1702,167 @@ unsafe fn record_page(d: *mut Pdf, layout: *mut Json, s: *mut Json, index: i32) 
                     bottom: h,
                 },
                 ..Default::default()
-            };
-            ok = !(*p).objects.is_null()
-                && !(*p).raster.is_null()
-                && !(*p).measure.is_null()
-                && (write_page(p, emf, index, b) as i32) != 0;
-            if !(*p).measure.is_null() {
-                DeleteDC((*p).measure);
-            }
-            free((*p).raster as *mut c_void);
-            free((*p).objects as *mut c_void);
-            free(p as *mut c_void);
-        } else {
-            ok = false;
-        }
+            },
+            stack: Vec::new(),
+            last_clip: tagRECT::default(),
+            strokes: 0,
+            clipped: false,
+            referenced: vec![false; IMAGE_LIMIT],
+            raster: Vec::new(),
+            next: 0,
+            measure: MemoryDc::screen()?,
+        })
     }
-    DeleteEnhMetaFile(emf);
-    return ok;
+
+    fn write(&mut self, emf: &SheetMetafile, index: i32, frame: PaperFrame) -> bool {
+        let f = self.doc.file;
+        let resources = self.doc.n + 1;
+        let contents = resources + 1;
+        let width = frame.w * 72.;
+        let height = frame.h * 72.;
+        if self.stream.length_id > OBJECT_LIMIT || !self.doc.object(index + 3) {
+            return false;
+        }
+        f.print(format_args!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width:.5} {height:.5}] /Resources {resources} 0 R /Contents {contents} 0 R >>\nendobj\n"));
+        self.doc.n = self.stream.length_id;
+        if !emf.visit(SheetStyle::default(), |words| self.scan(words))
+            || !self.doc.object(resources)
+        {
+            return false;
+        }
+        f.bytes(b"<< /Font << ");
+        for i in 0..4 {
+            f.print(format_args!("/F{} {} 0 R ", i + 1, self.doc.font + i));
+        }
+        f.bytes(b">> ");
+        if !self.raster.is_empty() {
+            f.bytes(b"/XObject << ");
+            for (i, image) in self.doc.images.iter().enumerate() {
+                if self.referenced[i] {
+                    f.print(format_args!("/Im{} {} 0 R ", i + 1, image.obj));
+                }
+            }
+            f.bytes(b">> ");
+        }
+        f.bytes(b">>\nendobj\n");
+        if !self.doc.object(contents) {
+            return false;
+        }
+        f.bytes(b"<< ");
+        self.stream.print(format_args!(
+            "q {:.9} 0 0 {:.9} 0 {height:.5} cm 1 j 1 J\n",
+            width / self.w as f64,
+            -height / self.h as f64
+        ));
+        if !emf.visit(self.doc.style, |words| self.translate(words).is_some())
+            || self.next != self.raster.len()
+        {
+            return false;
+        }
+        flush_lines(self);
+        if self.clipped {
+            self.stream.bytes(b"Q\n");
+        }
+        self.stream.bytes(b"Q");
+        self.stream.finish(self.doc)
+    }
 }
 
+fn valid_order(layout: PlanRef<'_>, order: &[i32]) -> bool {
+    let sheets = layout.field(c"sheets");
+    sheets.kind() == ARRAY
+        && (1..=128).contains(&order.len())
+        && layout.field(c"master").count() <= 2048
+        && order.iter().all(|&i| {
+            let items = sheets.at(i).field(c"items");
+            items.kind() == ARRAY && items.count() <= 2048
+        })
+}
+
+/// # Safety
+/// The editor thread keeps the layout and project live for the recording.
+/// The binary CRT stream is borrowed for this export and stays open.
+pub(crate) unsafe fn pdf_pages(
+    file: *mut c_void,
+    layout: *mut Json,
+    order: &[i32],
+    style: SheetStyle,
+) -> bool {
+    // SAFETY: the validation borrow ends before any drawing callback.
+    if file.is_null() || !valid_order(unsafe { PlanRef::from_raw(layout) }, order) {
+        return false;
+    }
+    let _busy = EditorGuard::enter();
+    let _apartment = ComApartment::single_threaded();
+    // SAFETY: factory and all encoded streams drop before this apartment.
+    let Some(factory) = (unsafe { imaging_factory() }) else {
+        return false;
+    };
+    let write = |out: &NativeOutput| {
+        let n = order.len() as i32;
+        let mut doc = Pdf {
+            file: out,
+            offsets: vec![0; OBJECT_LIMIT as usize + 1],
+            n: 0,
+            font: 3 + n,
+            info: 7 + n,
+            factory: &factory,
+            images: Vec::new(),
+            style,
+        };
+        out.bytes(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
+        if !doc.object(1) {
+            return false;
+        }
+        out.bytes(b"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        if !doc.object(2) {
+            return false;
+        }
+        out.print(format_args!("<< /Type /Pages /Count {n} /Kids ["));
+        for i in 0..n {
+            out.print(format_args!("{} 0 R ", i + 3));
+        }
+        out.bytes(b"] >>\nendobj\n");
+        doc.n = doc.info;
+        for (index, &page) in order.iter().enumerate() {
+            // SAFETY: resolve the page afresh after any earlier callbacks.
+            // Keep plan borrows out of composition, which may render previews.
+            let sheet = unsafe { at(get(layout, c"sheets".as_ptr().cast_mut()), page) };
+            if sheet.is_null() {
+                return false;
+            }
+            let frame = unsafe { sheet_frame(layout, sheet) };
+            let (w, h) = (round(frame.w * 102.) as i32, round(frame.h * 102.) as i32);
+            if w <= 0 || h <= 0 {
+                return false;
+            }
+            let area = tagRECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            // SAFETY: the drawing remains live under the editor guard.
+            let Some(emf) = (unsafe { SheetMetafile::record(layout, sheet, area) }) else {
+                return false;
+            };
+            let Some(mut out_page) = PdfPage::new(&mut doc, &emf, w, h) else {
+                return false;
+            };
+            if !out_page.write(&emf, index as i32, frame) {
+                return false;
+            }
+        }
+        // SAFETY: no page recording is active while reading the title.
+        doc.finish(unsafe { PlanRef::from_raw(layout) }.field(c"titleBlock"))
+    };
+    // SAFETY: the caller supplies an exclusively borrowed binary stream.
+    unsafe { NativeOutput::with(file, write) }.unwrap_or(false)
+}
+
+/// # Safety
+/// The host lends a live layout, writable stream and either a null order
+/// or an initialized array of n sheet indices on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn write_layout_pdf(
     f: *mut c_void,
@@ -2227,9 +1870,12 @@ pub unsafe extern "C" fn write_layout_pdf(
     order: *mut i32,
     n: i32,
 ) -> bool {
-    return write_styled_pdf(f, layout, order, n, SheetStyle::default());
+    // SAFETY: the styled writer has the identical native input contract.
+    unsafe { write_styled_pdf(f, layout, order, n, SheetStyle::default()) }
 }
 
+/// # Safety
+/// The same native preconditions as write_layout_pdf apply.
 #[no_mangle]
 pub unsafe extern "C" fn write_styled_pdf(
     f: *mut c_void,
@@ -2238,111 +1884,134 @@ pub unsafe extern "C" fn write_styled_pdf(
     n: i32,
     style: SheetStyle,
 ) -> bool {
-    let a: *mut Json = get(layout, c"sheets".as_ptr().cast_mut());
-    if f.is_null()
-        || a.is_null()
-        || (*a).kind != ARRAY
-        || n <= 0
-        || n > 128
-        || count(get(layout, c"master".as_ptr().cast_mut())) > 2048
-    {
+    if !(1..=128).contains(&n) {
         return false;
     }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if at(
-                a,
-                if !order.is_null() {
-                    (*order.offset(i as isize))
-                } else {
-                    i
-                },
-            )
-            .is_null()
-            {
-                return false;
-            }
-            i += 1;
-        }
-    }
-    let d: *mut Pdf = (calloc(1usize, size_of::<Pdf>()) as *mut Pdf);
-    if !d.is_null() {
-        (*d).style = style;
-    }
-    if d.is_null() {
-        return false;
-    }
-    let init: i32 = CoInitializeEx(null_mut::<c_void>(), COINIT_APARTMENTTHREADED as u32);
-    (*d).file = f;
-    (*d).font = 3 + n;
-    (*d).info = (*d).font + 4;
-    fputs(c"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".as_ptr().cast_mut(), f);
-    let mut ok: bool = (CoCreateInstance(
-        &raw const CLSID_WICImagingFactory2,
-        null_mut::<IUnknown>(),
-        CLSCTX_INPROC_SERVER as u32,
-        &raw const IID_IWICImagingFactory,
-        &raw mut (*d).factory as *mut *mut c_void,
-    ) >= 0
-        && (object(d, 1) as i32) != 0);
-    if ok {
-        fputs(
-            c"<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
-                .as_ptr()
-                .cast_mut(),
-            f,
-        );
-        ok = object(d, 2);
-        fprintf(
-            f,
-            c"<< /Type /Pages /Count %d /Kids [".as_ptr().cast_mut(),
-            n,
-        );
-        {
-            let mut i: i32 = 0;
-            while i < n {
-                fprintf(f, c"%d 0 R ".as_ptr().cast_mut(), i + 3);
-                i += 1;
-            }
-        }
-        fputs(c"] >>\nendobj\n".as_ptr().cast_mut(), f);
-        (*d).n = (*d).info;
-    }
-    {
-        let mut i: i32 = 0;
-        while ((ok as i32) != 0 && i < n) {
-            ok = record_page(
-                d,
-                layout,
-                at(
-                    a,
-                    if !order.is_null() {
-                        (*order.offset(i as isize))
-                    } else {
-                        i
-                    },
-                ),
-                i,
-            );
-            i += 1;
-        }
-    }
-    if ok {
-        ok = finish_pdf(d, layout);
-    }
-    if !(*d).factory.is_null() {
-        ((*(*(*d).factory).lpVtbl).Release)((*d).factory);
-    }
-    if init >= 0 {
-        CoUninitialize();
-    }
-    free(d as *mut c_void);
-    return ok;
+    let indices: Vec<i32> = if order.is_null() {
+        (0..n).collect()
+    } else {
+        // SAFETY: at most 128 initialized indices. Copy before callbacks.
+        unsafe { std::slice::from_raw_parts(order, n as usize) }.to_vec()
+    };
+    // SAFETY: the stream and drawing remain borrowed for this export.
+    unsafe { pdf_pages(f, layout, &indices, style) }
 }
 
 #[cfg(test)]
 mod emf_tests {
+    #[test]
+    fn short_records_cannot_reach_object_or_bitmap_storage() {
+        let mut state = PdfState::default();
+        let mut objects = [PdfObject::Empty; 2];
+        for kind in [38, 39, 82, 95] {
+            assert!(object_record(&mut state, &mut objects, &[kind, 12, 1]).is_none());
+        }
+        assert!(object_record(&mut state, &mut objects, &[37, 12, 2]).is_none());
+        assert!(object_record(&mut state, &mut objects, &[37, 12, 1]).is_none());
+        let pen = [38, 28, 1, 1, 3, 0, 0xff];
+        assert!(object_record(&mut state, &mut objects, &pen).is_some());
+        assert!(object_record(&mut state, &mut objects, &[37, 12, 1]).is_some());
+        assert_eq!((state.pen.width, state.pen.color), (3., 0xff));
+        assert!(object_record(&mut state, &mut objects, &[40, 12, 1]).is_some());
+        assert!(object_record(&mut state, &mut objects, &[37, 12, 1]).is_none());
+        for kind in [76, 81, 114] {
+            let record = [kind, 8];
+            assert!(bitmap_bounds(&state, &record).is_none());
+            assert!(Raster::record(&record).is_none());
+        }
+        assert!(clip_region(&[32, 5, 0], tagRECT::default(), 1, 1).is_none());
+    }
+
+    #[test]
+    fn bitmap_rows_check_padding_orientation_and_alpha() {
+        let mut info = [0; 40];
+        info[4] = 1;
+        info[8] = 2;
+        info[14] = 24;
+        let bytes = [1, 2, 3, 0, 4, 5, 6, 0];
+        let r = Raster::decode(&info, &bytes, false).unwrap();
+        assert_eq!(r.pixels, [4, 5, 6, 255, 1, 2, 3, 255]);
+        assert!(!r.transparent);
+        assert!(Raster::decode(&info, &bytes[..7], false).is_none());
+        info[8..12].copy_from_slice(&(-2i32).to_le_bytes());
+        info[14] = 32;
+        let bytes = [64, 16, 200, 128, 2, 3, 4, 0];
+        let r = Raster::decode(&info, &bytes, true).unwrap();
+        assert_eq!(r.pixels, [128, 32, 255, 128, 0, 0, 0, 0]);
+        assert!(r.transparent);
+        info[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
+        assert!(Raster::decode(&info, &bytes, true).is_none());
+    }
+
+    #[test]
+    fn png_chunks_must_fit_and_describe_the_requested_rgb_image() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (tag, data) in [
+            (b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 2, 8, 2, 0, 0, 0][..]),
+            (b"IDAT", &[4, 5]),
+            (b"IDAT", &[6]),
+            (b"IEND", &[]),
+        ] {
+            png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            png.extend_from_slice(tag);
+            png.extend_from_slice(data);
+            png.extend_from_slice(&[0; 4]);
+        }
+        let mut result = Vec::new();
+        assert_eq!(
+            png_data(&png, 1, 2, |part| result.extend_from_slice(part)),
+            Some(3)
+        );
+        assert_eq!(result, [4, 5, 6]);
+        for len in 0..png.len() {
+            assert_eq!(png_data(&png[..len], 1, 2, |_| {}), None);
+        }
+        assert_eq!(png_data(&png, 2, 1, |_| {}), None);
+        png[33..37].fill(255);
+        assert_eq!(png_data(&png, 1, 2, |_| {}), None);
+    }
+
+    #[test]
+    fn fixed_deflate_preserves_block_headers_and_checksum() {
+        assert_eq!(
+            Deflater::new().block(b"abc", true),
+            [75, 76, 74, 6, 0, 2, 77, 1, 39]
+        );
+        assert_eq!(Deflater::new().block(b"", true), [3, 0, 0, 0, 0, 1]);
+        let block = vec![b'x'; BLOCK_BYTES];
+        let mut encoder = Deflater::new();
+        let first = encoder.block(&block, false).to_vec();
+        assert_eq!(first[0] & 7, 2);
+        assert!(first.len() < 512);
+        let end = encoder.block(b"abc", true);
+        let (mut a, mut b) = (1u32, 0u32);
+        for &ch in block.iter().chain(b"abc") {
+            a = (a + u32::from(ch)) % 65521;
+            b = (b + a) % 65521;
+        }
+        assert!(end.ends_with(&((b << 16) | a).to_be_bytes()));
+    }
+
+    #[test]
+    fn zero_rotation_keeps_the_original_pdf_matrix_signs() {
+        let sn = sin(font_angle(0));
+        assert_eq!(format!("{sn:.7} {:.7}", -sn), "0.0000000 -0.0000000");
+        assert!(font_angle(i32::MIN).is_finite());
+    }
+
+    #[test]
+    fn paper_label_measurement_stops_at_the_original_limit() {
+        for len in [255, 256, 257, 65536, 65537] {
+            let text = std::ffi::CString::new(vec![b'a'; len]).unwrap();
+            let expected = if len > 65536 {
+                360.0
+            } else {
+                label_width(&mut vec![97; len], false, true)
+            };
+            assert_eq!(paper_width(&text, false, true), expected);
+        }
+    }
+
     #[test]
     fn escaped_pdf_strings_cross_buffer_boundaries() {
         let mut bytes = vec![0; 256];
