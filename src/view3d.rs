@@ -1709,7 +1709,11 @@ unsafe fn minimap() {
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_gl() {
-    if app().width.get() < 1 || app().height.get() < 1 {
+    if !on_editor_thread()
+        || app().width.get() < 1
+        || app().height.get() < 1
+        || !gl::can_paint_window()
+    {
         return;
     }
     if !gl::bind_window() {
@@ -1727,13 +1731,17 @@ pub unsafe extern "C" fn paint_gl() {
         ReleaseDC(app().gl.get(), dc);
         return;
     }
-    render_gl();
-    gl::present();
+    if let Some(frame) = gl::Frame::begin() {
+        draw_view(&frame, None);
+        frame.present();
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn render_gl() {
-    render_head(null_mut::<HeadView>());
+    if let Some(frame) = gl::Frame::begin() {
+        draw_view(&frame, None);
+    }
 }
 
 #[repr(C)]
@@ -2492,47 +2500,45 @@ unsafe fn coordinate_axes() {
 
 #[no_mangle]
 pub unsafe extern "C" fn render_head(head: *mut HeadView) {
-    if !gl::is_current() {
-        return;
+    if let Some(frame) = gl::Frame::begin() {
+        // SAFETY: a non-null input points to one initialized pose. Copy
+        // before drawing can pump messages or call back into the host.
+        draw_view(&frame, head.as_ref().copied());
     }
-    let _busy = EditorGuard::enter();
-    let walk: bool = !head.is_null() || app().view.get() == WALK_VIEW;
-    let ortho: bool = head.is_null() && (orthographic_view() as i32) != 0;
-    let width: i32 = if !head.is_null() {
-        (*head).width
-    } else {
-        app().width.get()
-    };
-    let height: i32 = if !head.is_null() {
-        (*head).height
-    } else {
-        app().height.get()
-    };
+}
+
+pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
+    let walk = head.is_some() || app().view.get() == WALK_VIEW;
+    let ortho = head.is_none() && orthographic_view();
+    let (width, height) = head.map_or_else(
+        || (app().width.get(), app().height.get()),
+        |pose| (pose.width, pose.height),
+    );
     if width < 1 || height < 1 {
         return;
     }
-    if gl::headset_changed(!head.is_null()) {
+    if gl::headset_changed(head.is_some()) {
         app().rebuild.set(true);
     }
     let lens: *mut Json = node(OBJECT);
-    if head.is_null() {
+    if head.is_none() {
         capture_camera(lens);
     }
     let options: *mut Json = render_options(
         plan(),
-        if !head.is_null() {
+        if head.is_some() {
             null_mut::<Json>()
         } else {
             app().lens.get()
         },
     );
-    if head.is_null() {
+    if head.is_none() {
         display_slices(options, lens);
     }
     let xray: bool = (app().mep_xray.get() as i32) != 0
-        && (!head.is_null() || app().view.get() != FRAME_VIEW)
+        && (head.is_some() || app().view.get() != FRAME_VIEW)
         && app().preview_hosts.get().is_null();
-    let mode: i32 = if !head.is_null() || (xray as i32) != 0 {
+    let mode: i32 = if head.is_some() || (xray as i32) != 0 {
         SHADED
     } else {
         render_mode(options)
@@ -2542,8 +2548,8 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         app().mode.set(mode);
     }
     let mut sky: Sky = Sky::default();
-    let forward: V3 = if !head.is_null() {
-        (*head).forward
+    let forward: V3 = if let Some(head) = head {
+        head.forward
     } else {
         V3 {
             x: (-sin(app().yaw.get())) * cos(app().pitch.get()),
@@ -2551,7 +2557,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
             z: (-cos(app().yaw.get())) * cos(app().pitch.get()),
         }
     };
-    sky_build(&raw mut sky, plan(), options, lens, forward, head.is_null());
+    sky_build(&raw mut sky, plan(), options, lens, forward, head.is_none());
     let aspect: f64 = (width as f64) / (height as f64);
     let far_clip: f64 = fmax(1600.0f64, app().distance.get() * 4.0f64);
     glViewport(0, 0, width, height);
@@ -2565,12 +2571,12 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
     glClear((16384 | 256) as u32);
     glMatrixMode(5889u32);
     glLoadIdentity();
-    if !head.is_null() {
+    if let Some(head) = head {
         glFrustum(
-            (*head).left,
-            (*head).right,
-            (*head).down,
-            (*head).top,
+            head.left,
+            head.right,
+            head.down,
+            head.top,
             1.0f64,
             fmax(12000.0f64, far_clip),
         );
@@ -2605,21 +2611,13 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
     let mut y: f64 = app().eye.get();
     let mut z: f64 = app().target.get().y;
     let r: f64 = app().distance.get();
-    if !head.is_null() {
-        x = (*head).eye.x;
-        y = (*head).eye.y;
-        z = (*head).eye.z;
-        let look: V3 = plus((*head).eye, (*head).forward);
+    if let Some(head) = head {
+        x = head.eye.x;
+        y = head.eye.y;
+        z = head.eye.z;
+        let look: V3 = plus(head.eye, head.forward);
         gluLookAt(
-            x,
-            y,
-            z,
-            look.x,
-            look.y,
-            look.z,
-            (*head).up.x,
-            (*head).up.y,
-            (*head).up.z,
+            x, y, z, look.x, look.y, look.z, head.up.x, head.up.y, head.up.z,
         );
     } else if walk {
         gluLookAt(x, y, z, x - dx, y - dy, z - dz, 0.0f64, 1.0f64, 0.0f64);
@@ -2687,7 +2685,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         x + (if (walk as i32) != 0 { 0.0f64 } else { (dx * r) }),
         z + (if (walk as i32) != 0 { 0.0f64 } else { (dz * r) }),
     );
-    let selection: u64 = if head.is_null() && !app().printing.get() && !walker_view() {
+    let selection: u64 = if head.is_none() && !app().printing.get() && !walker_view() {
         selected_key()
     } else {
         0u64
@@ -2698,9 +2696,9 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         || (((app().turning_plants.get() as i32) != 0
             || (flag(lens, c"hideFacing".as_ptr().cast_mut()) as i32) != 0)
             && dist(camera_xz, app().image_eye.get())
-                > (if !head.is_null() { 18.0f64 } else { 0.01f64 }))
+                > (if head.is_some() { 18.0f64 } else { 0.01f64 }))
     {
-        release_texture_names();
+        frame.reset_scene();
         mirrors_reset();
         rebuilt = true;
         let mut ghost = Display::default();
@@ -2717,7 +2715,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
             glass_opacity: num(options, c"glassOpacity".as_ptr().cast_mut()),
             ..Display::default()
         };
-        if head.is_null() && !app().printing.get() {
+        if head.is_none() && !app().printing.get() {
             section_mark_reset();
         }
         if app().list.get() != 0 {
@@ -2732,14 +2730,14 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
             plan: plan(),
             triangle: Triangle::new(triangle),
             user: &raw mut display as *mut c_void,
-            framing: head.is_null() && app().view.get() == FRAME_VIEW,
+            framing: head.is_none() && app().view.get() == FRAME_VIEW,
             ceilings: walk,
-            only_level: if head.is_null() && app().view.get() == FLOOR_VIEW {
+            only_level: if head.is_none() && app().view.get() == FLOOR_VIEW {
                 level_id()
             } else {
                 null_mut::<i8>()
             },
-            omit_roofs: head.is_null() && app().view.get() == FLOOR_VIEW,
+            omit_roofs: head.is_none() && app().view.get() == FLOOR_VIEW,
             glass: Triangle::new(triangle),
             book: &raw mut display.book,
             ..Default::default()
@@ -2747,7 +2745,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         s.xray = xray;
         s.camera = camera_xz;
         display.outline = selection != 0u64;
-        display.lines = head.is_null() && !xray && drawing_edges(mode, options).alpha > 0.0f64;
+        display.lines = head.is_none() && !xray && drawing_edges(mode, options).alpha > 0.0f64;
         if display.outline {
             s.drawing_member = &raw mut display.member;
             display.auto_member = (selected(app().preview_member.get()) as i32) != 0
@@ -2759,12 +2757,7 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
         if (!app().printing.get() || (app().image_output.get() as i32) != 0)
             && app().preview_hosts.get().is_null()
         {
-            draw_ground(
-                &raw mut s,
-                lens,
-                app().level.get(),
-                ((walk as i32) != 0 || head != (null_mut::<c_void>() as *mut HeadView)),
-            );
+            draw_ground(&raw mut s, lens, app().level.get(), walk);
         }
         build_view(&raw mut s, lens);
         app().image_eye.set(camera_xz);
@@ -2792,12 +2785,12 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
                 upload_texture(material);
             }
         }
-        build_room_cards(lens, (head != (null_mut::<c_void>() as *mut HeadView)));
+        build_room_cards(lens, head.is_some());
         glBindTexture(3553u32, 0u32);
         free_material_book(&raw mut display.book);
         app().rebuild.set(false);
     }
-    if head.is_null()
+    if head.is_none()
         && !ortho
         && (flag(options, c"reflections".as_ptr().cast_mut()) as i32) != 0
         && !app().mirrors.get().is_null()
@@ -2806,28 +2799,28 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
     } else if app().list.get() != 0 {
         glCallList(app().list.get());
     }
-    let trace: bool = head.is_null()
+    let trace: bool = head.is_none()
         && app().mode.get() == R_PBR
         && !ortho
         && !study_running()
         && !walk_playing()
         && !recording_active();
-    if head.is_null() && !trace && !app().printing.get() {
+    if head.is_none() && !trace && !app().printing.get() {
         preview_stop();
     }
     let traced: bool =
         (trace as i32) != 0 && (preview_trace(options, lens, GetTickCount64()) as i32) != 0;
-    if head.is_null() && !xray && !traced {
+    if head.is_none() && !xray && !traced {
         render_effects(options, lens, &raw mut sky, rebuilt);
     }
     if app().pane_list.get() != 0 && !traced {
         glCallList(app().pane_list.get());
     }
-    if app().feature_list.get() != 0 && head.is_null() && !xray {
+    if app().feature_list.get() != 0 && head.is_none() && !xray {
         glCallList(app().feature_list.get());
     }
     draw_room_cards(walk);
-    if head.is_null()
+    if head.is_none()
         && !app().printing.get()
         && !recording_active()
         && app().view.get() != FRAME_VIEW
@@ -2837,13 +2830,13 @@ pub unsafe extern "C" fn render_head(head: *mut HeadView) {
     if selection != 0 && app().outline_list.get() != 0 {
         glCallList(app().outline_list.get());
     }
-    if head.is_null() {
+    if head.is_none() {
         sky_indicator(options);
     }
     sky_free(&raw mut sky);
     drop(lens);
     drop(options);
-    if !head.is_null() {
+    if head.is_some() {
         return;
     }
     coordinate_axes();
@@ -3239,7 +3232,7 @@ pub unsafe extern "C" fn open_camera(cam: *mut Json) -> bool {
 
 // OpenGL returns RGBA bytes. GDI uses BGRA. The original monochrome
 // conversion weights blue, green and red by 11, 59 and 30 respectively.
-fn camera_color(color: u32, monochrome: bool) -> u32 {
+pub(crate) fn camera_color(color: u32, monochrome: bool) -> u32 {
     if !monochrome {
         return swap_red_blue(color);
     }
@@ -3304,9 +3297,8 @@ pub(crate) unsafe fn camera_image(
     if !on_editor_thread() || !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
         return None;
     }
-    let mut surface = MemorySurface::dib(w, h)?;
     let saved = EditorSnapshot::save();
-    let suspended = gl::Suspended::take()?;
+    let target = gl::CameraTarget::new(w, h)?;
     app().gl.set(null_mut());
     app().lens.set(copy(saved.original().lens.get()));
     let _lens = CameraLens;
@@ -3337,43 +3329,7 @@ pub(crate) unsafe fn camera_image(
         }
         app().render_tabs.set(null_mut::<Json>());
     }
-    if !init_gl(surface.dc(), true) {
-        return None;
-    }
-    let [max_width, max_height] = gl::max_viewport();
-    if w > max_width || h > max_height {
-        return None;
-    }
-    render_gl();
-    glFinish();
-    if app().image_failed.get() || glGetError() != 0 {
-        return None;
-    }
-
-    // A bitmap DC can be its own GL framebuffer. Never lend that storage
-    // to glReadPixels as both source and destination. A band uses at most
-    // 2 MiB even for an 8192-wide export.
-    let band_height = h.min(64);
-    let mut band = zero_buffer::<u32>(gl::pixel_count(w, band_height)?)?;
-    let monochrome = app().monochrome.get();
-    for y in (0..h).step_by(band_height as usize) {
-        let rows = (h - y).min(band_height);
-        let count = gl::pixel_count(w, rows)?;
-        if !gl::read_color(0, y, w, rows, &mut band[..count]) || glGetError() != 0 {
-            return None;
-        }
-        let start = y as usize * w as usize;
-        // SAFETY: glFinish completed drawing. The slice ends before any
-        // subsequent GL call. Only this function owns the DIB and its DC.
-        let dest = unsafe { surface.pixels_mut()? }.get_mut(start..start + count)?;
-        for (pixel, &source) in dest.iter_mut().zip(&band) {
-            *pixel = camera_color(source, monochrome);
-        }
-    }
-    if !suspended.finish() {
-        return None;
-    }
-    Some(surface.finish())
+    target.render(|frame| draw_view(frame, None))
 }
 
 #[no_mangle]

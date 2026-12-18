@@ -70,6 +70,13 @@ pub fn on_editor_thread() -> bool {
     ATTACHED.get()
 }
 
+#[cfg(test)]
+pub(crate) fn with_test_editor<R>(run: impl FnOnce() -> R) -> R {
+    // Only libtest has a separate editor per thread. Never attach it to
+    // the shared native desktop or change the process owner.
+    scoped_value(&ATTACHED, true, run)
+}
+
 /// Read-only queries return an empty result off the UI thread. Unit tests
 /// use an independent editor on each test thread.
 #[inline]

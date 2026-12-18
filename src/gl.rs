@@ -152,9 +152,11 @@ unsafe extern "system" {
 
 struct Device {
     dc: NonNull<c_void>,
-    // Window DCs from GetDC are owned. Bitmap DCs are borrowed from a
-    // MemorySurface (or from the native regression host) until release_gl.
+    // A window DC owns one GetDC acquisition. A camera context keeps
+    // its bitmap and DC alive together, even if another owner outlives
+    // the frame. Only the native init_gl ABI can supply a borrowed DC.
     window: Option<NonNull<c_void>>,
+    _surface: Option<Rc<RefCell<MemorySurface>>>,
 }
 
 impl Drop for Device {
@@ -182,6 +184,7 @@ struct Context {
     rc: NonNull<c_void>,
     version: (u32, u32),
     pixel_buffers: bool,
+    xr: Cell<bool>,
     scene: RefCell<Scene>,
 }
 
@@ -212,9 +215,55 @@ impl Drop for Context {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Activity {
+    Idle,
+    Switching,
+    Drawing,
+    Transfer,
+}
+
 thread_local! {
     static ACTIVE: RefCell<Option<Rc<Context>>> = const { RefCell::new(None) };
-    static SWITCHING: Cell<bool> = const { Cell::new(false) };
+    static ACTIVITY: Cell<Activity> = const { Cell::new(Activity::Idle) };
+    static OFFSCREEN: Cell<bool> = const { Cell::new(false) };
+}
+
+// Driver calls can dispatch messages. A frame may transfer pixels, but a
+// callback must never switch contexts, change the transfer layout, destroy
+// a scene, or begin another frame while either operation is in progress.
+#[must_use]
+struct Access {
+    previous: Activity,
+    _editor: EditorGuard,
+}
+
+impl Access {
+    fn begin(next: Activity) -> Option<Self> {
+        let previous = ACTIVITY.get();
+        if !on_editor_thread()
+            || !matches!(
+                (previous, next),
+                (
+                    Activity::Idle,
+                    Activity::Switching | Activity::Drawing | Activity::Transfer
+                ) | (Activity::Drawing, Activity::Transfer)
+            )
+        {
+            return None;
+        }
+        ACTIVITY.set(next);
+        Some(Self {
+            previous,
+            _editor: EditorGuard::enter(),
+        })
+    }
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        ACTIVITY.set(self.previous);
+    }
 }
 
 fn active() -> Option<Rc<Context>> {
@@ -229,18 +278,42 @@ pub(crate) fn is_current() -> bool {
     current().is_some()
 }
 
-pub(crate) fn bind() -> bool {
-    if !on_editor_thread() || SWITCHING.get() {
-        return false;
+/// OpenXR function pointers and framebuffer names belong to the context
+/// used at session creation. Keep it alive through xrDestroySession.
+pub(crate) struct SessionContext(Rc<Context>);
+
+impl SessionContext {
+    pub(crate) fn acquire() -> Option<Self> {
+        if OFFSCREEN.get() || !bind_window() {
+            return None;
+        }
+        let context = current()?;
+        if context.xr.replace(true) {
+            return None;
+        }
+        Some(Self(context))
     }
-    let Some(context) = active() else {
-        return false;
-    };
-    scoped_value(&SWITCHING, true, || context.bind())
+
+    pub(crate) fn version(&self) -> (u32, u32) {
+        self.0.version
+    }
+
+    pub(crate) fn handles(&self) -> (*mut c_void, *mut c_void) {
+        (self.0.device.dc.as_ptr(), self.0.rc.as_ptr())
+    }
+
+    pub(crate) fn bind(&self) -> bool {
+        let Some(access) = Access::begin(Activity::Switching) else {
+            return false;
+        };
+        active().is_some_and(|owner| Rc::ptr_eq(&owner, &self.0)) && self.0.bind()
+    }
 }
 
-pub(crate) fn version() -> Option<(u32, u32)> {
-    Some(current()?.version)
+impl Drop for SessionContext {
+    fn drop(&mut self) {
+        self.0.xr.set(false);
+    }
 }
 
 fn parse_version(version: &[u8]) -> Option<(u32, u32)> {
@@ -304,6 +377,7 @@ fn create(device: Device, bitmap: bool) -> Option<Rc<Context>> {
         device,
         version: (0, 0),
         pixel_buffers: false,
+        xr: Cell::new(false),
         scene: RefCell::default(),
     };
     if !context.bind() {
@@ -358,42 +432,39 @@ impl Binding {
     }
 }
 
-fn initialize(device: Device, bitmap: bool) -> bool {
-    if SWITCHING.get() || active().is_some() {
+fn initialize(device: Device, bitmap: bool, _access: &Access) -> bool {
+    if active().is_some() {
         return false;
     }
-    let _busy = EditorGuard::enter();
-    scoped_value(&SWITCHING, true, || {
-        let previous = Binding::capture();
-        let Some(context) = create(device, bitmap) else {
-            previous.restore();
-            return false;
-        };
-        let list = glGenLists(1);
-        if list == 0 {
-            std::mem::drop(context);
-            previous.restore();
-            return false;
-        }
-        glEnable(2929);
-        glEnable(2977);
-        glEnable(2903);
-        glColorMaterial(1032, 5634);
-        glEnable(2896);
-        glEnable(16384);
-        glLightModeli(2898, 1);
-        light(16384, Light::Diffuse, &[0.72, 0.70, 0.68, 1.0]);
-        ambient(&[0.57, 0.57, 0.59, 1.0]);
+    let previous = Binding::capture();
+    let Some(context) = create(device, bitmap) else {
+        previous.restore();
+        return false;
+    };
+    let list = glGenLists(1);
+    if list == 0 {
+        std::mem::drop(context);
+        previous.restore();
+        return false;
+    }
+    glEnable(2929);
+    glEnable(2977);
+    glEnable(2903);
+    glColorMaterial(1032, 5634);
+    glEnable(2896);
+    glEnable(16384);
+    glLightModeli(2898, 1);
+    light(16384, Light::Diffuse, &[0.72, 0.70, 0.68, 1.0]);
+    ambient(&[0.57, 0.57, 0.59, 1.0]);
 
-        // Publish only a complete context. App contains borrowed ABI mirrors.
-        let editor = app();
-        clear_scene_fields(&editor);
-        editor.dc.set(context.device.dc.as_ptr());
-        editor.rc.set(context.rc.as_ptr());
-        editor.list.set(list);
-        ACTIVE.set(Some(context));
-        true
-    })
+    // Publish only a complete context. App contains borrowed ABI mirrors.
+    let editor = app();
+    clear_scene_fields(&editor);
+    editor.dc.set(context.device.dc.as_ptr());
+    editor.rc.set(context.rc.as_ptr());
+    editor.list.set(list);
+    ACTIVE.set(Some(context));
+    true
 }
 
 /// # Safety
@@ -401,26 +472,47 @@ fn initialize(device: Device, bitmap: bool) -> bool {
 /// window dc transfers one GetDC acquisition for the editor's GL child.
 #[no_mangle]
 pub unsafe extern "C" fn init_gl(dc: *mut c_void, bitmap: bool) -> bool {
-    if !on_editor_thread() {
+    let Some(access) = Access::begin(Activity::Switching) else {
         return false;
-    }
+    };
     let Some(dc) = NonNull::new(dc) else {
         return false;
     };
     let window = if bitmap {
         None
     } else {
-        NonNull::new(app().gl.get())
+        let Some(window) = NonNull::new(app().gl.get()) else {
+            return false;
+        };
+        Some(window)
     };
-    initialize(Device { dc, window }, bitmap)
+    if OFFSCREEN.get() {
+        return false;
+    }
+    initialize(
+        Device {
+            dc,
+            window,
+            _surface: None,
+        },
+        bitmap,
+        &access,
+    )
+}
+
+pub(crate) fn can_paint_window() -> bool {
+    ACTIVITY.get() == Activity::Idle && !OFFSCREEN.get()
 }
 
 pub(crate) fn bind_window() -> bool {
-    if !on_editor_thread() || SWITCHING.get() {
+    let Some(access) = Access::begin(Activity::Switching) else {
+        return false;
+    };
+    if OFFSCREEN.get() {
         return false;
     }
-    if active().is_some() {
-        return bind();
+    if let Some(owner) = active() {
+        return owner.bind();
     }
     let Some(window) = NonNull::new(app().gl.get()) else {
         return false;
@@ -434,88 +526,191 @@ pub(crate) fn bind_window() -> bool {
         Device {
             dc,
             window: Some(window),
+            _surface: None,
         },
         false,
+        &access,
     )
 }
 
-pub(crate) fn present() {
-    if let Some(ctx) = current() {
-        // SAFETY: current checked this context's own bound DC.
-        unsafe {
-            SwapBuffers(ctx.device.dc.as_ptr());
+/// Only the outermost renderer can own the active frame. Its context and
+/// editor are pinned until presentation or bitmap readback has completed.
+pub(crate) struct Frame {
+    context: Rc<Context>,
+    _access: Access,
+}
+
+impl Frame {
+    pub(crate) fn begin() -> Option<Self> {
+        let access = Access::begin(Activity::Drawing)?;
+        Some(Self {
+            context: current()?,
+            _access: access,
+        })
+    }
+
+    pub(crate) fn present(&self) {
+        if self.context.is_current() {
+            // SAFETY: the DC belongs to this frame and is still bound.
+            unsafe {
+                SwapBuffers(self.context.device.dc.as_ptr());
+            }
         }
+    }
+
+    pub(crate) fn reset_scene(&self) {
+        if !self.context.is_current() {
+            return;
+        }
+        let scene = self.context.scene.take();
+        self.context.scene.borrow_mut().headset = scene.headset;
+        let editor = app();
+        let lists = [
+            editor.pane_list.get(),
+            editor.feature_list.get(),
+            editor.outline_list.get(),
+        ];
+        clear_scene_fields(&editor);
+        for list in lists {
+            if list != 0 {
+                glDeleteLists(list, 1);
+            }
+        }
+        delete_textures(&scene.textures);
     }
 }
 
 #[no_mangle]
 pub extern "C" fn release_texture_names() {
-    let Some(context) = current() else { return };
-    let scene = context.scene.take();
-    context.scene.borrow_mut().headset = scene.headset;
-    let editor = app();
-    let lists = [
-        editor.pane_list.get(),
-        editor.feature_list.get(),
-        editor.outline_list.get(),
-    ];
-    clear_scene_fields(&editor);
-    for list in lists {
-        if list != 0 {
-            glDeleteLists(list, 1);
-        }
+    if let Some(frame) = Frame::begin() {
+        frame.reset_scene();
     }
-    delete_textures(&scene.textures);
+}
+
+fn discard_current(_access: &Access) {
+    let context = ACTIVE.take();
+    detach_fields();
+    invalidate_walk_map();
+    std::mem::drop(context);
 }
 
 #[no_mangle]
 pub extern "C" fn release_gl() {
-    if !on_editor_thread() || SWITCHING.get() {
+    let Some(access) = Access::begin(Activity::Switching) else {
+        return;
+    };
+    if OFFSCREEN.get() || active().is_some_and(|context| context.xr.get()) {
         return;
     }
-    let _busy = EditorGuard::enter();
-    scoped_value(&SWITCHING, true, || {
-        let context = ACTIVE.take();
-        detach_fields();
-        invalidate_walk_map();
-        std::mem::drop(context);
-    });
+    discard_current(&access);
 }
 
 /// Offscreen cameras use a separate context. Preserve both the logical
 /// editor owner and the actual WGL binding, which need not be the same.
-pub(crate) struct Suspended {
+pub(crate) struct CameraTarget {
     context: Option<Rc<Context>>,
     previous: Option<Binding>,
+    surface: Rc<RefCell<MemorySurface>>,
+    width: i32,
+    height: i32,
 }
 
-impl Suspended {
-    pub(crate) fn take() -> Option<Self> {
-        if !on_editor_thread() || SWITCHING.get() {
+impl CameraTarget {
+    pub(crate) fn new(width: i32, height: i32) -> Option<Self> {
+        let _access = Access::begin(Activity::Switching)?;
+        if OFFSCREEN.get() {
             return None;
         }
+        let surface = Rc::new(RefCell::new(MemorySurface::dib(width, height)?));
         let previous = Some(Binding::capture());
         let context = ACTIVE.take();
+        OFFSCREEN.set(true);
         detach_fields();
-        app().mirrors.set(null_mut());
-        Some(Self { context, previous })
+        Some(Self {
+            context,
+            previous,
+            surface,
+            width,
+            height,
+        })
+    }
+
+    fn begin(&self) -> Option<Frame> {
+        {
+            let access = Access::begin(Activity::Switching)?;
+            let dc = NonNull::new(self.surface.borrow().dc())?;
+            let device = Device {
+                dc,
+                window: None,
+                _surface: Some(self.surface.clone()),
+            };
+            if !initialize(device, true, &access) {
+                return None;
+            }
+        }
+        let frame = Frame::begin()?;
+        let [max_width, max_height] = max_viewport();
+        (self.width <= max_width && self.height <= max_height).then_some(frame)
     }
 
     fn restore(&mut self) -> bool {
         let Some(previous) = self.previous.take() else {
             return true;
         };
-        release_gl();
+        // CameraTarget is used only inside camera_image. End its frame
+        // before detaching the DIB, including on early return.
+        let Some(access) = Access::begin(Activity::Switching) else {
+            return false;
+        };
+        discard_current(&access);
         ACTIVE.set(self.context.take());
-        scoped_value(&SWITCHING, true, || previous.restore())
+        OFFSCREEN.set(false);
+        previous.restore()
     }
 
-    pub(crate) fn finish(mut self) -> bool {
-        self.restore()
+    pub(crate) fn render(mut self, draw: impl FnOnce(&Frame)) -> Option<OwnedBitmap> {
+        let frame = self.begin()?;
+        draw(&frame);
+        let monochrome = app().monochrome.get();
+        if !frame.context.is_current() {
+            return None;
+        }
+        glFinish();
+        if app().image_failed.get() || glGetError() != 0 {
+            return None;
+        }
+        // A bitmap DC can be its own framebuffer. Never lend the same
+        // storage to GL as source and destination. A band uses at most
+        // 2 MiB even for an 8192-wide export.
+        let (w, h) = (self.width, self.height);
+        let band_height = h.min(64);
+        let mut band = zero_buffer::<u32>(pixel_count(w, band_height)?)?;
+        for y in (0..h).step_by(band_height as usize) {
+            let rows = (h - y).min(band_height);
+            let count = pixel_count(w, rows)?;
+            if !read_color(0, y, w, rows, &mut band[..count]) || glGetError() != 0 {
+                return None;
+            }
+            let start = y as usize * w as usize;
+            let mut surface = self.surface.borrow_mut();
+            // SAFETY: glFinish completed drawing, and the DIB is private.
+            // This slice and the borrow both end before the next GL call.
+            let dest = unsafe { surface.pixels_mut()? }.get_mut(start..start + count)?;
+            for (pixel, &source) in dest.iter_mut().zip(&band) {
+                *pixel = crate::view3d::camera_color(source, monochrome);
+            }
+        }
+        std::mem::drop(frame);
+        if !self.restore() {
+            return None;
+        }
+        let surface = self.surface.clone();
+        std::mem::drop(self);
+        Some(Rc::try_unwrap(surface).ok()?.into_inner().finish())
     }
 }
 
-impl Drop for Suspended {
+impl Drop for CameraTarget {
     fn drop(&mut self) {
         self.restore();
     }
@@ -723,7 +918,8 @@ impl FrameTexture {
             return None;
         }
         let context = current()?;
-        let _unpack = Transfer::begin(Direction::Unpack)?;
+        let _access = Access::begin(Activity::Transfer)?;
+        let _unpack = Transfer::begin(Direction::Unpack, &_access)?;
         let name = generate_texture();
         if name == 0 {
             return None;
@@ -789,7 +985,7 @@ struct Transfer {
 impl Transfer {
     const TIGHT: [i32; 5] = [0, 0, 0, 0, 4];
 
-    fn begin(direction: Direction) -> Option<Self> {
+    fn begin(direction: Direction, _access: &Access) -> Option<Self> {
         let context = current()?;
         let mut saved = [-1; 5];
         let selectors = direction.selectors();
@@ -864,7 +1060,10 @@ pub(crate) fn read_color(x: i32, y: i32, width: i32, height: i32, pixels: &mut [
     if pixel_count(width, height) != Some(pixels.len()) {
         return false;
     }
-    let Some(_pack) = Transfer::begin(Direction::Pack) else {
+    let Some(access) = Access::begin(Activity::Transfer) else {
+        return false;
+    };
+    let Some(_pack) = Transfer::begin(Direction::Pack, &access) else {
         return false;
     };
     // SAFETY: RGBA8 is one u32 per pixel in the verified tight layout.
@@ -886,7 +1085,10 @@ pub(crate) fn read_depth(x: i32, y: i32, width: i32, height: i32, depth: &mut [f
     if pixel_count(width, height) != Some(depth.len()) {
         return false;
     }
-    let Some(_pack) = Transfer::begin(Direction::Pack) else {
+    let Some(access) = Access::begin(Activity::Transfer) else {
+        return false;
+    };
+    let Some(_pack) = Transfer::begin(Direction::Pack, &access) else {
         return false;
     };
     // SAFETY: GL_FLOAT with GL_DEPTH_COMPONENT writes one f32 per pixel.
@@ -908,7 +1110,10 @@ pub(crate) fn draw_pixels(width: i32, height: i32, pixels: &[u32]) -> bool {
     if pixel_count(width, height) != Some(pixels.len()) {
         return false;
     }
-    let Some(_unpack) = Transfer::begin(Direction::Unpack) else {
+    let Some(access) = Access::begin(Activity::Transfer) else {
+        return false;
+    };
+    let Some(_unpack) = Transfer::begin(Direction::Unpack, &access) else {
         return false;
     };
     // SAFETY: GL reads only these tightly packed RGBA8 pixels during the call.
@@ -922,10 +1127,13 @@ pub(crate) fn mipmaps(width: i32, height: i32, pixels: &[u32]) -> bool {
     if pixel_count(width, height) != Some(pixels.len()) {
         return false;
     }
-    let Some(_pack) = Transfer::begin(Direction::Pack) else {
+    let Some(access) = Access::begin(Activity::Transfer) else {
         return false;
     };
-    let Some(_unpack) = Transfer::begin(Direction::Unpack) else {
+    let Some(_pack) = Transfer::begin(Direction::Pack, &access) else {
+        return false;
+    };
+    let Some(_unpack) = Transfer::begin(Direction::Unpack, &access) else {
         return false;
     };
     // SAFETY: the source is an exact, tightly packed RGBA8 image. GLU
@@ -984,4 +1192,86 @@ pub(crate) fn add_mirror(normal: V3, k: f64, area: f64, face: [V3; 3]) {
     Rc::make_mut(mirrors).add(normal, k, area, face);
     // Non-owning ABI mirror. Rendering holds its own immutable snapshot.
     app().mirrors.set(Rc::as_ptr(mirrors).cast_mut().cast());
+}
+
+#[test]
+fn frame_and_transfer_reentry_is_rejected_and_unwind_restores_access() {
+    with_test_editor(|| {
+        assert!(!editor_busy());
+        let result = std::panic::catch_unwind(|| {
+            let _drawing = Access::begin(Activity::Drawing).unwrap();
+            assert!(editor_busy());
+            assert!(Access::begin(Activity::Drawing).is_none());
+            assert!(Access::begin(Activity::Switching).is_none());
+            {
+                let _transfer = Access::begin(Activity::Transfer).unwrap();
+                assert!(Access::begin(Activity::Transfer).is_none());
+                assert!(Access::begin(Activity::Drawing).is_none());
+                assert!(Access::begin(Activity::Switching).is_none());
+            }
+            assert_eq!(ACTIVITY.get(), Activity::Drawing);
+            panic!("end the frame");
+        });
+        assert!(result.is_err());
+        assert_eq!(ACTIVITY.get(), Activity::Idle);
+        assert!(!editor_busy());
+        assert!(Access::begin(Activity::Switching).is_some());
+    });
+}
+
+#[test]
+fn bitmap_context_stays_current_through_nested_release_and_failed_camera() {
+    with_test_editor(|| {
+        let surface = MemorySurface::dib(32, 32).unwrap();
+        // SAFETY: this test owns the DC until the final release_gl.
+        assert!(unsafe { init_gl(surface.dc(), true) });
+        let screen = Binding::capture();
+        assert_eq!(screen.dc, surface.dc());
+        assert!(!screen.rc.is_null());
+        let texture = new_texture();
+        assert_ne!(texture, 0);
+        {
+            let frame = Frame::begin().unwrap();
+            assert!(Frame::begin().is_none());
+            assert!(CameraTarget::new(8, 8).is_none());
+            release_texture_names();
+            release_gl();
+            assert_eq!(app().texture_count.get(), 1);
+            assert!(frame.context.is_current());
+        }
+        let session = SessionContext::acquire().unwrap();
+        assert!(SessionContext::acquire().is_none());
+        release_gl();
+        assert!(session.bind());
+        assert_eq!(session.handles(), (screen.dc, screen.rc));
+        for fail in [true, false] {
+            // SAFETY: this test replaces only the temporarily suspended
+            // scene. Restore the native mirrors before reusing the screen.
+            let saved = unsafe { EditorSnapshot::save() };
+            let target = CameraTarget::new(8, 8).unwrap();
+            assert!(CameraTarget::new(8, 8).is_none());
+            let bitmap = target.render(|frame| {
+                assert!(!session.bind());
+                assert_ne!(wglGetCurrentContext(), screen.rc);
+                assert!(Frame::begin().is_none());
+                assert!(SessionContext::acquire().is_none());
+                release_gl();
+                assert!(frame.context.is_current());
+                app().image_failed.set(fail);
+            });
+            assert_eq!(bitmap.is_none(), fail);
+            std::mem::drop(saved);
+            assert_eq!(wglGetCurrentContext(), screen.rc);
+            assert_eq!(wglGetCurrentDC(), screen.dc);
+            assert_eq!(app().texture_count.get(), 1);
+            assert!(session.bind());
+        }
+        std::mem::drop(session);
+        release_texture_names();
+        assert_eq!(app().texture_count.get(), 0);
+        release_gl();
+        assert!(active().is_none());
+        assert!(wglGetCurrentContext().is_null());
+        assert!(!editor_busy());
+    });
 }

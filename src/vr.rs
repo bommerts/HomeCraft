@@ -200,6 +200,7 @@ struct Viewer {
     pub select: *mut c_void,
     pub squeeze: *mut c_void,
     gl: Option<Graphics>,
+    context: Option<gl::SessionContext>,
     pub eyes: [Eye; 2],
     pub hands: [Hand; 2],
     pub origin: HeadOrigin,
@@ -473,12 +474,12 @@ unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
     if (vr.runtime().GetOpenGLGraphicsRequirementsKHR)(vr.instance, vr.system, &raw mut req) < 0 {
         return false;
     }
-    if !gl::bind_window() {
-        return false;
-    }
-    let Some((major, minor)) = gl::version() else {
+    let Some(context) = gl::SessionContext::acquire() else {
         return false;
     };
+    let (major, minor) = context.version();
+    let (dc, rc) = context.handles();
+    vr.context = Some(context);
     if ((u64::from(major) << 48) | (u64::from(minor) << 32)) < req.minApiVersionSupported {
         return false;
     }
@@ -493,8 +494,8 @@ unsafe fn graphics(vr: &mut Viewer, resolve: Resolve) -> bool {
     let mut binding: XrGraphicsBindingOpenGLWin32KHR = XrGraphicsBindingOpenGLWin32KHR {
         type_: XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR,
         next: null_mut::<c_void>(),
-        hDC: app().dc.get(),
-        hGLRC: app().rc.get(),
+        hDC: dc,
+        hGLRC: rc,
     };
     let mut info: XrSessionCreateInfo = XrSessionCreateInfo {
         type_: XR_TYPE_SESSION_CREATE_INFO,
@@ -994,6 +995,12 @@ unsafe fn submit_eye(
     {
         return false;
     }
+    // A nested callback may run any time after acquisition. Pin the
+    // context through framebuffer detachment and return each waited image.
+    let Some(frame) = gl::Frame::begin() else {
+        (vr.runtime().ReleaseSwapchainImage)(eye.chain, &raw mut release);
+        return false;
+    };
     (vr.graphics().BindFramebuffer)(FB as u32, eye.buffer);
     if image < eye.count {
         (vr.graphics().FramebufferTexture2D)(
@@ -1014,7 +1021,7 @@ unsafe fn submit_eye(
         head.down = tan(view.fov.angleDown as f64);
         head.width = eye.width;
         head.height = eye.height;
-        render_head(&raw mut head);
+        draw_view(&frame, Some(head));
         marker(vr);
         glFlush();
         *projection = XrCompositionLayerProjectionView {
@@ -1171,7 +1178,7 @@ unsafe fn stop_session(vr: &mut Viewer) -> bool {
     if vr.running != 0 {
         (vr.runtime().RequestExitSession)(vr.session);
     }
-    if gl::bind() {
+    if vr.context.as_ref().is_some_and(gl::SessionContext::bind) {
         if let Some(gl) = vr.gl {
             for eye in &mut vr.eyes {
                 if eye.buffer != 0 {
@@ -1257,7 +1264,7 @@ fn next_session_state(
 
 #[no_mangle]
 pub unsafe extern "C" fn vr_tick() {
-    if !on_editor_thread() || app().printing.get() {
+    if !on_editor_thread() || app().printing.get() || !gl::can_paint_window() {
         return;
     }
     let Some(mut owner) = ViewerLease::take() else {
@@ -1267,7 +1274,7 @@ pub unsafe extern "C" fn vr_tick() {
     if vr.session.is_null() {
         return;
     }
-    let mut ok: bool = gl::bind();
+    let mut ok = vr.context.as_ref().is_some_and(gl::SessionContext::bind);
     'cycle1: while ok {
         let mut data: XrEventDataBuffer = XrEventDataBuffer {
             type_: XR_TYPE_EVENT_DATA_BUFFER,
