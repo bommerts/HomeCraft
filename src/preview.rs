@@ -516,11 +516,7 @@ unsafe fn section_dim(
     let mut buf: [i8; 64] = [0; 64];
     let mut caption: [u16; 64] = [0; 64];
     plan_length(&raw mut buf as *mut i8, value, p);
-    wide(
-        &raw mut caption as *mut u16,
-        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-        &raw mut buf as *mut i8,
-    );
+    write_wide(&mut caption, fixed_cstr(&buf));
     let mid: i32 = (y0 + y1) / 2;
     let mut title: tagRECT = tagRECT {
         left: if (rough as i32) != 0 {

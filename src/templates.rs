@@ -358,11 +358,7 @@ unsafe fn same_name(list: *mut Json, name: *mut i8) -> *mut Json {
     }
     let mut wanted: [u16; 1024] = [0; 1024];
     let mut candidate: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut wanted as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        name,
-    );
+    wide_source(&mut wanted, name);
     {
         let mut i: i32 = 0;
         'cycle1: while i < count(list) {
@@ -377,11 +373,7 @@ unsafe fn same_name(list: *mut Json, name: *mut i8) -> *mut Json {
                         continue 'cycle1;
                     }
                 }
-                wide(
-                    &raw mut candidate as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    item,
-                );
+                wide_source(&mut candidate, item);
                 if (*(&raw mut candidate as *mut u16) as i32) != 0
                     && CompareStringOrdinal(
                         &raw mut candidate as *mut u16,
@@ -1700,18 +1692,14 @@ unsafe fn confirm_save_defaults(owner: *mut c_void, p: *mut Json, import: bool) 
         num(settings(p), c"ceilingHeight".as_ptr().cast_mut()),
         p,
     );
-    wide(&raw mut height as *mut u16, 64, &raw mut value as *mut i8);
+    write_wide(&mut height, fixed_cstr(&value));
     plan_length(
         &raw mut value as *mut i8,
         num(settings(p), c"floorThickness".as_ptr().cast_mut()),
         p,
     );
-    wide(&raw mut depth as *mut u16, 64, &raw mut value as *mut i8);
-    wide(
-        &raw mut date as *mut u16,
-        ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
-        text(mine, c"saved".as_ptr().cast_mut()),
-    );
+    write_wide(&mut depth, fixed_cstr(&value));
+    write_wide(&mut date, PlanRef::from_raw(mine).text(c"saved"));
     date[10] = 0u16;
     swprintf(  &raw mut prompt  as *mut u16 , (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls My Defaults for %ls plans%ls%ls?\n\nCeiling height %ls\nFloor structure %ls\n%d wall types, location and plan settings"),  if ! mine .is_null() { wide_ptr!("Replace") } else { (if  (import as i32) != 0  { wide_ptr!("Import") } else { wide_ptr!("Save") }) } ,  if  (metric_plan(p) as i32) != 0  { wide_ptr!("metric") } else { wide_ptr!("U.S.") } ,  if  ( *( &raw mut date  as *mut u16)  as i32) != 0  { wide_ptr!(" saved on ") } else { wide_ptr!("") } ,   &raw mut date  as *mut u16 ,   &raw mut height  as *mut u16 ,   &raw mut depth  as *mut u16 , count(get(p, c"wallTypes".as_ptr().cast_mut())));
     if native_prompt(
@@ -2844,11 +2832,7 @@ unsafe fn template_options(h: *mut c_void, d: *mut TemplateDialog) {
     };
     let mut hint: [u16; 160] = [0; 160];
     let mut date: [u16; 32] = [0; 32];
-    wide(
-        &raw mut date as *mut u16,
-        ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
-        text(mine, c"saved".as_ptr().cast_mut()),
-    );
+    write_wide(&mut date, PlanRef::from_raw(mine).text(c"saved"));
     date[10] = 0u16;
     swprintf(
         &raw mut hint as *mut u16,
@@ -2980,17 +2964,9 @@ unsafe fn refresh_template(h: *mut c_void, d: *mut TemplateDialog) {
             &raw mut living as *mut i8,
             &raw mut garage as *mut i8,
         );
-        wide(
-            &raw mut label as *mut u16,
-            ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-            &raw mut detail as *mut i8,
-        );
+        write_wide(&mut label, fixed_cstr(&detail));
     }
-    wide(
-        &raw mut description as *mut u16,
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        text(t, c"description".as_ptr().cast_mut()),
-    );
+    write_wide(&mut description, PlanRef::from_raw(t).text(c"description"));
     SetDlgItemTextW(h, 13, &raw mut label as *mut u16);
     SetDlgItemTextW(h, 14, &raw mut description as *mut u16);
     InvalidateRect(GetDlgItem(h, 12), null_mut::<tagRECT>(), 0);
@@ -3027,11 +3003,7 @@ unsafe fn template_list(h: *mut c_void, d: *mut TemplateDialog, selected0: *mut 
                 }
                 let mut name: [u16; 1024] = [0; 1024];
                 let mut label: [u16; 1100] = [0; 1100];
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    text(t, c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(t).text(c"name"));
                 swprintf(
                     &raw mut label as *mut u16,
                     (((size_of::<[u16; 1100]>() / size_of::<u16>()) as i32) as usize),

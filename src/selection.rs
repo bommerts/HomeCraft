@@ -1302,9 +1302,8 @@ pub unsafe extern "C" fn edit_hint() -> *mut u16 {
                 thread_local! {static BUFFER: std::cell::Cell<[u16;384]>=const {std::cell::Cell::new([0;384])};}
                 let mut hint = [0u16; 384];
                 let mut name: [u16; 256] = [0; 256];
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+                wide_source(
+                    &mut name,
                     if (*(app().picked_layer.as_ptr().cast::<i8>()) as i32) != 0 {
                         layer_display_name(app().picked_layer.as_ptr().cast::<i8>())
                     } else {

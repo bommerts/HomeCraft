@@ -24,8 +24,7 @@ fn search_space(c: u16) -> bool {
 }
 
 fn search_text<const N: usize>(source: &std::ffi::CStr, buf: &mut [u16; N]) -> usize {
-    // SAFETY: wide respects the buffer length and reads a terminated string.
-    unsafe { wide(buf.as_mut_ptr(), N as i32, source.as_ptr().cast_mut()) };
+    write_wide(buf, source);
     buf.iter().position(|&c| c == 0).unwrap_or(N)
 }
 
@@ -884,11 +883,7 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
         while i < count(configs) {
             {
                 let c: *mut Json = at(configs, i);
-                wide(
-                    &raw mut label as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(c, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut label, PlanRef::from_raw(c).text(c"label"));
                 append_setting(
                     m,
                     BAR_CONFIG + i,
@@ -938,11 +933,7 @@ pub unsafe extern "C" fn tools_menu(m: *mut c_void) {
                 if tb.is_null() {
                     break 'cycle4;
                 }
-                wide(
-                    &raw mut label as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(tb, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut label, PlanRef::from_raw(tb).text(c"label"));
                 append_setting(
                     m,
                     BAR_TOGGLE + i,
@@ -1603,11 +1594,7 @@ unsafe fn edit_notify(n: *mut tagNMHDR) -> bool {
                 ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
                 false,
             );
-            wide(
-                &raw mut hint as *mut u16,
-                ((size_of::<[u16; 768]>() / size_of::<u16>()) as i32),
-                text(a, c"hint".as_ptr().cast_mut()),
-            );
+            write_wide(&mut hint, PlanRef::from_raw(a).text(c"hint"));
             swprintf(
                 &raw mut msg as *mut u16,
                 (((size_of::<[u16; 1290]>() / size_of::<u16>()) as i32) as usize),
@@ -2087,11 +2074,7 @@ pub unsafe extern "C" fn tools_notify(n: *mut tagNMHDR) -> bool {
                 (*btn).key,
             );
             let mut hint: [u16; 1024] = [0; 1024];
-            wide(
-                &raw mut hint as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                text(a, c"hint".as_ptr().cast_mut()),
-            );
+            write_wide(&mut hint, PlanRef::from_raw(a).text(c"hint"));
             if !app().status.get().is_null() {
                 SetWindowTextW(
                     app().status.get(),
@@ -2187,21 +2170,9 @@ unsafe fn search_draw(item: *mut tagDRAWITEMSTRUCT) -> bool {
         let mut name: [u16; 512] = [0; 512];
         let mut path: [u16; 512] = [0; 512];
         let mut key: [u16; 96] = [0; 96];
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-            search_name(a),
-        );
-        wide(
-            &raw mut path as *mut u16,
-            ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-            text(a, c"path".as_ptr().cast_mut()),
-        );
-        wide(
-            &raw mut key as *mut u16,
-            ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
-            hotkey_text(a),
-        );
+        wide_source(&mut name, search_name(a));
+        write_wide(&mut path, PlanRef::from_raw(a).text(c"path"));
+        wide_source(&mut key, hotkey_text(a));
         if (*(&raw mut key as *mut u16)) != 0 {
             DrawTextW(
                 dc,
@@ -2267,9 +2238,8 @@ unsafe fn highlight_result(index: i32) {
     }
     let a: *mut Json = bars.results.get()[index as usize];
     let mut hint: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut hint as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut hint,
         if (*text(a, c"hint".as_ptr().cast_mut()) as i32) != 0 {
             text(a, c"hint".as_ptr().cast_mut())
         } else {
@@ -2316,11 +2286,7 @@ unsafe fn list_matches() {
                     text(a, c"path".as_ptr().cast_mut()),
                     hotkey_text(a),
                 );
-                wide(
-                    &raw mut label as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    &raw mut line as *mut i8,
-                );
+                write_wide(&mut label, fixed_cstr(&line));
                 SendMessageW(h, 323u32, 0u64, (&raw mut label as *mut u16) as i64);
             }
             i += 1;
@@ -2371,11 +2337,7 @@ unsafe fn choose_result(index: i32) {
     if !enabled(ui_command(id(a))) {
         let mut label: [u16; 512] = [0; 512];
         let mut message: [u16; 600] = [0; 600];
-        wide(
-            &raw mut label as *mut u16,
-            ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-            search_name(a),
-        );
+        wide_source(&mut label, search_name(a));
         swprintf(
             &raw mut message as *mut u16,
             (((size_of::<[u16; 600]>() / size_of::<u16>()) as i32) as usize),
@@ -3018,11 +2980,7 @@ unsafe fn update_selector(btn: *mut ToolButton) {
                     );
                 } else {
                     let o: *mut Json = at(items, i);
-                    wide(
-                        &raw mut title as *mut u16,
-                        (((size_of::<[u16; 640]>() / size_of::<u16>()) as i32) - 8),
-                        text(o, c"name".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut title, PlanRef::from_raw(o).text(c"name"));
                     if !floor0 {
                         if is(plan(), c"activeLayerSet".as_ptr().cast_mut(), id(o)) {
                             selected0 = i;

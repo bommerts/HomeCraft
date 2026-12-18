@@ -557,11 +557,7 @@ unsafe fn create_measure(at0: V, dir: V, current: f64, resize_wall: bool) -> boo
         resize: resize_wall,
         ..Default::default()
     };
-    wide(
-        edit.initial.as_mut_ptr(),
-        ((size_of::<[u16; 80]>() / size_of::<u16>()) as i32),
-        &raw mut value as *mut i8,
-    );
+    write_wide(&mut edit.initial, fixed_cstr(&value));
     let h: *mut c_void = CreateWindowExW(
         512u32,
         wide_ptr!("EDIT"),

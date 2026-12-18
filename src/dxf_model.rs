@@ -1660,7 +1660,7 @@ unsafe extern "C" fn dxf_preview(
         tip,
     );
     let mut caption = [0u16; 512];
-    wide(caption.as_mut_ptr(), caption.len() as i32, cptr(&label));
+    write_wide(&mut caption, &label);
     SetTextColor(dc, GetSysColor(8));
     SetBkMode(dc, 1);
     DrawTextW(

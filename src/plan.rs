@@ -918,11 +918,7 @@ unsafe fn aligned_caption(
         return;
     }
     let mut buf: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut buf as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        s,
-    );
+    wide_source(&mut buf, s);
     if !app().printing.get() {
         size = ui_px(size);
     }
@@ -1394,13 +1390,10 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
     }
     let center: V = xy(o);
     let axis: V = rotate(v(1.0f64, 0.0f64), num(o, c"rotation".as_ptr().cast_mut()));
-    let key: *mut i8 = if (*id(o)) == 0
-        || (is(o, c"id".as_ptr().cast_mut(), c"thumb".as_ptr().cast_mut()) as i32) != 0
-        || (is(o, c"id".as_ptr().cast_mut(), c"preview".as_ptr().cast_mut()) as i32) != 0
-    {
-        id(sp)
-    } else {
-        id(o)
+    let id = PlanRef::from_raw(o).id();
+    let key = match id.to_bytes() {
+        b"" | b"thumb" | b"preview" => PlanRef::from_raw(sp).id(),
+        _ => id,
     };
     let mut c: Canopy = Canopy {
         center: center,
@@ -1415,7 +1408,7 @@ unsafe fn plant_symbol(d: *mut Draw, o: *mut Json, sp: *mut Json) {
         y: mul(perp(axis), ry),
         radius: r,
         rot: 0.0f64,
-        seed: plant_seed(key) ^ 1540483477u32,
+        seed: seed_for_plant(key) ^ 1540483477u32,
     };
     if c.seed == 0 {
         c.seed = 2654435769u32;

@@ -443,16 +443,8 @@ return false;
 }
     let mut family: [u16; 32] = [0; 32];
     let mut label: [u16; 32] = [0; 32];
-    wide(
-        &raw mut family as *mut u16,
-        ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
-        &raw mut face as *mut i8,
-    );
-    wide(
-        &raw mut label as *mut u16,
-        ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
-        &raw mut text0 as *mut i8,
-    );
+    write_wide(&mut family, fixed_cstr(&face));
+    write_wide(&mut label, fixed_cstr(&text0));
     let font: *mut c_void = CreateFontW(
         -1024i32,
         0,

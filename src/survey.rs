@@ -931,11 +931,7 @@ unsafe extern "C" fn survey_diagram(
     {
         let mut i: i32 = 0;
         while i < 5 {
-            wide(
-                (&raw mut parts as *mut [u16; 96]).offset(i as isize) as *mut u16,
-                ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
-                (&raw mut values as *mut [i8; 64]).offset(i as isize) as *mut i8,
-            );
+            write_wide(&mut parts[i as usize], fixed_cstr(&values[i as usize]));
             i += 1;
         }
     }
@@ -1509,11 +1505,7 @@ unsafe extern "C" fn parcel_diagram(
             &raw mut area as *mut i8,
             &raw mut land as *mut i8,
         );
-        wide(
-            &raw mut label as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            &raw mut buf as *mut i8,
-        );
+        write_wide(&mut label, fixed_cstr(&buf));
         let l: usize = wcslen(&raw mut label as *mut u16);
         if closure < 0.5f64 {
             wcscat(

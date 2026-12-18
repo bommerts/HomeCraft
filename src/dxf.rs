@@ -442,8 +442,7 @@ fn drawing_codepage(text: &[u8]) -> u32 {
                 page = 10000;
             } else if let Some(cp) = digits.and_then(whole_ulong) {
                 if matches!(cp, 1250..=1258 | 874 | 932 | 936 | 949 | 950 | 1361 | 437 | 850..=869)
-                    // SAFETY: IsValidCodePage only inspects its integer argument.
-                    && unsafe { IsValidCodePage(cp) } != 0
+                    && IsValidCodePage(cp) != 0
                 {
                     page = cp;
                 }

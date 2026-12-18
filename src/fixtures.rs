@@ -1985,11 +1985,7 @@ pub unsafe extern "C" fn fixture_specification(o: *mut Json) -> bool {
         };
     }
     let mut title: [u16; 256] = [0; 256];
-    wide(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(it, c"name".as_ptr().cast_mut()),
-    );
+    write_wide(&mut title, PlanRef::from_raw(it).text(c"name"));
     let mut ui: Inspector = Inspector {
         title: &raw mut title as *mut u16,
         target: draft,

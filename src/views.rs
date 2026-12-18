@@ -482,11 +482,7 @@ unsafe fn view_label(slot: i32, buf: *mut u16) -> *mut u16 {
     if (*v0).walker {
         type_ = wide_ptr!("Walkthrough");
     } else if !cam.is_null() && (*text(cam, c"view".as_ptr().cast_mut()) as i32) != 0 {
-        wide(
-            &raw mut camera_kind_name as *mut u16,
-            ((size_of::<[u16; 80]>() / size_of::<u16>()) as i32),
-            camera_type_name(cam),
-        );
+        wide_source(&mut camera_kind_name, camera_type_name(cam));
         type_ = &raw mut camera_kind_name as *mut u16;
     }
     let mut name: [u16; 180] = [0; 180];
@@ -494,13 +490,9 @@ unsafe fn view_label(slot: i32, buf: *mut u16) -> *mut u16 {
         wcscpy(&raw mut name as *mut u16, &raw mut (*v0).label as *mut u16);
     } else if !cam.is_null() {
         let saved: *mut Json = find_id(get(plan(), c"cameras".as_ptr().cast_mut()), id(cam));
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 180]>() / size_of::<u16>()) as i32),
-            text(
-                if !saved.is_null() { saved } else { cam },
-                c"name".as_ptr().cast_mut(),
-            ),
+        write_wide(
+            &mut name,
+            PlanRef::from_raw(if !saved.is_null() { saved } else { cam }).text(c"name"),
         );
     }
     if (*(&raw mut name as *mut u16)) != 0 {

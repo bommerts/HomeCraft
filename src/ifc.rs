@@ -10219,36 +10219,32 @@ unsafe fn import_report(s: *mut Step, p: *mut Json, msg: *mut u16) {
     let mut source: [u16; 192] = [0; 192];
     let mut schema0: [u16; 64] = [0; 64];
     let mut rev: [u16; 96] = [0; 96];
-    wide(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 192]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut title,
         if (*(&raw mut name as *mut i8) as i32) != 0 {
             (&raw mut name as *mut i8)
         } else {
             c"Untitled project".as_ptr().cast_mut()
         },
     );
-    wide(
-        &raw mut source as *mut u16,
-        ((size_of::<[u16; 192]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut source,
         if (*(&raw mut program as *mut i8) as i32) != 0 {
             (&raw mut program as *mut i8)
         } else {
             c"Unknown application".as_ptr().cast_mut()
         },
     );
-    wide(
-        &raw mut schema0 as *mut u16,
-        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut schema0,
         if (*(&raw mut schema as *mut i8) as i32) != 0 {
             (&raw mut schema as *mut i8)
         } else {
             c"IFC".as_ptr().cast_mut()
         },
     );
-    wide(
-        &raw mut rev as *mut u16,
-        ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut rev,
         if (*(&raw mut version as *mut i8) as i32) != 0
             && strstr(&raw mut program as *mut i8, &raw mut version as *mut i8).is_null()
         {

@@ -3435,11 +3435,7 @@ unsafe fn configure_opening(o: *mut Json, w: *mut Json, type_: i32) -> bool {
             c"%s Defaults".as_ptr().cast_mut(),
             types[type_ as usize].label,
         );
-        wide(
-            &raw mut caption as *mut u16,
-            ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-            &raw mut title as *mut i8,
-        );
+        write_wide(&mut caption, fixed_cstr(&title));
     }
     let mut ui: Inspector = Inspector {
         title: if (defaults as i32) != 0 {

@@ -128,11 +128,7 @@ unsafe fn build_menu(parent: *mut c_void, list: *mut Json, panes: &mut Vec<MenuP
                     }
                 }
                 let mut label: [u16; 256] = [0; 256];
-                wide(
-                    &raw mut label as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(entry, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut label, PlanRef::from_raw(entry).text(c"label"));
                 if !items.is_null() || !get(entry, c"source".as_ptr().cast_mut()).is_null() {
                     let sub: *mut c_void = CreatePopupMenu();
                     if sub.is_null()
@@ -297,11 +293,7 @@ unsafe fn definition_menu(m: *mut c_void, source: *mut i8) {
                 let item: *mut Json = at(options, i);
                 let mut name: [u16; 256] = [0; 256];
                 let mut label: [u16; 512] = [0; 512];
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(item, c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(item).text(c"name"));
                 escape_menu(
                     &raw mut label as *mut u16,
                     ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
@@ -442,7 +434,7 @@ pub unsafe extern "C" fn menu_help(menu: *mut c_void, cmd: i32, view: i32) -> bo
             return false;
         }
         let mut line = [0u16; 1200];
-        wide(line.as_mut_ptr(), line.len() as i32, message);
+        wide_source(&mut line, message);
         SetWindowTextW(app().status.get(), line.as_mut_ptr());
         return true;
     }
@@ -478,11 +470,7 @@ unsafe fn menu_entry(menus: &Menus, m: *mut c_void, position: i32, entry: *mut J
         key,
     );
     let mut title: [u16; 512] = [0; 512];
-    wide(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-        &raw mut caption as *mut i8,
-    );
+    write_wide(&mut title, fixed_cstr(&caption));
     let mut state: u32 = GetMenuState(menus.root, cmd as u32, 0u32);
     if state == (-1i32 as u32) {
         state = 0u32;

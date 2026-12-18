@@ -858,11 +858,7 @@ unsafe fn edit_floor() {
         text(l, c"name".as_ptr().cast_mut()),
     );
     let mut wide_title: [u16; 512] = [0; 512];
-    wide(
-        &raw mut wide_title as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-        &raw mut title as *mut i8,
-    );
+    write_wide(&mut wide_title, fixed_cstr(&title));
     let mut fields: [Setting; 9] = [Setting::default(); 9];
     let mut n: i32 = 0;
     fields[{

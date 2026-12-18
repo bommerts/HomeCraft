@@ -263,16 +263,8 @@ pub unsafe extern "C" fn plant_matches(sp: *mut Json, filter: *mut Json) -> bool
         );
         let mut src: [u16; 1536] = [0; 1536];
         let mut q: [u16; 1024] = [0; 1024];
-        wide(
-            &raw mut src as *mut u16,
-            ((size_of::<[u16; 1536]>() / size_of::<u16>()) as i32),
-            &raw mut search as *mut i8,
-        );
-        wide(
-            &raw mut q as *mut u16,
-            ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-            query,
-        );
+        write_wide(&mut src, fixed_cstr(&search));
+        wide_source(&mut q, query);
         let mut term: *mut u16 = &raw mut q as *mut u16;
         while iswctype(*term, 8u16) != 0 {
             term = term.add(1);
@@ -583,11 +575,7 @@ unsafe fn add_filter(
         },
         if !label.is_null() { label } else { key },
     );
-    wide(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        &raw mut buf as *mut i8,
-    );
+    write_wide(&mut title, fixed_cstr(&buf));
     let mut entry: tagLVITEMW = tagLVITEMW {
         mask: 1u32,
         iItem: (*d).n,
@@ -741,11 +729,7 @@ unsafe fn make_filters(h: *mut c_void, d: *mut PlantChooser) {
         while (i < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
             {
                 let mut title: [u16; 32] = [0; 32];
-                wide(
-                    &raw mut title as *mut u16,
-                    ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
-                    WATER_CHOICES[i as usize],
-                );
+                wide_source(&mut title, WATER_CHOICES[i as usize]);
                 title[0] = towupper(title[0]);
                 add_option(h, 11, &raw mut title as *mut u16);
             }
@@ -842,11 +826,7 @@ unsafe fn load_filters(h: *mut c_void, d: *mut PlantChooser) {
     (*d).busy = true;
     let f: *mut Json = criteria();
     let mut value: [u16; 256] = [0; 256];
-    wide(
-        &raw mut value as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(f, c"query".as_ptr().cast_mut()),
-    );
+    write_wide(&mut value, PlanRef::from_raw(f).text(c"query"));
     SetDlgItemTextW(h, 10, &raw mut value as *mut u16);
     {
         let mut i: i32 = 0;
@@ -1165,11 +1145,7 @@ unsafe fn select_plant(h: *mut c_void, d: *mut PlantChooser) {
             get((*d).selected, c"plant".as_ptr().cast_mut()),
             &raw mut hint as *mut i8,
         );
-        wide(
-            &raw mut title as *mut u16,
-            ((size_of::<[u16; 1536]>() / size_of::<u16>()) as i32),
-            &raw mut hint as *mut i8,
-        );
+        write_wide(&mut title, fixed_cstr(&hint));
         SetDlgItemTextW(h, 22, &raw mut title as *mut u16);
         preview_asset(&raw mut (*d).preview, (*d).selected, LIB_OBJECT);
     } else {
@@ -1285,9 +1261,8 @@ unsafe fn fill_plants(h: *mut c_void, d: *mut PlantChooser) {
                 };
                 (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32);
                 let mut title: [u16; 180] = [0; 180];
-                wide(
-                    &raw mut title as *mut u16,
-                    ((size_of::<[u16; 180]>() / size_of::<u16>()) as i32),
+                wide_source(
+                    &mut title,
                     text(
                         sp,
                         if (scientific as i32) != 0 {
@@ -1695,11 +1670,7 @@ unsafe fn grow_examples(h: *mut c_void, g: *mut GrowDialog, years: i32, input: b
                 let sp: *mut Json = (*g).sample[i as usize];
                 let mut buf: [u16; 160] = [0; 160];
                 if ((SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32) <= i) {
-                    wide(
-                        &raw mut buf as *mut u16,
-                        ((size_of::<[u16; 160]>() / size_of::<u16>()) as i32),
-                        text(sp, c"name".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut buf, PlanRef::from_raw(sp).text(c"name"));
                     let mut entry: tagLVITEMW = tagLVITEMW {
                         mask: 1u32,
                         iItem: i,
@@ -1711,11 +1682,7 @@ unsafe fn grow_examples(h: *mut c_void, g: *mut GrowDialog, years: i32, input: b
                 let s: V = plant_size(PlanRef::from_raw(sp), (*g).years as f64);
                 let mut size: [i8; 64] = [0; 64];
                 plant_size_text(&raw mut size as *mut i8, s.y);
-                wide(
-                    &raw mut buf as *mut u16,
-                    ((size_of::<[u16; 160]>() / size_of::<u16>()) as i32),
-                    &raw mut size as *mut i8,
-                );
+                write_wide(&mut buf, fixed_cstr(&size));
                 {
                     let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 1;
@@ -1728,11 +1695,7 @@ unsafe fn grow_examples(h: *mut c_void, g: *mut GrowDialog, years: i32, input: b
                     );
                 }
                 plant_size_text(&raw mut size as *mut i8, s.x);
-                wide(
-                    &raw mut buf as *mut u16,
-                    ((size_of::<[u16; 160]>() / size_of::<u16>()) as i32),
-                    &raw mut size as *mut i8,
-                );
+                write_wide(&mut buf, fixed_cstr(&size));
                 {
                     let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 2;
@@ -1971,11 +1934,7 @@ unsafe extern "C" fn plant_card(
     r.top = top.bottom + 6;
     InflateRect(&raw mut r, -8i32, -4i32);
     let mut body: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut body as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        text(sp, c"description".as_ptr().cast_mut()),
-    );
+    write_wide(&mut body, PlanRef::from_raw(sp).text(c"description"));
     SetTextColor(
         dc,
         ((((43u8 as i32) | (((42u8 as u16) as i32) << 8)) as u32) | ((38u8 as u32) << 16)),

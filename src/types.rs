@@ -1998,11 +1998,161 @@ fn fixed_keys_always_leave_space_for_nul() {
     assert_eq!(fixed_text::<4>(c"ab"), [97, 98, 0, 0]);
 }
 
-#[inline]
-pub unsafe extern "C" fn wide(out: *mut u16, size: i32, s: *mut i8) {
-    if size > 0 && MultiByteToWideChar(65001u32, 0u32, s, -1i32, out, size) == 0 {
-        (*out.offset(0isize)) = 0u16;
+/// Borrow a fixed native text buffer, never reading past its last byte. A
+/// missing terminator is treated as an empty value.
+pub fn fixed_cstr(buffer: &[i8]) -> &std::ffi::CStr {
+    // SAFETY: i8 and u8 have identical layout and all bit patterns are valid.
+    // This shared view has the length and lifetime of the original slice.
+    let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), buffer.len()) };
+    std::ffi::CStr::from_bytes_until_nul(bytes).unwrap_or(c"")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum WideMode {
+    Exact,
+    Label,
+}
+
+/// Decode using Windows' replacement behavior, including for incomplete tails.
+pub(crate) fn windows_units(text: &std::ffi::CStr) -> impl Iterator<Item = u16> + '_ {
+    text.to_bytes().utf8_chunks().flat_map(|chunk| {
+        chunk
+            .valid()
+            .encode_utf16()
+            .chain((!chunk.invalid().is_empty()).then_some(0xfffd))
+    })
+}
+
+/// Convert text for Windows without borrowing uninitialized output as u16.
+/// An editable value must fit in full. A display label may end in an ellipsis.
+fn encode_wide<T>(out: &mut [T], text: &std::ffi::CStr, mode: WideMode, store: impl Fn(u16) -> T) {
+    if out.is_empty() {
+        return;
     }
+    let bytes = text.to_bytes();
+    let units = || windows_units(text);
+    let fits = bytes.len() < out.len() || units().take(out.len()).count() < out.len();
+    if !fits && (mode == WideMode::Exact || out.len() == 1) {
+        out[0] = store(0);
+        return;
+    }
+    let room = out.len() - if fits { 1 } else { 2 };
+    let mut used = 0;
+    let mut high = false;
+    for unit in units().take(room) {
+        out[used] = store(unit);
+        used += 1;
+        high = (0xd800..=0xdbff).contains(&unit);
+    }
+    if !fits {
+        if high {
+            used -= 1;
+        }
+        out[used] = store(0x2026);
+        used += 1;
+    }
+    out[used] = store(0);
+}
+
+pub fn write_wide(out: &mut [u16], text: &std::ffi::CStr) {
+    encode_wide(out, text, WideMode::Exact, std::convert::identity)
+}
+
+pub fn write_wide_label(out: &mut [u16], text: &std::ffi::CStr) {
+    encode_wide(out, text, WideMode::Label, std::convert::identity)
+}
+
+/// # Safety
+/// Input must be null or terminated and readable for the call, disjoint from out.
+pub unsafe fn wide_source(out: &mut [u16], s: *const i8) {
+    // SAFETY: this borrow of the legacy input ends with the conversion.
+    let text = if s.is_null() {
+        c""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(s) }
+    };
+    write_wide(out, text);
+}
+
+/// # Safety
+/// Input must be null or terminated and readable for the call, disjoint from out.
+pub(crate) unsafe fn label_source(out: &mut [u16], s: *const i8) {
+    // SAFETY: this borrow of the legacy input ends with the conversion.
+    let text = if s.is_null() {
+        c""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(s) }
+    };
+    write_wide_label(out, text);
+}
+
+/// # Safety
+/// A non-null output has room for size units, possibly uninitialized. Input
+/// must be null or terminated, readable and disjoint from the output.
+unsafe fn native_wide(out: *mut u16, size: i32, s: *const i8, mode: WideMode) {
+    use std::mem::MaybeUninit;
+    if out.is_null() || size <= 0 {
+        return;
+    }
+    // SAFETY: each borrow lasts for this call only. Output is write-only.
+    let text = if s.is_null() {
+        c""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(s) }
+    };
+    let dst =
+        unsafe { std::slice::from_raw_parts_mut(out.cast::<MaybeUninit<u16>>(), size as usize) };
+    encode_wide(dst, text, mode, MaybeUninit::new);
+}
+
+/// # Safety
+/// The non-null buffers must be disjoint. The source is terminated, and
+/// the destination must be writable for size units.
+pub unsafe extern "C" fn wide(out: *mut u16, size: i32, s: *const i8) {
+    // SAFETY: the legacy caller supplies both extents.
+    unsafe { native_wide(out, size, s, WideMode::Exact) }
+}
+
+/// # Safety
+/// The non-null buffers must be disjoint. The source is terminated, and
+/// the destination must be writable for size units.
+#[no_mangle]
+pub unsafe extern "C" fn wide_label(out: *mut u16, size: i32, s: *const i8) {
+    // SAFETY: the native caller supplies both extents.
+    unsafe { native_wide(out, size, s, WideMode::Label) }
+}
+
+#[test]
+fn windows_text_clips_only_labels_and_preserves_surrogate_pairs() {
+    let text = c"a\u{1f3e0}bc";
+    for size in 0..=7 {
+        let mut label = [0x5555; 8];
+        let mut path = label;
+        write_wide_label(&mut label[..size], text);
+        write_wide(&mut path[..size], text);
+        assert_eq!((label[size], path[size]), (0x5555, 0x5555));
+        if size == 0 {
+            continue;
+        }
+        let shown = |s: &[u16]| {
+            let end = s.iter().position(|&c| c == 0).unwrap();
+            String::from_utf16(&s[..end]).unwrap()
+        };
+        assert_eq!(shown(&path), if size >= 6 { "a\u{1f3e0}bc" } else { "" });
+        let expected = [
+            "",
+            "",
+            "\u{2026}",
+            "a\u{2026}",
+            "a\u{2026}",
+            "a\u{1f3e0}\u{2026}",
+            "a\u{1f3e0}bc",
+            "a\u{1f3e0}bc",
+        ];
+        assert_eq!(shown(&label), expected[size]);
+    }
+    assert_eq!(fixed_cstr(&[97, 98]), c"");
+    assert_eq!(fixed_cstr(&[97, 0, 98]), c"a");
 }
 
 #[repr(C)]

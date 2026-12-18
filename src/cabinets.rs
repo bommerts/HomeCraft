@@ -5247,11 +5247,7 @@ unsafe fn face_show(d: *mut FaceEditor) {
                     let mut label: [u16; 520] = [0; 520];
                     let mut name: [u16; 320] = [0; 320];
                     let mut size: [u16; 96] = [0; 96];
-                    wide(
-                        &raw mut size as *mut u16,
-                        ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
-                        &raw mut length0 as *mut i8,
-                    );
+                    write_wide(&mut size, fixed_cstr(&length0));
                     face_name(r, &raw mut name as *mut u16);
                     swprintf(
                         &raw mut label as *mut u16,

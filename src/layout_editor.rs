@@ -312,16 +312,8 @@ unsafe extern "C" fn output_preview(
     if !s.is_null() {
         let mut number0: [u16; 128] = [0; 128];
         let mut title: [u16; 512] = [0; 512];
-        wide(
-            &raw mut number0 as *mut u16,
-            ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-            text(s, c"number".as_ptr().cast_mut()),
-        );
-        wide(
-            &raw mut title as *mut u16,
-            ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-            text(s, c"name".as_ptr().cast_mut()),
-        );
+        write_wide(&mut number0, PlanRef::from_raw(s).text(c"number"));
+        write_wide(&mut title, PlanRef::from_raw(s).text(c"name"));
         let frame: PaperFrame = sheet_frame(layout, s);
         let area: tagRECT = fit_rect(r, frame, 1.0f64, v(0.0f64, 0.0f64));
         let ok: bool = draw_output(
@@ -737,11 +729,7 @@ unsafe extern "C" fn preview_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) 
                 c"Unavailable view or item".as_ptr().cast_mut()
             },
         );
-        wide(
-            &raw mut buf as *mut u16,
-            ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-            &raw mut info as *mut i8,
-        );
+        write_wide(&mut buf, fixed_cstr(&info));
         SetDlgItemTextW(h, 11, &raw mut buf as *mut u16);
         return 1i64;
     }
@@ -1325,11 +1313,7 @@ unsafe fn sheet_status(e: *mut SheetEditor, ok: bool) {
         selected_count0(e),
         tip,
     );
-    wide(
-        &raw mut wide0 as *mut u16,
-        ((size_of::<[u16; 1200]>() / size_of::<u16>()) as i32),
-        &raw mut hint as *mut i8,
-    );
+    write_wide(&mut wide0, fixed_cstr(&hint));
     SetDlgItemTextW((*e).owner, 26, &raw mut wide0 as *mut u16);
 }
 
@@ -1385,11 +1369,7 @@ unsafe fn reload_sheet(e: *mut SheetEditor) {
                                     text(r, c"name".as_ptr().cast_mut()),
                                 );
                             }
-                            wide(
-                                &raw mut w as *mut u16,
-                                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                                &raw mut buf as *mut i8,
-                            );
+                            write_wide(&mut w, fixed_cstr(&buf));
                             ((SendMessageW(list, 384u32, 0u64, (&raw mut w as *mut u16) as i64)
                                 as u32) as i32);
                         }
@@ -4425,11 +4405,7 @@ unsafe fn pop_command(m: *mut c_void, cmd: i32, caption: *mut u16, enabled: bool
         return;
     }
     if caption.is_null() {
-        wide(
-            &raw mut w as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            action_name(cmd),
-        );
+        wide_source(&mut w, action_name(cmd));
     }
     AppendMenuW(
         m,
@@ -5665,11 +5641,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
             while cmd <= LY_REVISIONS {
                 {
                     let mut name: [u16; 256] = [0; 256];
-                    wide(
-                        &raw mut name as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                        action_name(cmd),
-                    );
+                    wide_source(&mut name, action_name(cmd));
                     ((SendMessageW(
                         GetDlgItem(h, 35),
                         323u32,
@@ -5697,11 +5669,7 @@ unsafe extern "C" fn sheet_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
                             c"".as_ptr().cast_mut()
                         },
                     );
-                    wide(
-                        &raw mut name as *mut u16,
-                        ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-                        &raw mut label as *mut i8,
-                    );
+                    write_wide(&mut name, fixed_cstr(&label));
                     ((SendMessageW(
                         GetDlgItem(h, 24),
                         323u32,

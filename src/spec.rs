@@ -331,11 +331,7 @@ unsafe fn collect_first(ui: *mut Inspector, fields: *mut Json) {
 
 unsafe fn matching(ui: *mut Inspector, m: *mut Json) -> *mut Setting {
     let mut label: [u16; 256] = [0; 256];
-    wide(
-        &raw mut label as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(m, c"label".as_ptr().cast_mut()),
-    );
+    write_wide(&mut label, PlanRef::from_raw(m).text(c"label"));
     {
         let mut i: i32 = 0;
         while i < (*ui).count {

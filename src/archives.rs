@@ -576,8 +576,7 @@ pub unsafe extern "C" fn window_placement(
 }
 
 fn scale(value: i32, dpi: i32, base: i32) -> i32 {
-    // SAFETY: MulDiv only takes numbers and reports every overflow as -1.
-    unsafe { MulDiv(value, dpi, base) }
+    MulDiv(value, dpi, base)
 }
 
 // Preserve the requested size across scale changes, while fitting the window

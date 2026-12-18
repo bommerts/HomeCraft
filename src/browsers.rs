@@ -297,11 +297,7 @@ pub unsafe extern "C" fn library_match(
             c"".as_ptr().cast_mut()
         },
     );
-    wide(
-        &raw mut folder as *mut u16,
-        ((size_of::<[u16; 1536]>() / size_of::<u16>()) as i32),
-        &raw mut data as *mut i8,
-    );
+    write_wide(&mut folder, fixed_cstr(&data));
     let mut code: [i8; 80] = [
         0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -349,11 +345,7 @@ pub unsafe extern "C" fn library_match(
             i += 1;
         }
     }
-    wide(
-        &raw mut hay as *mut u16,
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        &raw mut data as *mut i8,
-    );
+    write_wide(&mut hay, fixed_cstr(&data));
     {
         let mut i: i32 = 0;
         while hay[i as usize] != 0 {
@@ -1436,9 +1428,8 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
     (*f).stamp = stamp;
     let m: *mut Json = paint_current();
     let mut name: [u16; 512] = [0; 512];
-    wide(
-        &raw mut name as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut name,
         if !m.is_null() {
             text(m, c"name".as_ptr().cast_mut())
         } else {
@@ -1550,11 +1541,7 @@ unsafe fn update_strip(b: *mut Browser, force: bool) {
                 if item.is_null() {
                     break 'cycle2;
                 }
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    text(item, c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(item).text(c"name"));
                 SetWindowTextW((*f).recent[i as usize], &raw mut name as *mut u16);
                 InvalidateRect((*f).recent[i as usize], null_mut::<tagRECT>(), 1);
                 (*f).count += 1;
@@ -1641,11 +1628,7 @@ unsafe fn new_row(
     setstr(r, c"id".as_ptr().cast_mut(), key);
     setstr(r, c"label".as_ptr().cast_mut(), label);
     let mut title: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        label,
-    );
+    wide_source(&mut title, label);
     let mut t: tagTVINSERTSTRUCTW = zeroed::<tagTVINSERTSTRUCTW>();
     t.hParent = if !parent.is_null() {
         handle_of(b, parent)
@@ -1678,17 +1661,12 @@ unsafe fn match_label(b: *mut Browser, label: *mut i8, extra: *mut i8) -> bool {
         return true;
     }
     let mut buf: [u16; 1400] = [0; 1400];
-    wide(
-        &raw mut buf as *mut u16,
-        ((size_of::<[u16; 1400]>() / size_of::<u16>()) as i32),
-        label,
-    );
+    wide_source(&mut buf, label);
     if contains(&raw mut buf as *mut u16, &raw mut (*b).query as *mut u16) {
         return true;
     }
-    wide(
-        &raw mut buf as *mut u16,
-        ((size_of::<[u16; 1400]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut buf,
         if !extra.is_null() {
             extra
         } else {
@@ -3544,11 +3522,7 @@ unsafe fn property_load(b: *mut Browser, m: *mut Json) {
                     {
                         let item: *mut Json = at(list, i);
                         let mut label: [u16; 512] = [0; 512];
-                        wide(
-                            &raw mut label as *mut u16,
-                            ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                            text(item, c"label".as_ptr().cast_mut()),
-                        );
+                        write_wide(&mut label, PlanRef::from_raw(item).text(c"label"));
                         let index: i32 =
                             (SendMessageW(input, 323u32, 0u64, (&raw mut label as *mut u16) as i64)
                                 as u32) as i32;
@@ -3573,11 +3547,7 @@ unsafe fn property_load(b: *mut Browser, m: *mut Json) {
         let mut raw: [i8; 4096] = [0; 4096];
         let mut label: [u16; 1024] = [0; 1024];
         property_value(m, &raw mut raw as *mut i8);
-        wide(
-            &raw mut label as *mut u16,
-            ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-            &raw mut raw as *mut i8,
-        );
+        write_wide(&mut label, fixed_cstr(&raw));
         SetWindowTextW(
             input,
             if (mixed as i32) != 0 {
@@ -5544,11 +5514,7 @@ unsafe fn cost_action(row: *mut Json) {
         return;
     }
     let mut category: [u16; 256] = [0; 256];
-    wide(
-        &raw mut category as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(row, c"category".as_ptr().cast_mut()),
-    );
+    write_wide(&mut category, PlanRef::from_raw(row).text(c"category"));
     dispatch_browser(if (panel_floor_scope() as i32) != 0 {
         COST_FLOOR
     } else {
@@ -5799,11 +5765,7 @@ unsafe fn palette_detail(b: *mut Browser, index: i32) {
     let mut hint: [u16; 768] = [0; 768];
     let mut detail: [u16; 1400] = [0; 1400];
     toolbar_child_info(key, &raw mut label as *mut u16, true, null_mut::<bool>());
-    wide(
-        &raw mut hint as *mut u16,
-        ((size_of::<[u16; 768]>() / size_of::<u16>()) as i32),
-        text(a, c"hint".as_ptr().cast_mut()),
-    );
+    write_wide(&mut hint, PlanRef::from_raw(a).text(c"hint"));
     swprintf(
         &raw mut detail as *mut u16,
         (((size_of::<[u16; 1400]>() / size_of::<u16>()) as i32) as usize),
@@ -5911,9 +5873,8 @@ unsafe fn palette_update(b: *mut Browser) {
         palette_width(b);
     }
     let mut label: [u16; 256] = [0; 256];
-    wide(
-        &raw mut label as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut label,
         if !family.is_null() {
             text(family, c"label".as_ptr().cast_mut())
         } else {
@@ -6360,11 +6321,7 @@ unsafe fn show_frame(b: *mut Browser, time: f64) {
     let mut length_text: [i8; 64] = [0; 64];
     let mut distance_text: [u16; 128] = [0; 128];
     plan_length(&raw mut length_text as *mut i8, (*r).length, plan());
-    wide(
-        &raw mut distance_text as *mut u16,
-        ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-        &raw mut length_text as *mut i8,
-    );
+    write_wide(&mut distance_text, fixed_cstr(&length_text));
     swprintf(
         &raw mut msg as *mut u16,
         (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
@@ -6692,16 +6649,8 @@ fn catalog_order(a: PlanRef<'_>, b: PlanRef<'_>) -> std::cmp::Ordering {
     // SAFETY: wide writes at most the supplied capacity, ending with zero.
     // CompareStringEx borrows the two completed labels for this call.
     let n = unsafe {
-        wide(
-            x.as_mut_ptr(),
-            x.len() as i32,
-            a.text(c"label").as_ptr().cast_mut(),
-        );
-        wide(
-            y.as_mut_ptr(),
-            y.len() as i32,
-            b.text(c"label").as_ptr().cast_mut(),
-        );
+        write_wide(&mut x, a.text(c"label"));
+        write_wide(&mut y, b.text(c"label"));
         CompareStringEx(
             null_mut(),
             1,
@@ -6844,11 +6793,7 @@ unsafe fn catalog_collect(b: *mut Browser) {
                 (SendMessageW((*b).tree, (4352 + 21) as u32, 0u64, &raw mut sort as i64) as i32);
                 let mut title: [u16; 1024] = [0; 1024];
                 let mut line: [u16; 1100] = [0; 1100];
-                wide(
-                    &raw mut title as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    text(r, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut title, PlanRef::from_raw(r).text(c"label"));
                 swprintf(
                     &raw mut line as *mut u16,
                     (((size_of::<[u16; 1100]>() / size_of::<u16>()) as i32) as usize),
@@ -7177,11 +7122,7 @@ unsafe fn catalog_buttons(b: *mut Browser, count0: i32) {
         },
     );
     let mut text0: [u16; 2048] = [0; 2048];
-    wide(
-        &raw mut text0 as *mut u16,
-        ((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32),
-        &raw mut chip as *mut i8,
-    );
+    write_wide(&mut text0, fixed_cstr(&chip));
     swprintf(
         &raw mut title as *mut u16,
         (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
@@ -7261,10 +7202,9 @@ unsafe fn catalog_results(b: *mut Browser) {
     {
         let mut i: i32 = 0;
         while i < count((*c).terms_list) {
-            wide(
-                (&raw mut terms as *mut [u16; 512]).offset(i as isize) as *mut u16,
-                512,
-                str(at((*c).terms_list, i)),
+            write_wide(
+                &mut terms[i as usize],
+                PlanRef::from_raw(at((*c).terms_list, i)).as_text(),
             );
             i += 1;
         }
@@ -7342,11 +7282,7 @@ unsafe fn catalog_results(b: *mut Browser) {
                 }
                 let mut label: [u16; 1024] = [0; 1024];
                 let mut name: [u16; 1032] = [0; 1032];
-                wide(
-                    &raw mut label as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    text(r, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut label, PlanRef::from_raw(r).text(c"label"));
                 swprintf(
                     &raw mut name as *mut u16,
                     (((size_of::<[u16; 1032]>() / size_of::<u16>()) as i32) as usize),
@@ -7375,11 +7311,7 @@ unsafe fn catalog_results(b: *mut Browser) {
                 if !(*c).tiles {
                     let mut size: [i8; 256] = [0; 256];
                     asset_size(&raw mut size as *mut i8, item, source);
-                    wide(
-                        &raw mut label as *mut u16,
-                        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                        &raw mut size as *mut i8,
-                    );
+                    write_wide(&mut label, fixed_cstr(&size));
                     {
                         let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 1;
@@ -8451,11 +8383,7 @@ unsafe fn preview_selection(b: *mut Browser) {
         }
     }
     if (*b).walk.is_null() {
-        wide(
-            &raw mut label as *mut u16,
-            ((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32),
-            &raw mut detail as *mut i8,
-        );
+        write_wide(&mut label, fixed_cstr(&detail));
         SetWindowTextW((*b).info, &raw mut label as *mut u16);
     }
     if !(*b).value.is_null() {
@@ -8906,11 +8834,7 @@ unsafe fn project_action(b: *mut Browser, r: *mut Json, cmd: i32) {
         } else if cmd == PB_DELETE {
             let mut name: [u16; 320] = [0; 320];
             let mut question: [u16; 512] = [0; 512];
-            wide(
-                &raw mut name as *mut u16,
-                ((size_of::<[u16; 320]>() / size_of::<u16>()) as i32),
-                text(cam, c"name".as_ptr().cast_mut()),
-            );
+            write_wide(&mut name, PlanRef::from_raw(cam).text(c"name"));
             swprintf(
                 &raw mut question as *mut u16,
                 (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
@@ -8962,11 +8886,7 @@ unsafe fn object_credits(item: *mut Json) {
     let mut info: [i8; 2048] = [0; 2048];
     let mut message: [u16; 2048] = [0; 2048];
     format_utf8!(((&raw mut info) as *mut i8), size_of::<[i8; 2048]>(), c"%s\n%s by %s%s%s\n\nSweet Home 3D / %s 1.9.3\n%s\n%s\n\n%s\n%s\n\nOpen Architect contributors adapted the geometry, finishes and plan symbol. The model keeps its original license.".as_ptr().cast_mut(), text(item, c"name".as_ptr().cast_mut()), text(item, c"original".as_ptr().cast_mut()), text(item, c"creator".as_ptr().cast_mut()), (if (((*url) as i32) != 0) { c"\n".as_ptr().cast_mut() } else { c"".as_ptr().cast_mut() }), url, pack, text(source, c"credit".as_ptr().cast_mut()), text(source, c"url".as_ptr().cast_mut()), text(source, c"license".as_ptr().cast_mut()), text(source, c"terms".as_ptr().cast_mut()));
-    wide(
-        &raw mut message as *mut u16,
-        ((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32),
-        &raw mut info as *mut i8,
-    );
+    write_wide(&mut message, fixed_cstr(&info));
     native_prompt(
         app().main.get(),
         &raw mut message as *mut u16,
@@ -9206,11 +9126,7 @@ unsafe fn menu(b: *mut Browser, pt: tagPOINT, context: bool) {
                         }
                     }
                     let mut label: [u16; 256] = [0; 256];
-                    wide(
-                        &raw mut label as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                        text(f, c"label".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut label, PlanRef::from_raw(f).text(c"label"));
                     AppendMenuW(
                         families_menu,
                         (0 | (if palette_current() == f { 8 } else { 0 })) as u32,
@@ -10777,10 +10693,9 @@ unsafe fn catalog_filters(b: *mut Browser) {
             {
                 let mut term: [u16; 512] = [0; 512];
                 let mut entry: [u16; 528] = [0; 528];
-                wide(
-                    &raw mut term as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    str(at((*c).terms_list, i)),
+                write_wide(
+                    &mut term,
+                    PlanRef::from_raw(at((*c).terms_list, i)).as_text(),
                 );
                 swprintf(
                     &raw mut entry as *mut u16,

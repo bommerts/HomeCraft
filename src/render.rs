@@ -3108,11 +3108,7 @@ unsafe fn preview_path(h: *mut c_void, p: *mut Preview, index: i32) {
         let mut len: [i8; 64] = [0; 64];
         plan_length(&raw mut len as *mut i8, (*p).route.length, plan());
         let mut width: [u16; 96] = [0; 96];
-        wide(
-            &raw mut width as *mut u16,
-            ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
-            &raw mut len as *mut i8,
-        );
+        write_wide(&mut width, fixed_cstr(&len));
         swprintf(
             &raw mut value as *mut u16,
             (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
@@ -3199,18 +3195,11 @@ unsafe fn path_list(h: *mut c_void, p: *mut Preview, mut index: i32) {
                 let mut name: [u16; 512] = [0; 512];
                 let mut floor0: [u16; 256] = [0; 256];
                 let mut label: [u16; 800] = [0; 800];
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    text(walk, c"name".as_ptr().cast_mut()),
-                );
-                wide(
-                    &raw mut floor0 as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(
-                        find_id(levels, text(walk, c"levelId".as_ptr().cast_mut())),
-                        c"name".as_ptr().cast_mut(),
-                    ),
+                write_wide(&mut name, PlanRef::from_raw(walk).text(c"name"));
+                write_wide(
+                    &mut floor0,
+                    PlanRef::from_raw(find_id(levels, text(walk, c"levelId".as_ptr().cast_mut())))
+                        .text(c"name"),
                 );
                 swprintf(
                     &raw mut label as *mut u16,
@@ -3257,70 +3246,68 @@ unsafe extern "C" fn paths_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) ->
         ((0usize + size_of::<i64>() + size_of::<*mut c_void>()) as i32),
     ) as *mut Preview);
     if msg == 272u32 {
-        static anchors: [DialogAnchor; 15] = unsafe {
-            [
-                DialogAnchor {
-                    id: 10,
-                    flags: GROW_Y,
-                },
-                DialogAnchor {
-                    id: 12,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 13,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 14,
-                    flags: GROW_X | GROW_Y,
-                },
-                DialogAnchor {
-                    id: 15,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 16,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 17,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 18,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 19,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 20,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 21,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 22,
-                    flags: MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 23,
-                    flags: GROW_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 1,
-                    flags: MOVE_X | MOVE_Y,
-                },
-                DialogAnchor {
-                    id: 2,
-                    flags: MOVE_X | MOVE_Y,
-                },
-            ]
-        };
+        static anchors: [DialogAnchor; 15] = [
+            DialogAnchor {
+                id: 10,
+                flags: GROW_Y,
+            },
+            DialogAnchor {
+                id: 12,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 13,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 14,
+                flags: GROW_X | GROW_Y,
+            },
+            DialogAnchor {
+                id: 15,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 16,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 17,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 18,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 19,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 20,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 21,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 22,
+                flags: MOVE_Y,
+            },
+            DialogAnchor {
+                id: 23,
+                flags: GROW_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 1,
+                flags: MOVE_X | MOVE_Y,
+            },
+            DialogAnchor {
+                id: 2,
+                flags: MOVE_X | MOVE_Y,
+            },
+        ];
         p = lp as *mut Preview;
         SetWindowLongPtrW(
             h,

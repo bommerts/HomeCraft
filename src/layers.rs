@@ -1066,11 +1066,7 @@ unsafe fn change_set(which: i32, copy_name: bool, key: *mut i8) {
         }
         let mut name: [u16; 320] = [0; 320];
         let mut message: [u16; 512] = [0; 512];
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 320]>() / size_of::<u16>()) as i32),
-            text(active, c"name".as_ptr().cast_mut()),
-        );
+        write_wide(&mut name, PlanRef::from_raw(active).text(c"name"));
         swprintf(
             &raw mut message as *mut u16,
             (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
@@ -2108,11 +2104,7 @@ unsafe fn delete_totals(h: *mut c_void, d: *mut DeleteDialog) {
                 {
                     let mut title: [u16; 256] = [0; 256];
                     let mut label: [u16; 320] = [0; 320];
-                    wide(
-                        &raw mut title as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                        text(r, c"group".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut title, PlanRef::from_raw(r).text(c"group"));
                     swprintf(
                         &raw mut label as *mut u16,
                         (((size_of::<[u16; 320]>() / size_of::<u16>()) as i32) as usize),
@@ -2214,21 +2206,13 @@ unsafe fn delete_fill(h: *mut c_void, d: *mut DeleteDialog) {
                 };
                 if last.is_null() || !(strcmp(last, text(row, c"group".as_ptr().cast_mut())) == 0) {
                     last = text(row, c"group".as_ptr().cast_mut());
-                    wide(
-                        &raw mut label as *mut u16,
-                        ((size_of::<[u16; 350]>() / size_of::<u16>()) as i32),
-                        last,
-                    );
+                    wide_source(&mut label, last);
                     item.iItem = SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32;
                     item.lParam = -1i32 as i64;
                     group =
                         SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut item as i64) as i32;
                 }
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 325]>() / size_of::<u16>()) as i32),
-                    text(row, c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(row).text(c"name"));
                 swprintf(
                     &raw mut label as *mut u16,
                     (((size_of::<[u16; 350]>() / size_of::<u16>()) as i32) as usize),
@@ -2774,11 +2758,7 @@ unsafe fn layer_value(row: *mut Json, k: i32, buf: *mut i8) -> *mut i8 {
 
 unsafe fn layer_match(query: *mut u16, name: *mut i8) -> bool {
     let mut s: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut s as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        name,
-    );
+    wide_source(&mut s, name);
     return ((*query) == 0
         || FindNLSStringEx(
             null_mut::<u16>(),
@@ -3120,11 +3100,7 @@ unsafe fn layer_grid_status(h: *mut c_void, p: *mut LayerPanel) {
         );
     }
     let mut label: [u16; 1100] = [0; 1100];
-    wide(
-        &raw mut label as *mut u16,
-        ((size_of::<[u16; 1100]>() / size_of::<u16>()) as i32),
-        &raw mut message as *mut i8,
-    );
+    write_wide(&mut label, fixed_cstr(&message));
     SetDlgItemTextW(h, 21, &raw mut label as *mut u16);
 }
 
@@ -3264,11 +3240,7 @@ pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
         while i < count(all) {
             {
                 let mut name: [u16; 512] = [0; 512];
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    text(at(all, i), c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(at(all, i)).text(c"name"));
                 SendMessageW(combo, 323u32, 0u64, (&raw mut name as *mut u16) as i64);
                 if !layout
                     && (is(
@@ -3314,9 +3286,8 @@ pub unsafe extern "C" fn refresh_layer_panel(h: *mut c_void) {
                             let field: i32 = (*p).columns[j as usize];
                             let check: bool =
                                 field == LC_PLAN || field == LC_3D || field == LC_LOCK;
-                            wide(
-                                &raw mut value as *mut u16,
-                                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                            wide_source(
+                                &mut value,
                                 if (check as i32) != 0 {
                                     c"".as_ptr().cast_mut()
                                 } else {

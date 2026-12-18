@@ -2364,11 +2364,7 @@ unsafe fn select_profile(h: *mut c_void, d: *mut ProfilePicker) {
             &raw mut width as *mut u16,
             num((*d).choice, c"depth".as_ptr().cast_mut()),
         );
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            text((*d).choice, c"label".as_ptr().cast_mut()),
-        );
+        write_wide(&mut name, PlanRef::from_raw((*d).choice).text(c"label"));
         swprintf(
             &raw mut message as *mut u16,
             (((size_of::<[u16; 520]>() / size_of::<u16>()) as i32) as usize),
@@ -2415,11 +2411,7 @@ unsafe fn profile_folder(h: *mut c_void, d: *mut ProfilePicker) {
                     }
                 }
                 let mut name: [u16; 256] = [0; 256];
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(pr, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(pr).text(c"label"));
                 let mut item: tagLVITEMW = tagLVITEMW {
                     mask: ((1 | 2) | 4) as u32,
                     iItem: SendMessageW(list, (4096 + 4) as u32, 0u64, 0i64) as i32,
@@ -2478,11 +2470,7 @@ unsafe fn profile_tiles(h: *mut c_void, d: *mut ProfilePicker) {
             {
                 let pr: *mut Json = at((*d).profiles, i);
                 let mut folder: [u16; 128] = [0; 128];
-                wide(
-                    &raw mut folder as *mut u16,
-                    ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-                    text(pr, c"folder".as_ptr().cast_mut()),
-                );
+                write_wide(&mut folder, PlanRef::from_raw(pr).text(c"folder"));
                 let mut pos: i32 = (SendMessageW(
                     folders,
                     418u32,
@@ -3350,11 +3338,7 @@ unsafe fn trim_update(d: *mut TrimEditor) {
         trim_length(&raw mut width as *mut u16, depth);
         trim_length(&raw mut size as *mut u16, section0.top - section0.bottom);
         if (*d).covering {
-            wide(
-                &raw mut name as *mut u16,
-                ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                text(item, c"name".as_ptr().cast_mut()),
-            );
+            write_wide(&mut name, PlanRef::from_raw(item).text(c"name"));
             trim_length(
                 &raw mut base as *mut u16,
                 num(item, c"bottom".as_ptr().cast_mut()),
@@ -3365,13 +3349,13 @@ unsafe fn trim_update(d: *mut TrimEditor) {
             );
             swprintf(  &raw mut details  as *mut u16 , (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%ls\r\nBottom above floor    %ls\r\nHeight    %ls\r\n%ls    %ls\r\nThickness    %ls"),   &raw mut name  as *mut u16 ,   &raw mut base  as *mut u16 ,   &raw mut size  as *mut u16 ,  if  num(item, c"height".as_ptr().cast_mut()) > 0.0f64  { wide_ptr!("Fixed height") } else { wide_ptr!("Gap below ceiling") } ,  if  num(item, c"height".as_ptr().cast_mut()) > 0.0f64  { wide_ptr!("") } else { ( &raw mut offset  as *mut u16) } ,   &raw mut width  as *mut u16 );
         } else {
-            wide(
-                &raw mut name as *mut u16,
-                ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                text(
-                    profile_by_id(scene_library(), text(item, c"profile".as_ptr().cast_mut())),
-                    c"label".as_ptr().cast_mut(),
-                ),
+            write_wide(
+                &mut name,
+                PlanRef::from_raw(profile_by_id(
+                    scene_library(),
+                    text(item, c"profile".as_ptr().cast_mut()),
+                ))
+                .text(c"label"),
             );
             trim_length(
                 &raw mut offset as *mut u16,
@@ -3424,14 +3408,9 @@ unsafe fn trim_reload(d: *mut TrimEditor, mut focus: i32) {
                 if (*d).covering {
                     let material0: *mut Json =
                         catalog_material(plan(), text(item, c"material".as_ptr().cast_mut()));
-                    wide(
-                        &raw mut type_ as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                        text(item, c"name".as_ptr().cast_mut()),
-                    );
-                    wide(
-                        &raw mut name as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+                    write_wide(&mut type_, PlanRef::from_raw(item).text(c"name"));
+                    wide_source(
+                        &mut name,
                         if (*text(material0, c"name".as_ptr().cast_mut()) as i32) != 0 {
                             text(material0, c"name".as_ptr().cast_mut())
                         } else {
@@ -3457,14 +3436,12 @@ unsafe fn trim_reload(d: *mut TrimEditor, mut focus: i32) {
                 } else {
                     let pr: *mut Json =
                         profile_by_id(scene_library(), text(item, c"profile".as_ptr().cast_mut()));
-                    wide(
-                        &raw mut type_ as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+                    wide_source(
+                        &mut type_,
                         NAMES[kind_index(PlanRef::from_raw(item)) as usize],
                     );
-                    wide(
-                        &raw mut name as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+                    wide_source(
+                        &mut name,
                         if !pr.is_null() {
                             text(pr, c"label".as_ptr().cast_mut())
                         } else {
@@ -4312,11 +4289,7 @@ unsafe fn edge_update(h: *mut c_void, e: *mut EdgeSelection) {
     let mut text0: [i8; 128] = [0; 128];
     let mut label: [u16; 128] = [0; 128];
     edge_text((*e).points, (*e).hidden, (*e).n, &raw mut text0 as *mut i8);
-    wide(
-        &raw mut label as *mut u16,
-        ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-        &raw mut text0 as *mut i8,
-    );
+    write_wide(&mut label, fixed_cstr(&text0));
     SetDlgItemTextW(h, 14, &raw mut label as *mut u16);
     InvalidateRect(GetDlgItem(h, 11), null_mut::<tagRECT>(), 0);
 }

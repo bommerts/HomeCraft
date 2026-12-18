@@ -1080,9 +1080,8 @@ unsafe fn layer_cells(h: *mut c_void, s: *mut ImportLayers) {
                         .cast_mut();
                 let target: *mut Json = find_id((*s).targets, key);
                 let mut value: [u16; 512] = [0; 512];
-                wide(
-                    &raw mut value as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
+                wide_source(
+                    &mut value,
                     if !target.is_null() {
                         text(target, c"name".as_ptr().cast_mut())
                     } else {
@@ -1202,11 +1201,7 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
             {
                 let source: *mut Json = at((*s).layers, i);
                 let name: *mut i8 = text(source, c"name".as_ptr().cast_mut());
-                wide(
-                    &raw mut value as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    name,
-                );
+                wide_source(&mut value, name);
                 let mut row: tagLVITEMW = tagLVITEMW {
                     mask: 1u32,
                     iItem: i,
@@ -1254,11 +1249,7 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
                         &raw mut _macro_lvi as i64,
                     );
                 }
-                wide(
-                    &raw mut value as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    text(source, c"color".as_ptr().cast_mut()),
-                );
+                write_wide(&mut value, PlanRef::from_raw(source).text(c"color"));
                 {
                     let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 2;
@@ -1278,10 +1269,9 @@ unsafe fn fill_layer_list(h: *mut c_void, s: *mut ImportLayers) {
         let mut i: i32 = 0;
         while i < count((*s).targets) {
             {
-                wide(
-                    &raw mut value as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    text(at((*s).targets, i), c"name".as_ptr().cast_mut()),
+                write_wide(
+                    &mut value,
+                    PlanRef::from_raw(at((*s).targets, i)).text(c"name"),
                 );
                 ((SendMessageW(
                     GetDlgItem(h, 15),

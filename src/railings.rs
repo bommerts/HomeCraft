@@ -2175,11 +2175,7 @@ unsafe extern "C" fn stair_diagram(
     let mut buf: [i8; 256] = [0; 256];
     let mut line: [u16; 256] = [0; 256];
     describe_stair(draft, layout, &raw mut buf as *mut i8);
-    wide(
-        &raw mut line as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        &raw mut buf as *mut i8,
-    );
+    write_wide(&mut line, fixed_cstr(&buf));
     let mut text0: tagRECT = r;
     InflateRect(&raw mut text0, -8i32, -8i32);
     let h: i32 = DrawTextW(

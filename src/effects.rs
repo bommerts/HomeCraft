@@ -1268,8 +1268,7 @@ extern "system" {
 
 /// Logical processors across all processor groups.
 pub(crate) fn active_processors() -> u32 {
-    // SAFETY: a plain query. u16::MAX is ALL_PROCESSOR_GROUPS.
-    unsafe { GetActiveProcessorCount(u16::MAX) }
+    GetActiveProcessorCount(u16::MAX)
 }
 
 struct PoolWork(*mut c_void);

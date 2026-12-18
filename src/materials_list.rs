@@ -4439,17 +4439,12 @@ unsafe fn list_status(h: *mut c_void, e: *mut ListEditor) {
     }
     EnableWindow(GetDlgItem(h, 29), find as i32);
     let mut value: [u16; 256] = [0; 256];
-    wide(
-        &raw mut value as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(r, c"source".as_ptr().cast_mut()),
-    );
+    write_wide(&mut value, PlanRef::from_raw(r).text(c"source"));
     if ((*e).master as i32) != 0 && !get(r, c"_planPrice".as_ptr().cast_mut()).is_null() {
         let mut factor: f64 = 0.0;
         let mut unit: [u16; 32] = [0; 32];
-        wide(
-            &raw mut unit as *mut u16,
-            ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
+        wide_source(
+            &mut unit,
             display_unit(r, units(plan()) >= MM, &raw mut factor),
         );
         swprintf(
@@ -4576,9 +4571,8 @@ unsafe fn fill_list(h: *mut c_void, e: *mut ListEditor, recalculate: bool) {
                     {
                         let c: CostColumn = columns[(*e).order[i as usize] as usize];
                         let mut name: [u16; 120] = [0; 120];
-                        wide(
-                            &raw mut name as *mut u16,
-                            ((size_of::<[u16; 120]>() / size_of::<u16>()) as i32),
+                        wide_source(
+                            &mut name,
                             if ((*e).master as i32) != 0
                                 && strcmp(c.id, c"category".as_ptr().cast_mut()) == 0
                             {
@@ -4685,11 +4679,7 @@ unsafe fn fill_list(h: *mut c_void, e: *mut ListEditor, recalculate: bool) {
                     setnum(g, c"index".as_ptr().cast_mut(), (i + 1) as f64);
                     let mut label: [u16; 256] = [0; 256];
                     let mut title: [u16; 384] = [0; 384];
-                    wide(
-                        &raw mut label as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                        id(g),
-                    );
+                    wide_source(&mut label, id(g));
                     swprintf(
                         &raw mut title as *mut u16,
                         (((size_of::<[u16; 384]>() / size_of::<u16>()) as i32) as usize),
@@ -4724,9 +4714,8 @@ unsafe fn fill_list(h: *mut c_void, e: *mut ListEditor, recalculate: bool) {
                         {
                             let mut buf: [i8; 96] = [0; 96];
                             let mut value: [u16; 4096] = [0; 4096];
-                            wide_label(
-                                &raw mut value as *mut u16,
-                                ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
+                            label_source(
+                                &mut value,
                                 cell_string(
                                     r,
                                     columns[(*e).order[j as usize] as usize],
@@ -4784,11 +4773,7 @@ unsafe fn fill_list(h: *mut c_void, e: *mut ListEditor, recalculate: bool) {
         c"kind".as_ptr().cast_mut(),
         c"report".as_ptr().cast_mut(),
     );
-    wide(
-        &raw mut name as *mut u16,
-        ((size_of::<[u16; 320]>() / size_of::<u16>()) as i32),
-        text((*e).src, c"name".as_ptr().cast_mut()),
-    );
+    write_wide(&mut name, PlanRef::from_raw((*e).src).text(c"name"));
     swprintf(
         &raw mut title as *mut u16,
         (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),
@@ -5012,11 +4997,7 @@ unsafe fn cost_choices(edit: *mut c_void, r: *mut Json, field: *mut i8, initial:
                     }
                 }
                 let mut label: [u16; 512] = [0; 512];
-                wide(
-                    &raw mut label as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    if !name.is_null() { name } else { key },
-                );
+                wide_source(&mut label, if !name.is_null() { name } else { key });
                 if SendMessageW(edit, 323u32, 0u64, (&raw mut label as *mut u16) as i64)
                     != (i as i64)
                 {

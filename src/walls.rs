@@ -3691,11 +3691,7 @@ unsafe fn type_title(types: *mut Json, t: *mut Json, name: *mut i8, duplicate: b
     let mut root: [u16; 400] = [0; 400];
     let mut candidate: [u16; 430] = [0; 430];
     let mut test: [u16; 512] = [0; 512];
-    wide(
-        &raw mut root as *mut u16,
-        (((size_of::<[u16; 400]>() / size_of::<u16>()) as i32) - 8),
-        name,
-    );
+    wide_source(&mut root, name);
     if (*(&raw mut root as *mut u16)) == 0 {
         wcscpy(&raw mut root as *mut u16, wide_ptr!("New Wall Type"));
     }
@@ -3744,11 +3740,7 @@ unsafe fn type_title(types: *mut Json, t: *mut Json, name: *mut i8, duplicate: b
                                     continue 'cycle3;
                                 }
                             }
-                            wide(
-                                &raw mut test as *mut u16,
-                                ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                                text(other, c"name".as_ptr().cast_mut()),
-                            );
+                            write_wide(&mut test, PlanRef::from_raw(other).text(c"name"));
                             if CompareStringOrdinal(
                                 &raw mut candidate as *mut u16,
                                 -1i32,
@@ -4038,11 +4030,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                     ..Default::default()
                 };
                 (SendMessageW(grid, (4096 + 77) as u32, 0u64, &raw mut r as i64) as i32);
-                wide(
-                    &raw mut buf as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    text(l, c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut buf, PlanRef::from_raw(l).text(c"name"));
                 {
                     let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 1;
@@ -4060,11 +4048,7 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                     num(l, c"thickness".as_ptr().cast_mut()),
                     plan(),
                 );
-                wide(
-                    &raw mut buf as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    &raw mut length0 as *mut i8,
-                );
+                write_wide(&mut buf, fixed_cstr(&length0));
                 {
                     let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                     _macro_lvi.iSubItem = 2;
@@ -4082,9 +4066,8 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                         plan(),
                         text(l, c"material".as_ptr().cast_mut()),
                     );
-                    wide(
-                        &raw mut buf as *mut u16,
-                        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                    wide_source(
+                        &mut buf,
                         if !material0.is_null() {
                             text(material0, c"name".as_ptr().cast_mut())
                         } else {
@@ -4137,21 +4120,13 @@ unsafe fn fill_layers(d: *mut TypeEditor) {
                 ) {
                     let mut stud: [u16; 64] = [0; 64];
                     let mut space: [u16; 80] = [0; 80];
-                    wide(
-                        &raw mut stud as *mut u16,
-                        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-                        text(l, c"stud".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut stud, PlanRef::from_raw(l).text(c"stud"));
                     plan_length(
                         &raw mut length0 as *mut i8,
                         number(l, c"spacing".as_ptr().cast_mut(), 16.0f64),
                         plan(),
                     );
-                    wide(
-                        &raw mut space as *mut u16,
-                        ((size_of::<[u16; 80]>() / size_of::<u16>()) as i32),
-                        &raw mut length0 as *mut i8,
-                    );
+                    write_wide(&mut space, fixed_cstr(&length0));
                     swprintf(
                         &raw mut buf as *mut u16,
                         (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize),
@@ -4220,17 +4195,9 @@ unsafe fn show_type(d: *mut TypeEditor, reset_layer: bool) {
         while i < count((*d).types) {
             {
                 let t: *mut Json = at((*d).types, i);
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    text(t, c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(t).text(c"name"));
                 plan_length(&raw mut length0 as *mut i8, type_width(t), plan());
-                wide(
-                    &raw mut width as *mut u16,
-                    ((size_of::<[u16; 80]>() / size_of::<u16>()) as i32),
-                    &raw mut length0 as *mut i8,
-                );
+                write_wide(&mut width, fixed_cstr(&length0));
                 swprintf(
                     &raw mut buf as *mut u16,
                     (((size_of::<[u16; 768]>() / size_of::<u16>()) as i32) as usize),
@@ -4278,11 +4245,7 @@ unsafe fn show_type(d: *mut TypeEditor, reset_layer: bool) {
     SendMessageW((*d).list, 11u32, 1u64, 0i64);
     InvalidateRect((*d).list, null_mut::<tagRECT>(), 1);
     let t: *mut Json = edited_type(d);
-    wide(
-        &raw mut name as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-        text(t, c"name".as_ptr().cast_mut()),
-    );
+    write_wide(&mut name, PlanRef::from_raw(t).text(c"name"));
     SetDlgItemTextW(h, 16, &raw mut name as *mut u16);
     let mut use_: i32 = 0;
     while (use_ < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32) - 1
@@ -5151,11 +5114,7 @@ unsafe fn delete_wall_types(d: *mut TypeEditor, bulk: bool) {
                             continue 'cycle1;
                         }
                     }
-                    wide(
-                        &raw mut name as *mut u16,
-                        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                        text(o, c"name".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut name, PlanRef::from_raw(o).text(c"name"));
                     if (wcslen(&raw mut prompt as *mut u16)
                         + wcslen(&raw mut name as *mut u16)
                         + 16usize
@@ -5172,11 +5131,7 @@ unsafe fn delete_wall_types(d: *mut TypeEditor, bulk: bool) {
             }
         }
     } else {
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-            text(t, c"name".as_ptr().cast_mut()),
-        );
+        write_wide(&mut name, PlanRef::from_raw(t).text(c"name"));
         swprintf(
             &raw mut prompt as *mut u16,
             (((size_of::<[u16; 2048]>() / size_of::<u16>()) as i32) as usize),

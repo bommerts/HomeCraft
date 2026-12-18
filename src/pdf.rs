@@ -489,11 +489,7 @@ unsafe fn pdf_string(f: *mut c_void, s: *mut PdfStream, data: &[u8]) {
 
 unsafe fn title_string(f: *mut c_void, title: *mut i8) {
     let mut w: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut w as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        title,
-    );
+    wide_source(&mut w, title);
     if strspn(
         title,
         c"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ -.,()/\\:_+"

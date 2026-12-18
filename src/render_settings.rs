@@ -2517,11 +2517,7 @@ unsafe fn slice_preview(h: *mut c_void, s: *mut Sliders, i: i32, slide: bool) {
         let mut buf: [i8; 64] = [0; 64];
         let mut label: [u16; 64] = [0; 64];
         plan_length(&raw mut buf as *mut i8, pos, plan());
-        wide(
-            &raw mut label as *mut u16,
-            ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-            &raw mut buf as *mut i8,
-        );
+        write_wide(&mut label, fixed_cstr(&buf));
         SetDlgItemTextW(h, 30 + i, &raw mut label as *mut u16);
         SendDlgItemMessageW(h, 30 + i, 185u32, 0u64, 0i64);
         SetDlgItemTextW(h, 52, wide_ptr!(""));

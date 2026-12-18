@@ -994,11 +994,7 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
     };
     let mut title: [u16; 128] = [0; 128];
     let mut camera_name: [u16; 96] = [0; 96];
-    wide(
-        &raw mut camera_name as *mut u16,
-        ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
-        camera_type_name(c),
-    );
+    wide_source(&mut camera_name, camera_type_name(c));
     swprintf(
         &raw mut title as *mut u16,
         (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),

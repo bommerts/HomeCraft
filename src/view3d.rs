@@ -1776,11 +1776,7 @@ unsafe fn room_texture(
             if i == 1 {
                 SelectObject(dc, subfont);
             }
-            wide(
-                &raw mut text0 as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                label,
-            );
+            wide_source(&mut text0, label);
             let mut size: tagSIZE = tagSIZE::default();
             GetTextExtentPoint32W(
                 dc,
@@ -1826,11 +1822,7 @@ unsafe fn room_texture(
                         | ((36u8 as u32) << 16))
                 }),
             );
-            wide(
-                &raw mut text0 as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                label,
-            );
+            wide_source(&mut text0, label);
             let top: i32 = if i != 0 { (83 + (i - 1) * 48) } else { 17 };
             let mut bounds: tagRECT = tagRECT {
                 left: 17,

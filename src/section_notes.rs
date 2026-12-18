@@ -839,11 +839,7 @@ unsafe fn stroke(dc: *mut c_void, a: V, b: V) {
 
 unsafe fn print_text(dc: *mut c_void, mut q: V, s: *mut i8, height: f64, mut angle: f64, ink: u32) {
     let mut buf: [u16; 4097] = [0; 4097];
-    wide(
-        &raw mut buf as *mut u16,
-        ((size_of::<[u16; 4097]>() / size_of::<u16>()) as i32),
-        s,
-    );
+    wide_source(&mut buf, s);
     if (*(&raw mut buf as *mut u16)) == 0 {
         return;
     }

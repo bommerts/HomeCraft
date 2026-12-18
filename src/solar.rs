@@ -2045,11 +2045,7 @@ unsafe fn show_time() {
     let mut place: [u16; 128] = [0; 128];
     let mut sun: [u16; 64] = [0; 64];
     hour_label(minutes, &raw mut when as *mut u16);
-    wide(
-        &raw mut place as *mut u16,
-        ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-        text(study.sun(), c"city".as_ptr().cast_mut()),
-    );
+    write_wide(&mut place, PlanRef::from_raw(study.sun()).text(c"city"));
     if a.y > (-1i32 as f64) {
         swprintf(
             &raw mut sun as *mut u16,
@@ -2769,11 +2765,7 @@ unsafe fn sheet_header(s: *mut ShadowSheet, sun: *mut Json) -> bool {
     let mut location: [u16; 256] = [0; 256];
     let mut heading: [u16; 420] = [0; 420];
     if (*text(sun, c"city".as_ptr().cast_mut())) != 0 {
-        wide(
-            &raw mut location as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            text(sun, c"city".as_ptr().cast_mut()),
-        );
+        write_wide(&mut location, PlanRef::from_raw(sun).text(c"city"));
     } else {
         swprintf(
             &raw mut location as *mut u16,

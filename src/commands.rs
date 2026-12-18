@@ -2005,11 +2005,7 @@ unsafe fn confirm_keys(h: *mut c_void, a: *mut Json, assign: *mut Json) -> bool 
                             if matches_key(item, key) {
                                 let mut name: [u16; 256] = [0; 256];
                                 let mut answer: [u16; 512] = [0; 512];
-                                wide(
-                                    &raw mut name as *mut u16,
-                                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                                    text(other, c"label".as_ptr().cast_mut()),
-                                );
+                                write_wide(&mut name, PlanRef::from_raw(other).text(c"label"));
                                 swprintf(  &raw mut answer  as *mut u16 , (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%hs is assigned to %ls in the same view. Change that shortcut first or choose another key."), key,   &raw mut name  as *mut u16 );
                                 native_prompt(
                                     h,
@@ -2059,16 +2055,8 @@ unsafe fn confirm_keys(h: *mut c_void, a: *mut Json, assign: *mut Json) -> bool 
                             let mut name: [u16; 256] = [0; 256];
                             let mut title: [u16; 256] = [0; 256];
                             let mut prompt: [u16; 740] = [0; 740];
-                            wide(
-                                &raw mut name as *mut u16,
-                                ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                                action_name(other),
-                            );
-                            wide(
-                                &raw mut title as *mut u16,
-                                ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                                text(a, c"label".as_ptr().cast_mut()),
-                            );
+                            wide_source(&mut name, action_name(other));
+                            write_wide(&mut title, PlanRef::from_raw(a).text(c"label"));
                             swprintf(  &raw mut prompt  as *mut u16 , (((size_of::<[u16; 740]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%hs runs %ls in %hs. Assign it to %ls instead in the views where both commands are available?"), key,   &raw mut name  as *mut u16 ,  key_view_labels[i as usize] ,   &raw mut title  as *mut u16 );
                             if native_prompt(
                                 h,
@@ -2139,11 +2127,7 @@ unsafe fn edit_shortcut(h: *mut c_void, a: *mut Json) -> bool {
     let data: *mut Json = node(OBJECT);
     setstr(data, c"keys".as_ptr().cast_mut(), &raw mut keys as *mut i8);
     let mut title: [u16; 256] = [0; 256];
-    wide(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(a, c"label".as_ptr().cast_mut()),
-    );
+    write_wide(&mut title, PlanRef::from_raw(a).text(c"label"));
     let mut ui: Inspector = Inspector {
         title: &raw mut title as *mut u16,
         target: data,
@@ -2260,11 +2244,7 @@ unsafe fn key_detail(h: *mut c_void, d: *mut KeyDialog) {
             text(row, c"label".as_ptr().cast_mut())
         },
     );
-    wide(
-        &raw mut description as *mut u16,
-        ((size_of::<[u16; 1536]>() / size_of::<u16>()) as i32),
-        &raw mut text0 as *mut i8,
-    );
+    write_wide(&mut description, fixed_cstr(&text0));
     SetDlgItemTextW(h, 17, &raw mut description as *mut u16);
 }
 
@@ -2320,11 +2300,7 @@ unsafe fn fill_key_list(h: *mut c_void, d: *mut KeyDialog, selected0: *mut Json)
                     let mut j: i32 = 0;
                     while (j < ((size_of::<[*mut i8; 4]>() / size_of::<*mut i8>()) as i32)) {
                         {
-                            wide(
-                                (&raw mut fields as *mut [u16; 512]).offset(j as isize) as *mut u16,
-                                ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                                text(r, KEY_COLUMNS[j as usize]),
-                            );
+                            wide_source(&mut fields[j as usize], text(r, KEY_COLUMNS[j as usize]));
                             if (!match_
                                 && (*((&raw mut fields as *mut [u16; 512]).offset(j as isize)
                                     as *mut u16) as i32)
@@ -2659,11 +2635,7 @@ unsafe extern "C" fn key_proc(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i64
             while (i < ((size_of::<[i32; 4]>() / size_of::<i32>()) as i32)) {
                 {
                     let mut title: [u16; 48] = [0; 48];
-                    wide(
-                        &raw mut title as *mut u16,
-                        ((size_of::<[u16; 48]>() / size_of::<u16>()) as i32),
-                        key_view_labels[i as usize],
-                    );
+                    wide_source(&mut title, key_view_labels[i as usize]);
                     ((SendMessageW(combo, 323u32, 0u64, (&raw mut title as *mut u16) as i64) as u32)
                         as i32);
                 }

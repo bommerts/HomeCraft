@@ -50,13 +50,11 @@ pub(crate) fn ascending(a: f64, b: f64) -> Ordering {
 }
 
 fn nearest(p: V, a: V, b: V) -> V {
-    // SAFETY: `closest` takes and returns plain values.
-    unsafe { closest(p, a, b) }
+    closest(p, a, b)
 }
 
 fn extend(b: &mut Bounds, p: V) {
-    // SAFETY: `include` only updates the bounds, which are borrowed exclusively.
-    unsafe { include(b, p) }
+    crate::geometry::grow(b, p)
 }
 
 fn bounds_of(points: &[V]) -> Bounds {

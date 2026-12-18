@@ -3843,11 +3843,7 @@ unsafe fn context_click() {
                         break 'cycle1;
                     }
                     let mut label: [u16; 128] = [0; 128];
-                    wide(
-                        &raw mut label as *mut u16,
-                        128,
-                        text(at(types, i), c"label".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut label, PlanRef::from_raw(at(types, i)).text(c"label"));
                     AppendMenuW(
                         rooms,
                         0u32,

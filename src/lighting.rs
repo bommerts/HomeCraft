@@ -1617,11 +1617,7 @@ unsafe fn source_fill(d: *mut Sources, mut focus: i32) {
                 let mut name: [u16; 256] = [0; 256];
                 let mut lm: [u16; 48] = [0; 48];
                 let mut color: [u16; 32] = [0; 32];
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(s, c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(s).text(c"name"));
                 swprintf(
                     &raw mut lm as *mut u16,
                     (((size_of::<[u16; 48]>() / size_of::<u16>()) as i32) as usize),
@@ -1636,11 +1632,7 @@ unsafe fn source_fill(d: *mut Sources, mut focus: i32) {
                         num(s, c"kelvin".as_ptr().cast_mut()),
                     );
                 } else {
-                    wide(
-                        &raw mut color as *mut u16,
-                        ((size_of::<[u16; 32]>() / size_of::<u16>()) as i32),
-                        text(s, c"color".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut color, PlanRef::from_raw(s).text(c"color"));
                 }
                 let on: bool = option(s, c"on".as_ptr().cast_mut(), true);
                 if on {
@@ -2990,11 +2982,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
         while i < count(sets) {
             {
                 let s: *mut Json = at(sets, i);
-                wide(
-                    &raw mut value as *mut u16,
-                    ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                    text(s, c"name".as_ptr().cast_mut()),
-                );
+                write_wide(&mut value, PlanRef::from_raw(s).text(c"name"));
                 ((SendMessageW(combo, 323u32, 0u64, (&raw mut value as *mut u16) as i64) as u32)
                     as i32);
                 if s == set {
@@ -3064,11 +3052,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                 lit += on as i32;
                 sources += count(src);
                 if initial {
-                    wide(
-                        &raw mut value as *mut u16,
-                        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                        (*r).name,
-                    );
+                    wide_source(&mut value, (*r).name);
                     let mut entry: tagLVITEMW = tagLVITEMW {
                         mask: 1u32,
                         iItem: i,
@@ -3076,11 +3060,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                         ..Default::default()
                     };
                     (SendMessageW(list, (4096 + 77) as u32, 0u64, &raw mut entry as i64) as i32);
-                    wide(
-                        &raw mut value as *mut u16,
-                        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                        (*r).room,
-                    );
+                    wide_source(&mut value, (*r).room);
                     {
                         let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
                         _macro_lvi.iSubItem = 2;
@@ -3092,10 +3072,9 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                             &raw mut _macro_lvi as i64,
                         );
                     }
-                    wide(
-                        &raw mut value as *mut u16,
-                        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                        text(at(levels, (*r).level), c"name".as_ptr().cast_mut()),
+                    write_wide(
+                        &mut value,
+                        PlanRef::from_raw(at(levels, (*r).level)).text(c"name"),
                     );
                     {
                         let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();
@@ -3226,11 +3205,7 @@ unsafe fn fill_lights(h: *mut c_void, e: *mut LightEdit, initial: bool) {
                         num(s, c"kelvin".as_ptr().cast_mut()),
                     );
                 } else {
-                    wide(
-                        &raw mut value as *mut u16,
-                        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                        text(s, c"color".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut value, PlanRef::from_raw(s).text(c"color"));
                 }
                 {
                     let mut _macro_lvi: tagLVITEMW = tagLVITEMW::default();

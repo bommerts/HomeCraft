@@ -575,7 +575,7 @@ unsafe fn selection_layer() -> [u16; 192] {
     }
     if !layer.is_null() {
         label = utf16("Layer: ");
-        wide(label[7..].as_mut_ptr(), 185, layer_display_name(layer));
+        wide_source(&mut label[7..], layer_display_name(layer));
     }
     label
 }
@@ -811,19 +811,11 @@ pub unsafe extern "C" fn status() {
     let mut typed: [u16; 96] = [0; 96];
     let mut tmp: [i8; 64] = [0; 64];
     plan_length(&raw mut tmp as *mut i8, app().mouse.get().x, plan());
-    wide(&raw mut x as *mut u16, 64, &raw mut tmp as *mut i8);
+    write_wide(&mut x, fixed_cstr(&tmp));
     plan_length(&raw mut tmp as *mut i8, app().mouse.get().y, plan());
-    wide(&raw mut y as *mut u16, 64, &raw mut tmp as *mut i8);
-    wide(
-        &raw mut name as *mut u16,
-        128,
-        text(floor_data(), c"name".as_ptr().cast_mut()),
-    );
-    wide(
-        &raw mut typed as *mut u16,
-        96,
-        app().typed.as_ptr().cast::<i8>(),
-    );
+    write_wide(&mut y, fixed_cstr(&tmp));
+    wide_source(&mut name, text(floor_data(), c"name".as_ptr().cast_mut()));
+    write_wide(&mut typed, fixed_cstr(&app().typed.get()));
     let mut hint: *mut u16 = if (walker_locked() as i32) != 0 {
         wide_ptr!("W A S D or arrows to walk, Shift to run, Esc to release the mouse")
     } else {
@@ -852,11 +844,7 @@ pub unsafe extern "C" fn status() {
         };
     }
     if app().variant.get() != 0 {
-        wide(
-            &raw mut variant_name as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            action_name(app().variant.get()),
-        );
+        wide_source(&mut variant_name, action_name(app().variant.get()));
         hint = &raw mut variant_name as *mut u16;
         if app().variant.get() >= CURVE_EXT && app().variant.get() <= CURVE_PONY {
             hint = if (app().bending.get() as i32) != 0 {
@@ -1088,11 +1076,7 @@ pub unsafe extern "C" fn status() {
             let mut len: [i8; 64] = [0; 64];
             plan_length(&raw mut len as *mut i8, dist(a, b), plan());
             let mut wide_length: [u16; 64] = [0; 64];
-            wide(
-                &raw mut wide_length as *mut u16,
-                ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-                &raw mut len as *mut i8,
-            );
+            write_wide(&mut wide_length, fixed_cstr(&len));
             swprintf(
                 &raw mut wall_hint as *mut u16,
                 (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
@@ -1137,9 +1121,8 @@ pub unsafe extern "C" fn status() {
             },
         );
         let mut label: [u16; 190] = [0; 190];
-        wide(
-            &raw mut label as *mut u16,
-            ((size_of::<[u16; 190]>() / size_of::<u16>()) as i32),
+        wide_source(
+            &mut label,
             if !m.is_null() {
                 text(m, c"name".as_ptr().cast_mut())
             } else {
@@ -1171,23 +1154,17 @@ pub unsafe extern "C" fn status() {
             })
         };
         if (*paint_readout_text()) != 0 {
-            wide(
-                &raw mut variant_name as *mut u16,
-                ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                paint_readout_text(),
-            );
+            wide_source(&mut variant_name, paint_readout_text());
             hint = &raw mut variant_name as *mut u16;
         }
     } else if app().tool.get() == PLACE {
-        wide(
-            &raw mut selection as *mut u16,
-            256,
+        wide_source(
+            &mut selection,
             text(app().item.get(), c"name".as_ptr().cast_mut()),
         );
     } else if !app().style.get().is_null() {
-        wide(
-            &raw mut selection as *mut u16,
-            256,
+        wide_source(
+            &mut selection,
             text(app().style.get(), c"label".as_ptr().cast_mut()),
         );
     } else if app().faces.get().limited {
@@ -1729,19 +1706,14 @@ pub unsafe extern "C" fn update_ui() {
     {
         wcscpy(&raw mut camera_name as *mut u16, wide_ptr!("Full Camera"));
     } else if (*text(app().lens.get(), c"name".as_ptr().cast_mut())) != 0 {
-        wide(
-            &raw mut camera_name as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+        wide_source(
+            &mut camera_name,
             text(app().lens.get(), c"name".as_ptr().cast_mut()),
         );
     } else if !app().lens.get().is_null()
         && (active == FRAME_VIEW || active == FLOOR_VIEW || active == ISO_VIEW)
     {
-        wide(
-            &raw mut camera_name as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            camera_type_name(app().lens.get()),
-        );
+        wide_source(&mut camera_name, camera_type_name(app().lens.get()));
     } else {
         wcscpy(
             &raw mut camera_name as *mut u16,
@@ -2052,21 +2024,15 @@ unsafe fn confirm_floor_height() -> bool {
     let mut name: [u16; 256] = [0; 256];
     let mut level: [u16; 256] = [0; 256];
     let mut value: [u16; 64] = [0; 64];
-    wide(
-        &raw mut name as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut name,
         text(at(levels, index + 1), c"name".as_ptr().cast_mut()),
     );
-    wide(
-        &raw mut level as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+    wide_source(
+        &mut level,
         text(at(levels, index), c"name".as_ptr().cast_mut()),
     );
-    wide(
-        &raw mut value as *mut u16,
-        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-        &raw mut height as *mut i8,
-    );
+    write_wide(&mut value, fixed_cstr(&height));
     swprintf(  &raw mut note  as *mut u16 , (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) as usize), wide_ptr!("%d %ls on %ls now %ls into the floor above. Raise %ls so the ceiling below it reaches %ls?\n\nChoose No to keep the floor where it is. Cancel undoes this edit."), hits,  if  hits == 1  { wide_ptr!("wall") } else { wide_ptr!("walls") } ,   &raw mut level  as *mut u16 ,  if  hits == 1  { wide_ptr!("extends") } else { wide_ptr!("extend") } ,   &raw mut name  as *mut u16 ,   &raw mut value  as *mut u16 );
     let answer: i32 = native_prompt(
         app().main.get(),

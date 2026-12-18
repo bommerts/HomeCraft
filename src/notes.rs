@@ -607,18 +607,15 @@ pub unsafe extern "C" fn note_text(p: *mut Json, o: *mut Json) -> *mut i8 {
     return expand_text(p, text(o, c"levelId".as_ptr().cast_mut()), src);
 }
 
-/// Convert UTF-8 to UTF-16 without a terminator. Text that cannot be converted,
-/// or that is longer than four notes, comes back empty.
-unsafe fn wide_note(s: *mut i8) -> Vec<u16> {
-    let mut n: i32 = MultiByteToWideChar((65001u32), (0u32), s, (-1i32), null_mut::<u16>(), 0);
-    if n <= 0 || n > 4 * NOTE_MAX_TEXT + 1 {
-        n = 1;
+/// Notes exceeding the editor limit are discarded as a whole.
+fn wide_note(text: &CStr) -> Vec<u16> {
+    let limit = 4 * NOTE_MAX_TEXT as usize;
+    let units: Vec<u16> = windows_units(text).take(limit + 1).collect();
+    if units.len() > limit {
+        Vec::new()
+    } else {
+        units
     }
-    let mut buf = vec![0u16; n as usize];
-    wide(buf.as_mut_ptr(), n, s);
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    buf.truncate(len);
-    buf
 }
 
 /// Split note text into display lines, each a (start, length) range of `text`.
@@ -771,7 +768,11 @@ pub unsafe extern "C" fn note_box(p: *mut Json, o: *mut Json) -> NoteBox {
         0
     });
     let src: *mut i8 = note_text(p, o);
-    let w = wide_note(src);
+    let w = if src.is_null() {
+        Vec::new()
+    } else {
+        wide_note(CStr::from_ptr(src))
+    };
     free((src as *mut c_void));
     note_wrap(&mut b, &w, limit);
     (b).height = ((((b).n as f64) * (b).size) * 1.2f64);
@@ -960,7 +961,7 @@ unsafe fn replace_field(f: &mut NoteSearch, o: *mut Json, key: *mut i8) -> bool 
     if *original == 0 || f.failed {
         return false;
     }
-    let src = wide_note(original);
+    let src = wide_note(CStr::from_ptr(original));
     if src.is_empty() && f.replace {
         f.failed = true;
         return false;
@@ -1144,11 +1145,12 @@ unsafe fn scan_plan_text(
     select_hits: bool,
     results: *mut PlanTextResults,
 ) -> i32 {
-    let find: *mut i8 = text(params, c"find".as_ptr().cast_mut());
-    if *find == 0 {
+    let query = PlanRef::from_raw(params);
+    let find = query.text(c"find");
+    if find.is_empty() {
         return 0;
     }
-    let repl: *mut i8 = text(params, c"repl".as_ptr().cast_mut());
+    let repl = query.text(c"repl");
     let mut f = NoteSearch::new(wide_note(find), wide_note(repl));
     f.match_case = flag(params, c"matchCase".as_ptr().cast_mut());
     f.whole = flag(params, c"whole".as_ptr().cast_mut());
@@ -1157,7 +1159,7 @@ unsafe fn scan_plan_text(
     if f.query.is_empty() {
         return 0;
     }
-    if replace && f.replacement.is_empty() && *repl != 0 {
+    if replace && f.replacement.is_empty() && !repl.is_empty() {
         return -1;
     }
     if select_hits {

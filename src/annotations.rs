@@ -251,11 +251,7 @@ unsafe fn insert_macro(h: *mut c_void, o: *mut Json, custom: *mut Json, skip: *m
     );
     if k >= 0 {
         let mut token: [u16; 260] = [0; 260];
-        wide(
-            &raw mut token as *mut u16,
-            ((size_of::<[u16; 260]>() / size_of::<u16>()) as i32),
-            text(at(rows, k), c"label".as_ptr().cast_mut()),
-        );
+        write_wide(&mut token, PlanRef::from_raw(at(rows, k)).text(c"label"));
         SendDlgItemMessageW(h, 16, 194u32, 1u64, (&raw mut token as *mut u16) as i64);
     }
     drop(rows);
@@ -521,11 +517,7 @@ unsafe extern "C" fn inline_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64) -
                 {
                     let style: *mut Json = at((*ed).styles, i);
                     let mut title: [u16; 256] = [0; 256];
-                    wide(
-                        &raw mut title as *mut u16,
-                        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                        text(style, c"name".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut title, PlanRef::from_raw(style).text(c"name"));
                     SendDlgItemMessageW(h, 10, 323u32, 0u64, (&raw mut title as *mut u16) as i64);
                     if style == st {
                         SendDlgItemMessageW(h, 10, 334u32, i as u64, 0i64);
@@ -1700,11 +1692,7 @@ unsafe extern "C" fn macro_edit(h: *mut c_void, msg: u32, wp: u64, lp: i64) -> i
             },
         );
         let mut name: [u16; 256] = [0; 256];
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            text((*e).draft, c"name".as_ptr().cast_mut()),
-        );
+        write_wide(&mut name, PlanRef::from_raw((*e).draft).text(c"name"));
         SendDlgItemMessageW(h, 10, 197u32, 256u64, 0i64);
         SetDlgItemTextW(h, 10, &raw mut name as *mut u16);
         SendDlgItemMessageW(h, 16, 197u32, (NOTE_MAX_TEXT * 2) as u64, 0i64);
@@ -1943,11 +1931,7 @@ unsafe fn macro_list(h: *mut c_void, m: *mut MacroManager, selected0: i32) {
                     text(at((*m).macros, i), c"name".as_ptr().cast_mut())
                 };
                 let mut name: [u16; 256] = [0; 256];
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    key,
-                );
+                wide_source(&mut name, key);
                 let k: i32 = SendMessageW(
                     list,
                     384u32,
@@ -2900,16 +2884,8 @@ unsafe fn text_search(h: *mut c_void, s: *mut FindPlanText) {
                         c"All".as_ptr().cast_mut()
                     },
                 );
-                wide(
-                    &raw mut field as *mut u16,
-                    ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-                    (*m).field,
-                );
-                wide(
-                    &raw mut group as *mut u16,
-                    ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-                    entity_kind((*m).group, (*m).item),
-                );
+                wide_source(&mut field, (*m).field);
+                wide_source(&mut group, entity_kind((*m).group, (*m).item));
                 swprintf(
                     &raw mut hits as *mut u16,
                     (((size_of::<[u16; 32]>() / size_of::<u16>()) as i32) as usize),

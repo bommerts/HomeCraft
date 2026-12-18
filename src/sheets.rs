@@ -47,11 +47,7 @@ unsafe fn styled_label(
         return;
     }
     let mut w: [u16; 4096] = [0; 4096];
-    wide_label(
-        ((&raw mut w) as *mut u16),
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        s,
-    );
+    label_source(&mut w, s);
     let font: *mut c_void = CreateFontW(
         (-dots((clamp(pts, 3.0f64, 144.0f64) / 72.0f64))),
         0,
@@ -496,11 +492,7 @@ pub unsafe extern "C" fn sheet_text(
         layout,
         sheet,
     );
-    wide(
-        ((&raw mut w) as *mut u16),
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        ((&raw mut expanded) as *mut i8),
-    );
+    write_wide(&mut w, fixed_cstr(&expanded));
     let size: f64 = (clamp(
         number(o, c"fontSize".as_ptr().cast_mut(), 12.0f64),
         2.0f64,
@@ -616,11 +608,7 @@ unsafe fn title_value(
         return 0.0f64;
     }
     let mut w: [u16; 4096] = [0; 4096];
-    wide_label(
-        ((&raw mut w) as *mut u16),
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        s,
-    );
+    label_source(&mut w, s);
     if ((flags & TITLE_UPPER) != 0) {
         CharUpperBuffW(
             ((&raw mut w) as *mut u16),
@@ -1370,11 +1358,7 @@ unsafe fn paper_dimension(
     );
     let old: *mut c_void = SelectObject(dc, font);
     let mut label0: [u16; 128] = [0; 128];
-    wide(
-        ((&raw mut label0) as *mut u16),
-        ((size_of::<[u16; 128]>() / size_of::<u16>()) as i32),
-        ((&raw mut text0) as *mut i8),
-    );
+    write_wide(&mut label0, fixed_cstr(&text0));
     let p: V = add(
         add(mul(add(a, b), 0.5f64), delta),
         mul(v(sin(angle), (-cos(angle))), ((size as f64) * 0.35f64)),
@@ -1394,11 +1378,7 @@ unsafe fn paper_dimension(
 
 unsafe fn detail_label(dc: *mut c_void, mut r: tagRECT, text0: *mut i8, size: f64, bold: bool) {
     let mut w: [u16; 4096] = [0; 4096];
-    wide_label(
-        ((&raw mut w) as *mut u16),
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        text0,
-    );
+    label_source(&mut w, text0);
     let mut h: i32 = (clamp(
         (dots((size / 72.0f64)) as f64),
         3.0f64,

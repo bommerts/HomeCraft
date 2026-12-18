@@ -38,20 +38,22 @@ struct Plant<'a> {
 }
 /* The original design keys each individual on UTF-16 code units. */
 
+/// # Safety
+/// The identifier must be null or a live, NUL-terminated string.
 #[no_mangle]
-pub unsafe extern "C" fn plant_seed(s: *mut i8) -> u32 {
-    let n: i32 = MultiByteToWideChar(65001u32, 0u32, s, -1i32, null_mut::<u16>(), 0);
-    let mut units: Vec<u16> = vec![0; n.max(1) as usize];
-    wide(units.as_mut_ptr(), n, s);
-    /* The count includes the terminator, which is not hashed. */
-    fnv1a_units(&units[..(n - 1).max(0) as usize])
+pub unsafe extern "C" fn plant_seed(s: *const i8) -> u32 {
+    // SAFETY: the identifier is borrowed only while computing its hash.
+    let id = if s.is_null() {
+        c""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(s) }
+    };
+    seed_for_plant(id)
 }
 
-/// 32-bit FNV-1a over UTF-16 code units.
-fn fnv1a_units(units: &[u16]) -> u32 {
-    units.iter().fold(2166136261u32, |h, &u| {
-        (h ^ u as u32).wrapping_mul(16777619u32)
-    })
+/// Hash the UTF-16 words used by the original editor, excluding the terminator.
+pub(crate) fn seed_for_plant(id: &std::ffi::CStr) -> u32 {
+    windows_units(id).fold(2166136261, |h, u| (h ^ u32::from(u)).wrapping_mul(16777619))
 }
 
 fn sample(seed: &mut u32, a: f64, b: f64) -> f64 {
@@ -2416,7 +2418,7 @@ pub unsafe extern "C" fn plant_model(s: *mut Scene, o: *mut Json, def: *mut Json
             ) as i32)
                 != 0);
     let mut key: PlantKey = PlantKey {
-        seed: plant_seed(id(o)),
+        seed: seed_for_plant(PlanRef::from_raw(o).id()),
         width: w,
         depth: d,
         height: h,
@@ -2616,12 +2618,14 @@ mod tests {
 
     #[test]
     fn plant_seed_hashes_utf16_units() {
-        assert_eq!(fnv1a_units(&[]), 2166136261);
-        let units: Vec<u16> = "oak \u{e9}".encode_utf16().collect();
-        let text = std::ffi::CString::new("oak \u{e9}").unwrap();
-        // SAFETY: `text` is a valid NUL-terminated UTF-8 string.
-        let seed = unsafe { plant_seed(text.as_ptr().cast_mut()) };
-        assert_eq!(seed, fnv1a_units(&units));
-        assert_ne!(seed, fnv1a_units(&[]));
+        for original in ["", "oak \u{e9}", "水\u{1f3e0}", "oak\u{0301}"] {
+            let text = std::ffi::CString::new(original).unwrap();
+            let expected = original.encode_utf16().fold(2166136261u32, |h, u| {
+                (h ^ u32::from(u)).wrapping_mul(16777619)
+            });
+            assert_eq!(seed_for_plant(&text), expected);
+            // SAFETY: the string is terminated and live during this call.
+            assert_eq!(unsafe { plant_seed(text.as_ptr()) }, expected);
+        }
     }
 }

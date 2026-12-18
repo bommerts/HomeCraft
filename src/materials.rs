@@ -1196,11 +1196,7 @@ pub unsafe extern "C" fn material_draft(source: *mut Json, keep_id: bool) -> *mu
         if !keep_id {
             let mut name: [i8; 4096] = [0; 4096];
             let mut base: [u16; 1024] = [0; 1024];
-            wide_label(
-                &raw mut base as *mut u16,
-                (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) - 7),
-                text(m, c"name".as_ptr().cast_mut()),
-            );
+            write_wide_label(&mut base, PlanRef::from_raw(m).text(c"name"));
             wcscat(&raw mut base as *mut u16, wide_ptr!(" (copy)"));
             if (WideCharToMultiByte(
                 65001u32,
@@ -2453,11 +2449,7 @@ unsafe fn pending_picture(work: *mut Json) -> *mut Json {
 
 unsafe fn texture_name(image0: *mut Json) {
     let mut buf: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut buf as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        text(image0, c"name".as_ptr().cast_mut()),
-    );
+    write_wide(&mut buf, PlanRef::from_raw(image0).text(c"name"));
     let ext: *mut u16 = wcsrchr(&raw mut buf as *mut u16, 46u16);
     if !ext.is_null() {
         (*ext) = 0u16;
@@ -3587,16 +3579,8 @@ unsafe fn manager_buttons(h: *mut c_void, e: *mut FinishManager) {
     let mut details: [u16; 512] = [0; 512];
     let mut name: [u16; 256] = [0; 256];
     let mut category: [u16; 160] = [0; 160];
-    wide(
-        &raw mut name as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(m, c"name".as_ptr().cast_mut()),
-    );
-    wide(
-        &raw mut category as *mut u16,
-        ((size_of::<[u16; 160]>() / size_of::<u16>()) as i32),
-        text(m, c"category".as_ptr().cast_mut()),
-    );
+    write_wide(&mut name, PlanRef::from_raw(m).text(c"name"));
+    write_wide(&mut category, PlanRef::from_raw(m).text(c"category"));
     if n > 1 {
         swprintf(
             &raw mut details as *mut u16,
@@ -3673,21 +3657,9 @@ unsafe fn list_finishes(h: *mut c_void, e: *mut FinishManager, select: *mut i8, 
                 if removable(e, row) {
                     purge = true;
                 }
-                wide_label(
-                    &raw mut title as *mut u16,
-                    ((size_of::<[u16; 384]>() / size_of::<u16>()) as i32),
-                    text(row, c"label".as_ptr().cast_mut()),
-                );
-                wide_label(
-                    &raw mut hint as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text(row, c"hint".as_ptr().cast_mut()),
-                );
-                wide(
-                    &raw mut source as *mut u16,
-                    ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-                    finish_origin(e, row),
-                );
+                write_wide_label(&mut title, PlanRef::from_raw(row).text(c"label"));
+                write_wide_label(&mut hint, PlanRef::from_raw(row).text(c"hint"));
+                wide_source(&mut source, finish_origin(e, row));
                 swprintf(
                     &raw mut line as *mut u16,
                     (((size_of::<[u16; 700]>() / size_of::<u16>()) as i32) as usize),

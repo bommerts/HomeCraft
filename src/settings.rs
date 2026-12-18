@@ -2082,18 +2082,10 @@ unsafe fn device_selection(d: *mut DeviceTable) {
         0, 0, 0,
     ];
     if !it.is_null() {
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            text(it, c"name".as_ptr().cast_mut()),
-        );
-        wide(
-            &raw mut info as *mut u16,
-            ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-            text(
-                get(it, c"electrical".as_ptr().cast_mut()),
-                c"description".as_ptr().cast_mut(),
-            ),
+        write_wide(&mut name, PlanRef::from_raw(it).text(c"name"));
+        write_wide(
+            &mut info,
+            PlanRef::from_raw(get(it, c"electrical".as_ptr().cast_mut())).text(c"description"),
         );
         preview_asset(&raw mut (*d).preview, it, LIB_OBJECT);
     } else if (*d).n == 0 {
@@ -2187,18 +2179,16 @@ unsafe fn device_fill(d: *mut DeviceTable, mut focus: i32) {
                 let it: *mut Json = slot_item(d, i);
                 let mut group: [u16; 256] = [0; 256];
                 let mut name: [u16; 256] = [0; 256];
-                wide(
-                    &raw mut group as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+                wide_source(
+                    &mut group,
                     if !(*d).slot.is_null() {
                         text(it, c"category".as_ptr().cast_mut())
                     } else {
                         str(at(*(*d).rows.offset(i as isize), 1))
                     },
                 );
-                wide(
-                    &raw mut name as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+                wide_source(
+                    &mut name,
                     if !it.is_null() {
                         text(it, c"name".as_ptr().cast_mut())
                     } else {

@@ -1329,11 +1329,7 @@ pub unsafe extern "C" fn paint_outside(p: *mut Json, hit: PaintHit, scope: *mut 
 
 unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
     let mut base: [u16; 1024] = [0; 1024];
-    wide_label(
-        &raw mut base as *mut u16,
-        (((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32) - 12),
-        text(material, c"name".as_ptr().cast_mut()),
-    );
+    write_wide_label(&mut base, PlanRef::from_raw(material).text(c"name"));
     let mut n: i32 = wcslen(&raw mut base as *mut u16) as i32;
     base[{
         let old = n;
@@ -1364,10 +1360,9 @@ unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
                 'cycle3: while (j < count(sources[i as usize])) {
                     {
                         let mut value: [u16; 1024] = [0; 1024];
-                        wide(
-                            &raw mut value as *mut u16,
-                            ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                            text(at(sources[i as usize], j), c"name".as_ptr().cast_mut()),
+                        write_wide(
+                            &mut value,
+                            PlanRef::from_raw(at(sources[i as usize], j)).text(c"name"),
                         );
                         if ((wcslen(&raw mut value as *mut u16) as i32) <= n
                             || CompareStringOrdinal(

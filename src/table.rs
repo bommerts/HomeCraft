@@ -376,11 +376,7 @@ pub unsafe extern "C" fn end_table(t: *mut TableWriter, note: *mut i8) -> bool {
 
 unsafe fn print_cell(dc: *mut c_void, x: i32, y: i32, width: i32, height: i32, s: *mut i8) {
     let mut cell0: [u16; 4096] = [0; 4096];
-    wide_label(
-        &raw mut cell0 as *mut u16,
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        s,
-    );
+    label_source(&mut cell0, s);
     let mut r: tagRECT = tagRECT {
         left: x,
         top: y,

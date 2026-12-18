@@ -642,22 +642,14 @@ pub unsafe extern "C" fn dim_hint() -> *mut u16 {
                 },
                 &raw mut buf as *mut i8,
             );
-            wide(
-                &raw mut msg as *mut u16,
-                ((size_of::<[u16; 384]>() / size_of::<u16>()) as i32),
-                &raw mut buf as *mut i8,
-            );
+            write_wide(&mut msg, fixed_cstr(&buf));
             return BUFFER.with(|buffer| {
                 buffer.set(msg);
                 buffer.as_ptr().cast()
             });
         }
         if (*text(o, c"last".as_ptr().cast_mut())) != 0 {
-            wide(
-                &raw mut msg as *mut u16,
-                ((size_of::<[u16; 384]>() / size_of::<u16>()) as i32),
-                text(o, c"last".as_ptr().cast_mut()),
-            );
+            write_wide(&mut msg, PlanRef::from_raw(o).text(c"last"));
             return BUFFER.with(|buffer| {
                 buffer.set(msg);
                 buffer.as_ptr().cast()

@@ -142,8 +142,7 @@ fn size_label(size: V, u: i32) -> CString {
 
 fn wide_label<const N: usize>(s: &CStr) -> [u16; N] {
     let mut out = [0; N];
-    // SAFETY: wide receives the real size and reads terminated text.
-    unsafe { wide(out.as_mut_ptr(), N as i32, native(s)) };
+    write_wide(&mut out, s);
     out
 }
 
@@ -1912,11 +1911,7 @@ unsafe fn show_floor_areas(h: *mut c_void, d: *mut AreaReport, i: i32) {
     if !floor0.is_null() {
         let mut name: [u16; 512] = [0; 512];
         let mut title: [u16; 640] = [0; 640];
-        wide(
-            &raw mut name as *mut u16,
-            512,
-            text(floor0, c"name".as_ptr().cast_mut()),
-        );
+        write_wide(&mut name, PlanRef::from_raw(floor0).text(c"name"));
         swprintf(
             &raw mut title as *mut u16,
             (640 as usize),
@@ -4452,11 +4447,7 @@ unsafe fn fill_type_list(h: *mut c_void, d: *mut RoomTypePanel, keep: *mut Json,
                 let t: *mut Json = at(types, i);
                 let mut name: [u16; 1024] = [0; 1024];
                 let mut fn_: [u16; 256] = [0; 256];
-                wide(
-                    &raw mut name as *mut u16,
-                    1024,
-                    text(t, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut name, PlanRef::from_raw(t).text(c"label"));
                 let mut value: [i8; 512] = [0; 512];
                 {
                     let mut k: i32 = 0;

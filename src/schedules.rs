@@ -1173,7 +1173,7 @@ unsafe fn grid_label(dc: *mut c_void, mut r: tagRECT, s: &CStr, align: i32, pad:
         return;
     }
     let mut w = [0u16; 4096];
-    wide_label(w.as_mut_ptr(), w.len() as i32, s.as_ptr().cast_mut());
+    write_wide_label(&mut w, s);
     let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
     if upper {
         CharUpperBuffW(w.as_mut_ptr(), n as u32);
@@ -1461,8 +1461,7 @@ impl ColumnField {
     fn new(i: usize, label: &CStr) -> Self {
         let name = |kind: &str| CString::new(format!("{kind}{i}")).unwrap_or_default();
         let mut title = [0; 256];
-        // SAFETY: the buffer size is given, and the label is terminated.
-        unsafe { wide(title.as_mut_ptr(), 256, label.as_ptr().cast_mut()) };
+        write_wide(&mut title, label);
         Self {
             title,
             order: name("order"),
@@ -1999,11 +1998,7 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
     let totals: *mut Json = get(table, c"totals".as_ptr().cast_mut());
     let mut title: [u16; 512] = [0; 512];
     let mut value: [u16; 4096] = [0; 4096];
-    wide_label(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-        text(table, c"title".as_ptr().cast_mut()),
-    );
+    write_wide_label(&mut title, PlanRef::from_raw(table).text(c"title"));
     swprintf(
         &raw mut value as *mut u16,
         (((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32) as usize),
@@ -2040,11 +2035,7 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
         while j < count(cols) {
             {
                 let c: *mut Json = at(cols, j);
-                wide_label(
-                    &raw mut value as *mut u16,
-                    ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-                    text(c, c"label".as_ptr().cast_mut()),
-                );
+                write_wide_label(&mut value, PlanRef::from_raw(c).text(c"label"));
                 let mut width: f64 =
                     paper_text_width(text(c, c"label".as_ptr().cast_mut()), true, false) * 14.0f64
                         + 26.0f64;
@@ -2106,11 +2097,7 @@ unsafe fn show_schedule(h: *mut c_void, e: *mut ScheduleDialog) {
                     let mut j: i32 = 0;
                     while j < count(cols) {
                         {
-                            wide_label(
-                                &raw mut value as *mut u16,
-                                ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-                                str(at(r, j)),
-                            );
+                            write_wide_label(&mut value, PlanRef::from_raw(at(r, j)).as_text());
                             if j == 0 {
                                 let mut entry: tagLVITEMW = tagLVITEMW {
                                     mask: 1u32,
@@ -2263,11 +2250,7 @@ unsafe fn print_schedule(h: *mut c_void, t: *mut Json) {
         push(lines, copy(get(t, c"totals".as_ptr().cast_mut())));
     }
     let mut title: [u16; 512] = [0; 512];
-    wide(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-        text(t, c"title".as_ptr().cast_mut()),
-    );
+    write_wide(&mut title, PlanRef::from_raw(t).text(c"title"));
     if !print_table(h, &raw mut title as *mut u16, headers, lines) {
         native_prompt(
             h,
@@ -2465,11 +2448,7 @@ unsafe extern "C" fn schedule_dialog(h: *mut c_void, msg: u32, wp: u64, lp: i64)
                         break 'cycle2;
                     }
                     let mut name: [u16; 512] = [0; 512];
-                    wide_label(
-                        &raw mut name as *mut u16,
-                        ((size_of::<[u16; 512]>() / size_of::<u16>()) as i32),
-                        text(at(defs, i), c"title".as_ptr().cast_mut()),
-                    );
+                    write_wide_label(&mut name, PlanRef::from_raw(at(defs, i)).text(c"title"));
                     ((SendMessageW(combo, 323u32, 0u64, (&raw mut name as *mut u16) as i64) as u32)
                         as i32);
                 }

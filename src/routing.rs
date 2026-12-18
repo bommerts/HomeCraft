@@ -2141,11 +2141,7 @@ unsafe extern "C" fn route_diagram(
                     let mut size: [i8; 64] = [0; 64];
                     let mut text0: [u16; 64] = [0; 64];
                     plan_length(&raw mut size as *mut i8, length0[i as usize], plan());
-                    wide(
-                        &raw mut text0 as *mut u16,
-                        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-                        &raw mut size as *mut i8,
-                    );
+                    write_wide(&mut text0, fixed_cstr(&size));
                     let n: usize = wcslen(&raw mut lines as *mut u16);
                     swprintf(
                         (&raw mut lines as *mut u16).offset(n as isize),
@@ -2640,10 +2636,9 @@ pub unsafe extern "C" fn connect_dialog(hvac: bool) {
     };
     let mut title: [u16; 384] = [0; 384];
     let mut floor_name: [u16; 256] = [0; 256];
-    wide(
-        &raw mut floor_name as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(floor_data(), c"name".as_ptr().cast_mut()),
+    write_wide(
+        &mut floor_name,
+        PlanRef::from_raw(floor_data()).text(c"name"),
     );
     swprintf(
         &raw mut title as *mut u16,

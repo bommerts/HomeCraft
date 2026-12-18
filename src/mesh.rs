@@ -2950,11 +2950,7 @@ unsafe extern "C" fn model_edit(h: *mut c_void, edits: *mut Json, user: *mut c_v
                 &raw mut z as *mut i8,
                 (*ui).box_.triangles,
             );
-            wide(
-                &raw mut info as *mut u16,
-                ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                &raw mut data as *mut i8,
-            );
+            write_wide(&mut info, fixed_cstr(&data));
         }
     }
     SetDlgItemTextW(h, 13, &raw mut info as *mut u16);

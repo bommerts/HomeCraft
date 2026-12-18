@@ -482,11 +482,7 @@ unsafe fn page_member(s: Section, field0: *mut Json) -> bool {
         return true;
     }
     let mut wide_page: [u16; 160] = [0; 160];
-    wide(
-        &raw mut wide_page as *mut u16,
-        ((size_of::<[u16; 160]>() / size_of::<u16>()) as i32),
-        page,
-    );
+    wide_source(&mut wide_page, page);
     if wcscmp(&raw mut wide_page as *mut u16, s.page) != 0 {
         return false;
     }
@@ -683,16 +679,11 @@ unsafe fn batch_defaults(h: *mut c_void, wanted: *mut *mut Json, count0: i32) {
                                     (*e).original = m;
                                     let mut page: [u16; 160] = [0; 160];
                                     let mut name: [u16; 80] = [0; 80];
-                                    wide(
-                                        &raw mut name as *mut u16,
-                                        ((size_of::<[u16; 80]>() / size_of::<u16>()) as i32),
-                                        text((*g).entry, c"label".as_ptr().cast_mut()),
+                                    write_wide(
+                                        &mut name,
+                                        PlanRef::from_raw((*g).entry).text(c"label"),
                                     );
-                                    wide(
-                                        &raw mut page as *mut u16,
-                                        ((size_of::<[u16; 160]>() / size_of::<u16>()) as i32),
-                                        text(m, c"page".as_ptr().cast_mut()),
-                                    );
+                                    write_wide(&mut page, PlanRef::from_raw(m).text(c"page"));
                                     if (*g).section.provider >= CABINET_PAGE
                                         && (*g).section.provider <= MEP_PAGE
                                     {
@@ -1045,16 +1036,8 @@ unsafe fn contains_words(item: *mut Json, words: *mut *mut u16, n: i32) -> bool 
     }
     let mut name: [u16; 256] = [0; 256];
     let mut terms: [u16; 4096] = [0; 4096];
-    wide(
-        &raw mut name as *mut u16,
-        ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-        text(item, c"label".as_ptr().cast_mut()),
-    );
-    wide(
-        &raw mut terms as *mut u16,
-        ((size_of::<[u16; 4096]>() / size_of::<u16>()) as i32),
-        text(item, c"keywords".as_ptr().cast_mut()),
-    );
+    write_wide(&mut name, PlanRef::from_raw(item).text(c"label"));
+    write_wide(&mut terms, PlanRef::from_raw(item).text(c"keywords"));
     {
         let mut i: i32 = 0;
         while i < n {
@@ -1140,11 +1123,7 @@ unsafe fn tree_filter(h: *mut c_void, d: *mut DefaultTree) {
                     }
                 }
                 let mut text0: [u16; 256] = [0; 256];
-                wide(
-                    &raw mut text0 as *mut u16,
-                    ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-                    text((*r).item, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut text0, PlanRef::from_raw((*r).item).text(c"label"));
                 let parent: *mut c_void = if (*r).parent >= 0 {
                     (*d).rows[(*r).parent as usize].node
                 } else {

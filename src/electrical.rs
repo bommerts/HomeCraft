@@ -2767,11 +2767,7 @@ pub unsafe extern "C" fn electrical_command(cmd: i32) -> bool {
         }
         let mut name: [u16; 256] = [0; 256];
         let mut message: [u16; 512] = [0; 512];
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            text(floor_data(), c"name".as_ptr().cast_mut()),
-        );
+        write_wide(&mut name, PlanRef::from_raw(floor_data()).text(c"name"));
         swprintf(
             &raw mut message as *mut u16,
             (((size_of::<[u16; 512]>() / size_of::<u16>()) as i32) as usize),

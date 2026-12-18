@@ -58,11 +58,7 @@ struct Chooser {
 unsafe fn describe(h: *mut c_void, c: *mut Chooser) {
     let row: *mut Json = at((*c).rows, list_index(h));
     let mut hint: [u16; 1024] = [0; 1024];
-    wide(
-        &raw mut hint as *mut u16,
-        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-        text(row, c"hint".as_ptr().cast_mut()),
-    );
+    write_wide(&mut hint, PlanRef::from_raw(row).text(c"hint"));
     SetDlgItemTextW(
         h,
         12,
@@ -102,19 +98,11 @@ unsafe fn filter_list(h: *mut c_void, c: *mut Chooser) {
                 let row: *mut Json = at((*c).rows, i);
                 let mut title: [u16; 1024] = [0; 1024];
                 let mut hint: [u16; 1024] = [0; 1024];
-                wide(
-                    &raw mut title as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    text(row, c"label".as_ptr().cast_mut()),
-                );
+                write_wide(&mut title, PlanRef::from_raw(row).text(c"label"));
                 if (*c).filter.is_none()
                     && !contains_text(&raw mut title as *mut u16, &raw mut query as *mut u16)
                 {
-                    wide(
-                        &raw mut hint as *mut u16,
-                        ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                        text(row, c"hint".as_ptr().cast_mut()),
-                    );
+                    write_wide(&mut hint, PlanRef::from_raw(row).text(c"hint"));
                     if !contains_text(&raw mut hint as *mut u16, &raw mut query as *mut u16) {
                         {
                             i += 1;
@@ -860,9 +848,8 @@ unsafe fn field_length(data: *mut u16, cap: i32, number0: f64) {
 unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32, f: *mut Setting) {
     if (*f).type_ == ACTION_FIELD {
         let mut label: [u16; 256] = [0; 256];
-        wide(
-            &raw mut label as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
+        wide_source(
+            &mut label,
             if !(*f).options.is_null() {
                 (*f).options
             } else {
@@ -936,11 +923,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
             }
         }
         if (!mixed && current < 0 && !value.is_null() && (*str(value) as i32) != 0) {
-            wide(
-                &raw mut data as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                str(value),
-            );
+            write_wide(&mut data, PlanRef::from_raw(value).as_text());
             current = SendMessageW(input, 323u32, 0u64, (&raw mut data as *mut u16) as i64) as i32;
         }
         if batch {
@@ -966,9 +949,8 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
                     number0,
                 );
             } else {
-                wide(
-                    &raw mut data as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+                wide_source(
+                    &mut data,
                     if !(*f).options.is_null() {
                         (*f).options
                     } else {
@@ -978,9 +960,8 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
             }
             SendMessageW(input, 207u32, 1u64, 0i64);
         } else if (*f).type_ == LABEL || (*f).type_ == HEX_COLOR {
-            wide(
-                &raw mut data as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
+            wide_source(
+                &mut data,
                 if !value.is_null() {
                     str(value)
                 } else {
@@ -1005,11 +986,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
                 64,
                 1,
             );
-            wide(
-                &raw mut data as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                &raw mut length0 as *mut i8,
-            );
+            write_wide(&mut data, fixed_cstr(&length0));
         } else if (*f).type_ == DISTANCE || (*f).type_ == POSITIVE {
             field_length(
                 &raw mut data as *mut u16,
@@ -1021,11 +998,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
             if NUMBER_FORMAT.get().dms {
                 let mut buf: [i8; 64] = [0; 64];
                 format_dms(&raw mut buf as *mut i8, degrees);
-                wide(
-                    &raw mut data as *mut u16,
-                    ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                    &raw mut buf as *mut i8,
-                );
+                write_wide(&mut data, fixed_cstr(&buf));
             } else {
                 swprintf(
                     &raw mut data as *mut u16,
@@ -1046,11 +1019,7 @@ unsafe fn fill_control(input: *mut c_void, state: *mut InspectorState, slot: i32
                     number0
                 },
             );
-            wide(
-                &raw mut data as *mut u16,
-                ((size_of::<[u16; 1024]>() / size_of::<u16>()) as i32),
-                &raw mut buf as *mut i8,
-            );
+            write_wide(&mut data, fixed_cstr(&buf));
         } else {
             swprintf(
                 &raw mut data as *mut u16,
@@ -3308,13 +3277,9 @@ pub unsafe extern "C" fn inspect_settings(mut options: *mut Inspector) -> bool {
     if initial.is_null()
         && (flag(app().prefs.get(), c"dialogLastPanel".as_ptr().cast_mut()) as i32) != 0
     {
-        wide(
-            &raw mut last as *mut u16,
-            ((size_of::<[u16; 256]>() / size_of::<u16>()) as i32),
-            text(
-                dialog_details((*options).title, false),
-                c"panel".as_ptr().cast_mut(),
-            ),
+        write_wide(
+            &mut last,
+            PlanRef::from_raw(dialog_details((*options).title, false)).text(c"panel"),
         );
         if (*(&raw mut last as *mut u16)) != 0 {
             (*options).initial_page = &raw mut last as *mut u16;

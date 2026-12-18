@@ -2864,10 +2864,9 @@ unsafe fn edit_spec(target: *mut Json, defaults: bool) {
         }
     }
     let mut title: [u16; 96] = [0; 96];
-    wide(
-        &raw mut title as *mut u16,
-        ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
-        text(run_info(draft), c"title".as_ptr().cast_mut()),
+    write_wide(
+        &mut title,
+        PlanRef::from_raw(run_info(draft)).text(c"title"),
     );
     let mut ui: Inspector = Inspector {
         title: &raw mut title as *mut u16,

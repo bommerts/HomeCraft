@@ -4128,8 +4128,7 @@ fn simple_outline(q: &[V]) -> bool {
         return false;
     }
     let edge = |i: usize| (q[i], q[(i + 1) % n]);
-    // SAFETY: `closest` only does arithmetic on the values passed to it.
-    let touches = |p: V, a: V, b: V| dist(p, unsafe { closest(p, a, b) }) < 0.001;
+    let touches = |p: V, a: V, b: V| dist(p, closest(p, a, b)) < 0.001;
     for i in 0..n {
         let (a, b) = edge(i);
         let u = sub(b, a);

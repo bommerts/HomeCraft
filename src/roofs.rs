@@ -3715,11 +3715,7 @@ unsafe extern "C" fn roof_example(
     } else {
         let mut name: [u16; 160] = [0; 160];
         let mut title: [u16; 256] = [0; 256];
-        wide(
-            &raw mut name as *mut u16,
-            ((size_of::<[u16; 160]>() / size_of::<u16>()) as i32),
-            text(level, c"name".as_ptr().cast_mut()),
-        );
+        write_wide(&mut name, PlanRef::from_raw(level).text(c"name"));
         swprintf(
             &raw mut title as *mut u16,
             (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),

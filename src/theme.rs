@@ -392,58 +392,6 @@ unsafe extern "C" fn bar_background(
     return DefSubclassProc(h, msg, wp, lp);
 }
 
-/* Read-only labels may be clipped. Names used for paths, keys or editing
-must keep the all-or-nothing behavior of wide(). */
-
-#[no_mangle]
-pub unsafe extern "C" fn wide_label(out: *mut u16, size: i32, s: *mut i8) {
-    if size < 1 || MultiByteToWideChar(65001u32, 0u32, s, -1i32, out, size) != 0 {
-        return;
-    }
-    let mut bytes: i32 = 0;
-    let mut left: i32 = size - 2;
-    'cycle1: while left > 0 && (*s.offset(bytes as isize) as i32) != 0 {
-        let lead: u8 = *s.offset(bytes as isize) as u8;
-        let mut n: i32 = (if ((lead as i32) < 192) {
-            1
-        } else {
-            (if ((lead as i32) < 224) {
-                2
-            } else {
-                (if ((lead as i32) < 240) { 3 } else { 4 })
-            })
-        });
-        let used: i32 = if n == 4 { 2 } else { 1 };
-        if left < used {
-            break 'cycle1;
-        }
-        {
-            let mut j: i32 = 1;
-            while j < n {
-                if ((*s.offset((bytes + j) as isize) as i32) & 192) != 128 {
-                    n = j;
-                }
-                j += 1;
-            }
-        }
-        bytes += n;
-        left -= used;
-    }
-    let mut k: i32 = if bytes != 0 {
-        MultiByteToWideChar(65001u32, 0u32, s, bytes, out, size - 2)
-    } else {
-        0
-    };
-    if size > 1 {
-        (*out.offset({
-            let old = k;
-            k += 1;
-            old
-        } as isize)) = 8230u16;
-    }
-    (*out.offset(k as isize)) = 0u16;
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn control_tip(
     tips: *mut c_void,

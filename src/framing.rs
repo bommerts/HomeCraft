@@ -2829,11 +2829,7 @@ unsafe fn level_settings(
     ];
     let mut caption: [u16; 256] = [0; 256];
     let mut name: [u16; 160] = [0; 160];
-    wide(
-        &raw mut name as *mut u16,
-        ((size_of::<[u16; 160]>() / size_of::<u16>()) as i32),
-        text(l, c"name".as_ptr().cast_mut()),
-    );
+    write_wide(&mut name, PlanRef::from_raw(l).text(c"name"));
     swprintf(
         &raw mut caption as *mut u16,
         (((size_of::<[u16; 256]>() / size_of::<u16>()) as i32) as usize),
@@ -3020,11 +3016,7 @@ unsafe fn header_fill(d: *mut HeaderEdit, focus: i32) {
                         num(row, c"upTo".as_ptr().cast_mut()),
                         plan(),
                     );
-                    wide(
-                        &raw mut formatted as *mut u16,
-                        ((size_of::<[u16; 64]>() / size_of::<u16>()) as i32),
-                        &raw mut width as *mut i8,
-                    );
+                    write_wide(&mut formatted, fixed_cstr(&width));
                     swprintf(
                         &raw mut span as *mut u16,
                         (((size_of::<[u16; 128]>() / size_of::<u16>()) as i32) as usize),
@@ -3032,9 +3024,8 @@ unsafe fn header_fill(d: *mut HeaderEdit, focus: i32) {
                         &raw mut formatted as *mut u16,
                     );
                 }
-                wide(
-                    &raw mut size as *mut u16,
-                    ((size_of::<[u16; 96]>() / size_of::<u16>()) as i32),
+                wide_source(
+                    &mut size,
                     stock_label(lumber(text(row, c"size".as_ptr().cast_mut()))),
                 );
                 swprintf(
