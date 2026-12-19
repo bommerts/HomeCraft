@@ -1601,7 +1601,7 @@ pub unsafe extern "C" fn room_index(tag: *mut Json) -> i32 {
     faces.selection_index(refs, tag, app().mouse.get())
 }
 
-fn temporary_at<'a>(refs: PlanRef<'a>, level: &CStr, label: V) -> PlanRef<'a> {
+pub(crate) fn temporary_at<'a>(refs: PlanRef<'a>, level: &CStr, label: V) -> PlanRef<'a> {
     refs.field(c"roomTags")
         .children()
         .find(|t| t.is(c"levelId", level) && dist(t.point(c"at"), label) < 1e-6)

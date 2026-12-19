@@ -1,15 +1,16 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 
 /// The triangle sink is independent of any visible preview. No view or
 /// drawing pointer is required to extend the measured bounds.
 #[derive(Default)]
-struct ModelExtent {
+struct PreviewExtent {
     ground: Bounds,
     low: f64,
     high: f64,
 }
 
-impl ModelExtent {
+impl PreviewExtent {
     fn triangle(&mut self, vertices: [V3; 3]) {
         for q in vertices {
             if !(q.x + q.y + q.z).is_finite() {
@@ -30,7 +31,7 @@ impl ModelExtent {
 /// The synchronous scene builder supplies the private measurement record
 /// for one triangle at a time. This callback never dispatches more work.
 unsafe extern "C" fn measure_preview(ctx: *mut c_void, a: V3, b: V3, c: V3, _rgb: u32) {
-    if let Some(extent) = unsafe { ctx.cast::<ModelExtent>().as_mut() } {
+    if let Some(extent) = unsafe { ctx.cast::<PreviewExtent>().as_mut() } {
         extent.triangle([a, b, c]);
     }
 }
@@ -83,114 +84,283 @@ pub unsafe extern "C" fn preview_reset(p: *mut SpecPreview) {
     }
 }
 
-unsafe fn room_section(model: *mut Json, rooms: *mut Faces, index: i32) -> RoomSection {
-    let l: *mut Json = at(get(model, c"levels".as_ptr().cast_mut()), app().level.get());
-    let above: *mut Json = at(
-        get(model, c"levels".as_ptr().cast_mut()),
-        app().level.get() + 1,
-    );
-    let t: *mut Json = (*(*rooms).room.offset(index as isize)).tag;
-    let c: *mut Json = get(t, c"ceiling".as_ptr().cast_mut());
-    let kind: *mut i8 = room_kind(scene_library(), model, t);
-    let type_: *mut i8 = if strcmp(kind, c"exterior".as_ptr().cast_mut()) == 0
-        || strcmp(kind, c"attic".as_ptr().cast_mut()) == 0
-    {
-        c"none".as_ptr().cast_mut()
-    } else {
-        text(c, c"type".as_ptr().cast_mut())
+fn room_section(
+    library: PlanRef,
+    model: PlanRef,
+    faces: FaceView,
+    index: i32,
+    level: i32,
+    peak: f64,
+) -> RoomSection {
+    let Some(room) = faces.room(index) else {
+        return RoomSection::default();
     };
-    let mut d: RoomSection = RoomSection {
+    let levels = model.field(c"levels");
+    let floor = levels.at(level);
+    let above = levels.at(level.saturating_add(1));
+    let tag = model.field(c"roomTags").resolve_child(room.tag);
+    let ceiling = tag.field(c"ceiling");
+    let kind = RoomProfiles::new(library, library, model).kind(tag);
+    let shape = if matches!(kind.to_bytes(), b"exterior" | b"attic") {
+        c"none"
+    } else {
+        ceiling.text(c"type")
+    };
+    let base = floor.num(c"elevation");
+    let finish = tag.field(c"structure").number(c"floorFinish", 0.75);
+    let height = ceiling_for_room(model, faces, index, floor.num(c"height"));
+    RoomSection {
         valid: true,
-        below: app().level.get() > 0,
-        above: (above != (null_mut::<c_void>() as *mut Json)),
-        base: num(l, c"elevation".as_ptr().cast_mut()),
-        floor: room_floor_offset(t),
-        floor_finish: number(
-            get(t, c"structure".as_ptr().cast_mut()),
-            c"floorFinish".as_ptr().cast_mut(),
-            0.75f64,
-        ),
-        ceiling: ceiling_base(rooms, index, num(l, c"height".as_ptr().cast_mut())),
-        finish: number(c, c"finish".as_ptr().cast_mut(), 0.5f64),
-        depth: FramingStock::joist(PlanRef::from_raw(model), PlanRef::from_raw(l), true).depth(),
-        platform: fmax(1.0f64, num(above, c"floorThickness".as_ptr().cast_mut())),
-        ..Default::default()
-    };
-    snprintf(
-        &raw mut d.type_ as *mut i8,
-        size_of::<[i8; 24]>(),
-        c"%s".as_ptr().cast_mut(),
-        if (*type_ as i32) != 0 {
-            type_
+        below: level > 0,
+        above: !above.is_null(),
+        type_: fixed_text(if shape.is_empty() { c"flat" } else { shape }),
+        base,
+        floor: floor_adjustment(tag),
+        floor_finish: finish,
+        slab: if level > 0 {
+            fmax(0., floor.num(c"floorThickness") - finish)
         } else {
-            c"flat".as_ptr().cast_mut()
+            4.
         },
-    );
-    d.slab = if (d.below as i32) != 0 {
-        fmax(
-            0.0f64,
-            num(l, c"floorThickness".as_ptr().cast_mut()) - d.floor_finish,
-        )
-    } else {
-        4.0f64
-    };
-    d.upper = num(above, c"elevation".as_ptr().cast_mut()) - d.base;
-    d.peak = ceiling_peak(scene_library(), model, app().level.get(), rooms, index);
-    if d.peak > 0.0f64 {
-        d.ceiling = fmin(d.peak, d.ceiling);
-    } else {
-        d.peak = d.ceiling;
+        ceiling: if peak > 0. {
+            fmin(peak, height)
+        } else {
+            height
+        },
+        finish: ceiling.number(c"finish", 0.5),
+        depth: FramingStock::joist(model, floor, true).depth(),
+        peak: if peak > 0. { peak } else { height },
+        upper: above.num(c"elevation") - base,
+        platform: fmax(1., above.num(c"floorThickness")),
+        drop: if shape == c"tray" {
+            ceiling.number(c"trayRise", 12.)
+        } else {
+            ceiling.number(c"beamDepth", 6.)
+        },
     }
-    d.drop = if strcmp(type_, c"tray".as_ptr().cast_mut()) == 0 {
-        number(c, c"trayRise".as_ptr().cast_mut(), 12.0f64)
-    } else {
-        number(c, c"beamDepth".as_ptr().cast_mut(), 6.0f64)
-    };
-    return d;
 }
 
-unsafe fn include_rooms(ids: *mut Json, p: *mut SpecPreview) {
-    let mut rooms: Faces = detect((*p).plan, level_id());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < rooms.n {
-            {
-                let r: *mut Room = rooms.room.offset(i as isize);
-                if ((*r).tag.is_null() || get(ids, id((*r).tag)).is_null())
-                    && !room_selected(room_at(app().faces.as_ptr(), (*r).label))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
+/// Identity lookups always start at a current owner. The trial model has
+/// its own tags and walls, so it is matched by ID or room position.
+struct PreviewSelection<'a> {
+    plan: PlanRef<'a>,
+    temporary: PlanRef<'a>,
+    member: PlanRef<'a>,
+    faces: FaceView<'a>,
+    level: &'a CStr,
+    keys: &'a [*mut Json],
+}
+
+impl<'a> PreviewSelection<'a> {
+    fn resolve(&self, key: *mut Json) -> Option<(&'static CStr, PlanRef<'a>)> {
+        if key.is_null() {
+            return None;
+        }
+        if let Some((group, _, row)) = stored_entity(self.plan, key) {
+            return Some((group, row));
+        }
+        let room = self.temporary.field(c"roomTags").resolve_child(key);
+        if !room.is_null() {
+            return Some((c"roomTags", room));
+        }
+        (key == self.member.as_ptr().cast_mut()).then_some((c"", self.member))
+    }
+
+    fn selected_room(&self, point: V) -> bool {
+        let Some(room) = self.faces.room(self.faces.room_at(point)) else {
+            return false;
+        };
+        let tag = if room.tag.is_null() {
+            temporary_at(self.temporary, self.level, room.label)
+        } else {
+            self.plan.field(c"roomTags").resolve_child(room.tag)
+        };
+        !tag.is_null() && self.keys.contains(&tag.as_ptr().cast_mut())
+    }
+}
+
+/// A true ID includes the row and its children. A false one keeps a host
+/// required by another row without bringing along every opening.
+struct PreviewParts {
+    ids: json::Owned,
+    hosts: json::Owned,
+    rooms: bool,
+    terrain: bool,
+    foundation: bool,
+    generated: bool,
+    framing: bool,
+    roof: bool,
+    unpainted: Vec<CString>,
+}
+
+impl PreviewParts {
+    fn keep(&mut self, id: &CStr) {
+        if !id.is_empty() && !self.ids.view().has(id) {
+            self.ids.edit().set_flag(id, false);
+        }
+    }
+
+    fn include_foundation(&mut self, model: PlanRef) {
+        self.foundation = true;
+        self.generated = matches!(
+            model.field(c"foundation").text(c"type").to_bytes(),
+            b"piers" | b"slab"
+        );
+        let level = if self.generated {
+            first_site_floor(model)
+        } else {
+            support_level(model)
+        };
+        for group in [c"walls", c"roomTags", c"slabs"] {
+            for row in model.field(group).children() {
+                if row.is(c"levelId", level.id()) && (group != c"slabs" || row.flag(c"hole")) {
+                    self.ids.edit().set_flag(row.id(), !self.generated);
                 }
-                if selection_count() == 1 {
-                    (*p).room = room_section((*p).plan, &raw mut rooms, i);
+            }
+        }
+    }
+
+    fn collect(selection: &PreviewSelection, model: PlanRef, library: PlanRef) -> Self {
+        let mut parts = Self {
+            ids: json::Owned::empty_object(),
+            hosts: json::Owned::empty_object(),
+            rooms: false,
+            terrain: false,
+            foundation: false,
+            generated: false,
+            framing: false,
+            roof: false,
+            unpainted: Vec::new(),
+        };
+        for &key in selection.keys {
+            let Some((group, row)) = selection.resolve(key) else {
+                continue;
+            };
+            match group.to_bytes() {
+                b"roomTags" => parts.rooms = true,
+                b"foundation" => parts.include_foundation(model),
+                b"terrain" | b"points" | b"lines" | b"breaks" | b"modifiers" => {
+                    parts.terrain = true
                 }
-                {
-                    let mut j: i32 = 0;
-                    while j < (*r).n {
-                        {
-                            let w: *mut Json = (*rooms
-                                .edge
-                                .offset(((*(*r).edges.offset(j as isize)) / 2) as isize))
-                            .wall;
-                            setbool(ids, id(w), true);
-                            include(&raw mut (*p).flat, *(*r).p.offset(j as isize));
-                        }
-                        j += 1;
+                b"framingMembers" => parts.framing = true,
+                _ => {}
+            }
+            if !row.id().is_empty() {
+                parts.ids.edit().set_flag(row.id(), true);
+            }
+            if row.has(c"curve") {
+                let curve = row.field(c"curve").id();
+                for wall in model.field(c"walls").children() {
+                    if wall.field(c"curve").is(c"id", curve) {
+                        parts.ids.edit().set_flag(wall.id(), true);
                     }
                 }
             }
-            i += 1;
+            if row.has(c"wallId") {
+                let wall = row.text(c"wallId");
+                parts.keep(wall);
+                if group == c"openings" {
+                    parts.hosts.edit().set_flag(wall, true);
+                }
+            }
+            for field in [c"from", c"to", c"planeId", c"dormerId"] {
+                parts.keep(row.text(field));
+            }
         }
+        let finishes = SurfaceLookup {
+            plan: model,
+            library,
+            loaded: library,
+        };
+        for group in [c"dormers", c"skylights"] {
+            for child in model.field(group).children() {
+                let parent = child.text(c"planeId");
+                if !parts.ids.view().has(child.id()) && !parts.ids.view().flag(parent) {
+                    continue;
+                }
+                parts.keep(child.id());
+                parts.keep(parent);
+                parts.roof = true;
+                if group == c"dormers"
+                    && finishes.override_for(child, c"walls").is_empty()
+                    && child.is(c"levelId", selection.level)
+                {
+                    if let Some(slot) = paint_key(child.id(), c"walls") {
+                        parts.unpainted.push(slot);
+                    }
+                }
+            }
+        }
+        parts
     }
-    free_faces(&raw mut rooms);
-}
 
-unsafe fn keep_id(ids: *mut Json, key: *mut i8) {
-    if (*key as i32) != 0 && get(ids, key).is_null() {
-        setbool(ids, key, false);
+    fn include_rooms(
+        &mut self,
+        model: PlanRef,
+        selection: &PreviewSelection,
+        faces: FaceView,
+        flat: &mut Bounds,
+    ) -> Option<i32> {
+        let walls = model.field(c"walls");
+        let tags = model.field(c"roomTags");
+        let mut section = None;
+        for (i, room) in faces.rooms().iter().enumerate() {
+            let tag = tags.resolve_child(room.tag);
+            if (tag.is_null() || !self.ids.view().has(tag.id()))
+                && !selection.selected_room(room.label)
+            {
+                continue;
+            }
+            let Ok(index) = i32::try_from(i) else {
+                break;
+            };
+            if selection.keys.len() == 1 {
+                section = Some(index);
+            }
+            for edge in faces.boundary(index) {
+                let wall = walls.resolve_child(edge.wall);
+                if !wall.is_null() {
+                    self.ids.edit().set_flag(wall.id(), true);
+                }
+            }
+            for &corner in faces.corners(index) {
+                grow(flat, corner);
+            }
+        }
+        section
+    }
+
+    fn display(&self, mut model: PlanEdit) {
+        if !self.terrain {
+            model.unset(c"terrain");
+        }
+        let mut foundation = model.field(c"foundation");
+        if !self.foundation
+            && matches!(
+                foundation.view().text(c"type").to_bytes(),
+                b"slab" | b"piers"
+            )
+        {
+            foundation.set_flag(c"built", false);
+        }
+        for field in [
+            c"objectLayers",
+            c"activeLayerSet",
+            c"renderViews",
+            c"rendering",
+        ] {
+            model.unset(field);
+        }
+        model.replace(c"layers3d", json::Owned::empty_object());
+        let mut show = model.field(c"layers3d");
+        if self.generated {
+            for layer in [c"walls", c"floors", c"ceilings"] {
+                show.set_flag(layer, false);
+            }
+        }
+        show.set_flag(c"plumbing", true);
+        show.set_flag(c"hvac", true);
+        show.set_flag(c"framing", self.framing);
     }
 }
 
@@ -282,221 +452,129 @@ pub unsafe extern "C" fn preview_scene(
     ready
 }
 
+impl PreviewDrawing {
+    /// # Safety
+    /// The editor owns the current drawing and its room graph and catalog
+    /// for this synchronous read. Only the detached trial model is edited.
+    pub(crate) unsafe fn selected(mut model: json::Owned, view: &mut SpecPreview) -> (Self, bool) {
+        let library = scene_library();
+        let level = app().level.get();
+        let keys: Vec<_> = (0..selection_count()).map(|i| selected_at(i)).collect();
+        // SAFETY: temporary references and the current graph stay with
+        // the editor. No messages are sent while collecting the rows.
+        let (drawing, catalog, temporary, member, faces) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(library.data),
+                PlanRef::from_raw(app().room_refs.get()),
+                PlanRef::from_raw(app().preview_member.get()),
+                FaceView::from_raw(app().faces.as_ptr()),
+            )
+        };
+        let selection = PreviewSelection {
+            plan: drawing,
+            temporary,
+            member,
+            faces,
+            level: drawing.field(c"levels").at(level).id(),
+            keys: &keys,
+        };
+        let mut parts = PreviewParts::collect(&selection, model.view(), catalog);
+        *view = SpecPreview {
+            yaw: view.yaw,
+            pitch: view.pitch,
+            scale: view.scale,
+            pan: view.pan,
+            technique: view.technique,
+            monochrome: view.monochrome,
+            weights: view.weights,
+            frame: parts.framing,
+            ..SpecPreview::default()
+        };
+        if !parts.unpainted.is_empty() {
+            // SAFETY: this finish belongs to the live editor, separate
+            // from the isolated model that receives the override.
+            let finish =
+                unsafe { CStr::from_ptr(exterior_finish(library, plan(), app().faces.as_ptr())) };
+            for key in &parts.unpainted {
+                set_surface(model.edit(), key, Some(finish));
+            }
+        }
+        if parts.rooms {
+            let mut graph = DetectedFaces::new(model.view(), selection.level);
+            let room = parts.include_rooms(
+                model.view(),
+                &selection,
+                FaceView::detected(&graph),
+                &mut view.flat,
+            );
+            if let Some(index) = room {
+                // SAFETY: the private graph belongs to this exact model
+                // and remains fixed for the read-only ceiling traversal.
+                let peak = if level >= 0 && level < model.view().field(c"levels").count() {
+                    unsafe {
+                        ceiling_peak(
+                            library,
+                            model.as_mut_ptr(),
+                            level,
+                            graph.as_ptr_for_read(),
+                            index,
+                        )
+                    }
+                } else {
+                    0.
+                };
+                view.room = room_section(
+                    catalog,
+                    model.view(),
+                    FaceView::detected(&graph),
+                    index,
+                    level,
+                    peak,
+                );
+            }
+        }
+        parts
+            .hosts
+            .edit()
+            .retain_fields(|id| !parts.ids.view().flag(id));
+        keep_entities(model.edit(), parts.ids.view());
+        // SAFETY: roof rebuilding is exclusive to this detached drawing.
+        let ready = !parts.roof || unsafe { refresh_children(model.as_mut_ptr()) };
+        if ready {
+            parts.display(model.edit());
+        }
+        let mut scene = Self::new(model, parts.hosts);
+        let ready = ready && unsafe { scene.measure(view) };
+        (scene, ready)
+    }
+}
+
+/// # Safety
+/// Transfer a detached, editable drawing to an initialized preview on the
+/// editor thread. The preview owns valid inputs even if preparation fails.
 #[no_mangle]
 pub unsafe extern "C" fn preview_model(p: *mut SpecPreview, model: *mut Json) -> bool {
-    if model.is_null() || model == plan() {
+    if !editor_available() || p.is_null() || model.is_null() || model == plan() {
         return false;
     }
-    preview_dispose(p);
-    (*p).plan = model;
-    (*p).ground = {
-        let value = Bounds::default();
-        (*p).flat = value;
-        value
+    let mut view = unsafe { *p };
+    if model == view.plan || model == view.hosts {
+        return false;
+    }
+    let Some(model) = (unsafe { json::Owned::take_root(model) }) else {
+        return false;
     };
-    (*p).hosts = node(OBJECT);
-    (*p).frame = false;
-    let ids: *mut Json = node(OBJECT);
-    (*p).room = RoomSection::default();
-    let mut terrain: bool = false;
-    let mut room: bool = false;
-    let mut base: bool = false;
-    let mut generated: bool = false;
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let o: *mut Json = selected_at(i);
-                let group: *mut i8 = entity_group(plan(), o);
-                if strcmp(group, c"roomTags".as_ptr().cast_mut()) == 0 {
-                    room = true;
-                }
-                if strcmp(group, c"foundation".as_ptr().cast_mut()) == 0 {
-                    base = true;
-                    let f: *mut Json = get(model, c"foundation".as_ptr().cast_mut());
-                    generated = (is(f, c"type".as_ptr().cast_mut(), c"piers".as_ptr().cast_mut())
-                        as i32)
-                        != 0
-                        || (is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) as i32)
-                            != 0;
-                    let level: *mut i8 = id(if (generated as i32) != 0 {
-                        site_floor(model)
-                    } else {
-                        foundation_level(model)
-                    });
-                    let mut groups: [*mut Json; 3] = [
-                        get(model, c"walls".as_ptr().cast_mut()),
-                        get(model, c"roomTags".as_ptr().cast_mut()),
-                        get(model, c"slabs".as_ptr().cast_mut()),
-                    ];
-                    {
-                        let mut g: i32 = 0;
-                        while (g < ((size_of::<[*mut Json; 3]>() / size_of::<*mut Json>()) as i32))
-                        {
-                            {
-                                let mut j: i32 = 0;
-                                while (j < count(groups[g as usize])) {
-                                    {
-                                        let part: *mut Json = at(groups[g as usize], j);
-                                        if (is(part, c"levelId".as_ptr().cast_mut(), level) as i32)
-                                            != 0
-                                            && (g != 2
-                                                || (flag(part, c"hole".as_ptr().cast_mut()) as i32)
-                                                    != 0)
-                                        {
-                                            setbool(ids, id(part), !generated);
-                                        }
-                                    }
-                                    j += 1;
-                                }
-                            }
-                            g += 1;
-                        }
-                    }
-                }
-                if strcmp(group, c"terrain".as_ptr().cast_mut()) == 0
-                    || strcmp(group, c"points".as_ptr().cast_mut()) == 0
-                    || strcmp(group, c"lines".as_ptr().cast_mut()) == 0
-                    || strcmp(group, c"breaks".as_ptr().cast_mut()) == 0
-                    || strcmp(group, c"modifiers".as_ptr().cast_mut()) == 0
-                {
-                    terrain = true;
-                }
-                if strcmp(group, c"framingMembers".as_ptr().cast_mut()) == 0 {
-                    (*p).frame = true;
-                }
-                if (*id(o)) != 0 {
-                    setbool(ids, id(o), true);
-                }
-                if !get(o, c"curve".as_ptr().cast_mut()).is_null() {
-                    let walls: *mut Json = get(model, c"walls".as_ptr().cast_mut());
-                    {
-                        let mut k: i32 = 0;
-                        while k < count(walls) {
-                            if is(
-                                get(at(walls, k), c"curve".as_ptr().cast_mut()),
-                                c"id".as_ptr().cast_mut(),
-                                id(get(o, c"curve".as_ptr().cast_mut())),
-                            ) {
-                                setbool(ids, id(at(walls, k)), true);
-                            }
-                            k += 1;
-                        }
-                    }
-                }
-                if !get(o, c"wallId".as_ptr().cast_mut()).is_null() {
-                    keep_id(ids, text(o, c"wallId".as_ptr().cast_mut()));
-                    if strcmp(group, c"openings".as_ptr().cast_mut()) == 0 {
-                        setbool((*p).hosts, text(o, c"wallId".as_ptr().cast_mut()), true);
-                    }
-                }
-                keep_id(ids, text(o, c"from".as_ptr().cast_mut()));
-                keep_id(ids, text(o, c"to".as_ptr().cast_mut()));
-                keep_id(ids, text(o, c"planeId".as_ptr().cast_mut()));
-                keep_id(ids, text(o, c"dormerId".as_ptr().cast_mut()));
-            }
-            i += 1;
-        }
-    }
-    let mut links: [*mut Json; 2] = [
-        get(model, c"dormers".as_ptr().cast_mut()),
-        get(model, c"skylights".as_ptr().cast_mut()),
-    ];
-    let mut refresh_roof: bool = false;
-    {
-        let mut k: i32 = 0;
-        while (k < ((size_of::<[*mut Json; 2]>() / size_of::<*mut Json>()) as i32)) {
-            {
-                let mut j: i32 = 0;
-                'cycle6: while (j < count(links[k as usize])) {
-                    {
-                        let child: *mut Json = at(links[k as usize], j);
-                        let parent: *mut i8 = text(child, c"planeId".as_ptr().cast_mut());
-                        if get(ids, id(child)).is_null() && !flag(ids, parent) {
-                            {
-                                j += 1;
-                                continue 'cycle6;
-                            }
-                        }
-                        keep_id(ids, id(child));
-                        keep_id(ids, parent);
-                        refresh_roof = true;
-                        if k == 0
-                            && (*surface_override(model, child, c"walls".as_ptr().cast_mut())) == 0
-                            && (is(child, c"levelId".as_ptr().cast_mut(), level_id()) as i32) != 0
-                        {
-                            assign_surface(
-                                model,
-                                child,
-                                c"walls".as_ptr().cast_mut(),
-                                exterior_finish(scene_library(), plan(), app().faces.as_ptr()),
-                            );
-                        }
-                    }
-                    j += 1;
-                }
-            }
-            k += 1;
-        }
-    }
-    if room {
-        include_rooms(ids, p);
-    }
-    {
-        let mut i: i32 = count((*p).hosts) - 1;
-        while i >= 0 {
-            if flag(ids, (*at((*p).hosts, i)).key) {
-                remove_at((*p).hosts, i);
-            }
-            i -= 1;
-        }
-    }
-    isolate_entities(model, ids);
-    drop(ids);
-    if (refresh_roof as i32) != 0 && !refresh_children(model) {
-        return false;
-    }
-    if !terrain {
-        unset(model, c"terrain".as_ptr().cast_mut());
-    }
-    let foundation: *mut Json = get(model, c"foundation".as_ptr().cast_mut());
-    if !base
-        && ((is(
-            foundation,
-            c"type".as_ptr().cast_mut(),
-            c"slab".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                foundation,
-                c"type".as_ptr().cast_mut(),
-                c"piers".as_ptr().cast_mut(),
-            ) as i32)
-                != 0)
-    {
-        setbool(foundation, c"built".as_ptr().cast_mut(), false);
-    }
-    unset(model, c"objectLayers".as_ptr().cast_mut());
-    unset(model, c"activeLayerSet".as_ptr().cast_mut());
-    unset(model, c"renderViews".as_ptr().cast_mut());
-    unset(model, c"rendering".as_ptr().cast_mut());
-    let show: *mut Json = put(model, c"layers3d".as_ptr().cast_mut(), node(OBJECT));
-    if generated {
-        setbool(show, c"walls".as_ptr().cast_mut(), false);
-        setbool(show, c"floors".as_ptr().cast_mut(), false);
-        setbool(show, c"ceilings".as_ptr().cast_mut(), false);
-    }
-    setbool(show, c"plumbing".as_ptr().cast_mut(), true);
-    setbool(show, c"hvac".as_ptr().cast_mut(), true);
-    setbool(show, c"framing".as_ptr().cast_mut(), (*p).frame);
-    return measure_model(&mut *p);
+    let (drawing, ready) = unsafe { PreviewDrawing::selected(model, &mut view) };
+    unsafe { drawing.publish(p, view) };
+    ready
 }
 
 /// # Safety
 /// The record refers to a private live model and optional host map. The
 /// editor's catalog, graph and selection are available for fallback bounds.
 unsafe fn measure_model(view: &mut SpecPreview) -> bool {
-    let mut extent = ModelExtent::default();
+    let mut extent = PreviewExtent::default();
     let library = scene_library();
     let mut scene = Scene {
         lib: library,

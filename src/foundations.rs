@@ -2193,18 +2193,25 @@ pub unsafe extern "C" fn foundation_click(pos: V) -> bool {
     return true;
 }
 
+pub(crate) fn support_level(drawing: PlanRef) -> PlanRef {
+    let foundation = drawing.field(c"foundation");
+    let level = drawing
+        .field(c"levels")
+        .find_id(foundation.text(c"levelId"));
+    if !level.is_null() && !foundation.is(c"type", c"slab") {
+        level
+    } else {
+        first_site_floor(drawing)
+    }
+}
+
+/// # Safety
+/// Supply a readable plan. The floor belongs to that plan.
 #[no_mangle]
 pub unsafe extern "C" fn foundation_level(p: *mut Json) -> *mut Json {
-    let f: *mut Json = get(p, c"foundation".as_ptr().cast_mut());
-    let l: *mut Json = find_id(
-        get(p, c"levels".as_ptr().cast_mut()),
-        text(f, c"levelId".as_ptr().cast_mut()),
-    );
-    return if !l.is_null() && !is(f, c"type".as_ptr().cast_mut(), c"slab".as_ptr().cast_mut()) {
-        l
-    } else {
-        site_floor(p)
-    };
+    support_level(unsafe { PlanRef::from_raw(p) })
+        .as_ptr()
+        .cast_mut()
 }
 
 #[no_mangle]

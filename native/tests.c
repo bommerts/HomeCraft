@@ -9602,6 +9602,12 @@ static void test_spec_preview(void) {
     CHECK(preview_model(&pv, copy(plan())));
     CHECK(count(get(pv.plan, "objects")) == 0 && count(get(pv.plan, "openings")) == 1 && get(pv.hosts, id(w)));
     CHECK(pv.ground.valid && dist(pv.ground.lo, pv.ground.hi) < 120);
+    Json *prior = pv.plan;
+    CHECK(!preview_model(&pv, prior) && !preview_model(&pv, pv.hosts) && !preview_model(&pv, plan()));
+    CHECK(pv.plan == prior && count(get(pv.plan, "openings")) == 1);
+    app.others[0] = (Json *)(uintptr_t)16;
+    app.others_count = 1;
+    CHECK(preview_model(&pv, copy(plan())) && count(get(pv.plan, "openings")) == 1);
     select_one(w);
     CHECK(preview_model(&pv, copy(plan())));
     CHECK(count(get(pv.plan, "openings")) == 2 && !count(pv.hosts));

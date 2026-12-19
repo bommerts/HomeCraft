@@ -1281,7 +1281,7 @@ pub(crate) fn apply_surface_choice(
     set_surface(drawing, &key, Some(name))
 }
 
-fn set_surface(mut plan: PlanEdit<'_>, key: &CStr, name: Option<&CStr>) -> bool {
+pub(crate) fn set_surface(mut plan: PlanEdit<'_>, key: &CStr, name: Option<&CStr>) -> bool {
     if let Some(name) = name.filter(|name| !name.is_empty()) {
         if plan.view().field(c"materials").kind() == NIL {
             plan.replace_object(c"materials");

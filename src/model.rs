@@ -97,7 +97,7 @@ fn own_slice<T: Copy>(items: &[T]) -> *mut T {
     }
 }
 
-fn keep_entities(mut plan: PlanEdit<'_>, ids: PlanRef<'_>) {
+pub(crate) fn keep_entities(mut plan: PlanEdit<'_>, ids: PlanRef<'_>) {
     for &group in &COLLECTIONS {
         if [c"levels", c"cadBlockDefs", c"layerSets", c"textures"].contains(&group) {
             continue;
