@@ -138,13 +138,15 @@ unsafe fn opening_gaps(p: *mut Json, o: *mut Json, zoom: f64, out: *mut Clearanc
     let width: f64 = num(o, c"width".as_ptr().cast_mut());
     let s0: f64 = s - width * 0.5f64;
     let s1: f64 = s + width * 0.5f64;
-    let run: *mut Json = dim_end_to_end(p, null_mut::<Faces>(), w, add(along(w, s), n));
-    if run.is_null() {
+    let Some([start, end]) = wall_run_positions(
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(w),
+        add(along(w, s), n),
+    ) else {
         return 0;
-    }
-    let mut lo: f64 = dot(sub(pt(run, c"a".as_ptr().cast_mut()), a), u);
-    let mut hi: f64 = dot(sub(pt(run, c"b".as_ptr().cast_mut()), a), u);
-    drop(run);
+    };
+    let mut lo = dot(sub(start, a), u);
+    let mut hi = dot(sub(end, a), u);
     let ops: *mut Json = get(p, c"openings".as_ptr().cast_mut());
     {
         let mut j: i32 = 0;
