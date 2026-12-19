@@ -979,11 +979,19 @@ pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json
             null_mut::<Json>(),
         )
     });
-    let mut angle: f64 = 0.0;
-    let q: V = item_placement(item, pos, wall, &raw mut angle);
-    let o: *mut Json = preview_item(p, floor_data(), item, q, angle);
+    let (q, angle) = placement_at(PlanRef::from_raw(item), pos, PlanRef::from_raw(wall));
+    let Some(mut draft) = catalog_object(
+        PlanRef::from_raw(p),
+        PlanRef::from_raw(floor_data()),
+        PlanRef::from_raw(item),
+        q,
+        angle,
+        true,
+    ) else {
+        return null_mut();
+    };
     if sits {
-        let mut preview = unsafe { PlanEdit::from_raw(o) };
+        let preview = draft.edit();
         if free0 {
             Placement::read(preview.view()).detached().apply(preview);
         } else {
@@ -996,29 +1004,23 @@ pub unsafe extern "C" fn placement_preview(pos: V, fits: *mut bool) -> *mut Json
         if !free0 && (is_appliance(item) as i32) != 0 {
             (*fits) = cabinet_fit(
                 p,
-                o,
+                draft.as_mut_ptr(),
                 pos,
                 clamp(12.0f64 / fmax(tool_zoom(), 0.05f64), 2.0f64, 8.0f64),
                 false,
             );
         } else if free0 {
-            unset(
-                get(o, c"props".as_ptr().cast_mut()),
-                c"_wall".as_ptr().cast_mut(),
-            );
+            draft.edit().field(c"props").unset(c"_wall");
         }
     }
-    if !o.is_null()
-        && !get(item, c"plant".as_ptr().cast_mut()).is_null()
-        && !get(app().tool_options.get(), c"render".as_ptr().cast_mut()).is_null()
-    {
-        setstr(
-            ensure(o, c"props".as_ptr().cast_mut(), OBJECT),
-            c"render".as_ptr().cast_mut(),
-            text(app().tool_options.get(), c"render".as_ptr().cast_mut()),
-        );
+    let options = PlanRef::from_raw(app().tool_options.get());
+    if PlanRef::from_raw(item).has(c"plant") && options.has(c"render") {
+        draft
+            .edit()
+            .ensure_object(c"props")
+            .set_text(c"render", options.text(c"render"));
     }
-    return o;
+    draft.into_raw()
 }
 
 #[no_mangle]

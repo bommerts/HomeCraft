@@ -24,120 +24,112 @@ fn plant_size(sp: PlanRef<'_>, years: f64) -> V {
     return add(a, mul(sub(b, a), f));
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn plant_grow(o: *mut Json, sp: *mut Json, mut years: f64) {
-    if sp.is_null() || o.is_null() {
+fn resize_plant(mut plant: PlanEdit<'_>, species: PlanRef<'_>, years: f64) {
+    if plant.view().is_null() || species.is_null() {
         return;
     }
-    years = age(years);
-    let props: *mut Json = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-    let current: *mut Json = get(props, c"age".as_ptr().cast_mut());
-    let scaled: bool = !current.is_null() && (*current).kind == NUMBER;
-    let before: V = plant_size(
-        PlanRef::from_raw(sp),
-        if (scaled as i32) != 0 {
-            (*current).number
+    let years = age(years);
+    let prior = plant
+        .ensure_object(c"props")
+        .view()
+        .field(c"age")
+        .as_number(f64::NAN);
+    let before = plant_size(species, if prior.is_finite() { prior } else { years });
+    let after = plant_size(species, years);
+    for (key, old, size) in [
+        (c"width", before.x, after.x),
+        (c"depth", before.x, after.x),
+        (c"height", before.y, after.y),
+    ] {
+        let ratio = if prior.is_finite() {
+            plant.view().number(key, old) / fmax(1e-6, old)
         } else {
-            years
-        },
-    );
-    let after: V = plant_size(PlanRef::from_raw(sp), years);
-    let mut keys: [*mut i8; 3] = [
-        c"width".as_ptr().cast_mut(),
-        c"depth".as_ptr().cast_mut(),
-        c"height".as_ptr().cast_mut(),
-    ];
-    {
-        let mut k: i32 = 0;
-        while k < 3 {
-            {
-                let ratio: f64 = if (scaled as i32) != 0 {
-                    (number(
-                        o,
-                        keys[k as usize],
-                        if k == 2 { before.y } else { before.x },
-                    ) / fmax(1e-06f64, if k == 2 { before.y } else { before.x }))
-                } else {
-                    1.0f64
-                };
-                setnum(
-                    o,
-                    keys[k as usize],
-                    fmax(
-                        1.0f64,
-                        round(
-                            (if k == 2 { after.y } else { after.x }) * clamp(ratio, 0.2f64, 5.0f64),
-                        ),
-                    ),
-                );
-            }
-            k += 1;
-        }
+            1.
+        };
+        plant.set_number(key, fmax(1., round(size * clamp(ratio, 0.2, 5.))));
     }
-    setnum(props, c"age".as_ptr().cast_mut(), years);
+    plant.field(c"props").set_number(c"age", years);
 }
 
+/// # Safety
+/// The object must be editable and distinct from the catalog species.
+#[no_mangle]
+pub unsafe extern "C" fn plant_grow(o: *mut Json, sp: *mut Json, years: f64) {
+    resize_plant(
+        unsafe { PlanEdit::from_raw(o) },
+        unsafe { PlanRef::from_raw(sp) },
+        years,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlantDefaults {
+    years: f64,
+    image: bool,
+}
+
+impl PlantDefaults {
+    pub(crate) fn read(plan: PlanRef<'_>) -> Self {
+        Self {
+            years: plan.number(c"plantGrowthYears", 5.),
+            image: plan.is(c"plantRender", c"image"),
+        }
+    }
+
+    pub(crate) fn apply(self, mut plant: PlanEdit<'_>, species: PlanRef<'_>) {
+        if species.is_null() || plant.view().is_null() {
+            return;
+        }
+        let mut props = plant.ensure_object(c"props");
+        let prior = props.view().field(c"age");
+        if prior.kind() == NUMBER {
+            let years = prior.scalar_number();
+            if years != age(years) {
+                props.set_number(c"age", age(years));
+            }
+            return;
+        }
+        resize_plant(plant.reborrow(), species, self.years);
+        plant.set_number(c"elevation", 0.);
+        let mut props = plant.field(c"props");
+        if self.image && !props.view().has(c"render") {
+            props.set_text(c"render", c"image");
+        }
+    }
+}
+
+/// # Safety
+/// The settings are readable and the object editable after they are
+/// copied. Its catalog species must be separate and readable.
 #[no_mangle]
 pub unsafe extern "C" fn plant_initial(p: *mut Json, o: *mut Json, sp: *mut Json) {
-    if sp.is_null() {
-        return;
-    }
-    let props: *mut Json = ensure(o, c"props".as_ptr().cast_mut(), OBJECT);
-    let a: *mut Json = get(props, c"age".as_ptr().cast_mut());
-    if a.is_null() || (*a).kind != NUMBER {
-        plant_grow(
-            o,
-            sp,
-            number(p, c"plantGrowthYears".as_ptr().cast_mut(), 5.0f64),
-        );
-        setnum(o, c"elevation".as_ptr().cast_mut(), 0.0f64);
-        if (is(
-            p,
-            c"plantRender".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && get(props, c"render".as_ptr().cast_mut()).is_null()
-        {
-            setstr(
-                props,
-                c"render".as_ptr().cast_mut(),
-                c"image".as_ptr().cast_mut(),
-            );
+    let defaults = PlantDefaults::read(unsafe { PlanRef::from_raw(p) });
+    defaults.apply(unsafe { PlanEdit::from_raw(o) }, unsafe {
+        PlanRef::from_raw(sp)
+    });
+}
+
+pub(crate) fn repair_plants(lib: PlanRef<'_>, mut plan: PlanEdit<'_>) {
+    let defaults = PlantDefaults::read(plan.view());
+    let items = lib.field(c"items");
+    let mut objects = plan.field(c"objects");
+    for i in 0..objects.view().count() {
+        let row = objects.at(i);
+        let key = row.view().text(c"catalogId");
+        if key.to_bytes().starts_with(b"plant-") {
+            let species = items.field(key).field(c"plant");
+            defaults.apply(row, species);
         }
-    } else if (*a).number != age((*a).number) {
-        setnum(props, c"age".as_ptr().cast_mut(), age((*a).number));
     }
 }
 
+/// # Safety
+/// The editable drawing and active scene library are separate live trees.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_plants(p: *mut Json) {
-    let items: *mut Json = get(scene_library().data, c"items".as_ptr().cast_mut());
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if strncmp(
-                    text(o, c"catalogId".as_ptr().cast_mut()),
-                    c"plant-".as_ptr().cast_mut(),
-                    6usize,
-                ) == 0
-                {
-                    plant_initial(
-                        p,
-                        o,
-                        get(
-                            get(items, text(o, c"catalogId".as_ptr().cast_mut())),
-                            c"plant".as_ptr().cast_mut(),
-                        ),
-                    );
-                }
-            }
-            i += 1;
-        }
-    }
+    repair_plants(unsafe { PlanRef::from_raw(scene_library().data) }, unsafe {
+        PlanEdit::from_raw(p)
+    })
 }
 
 fn species_price(sp: PlanRef<'_>) -> f64 {

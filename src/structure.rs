@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 static BEAM_DEPTHS: [f64; 5] = [3.5f64, 5.5f64, 7.25f64, 9.25f64, 11.25f64];
 #[no_mangle]
 pub unsafe extern "C" fn beam_size(o: *mut Json) -> i32 {
@@ -105,265 +106,205 @@ pub unsafe extern "C" fn beam_top(
     .ceiling
 }
 
+pub(crate) fn structural_item(row: PlanRef<'_>) -> i32 {
+    let name = row.text(c"catalogId").to_bytes();
+    if name.starts_with(b"col-") {
+        1
+    } else if name.starts_with(b"soffit-") {
+        2
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// The row is either null or readable for this call.
 #[no_mangle]
 pub unsafe extern "C" fn structure_kind(o: *mut Json) -> i32 {
-    let name: *mut i8 = text(o, c"catalogId".as_ptr().cast_mut());
-    if strncmp(name, c"col-".as_ptr().cast_mut(), 4usize) == 0 {
-        return 1;
-    }
-    if strncmp(name, c"soffit-".as_ptr().cast_mut(), 7usize) == 0 {
-        return 2;
-    }
-    return 0;
+    structural_item(unsafe { PlanRef::from_raw(o) })
 }
 
-unsafe fn fit_size(o: *mut Json, ceiling: f64) {
-    let mut height: f64 = num(o, c"height".as_ptr().cast_mut());
-    let mut above: f64 = num(o, c"elevation".as_ptr().cast_mut());
-    if structure_kind(o) == 1 {
-        above = 0.0f64;
-        height = fmax(12.0f64, ceiling);
+fn fit_size(mut row: PlanEdit<'_>, ceiling: f64) {
+    let mut height = row.view().num(c"height");
+    let mut above = row.view().num(c"elevation");
+    if structural_item(row.view()) == 1 {
+        above = 0.0;
+        height = fmax(12.0, ceiling);
     } else {
-        above = fmax(0.0f64, above);
-        if ceiling - above >= 1.0f64 {
+        above = fmax(0.0, above);
+        if ceiling - above >= 1.0 {
             height = ceiling - above;
         } else {
-            above = fmax(0.0f64, ceiling - height);
+            above = fmax(0.0, ceiling - height);
         }
     }
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        round(height * 100.0f64) / 100.0f64,
-    );
-    setnum(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        round(above * 100.0f64) / 100.0f64,
-    );
+    row.set_number(c"height", round(height * 100.0) / 100.0);
+    row.set_number(c"elevation", round(above * 100.0) / 100.0);
 }
 
-unsafe fn fit_structure(p: *mut Json, level: *mut Json, f: *mut Faces, o: *mut Json) {
-    let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-    let mut fit: *mut Json = get(props, c"fitted".as_ptr().cast_mut());
-    let fresh: bool = flag(props, c"autoFit".as_ptr().cast_mut());
-    let kind: i32 = structure_kind(o);
-    if kind == 0 {
-        return;
+fn clean_beam(mut row: PlanEdit<'_>, levels: PlanRef<'_>, fallback: &CStr) {
+    if levels.find_id(row.view().text(c"levelId")).is_null() {
+        row.set_text(c"levelId", fallback);
     }
-    let height: f64 = num(o, c"height".as_ptr().cast_mut());
-    let above: f64 = num(o, c"elevation".as_ptr().cast_mut());
-    if !fresh
-        && count(fit) == 2
-        && (fabs(height - (*at(fit, 0)).number) > 0.01f64
-            || fabs(above - (*at(fit, 1)).number) > 0.01f64)
+    for (key, default) in [(c"width", 4.5), (c"depth", 9.25)] {
+        row.set_number(key, clamp(row.view().number(key, default), 0.5, 100000.0));
+    }
+    row.set_number(
+        c"plies",
+        clamp(round(row.view().number(c"plies", 3.0)), 1.0, 8.0),
+    );
+    if !row.view().is(c"material", c"drywall") {
+        row.set_text(c"material", c"wood");
+    }
+    if row.view().field(c"top").kind() != NUMBER {
+        row.unset(c"top");
+    }
+    if row
+        .view()
+        .text(c"label")
+        .to_bytes()
+        .iter()
+        .all(|c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
     {
-        unset(props, c"fitted".as_ptr().cast_mut());
-        unset(props, c"fitCeiling".as_ptr().cast_mut());
-        unset(props, c"autoFit".as_ptr().cast_mut());
-        if count(props) == 0 {
-            unset(o, c"props".as_ptr().cast_mut());
-        }
-        return;
+        row.unset(c"label");
     }
-    let heights = room_heights(
-        SurfaceLookup::active(p),
-        PlanRef::from_raw(level),
-        FaceView::from_raw(f),
-        PlanRef::from_raw(o).xy(),
-    );
-    fit_size(o, heights.clearance());
-    unset(props, c"autoFit".as_ptr().cast_mut());
-    setbool(props, c"fitCeiling".as_ptr().cast_mut(), true);
-    fit = put(props, c"fitted".as_ptr().cast_mut(), node(ARRAY));
-    push_number(fit, num(o, c"height".as_ptr().cast_mut()));
-    push_number(fit, num(o, c"elevation".as_ptr().cast_mut()));
 }
 
+pub(crate) fn repair_structure(lib: PlanRef<'_>, mut plan: PlanEdit<'_>, loading: bool) {
+    let fallback = loading.then(|| first_site_floor(plan.view()).id().to_owned());
+    for index in (0..plan.view().field(c"beams").count()).rev() {
+        let (mut beams, levels) = plan.field_with(c"beams", c"levels");
+        if let Some(fallback) = &fallback {
+            clean_beam(beams.at(index), levels, fallback);
+        }
+        let row = beams.view().at(index);
+        if row.id().is_empty()
+            || levels.find_id(row.text(c"levelId")).is_null()
+            || !row.has(c"a")
+            || !row.has(c"b")
+            || length(row.direction()) < 1.0
+        {
+            clear_row_bindings(&mut plan, c"beams", index);
+            plan.field(c"beams").remove(index);
+        }
+    }
+
+    let items = plan.view().field(c"objects");
+    if !items.children().any(|row| structural_item(row) != 0) {
+        return;
+    }
+    let count = items.count();
+    for floor in 0..plan.view().field(c"levels").count() {
+        // A size edit never changes the walls that define these faces.
+        let mut graph = None;
+        for index in 0..count {
+            let drawing = plan.view();
+            let level = drawing.field(c"levels").at(floor);
+            let item = drawing.field(c"objects").at(index);
+            let props = item.field(c"props");
+            let fresh = props.flag(c"autoFit");
+            if !item.is(c"levelId", level.id())
+                || structural_item(item) == 0
+                || (!fresh && !props.flag(c"fitCeiling"))
+            {
+                continue;
+            }
+            let previous = props.field(c"fitted");
+            if !fresh
+                && previous.count() == 2
+                && ((item.num(c"height") - previous.at(0).scalar_number()).abs() > 0.01
+                    || (item.num(c"elevation") - previous.at(1).scalar_number()).abs() > 0.01)
+            {
+                let mut row = plan.field(c"objects").into_at(index);
+                let mut props = row.field(c"props");
+                for key in [c"fitted", c"fitCeiling", c"autoFit"] {
+                    props.unset(key);
+                }
+                if props.view().count() == 0 {
+                    row.unset(c"props");
+                }
+                continue;
+            }
+            let faces = graph.get_or_insert_with(|| DetectedFaces::new(drawing, level.id()));
+            let lookup = SurfaceLookup {
+                library: lib,
+                loaded: lib,
+                plan: drawing,
+            };
+            let clearance =
+                room_heights(lookup, level, FaceView::detected(faces), item.xy()).clearance();
+            let mut row = plan.field(c"objects").into_at(index);
+            fit_size(row.reborrow(), clearance);
+            let values = [row.view().num(c"height"), row.view().num(c"elevation")];
+            let mut props = row.field(c"props");
+            props.unset(c"autoFit");
+            props.set_flag(c"fitCeiling", true);
+            props.set_numbers(c"fitted", &values);
+        }
+    }
+}
+
+/// # Safety
+/// The drawing is exclusively editable and distinct from the live scene library.
 #[no_mangle]
 pub unsafe extern "C" fn normalize_structure(p: *mut Json, loading: bool) {
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let beams: *mut Json = get(p, c"beams".as_ptr().cast_mut());
-    let items: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    {
-        let mut i: i32 = count(beams) - 1;
-        while i >= 0 {
-            {
-                let o: *mut Json = at(beams, i);
-                if loading {
-                    if find_id(levels, text(o, c"levelId".as_ptr().cast_mut())).is_null() {
-                        setstr(o, c"levelId".as_ptr().cast_mut(), id(site_floor(p)));
-                    }
-                    setnum(
-                        o,
-                        c"width".as_ptr().cast_mut(),
-                        clamp(
-                            number(o, c"width".as_ptr().cast_mut(), 4.5f64),
-                            0.5f64,
-                            100000.0f64,
-                        ),
-                    );
-                    setnum(
-                        o,
-                        c"depth".as_ptr().cast_mut(),
-                        clamp(
-                            number(o, c"depth".as_ptr().cast_mut(), 9.25f64),
-                            0.5f64,
-                            100000.0f64,
-                        ),
-                    );
-                    setnum(
-                        o,
-                        c"plies".as_ptr().cast_mut(),
-                        clamp(
-                            round(number(o, c"plies".as_ptr().cast_mut(), 3.0f64)),
-                            1.0f64,
-                            8.0f64,
-                        ),
-                    );
-                    if !is(
-                        o,
-                        c"material".as_ptr().cast_mut(),
-                        c"drywall".as_ptr().cast_mut(),
-                    ) {
-                        setstr(
-                            o,
-                            c"material".as_ptr().cast_mut(),
-                            c"wood".as_ptr().cast_mut(),
-                        );
-                    }
-                    if !get(o, c"top".as_ptr().cast_mut()).is_null()
-                        && (*get(o, c"top".as_ptr().cast_mut())).kind != NUMBER
-                    {
-                        unset(o, c"top".as_ptr().cast_mut());
-                    }
-                    if (*text(o, c"label".as_ptr().cast_mut()).offset(strspn(
-                        text(o, c"label".as_ptr().cast_mut()),
-                        c" \t\r\n".as_ptr().cast_mut(),
-                    )
-                        as isize))
-                        == 0
-                    {
-                        unset(o, c"label".as_ptr().cast_mut());
-                    }
-                }
-                if (*id(o)) == 0
-                    || find_id(levels, text(o, c"levelId".as_ptr().cast_mut())).is_null()
-                    || get(o, c"a".as_ptr().cast_mut()).is_null()
-                    || get(o, c"b".as_ptr().cast_mut()).is_null()
-                    || length(vec(o)) < 1.0f64
-                {
-                    erase(p, o);
-                }
-            }
-            i -= 1;
-        }
-    }
-    let mut any: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < count(items) {
-            if structure_kind(at(items, i)) != 0 {
-                any = true;
-                break 'cycle2;
-            }
-            i += 1;
-        }
-    }
-    if !any {
-        return;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < count(levels) {
-            {
-                let level: *mut Json = at(levels, i);
-                let mut f: Faces = Faces::default();
-                let mut have: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle4: while j < count(items) {
-                        {
-                            let o: *mut Json = at(items, j);
-                            let props: *mut Json = get(o, c"props".as_ptr().cast_mut());
-                            if !is(o, c"levelId".as_ptr().cast_mut(), id(level))
-                                || structure_kind(o) == 0
-                                || (!flag(props, c"autoFit".as_ptr().cast_mut())
-                                    && !flag(props, c"fitCeiling".as_ptr().cast_mut()))
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle4;
-                                }
-                            }
-                            if !have {
-                                f = detect(p, id(level));
-                                have = true;
-                            }
-                            fit_structure(p, level, &raw mut f, o);
-                        }
-                        j += 1;
-                    }
-                }
-                free_faces(&raw mut f);
-            }
-            i += 1;
-        }
+    // SAFETY: no native callbacks run during this repair.
+    unsafe {
+        repair_structure(
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+            loading,
+        )
     }
 }
 
-unsafe fn prepare_item(
-    p: *mut Json,
-    level: *mut Json,
-    item: *mut Json,
+/// Build a detached catalog object before modifying a drawing. This lets
+/// previews use the same dimensions and defaults as committed rows.
+pub(crate) fn catalog_object(
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    item: PlanRef<'_>,
     pos: V,
     angle: f64,
-    o: *mut Json,
-) -> *mut Json {
-    setstr(o, c"catalogId".as_ptr().cast_mut(), id(item));
-    setxy(o, pos);
-    setnum(o, c"rotation".as_ptr().cast_mut(), angle);
-    setnum(
-        o,
-        c"width".as_ptr().cast_mut(),
-        num(item, c"width".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"depth".as_ptr().cast_mut(),
-        num(item, c"depth".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"height".as_ptr().cast_mut(),
-        num(item, c"height".as_ptr().cast_mut()),
-    );
-    setnum(
-        o,
-        c"elevation".as_ptr().cast_mut(),
-        if (is(
-            item,
-            c"mount".as_ptr().cast_mut(),
-            c"ceiling".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            (num(level, c"height".as_ptr().cast_mut()) - num(item, c"height".as_ptr().cast_mut()))
-        } else {
-            num(item, c"elevation".as_ptr().cast_mut())
-        },
-    );
-    if !get(item, c"defaultProps".as_ptr().cast_mut()).is_null() {
-        put(
-            o,
-            c"props".as_ptr().cast_mut(),
-            copy(get(item, c"defaultProps".as_ptr().cast_mut())),
-        );
+    preview: bool,
+) -> Option<json::Owned> {
+    if drawing.is_null() || level.is_null() || item.is_null() {
+        return None;
     }
-    plant_initial(p, o, get(item, c"plant".as_ptr().cast_mut()));
-    return o;
+    let mut draft = json::Owned::empty_object();
+    let mut row = draft.edit();
+    if !preview {
+        row.set_text(c"id", &entity_name(b'o'));
+    }
+    row.set_text(c"levelId", level.id());
+    row.set_text(c"catalogId", item.id());
+    row.set_xy(pos);
+    row.set_number(c"rotation", angle);
+    for key in [c"width", c"depth", c"height"] {
+        row.set_number(key, item.num(key));
+    }
+    let elevation = if item.is(c"mount", c"ceiling") {
+        level.num(c"height") - item.num(c"height")
+    } else {
+        item.num(c"elevation")
+    };
+    row.set_number(c"elevation", elevation);
+    if let Some(props) = item.field(c"defaultProps").duplicate() {
+        row.replace(c"props", props);
+    }
+    PlantDefaults::read(drawing).apply(row, item.field(c"plant"));
+    Some(draft)
 }
 
+pub(crate) fn add_object(mut drawing: PlanEdit<'_>, draft: json::Owned) -> Option<i32> {
+    drawing.default_array(c"objects");
+    let mut rows = drawing.field(c"objects");
+    let index = rows.view().count();
+    rows.append_owned(draft).then_some(index)
+}
+
+/// # Safety
+/// Inputs must be readable or null. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn preview_item(
     p: *mut Json,
@@ -372,14 +313,20 @@ pub unsafe extern "C" fn preview_item(
     pos: V,
     angle: f64,
 ) -> *mut Json {
-    if p.is_null() || level.is_null() || item.is_null() {
-        return null_mut::<Json>();
-    }
-    let o: *mut Json = node(OBJECT);
-    setstr(o, c"levelId".as_ptr().cast_mut(), id(level));
-    return prepare_item(p, level, item, pos, angle, o);
+    catalog_object(
+        unsafe { PlanRef::from_raw(p) },
+        unsafe { PlanRef::from_raw(level) },
+        unsafe { PlanRef::from_raw(item) },
+        pos,
+        angle,
+        true,
+    )
+    .map_or(null_mut(), json::Owned::into_raw)
 }
 
+/// # Safety
+/// The inputs must remain readable until the draft is complete. The
+/// drawing then accepts the edit and owns the returned row.
 #[no_mangle]
 pub unsafe extern "C" fn new_item(
     p: *mut Json,
@@ -388,56 +335,78 @@ pub unsafe extern "C" fn new_item(
     pos: V,
     angle: f64,
 ) -> *mut Json {
-    if p.is_null() || level.is_null() || item.is_null() {
-        return null_mut::<Json>();
-    }
-    return prepare_item(
-        p,
-        level,
-        item,
+    let Some(draft) = catalog_object(
+        unsafe { PlanRef::from_raw(p) },
+        unsafe { PlanRef::from_raw(level) },
+        unsafe { PlanRef::from_raw(item) },
         pos,
         angle,
-        create(p, c"objects".as_ptr().cast_mut(), id(level)),
-    );
+        false,
+    ) else {
+        return null_mut();
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = add_object(drawing.reborrow(), draft) else {
+        return null_mut();
+    };
+    drawing.field(c"objects").at(index).as_mut_ptr()
 }
 
+fn wall_placement(
+    item: PlanRef<'_>,
+    pos: V,
+    snapped: V,
+    wall: PlanRef<'_>,
+    mut angle: f64,
+    free: bool,
+) -> (V, f64) {
+    if wall.is_null() || free || !item.option(c"snapToWalls", true) {
+        return (snapped, angle);
+    }
+    let mut side = perp(unit(wall.direction()));
+    let center = closest(pos, wall.point(c"a"), wall.point(c"b"));
+    if dot(sub(pos, center), side) < 0.0 {
+        side = mul(side, -1.0);
+    }
+    let depth = cos(angle).abs() * item.num(c"depth") + sin(angle).abs() * item.num(c"width");
+    let q = add(center, mul(side, (wall.num(c"thickness") + depth) * 0.5));
+    angle += atan2(-side.x, side.y);
+    (q, angle)
+}
+
+/// # Safety
+/// The caller pins the active drawing and library while reading the current snap.
+pub(crate) unsafe fn placement_at(item: PlanRef<'_>, pos: V, wall: PlanRef<'_>) -> (V, f64) {
+    let snapped = if app().view.get() != PLAN_VIEW {
+        pos
+    } else if app().snap_active.get() && dist(pos, app().mouse.get()) < 0.0001 {
+        app().snapped.get()
+    } else {
+        // SAFETY: the editor owns the snap data for this entire calculation.
+        unsafe { snap_position(pos, false, keydown(17), keydown(83), keydown(16)) }
+    };
+    wall_placement(
+        item,
+        pos,
+        snapped,
+        wall,
+        app().placement_angle.get(),
+        keydown(17),
+    )
+}
+
+/// # Safety
+/// The native editor keeps the item, wall and active drawing readable while
+/// snapping. A non-null angle output must be writable after the lookup.
 #[no_mangle]
 pub unsafe extern "C" fn item_placement(it: *mut Json, pos: V, w: *mut Json, angle: *mut f64) -> V {
-    let mut q: V = (if app().view.get() != PLAN_VIEW {
-        pos
-    } else {
-        (if ((app().snap_active.get() as i32) != 0 && dist(pos, app().mouse.get()) < 0.0001f64) {
-            app().snapped.get()
-        } else {
-            snap_position(pos, false, keydown(17), keydown(83), keydown(16))
-        })
-    });
-    (*angle) = app().placement_angle.get();
-    if !w.is_null()
-        && (option(it, c"snapToWalls".as_ptr().cast_mut(), true) as i32) != 0
-        && !keydown(17)
-    {
-        let mut side: V = perp(unit(vec(w)));
-        let c: V = closest(
-            pos,
-            pt(w, c"a".as_ptr().cast_mut()),
-            pt(w, c"b".as_ptr().cast_mut()),
-        );
-        if dot(sub(pos, c), side) < 0.0f64 {
-            side = mul(side, -1i32 as f64);
-        }
-        let d: f64 = fabs(cos(*angle)) * num(it, c"depth".as_ptr().cast_mut())
-            + fabs(sin(*angle)) * num(it, c"width".as_ptr().cast_mut());
-        q = add(
-            c,
-            mul(
-                side,
-                (num(w, c"thickness".as_ptr().cast_mut()) + d) * 0.5f64,
-            ),
-        );
-        *angle += atan2(-side.x, side.y);
+    let (location, rotation) =
+        unsafe { placement_at(PlanRef::from_raw(it), pos, PlanRef::from_raw(w)) };
+    if !angle.is_null() {
+        // SAFETY: this writes one double to the caller's output.
+        unsafe { angle.write(rotation) };
     }
-    return q;
+    location
 }
 
 #[no_mangle]
@@ -1047,7 +1016,7 @@ unsafe extern "C" fn structure_edited(h: *mut c_void, changes: *mut Json, contex
         {
             setbool(t, c"fit".as_ptr().cast_mut(), false);
         } else {
-            fit_size(t, ceiling);
+            fit_size(PlanEdit::from_raw(t), ceiling);
         }
         let mut keys: [*mut i8; 3] = [
             c"fit".as_ptr().cast_mut(),
@@ -1072,7 +1041,7 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
         beam_dialog(o, false);
         return true;
     }
-    let kind: i32 = structure_kind(o);
+    let kind = structural_item(PlanRef::from_raw(o));
     if kind == 0 {
         return false;
     }
@@ -1233,4 +1202,82 @@ pub unsafe extern "C" fn structure_spec(o: *mut Json) -> bool {
     drop(e.previous);
     drop(t);
     return true;
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn a_preview_is_detached_and_has_the_catalog_defaults() {
+        let mut plan=json::Owned::from_bytes(br#"{"plantGrowthYears":0,"plantRender":"image","levels":[{"id":"one","height":97}],"objects":[]}"#).unwrap();
+        let plant=json::Owned::from_bytes(br#"{"id":"oak","defaultProps":{"price":42},"plant":{"years":15,"start":{"spread":19,"height":34},"spread":100,"height":400}}"#).unwrap();
+        let preview = catalog_object(
+            plan.view(),
+            plan.view().field(c"levels").at(0),
+            plant.view(),
+            v(2., 5.),
+            0.,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.view().field(c"objects").count(), 0);
+        assert!(!preview.view().has(c"id"));
+        assert_eq!(preview.view().num(c"width"), 19.);
+        assert_eq!(preview.view().num(c"height"), 34.);
+        assert_eq!(preview.view().field(c"props").num(c"price"), 42.);
+        assert!(preview.view().field(c"props").is(c"render", c"image"));
+        let mut item = catalog_object(
+            plan.view(),
+            plan.view().field(c"levels").at(0),
+            plant.view(),
+            v(2., 5.),
+            0.,
+            false,
+        )
+        .unwrap();
+        assert!(!item.view().id().is_empty());
+        item.edit().unset(c"id");
+        assert_eq!(item.view().stamp(0), preview.view().stamp(0));
+        assert_eq!(add_object(plan.edit(), item), Some(0));
+        assert_eq!(
+            plan.view().field(c"objects").at(0).stamp(0),
+            preview.view().stamp(0)
+        );
+        assert_eq!(plant.view().field(c"defaultProps").count(), 1);
+    }
+
+    #[test]
+    fn repair_releases_manual_fits_and_removes_only_invalid_beams() {
+        let mut plan=json::Owned::from_bytes(br#"{"levels":[{"id":"down","height":96}],"beams":[{"id":"b","a":{"x":0},"b":{"x":10},"label":"  ","top":"?"},{"id":"bad","a":{},"b":{}}],"objects":[{"catalogId":"col-test","levelId":"down","height":88,"props":{"fitCeiling":true,"fitted":[90,0]}}]}"#).unwrap();
+        repair_structure(PlanRef::empty(), plan.edit(), true);
+        let beams = plan.view().field(c"beams");
+        assert_eq!(beams.count(), 1);
+        let beam = beams.at(0);
+        assert!(beam.is(c"levelId", c"down") && beam.is(c"material", c"wood"));
+        assert!(!beam.has(c"label") && !beam.has(c"top"));
+        assert_eq!(beam.num(c"depth"), 9.25);
+        let item = plan.view().field(c"objects").at(0);
+        assert!(!item.has(c"props"));
+        assert_eq!(item.num(c"height"), 88.);
+    }
+
+    #[test]
+    fn wall_placement_uses_the_correct_side_and_projected_depth() {
+        let wall = json::Owned::from_bytes(br#"{"a":{"x":0},"b":{"x":20},"thickness":6}"#).unwrap();
+        let item = json::Owned::from_bytes(br#"{"width":20,"depth":10}"#).unwrap();
+        let (q, angle) = wall_placement(item.view(), v(4., 2.), v(3., 3.), wall.view(), 0., false);
+        assert_eq!((q.x, q.y, angle), (4., 8., 0.));
+        let (q, _) = wall_placement(
+            item.view(),
+            v(23., -2.),
+            v(3., 3.),
+            wall.view(),
+            std::f64::consts::FRAC_PI_2,
+            false,
+        );
+        assert!(dist(q, v(20., -13.)) < 1e-8);
+        let (q, _) = wall_placement(item.view(), v(4., 2.), v(3., 3.), wall.view(), 0., true);
+        assert_eq!((q.x, q.y), (3., 3.));
+    }
 }

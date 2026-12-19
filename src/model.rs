@@ -626,13 +626,20 @@ unsafe fn migrate(p: *mut Json) -> bool {
     if !refresh_children(p) {
         return false;
     }
-    normalize_structure(p, true);
+    repair_structure(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw(p),
+        true,
+    );
     normalize_flights(&mut PlanEdit::from_raw(p), true);
     normalize_frames(p, true);
     normalize_materials(p);
     normalize_cabinets(p);
     normalize_fixtures(p, true);
-    normalize_plants(p);
+    repair_plants(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw(p),
+    );
     normalize_cad(p);
     normalize_imports(p, true);
     normalize_trim(p, true);
@@ -1811,7 +1818,10 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
     normalize_room_tags((*d).plan);
     normalize_cabinets((*d).plan);
     normalize_fixtures((*d).plan, false);
-    normalize_plants((*d).plan);
+    repair_plants(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw((*d).plan),
+    );
     normalize_cad((*d).plan);
     normalize_imports((*d).plan, false);
     normalize_trim((*d).plan, false);
@@ -1828,7 +1838,11 @@ pub unsafe extern "C" fn commit_action(d: *mut Document, label: *mut i8) -> bool
         return false;
     }
     (*d).roof_stamp = roof_stamp(PlanRef::from_raw((*d).plan));
-    normalize_structure((*d).plan, false);
+    repair_structure(
+        PlanRef::from_raw(scene_library().data),
+        PlanEdit::from_raw((*d).plan),
+        false,
+    );
     normalize_flights(&mut PlanEdit::from_raw((*d).plan), false);
     normalize_frames((*d).plan, false);
     normalize_schedules(&mut PlanEdit::from_raw((*d).plan));
