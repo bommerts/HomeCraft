@@ -2482,10 +2482,9 @@ pub unsafe extern "C" fn electrical_surface(
 
 #[no_mangle]
 pub unsafe extern "C" fn device_3d(x: i32, y: i32, walk_switch: bool) -> bool {
-    let mut hit: PaintHit = zeroed::<PaintHit>();
-    if !view_surface(x, y, &raw mut hit) {
+    let Some(mut hit) = surface_pick(x, y) else {
         return false;
-    }
+    };
     if walk_switch {
         if hit.distance > 150.0f64
             || !is(

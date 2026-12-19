@@ -1607,16 +1607,15 @@ unsafe extern "C" fn paint_readout(h: *mut c_void, _message: u32, timer: u64, _t
         return;
     }
     let generation = hover.generation.get();
-    let mut hit = PaintHit::default();
     let point = hover.pixel.get();
     hover.label.set([0; 512]);
-    // SAFETY: view_surface writes a complete local record. A nested
-    // callback can cancel the preview, so check its generation again.
-    let found = unsafe { view_surface(point.x as i32, point.y as i32, &mut hit) };
+    // SAFETY: the hover belongs to the live view. Check for a nested
+    // cancellation or replacement before borrowing the selected item.
+    let found = unsafe { surface_pick(point.x as i32, point.y as i32) };
     if !hover.current() || generation != hover.generation.get() {
         return;
     }
-    if found {
+    if let Some(hit) = found {
         unsafe {
             describe_paint(hit);
         }

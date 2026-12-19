@@ -2279,7 +2279,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
                 ((if (walk as i32) != 0 { 67 } else { 49 }) as f64)
             },
             aspect,
-            near_plane(walk, app().distance.get(), lens),
+            near_clip(walk, app().distance.get(), PlanRef::from_raw(lens)),
             far_clip,
         );
     }

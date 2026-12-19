@@ -3660,13 +3660,7 @@ pub unsafe extern "C" fn cancel_drag() {
         value
     });
     app().model_hover.set(false);
-    {
-        let value = null_mut::<Json>();
-        app().region_drag.update(|mut state| {
-            state.wall = value;
-            state
-        });
-    };
+    clear_face_drag();
     app().alternate_camera.set(false);
     if solar_drag(app().drag_nav.get()) {
         drop(app().render_preview.get());
@@ -5228,8 +5222,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                 return;
             }
             if app().variant.get() == MOLD_REPLACE {
-                let mut hit: PaintHit = zeroed::<PaintHit>();
-                if view_surface(pixel.x as i32, pixel.y as i32, &raw mut hit) {
+                if let Some(hit) = surface_pick(pixel.x as i32, pixel.y as i32) {
                     molding_hit(hit);
                 }
                 return;

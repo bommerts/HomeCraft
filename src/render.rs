@@ -542,7 +542,7 @@ fn build_tree(
     node as i32
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct Ray {
     origin: V3,
     dir: V3,
@@ -1451,7 +1451,7 @@ fn aim(panorama: bool, pos: V3, target: V3, fov: f64, ortho: bool) -> Lens {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 struct PointerRay {
     ray: Ray,
     distance: f64,
@@ -1515,63 +1515,73 @@ unsafe extern "C" fn closest_model(data: *mut c_void, a: V3, b: V3, c: V3, rgb: 
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn walk_surface(start: V3, direction: V3, hit: *mut V3) -> bool {
-    if hit.is_null() || dot3(direction, direction) < 1e-10f64 {
-        return false;
+/// # Safety
+/// The drawing, active scene and library must be live for the synchronous
+/// triangle pass. No references to the ray or book escape that pass.
+pub(crate) unsafe fn walk_target(start: V3, direction: V3) -> Option<V3> {
+    if dot3(direction, direction) < 1e-10 {
+        return None;
     }
-    let mut pick0: PointerRay = PointerRay {
+    let mut pick = PointerRay {
         ray: Ray {
             origin: start,
             dir: normalized(direction),
         },
-        distance: 1200.0f64,
-        clip: 0.01f64,
-        surface: 0u32,
-        ..zeroed()
+        distance: 1200.,
+        clip: 0.01,
+        ..Default::default()
     };
     let mut book = SceneBook::default();
-    let mut scene: Scene = Scene {
+    let mut scene = Scene {
         lib: app().lib.get(),
         plan: plan(),
         triangle: Triangle::new(closest_model),
-        user: &raw mut pick0 as *mut c_void,
-        framing: false,
+        user: (&raw mut pick).cast(),
         ceilings: true,
-        only_level: null_mut::<i8>(),
-        omit_roofs: false,
         glass: Triangle::new(closest_model),
         book: book.as_mut_ptr(),
-        ..zeroed()
+        camera: v(start.x, start.z),
+        camera_known: true,
+        ..Default::default()
     };
-    scene.camera = v(start.x, start.z);
-    scene.camera_known = true;
-    build_view(&raw mut scene, null_mut::<Json>());
-    let mut ok: bool = pick0.distance < 1200.0f64 && pick0.normal.y >= 0.7f64;
-    if book
+    unsafe { build_view(&mut scene, null_mut()) };
+    let ceiling = book
         .table()
-        .finish(pick0.surface)
-        .is_some_and(|r| fixed_cstr(&r.slot) == c"ceiling")
-    {
-        ok = false;
+        .finish(pick.surface)
+        .is_some_and(|r| fixed_cstr(&r.slot) == c"ceiling");
+    (pick.distance < 1200. && pick.normal.y >= 0.7 && !ceiling)
+        .then(|| plus(start, times(pick.ray.dir, pick.distance)))
+}
+
+/// # Safety
+/// The current view is live. A non-null output must accept a V3.
+#[no_mangle]
+pub unsafe extern "C" fn walk_surface(start: V3, direction: V3, hit: *mut V3) -> bool {
+    if hit.is_null() {
+        return false;
     }
-    if ok {
-        (*hit) = plus(start, times(pick0.ray.dir, pick0.distance));
-    }
-    return ok;
+    let Some(target) = (unsafe { walk_target(start, direction) }) else {
+        return false;
+    };
+    unsafe { hit.write(target) };
+    true
+}
+
+fn camera_lens(camera: PlanRef<'_>) -> Lens {
+    aim(
+        false,
+        vector3(camera.field(c"position")),
+        vector3(camera.field(c"target")),
+        camera.num(c"fov"),
+        camera.is(c"kind", c"orthographic"),
+    )
 }
 
 fn ray_for_pixel(camera: PlanRef<'_>, width: i32, height: i32, pixel: V) -> Option<(V3, V3)> {
     if width <= 0 || height <= 0 {
         return None;
     }
-    let lens = aim(
-        false,
-        vector3(camera.field(c"position")),
-        vector3(camera.field(c"target")),
-        camera.num(c"fov"),
-        camera.is(c"kind", c"orthographic"),
-    );
+    let lens = camera_lens(camera);
     let ray = primary(&lens, width, height, false, pixel.x + 0.5, pixel.y + 0.5);
     Some((ray.origin, ray.dir))
 }
@@ -1605,151 +1615,167 @@ pub unsafe extern "C" fn view_ray(pixel: V, position: *mut V3, direction: *mut V
     true
 }
 
-unsafe fn model_pick(x: i32, y: i32, picked: *mut PaintHit, select_member: bool) -> bool {
-    if app().width.get() <= 0
-        || app().height.get() <= 0
-        || app().view.get() == PLAN_VIEW
-        || (app().view.get() == FRAME_VIEW && !select_member)
-    {
-        return false;
+fn hit_room(
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    owner: PlanRef<'_>,
+    slot: &std::ffi::CStr,
+    point: V,
+) -> i32 {
+    let faces = DetectedFaces::new(drawing, level.id());
+    if matches!(slot.to_bytes(), b"left" | b"right") {
+        nearest_room(
+            faces.edges(),
+            owner.as_ptr().cast_mut(),
+            slot == c"left",
+            point,
+        )
+    } else {
+        let q = if owner.has(c"x") { owner.xy() } else { point };
+        faces.room_at(q).map_or(-1, |i| i as i32)
     }
-    let camera: *mut Json = node(OBJECT);
-    capture_camera(camera);
-    let options: *mut Json = render_options(plan(), app().lens.get());
-    display_slices(options, camera);
-    drop(options);
-    let ortho: bool = is(
-        camera,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    );
-    let walk: bool = app().view.get() == WALK_VIEW;
-    let overview: bool = app().view.get() == FLOOR_VIEW;
-    let lens = aim(
-        false,
-        vector3(PlanRef::from_raw(camera).field(c"position")),
-        vector3(PlanRef::from_raw(camera).field(c"target")),
-        num(camera, c"fov".as_ptr().cast_mut()),
-        ortho,
-    );
+}
+
+/// # Safety
+/// The editor lends its active drawing, lens, preferences and catalog to
+/// this pass. The returned identities are valid only in that same scene.
+unsafe fn model_pick(x: i32, y: i32, select_member: bool) -> Option<PaintHit> {
+    let mark = DrawingMark::capture()?;
+    let editor = app();
+    let (width, height, view) = (editor.width.get(), editor.height.get(), editor.view.get());
+    if width <= 0 || height <= 0 || view == PLAN_VIEW || view == FRAME_VIEW && !select_member {
+        return None;
+    }
+    let mut camera = json::Owned::empty_object();
+    unsafe { capture_camera(camera.as_mut_ptr()) };
+    let mut options = unsafe { json::Owned::take_root(render_options(plan(), editor.lens.get())) }?;
+    unsafe { display_slices(options.as_mut_ptr(), camera.as_mut_ptr()) };
+    let ortho = camera.view().is(c"kind", c"orthographic");
+    let walk = view == WALK_VIEW;
+    let overview = view == FLOOR_VIEW;
+    let lens = camera_lens(camera.view());
     let ray = primary(
         &lens,
-        app().width.get(),
-        app().height.get(),
+        width,
+        height,
         false,
-        (x as f64) + 0.5,
-        (y as f64) + 0.5,
+        f64::from(x) + 0.5,
+        f64::from(y) + 0.5,
     );
-    let factor: f64 = fmax(0.001f64, dot3(lens.forward, ray.dir));
-    let far0: f64 = fmax(1600.0f64, 4.0f64 * app().distance.get());
-    let mut pick0: PointerRay = PointerRay {
-        ray: ray,
-        distance: far0 / factor,
-        clip: (if (ortho as i32) != 0 {
-            (-far0)
-        } else {
-            near_plane(walk, app().distance.get(), camera)
-        }) / factor,
-        surface: 0u32,
-        ..zeroed()
+    let factor = fmax(0.001, dot3(lens.forward, ray.dir));
+    let distance = editor.distance.get();
+    let far = fmax(1600., 4. * distance);
+    let clip = if ortho {
+        -far
+    } else {
+        near_clip(walk, distance, camera.view())
+    };
+    let mut pick = PointerRay {
+        ray,
+        distance: far / factor,
+        far_clip: far / factor,
+        clip: clip / factor,
+        ..Default::default()
     };
     let mut book = SceneBook::default();
-    let mut scene: Scene = Scene {
-        lib: app().lib.get(),
+    let mut scene = Scene {
+        lib: editor.lib.get(),
         plan: plan(),
         triangle: Triangle::new(closest_model),
-        user: &raw mut pick0 as *mut c_void,
-        framing: false,
+        user: (&raw mut pick).cast(),
+        framing: view == FRAME_VIEW,
         ceilings: walk,
-        only_level: (if (overview as i32) != 0 {
-            level_id()
+        only_level: if overview {
+            unsafe { level_id() }
         } else {
-            null_mut::<i8>()
-        }),
+            null_mut()
+        },
         omit_roofs: overview,
         glass: Triangle::new(closest_model),
         book: book.as_mut_ptr(),
-        ..zeroed()
+        xray: editor.mep_xray.get() && view != FRAME_VIEW,
+        camera: v(lens.eye.x, lens.eye.z),
+        camera_known: true,
+        ..Default::default()
     };
-    scene.framing = app().view.get() == FRAME_VIEW;
-    scene.xray = (app().mep_xray.get() as i32) != 0 && !scene.framing;
-    pick0.far_clip = pick0.distance;
     if select_member {
-        scene.drawing_member = &raw mut pick0.member;
+        scene.drawing_member = &raw mut pick.member;
     }
-    scene.camera = v(lens.eye.x, lens.eye.z);
-    scene.camera_known = true;
-    draw_ground(&raw mut scene, camera, app().level.get(), walk);
-    build_view(&raw mut scene, camera);
-    drop(camera);
+    // The scene only calls closest_model with this stack-owned ray.
+    unsafe {
+        draw_ground(&mut scene, camera.as_mut_ptr(), editor.level.get(), walk);
+        build_view(&mut scene, camera.as_mut_ptr());
+    }
+    if !mark.current() {
+        return None;
+    }
+    let position = plus(ray.origin, times(ray.dir, pick.distance));
+    let mut hit = PaintHit {
+        at: v(position.x, position.z),
+        room: -1,
+        normal: pick.normal,
+        elevation: position.y,
+        distance: pick.distance,
+        ..Default::default()
+    };
+    if pick.wood && select_member {
+        hit.owner = unsafe { timber_pick(&mut pick.nearest) };
+        hit.level = pick.nearest.level;
+        return (!hit.owner.is_null() && mark.current()).then_some(hit);
+    }
     let table = book.table();
-    let mut success = false;
-    if (pick0.wood as i32) != 0 && (select_member as i32) != 0 {
-        let pos: V3 = plus(ray.origin, times(ray.dir, pick0.distance));
-        (*picked) = PaintHit {
-            owner: timber_pick(&raw mut pick0.nearest),
-            level: pick0.nearest.level,
-            at: V { x: pos.x, y: pos.z },
-            room: -1i32,
-            normal: pick0.normal,
-            elevation: pos.y,
-            distance: pick0.distance,
-            ..zeroed()
-        };
-        success = ((*picked).owner != (null_mut::<c_void>() as *mut Json));
-    } else if let Some(r) = table.finish(pick0.surface) {
-        let position: V3 = plus(ray.origin, times(ray.dir, pick0.distance));
-        (*picked) = PaintHit {
-            owner: r.owner,
-            level: r.level,
-            at: V {
-                x: position.x,
-                y: position.z,
-            },
-            room: r.room,
-            ..zeroed()
-        };
-        (*picked).elevation = position.y;
-        (*picked).molding = r.molding;
-        (*picked).source = table.definition(r.map);
-        (*picked).distance = pick0.distance;
-        (*picked).normal = pick0.normal;
-        (*picked).slot = r.slot;
-        let slot = fixed_cstr(&r.slot);
-        let is_ground = r.owner.is_null() && slot == c"ground";
-        if !is_ground && r.room < 0 && !r.level.is_null() {
-            let mut f: Faces = detect(plan(), id(r.level));
-            if matches!(slot.to_bytes(), b"left" | b"right") {
-                (*picked).room = side_room(&mut f, r.owner, slot == c"left", (*picked).at);
-            } else {
-                (*picked).room = room_at(
-                    &raw mut f,
-                    if !get(r.owner, c"x".as_ptr().cast_mut()).is_null() {
-                        xy(r.owner)
-                    } else {
-                        (*picked).at
-                    },
-                );
-            }
-            free_faces(&raw mut f);
-        }
-        success = !(*picked).level.is_null()
-            && (!r.owner.is_null() || (*picked).room >= 0 || (is_ground as i32) != 0);
+    let finish = table.finish(pick.surface)?;
+    if finish.level.is_null() {
+        return None;
     }
-    return success;
+    hit.owner = finish.owner;
+    hit.level = finish.level;
+    hit.room = finish.room;
+    hit.molding = finish.molding;
+    hit.source = table.definition(finish.map);
+    hit.slot = finish.slot;
+    let slot = fixed_cstr(&finish.slot);
+    let ground = hit.owner.is_null() && slot == c"ground";
+    if !ground && hit.room < 0 {
+        // The finish owns a copy of its slot. Its identities point into
+        // the live scene, never into the temporary face graph.
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        let level = unsafe { PlanRef::from_raw(hit.level) };
+        let owner = unsafe { PlanRef::from_raw(hit.owner) };
+        hit.room = hit_room(drawing, level, owner, slot, hit.at);
+    }
+    (!hit.owner.is_null() || hit.room >= 0 || ground).then_some(hit)
 }
 
+/// # Safety
+/// Use the result only while the active drawing and catalog remain live.
+pub(crate) unsafe fn surface_pick(x: i32, y: i32) -> Option<PaintHit> {
+    unsafe { model_pick(x, y, false) }
+}
+
+/// # Safety
+/// The scene must be live and picked null or writable for one full hit.
 #[no_mangle]
 pub unsafe extern "C" fn view_surface(x: i32, y: i32, picked: *mut PaintHit) -> bool {
-    return model_pick(x, y, picked, false);
+    if picked.is_null() {
+        return false;
+    }
+    let Some(hit) = (unsafe { surface_pick(x, y) }) else {
+        return false;
+    };
+    unsafe { picked.write(hit) };
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn model_selection(x: i32, y: i32, extend: bool) -> bool {
     let mut o: *mut Json = room_card_hit(x, y);
-    let mut hit: PaintHit = zeroed::<PaintHit>();
-    if o.is_null() && (model_pick(x, y, &raw mut hit, true) as i32) != 0 {
-        o = hit.owner;
+    let mut hit = PaintHit::default();
+    if o.is_null() {
+        if let Some(found) = model_pick(x, y, true) {
+            hit = found;
+            o = hit.owner;
+        }
     }
     if !o.is_null()
         && o != app().preview_member.get()
@@ -1771,8 +1797,7 @@ pub unsafe extern "C" fn model_selection(x: i32, y: i32, extend: bool) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_model_hit(x: i32, y: i32) -> bool {
-    let mut target: PaintHit = zeroed::<PaintHit>();
-    return (view_surface(x, y, &raw mut target) as i32) != 0 && (paint_hit(target) as i32) != 0;
+    surface_pick(x, y).is_some_and(|hit| paint_hit(hit))
 }
 
 fn walk_pose(job: &Job, route: &mut Playback, fraction: f64) -> Lens {
@@ -1804,10 +1829,10 @@ unsafe fn trace_settings(job: &mut Job, options: PlanRef<'_>) {
     );
     apply_lighting(job, options);
     if !job.camera.view().is(c"kind", c"orthographic") {
-        job.data.set.near_clip = near_plane(
+        job.data.set.near_clip = near_clip(
             job.view == WALK_VIEW,
             app().distance.get(),
-            job.camera.as_mut_ptr(),
+            job.camera.view(),
         );
     }
 }

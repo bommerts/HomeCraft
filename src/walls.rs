@@ -1885,118 +1885,201 @@ pub unsafe extern "C" fn repair_connections(p: *mut Json, level: *mut i8, tolera
     return fixed;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn region_wall_at(p: V) -> *mut Json {
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let mut best: *mut Json = null_mut::<Json>();
-    let mut distance: f64 = f64::INFINITY;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let w: *mut Json = at(walls, i);
-                if !here(w)
-                    || !carries_region(w)
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"slab-footing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(
-                        w,
-                        c"kind".as_ptr().cast_mut(),
-                        c"invisible".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || !object_visible(plan(), w, c"walls".as_ptr().cast_mut(), false)
-                    || (item_locked(w) as i32) != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let gap: f64 = dist(
-                    p,
-                    closest(
-                        p,
-                        pt(w, c"a".as_ptr().cast_mut()),
-                        pt(w, c"b".as_ptr().cast_mut()),
-                    ),
-                );
-                if gap < distance
-                    && gap
-                        <= num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64
-                            + 4.0f64 / fmax(0.01f64, tool_zoom())
-                {
-                    best = w;
-                    distance = gap;
-                }
-            }
-            i += 1;
+const DEFAULT_FACE: &CStr = c"stone-ledgestone";
+
+pub(crate) fn region_host<'a>(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'a>,
+    level: i32,
+    p: V,
+    zoom: f64,
+) -> PlanRef<'a> {
+    let floor = drawing.field(c"levels").at(level).id();
+    let mut best = PlanRef::empty();
+    let mut distance = f64::INFINITY;
+    let margin = 4. / fmax(0.01, zoom);
+    for wall in drawing.field(c"walls").children() {
+        if !wall.is(c"levelId", floor)
+            || !is_region_wall(wall)
+            || matches!(
+                wall.text(c"kind").to_bytes(),
+                b"slab-footing" | b"invisible"
+            )
+            || !item_visible(drawing, c"walls", wall, c"walls", false)
+            || group_locked(lib, drawing, c"walls", wall)
+        {
+            continue;
+        }
+        let gap = dist(p, closest(p, wall.point(c"a"), wall.point(c"b")));
+        if gap < distance && gap <= wall.num(c"thickness") * 0.5 + margin {
+            best = wall;
+            distance = gap;
         }
     }
-    return best;
+    best
 }
 
+/// # Safety
+/// The editor drawing and catalog must be live. The result is borrowed
+/// from the active drawing and expires when the wall changes.
+#[no_mangle]
+pub unsafe extern "C" fn region_wall_at(p: V) -> *mut Json {
+    region_host(
+        unsafe { PlanRef::from_raw(app().lib.get().data) },
+        unsafe { PlanRef::from_raw(plan()) },
+        app().level.get(),
+        p,
+        tool_zoom(),
+    )
+    .as_ptr()
+    .cast_mut()
+}
+
+fn can_cover(lib: PlanRef<'_>, drawing: PlanRef<'_>, wall: PlanRef<'_>) -> bool {
+    is_region_wall(wall)
+        && !group_locked(lib, drawing, c"walls", wall)
+        && !drawing.field(c"layerLocks").flag(c"wall-regions")
+}
+
+pub(crate) fn covered_face(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    a: V,
+    b: V,
+    full: bool,
+) -> Option<json::Owned> {
+    if !can_cover(lib, drawing, wall) {
+        return None;
+    }
+    let axis = unit(wall.direction());
+    let len = length(wall.direction());
+    let origin = wall.point(c"a");
+    let x = dot(sub(a, origin), axis);
+    let y = dot(sub(b, origin), axis);
+    let (start, end) = if full {
+        (0., len)
+    } else {
+        (clamp(fmin(x, y), 0., len), clamp(fmax(x, y), 0., len))
+    };
+    if end - start < 0.1 {
+        return None;
+    }
+    let side = if cross(axis, sub(a, origin)) >= 0. {
+        c"left"
+    } else {
+        c"right"
+    };
+    let mut draft = json::Owned::empty_object();
+    let mut region = draft.edit();
+    region.set_text(c"wallId", wall.id());
+    region.set_text(c"side", side);
+    region.set_number(c"s0", start);
+    region.set_number(c"s1", end);
+    region.set_flag(c"full", full);
+    if full {
+        extend_region(drawing.field(c"walls"), wall, &mut region, x);
+    }
+    let height = wall.num(c"height");
+    region.set_number(c"y0", 0.);
+    region.set_number(c"y1", if full { height } else { fmin(height, 36.) });
+    Some(draft)
+}
+
+/// # Safety
+/// Call on the editor thread with a live drawing and catalog. The caller
+/// takes ownership of a non-null draft.
 #[no_mangle]
 pub unsafe extern "C" fn region_draft(w: *mut Json, a: V, b: V, full: bool) -> *mut Json {
-    if !carries_region(w)
-        || (item_locked(w) as i32) != 0
-        || (layer_locked(c"wall-regions".as_ptr().cast_mut()) as i32) != 0
-    {
-        return null_mut::<Json>();
-    }
-    let axis: V = unit(vec(w));
-    let len: f64 = length(vec(w));
-    let x: f64 = dot(sub(a, pt(w, c"a".as_ptr().cast_mut())), axis);
-    let y: f64 = dot(sub(b, pt(w, c"a".as_ptr().cast_mut())), axis);
-    let start: f64 = if (full as i32) != 0 {
-        0.0f64
-    } else {
-        clamp(fmin(x, y), 0.0f64, len)
-    };
-    let end: f64 = if (full as i32) != 0 {
-        len
-    } else {
-        clamp(fmax(x, y), 0.0f64, len)
-    };
-    if end - start < 0.1f64 {
-        return null_mut::<Json>();
-    }
-    let side: *mut i8 = if cross(axis, sub(a, pt(w, c"a".as_ptr().cast_mut()))) >= 0.0f64 {
-        c"left".as_ptr().cast_mut()
-    } else {
-        c"right".as_ptr().cast_mut()
-    };
-    let r: *mut Json = node(OBJECT);
-    setstr(r, c"wallId".as_ptr().cast_mut(), id(w));
-    setstr(r, c"side".as_ptr().cast_mut(), side);
-    setnum(r, c"s0".as_ptr().cast_mut(), start);
-    setnum(r, c"s1".as_ptr().cast_mut(), end);
-    setbool(r, c"full".as_ptr().cast_mut(), full);
-    if full {
-        extend_region(
-            PlanRef::from_raw(get(plan(), c"walls".as_ptr().cast_mut())),
-            PlanRef::from_raw(w),
-            &mut PlanEdit::from_raw(r),
-            x,
-        );
-    }
-    setnum(r, c"y0".as_ptr().cast_mut(), 0.0f64);
-    setnum(
-        r,
-        c"y1".as_ptr().cast_mut(),
-        if (full as i32) != 0 {
-            num(w, c"height".as_ptr().cast_mut())
-        } else {
-            fmin(num(w, c"height".as_ptr().cast_mut()), 36.0f64)
-        },
-    );
-    return r;
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let wall = drawing.field(c"walls").resolve_child(w);
+    covered_face(
+        unsafe { PlanRef::from_raw(app().lib.get().data) },
+        drawing,
+        wall,
+        a,
+        b,
+        full,
+    )
+    .map_or(null_mut(), json::Owned::into_raw)
 }
 
+#[derive(Clone, Copy)]
+struct RegionChoice {
+    index: i32,
+    created: bool,
+}
+
+impl RegionChoice {
+    fn row(self, drawing: PlanRef<'_>) -> *mut Json {
+        drawing
+            .field(c"wallRegions")
+            .at(self.index)
+            .as_ptr()
+            .cast_mut()
+    }
+}
+
+fn append_face(
+    drawing: &mut PlanEdit<'_>,
+    mut draft: json::Owned,
+    material: &CStr,
+) -> Option<RegionChoice> {
+    let id = entity_name(b'w');
+    draft.edit().set_text(c"id", &id);
+    drawing.default_array(c"wallRegions");
+    let mut rows = drawing.field(c"wallRegions");
+    let index = rows.view().count();
+    if !rows.append_owned(draft) {
+        return None;
+    }
+    if !material.is_empty() && material != DEFAULT_FACE {
+        if let Some(key) = paint_key(&id, c"face") {
+            drawing.ensure_object(c"materials").set_text(&key, material);
+        }
+    }
+    Some(RegionChoice {
+        index,
+        created: true,
+    })
+}
+
+fn choose_face(
+    lib: PlanRef<'_>,
+    drawing: &mut PlanEdit<'_>,
+    host: *mut Json,
+    a: V,
+    b: V,
+    full: bool,
+    material: &CStr,
+) -> Option<RegionChoice> {
+    let plan = drawing.view();
+    let wall = plan.field(c"walls").resolve_child(host);
+    let draft = covered_face(lib, plan, wall, a, b, full)?;
+    if full {
+        let x = dot(sub(a, wall.point(c"a")), unit(wall.direction()));
+        let rows = plan.field(c"wallRegions");
+        for index in 0..rows.count() {
+            let row = rows.at(index);
+            if row.is(c"wallId", wall.id())
+                && row.flag(c"full")
+                && row.is(c"side", draft.view().text(c"side"))
+                && (!row.has(c"from") || x >= row.num(c"s0"))
+                && (!row.has(c"to") || x <= row.num(c"s1"))
+            {
+                return (!group_locked(lib, plan, c"wallRegions", row)).then_some(RegionChoice {
+                    index,
+                    created: false,
+                });
+            }
+        }
+    }
+    append_face(drawing, draft, material)
+}
+
+/// # Safety
+/// The drawing is exclusively editable. A non-null material is terminated
+/// and may be borrowed from the drawing. The drawing owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn wall_region(
     w: *mut Json,
@@ -2005,112 +2088,140 @@ pub unsafe extern "C" fn wall_region(
     full: bool,
     material_id: *mut i8,
 ) -> *mut Json {
-    let r: *mut Json = region_draft(w, a, b, full);
-    if r.is_null() {
-        return null_mut::<Json>();
-    }
-    if full {
-        let x: f64 = dot(sub(a, pt(w, c"a".as_ptr().cast_mut())), unit(vec(w)));
-        let regions: *mut Json = get(plan(), c"wallRegions".as_ptr().cast_mut());
-        {
-            let mut i: i32 = 0;
-            while i < count(regions) {
-                {
-                    let o: *mut Json = at(regions, i);
-                    if ((is(o, c"wallId".as_ptr().cast_mut(), id(w)) as i32) != 0
-                        && (flag(o, c"full".as_ptr().cast_mut()) as i32) != 0
-                        && (is(
-                            o,
-                            c"side".as_ptr().cast_mut(),
-                            text(r, c"side".as_ptr().cast_mut()),
-                        ) as i32)
-                            != 0
-                        && (get(o, c"from".as_ptr().cast_mut()).is_null()
-                            || x >= num(o, c"s0".as_ptr().cast_mut()))
-                        && (get(o, c"to".as_ptr().cast_mut()).is_null()
-                            || x <= num(o, c"s1".as_ptr().cast_mut())))
-                    {
-                        drop(r);
-                        return (if (item_locked(o) as i32) != 0 {
-                            null_mut::<Json>()
-                        } else {
-                            o
-                        });
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    assign_entity_id(r, c"wallRegions".as_ptr().cast_mut());
-    if push(ensure(plan(), c"wallRegions".as_ptr().cast_mut(), ARRAY), r).is_null() {
-        return null_mut::<Json>();
-    }
-    if !material_id.is_null()
-        && (*material_id as i32) != 0
-        && !(strcmp(material_id, c"stone-ledgestone".as_ptr().cast_mut()) == 0)
-    {
-        let mut key: [i8; 128] = [0; 128];
-        snprintf(
-            &raw mut key as *mut i8,
-            size_of::<[i8; 128]>(),
-            c"%s:face".as_ptr().cast_mut(),
-            id(r),
-        );
-        setstr(
-            ensure(plan(), c"materials".as_ptr().cast_mut(), OBJECT),
-            &raw mut key as *mut i8,
-            material_id,
-        );
-    }
-    return r;
+    let material = if material_id.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(material_id) }.to_owned())
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let lib = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    choose_face(
+        lib,
+        &mut drawing,
+        w,
+        a,
+        b,
+        full,
+        material.as_deref().unwrap_or(DEFAULT_FACE),
+    )
+    .map_or(null_mut(), |choice| choice.row(drawing.view()))
 }
 
-unsafe fn region_line(o: *mut Json, w: *mut Json, axis: V) -> bool {
-    return ((carries_region(o) as i32) != 0
-        && (is(
-            o,
-            c"levelId".as_ptr().cast_mut(),
-            text(w, c"levelId".as_ptr().cast_mut()),
-        ) as i32)
-            != 0
-        && fabs(
-            num(o, c"thickness".as_ptr().cast_mut()) - num(w, c"thickness".as_ptr().cast_mut()),
-        ) < 0.01f64
-        && fabs(dot(unit(vec(o)), axis)) > 0.9999f64
-        && fabs(cross(
-            axis,
-            sub(
-                pt(o, c"a".as_ptr().cast_mut()),
-                pt(w, c"a".as_ptr().cast_mut()),
-            ),
-        )) < 0.5f64);
+fn region_line(other: PlanRef<'_>, wall: PlanRef<'_>, axis: V) -> bool {
+    is_region_wall(other)
+        && other.is(c"levelId", wall.text(c"levelId"))
+        && fabs(other.num(c"thickness") - wall.num(c"thickness")) < 0.01
+        && fabs(dot(unit(other.direction()), axis)) > 0.9999
+        && fabs(cross(axis, sub(other.point(c"a"), wall.point(c"a")))) < 0.5
 }
 
-unsafe fn continues_line(walls: *mut Json, w: *mut Json, p: V, axis: V) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if (o != w
-                    && (dist(pt(o, c"a".as_ptr().cast_mut()), p) < 0.01f64
-                        || dist(pt(o, c"b".as_ptr().cast_mut()), p) < 0.01f64)
-                    && (region_line(o, w, axis) as i32) != 0)
-                {
-                    return true;
-                }
-            }
-            i += 1;
-        }
-    }
-    return false;
+fn continues_line(walls: PlanRef<'_>, wall: PlanRef<'_>, p: V, axis: V) -> bool {
+    walls.children().any(|other| {
+        !other.same_node(wall)
+            && (dist(other.point(c"a"), p) < 0.01 || dist(other.point(c"b"), p) < 0.01)
+            && region_line(other, wall, axis)
+    })
 }
 
 fn eighth(x: f64) -> f64 {
-    return floor(x * 8.0f64 + 0.5f64) / 8.0f64;
+    floor(x * 8. + 0.5) / 8.
 }
 
+fn face_sections(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    wall: PlanRef<'_>,
+    normal: V,
+    start: V,
+    end: V,
+) -> Vec<json::Owned> {
+    let mut sections = Vec::new();
+    let bottom = fmax(0., fmin(start.y, end.y));
+    let top = fmax(start.y, end.y);
+    if !can_cover(lib, drawing, wall) || fabs(end.x - start.x) < 1. || top - bottom < 1. {
+        return sections;
+    }
+    let axis = unit(wall.direction());
+    let (p0, p1) = (wall.along(start.x), wall.along(end.x));
+    let walls = drawing.field(c"walls");
+    for row in walls.children() {
+        if !region_line(row, wall, axis)
+            || group_locked(lib, drawing, c"walls", row)
+            || !item_visible(drawing, c"walls", row, c"walls", true)
+        {
+            continue;
+        }
+        let (a, b) = (row.point(c"a"), row.point(c"b"));
+        let direction = unit(row.direction());
+        let (x, y) = (dot(sub(p0, a), direction), dot(sub(p1, a), direction));
+        let len = dist(a, b);
+        let width = row.num(c"thickness");
+        let (lo, hi) = (fmin(x, y), fmax(x, y));
+        if hi < 0. || lo > len {
+            continue;
+        }
+        let lo = fmax(
+            lo,
+            if continues_line(walls, row, a, axis) {
+                0.
+            } else {
+                -width
+            },
+        );
+        let hi = fmin(
+            hi,
+            len + if continues_line(walls, row, b, axis) {
+                0.
+            } else {
+                width
+            },
+        );
+        if hi - lo < 1. {
+            continue;
+        }
+        let Some(mut draft) = covered_face(
+            lib,
+            drawing,
+            row,
+            add(row.along(lo), normal),
+            add(row.along(hi), normal),
+            false,
+        ) else {
+            continue;
+        };
+        let mut region = draft.edit();
+        for (key, value) in [(c"s0", lo), (c"s1", hi), (c"y0", bottom), (c"y1", top)] {
+            region.set_number(key, eighth(value));
+        }
+        sections.push(draft);
+    }
+    sections
+}
+
+/// # Safety
+/// Active drawing, catalog and editor selection must belong to this thread.
+unsafe fn apply_sections(host: *mut Json, normal: V, start: V, end: V, material: &CStr) -> i32 {
+    let lib = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let wall = drawing.view().field(c"walls").resolve_child(host);
+    let drafts = face_sections(lib, drawing.view(), wall, normal, start, end);
+    let mut added = 0;
+    for draft in drafts {
+        if let Some(choice) = append_face(&mut drawing, draft, material) {
+            let row = choice.row(drawing.view());
+            if added == 0 {
+                unsafe { select_one(row) }
+            } else {
+                unsafe { toggle_selection(row) };
+            }
+            added += 1;
+        }
+    }
+    added
+}
+
+/// # Safety
+/// The editor drawing is editable and a non-null material is a terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn region_rectangle(
     w: *mut Json,
@@ -2119,310 +2230,242 @@ pub unsafe extern "C" fn region_rectangle(
     end: V,
     material_id: *mut i8,
 ) -> i32 {
-    if !carries_region(w)
-        || (item_locked(w) as i32) != 0
-        || (layer_locked(c"wall-regions".as_ptr().cast_mut()) as i32) != 0
-    {
-        return 0;
+    let material = if material_id.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(material_id) }.to_owned())
+    };
+    unsafe {
+        apply_sections(
+            w,
+            normal,
+            start,
+            end,
+            material.as_deref().unwrap_or(DEFAULT_FACE),
+        )
     }
-    let bottom: f64 = fmax(0.0f64, fmin(start.y, end.y));
-    let top: f64 = fmax(start.y, end.y);
-    if fabs(end.x - start.x) < 1.0f64 || top - bottom < 1.0f64 {
-        return 0;
-    }
-    let u: V = unit(vec(w));
-    let p0: V = along(w, start.x);
-    let p1: V = along(w, end.x);
-    let walls: *mut Json = get(plan(), c"walls".as_ptr().cast_mut());
-    let mut n: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if !region_line(o, w, u)
-                    || (item_locked(o) as i32) != 0
-                    || !object_visible(plan(), o, c"walls".as_ptr().cast_mut(), true)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let a: V = pt(o, c"a".as_ptr().cast_mut());
-                let b: V = pt(o, c"b".as_ptr().cast_mut());
-                let dir: V = unit(vec(o));
-                let x: f64 = dot(sub(p0, a), dir);
-                let y: f64 = dot(sub(p1, a), dir);
-                let len: f64 = dist(a, b);
-                let width: f64 = num(o, c"thickness".as_ptr().cast_mut());
-                let mut lo: f64 = fmin(x, y);
-                let mut hi: f64 = fmax(x, y);
-                if hi < 0.0f64 || lo > len {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                lo = fmax(
-                    lo,
-                    if (continues_line(walls, o, a, u) as i32) != 0 {
-                        0.0f64
-                    } else {
-                        (-width)
-                    },
-                );
-                hi = fmin(
-                    hi,
-                    len + (if (continues_line(walls, o, b, u) as i32) != 0 {
-                        0.0f64
-                    } else {
-                        width
-                    }),
-                );
-                if hi - lo < 1.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let r: *mut Json = wall_region(
-                    o,
-                    add(along(o, lo), normal),
-                    add(along(o, hi), normal),
-                    false,
-                    material_id,
-                );
-                if r.is_null() {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                setnum(r, c"s0".as_ptr().cast_mut(), eighth(lo));
-                setnum(r, c"s1".as_ptr().cast_mut(), eighth(hi));
-                setnum(r, c"y0".as_ptr().cast_mut(), eighth(bottom));
-                setnum(r, c"y1".as_ptr().cast_mut(), eighth(top));
-                if n == 0 {
-                    select_one(r);
-                } else {
-                    toggle_selection(r);
-                }
-                n += 1;
-            }
-            i += 1;
-        }
-    }
-    return n;
 }
 
-unsafe fn region_position(pixel: V, pos: *mut V) -> bool {
-    let mut eye: V3 = V3::default();
-    let mut dir: V3 = V3::default();
-    let w: *mut Json = app().region_drag.get().wall;
-    if w.is_null()
-        || !(strcmp(entity_group(plan(), w), c"walls".as_ptr().cast_mut()) == 0)
-        || !view_ray(pixel, &raw mut eye, &raw mut dir)
-    {
-        return false;
+unsafe fn choose_editor_face(wall: *mut Json, a: V, b: V, full: bool) {
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let lib = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    if let Some(choice) = choose_face(lib, &mut drawing, wall, a, b, full, DEFAULT_FACE) {
+        unsafe { select_one(choice.row(drawing.view())) };
+        if choice.created {
+            unsafe { changed(true) }
+        } else {
+            unsafe { update_ui() }
+        }
     }
-    let n: V = app().region_drag.get().normal;
-    let origin: V = pt(w, c"a".as_ptr().cast_mut());
-    let d: V = v(dir.x, dir.z);
-    let e: V = v(eye.x, eye.z);
-    let den: f64 = dot(n, d);
-    if fabs(den) < 1e-08f64 {
-        return false;
+}
+
+fn region_point(wall: PlanRef<'_>, normal: V, base: f64, ray: (V3, V3), ortho: bool) -> Option<V> {
+    if wall.is_null() {
+        return None;
     }
-    let travel0: f64 =
-        (num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + dot(sub(origin, e), n)) / den;
-    if (travel0 < 0.0f64 && !orthographic_view()) || fabs(travel0) > 10000000.0f64 {
-        return false;
+    let (eye, dir) = ray;
+    let origin = wall.point(c"a");
+    let d = v(dir.x, dir.z);
+    let e = v(eye.x, eye.z);
+    let den = dot(normal, d);
+    if fabs(den) < 1e-8 {
+        return None;
     }
-    let s: f64 = dot(sub(add(e, mul(d, travel0)), origin), unit(vec(w)));
-    (*pos) = v(s, (eye.y + dir.y * travel0) - app().region_drag.get().base);
-    return true;
+    let travel = (wall.num(c"thickness") * 0.5 + dot(sub(origin, e), normal)) / den;
+    if !travel.is_finite() || travel < 0. && !ortho || fabs(travel) > 10_000_000. {
+        return None;
+    }
+    let s = dot(sub(add(e, mul(d, travel)), origin), unit(wall.direction()));
+    let height = (eye.y + dir.y * travel) - base;
+    (s.is_finite() && height.is_finite()).then_some(v(s, height))
+}
+
+fn face_normal(wall: PlanRef<'_>, face: WallFace<'_>, hit: PaintHit, dir: V3) -> Option<V> {
+    let normal = perp(unit(wall.direction()));
+    let right = match face {
+        WallFace::Region(region) => region.is(c"side", c"right"),
+        WallFace::Opening => cross(wall.direction(), v(dir.x, dir.z)) >= 0.,
+        WallFace::Surface => {
+            let slot = fixed_cstr(&hit.slot).to_bytes();
+            if fabs(dot(normal, v(hit.normal.x, hit.normal.z))) < 0.5 {
+                return None;
+            }
+            if slot.starts_with(b"left") || slot == b"lower-left" {
+                false
+            } else if slot.starts_with(b"right") || slot == b"lower-right" {
+                true
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(if right { mul(normal, -1.) } else { normal })
+}
+
+#[derive(Clone, Copy)]
+struct FaceDrag {
+    wall: DrawingRow,
+    window: *mut c_void,
+    view: i32,
+    variant: i32,
+}
+impl FaceDrag {
+    fn resolve(self, drawing: PlanRef<'_>) -> Option<PlanRef<'_>> {
+        if app().gl.get() != self.window
+            || app().view.get() != self.view
+            || app().variant.get() != self.variant
+        {
+            return None;
+        }
+        Some(drawing.field(c"walls").at(self.wall.locate(drawing)?))
+    }
+}
+
+thread_local! {
+    static ACTIVE_FACE:std::cell::Cell<Option<FaceDrag>>=const{std::cell::Cell::new(None)};
+}
+
+pub(crate) fn clear_face_drag() {
+    ACTIVE_FACE.set(None);
+    app().region_drag.update(|mut drag| {
+        drag.wall = null_mut();
+        drag
+    });
 }
 
 unsafe fn region_start(pixel: V) -> bool {
-    let mut hit: PaintHit = zeroed::<PaintHit>();
-    if !view_surface(pixel.x as i32, pixel.y as i32, &raw mut hit)
-        || hit.owner.is_null()
-        || (layer_locked(c"wall-regions".as_ptr().cast_mut()) as i32) != 0
-    {
+    let Some(hit) = (unsafe { surface_pick(pixel.x as i32, pixel.y as i32) }) else {
+        return false;
+    };
+    let Some(ray) = (unsafe { camera_ray(pixel) }) else {
+        return false;
+    };
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let lib = unsafe { PlanRef::from_raw(editor.lib.get().data) };
+    let Some((wall, face)) = picked_wall(drawing, hit.owner) else {
+        return false;
+    };
+    if !can_cover(lib, drawing, wall) {
         return false;
     }
-    let group: *mut i8 = entity_group(plan(), hit.owner);
-    let mut w: *mut Json = null_mut::<Json>();
-    let mut side: i32 = 0;
-    if strcmp(group, c"wallRegions".as_ptr().cast_mut()) == 0 {
-        w = host(plan(), hit.owner);
-        side = if (is(
-            hit.owner,
-            c"side".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            (-1i32)
-        } else {
-            1
-        };
-    } else if strcmp(group, c"openings".as_ptr().cast_mut()) == 0 {
-        let mut eye: V3 = V3::default();
-        let mut dir: V3 = V3::default();
-        w = host(plan(), hit.owner);
-        if !w.is_null() && (view_ray(pixel, &raw mut eye, &raw mut dir) as i32) != 0 {
-            side = if cross(vec(w), v(dir.x, dir.z)) < 0.0f64 {
-                1
-            } else {
-                (-1i32)
-            };
-        }
-    } else if strcmp(group, c"walls".as_ptr().cast_mut()) == 0 {
-        w = hit.owner;
-        if strncmp(
-            &raw mut hit.slot as *mut i8,
-            c"left".as_ptr().cast_mut(),
-            4usize,
-        ) == 0
-            || strcmp(
-                &raw mut hit.slot as *mut i8,
-                c"lower-left".as_ptr().cast_mut(),
-            ) == 0
-        {
-            side = 1;
-        }
-        if strncmp(
-            &raw mut hit.slot as *mut i8,
-            c"right".as_ptr().cast_mut(),
-            5usize,
-        ) == 0
-            || strcmp(
-                &raw mut hit.slot as *mut i8,
-                c"lower-right".as_ptr().cast_mut(),
-            ) == 0
-        {
-            side = -1i32;
-        }
-        if side != 0 && fabs(dot(perp(unit(vec(w))), v(hit.normal.x, hit.normal.z))) < 0.5f64 {
-            return false;
-        }
-    }
-    if side == 0 || !carries_region(w) || (item_locked(w) as i32) != 0 {
+    let Some(normal) = face_normal(wall, face, hit, ray.1) else {
+        return false;
+    };
+    let level = drawing.field(c"levels").resolve_child(hit.level);
+    if level.is_null() {
         return false;
     }
-    {
-        let value = w;
-        app().region_drag.update(|mut state| {
-            state.wall = value;
-            state
-        });
-    };
-    {
-        let value = mul(perp(unit(vec(w))), side as f64);
-        app().region_drag.update(|mut state| {
-            state.normal = value;
-            state
-        });
-    };
-    {
-        let value = num(hit.level, c"elevation".as_ptr().cast_mut());
-        app().region_drag.update(|mut state| {
-            state.base = value;
-            state
-        });
-    };
-    if !region_position(pixel, &raw mut (*app().region_drag.as_ptr()).a) {
-        {
-            let value = null_mut::<Json>();
-            app().region_drag.update(|mut state| {
-                state.wall = value;
-                state
-            });
-        };
+    let base = level.num(c"elevation");
+    let Some(a) = region_point(wall, normal, base, ray, unsafe { orthographic_view() }) else {
         return false;
-    }
-    {
-        let value = app().region_drag.get().a;
-        app().region_drag.update(|mut state| {
-            state.b = value;
-            state
-        });
     };
-    app().start.set({
-        let value = pixel;
-        app().end.set(value);
-        value
+    let wall = wall.as_ptr().cast_mut();
+    let Some(row) = DrawingRow::capture(drawing, c"walls", wall) else {
+        return false;
+    };
+    let target = FaceDrag {
+        wall: row,
+        window: editor.gl.get(),
+        view: editor.view.get(),
+        variant: editor.variant.get(),
+    };
+    ACTIVE_FACE.set(Some(target));
+    editor.region_drag.set(AppPart3 {
+        wall,
+        a,
+        b: a,
+        normal,
+        base,
     });
-    app().drag.set(5);
-    if !app().gl.get().is_null() {
-        SetCapture(app().gl.get());
+    editor.start.set(pixel);
+    editor.end.set(pixel);
+    editor.drag.set(5);
+    if !target.window.is_null() {
+        // Capture may synchronously notify the previous owner. Publish the
+        // complete drag first and make no further edits in this call.
+        unsafe { SetCapture(target.window) };
     }
-    return true;
+    true
 }
 
+/// # Safety
+/// Dispatch on the editor thread with a live view and drawing.
 #[no_mangle]
 pub unsafe extern "C" fn region_pointer(msg: u32, pixel: V) -> bool {
-    if msg == 513u32
-        && app().drag.get() == 0
-        && app().click_nav.get() == 0
-        && !walker_view()
-        && app().view.get() != FRAME_VIEW
-    {
-        return region_start(pixel);
-    }
-    if app().drag.get() != 5 {
+    if !on_editor_thread() {
         return false;
     }
-    if msg == 516u32 || msg == 31u32 {
-        cancel_drag();
+    let editor = app();
+    if msg == 513
+        && editor.drag.get() == 0
+        && editor.click_nav.get() == 0
+        && !unsafe { walker_view() }
+        && editor.view.get() != FRAME_VIEW
+    {
+        return unsafe { region_start(pixel) };
+    }
+    if editor.drag.get() != 5 {
+        return false;
+    }
+    if matches!(msg, 516 | 31) {
+        unsafe { cancel_drag() };
         return true;
     }
-    if msg != 512u32 && msg != 514u32 {
+    if !matches!(msg, 512 | 514) {
         return true;
     }
-    app().end.set(pixel);
-    let valid: bool = region_position(pixel, &raw mut (*app().region_drag.as_ptr()).b);
-    if msg == 514u32 {
-        let w: *mut Json = app().region_drag.get().wall;
-        let a: V = app().region_drag.get().a;
-        let b: V = app().region_drag.get().b;
-        let n: V = app().region_drag.get().normal;
-        app().drag.set(0);
-        {
-            let value = null_mut::<Json>();
-            app().region_drag.update(|mut state| {
-                state.wall = value;
-                state
-            });
-        };
-        if !app().gl.get().is_null() && GetCapture() == app().gl.get() {
-            ReleaseCapture();
+    let Some(target) = ACTIVE_FACE.get() else {
+        unsafe { cancel_drag() };
+        return true;
+    };
+    let mut drag = editor.region_drag.get();
+    let distance = dist(editor.start.get(), pixel);
+    let ray = unsafe { camera_ray(pixel) };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(wall) = target
+        .resolve(drawing)
+        .filter(|wall| wall.as_ptr() == drag.wall)
+    else {
+        unsafe { cancel_drag() };
+        return true;
+    };
+    let end = ray.and_then(|ray| {
+        region_point(wall, drag.normal, drag.base, ray, unsafe {
+            orthographic_view()
+        })
+    });
+    editor.end.set(pixel);
+    if let Some(b) = end {
+        drag.b = b;
+        editor.region_drag.set(drag);
+    }
+    if msg == 514 {
+        editor.drag.set(0);
+        clear_face_drag();
+        if !target.window.is_null() && unsafe { GetCapture() } == target.window {
+            unsafe { ReleaseCapture() };
         }
-        if !valid {
-            redraw();
-            return true;
-        }
-        let mat: *mut i8 = c"stone-ledgestone".as_ptr().cast_mut();
-        if dist(app().start.get(), pixel) <= 4.0f64 {
-            let q: V = add(along(w, a.x), n);
-            let before: i32 = count(get(plan(), c"wallRegions".as_ptr().cast_mut()));
-            let r: *mut Json = wall_region(w, q, q, true, mat);
-            if !r.is_null() {
-                select_one(r);
-                if before != count(get(plan(), c"wallRegions".as_ptr().cast_mut())) {
-                    changed(true);
-                } else {
-                    update_ui();
+        // WM_CAPTURECHANGED can run arbitrary editor commands, including
+        // loading a document and beginning another drag. Resolve again.
+        if end.is_some() && editor.drag.get() == 0 && ACTIVE_FACE.get().is_none() {
+            let current = unsafe { PlanRef::from_raw(plan()) };
+            if let Some(wall) = target.resolve(current) {
+                let identity = wall.as_ptr().cast_mut();
+                if distance <= 4. {
+                    let q = add(wall.along(drag.a.x), drag.normal);
+                    unsafe { choose_editor_face(identity, q, q, true) };
+                } else if unsafe {
+                    apply_sections(identity, drag.normal, drag.a, drag.b, DEFAULT_FACE)
+                } != 0
+                {
+                    unsafe { changed(true) };
                 }
             }
-        } else if region_rectangle(w, n, a, b, mat) != 0 {
-            changed(true);
         }
     }
-    redraw();
-    return true;
+    unsafe { redraw() };
+    true
 }
 
 fn region_vertices(drawing: PlanRef<'_>, drag: AppPart3, start: V, end: V) -> Option<[V3; 4]> {
@@ -2451,8 +2494,16 @@ pub unsafe extern "C" fn region_preview() {
         return;
     }
     let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if ACTIVE_FACE.get().is_some_and(|target| {
+        target
+            .resolve(drawing)
+            .is_none_or(|wall| wall.as_ptr() != editor.region_drag.get().wall)
+    }) {
+        return;
+    }
     let Some(vertices) = region_vertices(
-        unsafe { PlanRef::from_raw(plan()) },
+        drawing,
         editor.region_drag.get(),
         editor.start.get(),
         editor.end.get(),
@@ -5628,24 +5679,21 @@ pub unsafe extern "C" fn wall_draw(a: V, b: V) -> bool {
         return true;
     }
     if app().variant.get() == WALL_REGION {
-        let w: *mut Json = region_wall_at(a);
-        if !w.is_null() {
-            let before: i32 = count(get(plan(), c"wallRegions".as_ptr().cast_mut()));
-            let o: *mut Json = wall_region(
-                w,
+        let drawing = PlanRef::from_raw(plan());
+        let wall = region_host(
+            PlanRef::from_raw(app().lib.get().data),
+            drawing,
+            app().level.get(),
+            a,
+            tool_zoom(),
+        );
+        if !wall.is_null() {
+            choose_editor_face(
+                wall.as_ptr().cast_mut(),
                 a,
                 b,
-                dist(a, b) * tool_zoom() < 4.0f64,
-                c"stone-ledgestone".as_ptr().cast_mut(),
+                dist(a, b) * tool_zoom() < 4.,
             );
-            if !o.is_null() {
-                select_one(o);
-                if before != count(get(plan(), c"wallRegions".as_ptr().cast_mut())) {
-                    changed(true);
-                } else {
-                    update_ui();
-                }
-            }
         }
         return true;
     }

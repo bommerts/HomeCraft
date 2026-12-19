@@ -923,10 +923,9 @@ unsafe fn poll_hands(vr: &mut Viewer, time: i64, head: V3) {
         }
         let view: HeadView = transform(vr.origin, pos.pose);
         hand.ray = view.eye;
-        hand.valid = walk_surface(view.eye, view.forward, &raw mut hand.target);
-        if !hand.valid {
-            hand.target = plus(view.eye, times(view.forward, 160.0f64));
-        }
+        let target = walk_target(view.eye, view.forward);
+        hand.valid = target.is_some();
+        hand.target = target.unwrap_or_else(|| plus(view.eye, times(view.forward, 160.)));
     }
 }
 

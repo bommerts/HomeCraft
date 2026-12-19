@@ -14173,19 +14173,23 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         } else {
             a
         };
-        let w: *mut Json = region_wall_at(a);
-        let draft: *mut Json = region_draft(w, a, b, dist(a, b) * tool_zoom() < 4.0f64);
-        if !draft.is_null() {
-            region_linework(&raw mut d, w, draft, PALETTE.get().line);
-            if !flag(draft, c"full".as_ptr().cast_mut()) {
-                dimension(
-                    &raw mut d,
-                    along(w, num(draft, c"s0".as_ptr().cast_mut())),
-                    along(w, num(draft, c"s1".as_ptr().cast_mut())),
-                    (-18i32 as f64) / tool_zoom(),
-                );
+        let drawing = PlanRef::from_raw(plan());
+        let lib = PlanRef::from_raw(app().lib.get().data);
+        let wall = region_host(lib, drawing, app().level.get(), a, tool_zoom());
+        if let Some(mut draft) =
+            covered_face(lib, drawing, wall, a, b, dist(a, b) * tool_zoom() < 4.)
+        {
+            let points = (!draft.view().flag(c"full"))
+                .then(|| [c"s0", c"s1"].map(|key| wall.along(draft.view().num(key))));
+            region_linework(
+                &raw mut d,
+                wall.as_ptr().cast_mut(),
+                draft.as_mut_ptr(),
+                PALETTE.get().line,
+            );
+            if let Some([start, end]) = points {
+                dimension(&raw mut d, start, end, -18. / tool_zoom());
             }
-            drop(draft);
         }
     } else if (roof_placement() as i32) != 0
         && app().variant.get() != CEILING_PLANE

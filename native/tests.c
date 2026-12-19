@@ -11169,6 +11169,22 @@ static void test_living_caption(void) {
     CHECK(delete_level(p, 1) && commit(&app.doc) && count(get(p, "livingAreaLabels")) == 1);
     release_doc(&app.doc);
 }
+static LRESULT CALLBACK change_wall_at_release(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR test, DWORD_PTR data) {
+    bool *called = (bool *)data;
+    if (msg == WM_CAPTURECHANGED && !*called) {
+        *called = true;
+        CHECK(!app.drag && !app.region_drag.wall);
+        Json *wall = at(get(plan(), "walls"), 0);
+        CHECK(wall);
+        if (test == 1)
+            setnum(wall, "height", num(wall, "height") + 1);
+        else if (test == 2)
+            setbool(ensure(plan(), "layerLocks", OBJECT), "wall-regions", true);
+        else
+            remove_at(get(plan(), "walls"), 0);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
 static void test_wall_faces(void) {
     CHECK(load_doc(&app.doc, empty_plan()));
     app.level = 0;
@@ -11267,6 +11283,29 @@ static void test_wall_faces(void) {
     process_pointer(WM_LBUTTONDOWN, 0, MAKELPARAM(220, 140));
     process_pointer(WM_RBUTTONDOWN, 0, MAKELPARAM(220, 140));
     CHECK(!app.drag && !app.region_drag.wall && count(get(p, "wallRegions")) == 2);
+
+    // The drawing can change while ReleaseCapture dispatches WM_CAPTURECHANGED.
+    HWND saved_gl = app.gl;
+    app.gl = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 520, 260, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(app.gl && !IsWindowVisible(app.gl));
+    CHECK(!view_surface(200, 110, NULL));
+    V3 eye;
+    CHECK(!view_ray(v(200, 110), &eye, NULL) && !view_ray(v(200, 110), NULL, &eye));
+    for (UINT_PTR test = 1; test <= 3; ++test) {
+        bool called = false;
+        CHECK(SetWindowSubclass(app.gl, change_wall_at_release, test, (DWORD_PTR)&called));
+        CHECK(region_pointer(WM_LBUTTONDOWN, v(200, 110)));
+        CHECK(app.drag == 5 && app.region_drag.wall == w && GetCapture() == app.gl);
+        int prior = app.doc.current;
+        CHECK(region_pointer(WM_LBUTTONUP, v(320, 150)));
+        CHECK(called && GetCapture() != app.gl && !app.drag && !app.region_drag.wall);
+        CHECK(app.doc.current == prior && count(get(p, "wallRegions")) == 2);
+        CHECK(RemoveWindowSubclass(app.gl, change_wall_at_release, test));
+        unset(get(p, "layerLocks"), "wall-regions");
+    }
+    CHECK(!count(get(p, "walls")));
+    CHECK(DestroyWindow(app.gl));
+    app.gl = saved_gl;
     set_tool(SELECT_TOOL);
     select_one(NULL);
     clear_camera();

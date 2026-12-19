@@ -1792,18 +1792,22 @@ pub unsafe extern "C" fn behind_wall(o: *mut Json, w: *mut Json) -> bool {
     return length(sub(v0, mul(d, t))) <= reach;
 }
 
+pub(crate) fn near_clip(walk: bool, distance: f64, camera: PlanRef<'_>) -> f64 {
+    let clip = camera.num(c"clipWithin");
+    if clip > 0. {
+        clamp(clip, 0.1, 1_000_000.)
+    } else if walk {
+        2.
+    } else {
+        fmax(1., distance * 0.08)
+    }
+}
+
+/// # Safety
+/// The camera must be readable or null.
 #[no_mangle]
 pub unsafe extern "C" fn near_plane(walk: bool, distance: f64, camera: *mut Json) -> f64 {
-    let camera = PlanRef::from_raw(camera);
-
-    if camera.num(c"clipWithin") > 0.0f64 {
-        return clamp(camera.num(c"clipWithin"), 0.1f64, 1000000.0f64);
-    }
-    return if (walk as i32) != 0 {
-        2.0f64
-    } else {
-        fmax(1.0f64, distance * 0.08f64)
-    };
+    near_clip(walk, distance, unsafe { PlanRef::from_raw(camera) })
 }
 
 #[no_mangle]

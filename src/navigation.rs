@@ -874,13 +874,12 @@ pub unsafe extern "C" fn nav_focus() -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn nav_click(x: i32, y: i32) -> bool {
-    let mut hit: PaintHit = zeroed::<PaintHit>();
     if app().click_nav.get() == 0 {
         return false;
     }
     let mode: i32 = app().click_nav.get();
     app().click_nav.set(0);
-    if view_surface(x, y, &raw mut hit) {
+    if let Some(hit) = surface_pick(x, y) {
         if mode == NAV_FOCUS && !hit.owner.is_null() && !item_locked(hit.owner) {
             select_one(hit.owner);
             if !nav_focus() {
@@ -1071,71 +1070,127 @@ unsafe fn draw_placement(hit: PaintHit, pos: V, index: i32) {
     });
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum WallFace<'a> {
+    Surface,
+    Opening,
+    Region(PlanRef<'a>),
+}
+
+/// Resolve a picked face by identity. The hit contains no borrow that
+/// could keep a removed wall, opening or finish alive.
+pub(crate) fn picked_wall(
+    drawing: PlanRef<'_>,
+    owner: *mut Json,
+) -> Option<(PlanRef<'_>, WallFace<'_>)> {
+    let walls = drawing.field(c"walls");
+    let wall = walls.resolve_child(owner);
+    if !wall.is_null() {
+        return Some((wall, WallFace::Surface));
+    }
+    let opening = drawing.field(c"openings").resolve_child(owner);
+    let (item, kind) = if !opening.is_null() {
+        (opening, WallFace::Opening)
+    } else {
+        let region = drawing.field(c"wallRegions").resolve_child(owner);
+        if region.is_null() {
+            return None;
+        }
+        (region, WallFace::Region(region))
+    };
+    let wall = walls.find_id(item.text(c"wallId"));
+    (!wall.is_null()).then_some((wall, kind))
+}
+
+fn placement_point(drawing: PlanRef<'_>, hit: PaintHit, active: i32) -> (V, i32, PlanRef<'_>) {
+    let levels = drawing.field(c"levels");
+    let Some((wall, face)) = picked_wall(drawing, hit.owner) else {
+        return (
+            hit.at,
+            levels.child_index(hit.level).unwrap_or(active),
+            PlanRef::empty(),
+        );
+    };
+    let floor = (0..levels.count())
+        .find(|&i| wall.is(c"levelId", levels.at(i).id()))
+        .unwrap_or(active);
+    let mut pos = closest(hit.at, wall.point(c"a"), wall.point(c"b"));
+    if !matches!(face, WallFace::Opening) {
+        let mut normal = perp(unit(wall.direction()));
+        if dot(normal, v(hit.normal.x, hit.normal.z)) < 0. {
+            normal = mul(normal, -1.);
+        }
+        pos = add(pos, mul(normal, wall.num(c"thickness") * 0.5 + 0.5));
+    }
+    (pos, floor, wall)
+}
+
+#[test]
+fn placement_recovers_the_opening_or_region_host_on_its_own_floor() {
+    let mut plan=json::Owned::from_bytes(br#"{
+        "levels":[{"id":"one"},{"id":"two"}],"walls":[{"id":"w","levelId":"two","a":{},"b":{"x":200},"thickness":6}],
+        "wallRegions":[{"wallId":"w"}],"openings":[{"wallId":"w"}]
+    }"#).unwrap();
+    let mut hit = PaintHit {
+        normal: V3 {
+            x: 0.,
+            y: 0.,
+            z: -1.,
+        },
+        at: v(20., 5.),
+        ..Default::default()
+    };
+    for (group, y) in [(c"walls", -3.5), (c"wallRegions", -3.5), (c"openings", 0.)] {
+        hit.owner = plan.view().field(group).at(0).as_ptr().cast_mut();
+        let (p, index, wall) = placement_point(plan.view(), hit, 0);
+        assert_eq!((p.x, p.y, index, wall.id()), (20., y, 1, c"w"));
+    }
+    plan.edit().field(c"openings").remove(0);
+    let (p, index, wall) = placement_point(plan.view(), hit, 0);
+    assert!(wall.is_null());
+    assert_eq!((p.x, p.y, index), (20., 5., 0));
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn model_place(pixel: V, preview: bool) -> bool {
-    let mut hit: PaintHit = zeroed::<PaintHit>();
-    if !camera_placement(app().tool.get())
-        || ((preview as i32) != 0 && !gl::is_current())
-        || !view_surface(pixel.x as i32, pixel.y as i32, &raw mut hit)
-    {
+    let tool = app().tool.get();
+    if !camera_placement(tool) || preview && !gl::is_current() {
         return false;
     }
-    let p: *mut Json = plan();
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let group: *mut i8 = entity_group(p, hit.owner);
-    let opening: bool = strcmp(group, c"openings".as_ptr().cast_mut()) == 0;
-    let mut w: *mut Json = (if strcmp(group, c"walls".as_ptr().cast_mut()) == 0 {
-        hit.owner
-    } else {
-        (if (opening as i32) != 0 || strcmp(group, c"wallRegions".as_ptr().cast_mut()) == 0 {
-            host(p, hit.owner)
-        } else {
-            null_mut::<Json>()
-        })
-    });
-    let mut pos: V = hit.at;
-    let mut index: i32 = app().level.get();
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            if (if !w.is_null() {
-                (is(w, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) as i32)
-            } else {
-                ((hit.level == at(levels, i)) as i32)
-            }) != 0
-            {
-                index = i;
-                break 'cycle1;
-            }
-            i += 1;
-        }
-    }
-    if !w.is_null() {
-        pos = closest(
-            pos,
-            pt(w, c"a".as_ptr().cast_mut()),
-            pt(w, c"b".as_ptr().cast_mut()),
-        );
-        if !opening {
-            let mut n: V = perp(unit(vec(w)));
-            if dot(n, v(hit.normal.x, hit.normal.z)) < 0.0f64 {
-                n = mul(n, -1i32 as f64);
-            }
-            pos = add(
-                pos,
-                mul(
-                    n,
-                    num(w, c"thickness".as_ptr().cast_mut()) * 0.5f64 + 0.5f64,
-                ),
-            );
-        }
-    }
+    let Some(hit) = surface_pick(pixel.x as i32, pixel.y as i32) else {
+        return false;
+    };
+    let drawing = PlanRef::from_raw(plan());
+    let (pos, index, wall) = placement_point(drawing, hit, app().level.get());
+    let mut w = wall.as_ptr().cast_mut();
     if preview {
         draw_placement(hit, pos, index);
         return true;
     }
     if index != app().level.get() {
+        let level = drawing.field(c"levels").at(index);
+        let Some(floor) = DrawingRow::capture(drawing, c"levels", level.as_ptr().cast_mut()) else {
+            return false;
+        };
+        let host = DrawingRow::capture(drawing, c"walls", w);
+        let selected = (app().variant.get(), app().item.get());
         change_floor(index);
+        // Refresh and focus messages can replace the drawing or tool.
+        let current = PlanRef::from_raw(plan());
+        if floor.on_floor(index).locate(current) != Some(index)
+            || tool != app().tool.get()
+            || selected != (app().variant.get(), app().item.get())
+        {
+            return false;
+        }
+        if let Some(host) = host {
+            let Some(i) = host.on_floor(index).locate(current) else {
+                return false;
+            };
+            w = current.field(c"walls").at(i).as_ptr().cast_mut();
+        } else if !w.is_null() {
+            return false;
+        }
     }
     if app().tool.get() == SELECT_TOOL {
         return custom_counter_draw(pos, pos);
