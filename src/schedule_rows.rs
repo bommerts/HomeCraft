@@ -597,15 +597,7 @@ fn furniture_rows(src: Source<'_>, l: PlanRef<'_>, faces: &DetectedFaces, rows: 
 
 /// Expand macros and put the whole note on one line.
 fn note_line(src: Source<'_>, level: &CStr, text: &CStr) -> CString {
-    let (level, text) = (level.as_ptr().cast_mut(), text.as_ptr().cast_mut());
-    // SAFETY: the inputs outlive the call. The result is new terminated text
-    // which we copy once and release with the matching allocator.
-    let mut bytes = unsafe {
-        let s = expand_text(src.plan.raw(), level, text);
-        let bytes = borrowed(s).to_bytes().to_vec();
-        free(s.cast());
-        bytes
-    };
+    let mut bytes = expanded_text(src.plan.view(), level, text).into_bytes();
     for b in &mut bytes {
         if matches!(b, b'\n' | b'\r') {
             *b = b' ';

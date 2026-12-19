@@ -689,7 +689,7 @@ pub unsafe extern "C" fn entity_position(
     group.as_ptr().cast_mut()
 }
 
-fn type_for_group(group: &CStr) -> &CStr {
+pub(crate) fn type_for_group(group: &CStr) -> &CStr {
     static NAMES: [(&CStr, &CStr); 43] = [
         (c"walls", c"wall"),
         (c"livingAreaLabels", c"living-area"),

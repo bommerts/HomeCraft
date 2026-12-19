@@ -1,70 +1,124 @@
 use crate::*;
 use core::ffi::CStr;
 use std::ffi::CString;
+
+// Workers may use their own render snapshot. Queries from any other
+// thread must not touch the editor, even when no custom styles exist.
+fn annotation_catalog() -> *mut Json {
+    if rendering_copy() || editor_available() {
+        scene_library().data
+    } else {
+        null_mut()
+    }
+}
+
+fn note_choices<'a>(
+    lib: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    key: &CStr,
+    builtin: &CStr,
+) -> PlanRef<'a> {
+    let local = plan.settings().field(key);
+    if local.count() != 0 {
+        local
+    } else {
+        lib.property(builtin)
+    }
+}
+pub(crate) fn text_styles<'a>(lib: PlanRef<'a>, plan: PlanRef<'a>) -> PlanRef<'a> {
+    note_choices(lib, plan, c"textStyles", c"annotation.styles")
+}
+pub(crate) fn note_choices_for<'a>(lib: PlanRef<'a>, plan: PlanRef<'a>) -> PlanRef<'a> {
+    note_choices(lib, plan, c"noteTypes", c"annotation.notes")
+}
+pub(crate) fn text_style<'a>(
+    lib: PlanRef<'a>,
+    plan: PlanRef<'a>,
+    note: PlanRef<'_>,
+) -> PlanRef<'a> {
+    let styles = text_styles(lib, plan);
+    let name = [
+        note.text(c"style"),
+        plan.settings().field(c"textDefaults").text(c"style"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or(c"default");
+    let style = styles.find_id(name);
+    if style.is_null() {
+        styles.at(0)
+    } else {
+        style
+    }
+}
+pub(crate) fn annotation_layer<'a>(lib: PlanRef<'a>, note: PlanRef<'a>) -> &'a CStr {
+    let layer = note.text(c"layer");
+    if !layer.is_empty() {
+        return layer;
+    }
+    let name = lib.property(c"annotation.layers").text(note.text(c"kind"));
+    if !name.is_empty() {
+        name
+    } else {
+        c"text"
+    }
+}
+
+/// # Safety
+/// The drawing and active library outlive the returned list.
 #[no_mangle]
 pub unsafe extern "C" fn note_styles(p: *mut Json) -> *mut Json {
-    let list: *mut Json = get(settings(p), c"textStyles".as_ptr().cast_mut());
-    return (if (count(list) != 0) {
-        list
-    } else {
-        property(
-            (scene_library()).data,
-            c"annotation.styles".as_ptr().cast_mut(),
+    unsafe {
+        text_styles(
+            PlanRef::from_raw(annotation_catalog()),
+            PlanRef::from_raw(p),
         )
-    });
+    }
+    .as_ptr()
+    .cast_mut()
 }
 
+/// # Safety
+/// The drawing and active library outlive the returned list.
 #[no_mangle]
 pub unsafe extern "C" fn note_types(p: *mut Json) -> *mut Json {
-    let list: *mut Json = get(settings(p), c"noteTypes".as_ptr().cast_mut());
-    return (if (count(list) != 0) {
-        list
-    } else {
-        property(
-            (scene_library()).data,
-            c"annotation.notes".as_ptr().cast_mut(),
+    unsafe {
+        note_choices_for(
+            PlanRef::from_raw(annotation_catalog()),
+            PlanRef::from_raw(p),
         )
-    });
+    }
+    .as_ptr()
+    .cast_mut()
 }
 
+/// # Safety
+/// The note is readable and the plan and library own the returned style.
 #[no_mangle]
 pub unsafe extern "C" fn note_style(p: *mut Json, o: *mut Json) -> *mut Json {
-    let list: *mut Json = note_styles(p);
-    let mut name: *mut i8 = text(o, c"style".as_ptr().cast_mut());
-    if ((*name) == 0) {
-        name = text(
-            get(settings(p), c"textDefaults".as_ptr().cast_mut()),
-            c"style".as_ptr().cast_mut(),
-        );
+    unsafe {
+        text_style(
+            PlanRef::from_raw(annotation_catalog()),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
     }
-    let st: *mut Json = find_id(
-        list,
-        (if (((*name) as i32) != 0) {
-            name
-        } else {
-            c"default".as_ptr().cast_mut()
-        }),
-    );
-    return (if !(st).is_null() { st } else { at(list, 0) });
+    .as_ptr()
+    .cast_mut()
 }
 
+/// # Safety
+/// The note and active catalog must outlive the returned text.
 #[no_mangle]
 pub unsafe extern "C" fn note_layer(o: *mut Json) -> *mut i8 {
-    if ((*text(o, c"layer".as_ptr().cast_mut())) != 0) {
-        return text(o, c"layer".as_ptr().cast_mut());
+    unsafe {
+        annotation_layer(
+            PlanRef::from_raw(annotation_catalog()),
+            PlanRef::from_raw(o),
+        )
     }
-    let k: *mut i8 = text(
-        property(
-            (scene_library()).data,
-            c"annotation.layers".as_ptr().cast_mut(),
-        ),
-        text(o, c"kind".as_ptr().cast_mut()),
-    );
-    return (if (((*k) as i32) != 0) {
-        k
-    } else {
-        c"text".as_ptr().cast_mut()
-    });
+    .as_ptr()
+    .cast_mut()
 }
 
 /// Take the lowest unused note number at or after `current`, then step past it.
@@ -100,14 +154,17 @@ fn assign_numbers(list: PlanRef<'_>, mut result: PlanEdit<'_>) {
     }
 }
 
+pub(crate) fn annotation_numbers(plan: PlanRef<'_>) -> json::Owned {
+    let mut result = json::Owned::empty_object();
+    assign_numbers(plan.field(c"annotations"), result.edit());
+    result
+}
+
+/// # Safety
+/// The plan is readable. The caller owns the result.
 #[no_mangle]
 pub unsafe extern "C" fn note_numbers(p: *mut Json) -> *mut Json {
-    let result = node(OBJECT);
-    assign_numbers(
-        PlanRef::from_raw(p).field(c"annotations"),
-        PlanEdit::from_raw(result),
-    );
-    result
+    annotation_numbers(unsafe { PlanRef::from_raw(p) }).into_raw()
 }
 
 fn scheduled_note(o: PlanRef<'_>, schedule: PlanRef<'_>) -> bool {
@@ -118,27 +175,39 @@ fn scheduled_note(o: PlanRef<'_>, schedule: PlanRef<'_>) -> bool {
         && (kind.is_empty() || kind == c"all" || o.is(c"type", kind))
 }
 
+/// # Safety
+/// All input nodes must be null or readable. The caller owns the rows.
 #[no_mangle]
 pub unsafe extern "C" fn note_rows(
     p: *mut Json,
     schedule: *mut Json,
     numbers: *mut Json,
 ) -> *mut Json {
-    let own = if numbers.is_null() {
-        note_numbers(p)
-    } else {
-        null_mut()
-    };
-    let numbers = PlanRef::from_raw(if numbers.is_null() { own } else { numbers });
-    let list = PlanRef::from_raw(p).field(c"annotations");
-    let schedule = PlanRef::from_raw(schedule);
-    let rows = node(ARRAY);
-    let mut result = PlanEdit::from_raw(rows);
+    unsafe {
+        annotation_rows(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(schedule),
+            PlanRef::from_raw(numbers),
+        )
+    }
+    .into_raw()
+}
+
+pub(crate) fn annotation_rows(
+    plan: PlanRef<'_>,
+    schedule: PlanRef<'_>,
+    numbers: PlanRef<'_>,
+) -> json::Owned {
+    let own = numbers.is_null().then(|| annotation_numbers(plan));
+    let numbers = own.as_ref().map_or(numbers, |values| values.view());
+    let list = plan.field(c"annotations");
+    let mut rows = json::Owned::empty_array();
+    let mut result = rows.edit();
     let mut budget = 32usize * 1024 * 1024;
     let mut out = Expansion {
         text: Vec::new(),
         tokens: 0,
-        macros: get(settings(p), c"textMacros".as_ptr().cast_mut()),
+        macros: plan.settings().field(c"textMacros"),
     };
     for (i, o) in list.children().enumerate() {
         if !scheduled_note(o, schedule) {
@@ -148,8 +217,8 @@ pub unsafe extern "C" fn note_rows(
         out.tokens = 0;
         expand_part(
             &mut out,
-            p,
-            o.text(c"levelId").as_ptr().cast_mut(),
+            plan,
+            o.text(c"levelId"),
             o.text(c"text").to_bytes(),
             0,
         );
@@ -174,46 +243,72 @@ pub unsafe extern "C" fn note_rows(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.num(c"index").total_cmp(&b.num(c"index")))
     });
-    drop(own);
     rows
-}
-
-/// Borrow a NUL-terminated string as bytes, without the terminator.
-unsafe fn bytes_of<'a>(s: *const i8) -> &'a [u8] {
-    // SAFETY: callers pass a live NUL-terminated string that outlives the borrow.
-    CStr::from_ptr(s.cast()).to_bytes()
-}
-
-/// Copy bytes into a NUL-terminated block that the caller releases with `free`.
-unsafe fn c_copy(s: &[u8]) -> *mut i8 {
-    let out = resize(null_mut::<c_void>(), s.len() + 1) as *mut u8;
-    // SAFETY: resize never returns null and the block holds s.len() + 1 bytes.
-    core::ptr::copy_nonoverlapping(s.as_ptr(), out, s.len());
-    out.add(s.len()).write(0);
-    out.cast()
 }
 
 fn macro_char(c: u8, first: bool) -> bool {
     c == b'_' || c.is_ascii_alphabetic() || (!first && (c.is_ascii_digit() || c == b'.'))
 }
 
-fn valid_macro_name(name: &[u8]) -> bool {
+pub(crate) fn valid_macro_name(name: &[u8]) -> bool {
     !name.is_empty()
         && name.len() <= 255
         && name.iter().enumerate().all(|(i, &c)| macro_char(c, i == 0))
 }
 
+/// # Safety
+/// A non-null name must be a readable, terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn valid_macro(name: *mut i8) -> bool {
-    !name.is_null() && valid_macro_name(bytes_of(name))
+    !name.is_null() && valid_macro_name(unsafe { CStr::from_ptr(name) }.to_bytes())
 }
 
-unsafe fn builtin_macro(
-    p: *mut Json,
-    level: *mut i8,
-    name: &[u8],
-    buf: &mut [i8; 4096],
-) -> *mut i8 {
+/// Windows formats dates and times in the user's locale. Its output
+/// buffer is local and fully initialized even if formatting fails.
+fn clock_label(name: &[u8]) -> Option<String> {
+    let mut units = [0u16; 1024];
+    let size = units.len() as i32;
+    // SAFETY: null locale and time select the user's current values.
+    // Format strings are static and the capacity is in UTF-16 units.
+    let written = unsafe {
+        match name {
+            b"time" => GetTimeFormatEx(
+                null_mut(),
+                2,
+                null_mut(),
+                null_mut(),
+                units.as_mut_ptr(),
+                size,
+            ),
+            b"date.short" => GetDateFormatEx(
+                null_mut(),
+                0,
+                null_mut(),
+                wide_ptr!("M/d/yy"),
+                units.as_mut_ptr(),
+                size,
+                null_mut(),
+            ),
+            b"date" | b"date.long" => GetDateFormatEx(
+                null_mut(),
+                if name == b"date.long" { 2 } else { 1 },
+                null_mut(),
+                null_mut(),
+                units.as_mut_ptr(),
+                size,
+                null_mut(),
+            ),
+            _ => return None,
+        }
+    };
+    Some(if written > 0 {
+        String::from_utf16_lossy(wide_content(&units))
+    } else {
+        String::new()
+    })
+}
+
+fn builtin_macro(out: &mut Vec<u8>, plan: PlanRef<'_>, level: &CStr, name: &[u8]) -> bool {
     let symbol = match name {
         b"degree" => Some(c"\xc2\xb0"),
         b"plus_minus" => Some(c"\xc2\xb1"),
@@ -223,96 +318,30 @@ unsafe fn builtin_macro(
         _ => None,
     };
     if let Some(symbol) = symbol {
-        return symbol.as_ptr().cast_mut();
-    }
-    if name == b"floor_name" {
-        return text(
-            find_id(
-                get(p, c"levels".as_ptr().cast_mut()),
-                (if !(level).is_null() {
-                    level
-                } else {
-                    c"".as_ptr().cast_mut()
-                }),
-            ),
-            c"name".as_ptr().cast_mut(),
+        append_text(out, symbol.to_bytes());
+    } else if name == b"floor_name" {
+        append_text(
+            out,
+            plan.field(c"levels")
+                .find_id(level)
+                .text(c"name")
+                .to_bytes(),
         );
-    }
-    let buf: *mut i8 = buf.as_mut_ptr();
-    let mut w: [u16; 1024] = [0; 1024];
-    let w_len = w.len() as i32;
-    if name == b"file" {
-        let mut file: *mut u16 = wcsrchr(((app().path.as_ptr()) as *mut u16), 92u16);
-        file = (if !(file).is_null() {
-            (file).offset((1isize))
-        } else {
-            ((app().path.as_ptr()) as *mut u16)
-        });
-        if (WideCharToMultiByte(
-            (65001u32),
-            (0u32),
-            file,
-            (-1i32),
-            buf,
-            4096,
-            null_mut::<i8>(),
-            null_mut::<i32>(),
-        ) == 0)
-        {
-            (*buf) = (0 as i8);
+    } else if name == b"file" {
+        if editor_available() && !rendering_copy() {
+            let path = DrawingPath::current(&app());
+            let leaf = path.units().rsplit(|&c| c == 92).next().unwrap_or_default();
+            let file = String::from_utf16_lossy(leaf);
+            if file.len() < 4096 {
+                append_text(out, file.as_bytes());
+            }
         }
-        return buf;
+    } else if let Some(text) = clock_label(name) {
+        append_text(out, text.as_bytes());
+    } else {
+        return false;
     }
-    match name {
-        b"time" => {
-            GetTimeFormatEx(
-                null_mut::<u16>(),
-                (2u32),
-                null_mut::<_SYSTEMTIME>(),
-                null_mut::<u16>(),
-                w.as_mut_ptr(),
-                w_len,
-            );
-        }
-        b"date.short" => {
-            GetDateFormatEx(
-                null_mut::<u16>(),
-                (0u32),
-                null_mut::<_SYSTEMTIME>(),
-                wide_ptr!("M/d/yy"),
-                w.as_mut_ptr(),
-                w_len,
-                null_mut::<u16>(),
-            );
-        }
-        b"date" | b"date.long" => {
-            let flags: u32 = if name == b"date.long" { 2 } else { 1 };
-            GetDateFormatEx(
-                null_mut::<u16>(),
-                flags,
-                null_mut::<_SYSTEMTIME>(),
-                null_mut::<u16>(),
-                w.as_mut_ptr(),
-                w_len,
-                null_mut::<u16>(),
-            );
-        }
-        _ => return null_mut::<i8>(),
-    }
-    if (WideCharToMultiByte(
-        (65001u32),
-        (0u32),
-        w.as_mut_ptr(),
-        (-1i32),
-        buf,
-        4096,
-        null_mut::<i8>(),
-        null_mut::<i32>(),
-    ) == 0)
-    {
-        (*buf) = (0 as i8);
-    }
-    return buf;
+    true
 }
 
 /// Most bytes one expanded note may hold.
@@ -320,10 +349,10 @@ const EXPAND_LIMIT: usize = 4 * NOTE_MAX_TEXT as usize;
 /// Most macro references one expansion resolves; the rest is copied as typed.
 const EXPAND_TOKENS: i32 = 4096;
 
-struct Expansion {
+struct Expansion<'a> {
     text: Vec<u8>,
     tokens: i32,
-    macros: *mut Json,
+    macros: PlanRef<'a>,
 }
 
 /// Longest prefix of `s` that fits in `room` bytes without cutting a UTF-8 sequence.
@@ -353,8 +382,8 @@ fn macro_token(s: &[u8]) -> Option<usize> {
     (end != 1 && s.get(end) == Some(&b'%')).then_some(end - 1)
 }
 
-unsafe fn expand_part(out: &mut Expansion, p: *mut Json, level: *mut i8, mut s: &[u8], depth: i32) {
-    let macros: *mut Json = out.macros;
+fn expand_part(out: &mut Expansion<'_>, plan: PlanRef<'_>, level: &CStr, mut s: &[u8], depth: i32) {
+    let macros = out.macros;
     while !s.is_empty() && out.text.len() < EXPAND_LIMIT {
         let from = s.iter().position(|&c| c == b'%');
         let Some(from) = from.filter(|_| out.tokens < EXPAND_TOKENS) else {
@@ -369,36 +398,46 @@ unsafe fn expand_part(out: &mut Expansion, p: *mut Json, level: *mut i8, mut s: 
             continue;
         };
         out.tokens += 1;
-        let mut name = [0u8; 256];
-        name[..n].copy_from_slice(&token[1..=n]);
-        let name_ptr: *mut i8 = name.as_mut_ptr().cast();
-        let mut custom: *mut Json = null_mut::<Json>();
-        for i in 0..count(macros) {
-            if is(at(macros, i), c"name".as_ptr().cast_mut(), name_ptr) {
-                custom = at(macros, i);
-                break;
-            }
-        }
-        if !custom.is_null() && depth < 4 {
-            let value = bytes_of(text(custom, c"value".as_ptr().cast_mut()));
-            expand_part(out, p, level, value, depth + 1);
-        } else {
-            let mut buf: [i8; 4096] = [0; 4096];
-            let value: *mut i8 = if !custom.is_null() {
-                text(custom, c"value".as_ptr().cast_mut())
+        let name = &token[1..=n];
+        if let Some(custom) = macros
+            .children()
+            .find(|m| m.text(c"name").to_bytes() == name)
+        {
+            let value = custom.text(c"value").to_bytes();
+            if depth < 4 {
+                expand_part(out, plan, level, value, depth + 1);
             } else {
-                builtin_macro(p, level, &name[..n], &mut buf)
-            };
-            if !value.is_null() {
-                append_text(&mut out.text, bytes_of(value));
-            } else {
-                append_text(&mut out.text, &token[..n + 2]);
+                append_text(&mut out.text, value);
             }
+        } else if !builtin_macro(&mut out.text, plan, level, name) {
+            append_text(&mut out.text, &token[..n + 2]);
         }
         s = &token[n + 2..];
     }
 }
 
+pub(crate) fn expanded_with(
+    plan: PlanRef<'_>,
+    level: &CStr,
+    source: &CStr,
+    macros: PlanRef<'_>,
+) -> CString {
+    let mut out = Expansion {
+        text: Vec::new(),
+        tokens: 0,
+        macros,
+    };
+    expand_part(&mut out, plan, level, source.to_bytes(), 0);
+    CString::new(out.text).unwrap_or_default()
+}
+
+pub(crate) fn expanded_text(plan: PlanRef<'_>, level: &CStr, source: &CStr) -> CString {
+    expanded_with(plan, level, source, plan.settings().field(c"textMacros"))
+}
+
+/// # Safety
+/// The nodes are readable. Strings are null or terminated. The caller
+/// owns a fresh CRT copy of the expansion.
 #[no_mangle]
 pub unsafe extern "C" fn expand_with_macros(
     p: *mut Json,
@@ -406,24 +445,35 @@ pub unsafe extern "C" fn expand_with_macros(
     s: *mut i8,
     macros: *mut Json,
 ) -> *mut i8 {
-    let mut out = Expansion {
-        text: Vec::new(),
-        tokens: 0,
-        macros,
+    let level = if level.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(level) }
     };
-    let source: &[u8] = if s.is_null() { &[] } else { bytes_of(s) };
-    expand_part(&mut out, p, level, source, 0);
-    c_copy(&out.text)
+    let source = if s.is_null() {
+        c""
+    } else {
+        unsafe { CStr::from_ptr(s) }
+    };
+    let text = unsafe {
+        expanded_with(
+            PlanRef::from_raw(p),
+            level,
+            source,
+            PlanRef::from_raw(macros),
+        )
+    };
+    json::crt_copy(text.to_bytes_with_nul()).cast()
 }
 
+/// # Safety
+/// Same contract as expand_with_macros. The plan supplies its own macros.
 #[no_mangle]
 pub unsafe extern "C" fn expand_text(p: *mut Json, level: *mut i8, s: *mut i8) -> *mut i8 {
-    return expand_with_macros(
-        p,
-        level,
-        s,
-        get(settings(p), c"textMacros".as_ptr().cast_mut()),
-    );
+    let macros = unsafe { PlanRef::from_raw(p) }
+        .settings()
+        .field(c"textMacros");
+    unsafe { expand_with_macros(p, level, s, macros.as_ptr().cast_mut()) }
 }
 
 /// Plan collections a label can point at, in lookup order.
@@ -459,152 +509,120 @@ const LABEL_SETS: [&CStr; 29] = [
     c"cornerTrims",
 ];
 
-#[no_mangle]
-pub unsafe extern "C" fn label_target(p: *mut Json, o: *mut Json) -> *mut Json {
-    let ref_: *mut Json = get(o, c"target".as_ptr().cast_mut());
-    let kind: *mut i8 = c"type".as_ptr().cast_mut();
-    for set in LABEL_SETS {
-        let name: *mut i8 = set.as_ptr().cast_mut();
-        if *text(ref_, kind) != 0
-            && !is(ref_, kind, entity_type(name))
-            && !is(ref_, kind, name)
-            && !(set == c"mepRuns" && is(ref_, kind, c"mepRun".as_ptr().cast_mut()))
+pub(crate) fn linked_item<'a>(plan: PlanRef<'a>, note: PlanRef<'_>) -> PlanRef<'a> {
+    let target = note.field(c"target");
+    let kind = target.text(c"type");
+    for group in LABEL_SETS {
+        if !kind.is_empty()
+            && kind != type_for_group(group)
+            && kind != group
+            && !(group == c"mepRuns" && kind == c"mepRun")
         {
             continue;
         }
-        let item: *mut Json = find_id(get(p, name), id(ref_));
+        let item = plan.field(group).find_id(target.id());
         if !item.is_null() {
             return item;
         }
     }
-    return null_mut::<Json>();
+    PlanRef::empty()
 }
 
+/// # Safety
+/// The inputs are readable. The returned target belongs to the drawing.
+#[no_mangle]
+pub unsafe extern "C" fn label_target(p: *mut Json, o: *mut Json) -> *mut Json {
+    unsafe { linked_item(PlanRef::from_raw(p), PlanRef::from_raw(o)) }
+        .as_ptr()
+        .cast_mut()
+}
+
+pub(crate) fn linked_tip(plan: PlanRef<'_>, note: PlanRef<'_>, faces: Option<FaceView<'_>>) -> V {
+    let item = linked_item(plan, note);
+    let wall = plan.field(c"walls").find_id(item.text(c"wallId"));
+    if !wall.is_null() {
+        return wall.along(item.num(c"offset"));
+    }
+    if !item.field(c"a").is_null() && !item.field(c"b").is_null() {
+        return mul(add(item.point(c"a"), item.point(c"b")), 0.5);
+    }
+    if !item.field(c"x").is_null() && !item.field(c"y").is_null() {
+        return item.xy();
+    }
+    if !item.field(c"at").is_null() {
+        if let Some(room) =
+            faces.and_then(|f| f.rooms().iter().find(|r| r.tag == item.as_ptr().cast_mut()))
+        {
+            return room.label;
+        }
+        return item.point(c"at");
+    }
+    note.point(c"tip")
+}
+
+/// # Safety
+/// The plan and note are readable. The editor's active face cache may
+/// be consulted only on its own thread, while the drawing stays live.
 #[no_mangle]
 pub unsafe extern "C" fn label_tip(p: *mut Json, o: *mut Json) -> V {
-    let item: *mut Json = label_target(p, o);
-    let w: *mut Json = host(p, item);
-    if !(w).is_null() {
-        return along(w, num(item, c"offset".as_ptr().cast_mut()));
-    }
-    if (!(get(item, c"a".as_ptr().cast_mut())).is_null()
-        && !(get(item, c"b".as_ptr().cast_mut())).is_null())
-    {
-        return mul(
-            add(
-                pt(item, c"a".as_ptr().cast_mut()),
-                pt(item, c"b".as_ptr().cast_mut()),
-            ),
-            0.5f64,
-        );
-    }
-    if (!(get(item, c"x".as_ptr().cast_mut())).is_null()
-        && !(get(item, c"y".as_ptr().cast_mut())).is_null())
-    {
-        return xy(item);
-    }
-    if !(get(item, c"at".as_ptr().cast_mut())).is_null() {
-        if (p == plan()) {
-            {
-                let mut i: i32 = 0;
-                while (i < (app().faces.get()).n) {
-                    if ((*((app().faces.get()).room).offset(i as isize)).tag == item) {
-                        return (*((app().faces.get()).room).offset(i as isize)).label;
-                    }
-                    i += 1;
-                }
-            }
-        }
-        return pt(item, c"at".as_ptr().cast_mut());
-    }
-    return pt(o, c"tip".as_ptr().cast_mut());
+    let faces = if editor_available() && !rendering_copy() && app().doc.get().plan == p {
+        Some(unsafe { FaceView::from_raw(app().faces.as_ptr()) })
+    } else {
+        None
+    };
+    unsafe { linked_tip(PlanRef::from_raw(p), PlanRef::from_raw(o), faces) }
 }
 
+pub(crate) fn note_content(lib: PlanRef<'_>, plan: PlanRef<'_>, note: PlanRef<'_>) -> CString {
+    let mut source = note.text(c"text");
+    let dimensions;
+    if source.is_empty() && note.is(c"kind", c"label") {
+        let item = linked_item(plan, note);
+        let kind = note.field(c"target").text(c"type");
+        source = match kind.to_bytes() {
+            b"opening" if !item.is_null() => {
+                let inches = |key: &CStr| clamp(round(item.num(key)), 0., 100000.) as i32;
+                let (w, h) = (inches(c"width"), inches(c"height"));
+                dimensions = CString::new(format!("{}{}{}{}", w / 12, w % 12, h / 12, h % 12))
+                    .unwrap_or_default();
+                &dimensions
+            }
+            b"object" if !item.is_null() => [
+                item.text(c"label"),
+                catalog_definition(lib, item).text(c"name"),
+            ]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or(c"Object"),
+            b"room" if !item.is_null() => RoomProfiles::new(lib, lib, plan).room_name(item),
+            _ => {
+                let name = item.text(c"name");
+                if !name.is_empty() {
+                    name
+                } else if !item.is_null() && kind == c"wall" {
+                    c"Wall"
+                } else {
+                    kind
+                }
+            }
+        };
+    }
+    expanded_text(plan, note.text(c"levelId"), source)
+}
+
+/// # Safety
+/// The plan, note and active catalog are readable. The returned string
+/// belongs to the caller and may be released with free.
 #[no_mangle]
 pub unsafe extern "C" fn note_text(p: *mut Json, o: *mut Json) -> *mut i8 {
-    let mut src: *mut i8 = text(o, c"text".as_ptr().cast_mut());
-    let label: String;
-    if (((*src) == 0)
-        && ((is(o, c"kind".as_ptr().cast_mut(), c"label".as_ptr().cast_mut()) as i32) != 0))
-    {
-        let item: *mut Json = label_target(p, o);
-        let ref_: *mut Json = get(o, c"target".as_ptr().cast_mut());
-        if (!(item).is_null()
-            && ((is(
-                ref_,
-                c"type".as_ptr().cast_mut(),
-                c"opening".as_ptr().cast_mut(),
-            ) as i32)
-                != 0))
-        {
-            let width: i32 = (clamp(
-                round(num(item, c"width".as_ptr().cast_mut())),
-                0.0f64,
-                100000.0f64,
-            ) as i32);
-            let height: i32 = (clamp(
-                round(num(item, c"height".as_ptr().cast_mut())),
-                0.0f64,
-                100000.0f64,
-            ) as i32);
-            // Feet and inches of width then height, such as 3068, with a terminator.
-            label = format!(
-                "{}{}{}{}\0",
-                width / 12,
-                width % 12,
-                height / 12,
-                height % 12
-            );
-            src = label.as_ptr().cast::<i8>().cast_mut();
-        } else if (!(item).is_null()
-            && ((is(
-                ref_,
-                c"type".as_ptr().cast_mut(),
-                c"object".as_ptr().cast_mut(),
-            ) as i32)
-                != 0))
-        {
-            src = text(item, c"label".as_ptr().cast_mut());
-            if ((*src) == 0) {
-                src = text(
-                    definition(scene_library(), item),
-                    c"name".as_ptr().cast_mut(),
-                );
-            }
-            if ((*src) == 0) {
-                src = c"Object".as_ptr().cast_mut();
-            }
-        } else if (!(item).is_null()
-            && ((is(
-                ref_,
-                c"type".as_ptr().cast_mut(),
-                c"room".as_ptr().cast_mut(),
-            ) as i32)
-                != 0))
-        {
-            src = room_name(scene_library(), p, item);
-        } else if (!(item).is_null()
-            && ((is(
-                ref_,
-                c"type".as_ptr().cast_mut(),
-                c"wall".as_ptr().cast_mut(),
-            ) as i32)
-                != 0))
-        {
-            src = (if (((*text(item, c"name".as_ptr().cast_mut())) as i32) != 0) {
-                text(item, c"name".as_ptr().cast_mut())
-            } else {
-                c"Wall".as_ptr().cast_mut()
-            });
-        } else {
-            src = (if (((*text(item, c"name".as_ptr().cast_mut())) as i32) != 0) {
-                text(item, c"name".as_ptr().cast_mut())
-            } else {
-                text(ref_, c"type".as_ptr().cast_mut())
-            });
-        }
-    }
-    return expand_text(p, text(o, c"levelId".as_ptr().cast_mut()), src);
+    let text = unsafe {
+        note_content(
+            PlanRef::from_raw(annotation_catalog()),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
+    };
+    json::crt_copy(text.to_bytes_with_nul()).cast()
 }
 
 /// Notes exceeding the editor limit are discarded as a whole.
@@ -678,153 +696,201 @@ fn wrap_lines(
     }
 }
 
-unsafe fn note_wrap(b: &mut NoteBox, text0: &[u16], limit: i32) {
-    let len: usize = text0.len();
-    let capacity: usize = (len + 2).min(NOTE_MAX_LINES as usize);
-    let lines = wrap_lines(
-        text0,
-        usize::try_from(limit).unwrap_or(0),
-        NOTE_MAX_LINES as usize,
-        &|c| unsafe { iswctype(c, 8u16) != 0 },
-    );
-    b.lines = (resize(null_mut::<c_void>(), (capacity * size_of::<*mut u16>())) as *mut *mut u16);
-    b.content = (resize(
-        null_mut::<c_void>(),
-        (((len + capacity) + (2usize)) * size_of::<u16>()),
-    ) as *mut u16);
-    let mut out: *mut u16 = b.content;
-    // Every line but the last uses up a character, so there are at most len + 1.
-    for &(start, n) in lines.iter().take(capacity) {
-        let line = &text0[start..start + n];
-        // SAFETY: at most `capacity` lines are stored, and their text plus one
-        // terminator each fits in the len + capacity + 2 units of `content`.
-        *b.lines.add(b.n as usize) = out;
-        b.n += 1;
-        core::ptr::copy_nonoverlapping(line.as_ptr(), out, n);
-        out.add(n).write(0);
-        out = out.add(n + 1);
+/// The text owns its UTF-16 units. Only the colors borrow the note or
+/// the style in the catalog. Line breaks are offsets, never self-pointers.
+pub(crate) struct NoteLayout<'a> {
+    pub(crate) at: V,
+    pub(crate) size: f64,
+    pub(crate) angle: f64,
+    pub(crate) left: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: bool,
+    pub(crate) ink: &'a CStr,
+    pub(crate) fill: &'a CStr,
+    pub(crate) align: u32,
+    text: Vec<u16>,
+    spans: Vec<(usize, usize)>,
+}
+
+fn leader_at(at: V, angle: f64, left: f64, width: f64, size: f64, toward: V) -> V {
+    let edge = |x| add(at, rotate(v(x, size * 0.6), angle));
+    let a = edge(left - size * 0.3);
+    let b = edge(left + width + size * 0.3);
+    if dist(a, toward) <= dist(b, toward) {
+        a
+    } else {
+        b
+    }
+}
+
+impl<'a> NoteLayout<'a> {
+    pub(crate) fn new(lib: PlanRef<'a>, plan: PlanRef<'a>, note: PlanRef<'a>) -> Self {
+        let style = text_style(lib, plan, note);
+        let size = clamp(
+            note.number(c"size", style.number(c"size", 6.)),
+            0.01,
+            10000.,
+        );
+        let enabled = |key: &CStr| note.option(key, style.flag(key));
+        let color = |key: &CStr| {
+            if note.field(key).is_null() {
+                style.text(key)
+            } else {
+                note.text(key)
+            }
+        };
+        let bold = enabled(c"bold");
+        let mut width = if note.flag(c"rich") {
+            fmax(0., note.num(c"width"))
+        } else {
+            0.
+        };
+        let limit = if width > 0. {
+            clamp(
+                floor(width / (0.6 * size)),
+                1.,
+                f64::from(4 * NOTE_MAX_TEXT),
+            ) as usize
+        } else {
+            0
+        };
+        let text = wide_note(&note_content(lib, plan, note));
+        let spans = wrap_lines(&text, limit, NOTE_MAX_LINES as usize, &wide_space);
         if limit == 0 {
-            b.width = fmax(
-                b.width,
-                (((if n != 0 { n } else { 1 }) as f64) * b.size * 0.6f64)
-                    * (if b.bold { 1.05f64 } else { 1.0f64 }),
-            );
+            for &(_, n) in &spans {
+                width = fmax(
+                    width,
+                    n.max(1) as f64 * size * 0.6 * if bold { 1.05 } else { 1. },
+                );
+            }
+        }
+        let (left, align) = match note.text(c"align").to_bytes() {
+            b"center" => (-width * 0.5, 6),
+            b"right" => (-width, 2),
+            _ => (0., 0),
+        };
+        Self {
+            at: note.point(c"at"),
+            size,
+            angle: note.num(c"angle"),
+            width,
+            left,
+            height: spans.len() as f64 * size * 1.2,
+            bold,
+            italic: enabled(c"italic"),
+            underline: enabled(c"underline"),
+            ink: color(c"color"),
+            fill: color(c"fill"),
+            align,
+            text,
+            spans,
+        }
+    }
+
+    pub(crate) fn lines(&self) -> impl ExactSizeIterator<Item = &[u16]> {
+        self.spans
+            .iter()
+            .map(|&(start, n)| &self.text[start..start + n])
+    }
+
+    pub(crate) fn location(&self, x: f64, y: f64) -> V {
+        add(self.at, rotate(v(x, y), self.angle))
+    }
+    pub(crate) fn corners(&self) -> [V; 4] {
+        let right = self.left + self.width;
+        [
+            self.location(self.left, 0.),
+            self.location(right, 0.),
+            self.location(right, self.height),
+            self.location(self.left, self.height),
+        ]
+    }
+    pub(crate) fn leader(&self, toward: V) -> V {
+        leader_at(
+            self.at, self.angle, self.left, self.width, self.size, toward,
+        )
+    }
+
+    fn into_native(self) -> NoteBox {
+        let mut content = Vec::with_capacity(self.text.len() + self.spans.len());
+        let mut offsets = Vec::with_capacity(self.spans.len());
+        for line in self.lines() {
+            offsets.push(content.len());
+            content.extend_from_slice(line);
+            content.push(0);
+        }
+        let content = json::crt_copy(&content);
+        // Every offset is followed by at least its line terminator. The
+        // receiving owner frees the backing allocation and the table together.
+        let pointers: Vec<_> = offsets
+            .into_iter()
+            .map(|offset| content.wrapping_add(offset))
+            .collect();
+        NoteBox {
+            content,
+            lines: json::crt_copy(&pointers),
+            n: pointers.len() as i32,
+            at: self.at,
+            size: self.size,
+            width: self.width,
+            height: self.height,
+            left: self.left,
+            angle: self.angle,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            ink: self.ink.as_ptr().cast_mut(),
+            fill: self.fill.as_ptr().cast_mut(),
         }
     }
 }
 
+/// # Safety
+/// The drawing, note and active catalog own the borrowed color names.
+/// The caller owns the two arrays until free_note_box.
 #[no_mangle]
 pub unsafe extern "C" fn note_box(p: *mut Json, o: *mut Json) -> NoteBox {
-    let style: *mut Json = note_style(p, o);
-    let mut b: NoteBox = NoteBox {
-        size: clamp(
-            number(
-                o,
-                c"size".as_ptr().cast_mut(),
-                number(style, c"size".as_ptr().cast_mut(), 6.0f64),
-            ),
-            0.01f64,
-            10000.0f64,
-        ),
-        angle: num(o, c"angle".as_ptr().cast_mut()),
-        at: pt(o, c"at".as_ptr().cast_mut()),
-        bold: option(
-            o,
-            c"bold".as_ptr().cast_mut(),
-            flag(style, c"bold".as_ptr().cast_mut()),
-        ),
-        italic: option(
-            o,
-            c"italic".as_ptr().cast_mut(),
-            flag(style, c"italic".as_ptr().cast_mut()),
-        ),
-        underline: option(
-            o,
-            c"underline".as_ptr().cast_mut(),
-            flag(style, c"underline".as_ptr().cast_mut()),
-        ),
-        ink: (if !(get(o, c"color".as_ptr().cast_mut())).is_null() {
-            text(o, c"color".as_ptr().cast_mut())
-        } else {
-            text(style, c"color".as_ptr().cast_mut())
-        }),
-        fill: (if !(get(o, c"fill".as_ptr().cast_mut())).is_null() {
-            text(o, c"fill".as_ptr().cast_mut())
-        } else {
-            text(style, c"fill".as_ptr().cast_mut())
-        }),
-        ..Default::default()
-    };
-    if flag(o, c"rich".as_ptr().cast_mut()) {
-        (b).width = fmax(0.0f64, num(o, c"width".as_ptr().cast_mut()));
+    unsafe {
+        NoteLayout::new(
+            PlanRef::from_raw(annotation_catalog()),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        )
     }
-    let limit: i32 = (if ((b).width > 0.0f64) {
-        (clamp(
-            floor(((b).width / (0.6f64 * (b).size))),
-            1.0f64,
-            ((4 * NOTE_MAX_TEXT) as f64),
-        ) as i32)
-    } else {
-        0
-    });
-    let src: *mut i8 = note_text(p, o);
-    let w = if src.is_null() {
-        Vec::new()
-    } else {
-        wide_note(CStr::from_ptr(src))
-    };
-    free((src as *mut c_void));
-    note_wrap(&mut b, &w, limit);
-    (b).height = ((((b).n as f64) * (b).size) * 1.2f64);
-    (b).left = (if ((is(
-        o,
-        c"align".as_ptr().cast_mut(),
-        c"center".as_ptr().cast_mut(),
-    ) as i32)
-        != 0)
-    {
-        ((-(b).width) * 0.5f64)
-    } else {
-        (if ((is(
-            o,
-            c"align".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-        ) as i32)
-            != 0)
-        {
-            (-(b).width)
-        } else {
-            0.0f64
-        })
-    });
-    return b;
+    .into_native()
 }
 
+/// # Safety
+/// Supply a null or exclusively owned, unreleased box from note_box.
 #[no_mangle]
 pub unsafe extern "C" fn free_note_box(b: *mut NoteBox) {
-    free(((*b).content as *mut c_void));
-    free(((*b).lines as *mut c_void));
-    (*b) = NoteBox::default();
+    let Some(b) = (unsafe { b.as_mut() }) else {
+        return;
+    };
+    let owned = std::mem::take(b);
+    unsafe {
+        free(owned.content.cast());
+        free(owned.lines.cast());
+    }
 }
 
+/// # Safety
+/// The box must be readable. No line pointers are followed.
 #[no_mangle]
 pub unsafe extern "C" fn note_location(b: *mut NoteBox, x: f64, y: f64) -> V {
-    return add((*b).at, rotate(v(x, y), (*b).angle));
+    let b = unsafe { &*b };
+    add(b.at, rotate(v(x, y), b.angle))
 }
 
+/// # Safety
+/// The box must be readable. No line pointers are followed.
 #[no_mangle]
 pub unsafe extern "C" fn note_leader(b: *mut NoteBox, toward: V) -> V {
-    let l: V = note_location(b, ((*b).left - ((*b).size * 0.3f64)), ((*b).size * 0.6f64));
-    let r: V = note_location(
-        b,
-        (((*b).left + (*b).width) + ((*b).size * 0.3f64)),
-        ((*b).size * 0.6f64),
-    );
-    return (if (dist(l, toward) <= dist(r, toward)) {
-        l
-    } else {
-        r
-    });
+    let b = unsafe { &*b };
+    leader_at(b.at, b.angle, b.left, b.width, b.size, toward)
 }
 
 /// Budget charged for each queued change, on top of its text.
@@ -1049,7 +1115,7 @@ unsafe fn finish_replacements(f: NoteSearch) -> i32 {
 }
 
 /// The `%name%` form a macro takes inside text.
-fn macro_reference(name: &[u8]) -> Vec<u8> {
+pub(crate) fn macro_reference(name: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(name.len() + 2);
     out.push(b'%');
     out.extend_from_slice(name);
@@ -1070,7 +1136,10 @@ pub unsafe extern "C" fn rename_macro(
     if (!valid_macro(old_name) || !valid_macro(new_name)) {
         return false;
     }
-    let (old, new) = (bytes_of(old_name), bytes_of(new_name));
+    let (old, new) = (
+        CStr::from_ptr(old_name).to_bytes(),
+        CStr::from_ptr(new_name).to_bytes(),
+    );
     if old == new {
         return true;
     }
@@ -1087,14 +1156,14 @@ pub unsafe extern "C" fn rename_macro(
         let o: *mut Json = at(annotations, i);
         for key in MACRO_FIELDS {
             let key: *mut i8 = key.as_ptr().cast_mut();
-            if contains_bytes(bytes_of(text(o, key)), &from) {
+            if contains_bytes(CStr::from_ptr(text(o, key)).to_bytes(), &from) {
                 replace_field(&mut f, o, key);
             }
         }
     }
     let value: *mut i8 = c"value".as_ptr().cast_mut();
     for i in 0..count(macros) {
-        if contains_bytes(bytes_of(text(at(macros, i), value)), &from) {
+        if contains_bytes(CStr::from_ptr(text(at(macros, i), value)).to_bytes(), &from) {
             replace_field(&mut f, at(macros, i), value);
         }
     }
@@ -1174,7 +1243,7 @@ unsafe fn scan_plan_text(
             continue;
         }
         let group: *mut i8 = (*list).key;
-        let group_name = bytes_of(group);
+        let group_name = CStr::from_ptr(group).to_bytes();
         let dims: bool = group_name == b"dimensions";
         let notes: bool = group_name == b"annotations";
         if !dims && !notes && (!names || !searched_object_group(group_name)) {
@@ -1598,6 +1667,90 @@ pub unsafe extern "C" fn note_example(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macro_expansion_limits_cycles_and_total_substitutions() {
+        let plan = json::Owned::from_bytes(
+            br#"{"settings":{"textMacros":[
+            {"name":"loop","value":"a%loop%"},
+            {"name":"x","value":"Q"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            expanded_text(plan.view(), c"", c"%loop%").as_c_str(),
+            c"aaaaa%loop%"
+        );
+        let count = EXPAND_TOKENS as usize;
+        let many = CString::new("%x%".repeat(count + 3)).unwrap();
+        let output = expanded_text(plan.view(), c"", &many);
+        assert_eq!(
+            output.as_bytes(),
+            format!("{}%x%%x%%x%", "Q".repeat(count)).as_bytes()
+        );
+    }
+
+    #[test]
+    fn linked_caption_survives_the_target_and_value_edits() {
+        let mut plan = json::Owned::from_bytes(
+            br#"{"openings":[{"id":"o","width":36,"height":80}],
+            "note":{"kind":"label","target":{"id":"o","type":"opening"}}}"#,
+        )
+        .unwrap();
+        let p = plan.view();
+        let note = p.field(c"note");
+        let label = note_content(PlanRef::empty(), p, note);
+        plan.edit()
+            .field(c"openings")
+            .at(0)
+            .set_number(c"width", 48.);
+        let p = plan.view();
+        assert_eq!(
+            note_content(PlanRef::empty(), p, p.field(c"note")).as_c_str(),
+            c"4068"
+        );
+        std::mem::drop(plan);
+        assert_eq!(label.as_c_str(), c"3068");
+    }
+
+    #[test]
+    fn note_layout_keeps_pairs_empty_lines_and_alignment_when_moved() {
+        let mut note = json::Owned::from_bytes(
+            br#"{"rich":true,"width":3,"size":5,"align":"right","at":{"x":20,"y":10}}"#,
+        )
+        .unwrap();
+        note.edit().set_text(c"text", c"A😀B\r\n");
+        let layout = NoteLayout::new(PlanRef::empty(), PlanRef::empty(), note.view());
+        let moved = Box::new(layout);
+        assert_eq!(
+            moved
+                .lines()
+                .map(|s| String::from_utf16(s).unwrap())
+                .collect::<Vec<_>>(),
+            ["A", "😀", "B", ""]
+        );
+        assert_eq!(moved.align, 2);
+        let corners = moved.corners();
+        assert_eq!((corners[0].x, corners[0].y), (17., 10.));
+        assert_eq!((corners[2].x, corners[2].y), (20., 34.));
+        assert_eq!(moved.leader(v(100., 20.)).x, 21.5);
+    }
+
+    #[test]
+    fn native_note_owns_line_buffers_and_release_clears_the_handle() {
+        let note = json::Owned::from_bytes(br#"{"text":"A\n\nB"}"#).unwrap();
+        let mut b = NoteLayout::new(PlanRef::empty(), PlanRef::empty(), note.view()).into_native();
+        assert_eq!(b.n, 3);
+        // SAFETY: this adapter allocated three line pointers into its own
+        // content buffer. The array borrow ends before release.
+        unsafe {
+            let lines = std::slice::from_raw_parts(b.lines, 3);
+            assert_eq!(lines, [b.content, b.content.add(2), b.content.add(3)]);
+            assert_eq!(std::slice::from_raw_parts(b.content, 5), [65, 0, 0, 66, 0]);
+            free_note_box(&raw mut b);
+            assert!(b.content.is_null() && b.lines.is_null() && b.n == 0);
+            free_note_box(&raw mut b);
+        }
+    }
 
     fn units(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()

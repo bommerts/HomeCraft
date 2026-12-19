@@ -593,17 +593,14 @@ pub unsafe extern "C" fn edit_note_text(owner: *mut c_void, o: *mut Json, in_pla
         return false;
     }
     let note = PlanRef::from_raw(o);
+    let lib = PlanRef::from_raw(app().lib.get().data);
+    let drawing = PlanRef::from_raw(plan());
     let styles = if !note.field(c"fontSize").is_null() && note.field(c"levelId").is_null() {
-        null_mut()
+        PlanRef::empty()
     } else {
-        note_styles(plan())
+        text_styles(lib, drawing)
     };
-    let styles = PlanRef::from_raw(styles);
-    let initial = if styles.is_null() {
-        None
-    } else {
-        styles.child_index(note_style(plan(), o))
-    };
+    let initial = styles.child_index(text_style(lib, drawing, note).as_ptr().cast_mut());
     let Some(editor) = InlineEditor::new(note, styles, initial, in_place) else {
         return false;
     };
@@ -656,7 +653,11 @@ pub unsafe extern "C" fn note_inline(o: *mut Json) -> bool {
 
 unsafe fn edit_fields(o: *mut Json) -> bool {
     let draft: *mut Json = copy(o);
-    let style: *mut Json = note_style(plan(), o);
+    let style = text_style(
+        PlanRef::from_raw(app().lib.get().data),
+        PlanRef::from_raw(plan()),
+        PlanRef::from_raw(o),
+    );
     let text0: bool = is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut());
     let north: bool = is(o, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut());
     let mark: bool = is(
@@ -836,9 +837,8 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
         initial: 0.0f64,
         min: 0.0f64,
         max: 0.0f64,
-        options: if (text0 as i32) != 0 && (*text(style, c"color".as_ptr().cast_mut()) as i32) != 0
-        {
-            text(style, c"color".as_ptr().cast_mut())
+        options: if (text0 as i32) != 0 && !style.text(c"color").is_empty() {
+            style.text(c"color").as_ptr().cast_mut()
         } else {
             c"#22211e".as_ptr().cast_mut()
         },
@@ -910,7 +910,7 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             path: c"bold".as_ptr().cast_mut(),
             label: wide_ptr!("Bold"),
             type_: CHECK_BOX,
-            initial: flag(style, c"bold".as_ptr().cast_mut()) as i32 as f64,
+            initial: style.flag(c"bold") as i32 as f64,
             ..Default::default()
         };
         f[{
@@ -922,7 +922,7 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             path: c"italic".as_ptr().cast_mut(),
             label: wide_ptr!("Italic"),
             type_: CHECK_BOX,
-            initial: flag(style, c"italic".as_ptr().cast_mut()) as i32 as f64,
+            initial: style.flag(c"italic") as i32 as f64,
             ..Default::default()
         };
         f[{
@@ -934,7 +934,7 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             path: c"underline".as_ptr().cast_mut(),
             label: wide_ptr!("Underline"),
             type_: CHECK_BOX,
-            initial: flag(style, c"underline".as_ptr().cast_mut()) as i32 as f64,
+            initial: style.flag(c"underline") as i32 as f64,
             ..Default::default()
         };
         f[{
@@ -949,7 +949,7 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
             initial: 0.0f64,
             min: 0.0f64,
             max: 0.0f64,
-            options: text(style, c"fill".as_ptr().cast_mut()),
+            options: style.text(c"fill").as_ptr().cast_mut(),
             ..Default::default()
         };
         f[{
@@ -1390,11 +1390,12 @@ unsafe fn edit_fields(o: *mut Json) -> bool {
                 setnum(
                     draft,
                     c"size".as_ptr().cast_mut(),
-                    number(
-                        note_style(plan(), draft),
-                        c"size".as_ptr().cast_mut(),
-                        6.0f64,
-                    ),
+                    text_style(
+                        PlanRef::from_raw(app().lib.get().data),
+                        PlanRef::from_raw(plan()),
+                        PlanRef::from_raw(draft),
+                    )
+                    .number(c"size", 6.),
                 );
             }
             let leaders: *mut Json = get(draft, c"leaders".as_ptr().cast_mut());
@@ -3402,9 +3403,12 @@ pub unsafe extern "C" fn note_press(raw: V, keys: u64) {
             && (movable_note(o) as i32) != 0
             && !item_locked(o)
         {
-            let mut box_: NoteBox = note_box(plan(), o);
-            app().end.set(note_leader(&raw mut box_, raw));
-            free_note_box(&raw mut box_);
+            let layout = NoteLayout::new(
+                PlanRef::from_raw(app().lib.get().data),
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(o),
+            );
+            app().end.set(layout.leader(raw));
             setstr(
                 app().tool_options.get(),
                 c"attach".as_ptr().cast_mut(),

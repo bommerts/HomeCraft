@@ -246,22 +246,14 @@ pub unsafe extern "C" fn cad_block_members(p: *mut Json, b: *mut Json) -> *mut J
 
 unsafe fn member_bounds(box_: *mut Bounds, p: *mut Json, o: *mut Json) {
     if is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) {
-        let mut b: NoteBox = note_box(p, o);
-        {
-            let mut j: i32 = 0;
-            while j < 4 {
-                include(
-                    box_,
-                    note_location(
-                        &raw mut b,
-                        b.left + (if (j % 2) != 0 { b.width } else { 0.0f64 }),
-                        if j < 2 { 0.0f64 } else { b.height },
-                    ),
-                );
-                j += 1;
-            }
+        let layout = NoteLayout::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+        );
+        for corner in layout.corners() {
+            grow(&mut *box_, corner);
         }
-        free_note_box(&raw mut b);
         return;
     }
     include_cad(box_, o);

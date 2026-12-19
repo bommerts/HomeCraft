@@ -195,22 +195,14 @@ pub unsafe extern "C" fn item_bounds(o: *mut Json) -> Bounds {
     if (is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut()) as i32) != 0
         && !get(o, c"at".as_ptr().cast_mut()).is_null()
     {
-        let mut box_: NoteBox = note_box(plan(), o);
-        {
-            let mut j: i32 = 0;
-            while j < 4 {
-                include(
-                    &raw mut b,
-                    note_location(
-                        &raw mut box_,
-                        box_.left + (if (j % 2) != 0 { box_.width } else { 0.0f64 }),
-                        if j < 2 { 0.0f64 } else { box_.height },
-                    ),
-                );
-                j += 1;
-            }
+        let layout = NoteLayout::new(
+            PlanRef::from_raw(app().lib.get().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(o),
+        );
+        for corner in layout.corners() {
+            grow(&mut b, corner);
         }
-        free_note_box(&raw mut box_);
         return b;
     }
     if let Some((a0, b0)) = member_ends(unsafe { PlanRef::from_raw(o) }) {
@@ -3329,13 +3321,16 @@ pub unsafe extern "C" fn plan_grips() -> PlanGrips {
             if (flag(o, c"rich".as_ptr().cast_mut()) as i32) != 0
                 && !get(o, c"width".as_ptr().cast_mut()).is_null()
             {
-                let mut b: NoteBox = note_box(plan(), o);
+                let b = NoteLayout::new(
+                    PlanRef::from_raw(app().lib.get().data),
+                    PlanRef::from_raw(plan()),
+                    PlanRef::from_raw(o),
+                );
                 add_grip(
                     &raw mut g,
                     GRIP_NOTE_WIDTH,
-                    note_location(&raw mut b, b.left + b.width, b.height * 0.5f64),
+                    b.location(b.left + b.width, b.height * 0.5),
                 );
-                free_note_box(&raw mut b);
             }
         }
     } else if ((is(
