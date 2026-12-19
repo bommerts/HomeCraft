@@ -7248,6 +7248,66 @@ static void macro_state_commands(void) {
     check_ui_idle();
 }
 
+static int stale_note_fields(HWND h) {
+    inspector_change(h, 0, L"Older draft");
+    setstr(app.sel, "text", "Updated during specification");
+    return IDOK;
+}
+static int stale_note_inline(HWND h) {
+    CHECK(SetDlgItemTextW(h, 16, L"Older draft"));
+    setstr(app.sel, "text", "Updated during inline edit");
+    return IDOK;
+}
+static int removed_note_inline(HWND h) {
+    CHECK(SetDlgItemTextW(h, 16, L"Older draft"));
+    select_one(NULL);
+    remove_at(get(plan(), "annotations"), 0);
+    return IDOK;
+}
+static int stale_note_defaults(HWND h) {
+    inspector_change(h, 2, L"40 in");
+    setnum(ensure(settings(plan()), "textDefaults", OBJECT), "richWidth", 217);
+    return IDOK;
+}
+static int newer_created_note(HWND h) {
+    CHECK(IsWindow(GetDlgItem(h, 16)));
+    Json *notes = get(plan(), "annotations");
+    CHECK(count(notes) == 1);
+    setstr(at(notes, 0), "text", "Updated during creation");
+    return IDCANCEL;
+}
+static void annotation_state_commands(void) {
+    command(NEW_PLAN);
+    command(SELECT_TOOL);
+    Json *p = plan(), *note = create(p, "annotations", level_id());
+    setstr(note, "kind", "text");
+    setstr(note, "text", "Before");
+    setpt(note, "at", v(45, 20));
+    select_one(note);
+    changed(true);
+    int step = app.doc.current;
+    expect_inspector(L"Annotation Specification", stale_note_fields);
+    CHECK(note_spec(note));
+    CHECK(is(note, "text", "Updated during specification") && app.doc.current == step);
+    expect_step((DialogStep){208, L"Edit Text", NULL, stale_note_inline});
+    command(NOTE_INLINE);
+    CHECK(is(note, "text", "Updated during inline edit") && app.doc.current == step);
+    expect_inspector(L"Text and Annotation Defaults", stale_note_defaults);
+    command(NOTE_DEFAULTS);
+    CHECK(num(get(settings(p), "textDefaults"), "richWidth") == 217 && app.doc.current == step);
+    expect_step((DialogStep){208, L"Edit Text", NULL, removed_note_inline});
+    command(NOTE_INLINE);
+    CHECK(!count(get(p, "annotations")) && !selection_count() && app.doc.current == step);
+    command(NOTE_RICH);
+    expect_step((DialogStep){208, L"Edit Text", NULL, newer_created_note});
+    CHECK(note_draw(v(0, 0), v(144, 96)));
+    CHECK(count(get(p, "annotations")) == 1 && is(at(get(p, "annotations"), 0), "text", "Updated during creation"));
+    CHECK(app.doc.current == step);
+    expect_prompt(L"Open Architect", L"Save changes", IDNO);
+    command(NEW_PLAN);
+    check_ui_idle();
+}
+
 static int stale_search_item(HWND h) {
     HWND grid = GetDlgItem(h, 10);
     CHECK(!GetWindowLongPtrW(h, DWLP_USER));
@@ -15189,6 +15249,7 @@ int main(int argc, char **argv) {
     RUN_TEST(terrain_tool_commands());
     RUN_TEST(macro_commands());
     RUN_TEST(macro_state_commands());
+    RUN_TEST(annotation_state_commands());
     RUN_TEST(plan_text_commands());
     RUN_TEST(search_state_commands());
     RUN_TEST(note_style_commands());

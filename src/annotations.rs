@@ -511,8 +511,9 @@ unsafe fn inline_command(window: DialogWindow<'_>, ed: &InlineEditor, wp: u64) -
 }
 
 /// # Safety
-/// The owner must be a valid window or null. The host must keep the note
-/// live and exclusively available for commit until the modal call returns.
+/// The owner is a valid window or null. Read a live note on the editor
+/// thread. A caller passing a detached draft or layout item retains it
+/// exclusively until return. Plan annotations are resolved again on commit.
 #[no_mangle]
 pub unsafe extern "C" fn edit_note_text(owner: *mut c_void, o: *mut Json, in_place: bool) -> bool {
     if !on_editor_thread() || o.is_null() {
@@ -521,6 +522,9 @@ pub unsafe extern "C" fn edit_note_text(owner: *mut c_void, o: *mut Json, in_pla
     let note = PlanRef::from_raw(o);
     let lib = PlanRef::from_raw(app().lib.get().data);
     let drawing = PlanRef::from_raw(plan());
+    let mark = DrawingMark::capture();
+    let target = DrawingRow::capture(drawing, c"annotations", o);
+    let inputs = note_inputs(drawing, c"text");
     let styles = if !note.field(c"fontSize").is_null() && note.field(c"levelId").is_null() {
         PlanRef::empty()
     } else {
@@ -558,961 +562,652 @@ pub unsafe extern "C" fn edit_note_text(owner: *mut c_void, o: *mut Json, in_pla
             "This text exceeds the editor limit of 32,767 characters."
         ));
     }
-    // SAFETY: the host has retained this note and the modal event loop has ended.
-    result == 1 && editor.commit(unsafe { PlanEdit::from_raw(o) })
+    if result != 1 || !mark.is_none_or(DrawingMark::current) {
+        return false;
+    }
+    if let Some(row) = target {
+        // SAFETY: the modal loop has ended. Get the address from the live
+        // plan and verify the note and its style sources before any change.
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let Some(index) = row.locate(drawing.view()) else {
+            return false;
+        };
+        if editor.have_styles && inputs != note_inputs(drawing.view(), c"text") {
+            return false;
+        }
+        editor.commit(drawing.field(c"annotations").at(index))
+    } else {
+        // SAFETY: the caller retains its detached draft or layout item.
+        editor.commit(unsafe { PlanEdit::from_raw(o) })
+    }
 }
 
+/// # Safety
+/// Requires the editor's live drawing and library. The candidate is only
+/// compared with the addresses of current annotations before use.
 #[no_mangle]
 pub unsafe extern "C" fn note_inline(o: *mut Json) -> bool {
-    if o.is_null()
-        || !(strcmp(entity_group(plan(), o), c"annotations".as_ptr().cast_mut()) == 0)
-        || (is(o, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut()) as i32) != 0
-        || (is(o, c"kind".as_ptr().cast_mut(), c"arrow".as_ptr().cast_mut()) as i32) != 0
-    {
+    if !on_editor_thread() {
         return false;
     }
-    if edit_note_text(null_mut::<c_void>(), o, true) {
-        changed(true);
+    let note = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"annotations")
+        .resolve_child(o);
+    if note.is_null() || matches!(note.text(c"kind").to_bytes(), b"north" | b"arrow") {
+        return false;
     }
-    return true;
+    if unsafe { edit_note_text(null_mut(), note.as_ptr().cast_mut(), true) } {
+        unsafe {
+            changed(true);
+        }
+    }
+    true
 }
 
-unsafe fn edit_fields(o: *mut Json) -> bool {
-    let draft: *mut Json = copy(o);
-    let style = text_style(
-        PlanRef::from_raw(app().lib.get().data),
-        PlanRef::from_raw(plan()),
-        PlanRef::from_raw(o),
-    );
-    let text0: bool = is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut());
-    let north: bool = is(o, c"kind".as_ptr().cast_mut(), c"north".as_ptr().cast_mut());
-    let mark: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"marker".as_ptr().cast_mut(),
-    );
-    let flag0: bool = is(o, c"kind".as_ptr().cast_mut(), c"note".as_ptr().cast_mut());
-    let schedule: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"note-schedule".as_ptr().cast_mut(),
-    );
-    let callout: bool = is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"callout".as_ptr().cast_mut(),
-    );
-    let cloud: bool = is(o, c"kind".as_ptr().cast_mut(), c"cloud".as_ptr().cast_mut());
-    let arrow: bool = is(o, c"kind".as_ptr().cast_mut(), c"arrow".as_ptr().cast_mut());
-    let label: bool = is(o, c"kind".as_ptr().cast_mut(), c"label".as_ptr().cast_mut());
+/// The controls only refer to the private draft and detached choice lists.
+/// The caller can release every borrow of the drawing before Windows opens.
+fn note_fields(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    o: PlanRef<'_>,
+    mut draft: PlanEdit<'_>,
+) -> Option<InspectorFields> {
+    let kind = o.text(c"kind").to_bytes();
+    let text0 = kind == b"text";
+    let north = kind == b"north";
+    let mark = kind == b"marker";
+    let flag0 = kind == b"note";
+    let schedule = kind == b"note-schedule";
+    let callout = kind == b"callout";
+    let cloud = kind == b"cloud";
+    let arrow = kind == b"arrow";
+    let label = kind == b"label";
     if !text0 && !north && !mark && !flag0 && !schedule && !callout && !cloud && !arrow && !label {
-        drop(draft);
-        return false;
+        return None;
     }
-    let types: *mut Json = node(ARRAY);
-    let pages: *mut Json = node(ARRAY);
-    if schedule {
-        list_row(
-            types,
-            c"All note types".as_ptr().cast_mut(),
-            null_mut::<i8>(),
+    let style = text_style(lib, drawing, o);
+    let mut fields = InspectorFields::default();
+    if !north && !arrow {
+        let (key, title): (&CStr, &[u16]) = match kind {
+            b"cloud" => (c"tag", wide_str!("Revision tag")),
+            b"note-schedule" => (c"title", wide_str!("Title")),
+            b"marker" | b"callout" => (c"text", wide_str!("Upper text")),
+            _ => (c"text", wide_str!("Text")),
+        };
+        let bytes = o.text(key).to_bytes();
+        if bytes.len() < 1024 && !bytes.contains(&b'\n') && !bytes.contains(&b'\r') {
+            fields.add(wide_str!("General"), key, title, LABEL);
+        }
+        fields.add(
+            wide_str!("General"),
+            c"_editBody",
+            wide_str!("Open text editor after OK"),
+            CHECK_BOX,
         );
     }
-    let t: *mut Json = note_types(plan());
-    {
-        let mut i: i32 = 0;
-        while i < count(t) {
-            push(types, copy(at(t, i)));
-            i += 1;
-        }
-    }
-    list_row(
-        pages,
-        c"No linked sheet".as_ptr().cast_mut(),
-        null_mut::<i8>(),
-    );
-    let sheets: *mut Json = property(plan(), c"layout.sheets".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(sheets) {
-            {
-                let mut name: [i8; 200] = [0; 200];
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 200]>(),
-                    c"%d  %s".as_ptr().cast_mut(),
-                    i + 1,
-                    text(at(sheets, i), c"name".as_ptr().cast_mut()),
-                );
-                setstr(
-                    list_row(pages, &raw mut name as *mut i8, null_mut::<i8>()),
-                    c"id".as_ptr().cast_mut(),
-                    id(at(sheets, i)),
-                );
-            }
-            i += 1;
-        }
-    }
-    let mut f: [Setting; 40] = [Setting::default(); 40];
-    let mut n: i32 = 0;
-    if !north && !arrow {
-        let key: *mut i8 = if (cloud as i32) != 0 {
-            c"tag".as_ptr().cast_mut()
-        } else {
-            (if (schedule as i32) != 0 {
-                c"title".as_ptr().cast_mut()
-            } else {
-                c"text".as_ptr().cast_mut()
-            })
-        };
-        let body: *mut i8 = text(o, key);
-        if strlen(body) < 1024usize && strchr(body, 10).is_null() && strchr(body, 13).is_null() {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("General"),
-                path: key,
-                label: if (cloud as i32) != 0 {
-                    wide_ptr!("Revision tag")
-                } else {
-                    (if (schedule as i32) != 0 {
-                        wide_ptr!("Title")
-                    } else {
-                        (if (callout as i32) != 0 || (mark as i32) != 0 {
-                            wide_ptr!("Upper text")
-                        } else {
-                            wide_ptr!("Text")
-                        })
-                    })
-                },
-                type_: LABEL,
-                ..Default::default()
-            };
-        }
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"_editBody".as_ptr().cast_mut(),
-            label: wide_ptr!("Open text editor after OK"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-    }
     if !cloud {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"size".as_ptr().cast_mut(),
-            label: if (arrow as i32) != 0 {
-                wide_ptr!("Arrow size")
-            } else {
-                (if (north as i32) != 0 || (mark as i32) != 0 {
-                    wide_ptr!("Symbol size")
+        fields
+            .add(
+                wide_str!("General"),
+                c"size",
+                if arrow {
+                    wide_str!("Arrow size")
+                } else if north || mark {
+                    wide_str!("Symbol size")
                 } else {
-                    wide_ptr!("Text height")
-                })
-            },
-            type_: POSITIVE,
-            initial: 6.0f64,
-            min: 0.1f64,
-            max: 1200.0f64,
-            ..Default::default()
-        };
+                    wide_str!("Text height")
+                },
+                POSITIVE,
+            )
+            .range(6., 0.1, 1200.);
     }
-    if !get(o, c"at".as_ptr().cast_mut()).is_null() {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"at.x".as_ptr().cast_mut(),
-            label: wide_ptr!("Position X"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"at.y".as_ptr().cast_mut(),
-            label: wide_ptr!("Position Y"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
+    if !o.field(c"at").is_null() {
+        fields.add(
+            wide_str!("General"),
+            c"at.x",
+            wide_str!("Position X"),
+            DISTANCE,
+        );
+        fields.add(
+            wide_str!("General"),
+            c"at.y",
+            wide_str!("Position Y"),
+            DISTANCE,
+        );
     }
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"color".as_ptr().cast_mut(),
-        label: wide_ptr!("Color"),
-        type_: HEX_COLOR,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: if (text0 as i32) != 0 && !style.text(c"color").is_empty() {
-            style.text(c"color").as_ptr().cast_mut()
+    fields
+        .add(
+            wide_str!("General"),
+            c"color",
+            wide_str!("Color"),
+            HEX_COLOR,
+        )
+        .options(if text0 && !style.text(c"color").is_empty() {
+            style.text(c"color")
         } else {
-            c"#22211e".as_ptr().cast_mut()
-        },
-        ..Default::default()
-    };
-    f[{
-        let old = n;
-        n += 1;
-        old
-    } as usize] = Setting {
-        page: wide_ptr!("General"),
-        path: c"layer".as_ptr().cast_mut(),
-        label: wide_ptr!("Layer"),
-        type_: LABEL,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: note_layer(o),
-        ..Default::default()
-    };
+            c"#22211e"
+        });
+    fields
+        .add(wide_str!("General"), c"layer", wide_str!("Layer"), LABEL)
+        .options(annotation_layer(lib, o));
     if text0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"angle".as_ptr().cast_mut(),
-            label: wide_ptr!("Angle (degrees)"),
-            type_: DEGREES,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"style".as_ptr().cast_mut(),
-            label: wide_ptr!("Text style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: note_styles(plan()),
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"align".as_ptr().cast_mut(),
-            label: wide_ptr!("Alignment"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: ALIGNMENTS.as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"bold".as_ptr().cast_mut(),
-            label: wide_ptr!("Bold"),
-            type_: CHECK_BOX,
-            initial: style.flag(c"bold") as i32 as f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"italic".as_ptr().cast_mut(),
-            label: wide_ptr!("Italic"),
-            type_: CHECK_BOX,
-            initial: style.flag(c"italic") as i32 as f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"underline".as_ptr().cast_mut(),
-            label: wide_ptr!("Underline"),
-            type_: CHECK_BOX,
-            initial: style.flag(c"underline") as i32 as f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"fill".as_ptr().cast_mut(),
-            label: wide_ptr!("Background color"),
-            type_: HEX_COLOR,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: style.text(c"fill").as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"border".as_ptr().cast_mut(),
-            label: wide_ptr!("Border"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"rich".as_ptr().cast_mut(),
-            label: wide_ptr!("Wrap in a box"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Formatting"),
-            path: c"width".as_ptr().cast_mut(),
-            label: wide_ptr!("Box width"),
-            type_: POSITIVE,
-            initial: 96.0f64,
-            min: 1.0f64,
-            max: 12000.0f64,
-            ..Default::default()
-        };
-        let leaders: *mut Json = get(o, c"leaders".as_ptr().cast_mut());
-        if count(leaders) != 0 {
-            setstr(
-                draft,
-                c"_head".as_ptr().cast_mut(),
-                text(at(leaders, 0), c"head".as_ptr().cast_mut()),
+        fields.add(
+            wide_str!("General"),
+            c"angle",
+            wide_str!("Angle (degrees)"),
+            DEGREES,
+        );
+        fields
+            .add(
+                wide_str!("Formatting"),
+                c"style",
+                wide_str!("Text style"),
+                CHOICE,
+            )
+            .items(
+                text_styles(lib, drawing)
+                    .duplicate()
+                    .unwrap_or_else(json::Owned::empty_array),
             );
-            setbool(
-                draft,
-                c"_curved".as_ptr().cast_mut(),
-                flag(at(leaders, 0), c"curved".as_ptr().cast_mut()),
+        fields
+            .add(
+                wide_str!("Formatting"),
+                c"align",
+                wide_str!("Alignment"),
+                CHOICE,
+            )
+            .options(ALIGNMENTS);
+        fields
+            .add(
+                wide_str!("Formatting"),
+                c"bold",
+                wide_str!("Bold"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(style.flag(c"bold")));
+        fields
+            .add(
+                wide_str!("Formatting"),
+                c"italic",
+                wide_str!("Italic"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(style.flag(c"italic")));
+        fields
+            .add(
+                wide_str!("Formatting"),
+                c"underline",
+                wide_str!("Underline"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(style.flag(c"underline")));
+        fields
+            .add(
+                wide_str!("Formatting"),
+                c"fill",
+                wide_str!("Background color"),
+                HEX_COLOR,
+            )
+            .options(style.text(c"fill"));
+        fields.add(
+            wide_str!("Formatting"),
+            c"border",
+            wide_str!("Border"),
+            CHECK_BOX,
+        );
+        fields.add(
+            wide_str!("Formatting"),
+            c"rich",
+            wide_str!("Wrap in a box"),
+            CHECK_BOX,
+        );
+        fields
+            .add(
+                wide_str!("Formatting"),
+                c"width",
+                wide_str!("Box width"),
+                POSITIVE,
+            )
+            .range(96., 1., 12000.);
+        if o.field(c"leaders").count() != 0 {
+            let leader = o.field(c"leaders").at(0);
+            draft.set_text(c"_head", leader.text(c"head"));
+            draft.set_flag(c"_curved", leader.flag(c"curved"));
+            fields
+                .add(
+                    wide_str!("Leaders"),
+                    c"_head",
+                    wide_str!("Arrowhead"),
+                    CHOICE,
+                )
+                .options(ARROWS);
+            fields.add(
+                wide_str!("Leaders"),
+                c"_curved",
+                wide_str!("Curved leaders"),
+                CHECK_BOX,
             );
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Leaders"),
-                path: c"_head".as_ptr().cast_mut(),
-                label: wide_ptr!("Arrowhead"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: ARROWS.as_ptr().cast_mut(),
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Leaders"),
-                path: c"_curved".as_ptr().cast_mut(),
-                label: wide_ptr!("Curved leaders"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
         }
     }
     if north {
-        setnum(
-            draft,
-            c"_north".as_ptr().cast_mut(),
-            num(settings(plan()), c"northAngle".as_ptr().cast_mut()),
-        );
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("North"),
-            path: c"_north".as_ptr().cast_mut(),
-            label: wide_ptr!("Clockwise from up (degrees)"),
-            type_: REAL_VALUE,
-            initial: 0.0f64,
-            min: -360i32 as f64,
-            max: 360.0f64,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("North"),
-            path: c"style".as_ptr().cast_mut(),
-            label: wide_ptr!("Style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: NORTH_STYLES.as_ptr().cast_mut(),
-            ..Default::default()
-        };
+        draft.set_number(c"_north", drawing.settings().num(c"northAngle"));
+        fields
+            .add(
+                wide_str!("North"),
+                c"_north",
+                wide_str!("Clockwise from up (degrees)"),
+                REAL_VALUE,
+            )
+            .range(0., -360., 360.);
+        fields
+            .add(wide_str!("North"), c"style", wide_str!("Style"), CHOICE)
+            .options(NORTH_STYLES);
     }
-    if (callout as i32) != 0 || (mark as i32) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Symbol"),
-            path: c"lower".as_ptr().cast_mut(),
-            label: wide_ptr!("Lower text"),
-            type_: LABEL,
-            ..Default::default()
-        };
+    if callout || mark {
+        fields.add(
+            wide_str!("Symbol"),
+            c"lower",
+            wide_str!("Lower text"),
+            LABEL,
+        );
     }
     if mark {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Symbol"),
-            path: c"style".as_ptr().cast_mut(),
-            label: wide_ptr!("Symbol"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: MARKER_STYLES.as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Symbol"),
-            path: c"length".as_ptr().cast_mut(),
-            label: wide_ptr!("Level line length"),
-            type_: POSITIVE,
-            initial: 48.0f64,
-            min: 0.1f64,
-            max: 12000.0f64,
-            ..Default::default()
-        };
+        fields
+            .add(wide_str!("Symbol"), c"style", wide_str!("Symbol"), CHOICE)
+            .options(MARKER_STYLES);
+        fields
+            .add(
+                wide_str!("Symbol"),
+                c"length",
+                wide_str!("Level line length"),
+                POSITIVE,
+            )
+            .range(48., 0.1, 12000.);
     }
     if callout {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Symbol"),
-            path: c"shape".as_ptr().cast_mut(),
-            label: wide_ptr!("Shape"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: SHAPES.as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Symbol"),
-            path: c"bold".as_ptr().cast_mut(),
-            label: wide_ptr!("Bold"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Symbol"),
-            path: c"_showHat".as_ptr().cast_mut(),
-            label: wide_ptr!("Show direction pointer"),
-            type_: CHECK_BOX,
-            initial: (((get(o, c"hat".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json))
-                as i32) as f64),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Symbol"),
-            path: c"hat".as_ptr().cast_mut(),
-            label: wide_ptr!("Pointer angle (degrees)"),
-            type_: DEGREES,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Symbol"),
-            path: c"linkPage".as_ptr().cast_mut(),
-            label: wide_ptr!("Link lower text to sheet"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: pages,
-        };
+        let mut pages = json::Owned::empty_array();
+        pages
+            .edit()
+            .append_object()
+            .set_text(c"label", c"No linked sheet");
+        for (i, sheet) in drawing.property(c"layout.sheets").children().enumerate() {
+            let prefix = CString::new(format!("{}  ", i + 1)).unwrap_or_default();
+            let text = bounded_label(&[&prefix, sheet.text(c"name")], 199);
+            let mut list = pages.edit();
+            let mut page = list.append_object();
+            page.set_text(c"label", &text);
+            page.set_text(c"id", sheet.id());
+        }
+        fields
+            .add(wide_str!("Symbol"), c"shape", wide_str!("Shape"), CHOICE)
+            .options(SHAPES);
+        fields.add(wide_str!("Symbol"), c"bold", wide_str!("Bold"), CHECK_BOX);
+        fields
+            .add(
+                wide_str!("Symbol"),
+                c"_showHat",
+                wide_str!("Show direction pointer"),
+                CHECK_BOX,
+            )
+            .initial(f64::from(!o.field(c"hat").is_null()));
+        fields.add(
+            wide_str!("Symbol"),
+            c"hat",
+            wide_str!("Pointer angle (degrees)"),
+            DEGREES,
+        );
+        fields
+            .add(
+                wide_str!("Symbol"),
+                c"linkPage",
+                wide_str!("Link lower text to sheet"),
+                CHOICE,
+            )
+            .items(pages);
     }
-    if (callout as i32) != 0 || (label as i32) != 0 || (flag0 as i32) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Leader"),
-            path: c"tip.x".as_ptr().cast_mut(),
-            label: wide_ptr!("Tip X"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Leader"),
-            path: c"tip.y".as_ptr().cast_mut(),
-            label: wide_ptr!("Tip Y"),
-            type_: DISTANCE,
-            ..Default::default()
-        };
+    if callout || label || flag0 {
+        fields.add(wide_str!("Leader"), c"tip.x", wide_str!("Tip X"), DISTANCE);
+        fields.add(wide_str!("Leader"), c"tip.y", wide_str!("Tip Y"), DISTANCE);
         if !flag0 {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Leader"),
-                path: c"arrow".as_ptr().cast_mut(),
-                label: wide_ptr!("Arrowhead"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: ARROWS.as_ptr().cast_mut(),
-                ..Default::default()
-            };
+            fields
+                .add(
+                    wide_str!("Leader"),
+                    c"arrow",
+                    wide_str!("Arrowhead"),
+                    CHOICE,
+                )
+                .options(ARROWS);
         }
     }
-    if (flag0 as i32) != 0 || (schedule as i32) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Notes"),
-            path: c"type".as_ptr().cast_mut(),
-            label: wide_ptr!("Note type"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: types,
-        };
+    if flag0 || schedule {
+        let mut types = json::Owned::empty_array();
+        if schedule {
+            types
+                .edit()
+                .append_object()
+                .set_text(c"label", c"All note types");
+        }
+        if let Some(values) = note_choices_for(lib, drawing).duplicate() {
+            types.edit().append_rows(values);
+        }
+        fields
+            .add(wide_str!("Notes"), c"type", wide_str!("Note type"), CHOICE)
+            .items(types);
     }
     if flag0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Notes"),
-            path: c"num".as_ptr().cast_mut(),
-            label: wide_ptr!("Number (0 for automatic)"),
-            type_: INTEGER,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 999999.0f64,
-            ..Default::default()
-        };
+        fields
+            .add(
+                wide_str!("Notes"),
+                c"num",
+                wide_str!("Number (0 for automatic)"),
+                INTEGER,
+            )
+            .range(0., 0., 999999.);
     }
     if schedule {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Notes"),
-            path: c"allFloors".as_ptr().cast_mut(),
-            label: wide_ptr!("Include all floors"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
+        fields.add(
+            wide_str!("Notes"),
+            c"allFloors",
+            wide_str!("Include all floors"),
+            CHECK_BOX,
+        );
     }
-    if (cloud as i32) != 0 || (arrow as i32) != 0 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"weight".as_ptr().cast_mut(),
-            label: wide_ptr!("Line weight"),
-            type_: REAL_VALUE,
-            initial: 1.0f64,
-            min: 0.1f64,
-            max: 24.0f64,
-            ..Default::default()
-        };
+    if cloud || arrow {
+        fields
+            .add(
+                wide_str!("General"),
+                c"weight",
+                wide_str!("Line weight"),
+                REAL_VALUE,
+            )
+            .range(1., 0.1, 24.);
     }
     if cloud {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"arc".as_ptr().cast_mut(),
-            label: wide_ptr!("Scallop length"),
-            type_: POSITIVE,
-            initial: 15.0f64,
-            min: 0.1f64,
-            max: 1200.0f64,
-            ..Default::default()
-        };
+        fields
+            .add(
+                wide_str!("General"),
+                c"arc",
+                wide_str!("Scallop length"),
+                POSITIVE,
+            )
+            .range(15., 0.1, 1200.);
     }
     if arrow {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"head".as_ptr().cast_mut(),
-            label: wide_ptr!("Head"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: ARROWS.as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"tail".as_ptr().cast_mut(),
-            label: wide_ptr!("Tail"),
-            type_: CHOICE,
-            initial: 4.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: ARROWS.as_ptr().cast_mut(),
-            ..Default::default()
-        };
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("General"),
-            path: c"curved".as_ptr().cast_mut(),
-            label: wide_ptr!("Curved path"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
+        fields
+            .add(wide_str!("General"), c"head", wide_str!("Head"), CHOICE)
+            .options(ARROWS);
+        fields
+            .add(wide_str!("General"), c"tail", wide_str!("Tail"), CHOICE)
+            .initial(4.)
+            .options(ARROWS);
+        fields.add(
+            wide_str!("General"),
+            c"curved",
+            wide_str!("Curved path"),
+            CHECK_BOX,
+        );
     }
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Annotation Specification"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        ..Default::default()
-    };
-    let mut ok: bool = inspect_settings(&raw mut ui);
-    if (ok as i32) != 0
-        && ((flag(draft, c"_editBody".as_ptr().cast_mut()) as i32) != 0
-            || (((flag0 as i32) != 0 || (text0 as i32) != 0 || (callout as i32) != 0)
-                && (*text(draft, c"text".as_ptr().cast_mut())) == 0))
-    {
-        ok = edit_note_text(null_mut::<c_void>(), draft, true);
-    }
-    if ok {
-        if north {
-            setnum(
-                settings(plan()),
-                c"northAngle".as_ptr().cast_mut(),
-                fmod(
-                    360.0f64 + num(draft, c"_north".as_ptr().cast_mut()),
-                    360.0f64,
-                ),
-            );
-        }
-        if callout {
-            if !option(
-                draft,
-                c"_showHat".as_ptr().cast_mut(),
-                (get(o, c"hat".as_ptr().cast_mut()) != (null_mut::<c_void>() as *mut Json)),
-            ) {
-                unset(o, c"hat".as_ptr().cast_mut());
-                unset(draft, c"hat".as_ptr().cast_mut());
-            } else if get(draft, c"hat".as_ptr().cast_mut()).is_null() {
-                setnum(draft, c"hat".as_ptr().cast_mut(), 0.0f64);
-            }
-        }
-        if text0 {
-            if (flag(draft, c"rich".as_ptr().cast_mut()) as i32) != 0
-                && get(draft, c"width".as_ptr().cast_mut()).is_null()
-            {
-                setnum(draft, c"width".as_ptr().cast_mut(), 96.0f64);
-            }
-            if !is(
-                o,
-                c"style".as_ptr().cast_mut(),
-                text(draft, c"style".as_ptr().cast_mut()),
-            ) && num(o, c"size".as_ptr().cast_mut()) == num(draft, c"size".as_ptr().cast_mut())
-            {
-                setnum(
-                    draft,
-                    c"size".as_ptr().cast_mut(),
-                    text_style(
-                        PlanRef::from_raw(app().lib.get().data),
-                        PlanRef::from_raw(plan()),
-                        PlanRef::from_raw(draft),
-                    )
-                    .number(c"size", 6.),
-                );
-            }
-            let leaders: *mut Json = get(draft, c"leaders".as_ptr().cast_mut());
-            {
-                let mut i: i32 = 0;
-                while i < count(leaders) {
-                    {
-                        setstr(
-                            at(leaders, i),
-                            c"head".as_ptr().cast_mut(),
-                            text(draft, c"_head".as_ptr().cast_mut()),
-                        );
-                        setbool(
-                            at(leaders, i),
-                            c"curved".as_ptr().cast_mut(),
-                            flag(draft, c"_curved".as_ptr().cast_mut()),
-                        );
-                    }
-                    i += 1;
-                }
-            }
-        }
-        let mut temp: [*mut i8; 5] = [
-            c"_editBody".as_ptr().cast_mut(),
-            c"_showHat".as_ptr().cast_mut(),
-            c"_north".as_ptr().cast_mut(),
-            c"_head".as_ptr().cast_mut(),
-            c"_curved".as_ptr().cast_mut(),
-        ];
-        {
-            let mut i: i32 = 0;
-            while (i < ((size_of::<[*mut i8; 5]>() / size_of::<*mut i8>()) as i32)) {
-                unset(draft, temp[i as usize]);
-                i += 1;
-            }
-        }
-        merge_fields(o, draft);
-    }
-    drop(types);
-    drop(pages);
-    drop(draft);
-    return ok;
+    Some(fields)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn note_spec(o: *mut Json) -> bool {
-    if o.is_null() || !(strcmp(entity_group(plan(), o), c"annotations".as_ptr().cast_mut()) == 0) {
+/// Record other data used to populate the note editor. A nested callback
+/// may change it without advancing the document's undo history.
+fn note_inputs(drawing: PlanRef<'_>, kind: &CStr) -> u64 {
+    let settings = drawing.settings();
+    match kind.to_bytes() {
+        b"north" => settings.field(c"northAngle").stamp(0),
+        b"text" => settings
+            .field(c"textDefaults")
+            .stamp(settings.field(c"textStyles").stamp(0)),
+        b"callout" => drawing.property(c"layout.sheets").stamp(0),
+        b"note" | b"note-schedule" => settings.field(c"noteTypes").stamp(0),
+        _ => 0,
+    }
+}
+
+fn commit_note(
+    lib: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    index: i32,
+    mut draft: json::Owned,
+) -> bool {
+    let o = drawing.view().field(c"annotations").at(index);
+    if o.kind() != OBJECT || draft.view().kind() != OBJECT {
         return false;
     }
-    if edit_fields(o) {
-        changed(true);
+    match o.text(c"kind").to_bytes() {
+        b"north" => {
+            drawing.field(c"settings").set_number(
+                c"northAngle",
+                fmod(360. + draft.view().num(c"_north"), 360.),
+            );
+        }
+        b"callout" => {
+            if !draft.view().option(c"_showHat", !o.field(c"hat").is_null()) {
+                draft.edit().unset(c"hat");
+                drawing.field(c"annotations").at(index).unset(c"hat");
+            } else if draft.view().field(c"hat").is_null() {
+                draft.edit().set_number(c"hat", 0.);
+            }
+        }
+        b"text" => {
+            if draft.view().flag(c"rich") && draft.view().field(c"width").is_null() {
+                draft.edit().set_number(c"width", 96.);
+            }
+            if !o.is(c"style", draft.view().text(c"style"))
+                && o.num(c"size") == draft.view().num(c"size")
+            {
+                let size = text_style(lib, drawing.view(), draft.view()).number(c"size", 6.);
+                draft.edit().set_number(c"size", size);
+            }
+            let head = draft.view().text(c"_head").to_owned();
+            let curved = draft.view().flag(c"_curved");
+            let mut leaders = draft.edit().into_field(c"leaders");
+            for i in 0..leaders.view().count() {
+                let mut leader = leaders.at(i);
+                leader.set_text(c"head", &head);
+                leader.set_flag(c"curved", curved);
+            }
+        }
+        _ => {}
     }
-    return true;
+    for key in [c"_editBody", c"_showHat", c"_north", c"_head", c"_curved"] {
+        draft.edit().unset(key);
+    }
+    drawing.field(c"annotations").at(index).merge(draft);
+    true
 }
 
+/// # Safety
+/// Only the editor thread may access the active drawing and catalog.
+/// All reads from the live note finish before entering either modal loop.
+unsafe fn edit_fields(row: DrawingRow) -> bool {
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let Some(index) = row.locate(drawing) else {
+        return false;
+    };
+    let original = drawing.field(c"annotations").at(index);
+    let Some(mut draft) = original.duplicate() else {
+        return false;
+    };
+    let lib = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    let Some(mut fields) = note_fields(lib, drawing, original, draft.edit()) else {
+        return false;
+    };
+    let kind = original.text(c"kind").to_owned();
+    let inputs = note_inputs(drawing, &kind);
+    // SAFETY: all choices and text are privately owned for the entire edit.
+    if !unsafe { fields.edit(wide_str!("Annotation Specification"), &mut draft) } {
+        return false;
+    }
+    if draft.view().flag(c"_editBody")
+        || (matches!(kind.to_bytes(), b"note" | b"text" | b"callout")
+            && draft.view().text(c"text").is_empty())
+    {
+        let drawing = unsafe { PlanRef::from_raw(plan()) };
+        if row.locate(drawing).is_none() || note_inputs(drawing, &kind) != inputs {
+            return false;
+        }
+        // SAFETY: only this command owns the detached draft.
+        if !unsafe { edit_note_text(null_mut(), draft.as_mut_ptr(), true) } {
+            return false;
+        }
+    }
+    // SAFETY: no modal callbacks while committing. Locate the row again
+    // instead of following the pointer that opened the inspector.
+    let current = unsafe { PlanEdit::from_raw(plan()) };
+    let Some(index) = row.locate(current.view()) else {
+        return false;
+    };
+    if note_inputs(current.view(), &kind) != inputs {
+        return false;
+    }
+    let lib = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    commit_note(lib, current, index, draft)
+}
+
+/// # Safety
+/// Must run with an active drawing on the editor thread. The argument is
+/// compared by identity only, even when the selection is out of date.
+#[no_mangle]
+pub unsafe extern "C" fn note_spec(o: *mut Json) -> bool {
+    if !on_editor_thread() {
+        return false;
+    }
+    let Some(row) = DrawingRow::capture(unsafe { PlanRef::from_raw(plan()) }, c"annotations", o)
+    else {
+        return false;
+    };
+    if unsafe { edit_fields(row) } {
+        unsafe {
+            changed(true);
+        }
+    }
+    true
+}
+
+fn note_default_fields(lib: PlanRef<'_>, drawing: PlanRef<'_>) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    fields
+        .add(wide_str!("Text"), c"style", wide_str!("Style"), CHOICE)
+        .items(
+            text_styles(lib, drawing)
+                .duplicate()
+                .unwrap_or_else(json::Owned::empty_array),
+        );
+    fields
+        .add(wide_str!("Text"), c"align", wide_str!("Alignment"), CHOICE)
+        .options(ALIGNMENTS);
+    fields
+        .add(
+            wide_str!("Text"),
+            c"richWidth",
+            wide_str!("Rich text width"),
+            POSITIVE,
+        )
+        .range(96., 6., 2400.);
+    fields
+        .add(
+            wide_str!("Symbols"),
+            c"arrow",
+            wide_str!("Arrowhead"),
+            CHOICE,
+        )
+        .options(ARROWS);
+    fields
+        .add(
+            wide_str!("Symbols"),
+            c"calloutShape",
+            wide_str!("Callout shape"),
+            CHOICE,
+        )
+        .options(SHAPES);
+    fields
+        .add(
+            wide_str!("Symbols"),
+            c"markerStyle",
+            wide_str!("Marker style"),
+            CHOICE,
+        )
+        .options(MARKER_STYLES);
+    fields
+        .add(
+            wide_str!("Symbols"),
+            c"northStyle",
+            wide_str!("North pointer"),
+            CHOICE,
+        )
+        .options(NORTH_STYLES);
+    fields
+        .add(
+            wide_str!("Symbols"),
+            c"northSize",
+            wide_str!("North pointer size"),
+            POSITIVE,
+        )
+        .range(48., 6., 600.);
+    fields
+        .add(
+            wide_str!("Symbols"),
+            c"cloudArc",
+            wide_str!("Revision cloud scallop length"),
+            POSITIVE,
+        )
+        .range(15., 0.1, 1200.);
+    fields
+}
+
+/// # Safety
+/// The editor owns the active drawing. Page must be null or point to a
+/// terminated UTF-16 string long enough to copy before opening the dialog.
 #[no_mangle]
 pub unsafe extern "C" fn annotation_default_page(page: *mut u16) {
-    let cfg: *mut Json = get(settings(plan()), c"textDefaults".as_ptr().cast_mut());
-    let draft: *mut Json = if !cfg.is_null() {
-        copy(cfg)
-    } else {
-        node(OBJECT)
+    let Some(mark) = DrawingMark::capture() else {
+        return;
     };
-    let mut f: [Setting; 9] = [
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"style".as_ptr().cast_mut(),
-            label: wide_ptr!("Style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: null_mut::<i8>(),
-            items: note_styles(plan()),
+    let lib = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let inputs = note_inputs(drawing, c"text");
+    let mut draft = drawing
+        .settings()
+        .field(c"textDefaults")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let mut fields = note_default_fields(lib, drawing);
+    let mut caption = unsafe { wide_units(page) }.to_vec();
+    caption.push(0);
+    let options = Inspector {
+        initial_page: if page.is_null() {
+            null_mut()
+        } else {
+            caption.as_mut_ptr()
         },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"align".as_ptr().cast_mut(),
-            label: wide_ptr!("Alignment"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: ALIGNMENTS.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Text"),
-            path: c"richWidth".as_ptr().cast_mut(),
-            label: wide_ptr!("Rich text width"),
-            type_: POSITIVE,
-            initial: 96.0f64,
-            min: 6.0f64,
-            max: 2400.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Symbols"),
-            path: c"arrow".as_ptr().cast_mut(),
-            label: wide_ptr!("Arrowhead"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: ARROWS.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Symbols"),
-            path: c"calloutShape".as_ptr().cast_mut(),
-            label: wide_ptr!("Callout shape"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: SHAPES.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Symbols"),
-            path: c"markerStyle".as_ptr().cast_mut(),
-            label: wide_ptr!("Marker style"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: MARKER_STYLES.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Symbols"),
-            path: c"northStyle".as_ptr().cast_mut(),
-            label: wide_ptr!("North pointer"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: NORTH_STYLES.as_ptr().cast_mut(),
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Symbols"),
-            path: c"northSize".as_ptr().cast_mut(),
-            label: wide_ptr!("North pointer size"),
-            type_: POSITIVE,
-            initial: 48.0f64,
-            min: 6.0f64,
-            max: 600.0f64,
-            ..Default::default()
-        },
-        Setting {
-            page: wide_ptr!("Symbols"),
-            path: c"cloudArc".as_ptr().cast_mut(),
-            label: wide_ptr!("Revision cloud scallop length"),
-            type_: POSITIVE,
-            initial: 15.0f64,
-            min: 0.1f64,
-            max: 1200.0f64,
-            ..Default::default()
-        },
-    ];
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Text and Annotation Defaults"),
-        target: draft,
-        fields: &raw mut f as *mut Setting,
-        count: ((size_of::<[Setting; 9]>() / size_of::<Setting>()) as i32),
-        owner: null_mut::<c_void>(),
-        initial_page: page,
-        ..Default::default()
+        ..Inspector::default()
     };
-    if inspect_settings(&raw mut ui) {
-        setnum(
-            draft,
-            c"size".as_ptr().cast_mut(),
-            number(
-                find_id(
-                    note_styles(plan()),
-                    text(draft, c"style".as_ptr().cast_mut()),
-                ),
-                c"size".as_ptr().cast_mut(),
-                6.0f64,
-            ),
-        );
-        put(
-            settings(plan()),
-            c"textDefaults".as_ptr().cast_mut(),
-            copy(draft),
-        );
+    // SAFETY: the page, fields and private draft outlive the modal loop.
+    if !unsafe {
+        fields.edit_using(
+            wide_str!("Text and Annotation Defaults"),
+            &mut draft,
+            options,
+        )
+    } || !mark.current()
+    {
+        return;
+    }
+    let mut current = unsafe { PlanEdit::from_raw(plan()) };
+    if note_inputs(current.view(), c"text") != inputs {
+        return;
+    }
+    let lib = unsafe { PlanRef::from_raw(app().lib.get().data) };
+    let size = text_styles(lib, current.view())
+        .find_id(draft.view().text(c"style"))
+        .number(c"size", 6.);
+    draft.edit().set_number(c"size", size);
+    current.field(c"settings").replace(c"textDefaults", draft);
+    unsafe {
         changed(true);
     }
-    drop(draft);
 }
 
 const MAX_MACROS: i32 = 1024;
@@ -3159,99 +2854,154 @@ pub unsafe extern "C" fn move_note(
     return true;
 }
 
-unsafe fn finish_note(o: *mut Json, dialog: bool, inline0: bool) {
-    if o.is_null() {
-        return;
-    }
-    let ok: bool = (!dialog
-        || (if (inline0 as i32) != 0 {
-            (edit_note_text(null_mut::<c_void>(), o, true) as i32)
-        } else {
-            (edit_fields(o) as i32)
-        }) != 0);
-    if !ok {
-        erase(plan(), o);
-        redraw();
-        return;
-    }
-    select_one(o);
-    changed(true);
+#[derive(Clone, Copy)]
+enum NotePrompt {
+    None,
+    Inline,
+    Properties,
 }
 
+/// # Safety
+/// Called on the editor thread with a just-installed annotation. A modal
+/// cancellation may have removed or changed the item during the callback.
+unsafe fn finish_note(o: *mut Json, prompt: NotePrompt) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let Some(row) = DrawingRow::capture(unsafe { PlanRef::from_raw(plan()) }, c"annotations", o)
+    else {
+        return;
+    };
+    let ok = match prompt {
+        NotePrompt::None => true,
+        NotePrompt::Inline => unsafe { edit_note_text(null_mut(), o, true) },
+        NotePrompt::Properties => unsafe { edit_fields(row) },
+    };
+    if !mark.current() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if !ok {
+        if let Some(index) = row.locate(drawing) {
+            let note = drawing.field(c"annotations").at(index).as_ptr().cast_mut();
+            unsafe {
+                erase(plan(), note);
+                redraw();
+            }
+        }
+        return;
+    }
+    let item = drawing.field(c"annotations").resolve_child(o);
+    if !item.is_null() {
+        unsafe {
+            select_one(item.as_ptr().cast_mut());
+            changed(true);
+        }
+    }
+}
+
+fn sketch_leader(points: PlanRef<'_>, attach: bool, head: &CStr) -> Option<json::Owned> {
+    let mut path = json::Owned::empty_array();
+    let count = points.count();
+    for i in i32::from(attach)..count {
+        let index = if attach { i } else { count - 1 - i };
+        if !path.edit().append_owned(points.at(index).duplicate()?) {
+            return None;
+        }
+    }
+    let mut leader = json::Owned::empty_object();
+    leader.edit().replace(c"pts", path);
+    leader
+        .edit()
+        .set_text(c"head", if head.is_empty() { c"arrow" } else { head });
+    Some(leader)
+}
+
+fn append_leader(mut note: PlanEdit<'_>, leader: json::Owned) -> bool {
+    let leaders = note.view().field(c"leaders");
+    if !matches!(leaders.kind(), NIL | ARRAY) || leaders.count() >= 256 {
+        return false;
+    }
+    note.require_array(c"leaders").append_owned(leader)
+}
+
+/// # Safety
+/// The editor supplies the point list for this sketch and owns the tool
+/// options and active drawing. No borrowed path survives a tool switch.
 unsafe extern "C" fn finish_note_sketch(pts: *mut Json) {
-    let cmd: i32 = app().variant.get();
-    let a: V = xy(at(pts, 0));
-    let b: V = xy(at(pts, count(pts) - 1));
-    let attach: bool = cmd == ARROW
-        && (*text(app().tool_options.get(), c"attach".as_ptr().cast_mut()) as i32) != 0;
-    if cmd == NOTE_ADD_LEADER || (attach as i32) != 0 {
-        let o: *mut Json = find_id(
-            get(plan(), c"annotations".as_ptr().cast_mut()),
-            text(
-                app().tool_options.get(),
-                if (attach as i32) != 0 {
-                    c"attach".as_ptr().cast_mut()
-                } else {
-                    c"id".as_ptr().cast_mut()
-                },
-            ),
-        );
-        unset(app().tool_options.get(), c"attach".as_ptr().cast_mut());
-        if o.is_null()
-            || !is(o, c"kind".as_ptr().cast_mut(), c"text".as_ptr().cast_mut())
-            || (item_locked(o) as i32) != 0
-        {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let cmd = app().variant.get();
+    let points = unsafe { PlanRef::from_raw(pts) };
+    let mut options = unsafe { PlanEdit::from_raw(app().tool_options.get()) };
+    let attach = cmd == ARROW && !options.view().text(c"attach").is_empty();
+    if cmd != NOTE_ADD_LEADER && !attach {
+        let a = points.at(0).xy();
+        let b = points.at(points.count() - 1).xy();
+        let Some(draft) = (unsafe { AnnotationDraft::read(cmd, a, b, points, PlanRef::empty()) })
+        else {
             return;
-        }
-        let leaders: *mut Json = ensure(o, c"leaders".as_ptr().cast_mut(), ARRAY);
-        if leaders.is_null() || count(leaders) >= 256 {
-            notice(wide_ptr!("This note cannot accept another leader."));
-            return;
-        }
-        let l: *mut Json = push(leaders, node(OBJECT));
-        let points: *mut Json = put(l, c"pts".as_ptr().cast_mut(), node(ARRAY));
-        if attach {
-            {
-                let mut i: i32 = 1;
-                while i < count(pts) {
-                    push(points, copy(at(pts, i)));
-                    i += 1;
-                }
-            }
+        };
+        let prompt = if cmd == NOTE_LEADER {
+            NotePrompt::Inline
         } else {
-            {
-                let mut i: i32 = count(pts) - 1;
-                while i >= 0 {
-                    push(points, copy(at(pts, i)));
-                    i -= 1;
-                }
-            }
+            NotePrompt::None
+        };
+        unsafe {
+            finish_note(draft.install(), prompt);
         }
-        let head: *mut i8 = text(
-            get(settings(plan()), c"textDefaults".as_ptr().cast_mut()),
-            c"arrow".as_ptr().cast_mut(),
-        );
-        setstr(
-            l,
-            c"head".as_ptr().cast_mut(),
-            if (*head as i32) != 0 {
-                head
-            } else {
-                c"arrow".as_ptr().cast_mut()
-            },
-        );
-        if !attach {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let item = drawing
+        .field(c"annotations")
+        .find_id(options.view().text(if attach { c"attach" } else { c"id" }));
+    options.unset(c"attach");
+    if !item.is(c"kind", c"text") || unsafe { item_locked(item.as_ptr().cast_mut()) } {
+        return;
+    }
+    let Some(index) = drawing
+        .field(c"annotations")
+        .child_index(item.as_ptr().cast_mut())
+    else {
+        return;
+    };
+    let head = drawing.settings().field(c"textDefaults").text(c"arrow");
+    let Some(leader) = sketch_leader(points, attach, head) else {
+        return;
+    };
+    let mut current = unsafe { PlanEdit::from_raw(plan()) };
+    if !append_leader(current.field(c"annotations").at(index), leader) {
+        unsafe {
+            notice(wide_ptr!("This note cannot accept another leader."));
+        }
+        return;
+    }
+    let identity = current
+        .view()
+        .field(c"annotations")
+        .at(index)
+        .as_ptr()
+        .cast_mut();
+    let Some(row) = DrawingRow::capture(current.view(), c"annotations", identity) else {
+        return;
+    };
+    if !attach {
+        unsafe {
             set_tool(SELECT_TOOL);
         }
-        select_one(o);
-        changed(true);
-    } else {
-        finish_note(
-            AnnotationDraft::read(cmd, a, b, PlanRef::from_raw(pts), PlanRef::empty())
-                .map_or(null_mut(), |draft| draft.install()),
-            cmd == NOTE_LEADER,
-            true,
-        );
+    }
+    if !mark.current() {
+        return;
+    }
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    if let Some(index) = row.locate(drawing) {
+        let note = drawing.field(c"annotations").at(index).as_ptr().cast_mut();
+        unsafe {
+            select_one(note);
+            changed(true);
+        }
     }
 }
 
@@ -3520,8 +3270,11 @@ pub unsafe extern "C" fn note_click(p: V) -> bool {
         finish_note(
             AnnotationDraft::read(cmd, q, q, PlanRef::empty(), PlanRef::empty())
                 .map_or(null_mut(), |draft| draft.install()),
-            cmd == TEXT_TOOL || cmd == NOTE_MARK,
-            cmd == TEXT_TOOL,
+            match cmd {
+                TEXT_TOOL => NotePrompt::Inline,
+                NOTE_MARK => NotePrompt::Properties,
+                _ => NotePrompt::None,
+            },
         );
         return true;
     }
@@ -3614,18 +3367,12 @@ pub unsafe extern "C" fn note_draw(mut a: V, mut b: V) -> bool {
     else {
         return true;
     };
-    let o = draft.install();
-    if o.is_null() {
-        return true;
-    }
-    if cmd == NOTE_CALLOUT || cmd == NOTE_FLAG {
-        if !edit_fields(o) {
-            erase(plan(), o);
-            redraw();
-            return true;
-        }
-    }
-    finish_note(o, cmd == NOTE_RICH, true);
+    let prompt = match cmd {
+        NOTE_CALLOUT | NOTE_FLAG => NotePrompt::Properties,
+        NOTE_RICH => NotePrompt::Inline,
+        _ => NotePrompt::None,
+    };
+    finish_note(draft.install(), prompt);
     return true;
 }
 
@@ -3761,6 +3508,99 @@ pub unsafe extern "C" fn note_command(cmd: i32) -> bool {
 #[cfg(test)]
 mod inline_tests {
     use super::*;
+
+    #[test]
+    fn note_commits_only_persistent_fields_and_keeps_manual_sizes() {
+        let mut drawing = json::Owned::from_bytes(
+            br#"{
+            "settings":{"textStyles":[{"id":"title","size":21}]},
+            "annotations":[{"kind":"text","size":6,"leaders":[{},{}]},
+              {"kind":"north"},{"kind":"callout","hat":1}]
+        }"#,
+        )
+        .unwrap();
+        let mut draft = drawing
+            .view()
+            .field(c"annotations")
+            .at(0)
+            .duplicate()
+            .unwrap();
+        draft.edit().set_text(c"style", c"title");
+        draft.edit().set_flag(c"rich", true);
+        draft.edit().set_text(c"_head", c"dot");
+        draft.edit().set_flag(c"_curved", true);
+        draft.edit().set_flag(c"_editBody", true);
+        assert!(commit_note(PlanRef::empty(), drawing.edit(), 0, draft));
+        let note = drawing.view().field(c"annotations").at(0);
+        assert_eq!(note.num(c"size"), 21.);
+        assert_eq!(note.num(c"width"), 96.);
+        for key in [c"_editBody", c"_head", c"_curved"] {
+            assert!(note.field(key).is_null());
+        }
+        for leader in note.field(c"leaders").children() {
+            assert!(leader.is(c"head", c"dot") && leader.flag(c"curved"));
+        }
+        let mut manual = note.duplicate().unwrap();
+        manual.edit().set_text(c"style", c"other");
+        manual.edit().set_number(c"size", 9.);
+        assert!(commit_note(PlanRef::empty(), drawing.edit(), 0, manual));
+        assert_eq!(drawing.view().field(c"annotations").at(0).num(c"size"), 9.);
+        let mut north = drawing
+            .view()
+            .field(c"annotations")
+            .at(1)
+            .duplicate()
+            .unwrap();
+        north.edit().set_number(c"_north", -10.);
+        assert!(commit_note(PlanRef::empty(), drawing.edit(), 1, north));
+        assert_eq!(drawing.view().settings().num(c"northAngle"), 350.);
+        assert!(drawing
+            .view()
+            .field(c"annotations")
+            .at(1)
+            .field(c"_north")
+            .is_null());
+        for show in [false, true] {
+            let mut callout = drawing
+                .view()
+                .field(c"annotations")
+                .at(2)
+                .duplicate()
+                .unwrap();
+            callout.edit().set_flag(c"_showHat", show);
+            assert!(commit_note(PlanRef::empty(), drawing.edit(), 2, callout));
+            let callout = drawing.view().field(c"annotations").at(2);
+            assert_eq!(callout.field(c"hat").is_null(), !show);
+            assert!(callout.field(c"_showHat").is_null());
+        }
+    }
+
+    #[test]
+    fn sketch_leaders_own_their_points_and_reject_wrong_shapes_or_overflow() {
+        let points = json::Owned::from_bytes(br#"[{"x":4},{"x":6},{"x":9,"tag":"end"}]"#).unwrap();
+        let leader = sketch_leader(points.view(), false, c"").unwrap();
+        let attached = sketch_leader(points.view(), true, c"dot").unwrap();
+        std::mem::drop(points);
+        let path = leader.view().field(c"pts");
+        assert_eq!(path.count(), 3);
+        assert!(path.at(0).is(c"tag", c"end"));
+        assert_eq!(path.at(2).num(c"x"), 4.);
+        assert!(leader.view().is(c"head", c"arrow"));
+        let path = attached.view().field(c"pts");
+        assert_eq!(path.count(), 2);
+        assert_eq!(path.at(0).num(c"x"), 6.);
+        assert!(attached.view().is(c"head", c"dot"));
+        let mut note = json::Owned::from_bytes(br#"{"leaders":"preserve"}"#).unwrap();
+        assert!(!append_leader(note.edit(), leader));
+        assert!(note.view().is(c"leaders", c"preserve"));
+        note.edit().unset(c"leaders");
+        assert!(append_leader(note.edit(), attached));
+        for _ in 1..256 {
+            assert!(append_leader(note.edit(), json::Owned::empty_object()));
+        }
+        assert!(!append_leader(note.edit(), json::Owned::empty_object()));
+        assert_eq!(note.view().field(c"leaders").count(), 256);
+    }
 
     #[test]
     fn macro_names_are_trimmed_and_capped_before_lookup() {
