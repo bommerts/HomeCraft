@@ -135,6 +135,48 @@ impl Runs {
     }
 }
 
+/// Emit the edges where a countertop turns down to the floor.
+/// # Safety
+/// Both arguments and the associated catalog stay readable during this
+/// pass. The visitor may only consume its copied geometry.
+pub(crate) unsafe fn counter_waterfalls(
+    plan: PlanRef<'_>,
+    level: PlanRef<'_>,
+    mut visit: impl FnMut(V, V, f64, f64),
+) {
+    if !plan
+        .field(c"countertops")
+        .children()
+        .any(|item| item.is(c"levelId", level.id()) && item.field(c"waterfall").count() > 0)
+    {
+        return;
+    }
+    let runs = unsafe { Runs::new(plan.as_ptr().cast_mut(), level.as_ptr().cast_mut()) };
+    for top in runs.tops() {
+        if top.waterfall.is_null() {
+            continue;
+        }
+        let ring = unsafe { PlanRef::from_raw(top.outline) };
+        let n = ring.count();
+        if n <= 0 {
+            continue;
+        }
+        // SAFETY: edge_flags allocates one flag per outline edge. Both
+        // arrays belong to this Runs and are only read during the loop.
+        let flags = unsafe { std::slice::from_raw_parts(top.waterfall, n as usize) };
+        for (i, &on) in flags.iter().enumerate() {
+            if on {
+                visit(
+                    ring.at(i as i32).xy(),
+                    ring.at((i as i32 + 1) % n).xy(),
+                    top.thickness,
+                    top.bottom,
+                );
+            }
+        }
+    }
+}
+
 impl Drop for Runs {
     fn drop(&mut self) {
         // SAFETY: we are the only owner of these results.

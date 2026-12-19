@@ -617,8 +617,9 @@ unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> 
             }
         }
     }
-    let grade: f64 = number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p));
-    let site: *mut WalkSite = walk_site(p);
+    let plan = unsafe { PlanRef::from_raw(p) };
+    let grade = finished_grade(plan);
+    let site = unsafe { WalkSite::capture(plan) };
     let mut feet: f64 = num(base, c"elevation".as_ptr().cast_mut());
     let mut heights: Vec<f64> = Vec::with_capacity(points.len());
     for (k, &q) in points.iter().enumerate() {
@@ -654,9 +655,12 @@ unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> 
             let decks = platforms.iter_mut().map(|deck| deck_at(deck, q));
             surface = highest(floors.chain(decks), f64::NEG_INFINITY, limit);
         }
-        if surface.is_none() && !site.is_null() {
+        if surface.is_none() {
             let reach = if k != 0 { limit } else { f64::INFINITY };
-            surface = Some(walk_site_height(site, q, reach)).filter(|h| h.is_finite());
+            surface = site
+                .as_ref()
+                .map(|site| site.height(q, reach))
+                .filter(|h| h.is_finite());
         }
         if surface.is_none() && grade <= limit {
             surface = Some(grade);
@@ -664,7 +668,6 @@ unsafe fn walk_heights(p: *mut Json, walk: *mut Json, points: &[V]) -> Vec<f64> 
         feet = surface.unwrap_or(feet);
         heights.push(feet);
     }
-    walk_site_free(site);
     for faces in &mut rooms {
         free_faces(faces);
     }

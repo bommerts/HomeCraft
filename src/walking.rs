@@ -29,11 +29,14 @@ struct SurfacePatch {
     deck: bool,
 }
 
-/// Opaque handle. Only the plan and terrain belong to the caller.
+/// The collision map owns all room, paving and floor data. No drawing
+/// pointer survives the construction of a walk world.
 #[derive(Default)]
 pub struct WalkWorld {
-    p: *mut Json,
-    site: *mut WalkSite,
+    levels: Vec<WalkLevel>,
+    grade: f64,
+    uneven: bool,
+    site: Option<WalkSite>,
     blocks: Vec<Barrier>,
     tree: Vec<Branch>,
     surfaces: Vec<SurfacePatch>,
@@ -221,10 +224,11 @@ fn blocked(w: &WalkWorld, from: V, to: V, low: f64, high: f64, radius: f64, movi
     w.limited || (!w.tree.is_empty() && obstructed(w, 0, &sweep))
 }
 
+/// # Safety
+/// A non-null world is live on its owning thread.
 #[no_mangle]
 pub unsafe extern "C" fn camera_bump(w: *mut WalkWorld, from: V, to: V, eye: f64) -> bool {
-    w.as_ref()
-        .is_some_and(|world| blocked(world, from, to, eye - 6.000001, eye + 6.000001, 6.0, true))
+    unsafe { w.as_ref() }.is_some_and(|world| world.bump(from, to, eye))
 }
 
 unsafe fn patch(w: *mut WalkWorld, q: *mut V, n: i32, z: f64, origin: V, slope: V, deck: bool) {
@@ -423,105 +427,35 @@ fn wall_blocks(
     wall_span(world, wall, profile, base, start, len, PlanRef::empty());
 }
 
-unsafe fn object_blocks(w: *mut WalkWorld, level: *mut Json) {
-    let p: *mut Json = (*w).p;
-    let objects: *mut Json = get(p, c"objects".as_ptr().cast_mut());
-    let base: f64 = num(level, c"elevation".as_ptr().cast_mut());
+fn object_blocks<'a>(world: &mut WalkWorld, lookup: SurfaceLookup<'a>, level: PlanRef<'_>) {
+    let base = level.num(c"elevation");
+    for item in lookup
+        .plan
+        .field(c"objects")
+        .children()
+        .filter(|item| item.is(c"levelId", level.id()))
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(objects) {
-            {
-                let o: *mut Json = at(objects, i);
-                if !is(o, c"levelId".as_ptr().cast_mut(), id(level)) {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let bottom: f64 = base + num(o, c"elevation".as_ptr().cast_mut());
-                if !cabinet_type(o).is_null() {
-                    let c: Cabinet = cabinet(p, o);
-                    if (c.wall as i32) != 0 || strcmp(c.family, c"shelf".as_ptr().cast_mut()) == 0 {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let shape = cabinet_boundary(
-                        unsafe { SurfaceLookup::active(p) },
-                        unsafe { PlanRef::from_raw(o) },
-                        false,
-                    );
-                    let points = shape.corners();
-                    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
-                        (*w).block(a, b, 1., bottom, bottom + c.height + 2.);
-                    }
-                } else if is(
-                    get(definition(scene_library(), o), c"fx".as_ptr().cast_mut()),
-                    c"chimney".as_ptr().cast_mut(),
-                    c"masonry".as_ptr().cast_mut(),
-                ) {
-                    let c: Cabinet = cabinet(p, o);
-                    let depth: f64 = fmax(
-                        6.0f64,
-                        c.depth
-                            - num(
-                                get(o, c"props".as_ptr().cast_mut()),
-                                c"hearthDepth".as_ptr().cast_mut(),
-                            ),
-                    );
-                    let mid: V = add(c.center, mul(c.d, (depth - c.depth) * 0.5f64));
-                    let r: V = mul(c.u, c.width * 0.5f64);
-                    (*w).block(sub(mid, r), add(mid, r), depth, bottom, bottom + c.height);
-                }
+        let bottom = base + item.num(c"elevation");
+        let spec = cabinet_spec(lookup.loaded, item);
+        if !spec.is_null() {
+            let c = cabinet_dimensions(lookup, item);
+            if c.wall || spec.is(c"family", c"shelf") {
+                continue;
             }
-            i += 1;
-        }
-    }
-    let tops: *mut Json = get(p, c"countertops".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(tops) {
-            {
-                let top: *mut Json = at(tops, i);
-                if !is(top, c"levelId".as_ptr().cast_mut(), id(level))
-                    || count(get(top, c"waterfall".as_ptr().cast_mut())) == 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let mut kitchen: Kitchen = counter_runs(p, level);
-                {
-                    let mut j: i32 = 0;
-                    while j < kitchen.n {
-                        {
-                            let t: Counter = *kitchen.tops.offset(j as isize);
-                            let n: i32 = count(t.outline);
-                            {
-                                let mut a: i32 = 0;
-                                while !t.waterfall.is_null() && a < n {
-                                    if *t.waterfall.offset(a as isize) {
-                                        (*w).block(
-                                            xy(at(t.outline, a)),
-                                            xy(at(t.outline, (a + 1) % n)),
-                                            t.thickness,
-                                            base,
-                                            base + t.bottom,
-                                        );
-                                    }
-                                    a += 1;
-                                }
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                free_kitchen(&raw mut kitchen);
-                break 'cycle3;
+            let shape = cabinet_boundary(lookup, item, false);
+            let points = shape.corners();
+            for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                world.block(a, b, 1., bottom, bottom + c.height + 2.);
             }
-            i += 1;
+        } else if catalog_definition(lookup.library, item)
+            .field(c"fx")
+            .is(c"chimney", c"masonry")
+        {
+            let c = cabinet_dimensions(lookup, item);
+            let depth = fmax(6., c.depth - item.field(c"props").num(c"hearthDepth"));
+            let mid = add(c.center, mul(c.d, (depth - c.depth) * 0.5));
+            let r = mul(c.u, c.width * 0.5);
+            world.block(sub(mid, r), add(mid, r), depth, bottom, bottom + c.height);
         }
     }
 }
@@ -592,7 +526,25 @@ unsafe fn level_blocks(
             top,
         );
     }
-    unsafe { object_blocks(world, level.as_ptr().cast_mut()) }
+    let lookup = SurfaceLookup {
+        plan,
+        library,
+        loaded: library,
+    };
+    object_blocks(world, lookup, level);
+    // SAFETY: these native countertop results are read and released
+    // before the drawing or the level can change.
+    unsafe {
+        counter_waterfalls(plan, level, |a, b, width, bottom| {
+            world.block(a, b, width, base, base + bottom);
+        })
+    };
+    world.levels.push(WalkLevel::new(
+        library,
+        plan,
+        level,
+        FaceView::detected(&detected),
+    ));
     let decks = plan.field(c"decks");
     let free = (0..decks.count()).rev().map(|i| (-1 - i, decks.at(i)));
     let tags = plan.field(c"roomTags");
@@ -614,177 +566,215 @@ unsafe fn level_blocks(
     }
 }
 
-unsafe fn boundary_blocks(w: *mut WalkWorld) {
-    let p: *mut Json = (*w).p;
-    let fences: *mut Json = get(p, c"fences".as_ptr().cast_mut());
-    let walls: *mut Json = get(p, c"terrainWalls".as_ptr().cast_mut());
-    if count(fences) == 0 && count(walls) == 0 {
-        return;
-    }
-    let field: *mut TerrainField = terrain_field(p);
-    let grade: f64 = number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p));
-    {
-        let mut i: i32 = 0;
-        while i < count(fences) {
-            {
-                let o: *mut Json = at(fences, i);
-                let mut f: FenceLayout = fence_layout(o);
-                if f.limited {
-                    (*w).limited = true;
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while (j < f.n && (j + 1 < f.n || (f.closed as i32) != 0)) {
-                        {
-                            if (*f.post.offset(j as isize)).gate {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let a: V = (*f.post.offset(j as isize)).p;
-                            let b: V = (*f.post.offset(((j + 1) % f.n) as isize)).p;
-                            let x: f64 = landscape_height(field, a, grade);
-                            let y: f64 = landscape_height(field, b, grade);
-                            (*w).block(
-                                a,
-                                b,
-                                4.0f64,
-                                fmin(x, y) - 6.0f64,
-                                fmax(x, y) + num(o, c"height".as_ptr().cast_mut()),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                free_fence(&raw mut f);
-            }
-            i += 1;
+fn boundary_blocks(world: &mut WalkWorld, plan: PlanRef<'_>, field: Option<TerrainView<'_>>) {
+    let grade = finished_grade(plan);
+    let height = |pos| field.map_or(grade - 0.6, |g| g.landscape(pos));
+    for fence in plan.field(c"fences").children() {
+        let path = FencePath::new(fence);
+        world.limited |= path.limited;
+        for (start, end) in path.segments().filter(|(post, _)| !post.gate) {
+            let (x, y) = (height(start.p), height(end.p));
+            world.block(
+                start.p,
+                end.p,
+                4.,
+                fmin(x, y) - 6.,
+                fmax(x, y) + fence.num(c"height"),
+            );
         }
     }
+    for wall in plan
+        .field(c"terrainWalls")
+        .children()
+        .filter(|w| !w.is(c"kind", c"curb"))
     {
-        let mut i: i32 = 0;
-        'cycle3: while i < count(walls) {
-            {
-                let o: *mut Json = at(walls, i);
-                if is(o, c"kind".as_ptr().cast_mut(), c"curb".as_ptr().cast_mut()) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                let closed: bool = flag(o, c"closed".as_ptr().cast_mut());
-                let line: *mut Json = site_path(o, closed);
-                {
-                    let mut j: i32 = 0;
-                    while (j < count(line) && (j + 1 < count(line) || (closed as i32) != 0)) {
-                        {
-                            let a: V = xy(at(line, j));
-                            let b: V = xy(at(line, (j + 1) % count(line)));
-                            let x: f64 = landscape_height(field, a, grade);
-                            let y: f64 = landscape_height(field, b, grade);
-                            (*w).block(
-                                a,
-                                b,
-                                number(o, c"thickness".as_ptr().cast_mut(), 4.0f64),
-                                fmin(x, y) - 12.0f64,
-                                fmax(x, y) + num(o, c"height".as_ptr().cast_mut()) + 48.0f64,
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                drop(line);
-            }
-            i += 1;
+        let closed = wall.flag(c"closed");
+        let line = path_points(wall, closed);
+        let next = line.iter().skip(1).chain(line.first().filter(|_| closed));
+        for (&a, &b) in line.iter().zip(next) {
+            let (x, y) = (height(a), height(b));
+            world.block(
+                a,
+                b,
+                wall.number(c"thickness", 4.),
+                fmin(x, y) - 12.,
+                fmax(x, y) + wall.num(c"height") + 48.,
+            );
         }
     }
-    terrain_free(field);
 }
 
+impl WalkWorld {
+    /// # Safety
+    /// Build on the thread owning this drawing, its room graph, catalog
+    /// and terrain cache. Native geometry visitors must not modify them.
+    pub(crate) unsafe fn build(drawing: PlanRef<'_>, site: Option<WalkSite>) -> Self {
+        let p = drawing.as_ptr().cast_mut();
+        let library = unsafe { PlanRef::from_raw(scene_library().data) };
+        let mut world = Self {
+            grade: finished_grade(drawing),
+            uneven: site.is_some()
+                || drawing.field(c"slabs").count() != 0
+                || drawing.field(c"roomTags").count() != 0,
+            site,
+            ..Self::default()
+        };
+        let mut runs = RailList::default();
+        let mut slots: Vec<_> = drawing.field(c"openings").children().collect();
+        crt_sort(&mut slots, |&a, &b| opening_order(a, b));
+        for index in 0..drawing.field(c"levels").count() {
+            unsafe { level_blocks(&mut world, drawing, index, &slots, &mut runs) };
+        }
+        for stair in drawing.field(c"stairs").children() {
+            let object = stair.as_ptr().cast_mut();
+            // SAFETY: stair_layout invokes the visitor synchronously and
+            // does not keep the context after returning.
+            unsafe {
+                stair_layout(
+                    p,
+                    object,
+                    Some(stair_patch),
+                    std::ptr::from_mut(&mut world).cast(),
+                );
+                stair_rails(p, object, &mut runs);
+                rails(&mut world, &mut runs);
+            }
+        }
+        unsafe { free(runs.runs.cast()) };
+        for c in drawing_chimneys(library, library, drawing) {
+            let q = c.outline();
+            for (&a, &b) in q.iter().zip(q.iter().cycle().skip(1)) {
+                world.block(a, b, 0., c.base, c.top);
+            }
+        }
+        if drawing.field(c"fences").count() != 0 || drawing.field(c"terrainWalls").count() != 0 {
+            let field = unsafe { acquire_terrain(drawing) };
+            boundary_blocks(&mut world, drawing, field.as_ref().map(TerrainOwner::view));
+        }
+        world.index_barriers();
+        world
+    }
+
+    pub(crate) fn bump(&self, from: V, to: V, eye: f64) -> bool {
+        blocked(self, from, to, eye - 6.000001, eye + 6.000001, 6., true)
+    }
+
+    /// Resolve an entire step before changing either the floor or eye height.
+    pub(crate) fn step(
+        &self,
+        floor: i32,
+        start: V,
+        end: V,
+        last: f64,
+        eye: f64,
+        bump: bool,
+    ) -> Option<(i32, f64)> {
+        const REACH: f64 = 14.0001;
+        let current = self.levels.get(usize::try_from(floor).ok()?)?;
+        let collision =
+            |z: f64| bump && blocked(self, start, end, z + 14., z + fmax(15., eye), 10., true);
+        if collision(last) {
+            return None;
+        }
+        let candidate = self.surface_at(end, last, false);
+        let step = candidate.is_finite() && fabs(candidate - last) <= REACH;
+        let on_stair = fabs(self.surface_at(start, last, false) - last) < 0.1;
+        if !step {
+            let porch = self.surface_at(end, last, true);
+            if porch.is_finite() && fabs(porch - last) <= REACH {
+                return Some((floor, porch));
+            }
+            if !on_stair && (self.uneven || fabs(last - current.elevation) > 0.01) {
+                let z = current.base(self.site.as_ref(), end);
+                if z.is_finite() {
+                    return (fabs(z - last) <= REACH).then_some((floor, z));
+                }
+            }
+        }
+        let target = if step { candidate } else { last };
+        let (mut nearest, mut ground) = (floor, current.elevation);
+        for (i, level) in self.levels.iter().enumerate() {
+            if !level.low_basement && fabs(level.elevation - target) < fabs(ground - target) {
+                nearest = i as i32;
+                ground = level.elevation;
+            }
+        }
+        let next = if step {
+            candidate
+        } else {
+            if fabs(last - self.grade) < fabs(last - ground)
+                && (on_stair || fabs(last - self.grade) <= REACH)
+            {
+                ground = self.grade;
+            }
+            if on_stair && fabs(ground - last) > REACH {
+                return None;
+            }
+            ground
+        };
+        if nearest != floor && fabs(next - ground) < 10. {
+            if collision(next) {
+                return None;
+            }
+            return Some((nearest, next));
+        }
+        Some((floor, next))
+    }
+}
+
+/// # Safety
+/// The drawing and optional site are readable on this thread for the build.
+/// The returned world owns its geometry until released with free_walk_world.
 #[no_mangle]
 pub unsafe extern "C" fn walk_world(p: *mut Json, site: *mut WalkSite) -> *mut WalkWorld {
-    let w = Box::into_raw(Box::new(WalkWorld {
-        p,
-        site,
-        ..WalkWorld::default()
-    }));
-    let mut runs: RailList = RailList::default();
-    let drawing = unsafe { PlanRef::from_raw(p) };
-    let stairs = drawing.field(c"stairs").as_ptr().cast_mut();
-    let mut slots: Vec<_> = drawing.field(c"openings").children().collect();
-    crt_sort(&mut slots, |&a, &b| opening_order(a, b));
-    for i in 0..drawing.field(c"levels").count() {
-        unsafe { level_blocks(&mut *w, drawing, i, &slots, &mut runs) }
+    if p.is_null() || (!editor_available() && !rendering_copy()) {
+        return null_mut();
     }
-    std::mem::drop(slots);
-    {
-        let mut i: i32 = 0;
-        while i < count(stairs) {
-            {
-                let o: *mut Json = at(stairs, i);
-                stair_layout(p, o, Some(stair_patch), w as *mut c_void);
-                stair_rails(p, o, &raw mut runs);
-                rails(w, &raw mut runs);
-            }
-            i += 1;
-        }
-    }
-    free(runs.runs as *mut c_void);
-    // SAFETY: the walk world uses a fixed drawing and catalog.
-    let (lib, plan) = unsafe {
-        (
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(p),
-        )
-    };
-    for c in drawing_chimneys(lib, lib, plan) {
-        let q = c.outline();
-        for (&a, &b) in q.iter().zip(q.iter().cycle().skip(1)) {
-            (*w).block(a, b, 0., c.base, c.top);
-        }
-    }
-    boundary_blocks(w);
-    (*w).index_barriers();
-    return w;
+    let world = unsafe { WalkWorld::build(PlanRef::from_raw(p), site.as_ref().cloned()) };
+    Box::into_raw(Box::new(world))
 }
 
+/// # Safety
+/// Release one handle from walk_world, on the thread that created it.
 #[no_mangle]
 pub unsafe extern "C" fn free_walk_world(w: *mut WalkWorld) {
     if !w.is_null() {
-        // SAFETY: walk_world transfers one Box to the caller for this release.
-        std::mem::drop(Box::from_raw(w));
+        unsafe { std::mem::drop(Box::from_raw(w)) };
     }
 }
 
+/// # Safety
+/// The plan and terminated level ID are readable on the drawing thread.
 #[no_mangle]
 pub unsafe extern "C" fn walkable(p: *mut Json, level: *mut i8, pos: V) -> bool {
-    let floor: *mut Json = find_id(get(p, c"levels".as_ptr().cast_mut()), level);
+    if level.is_null() || (!editor_available() && !rendering_copy()) {
+        return false;
+    }
+    let (plan, name) = unsafe { (PlanRef::from_raw(p), std::ffi::CStr::from_ptr(level)) };
+    let floor = plan.field(c"levels").find_id(name);
     if floor.is_null() {
         return false;
     }
-    let w: *mut WalkWorld = walk_world(p, null_mut::<WalkSite>());
-    let base: f64 = num(floor, c"elevation".as_ptr().cast_mut());
-    let ok: bool = !blocked(
-        &*w,
+    let world = unsafe { WalkWorld::build(plan, None) };
+    let base = floor.num(c"elevation");
+    let eye = plan
+        .settings()
+        .field(c"cameraDefaults")
+        .number(c"eyeHeight", 60.);
+    !blocked(
+        &world,
         pos,
         pos,
-        base + 14.0f64,
-        base + fmax(
-            15.0f64,
-            number(
-                camera_defaults(p),
-                c"eyeHeight".as_ptr().cast_mut(),
-                60.0f64,
-            ),
-        ),
-        10.0f64,
+        base + 14.,
+        base + fmax(15., eye),
+        10.,
         false,
-    );
-    free_walk_world(w);
-    return ok;
+    )
 }
 
+/// # Safety
+/// The optional world is live. Non-null output slots are initialized,
+/// writable, and separate from one another and from the world.
 #[no_mangle]
 pub unsafe extern "C" fn walking_step(
     world: *mut WalkWorld,
@@ -795,124 +785,39 @@ pub unsafe extern "C" fn walking_step(
     eye: f64,
     bump: bool,
 ) -> bool {
-    let p: *mut Json = (*world).p;
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let current: *mut Json = at(levels, *floor_index);
-    if current.is_null() {
+    let Some(world) = (unsafe { world.as_ref() }) else {
         return false;
-    }
-    let site: *mut WalkSite = (*world).site;
-    let last: f64 = *height;
-    if (bump as i32) != 0
-        && (blocked(
-            &*world,
-            start,
-            end,
-            last + 14.0f64,
-            last + fmax(15.0f64, eye),
-            10.0f64,
-            true,
-        ) as i32)
-            != 0
-    {
-        return false;
-    }
-    let mut candidate: f64 = (*world).surface_at(end, last, false);
-    if fabs(candidate - last) > 14.0001f64 {
-        candidate = -(1e+300f64 as f32) as f64;
-    }
-    let on_stair: bool = fabs((*world).surface_at(start, last, false) - last) < 0.1f64;
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, candidate as f64) <= 0) {
-        let porch: f64 = (*world).surface_at(end, last, true);
-        if (fpclassify(2, 1, -1i32, -2i32, 0, porch as f64) <= 0
-            && fabs(porch - last) <= 14.0001f64)
-        {
-            (*height) = porch;
-            return true;
-        }
-        if !on_stair
-            && (!site.is_null()
-                || count(get(p, c"slabs".as_ptr().cast_mut())) != 0
-                || count(get(p, c"roomTags".as_ptr().cast_mut())) != 0
-                || fabs(last - num(current, c"elevation".as_ptr().cast_mut())) > 0.01f64)
-        {
-            let z: f64 = walk_level_base(p, current, site, end);
-            if (fpclassify(2, 1, -1i32, -2i32, 0, z as f64) <= 0) {
-                if fabs(z - last) > 14.0001f64 {
-                    return false;
-                }
-                (*height) = z;
-                return true;
-            }
-        }
-    }
-    let mut nearest: i32 = *floor_index;
-    let target: f64 = (if (fpclassify(2, 1, -1i32, -2i32, 0, candidate as f64) <= 0) {
-        candidate
-    } else {
-        last
-    });
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            {
-                let level: *mut Json = at(levels, i);
-                if ((is(
-                    level,
-                    c"kind".as_ptr().cast_mut(),
-                    c"basement".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && num(level, c"height".as_ptr().cast_mut()) < 72.0f64)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if fabs(num(level, c"elevation".as_ptr().cast_mut()) - target)
-                    < fabs(num(at(levels, nearest), c"elevation".as_ptr().cast_mut()) - target)
-                {
-                    nearest = i;
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut ground: f64 = num(at(levels, nearest), c"elevation".as_ptr().cast_mut());
-    if !(fpclassify(2, 1, -1i32, -2i32, 0, candidate as f64) <= 0) {
-        let grade: f64 = number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p));
-        if (fabs(last - grade) < fabs(last - ground)
-            && ((on_stair as i32) != 0 || fabs(last - grade) <= 14.0001f64))
-        {
-            ground = grade;
-        }
-        if (on_stair as i32) != 0 && fabs(ground - last) > 14.0001f64 {
-            return false;
-        }
-        candidate = ground;
-    }
-    if nearest != (*floor_index) && fabs(candidate - ground) < 10.0f64 {
-        if (bump as i32) != 0
-            && (blocked(
-                &*world,
-                start,
-                end,
-                candidate + 14.0f64,
-                candidate + fmax(15.0f64, eye),
-                10.0f64,
-                true,
-            ) as i32)
-                != 0
-        {
-            return false;
-        }
-        (*floor_index) = nearest;
-    }
-    (*height) = candidate;
-    return true;
+    };
+    unsafe { record_step(world, floor_index, start, end, height, eye, bump) }
 }
 
+/// # Safety
+/// The two in/out slots satisfy the walking_step contract.
+unsafe fn record_step(
+    world: &WalkWorld,
+    index: *mut i32,
+    start: V,
+    end: V,
+    height: *mut f64,
+    eye: f64,
+    bump: bool,
+) -> bool {
+    if index.is_null() || height.is_null() {
+        return false;
+    }
+    let (floor, last) = unsafe { (index.read(), height.read()) };
+    let Some((level, z)) = world.step(floor, start, end, last, eye, bump) else {
+        return false;
+    };
+    unsafe {
+        index.write(level);
+        height.write(z)
+    };
+    true
+}
+
+/// # Safety
+/// Supply a readable drawing and the in/out slots required by walking_step.
 #[no_mangle]
 pub unsafe extern "C" fn walk_step(
     p: *mut Json,
@@ -921,12 +826,16 @@ pub unsafe extern "C" fn walk_step(
     end: V,
     height: *mut f64,
 ) -> bool {
-    let site: *mut WalkSite = walk_site(p);
-    let ok: bool = walk_step_on(p, floor_index, start, end, height, site);
-    walk_site_free(site);
-    return ok;
+    if !editor_available() && !rendering_copy() {
+        return false;
+    }
+    let plan = unsafe { PlanRef::from_raw(p) };
+    let site = unsafe { WalkSite::capture(plan) };
+    unsafe { single_step(plan, floor_index, start, end, height, site) }
 }
 
+/// # Safety
+/// Same as walk_step. Any supplied site is a live handle on this thread.
 #[no_mangle]
 pub unsafe extern "C" fn walk_step_on(
     p: *mut Json,
@@ -936,27 +845,66 @@ pub unsafe extern "C" fn walk_step_on(
     height: *mut f64,
     site: *mut WalkSite,
 ) -> bool {
-    let w: *mut WalkWorld = walk_world(p, site);
-    let ok: bool = walking_step(
-        w,
-        floor_index,
-        start,
-        end,
-        height,
-        number(
-            camera_defaults(p),
-            c"eyeHeight".as_ptr().cast_mut(),
-            60.0f64,
-        ),
-        true,
-    );
-    free_walk_world(w);
-    return ok;
+    if !editor_available() && !rendering_copy() {
+        return false;
+    }
+    unsafe {
+        single_step(
+            PlanRef::from_raw(p),
+            floor_index,
+            start,
+            end,
+            height,
+            site.as_ref().cloned(),
+        )
+    }
+}
+
+/// # Safety
+/// The arguments satisfy walk_step. No drawing borrow survives the build.
+unsafe fn single_step(
+    plan: PlanRef<'_>,
+    index: *mut i32,
+    start: V,
+    end: V,
+    height: *mut f64,
+    site: Option<WalkSite>,
+) -> bool {
+    let world = unsafe { WalkWorld::build(plan, site) };
+    let eye = plan
+        .settings()
+        .field(c"cameraDefaults")
+        .number(c"eyeHeight", 60.);
+    unsafe { record_step(&world, index, start, end, height, eye, true) }
 }
 
 #[cfg(test)]
 mod walking_tests {
     use super::*;
+    #[test]
+    fn failed_step_preserves_both_output_slots() {
+        let mut world = WalkWorld::default();
+        let plan = json::Owned::from_bytes(br#"{"levels":[{"id":"L"}]}"#).unwrap();
+        let graph = DetectedFaces::new(plan.view(), c"L");
+        world.levels.push(WalkLevel::new(
+            PlanRef::empty(),
+            plan.view(),
+            plan.view().field(c"levels").at(0),
+            FaceView::detected(&graph),
+        ));
+        world.block(v(20., -25.), v(20., 25.), 2., 0., 80.);
+        world.index_barriers();
+        std::mem::drop((plan, graph));
+        let (mut floor, mut last) = (0, 3.);
+        let (from, to) = (v(5., 0.), v(30., 0.));
+        // SAFETY: independent locals supply both slots and the complete world.
+        assert!(!unsafe { walking_step(&mut world, &mut floor, from, to, &mut last, 60., true) });
+        assert_eq!((floor, last), (0, 3.));
+        assert_eq!(world.step(0, from, to, last, 60., false), Some((0, 0.)));
+        assert_eq!(world.step(-1, from, to, last, 60., false), None);
+        assert_eq!(world.step(1, from, to, last, 60., false), None);
+    }
+
     #[test]
     fn tree_matches_a_linear_scan() {
         let mut w = WalkWorld::default();

@@ -166,20 +166,9 @@ pub unsafe extern "C" fn walker_mouse(data: *mut tagRAWINPUT, size: u32) {
 
 struct WalkGeometry {
     source: *mut Json,
+    instance: u32,
     revision: u64,
-    site: *mut WalkSite,
-    world: *mut WalkWorld,
-}
-
-impl Drop for WalkGeometry {
-    fn drop(&mut self) {
-        // SAFETY: the factory transfers both allocations. The world borrows
-        // the site and must be released first.
-        unsafe {
-            free_walk_world(self.world);
-            walk_site_free(self.site);
-        }
-    }
+    world: WalkWorld,
 }
 
 thread_local! {
@@ -191,24 +180,30 @@ pub extern "C" fn clear_walk_world() {
     MOTION.take();
 }
 
+/// # Safety
+/// Called on the editor thread while the drawing and catalog can be
+/// read. Only compare the cached source pointer, never follow it.
 unsafe fn motion_world() -> std::rc::Rc<WalkGeometry> {
+    let doc = app().doc.get();
+    let source = doc.plan;
+    let instance = doc.instance;
     let revision = app().current_snapshot().map_or(0, |s| s.revision);
-    let source = plan();
     if let Some(hit) = MOTION.with_borrow(|cache| {
         cache
             .as_ref()
-            .filter(|g| !g.world.is_null() && g.source == source && g.revision == revision)
+            .filter(|g| g.instance == instance && g.source == source && g.revision == revision)
             .cloned()
     }) {
         return hit;
     }
     clear_walk_world();
-    let site = walk_site(source);
-    let world = walk_world(source, site);
+    let plan = unsafe { PlanRef::from_raw(source) };
+    let site = unsafe { WalkSite::capture(plan) };
+    let world = unsafe { WalkWorld::build(plan, site) };
     let geometry = std::rc::Rc::new(WalkGeometry {
         source,
+        instance,
         revision,
-        site,
         world,
     });
     MOTION.set(Some(std::rc::Rc::clone(&geometry)));
@@ -249,8 +244,7 @@ unsafe fn would_bump(before: V3) -> bool {
     let after: V3 = camera_eye();
     let from: V = v(before.x, before.z);
     let to: V = v(after.x, after.z);
-    return dist(from, to) > 0.0001f64
-        && (camera_bump(motion_world().world, from, to, after.y) as i32) != 0;
+    return dist(from, to) > 0.0001f64 && motion_world().world.bump(from, to, after.y);
 }
 
 #[no_mangle]
@@ -318,76 +312,36 @@ unsafe fn move_by(delta: V, rise: f64) {
             return;
         }
     } else {
-        let steps: i32 = clamp(ceil(length(delta) / 2.0f64), 0.0f64, 512.0f64) as i32;
-        let d: V = if steps != 0 {
-            mul(unit(delta), fmin(2.0f64, length(delta) / (steps as f64)))
-        } else {
-            v(0.0f64, 0.0f64)
-        };
-        let geometry = (steps != 0).then(|| motion_world());
-        let world = geometry.as_ref().map_or(null_mut(), |g| g.world);
-        let bump: bool = option(
-            camera_defaults(plan()),
-            c"bumpWalls".as_ptr().cast_mut(),
-            true,
-        );
-        let old_level: i32 = app().level.get();
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < steps {
-                {
-                    let mut advanced: bool = false;
-                    {
-                        let mut j: i32 = 0;
-                        'cycle2: while j < 3 {
-                            {
-                                let change: V = if j == 0 {
-                                    d
-                                } else {
-                                    (if j == 1 {
-                                        v(d.x, 0.0f64)
-                                    } else {
-                                        v(0.0f64, d.y)
-                                    })
-                                };
-                                if length(change) < 1e-05f64 {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                let dest: V = add(app().target.get(), change);
-                                let mut level: i32 = app().level.get();
-                                let mut z: f64 = app().walk_base.get();
-                                if !walking_step(
-                                    world,
-                                    &raw mut level,
-                                    app().target.get(),
-                                    dest,
-                                    &raw mut z,
-                                    app().eye.get() - app().walk_base.get(),
-                                    bump,
-                                ) {
-                                    {
-                                        j += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                                app().eye.update(|old| old + (z - app().walk_base.get()));
-                                app().walk_base.set(z);
-                                app().target.set(dest);
-                                app().level.set(level);
-                                advanced = true;
-                                break 'cycle2;
-                            }
-                            j += 1;
-                        }
+        let steps = clamp(ceil(length(delta) / 2.), 0., 512.) as i32;
+        let old_level = app().level.get();
+        if steps > 0 {
+            let d = mul(unit(delta), fmin(2., length(delta) / f64::from(steps)));
+            let geometry = unsafe { motion_world() };
+            let bump = unsafe { PlanRef::from_raw(plan()) }
+                .settings()
+                .field(c"cameraDefaults")
+                .option(c"bumpWalls", true);
+            for _ in 0..steps {
+                let from = app().target.get();
+                let base = app().walk_base.get();
+                let eye = app().eye.get() - base;
+                let current = app().level.get();
+                // Try the full step first, then slide along either axis.
+                let next = [d, v(d.x, 0.), v(0., d.y)].into_iter().find_map(|change| {
+                    if length(change) < 1e-5 {
+                        return None;
                     }
-                    if !advanced {
-                        break 'cycle1;
-                    }
-                }
-                i += 1;
+                    let dest = add(from, change);
+                    let (level, z) = geometry.world.step(current, from, dest, base, eye, bump)?;
+                    Some((dest, level, z))
+                });
+                let Some((dest, level, z)) = next else {
+                    break;
+                };
+                app().eye.update(|old| old + (z - base));
+                app().walk_base.set(z);
+                app().target.set(dest);
+                app().level.set(level);
             }
         }
         if old_level != app().level.get() {

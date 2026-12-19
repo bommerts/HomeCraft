@@ -1,4 +1,5 @@
 use crate::*;
+use std::{ffi::CString, rc::Rc};
 
 fn gate_here(gates: PlanRef<'_>, s: f64, tol: f64) -> bool {
     gates
@@ -87,37 +88,74 @@ fn fence_posts(
     Some(stops)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn free_fence(f: *mut FenceLayout) {
-    free((*f).post as *mut c_void);
-    (*f) = FenceLayout::default();
+#[derive(Default)]
+pub(crate) struct FencePath {
+    pub(crate) posts: Vec<FencePost>,
+    pub(crate) length: f64,
+    pub(crate) closed: bool,
+    pub(crate) limited: bool,
 }
 
+impl FencePath {
+    pub(crate) fn new(item: PlanRef<'_>) -> Self {
+        let pts = item.field(c"pts");
+        let closed = item.flag(c"closed") && pts.count() > 2;
+        let length = SitePath::Saved(pts).length(closed);
+        let mut path = Self {
+            length,
+            closed,
+            ..Self::default()
+        };
+        if length >= 1. && pts.count() >= 2 {
+            let spacing = item.number(c"postSpacing", 96.).max(12.);
+            if let Some(posts) = fence_posts(pts, closed, item.field(c"gates"), length, spacing) {
+                path.posts = posts;
+            } else {
+                path.limited = true;
+            }
+        }
+        path
+    }
+
+    pub(crate) fn segments(&self) -> impl Iterator<Item = (&FencePost, &FencePost)> {
+        let next = self
+            .posts
+            .iter()
+            .skip(1)
+            .chain(self.posts.first().filter(|_| self.closed));
+        self.posts.iter().zip(next)
+    }
+}
+
+/// # Safety
+/// The optional record owns an unreleased native copy from fence_layout.
+#[no_mangle]
+pub unsafe extern "C" fn free_fence(f: *mut FenceLayout) {
+    if let Some(layout) = unsafe { f.as_mut() } {
+        let old = std::mem::take(layout);
+        unsafe { free(old.post.cast()) };
+    }
+}
+
+/// # Safety
+/// Supply a readable fence. Release the returned layout with free_fence.
 #[no_mangle]
 pub unsafe extern "C" fn fence_layout(o: *mut Json) -> FenceLayout {
-    let o = PlanRef::from_raw(o);
-    let pts = o.field(c"pts");
-    let closed = o.flag(c"closed") && pts.count() > 2;
-    let length =
-        crate::terrain::path_length(pts.count() as usize, closed, |i| pts.at(i as i32).xy());
+    let path = FencePath::new(unsafe { PlanRef::from_raw(o) });
     let mut layout = FenceLayout {
-        length,
-        closed,
+        length: path.length,
+        closed: path.closed,
+        limited: path.limited,
         ..Default::default()
     };
-    if length < 1. || pts.count() < 2 {
-        return layout;
-    }
-    let spacing = o.number(c"postSpacing", 96.).max(12.);
-    let Some(posts) = fence_posts(pts, closed, o.field(c"gates"), length, spacing) else {
-        layout.limited = true;
-        return layout;
-    };
-    if !posts.is_empty() {
-        // SAFETY: free_fence releases this exact-sized native copy.
-        layout.post = resize(null_mut(), posts.len() * size_of::<FencePost>()).cast();
-        std::ptr::copy_nonoverlapping(posts.as_ptr(), layout.post, posts.len());
-        layout.n = posts.len() as i32;
+    if !path.posts.is_empty() {
+        // SAFETY: fence_posts limits the number of posts and the new CRT
+        // block is exactly large enough for the initialized slice.
+        unsafe {
+            layout.post = resize(null_mut(), std::mem::size_of_val(path.posts.as_slice())).cast();
+            std::ptr::copy_nonoverlapping(path.posts.as_ptr(), layout.post, path.posts.len());
+        }
+        layout.n = path.posts.len() as i32;
     }
     layout
 }
@@ -871,163 +909,281 @@ unsafe fn paved_model(s: *mut Scene, o: *mut Json) {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
 struct Walkway {
-    pub o: *mut Json,
-    pub q: *mut V,
-    pub n: i32,
-    pub box_: Bounds,
+    line: Option<CString>,
+    raise: f64,
+    points: Vec<V>,
+    bounds: Bounds,
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-pub struct WalkSite {
-    pub field: *mut TerrainField,
-    pub grade: f64,
-    pub below: f64,
-    paving: *mut Walkway,
-    pub n: i32,
-}
-// Prepare the paving polygons once per movement or route. The terrain
-// snapshot and all paths are released together when sampling is finished.
 
+struct SiteSurface {
+    field: Option<TerrainOwner>,
+    grade: f64,
+    below: f64,
+    paving: Vec<Walkway>,
+}
+
+/// Independent of the source plan. A walk world can keep using the
+/// snapshot after the original route or site handle has been released.
+#[derive(Clone)]
+pub struct WalkSite(Rc<SiteSurface>);
+
+pub(crate) fn finished_grade(plan: PlanRef<'_>) -> f64 {
+    plan.settings().number(c"grade", site_grade(plan))
+}
+
+impl WalkSite {
+    fn new(plan: PlanRef<'_>, field: Option<TerrainOwner>) -> Self {
+        const LIMIT: usize = 524288;
+        let grade = finished_grade(plan);
+        let below = field
+            .as_ref()
+            .map_or(grade, |f| f.view().bottom(plan.field(c"terrain")));
+        let mut remaining = LIMIT;
+        let mut paving = Vec::new();
+        for item in plan.field(c"paved").children() {
+            if remaining < 3 {
+                break;
+            }
+            if item.is(c"kind", c"pond") {
+                continue;
+            }
+            let points = paving_points(item);
+            if !(3..=remaining).contains(&points.len()) {
+                continue;
+            }
+            remaining -= points.len();
+            paving.push(Walkway {
+                line: item.is(c"shape", c"line").then(|| item.id().to_owned()),
+                raise: item.number(c"raise", 1.),
+                bounds: ring_bounds(&points),
+                points,
+            });
+        }
+        Self(Rc::new(SiteSurface {
+            field,
+            grade,
+            below,
+            paving,
+        }))
+    }
+
+    /// # Safety
+    /// The drawing and its terrain cache are available for a synchronous
+    /// read on the owning thread. No plan pointer enters the snapshot.
+    pub(crate) unsafe fn capture(plan: PlanRef<'_>) -> Option<Self> {
+        let terrain = plan.field(c"terrain");
+        if (terrain.is_null() || terrain.flag(c"cleared")) && plan.field(c"paved").count() == 0 {
+            return None;
+        }
+        let field = unsafe { acquire_terrain(plan) };
+        Some(Self::new(plan, field))
+    }
+
+    pub(crate) fn height(&self, pos: V, limit: f64) -> f64 {
+        let site = &self.0;
+        let field = site.field.as_ref().map(TerrainOwner::view);
+        let mut best = f64::NEG_INFINITY;
+        if let Some(g) = field {
+            if !inside_ring(g.perimeter, pos) {
+                return if site.below <= limit {
+                    site.below
+                } else {
+                    best
+                };
+            }
+            if g.inside(pos) {
+                let surface = g.site_height(pos) - 0.6;
+                if surface <= limit {
+                    best = surface;
+                }
+            }
+        }
+        for path in &site.paving {
+            let b = path.bounds;
+            if pos.x < b.lo.x
+                || pos.x > b.hi.x
+                || pos.y < b.lo.y
+                || pos.y > b.hi.y
+                || !contains(&path.points, pos)
+            {
+                continue;
+            }
+            let z = field.map_or(site.grade - 0.6 + path.raise, |g| {
+                g.paving(path.line.as_deref(), path.raise, pos)
+            });
+            if z <= limit && z > best {
+                best = z;
+            }
+        }
+        best
+    }
+}
+
+/// # Safety
+/// The plan is readable on its drawing thread. The caller releases this
+/// opaque handle once on the same thread with walk_site_free.
 #[no_mangle]
 pub unsafe extern "C" fn walk_site(p: *mut Json) -> *mut WalkSite {
-    let paving: *mut Json = get(p, c"paved".as_ptr().cast_mut());
-    let t: *mut Json = get(p, c"terrain".as_ptr().cast_mut());
-    if (t.is_null() || (flag(t, c"cleared".as_ptr().cast_mut()) as i32) != 0) && count(paving) == 0
-    {
-        return null_mut::<WalkSite>();
+    if !editor_available() && !rendering_copy() {
+        return null_mut();
     }
-    let site: *mut WalkSite =
-        (resize(null_mut::<c_void>(), size_of::<WalkSite>()) as *mut WalkSite);
-    (*site) = WalkSite {
-        field: terrain_field(p),
-        grade: number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p)),
-        ..Default::default()
-    };
-    (*site).below = if !(*site).field.is_null() {
-        terrain_bottom((*site).field, t)
-    } else {
-        (*site).grade
-    };
-    let mut vertices: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(paving) {
-            {
-                let o: *mut Json = at(paving, i);
-                if (is(o, c"kind".as_ptr().cast_mut(), c"pond".as_ptr().cast_mut()) as i32) != 0
-                    || vertices >= 524288
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let ring: *mut Json = site_polygon(o);
-                if count(ring) >= 3 && count(ring) <= 524288 - vertices {
-                    if ((*site).n % 16) == 0 {
-                        (*site).paving = (resize(
-                            (*site).paving as *mut c_void,
-                            ((((*site).n as usize) + 16usize) * size_of::<Walkway>()),
-                        ) as *mut Walkway);
-                    }
-                    let w: *mut Walkway = (*site).paving.offset({
-                        let old = (*site).n;
-                        (*site).n += 1;
-                        old
-                    } as isize);
-                    (*w) = Walkway {
-                        o: o,
-                        n: count(ring),
-                        ..Default::default()
-                    };
-                    vertices += (*w).n;
-                    (*w).q = (resize(null_mut::<c_void>(), (((*w).n as usize) * size_of::<V>()))
-                        as *mut V);
-                    {
-                        let mut j: i32 = 0;
-                        while j < count(ring) {
-                            {
-                                (*(*w).q.offset(j as isize)) = xy(at(ring, j));
-                                include(&raw mut (*w).box_, *(*w).q.offset(j as isize));
-                            }
-                            j += 1;
-                        }
-                    }
-                }
-                drop(ring);
-            }
-            i += 1;
-        }
-    }
-    return site;
+    unsafe { WalkSite::capture(PlanRef::from_raw(p)) }
+        .map_or(null_mut(), |site| Box::into_raw(Box::new(site)))
 }
 
+/// # Safety
+/// Pass null or a unique handle returned by walk_site on this thread.
 #[no_mangle]
 pub unsafe extern "C" fn walk_site_free(site: *mut WalkSite) {
     if !site.is_null() {
-        terrain_free((*site).field);
-        {
-            let mut i: i32 = 0;
-            while i < (*site).n {
-                free((*(*site).paving.offset(i as isize)).q as *mut c_void);
-                i += 1;
-            }
-        }
-        free((*site).paving as *mut c_void);
-        free(site as *mut c_void);
+        unsafe { std::mem::drop(Box::from_raw(site)) };
     }
 }
 
+/// # Safety
+/// A non-null site must be a live handle returned by walk_site.
 #[no_mangle]
 pub unsafe extern "C" fn walk_site_height(site: *mut WalkSite, pos: V, limit: f64) -> f64 {
-    if site.is_null() {
-        return -(1e+300f64 as f32) as f64;
-    }
-    let field: *mut TerrainField = (*site).field;
-    if !field.is_null() && !in_outline((*field).perimeter, pos) {
-        return (if (*site).below <= limit {
-            (*site).below
-        } else {
-            (-(1e+300f64 as f32) as f64)
-        });
-    }
-    let mut best: f64 = -(1e+300f64 as f32) as f64;
-    if !field.is_null() && (terrain_inside(field, pos) as i32) != 0 {
-        let surface: f64 = site_height(field, pos, (*site).grade) - 0.6f64;
-        if surface <= limit {
-            best = surface;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < (*site).n {
-            {
-                let w: *mut Walkway = (*site).paving.offset(i as isize);
-                if pos.x < (*w).box_.lo.x
-                    || pos.x > (*w).box_.hi.x
-                    || pos.y < (*w).box_.lo.y
-                    || pos.y > (*w).box_.hi.y
-                    || !inside(pos, (*w).q, (*w).n)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let z: f64 = paving_height(field, (*w).o, pos, (*site).grade);
-                if z <= limit && z > best {
-                    best = z;
-                }
-            }
-            i += 1;
-        }
-    }
-    return best;
+    unsafe { site.as_ref() }.map_or(f64::NEG_INFINITY, |site| site.height(pos, limit))
 }
 
+struct WalkRoom {
+    bounds: Bounds,
+    area: f64,
+    points: Vec<V>,
+    top: Option<f64>,
+}
+
+struct WalkSlab {
+    top: f64,
+    points: Vec<V>,
+    cuts: Vec<Rc<[V]>>,
+}
+
+/// Only geometry and scalar heights are retained. Room tags and cutout
+/// identities are resolved while the source drawing is still borrowed.
+pub(crate) struct WalkLevel {
+    pub(crate) elevation: f64,
+    pub(crate) low_basement: bool,
+    ground: bool,
+    rooms: Vec<WalkRoom>,
+    slabs: Vec<WalkSlab>,
+}
+
+impl WalkLevel {
+    pub(crate) fn new(
+        library: PlanRef<'_>,
+        plan: PlanRef<'_>,
+        level: PlanRef<'_>,
+        faces: FaceView<'_>,
+    ) -> Self {
+        let elevation = level.num(c"elevation");
+        let tags = plan.field(c"roomTags");
+        let rooms = faces
+            .rooms()
+            .iter()
+            .enumerate()
+            .map(|(index, room)| {
+                let tag = tags.resolve_child(room.tag);
+                let top = (!tag.is(c"type", c"open-below"))
+                    .then(|| elevation + room_base_offset(library, plan, level, tag));
+                WalkRoom {
+                    bounds: room.bounds,
+                    area: room.area,
+                    points: faces.corners(index as i32).to_vec(),
+                    top,
+                }
+            })
+            .collect();
+        // Neighboring slabs can share the same opening. Copy the ring once
+        // and keep the drawing's per-slab limit and cutout order.
+        let mut openings = std::collections::HashMap::new();
+        let mut slabs = Vec::new();
+        for slab in plan.field(c"slabs").children() {
+            let pts = slab.field(c"pts");
+            if slab.flag(c"hole")
+                || !slab.is(c"levelId", level.id())
+                || !(3..=8192).contains(&pts.count())
+            {
+                continue;
+            }
+            let cuts = slab_openings(plan, slab)
+                .map(|ring| {
+                    let points = openings
+                        .entry(ring.as_ptr())
+                        .or_insert_with(|| Rc::<[V]>::from(outline_points(ring)));
+                    Rc::clone(points)
+                })
+                .collect();
+            slabs.push(WalkSlab {
+                top: elevation + slab.num(c"top"),
+                points: outline_points(pts),
+                cuts,
+            });
+        }
+        Self {
+            elevation,
+            low_basement: level.is(c"kind", c"basement") && level.num(c"height") < 72.,
+            ground: level.same_node(first_site_floor(plan)),
+            rooms,
+            slabs,
+        }
+    }
+
+    pub(crate) fn base(&self, site: Option<&WalkSite>, pos: V) -> f64 {
+        let room = geometry::smallest_ring(
+            self.rooms
+                .iter()
+                .map(|room| (room.bounds, room.area, room.points.as_slice())),
+            pos,
+        );
+        let mut best = self
+            .rooms
+            .get(room as usize)
+            .and_then(|r| r.top)
+            .unwrap_or_else(|| {
+                site.filter(|_| self.ground)
+                    .map_or(f64::NEG_INFINITY, |site| site.height(pos, f64::INFINITY))
+            });
+        for slab in &self.slabs {
+            if slab.top <= best || !touches_ring(slab.points.iter().copied(), pos) {
+                continue;
+            }
+            if !slab
+                .cuts
+                .iter()
+                .any(|ring| touches_ring(ring.iter().copied(), pos))
+            {
+                best = slab.top;
+            }
+        }
+        best
+    }
+}
+
+/// # Safety
+/// Both nodes and the active face graph remain readable until capture
+/// returns. Worker renders use their own detected faces and library.
+unsafe fn level_snapshot(plan: PlanRef<'_>, level: PlanRef<'_>) -> WalkLevel {
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let graph;
+    let faces = if !rendering_copy()
+        && editor_available()
+        && app().doc.get().plan == plan.as_ptr().cast_mut()
+        && plan.field(c"levels").at(app().level.get()).same_node(level)
+        && app().faces.get().n != 0
+    {
+        unsafe { FaceView::from_raw(app().faces.as_ptr()) }
+    } else {
+        graph = DetectedFaces::new(plan, level.id());
+        FaceView::detected(&graph)
+    };
+    WalkLevel::new(library, plan, level, faces)
+}
+
+/// # Safety
+/// Readable plan, level, optional site and room graph on their owning thread.
 #[no_mangle]
 pub unsafe extern "C" fn walk_level_base(
     p: *mut Json,
@@ -1035,99 +1191,41 @@ pub unsafe extern "C" fn walk_level_base(
     site: *mut WalkSite,
     pos: V,
 ) -> f64 {
-    let mut own: Faces = Faces::default();
-    let mut rooms: *mut Faces = &raw mut own;
-    if p == plan() && floor_data() == level && app().faces.get().n != 0 {
-        rooms = app().faces.as_ptr();
-    } else if count(get(p, c"walls".as_ptr().cast_mut())) != 0 {
-        own = detect(p, id(level));
+    if !editor_available() && !rendering_copy() {
+        return f64::NEG_INFINITY;
     }
-    let room: i32 = if !(*rooms).room.is_null() {
-        room_at(rooms, pos)
-    } else {
-        (-1i32)
-    };
-    let mut z: f64 = 0.0;
-    if room >= 0
-        && !is(
-            (*(*rooms).room.offset(room as isize)).tag,
-            c"type".as_ptr().cast_mut(),
-            c"open-below".as_ptr().cast_mut(),
-        )
-    {
-        z = num(level, c"elevation".as_ptr().cast_mut()) + room_offset(p, level, rooms, pos);
-    } else {
-        z = if level == site_floor(p) {
-            walk_site_height(site, pos, f64::INFINITY)
-        } else {
-            (-(1e+300f64 as f32) as f64)
-        };
-    }
-    let slabs: *mut Json = get(p, c"slabs".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(slabs) {
-            {
-                let slab: *mut Json = at(slabs, i);
-                let top: f64 = num(level, c"elevation".as_ptr().cast_mut())
-                    + num(slab, c"top".as_ptr().cast_mut());
-                if (top <= z
-                    || (flag(slab, c"hole".as_ptr().cast_mut()) as i32) != 0
-                    || !is(slab, c"levelId".as_ptr().cast_mut(), id(level))
-                    || !in_outline(get(slab, c"pts".as_ptr().cast_mut()), pos))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let cuts: *mut Json = slab_cuts(p, slab);
-                let mut opening: bool = false;
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(cuts) {
-                        if in_outline(at(cuts, j), pos) {
-                            opening = true;
-                            break 'cycle2;
-                        }
-                        j += 1;
-                    }
-                }
-                drop(cuts);
-                if !opening {
-                    z = top;
-                }
-            }
-            i += 1;
-        }
-    }
-    free_faces(&raw mut own);
-    return z;
+    let surface = unsafe { level_snapshot(PlanRef::from_raw(p), PlanRef::from_raw(level)) };
+    surface.base(unsafe { site.as_ref() }, pos)
 }
 
+/// # Safety
+/// The supplied level belongs to the readable drawing. The current scene
+/// library, cache and room graph stay available throughout the query.
 #[no_mangle]
 pub unsafe extern "C" fn walk_base_at(p: *mut Json, level: *mut Json, pos: V) -> f64 {
-    let base: f64 = num(level, c"elevation".as_ptr().cast_mut());
-    let deck: f64 = deck_surface(p, level, pos, base);
-    if (fpclassify(2, 1, -1i32, -2i32, 0, deck as f64) <= 0) {
+    if !editor_available() && !rendering_copy() {
+        return f64::NEG_INFINITY;
+    }
+    let (plan, floor) = unsafe { (PlanRef::from_raw(p), PlanRef::from_raw(level)) };
+    let base = floor.num(c"elevation");
+    let deck = unsafe { deck_surface(p, level, pos, base) };
+    if deck.is_finite() {
         return deck;
     }
-    let ground: bool = level == site_floor(p);
-    let site: *mut WalkSite = (if (ground as i32) != 0 {
-        walk_site(p)
+    let level = unsafe { level_snapshot(plan, floor) };
+    let site = if level.ground {
+        unsafe { WalkSite::capture(plan) }
     } else {
-        null_mut::<WalkSite>()
-    });
-    let z: f64 = walk_level_base(p, level, site, pos);
-    walk_site_free(site);
-    if (fpclassify(2, 1, -1i32, -2i32, 0, z as f64) <= 0) {
-        return z;
-    }
-    return if (ground as i32) != 0 {
-        number(settings(p), c"grade".as_ptr().cast_mut(), grade_height(p))
+        None
+    };
+    let z = level.base(site.as_ref(), pos);
+    if z.is_finite() {
+        z
+    } else if level.ground {
+        finished_grade(plan)
     } else {
         base
-    };
+    }
 }
 
 #[no_mangle]
@@ -1183,6 +1281,42 @@ pub unsafe extern "C" fn landscape_model(s: *mut Scene) {
 #[cfg(test)]
 mod fence_tests {
     use super::*;
+    #[test]
+    fn paving_snapshot_needs_no_live_plan_or_original_handle() {
+        let site = {
+            let plan=json::Owned::from_bytes(br#"{"settings":{"grade":-5},"paved":[
+                {"shape":"line","id":"path","width":24,"raise":4,"pts":[{"x":0,"y":0},{"x":100,"y":0}]},
+                {"kind":"pond","pts":[{"x":0,"y":0},{"x":40,"y":0},{"x":0,"y":50}],"raise":50}
+            ]}"#).unwrap();
+            let site = WalkSite::new(plan.view(), None);
+            site.clone()
+        };
+        assert_eq!(site.height(v(50., 8.), 100.), -5. - 0.6 + 4.);
+        assert_eq!(site.height(v(50., 8.), -2.), f64::NEG_INFINITY);
+        assert_eq!(site.height(v(10., 30.), 100.), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn slab_openings_and_room_heights_belong_to_the_walk_level() {
+        let floor = {
+            let plan=json::Owned::from_bytes(br#"{
+                "levels":[{"id":"L","elevation":48}],
+                "slabs":[{"levelId":"L","top":12,"pts":[{"x":0,"y":0},{"x":120,"y":0},{"x":120,"y":120},{"x":0,"y":120}]},
+                {"levelId":"L","hole":true,"pts":[{"x":20,"y":20},{"x":60,"y":20},{"x":60,"y":60},{"x":20,"y":60}]}]
+            }"#).unwrap();
+            let graph = DetectedFaces::new(plan.view(), c"L");
+            WalkLevel::new(
+                PlanRef::empty(),
+                plan.view(),
+                plan.view().field(c"levels").at(0),
+                FaceView::detected(&graph),
+            )
+        };
+        assert_eq!(floor.base(None, v(90., 20.)), 60.);
+        assert_eq!(floor.base(None, v(30., 30.)), f64::NEG_INFINITY);
+        assert_eq!(floor.base(None, v(20., 30.)), f64::NEG_INFINITY);
+    }
+
     #[test]
     fn gate_displaces_regular_posts_and_preserves_length() {
         let data = br#"{"pts":[{"x":0,"y":0},{"x":192,"y":0}],"gates":[{"s":96,"width":36}]}"#;

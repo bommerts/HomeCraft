@@ -17963,7 +17963,6 @@ static void test_graded_paving(void) {
     }
     CLOSE_TO(walk_site_height(site, v(620, 1201), INFINITY), terrain_bottom(f, t));
     CHECK(!walk_step_on(p, &level, v(668, 600), v(910, 600), &base, site));
-    walk_site_free(site);
     Json *walk = create(p, "walkPaths", level_id());
     V route[] = {{534, 600}, {560, 600}, {630, 610}, {664, 640}};
     Route r = {.pts = route, .n = COUNT(route)};
@@ -17974,6 +17973,14 @@ static void test_graded_paving(void) {
     free(r.feet);
     terrain_free(f);
     put(p, "paved", node(ARRAY));
+    terrain_rebuild(&app.doc);
+    CLOSE_TO(walk_site_height(site, v(610, 600), INFINITY), 60.4);
+    WalkWorld *old_road = walk_world(p, site);
+    walk_site_free(site);
+    base = 60.4;
+    CHECK(walking_step(old_road, &level, v(600, 600), v(610, 600), &base, 60, false));
+    CLOSE_TO(base, 60.4);
+    free_walk_world(old_road);
     Json *per = put(t, "perimeter", node(ARRAY));
     push(per, point(v(0, 0)));
     push(per, point(v(1200, 0)));
@@ -22907,8 +22914,16 @@ static void test_walk_clearance(void) {
         CHECK(camera_bump(world0, v(x - 30, 420), v(x + 30, 420), 45));
         CHECK(!camera_bump(world0, v(x - 25, 420), v(x - 15, 420), 45));
     }
-    free_walk_world(world0);
     release_doc(&app.doc);
+    // All inputs to this collision query now belong to the walk world.
+    int floor = 0;
+    double height = 0;
+    CHECK(!walking_step(world0, &floor, v(120, 14), v(120, 12), &height, 60, true));
+    CHECK(!floor && height == 0);
+    CHECK(walking_step(world0, &floor, v(120, 12), v(120, 14), &height, 60, true));
+    CHECK(!walking_step(world0, NULL, v(120, 12), v(120, 14), &height, 60, true));
+    CHECK(!walking_step(world0, &floor, v(120, 12), v(120, 14), NULL, 60, true));
+    free_walk_world(world0);
 }
 static void test_sheet_image_clipboard(void) {
     CHECK(load_doc(&app.doc, empty_plan()));
