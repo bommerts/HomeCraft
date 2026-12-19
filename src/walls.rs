@@ -58,63 +58,33 @@ pub(crate) fn wall_height_at(w: PlanRef<'_>, distance: f64) -> f64 {
             );
 }
 
-unsafe fn wall_default(p: *mut Json, interior: bool) -> *mut Json {
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let s: *mut Json = settings(p);
-    let key: *mut i8 = if (interior as i32) != 0 {
-        c"interiorWallType".as_ptr().cast_mut()
+fn default_wall(mut drawing: PlanEdit<'_>, interior: bool) -> Option<i32> {
+    let (key, preferred, usage) = if interior {
+        (c"interiorWallType", c"interior-4", c"interior")
     } else {
-        c"exteriorWallType".as_ptr().cast_mut()
+        (c"exteriorWallType", c"siding-6", c"exterior")
     };
-    let mut base: *mut Json = find_id(types, text(s, key));
-    if base.is_null() {
-        base = find_id(
-            types,
-            if (interior as i32) != 0 {
-                c"interior-4".as_ptr().cast_mut()
-            } else {
-                c"siding-6".as_ptr().cast_mut()
-            },
-        );
+    let types = drawing.view().field(c"wallTypes");
+    if types.count() == 0 {
+        return None;
     }
-    if base.is_null() {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < count(types) {
-                {
-                    if (is(
-                        at(types, i),
-                        c"use".as_ptr().cast_mut(),
-                        if (interior as i32) != 0 {
-                            c"interior".as_ptr().cast_mut()
-                        } else {
-                            c"exterior".as_ptr().cast_mut()
-                        },
-                    ) as i32)
-                        != 0
-                        || (*text(at(types, i), c"use".as_ptr().cast_mut())) == 0
-                        || (is(
-                            at(types, i),
-                            c"use".as_ptr().cast_mut(),
-                            c"other".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                    {
-                        base = at(types, i);
-                        break 'cycle1;
-                    }
-                }
-                i += 1;
-            }
-        }
+    let settings = drawing.view().settings();
+    let row = types
+        .id_index(settings.text(key))
+        .or_else(|| types.id_index(preferred))
+        .or_else(|| {
+            (0..types.count()).find(|&index| {
+                let label = types.at(index).text(c"use");
+                label == usage || label.is_empty() || label == c"other"
+            })
+        })
+        .unwrap_or(0);
+    let id = types.at(row).id();
+    if !settings.is(key, id) {
+        let id = id.to_owned();
+        drawing.field(c"settings").set_text(key, &id);
     }
-    if base.is_null() {
-        base = at(types, 0);
-    }
-    if !base.is_null() && !is(s, key, id(base)) {
-        setstr(s, key, id(base));
-    }
-    return base;
+    Some(row)
 }
 
 fn normalize_curve(mut wall: PlanEdit<'_>) {
@@ -795,11 +765,15 @@ pub unsafe extern "C" fn normalize_wall_types(p: *mut Json, loading: bool, legac
     if types.is_null() || (*types).kind != ARRAY || count(types) == 0 {
         return;
     }
-    let outer: *mut Json = wall_default(p, false);
-    let inner: *mut Json = wall_default(p, true);
-    if outer.is_null() || inner.is_null() {
+    let mut drawing = PlanEdit::from_raw(p);
+    let Some(outer) = default_wall(drawing.reborrow(), false) else {
         return;
-    }
+    };
+    let Some(inner) = default_wall(drawing.reborrow(), true) else {
+        return;
+    };
+    let outer = drawing.field(c"wallTypes").at(outer).as_mut_ptr();
+    let inner = drawing.field(c"wallTypes").at(inner).as_mut_ptr();
     if type_width(outer) > 0.001f64 {
         setnum(
             s,
@@ -911,73 +885,63 @@ fn rounded(q: V) -> V {
     );
 }
 
-unsafe fn pony_defaults(p: *mut Json, wall: *mut Json, height: f64, glass: bool) -> *mut Json {
-    let s: *mut Json = settings(p);
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let mut def: *mut Json = get(s, c"ponyDefaults".as_ptr().cast_mut());
-    if def.is_null() {
-        def = get(s, c"pony".as_ptr().cast_mut());
-    }
-    let exterior: bool =
-        wall.is_null() || (*text(wall, c"extSide".as_ptr().cast_mut()) as i32) != 0;
-    let mut lower: *mut Json = find_id(types, text(def, c"lowerTypeId".as_ptr().cast_mut()));
-    if lower.is_null() {
-        lower = find_id(types, c"stone-8".as_ptr().cast_mut());
-    }
-    if lower.is_null() {
-        lower = wall_default(p, false);
-    }
-    if !exterior && !find_id(types, text(wall, c"typeId".as_ptr().cast_mut())).is_null() {
-        lower = find_id(types, text(wall, c"typeId".as_ptr().cast_mut()));
-    }
+fn pony_defaults(
+    mut drawing: PlanEdit<'_>,
+    wall_index: Option<i32>,
+    height: f64,
+    glass: bool,
+) -> json::Owned {
+    let wall = wall_index
+        .map(|i| drawing.view().field(c"walls").at(i))
+        .unwrap_or_else(PlanRef::empty);
+    let exterior = wall.is_null() || !wall.text(c"extSide").is_empty();
+    let settings = drawing.view().settings();
+    let key = if settings.has(c"ponyDefaults") {
+        c"ponyDefaults"
+    } else {
+        c"pony"
+    };
+    let types = drawing.view().field(c"wallTypes");
+    let own = (!exterior)
+        .then(|| types.id_index(wall.text(c"typeId")))
+        .flatten();
+    let mut lower = types
+        .id_index(settings.field(key).text(c"lowerTypeId"))
+        .or_else(|| types.id_index(c"stone-8"))
+        .or_else(|| default_wall(drawing.reborrow(), false));
     if glass {
-        lower = wall_default(p, true);
+        lower = default_wall(drawing.reborrow(), true);
+    } else if own.is_some() {
+        lower = own;
     }
-    let out: *mut Json = node(OBJECT);
-    let split: f64 = number(def, c"height".as_ptr().cast_mut(), 36.0f64);
-    setnum(
-        out,
-        c"height".as_ptr().cast_mut(),
+    let defaults = drawing.view().settings().field(key);
+    let split = defaults.number(c"height", 36.);
+    let lower_id = lower
+        .map(|index| drawing.view().field(c"wallTypes").at(index).id())
+        .unwrap_or(if glass { c"glass-wall" } else { c"stone-8" });
+    let mut out = json::Owned::empty_object();
+    out.edit().set_number(
+        c"height",
         fmin(
-            fmax(1.0f64, height - 12.0f64),
-            (if ((glass as i32) != 0 || split < 1.0f64) {
-                36.0f64
-            } else {
-                split
-            }),
+            fmax(1., height - 12.),
+            if glass || split < 1. { 36. } else { split },
         ),
     );
-    setstr(
-        out,
-        c"lowerTypeId".as_ptr().cast_mut(),
-        if !lower.is_null() {
-            id(lower)
-        } else {
-            (if (glass as i32) != 0 {
-                c"glass-wall".as_ptr().cast_mut()
-            } else {
-                c"stone-8".as_ptr().cast_mut()
-            })
-        },
-    );
-    let align: *mut i8 = if (glass as i32) != 0 {
-        c"center".as_ptr().cast_mut()
+    out.edit().set_text(c"lowerTypeId", lower_id);
+    let align = if glass {
+        c"center"
+    } else if valid_alignment(defaults) {
+        defaults.text(c"align")
     } else {
-        (if (valid_alignment(PlanRef::from_raw(def)) as i32) != 0 {
-            text(def, c"align".as_ptr().cast_mut())
-        } else {
-            c"main-inside".as_ptr().cast_mut()
-        })
+        c"main-inside"
     };
-    if !(strcmp(align, c"interior".as_ptr().cast_mut()) == 0) {
-        setstr(out, c"align".as_ptr().cast_mut(), align);
+    if align != c"interior" {
+        out.edit().set_text(c"align", align);
     }
-    if (glass as i32) != 0
-        || ((exterior as i32) != 0 && (option(def, c"cap".as_ptr().cast_mut(), true) as i32) != 0)
-    {
-        setbool(out, c"cap".as_ptr().cast_mut(), true);
+    if glass || (exterior && defaults.option(c"cap", true)) {
+        out.edit().set_flag(c"cap", true);
     }
-    return out;
+    out
 }
 
 fn wall_preset_index(tool: i32, variant: i32) -> Option<usize> {
@@ -1185,95 +1149,85 @@ fn wall_tools_validate_indices_and_keep_their_own_defaults() {
     });
 }
 
-unsafe fn wall_attributes(
-    mut tool: i32,
-    variant: i32,
-    width: *mut f64,
-    kind: *mut *mut i8,
-) -> *mut Json {
-    let p: *mut Json = plan();
-    let s: *mut Json = settings(p);
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let glass: bool = variant == GLASS_WALL || variant == GLASS_PONY;
-    let selected = WallTool::read(tool, variant);
-    let drawing = PlanRef::from_raw(p);
-    (*width) = selected.width(drawing);
-    let height = selected.height(drawing, app().level.get());
-    let preset = selected.preset.unwrap_or_default();
-    tool = selected.kind();
-    let interior: bool = tool == INTERIOR;
-    (*kind) = c"wall".as_ptr().cast_mut();
-    let attrs: *mut Json = node(OBJECT);
-    if preset.height > 0. {
-        setnum(attrs, c"height".as_ptr().cast_mut(), height);
-    }
-    if variant == SLAB_FOOTING {
-        (*kind) = c"slab-footing".as_ptr().cast_mut();
-        setnum(attrs, c"height".as_ptr().cast_mut(), height);
-        setbool(attrs, c"noRoomDef".as_ptr().cast_mut(), true);
-    } else if tool == DIVIDER {
-        (*kind) = c"divider".as_ptr().cast_mut();
-    } else if tool == HALF_WALL {
-        (*kind) = c"railing".as_ptr().cast_mut();
-        setnum(attrs, c"height".as_ptr().cast_mut(), height);
-        setstr(
-            ensure(attrs, c"railing".as_ptr().cast_mut(), OBJECT),
-            c"style".as_ptr().cast_mut(),
-            c"solid".as_ptr().cast_mut(),
-        );
-    } else if tool == FOUNDATION {
-        (*kind) = c"foundation".as_ptr().cast_mut();
-        if !find_id(types, c"foundation-8".as_ptr().cast_mut()).is_null() {
-            setstr(
-                attrs,
-                c"typeId".as_ptr().cast_mut(),
-                c"foundation-8".as_ptr().cast_mut(),
-            );
+struct WallAttributes {
+    width: f64,
+    kind: &'static CStr,
+    fields: json::Owned,
+}
+
+impl WallAttributes {
+    fn prepare(mut drawing: PlanEdit<'_>, level: i32, tool: WallTool) -> Self {
+        let mut width = tool.width(drawing.view());
+        let height = tool.height(drawing.view(), level);
+        let variant = tool.variant;
+        let preset = tool.preset.unwrap_or_default();
+        let mut fields = json::Owned::empty_object();
+        let mut attrs = fields.edit();
+        if preset.height > 0. {
+            attrs.set_number(c"height", height);
         }
-    } else {
-        let type_id: *mut i8 = if (glass as i32) != 0 {
-            c"glass-wall".as_ptr().cast_mut()
-        } else {
-            text(
-                s,
-                if (interior as i32) != 0 {
-                    c"interiorWallType".as_ptr().cast_mut()
-                } else {
-                    c"exteriorWallType".as_ptr().cast_mut()
-                },
-            )
-        };
-        let mut type_: *mut Json = find_id(types, type_id);
-        if !type_.is_null() {
-            if preset.width > 0. {
-                let fit: *mut Json = sized_wall_type(p, type_, *width);
-                if !fit.is_null() {
-                    type_ = fit;
-                    (*width) = type_width(type_);
+        let kind = match tool.kind() {
+            _ if variant == SLAB_FOOTING => {
+                attrs.set_number(c"height", height);
+                attrs.set_flag(c"noRoomDef", true);
+                c"slab-footing"
+            }
+            DIVIDER => c"divider",
+            HALF_WALL => {
+                attrs.set_number(c"height", height);
+                attrs.ensure_object(c"railing").set_text(c"style", c"solid");
+                c"railing"
+            }
+            FOUNDATION => {
+                if !drawing
+                    .view()
+                    .field(c"wallTypes")
+                    .find_id(c"foundation-8")
+                    .is_null()
+                {
+                    attrs.set_text(c"typeId", c"foundation-8");
                 }
+                c"foundation"
             }
-            setstr(attrs, c"typeId".as_ptr().cast_mut(), id(type_));
-            if !glass && preset.width == 0. {
-                setstr(
-                    attrs,
-                    c"typeAuto".as_ptr().cast_mut(),
-                    if (interior as i32) != 0 {
-                        c"interior".as_ptr().cast_mut()
+            base => {
+                let glass = matches!(variant, GLASS_WALL | GLASS_PONY);
+                let interior = base == INTERIOR;
+                let type_id = if glass {
+                    c"glass-wall"
+                } else {
+                    drawing.view().settings().text(if interior {
+                        c"interiorWallType"
                     } else {
-                        c"exterior".as_ptr().cast_mut()
-                    },
-                );
+                        c"exteriorWallType"
+                    })
+                };
+                if let Some(mut row) = drawing.view().field(c"wallTypes").id_index(type_id) {
+                    if preset.width > 0. {
+                        if let Some(fit) = resize_wall_type(drawing.reborrow(), row, width) {
+                            row = fit;
+                            width = wall_width(drawing.view().field(c"wallTypes").at(row));
+                        }
+                    }
+                    attrs.set_text(c"typeId", drawing.view().field(c"wallTypes").at(row).id());
+                    if !glass && preset.width == 0. {
+                        attrs.set_text(
+                            c"typeAuto",
+                            if interior { c"interior" } else { c"exterior" },
+                        );
+                    }
+                }
+                if matches!(variant, PONY_WALL | CURVE_PONY | GLASS_PONY) {
+                    attrs.replace(c"pony", pony_defaults(drawing, None, height, glass));
+                }
+                c"wall"
             }
-        }
-        if variant == PONY_WALL || variant == CURVE_PONY || variant == GLASS_PONY {
-            put(
-                attrs,
-                c"pony".as_ptr().cast_mut(),
-                pony_defaults(p, null_mut::<Json>(), height, glass),
-            );
+        };
+        Self {
+            width,
+            kind,
+            fields,
         }
     }
-    return attrs;
 }
 
 /* A point already on a junction stays there. Trim only a short extension
@@ -1390,14 +1344,29 @@ pub unsafe extern "C" fn wall_covered(a: V, b: V, divider: bool) -> bool {
     )
 }
 
+/// # Safety
+/// The editor thread owns the active drawing throughout insertion.
 #[no_mangle]
 pub unsafe extern "C" fn draw_wall(a: V, b: V, tool: i32, variant: i32) -> *mut Json {
-    let mut width: f64 = 0.0;
-    let mut kind: *mut i8 = null_mut::<i8>();
-    let attrs: *mut Json = wall_attributes(tool, variant, &raw mut width, &raw mut kind);
-    let w: *mut Json = wall_with(plan(), level_id(), a, b, width, kind, attrs);
-    drop(attrs);
-    return w;
+    if !editor_available() {
+        return null_mut();
+    }
+    let mut attributes = WallAttributes::prepare(
+        unsafe { PlanEdit::from_raw(plan()) },
+        app().level.get(),
+        WallTool::read(tool, variant),
+    );
+    unsafe {
+        wall_with(
+            plan(),
+            level_id(),
+            a,
+            b,
+            attributes.width,
+            attributes.kind.as_ptr().cast_mut(),
+            attributes.fields.as_mut_ptr(),
+        )
+    }
 }
 
 pub(crate) struct WallArc {
@@ -1530,14 +1499,15 @@ pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant
         }
         return !straight.is_null();
     };
-    let mut width = 0.;
-    let mut kind = null_mut();
-    // SAFETY: the attributes are newly allocated and kind points to static text.
-    let Some(mut attrs) =
-        (unsafe { json::Owned::take_root(wall_attributes(tool, variant, &mut width, &mut kind)) })
-    else {
-        return false;
-    };
+    let WallAttributes {
+        width,
+        kind,
+        fields: mut attrs,
+    } = WallAttributes::prepare(
+        unsafe { PlanEdit::from_raw(plan()) },
+        app().level.get(),
+        WallTool::read(tool, variant),
+    );
     static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let ticks = GetTickCount64();
     let serial = SERIAL
@@ -1564,7 +1534,7 @@ pub unsafe extern "C" fn build_curve(a: V, b: V, through: V, facet: f64, variant
                 pair[0],
                 pair[1],
                 width,
-                kind,
+                kind.as_ptr().cast_mut(),
                 attrs.as_mut_ptr(),
             )
         };
@@ -3486,11 +3456,9 @@ pub unsafe extern "C" fn wall_specification(w: *mut Json) -> bool {
     );
     let height: f64 = num(w, c"height".as_ptr().cast_mut());
     if get(data, c"pony".as_ptr().cast_mut()).is_null() {
-        put(
-            data,
-            c"pony".as_ptr().cast_mut(),
-            pony_defaults(plan(), w, height, false),
-        );
+        let index = PlanRef::from_raw(plan()).field(c"walls").child_index(w);
+        let split = pony_defaults(PlanEdit::from_raw(plan()), index, height, false);
+        PlanEdit::from_raw(data).replace(c"pony", split);
     }
     if get(data, c"heightB".as_ptr().cast_mut()).is_null() {
         setnum(data, c"heightB".as_ptr().cast_mut(), height);
@@ -5531,16 +5499,12 @@ unsafe fn edit_new_wall(reset: bool) {
         let info = if matches!(tool.variant, PONY_WALL | CURVE_PONY | GLASS_PONY) {
             // Construct defaults before opening the window. Only owned text
             // and the draft survive the message loop.
-            let Some(split) = (unsafe {
-                json::Owned::take_root(pony_defaults(
-                    plan(),
-                    null_mut(),
-                    height,
-                    tool.variant == GLASS_PONY,
-                ))
-            }) else {
-                return;
-            };
+            let split = pony_defaults(
+                unsafe { PlanEdit::from_raw(plan()) },
+                None,
+                height,
+                tool.variant == GLASS_PONY,
+            );
             let drawing = unsafe { PlanRef::from_raw(plan()) };
             let size =
                 CString::new(plan_length_text(drawing, split.view().num(c"height")).as_bytes())

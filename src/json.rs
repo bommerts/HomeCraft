@@ -529,6 +529,13 @@ impl<'a> PlanRef<'a> {
         self.text(c"id")
     }
 
+    /// Keep a checked position across appends, which can move the backing slots.
+    pub(crate) fn id_index(self, id: &CStr) -> Option<i32> {
+        self.children()
+            .position(|row| row.is(c"id", id))
+            .and_then(|index| i32::try_from(index).ok())
+    }
+
     pub(crate) fn find_id(self, id: &CStr) -> Self {
         self.children()
             .find(|n| n.is(c"id", id))

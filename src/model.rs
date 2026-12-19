@@ -4650,18 +4650,6 @@ pub unsafe extern "C" fn delete_level(p: *mut Json, index: i32) -> bool {
     }
 }
 
-unsafe fn main_layer(type_: *mut Json) -> *mut Json {
-    let layers: *mut Json = get(type_, c"layers".as_ptr().cast_mut());
-    return at(
-        layers,
-        clamp(
-            num(type_, c"main".as_ptr().cast_mut()),
-            0.0f64,
-            (count(layers) - 1) as f64,
-        ) as i32,
-    );
-}
-
 /// A wall type name without the width that an earlier resize added to it.
 fn wall_type_root(name: &[u8]) -> &[u8] {
     let name = &name[..name.len().min(255)];
@@ -4677,82 +4665,136 @@ fn wall_type_named(types: PlanRef<'_>, want: &CStr) -> bool {
         .any(|t| compare_names(t.text(c"name"), want).is_eq())
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sized_wall_type(p: *mut Json, type_: *mut Json, width: f64) -> *mut Json {
-    let now = wall_width(PlanRef::from_raw(type_));
-    if (type_.is_null()
-        || !(fpclassify(2, 1, -1i32, -2i32, 0, width as f64) <= 0)
-        || width <= 0.0f64
-        || width > 1200.0f64
-        || fabs(width - now) <= 0.001f64)
-    {
-        return type_;
-    }
-    let types: *mut Json = get(p, c"wallTypes".as_ptr().cast_mut());
-    let base: *mut Json = main_layer(type_);
-    if base.is_null() {
-        return type_;
-    }
-    let adjusted: f64 = fmax(
-        0.0625f64,
-        round(((num(base, c"thickness".as_ptr().cast_mut()) + width) - now) * 10000.0f64)
-            / 10000.0f64,
-    );
-    if fabs(adjusted - num(base, c"thickness".as_ptr().cast_mut())) < 1e-05f64 {
-        return type_;
-    }
-    let candidate: *mut Json = copy(type_);
-    setnum(
-        main_layer(candidate),
-        c"thickness".as_ptr().cast_mut(),
-        adjusted,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(types) {
+/// Planning a wall size must not borrow any layer from a list that can grow.
+enum WallSizing {
+    Unchanged,
+    Existing(i32),
+    Append(json::Owned),
+}
+
+impl WallSizing {
+    fn prepare(drawing: PlanRef<'_>, original: PlanRef<'_>, width: f64) -> Option<Self> {
+        let current = wall_width(original);
+        let layers = original.field(c"layers");
+        if layers.count() == 0
+            || !width.is_finite()
+            || width <= 0.
+            || width > 1200.
+            || (width - current).abs() <= 0.001
+        {
+            return Some(Self::Unchanged);
+        }
+        let index = clamp(original.num(c"main"), 0., f64::from(layers.count() - 1)) as i32;
+        let layer = layers.at(index);
+        let thickness = layer.num(c"thickness");
+        let adjusted = fmax(
+            0.0625,
+            round((thickness + width - current) * 10000.) / 10000.,
+        );
+        if layer.kind() != OBJECT || !adjusted.is_finite() || (adjusted - thickness).abs() < 1e-5 {
+            return Some(Self::Unchanged);
+        }
+        let mut candidate = original.duplicate()?;
+        candidate
+            .edit()
+            .field(c"layers")
+            .at(index)
+            .set_number(c"thickness", adjusted);
+        let types = drawing.field(c"wallTypes");
+        let edited = candidate.view();
+        for (index, row) in types.children().enumerate() {
+            if row.num(c"main") == edited.num(c"main")
+                && row.is(c"use", edited.text(c"use"))
+                && same_data(row.field(c"layers"), edited.field(c"layers"))
             {
-                let t: *mut Json = at(types, i);
-                if num(t, c"main".as_ptr().cast_mut())
-                    == num(candidate, c"main".as_ptr().cast_mut())
-                    && (is(
-                        t,
-                        c"use".as_ptr().cast_mut(),
-                        text(candidate, c"use".as_ptr().cast_mut()),
-                    ) as i32)
-                        != 0
-                    && same_data(
-                        PlanRef::from_raw(t).field(c"layers"),
-                        PlanRef::from_raw(candidate).field(c"layers"),
-                    )
-                {
-                    drop(candidate);
-                    return t;
-                }
+                return Some(Self::Existing(i32::try_from(index).ok()?));
             }
-            i += 1;
+        }
+        if types.count() >= MAX_WALL_TYPES {
+            return None;
+        }
+        let measure = plan_length_text(drawing, wall_width(edited));
+        let root = wall_type_root(original.text(c"name").to_bytes());
+        let base = [root, b" (", measure.as_bytes(), b")"].concat();
+        let mut title = c_text(base.as_slice());
+        let mut suffix = 2;
+        while wall_type_named(types, &title) {
+            title = c_text([base.as_slice(), format!(" {suffix}").as_bytes()].concat());
+            suffix += 1;
+        }
+        candidate.edit().unset(c"id");
+        candidate.edit().set_text(c"name", &title);
+        Some(Self::Append(candidate))
+    }
+
+    fn apply(self, mut drawing: PlanEdit<'_>, original: Option<i32>) -> Option<i32> {
+        match self {
+            Self::Unchanged => original,
+            Self::Existing(index) => Some(index),
+            Self::Append(candidate) => {
+                let index = drawing.view().field(c"wallTypes").count();
+                let mut new_type = drawing.append_entity(c"wallTypes", None);
+                if new_type.view().is_null() {
+                    return None;
+                }
+                new_type.merge(candidate);
+                Some(index)
+            }
         }
     }
-    if count(types) >= MAX_WALL_TYPES {
-        drop(candidate);
-        return null_mut::<Json>();
+}
+
+/// Return a row in the same drawing. The source row is never modified.
+pub(crate) fn resize_wall_type(drawing: PlanEdit<'_>, index: i32, width: f64) -> Option<i32> {
+    let original = drawing.view().field(c"wallTypes").at(index);
+    if original.is_null() {
+        return None;
     }
-    let measure = plan_length_text(
-        PlanRef::from_raw(p),
-        wall_width(PlanRef::from_raw(candidate)),
-    );
-    let root = wall_type_root(c_bytes(text(type_, c"name".as_ptr().cast_mut())));
-    let base_title = [root, b" (", measure.as_bytes(), b")"].concat();
-    let mut title = c_text(base_title.as_slice());
-    let mut k = 2;
-    while wall_type_named(PlanRef::from_raw(types), &title) {
-        title = c_text([base_title.as_slice(), format!(" {k}").as_bytes()].concat());
-        k += 1;
+    WallSizing::prepare(drawing.view(), original, width)?.apply(drawing, Some(index))
+}
+
+/// # Safety
+/// The drawing must be exclusively editable. The input type may be one
+/// of its rows or a separate readable object. The result is borrowed.
+#[no_mangle]
+pub unsafe extern "C" fn sized_wall_type(p: *mut Json, type_: *mut Json, width: f64) -> *mut Json {
+    let Some(sizing) =
+        (unsafe { WallSizing::prepare(PlanRef::from_raw(p), PlanRef::from_raw(type_), width) })
+    else {
+        return null_mut();
+    };
+    if matches!(sizing, WallSizing::Unchanged) {
+        return type_;
     }
-    let out: *mut Json = create(p, c"wallTypes".as_ptr().cast_mut(), null_mut::<i8>());
-    copy_fields(out, candidate);
-    setstr(out, c"name".as_ptr().cast_mut(), title.as_ptr().cast_mut());
-    drop(candidate);
-    return out;
+    // No input view survives the append, even if the type belongs to p.
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    match sizing.apply(drawing.reborrow(), None) {
+        Some(row) => drawing.field(c"wallTypes").at(row).as_mut_ptr(),
+        None => null_mut(),
+    }
+}
+
+#[test]
+fn resizing_wall_layers_checks_indices_and_reuses_a_match_even_at_capacity() {
+    let mut plan = json::Owned::from_bytes(br#"{"wallTypes":[{"id":"a","main":1,"name":"Brick (6)","layers":[{"thickness":1},{"thickness":5}]}]}"#).unwrap();
+    assert_eq!(resize_wall_type(plan.edit(), -1, 7.), None);
+    assert_eq!(resize_wall_type(plan.edit(), 0, f64::INFINITY), Some(0));
+    assert_eq!(resize_wall_type(plan.edit(), 0, 6.), Some(0));
+    assert_eq!(resize_wall_type(plan.edit(), 0, 7.), Some(1));
+    let rows = plan.view().field(c"wallTypes");
+    assert_eq!(wall_width(rows.at(0)), 6.);
+    assert_eq!(wall_width(rows.at(1)), 7.);
+    assert_eq!(rows.at(1).field(c"layers").at(0).num(c"thickness"), 1.);
+    assert_ne!(rows.at(0).id(), rows.at(1).id());
+    for _ in 2..MAX_WALL_TYPES {
+        assert!(plan
+            .edit()
+            .field(c"wallTypes")
+            .append_owned(json::Owned::empty_object()));
+    }
+    assert_eq!(resize_wall_type(plan.edit(), 0, 7.), Some(1));
+    assert_eq!(resize_wall_type(plan.edit(), 0, 8.), None);
+    assert_eq!(plan.view().field(c"wallTypes").count(), MAX_WALL_TYPES);
 }
 
 #[no_mangle]
