@@ -1457,7 +1457,8 @@ pub unsafe extern "C" fn solar_specification(o: *mut Json) -> bool {
 }
 
 unsafe fn sunlight_dialog() {
-    let opts: *mut Json = render_options(plan(), app().lens.get());
+    let mut options = active_render_settings();
+    let opts = options.as_mut_ptr();
     let draft: *mut Json = node(OBJECT);
     let list: *mut Json = node(ARRAY);
     let angles: *mut Json = get(plan(), c"sunAngles".as_ptr().cast_mut());
@@ -1659,7 +1660,6 @@ unsafe fn sunlight_dialog() {
     if inspect_render(&raw mut ui) {
         render_change(draft);
     }
-    drop(opts);
     drop(list);
     drop(draft);
 }
@@ -2957,9 +2957,7 @@ unsafe extern "C" fn study_output_fields(h: *mut c_void, changes: *mut Json, con
 }
 
 unsafe fn save_study_images(current: *mut Json) {
-    let r: *mut Json = render_options(plan(), app().lens.get());
-    let tracing: bool = render_mode(r) == R_PBR;
-    drop(r);
+    let tracing = mode_command(active_render_settings().view()) == R_PBR;
     if tracing {
         notice(wide_ptr!(
             "Choose a rendering technique other than Physically Based for a shadow study."
@@ -3282,11 +3280,7 @@ pub unsafe extern "C" fn sun_interact(cmd: i32, diff: V, commit0: bool) -> bool 
         let mut drag = DRAG.get();
         let drawing = PlanRef::from_raw(plan());
         if app().render_preview.get().is_null() {
-            let Some(mut options) =
-                json::Owned::take_root(render_options(plan(), app().lens.get()))
-            else {
-                return false;
-            };
+            let mut options = active_render_settings();
             let start = if cmd == R_ROTATE {
                 v(options.view().num(c"backdropRotation"), 0.)
             } else {
@@ -3478,25 +3472,15 @@ pub unsafe extern "C" fn solar_command(cmd: i32) -> bool {
         if app().mouse_nav.get() == cmd {
             return nav_escape();
         }
-        let o: *mut Json = render_options(plan(), app().lens.get());
-        let following: bool =
-            cmd == SUN_MOVE && (flag(o, c"sunFollowsCamera".as_ptr().cast_mut()) as i32) != 0;
-        let sphere: bool = (is(
-            o,
-            c"backdrop".as_ptr().cast_mut(),
-            c"image".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            && ((flag(o, c"backdropSpherical".as_ptr().cast_mut()) as i32) != 0
-                || (flag(
-                    find_id(
-                        get(plan(), c"renderBackdrops".as_ptr().cast_mut()),
-                        text(o, c"backdropImage".as_ptr().cast_mut()),
-                    ),
-                    c"spherical".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0);
-        drop(o);
+        let options = active_render_settings();
+        let o = options.view();
+        let following = cmd == SUN_MOVE && o.flag(c"sunFollowsCamera");
+        let sphere = o.is(c"backdrop", c"image")
+            && (o.flag(c"backdropSpherical")
+                || PlanRef::from_raw(plan())
+                    .field(c"renderBackdrops")
+                    .find_id(o.text(c"backdropImage"))
+                    .flag(c"spherical"));
         if (following as i32) != 0 || (cmd == R_ROTATE && !sphere) {
             notice(if (following as i32) != 0 {
                 wide_ptr!("Turn off Sun Follows Camera in Adjust Sunlight before moving the sun.")

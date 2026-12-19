@@ -2234,17 +2234,10 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     if head.is_none() {
         capture_camera(lens);
     }
-    let options: *mut Json = render_options(
-        plan(),
-        if head.is_some() {
-            null_mut::<Json>()
-        } else {
-            app().lens.get()
-        },
-    );
-    // SAFETY: render_options allocates an independent, editable copy.
-    let Some(mut settings) = (unsafe { json::Owned::take_root(options) }) else {
-        return;
+    let mut settings = if head.is_some() {
+        unsafe { render_settings_for(PlanRef::from_raw(plan()), PlanRef::empty()) }
+    } else {
+        unsafe { active_render_settings() }
     };
     let options = settings.as_mut_ptr();
     if head.is_none() {
@@ -2256,7 +2249,7 @@ pub(crate) unsafe fn draw_view(frame: &gl::Frame, head: Option<HeadView>) {
     let mode: i32 = if head.is_some() || (xray as i32) != 0 {
         SHADED
     } else {
-        render_mode(options)
+        mode_command(settings.view())
     };
     if mode != app().mode.get() {
         app().rebuild.set(true);

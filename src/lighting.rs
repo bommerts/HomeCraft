@@ -873,9 +873,7 @@ pub unsafe extern "C" fn interior_lights(p: *mut Json, view: i32) -> bool {
     if rendering_copy() || p != plan() {
         return solar_position(site, clock).y <= 0.;
     }
-    let Some(options) = json::Owned::take_root(render_options(p, app().lens.get())) else {
-        return false;
-    };
+    let options = active_render_settings();
     let yaw = app().yaw.get();
     let forward = V3 {
         x: -sin(yaw),

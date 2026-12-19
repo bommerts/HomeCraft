@@ -1648,7 +1648,7 @@ unsafe fn model_pick(x: i32, y: i32, select_member: bool) -> Option<PaintHit> {
     }
     let mut camera = json::Owned::empty_object();
     unsafe { capture_camera(camera.as_mut_ptr()) };
-    let mut options = unsafe { json::Owned::take_root(render_options(plan(), editor.lens.get())) }?;
+    let mut options = unsafe { active_render_settings() };
     unsafe { display_slices(options.as_mut_ptr(), camera.as_mut_ptr()) };
     let ortho = camera.view().is(c"kind", c"orthographic");
     let walk = view == WALK_VIEW;
@@ -2485,9 +2485,7 @@ pub unsafe extern "C" fn trace_samples() -> i32 {
         return 0;
     }
     let mut camera = json::Owned::empty_object();
-    let Some(mut options) = json::Owned::take_root(render_options(plan(), app().lens.get())) else {
-        return 0;
-    };
+    let mut options = active_render_settings();
     capture_camera(camera.as_mut_ptr());
     display_slices(options.as_mut_ptr(), camera.as_mut_ptr());
     scene_sun(options.as_mut_ptr(), plan(), image.forward);
@@ -2799,16 +2797,12 @@ pub unsafe extern "C" fn render_media(
     } else {
         capture_camera(job.camera.as_mut_ptr());
     }
-    let options: *mut Json = render_options(
-        plan(),
-        if !recent.is_null() {
-            job.camera.as_mut_ptr()
-        } else {
-            app().lens.get()
-        },
-    );
-    trace_settings(&mut job, PlanRef::from_raw(options));
-    drop(options);
+    let options = if !recent.is_null() {
+        render_settings_for(PlanRef::from_raw(plan()), job.camera.view())
+    } else {
+        active_render_settings()
+    };
+    trace_settings(&mut job, options.view());
     let control = Arc::clone(&job.control);
     let success = if app().main.get().is_null() {
         run_job(&mut job)
@@ -3661,39 +3655,25 @@ unsafe fn still_options(opt: *mut Json, panorama: bool) -> bool {
     if !whole(width, 128, 8192) || ((width as i32) & 1) != 0 {
         width = 4096.0f64;
     }
-    let defaults: *mut Json = render_options(plan(), pose);
-    setnum(
-        opt,
-        c"samples".as_ptr().cast_mut(),
-        if (panorama as i32) != 0 {
-            1.0f64
+    let defaults = render_settings_for(PlanRef::from_raw(plan()), PlanRef::from_raw(pose));
+    let mut output = PlanEdit::from_raw(opt);
+    output.set_number(
+        c"samples",
+        if panorama {
+            1.
         } else {
-            clamp(
-                num(defaults, c"ptMaxSamples".as_ptr().cast_mut()),
-                1.0f64,
-                8.0f64,
-            )
+            clamp(defaults.view().num(c"ptMaxSamples"), 1., 8.)
         },
     );
-    setnum(
-        opt,
-        c"bounces".as_ptr().cast_mut(),
-        if (panorama as i32) != 0 {
-            0.0f64
+    output.set_number(
+        c"bounces",
+        if panorama {
+            0.
         } else {
-            clamp(
-                number(defaults, c"ptBounces".as_ptr().cast_mut(), 2.0f64),
-                0.0f64,
-                20.0f64,
-            )
+            clamp(defaults.view().number(c"ptBounces", 2.), 0., 20.)
         },
     );
-    drop(defaults);
-    setstr(
-        opt,
-        c"format".as_ptr().cast_mut(),
-        c"png".as_ptr().cast_mut(),
-    );
+    output.set_text(c"format", c"png");
     let mut fields: [Setting; 7] = [zeroed::<Setting>(); 7];
     let mut n: i32 = 0;
     if panorama {

@@ -23,25 +23,23 @@ const TAB_NAMES: [&std::ffi::CStr; 8] = [
     c"isometric",
     c"floor",
 ];
-fn render_class(cam: PlanRef<'_>) -> *mut i8 {
-    return if !cam.field(c"section").is_null() || (cam.is(c"view", c"elevation") as i32) != 0 {
-        c"elevation".as_ptr().cast_mut()
+fn render_class(cam: PlanRef<'_>) -> &'static std::ffi::CStr {
+    if cam.has(c"section") || cam.is(c"view", c"elevation") {
+        c"elevation"
+    } else if cam.is(c"view", c"camera") || cam.is(c"view", c"walk") {
+        c"camera"
     } else {
-        (if (cam.is(c"view", c"camera") as i32) != 0 || (cam.is(c"view", c"walk") as i32) != 0 {
-            c"camera".as_ptr().cast_mut()
-        } else {
-            c"overview".as_ptr().cast_mut()
-        })
-    };
+        c"overview"
+    }
 }
 
-unsafe fn slot_name() -> std::borrow::Cow<'static, std::ffi::CStr> {
+fn slot_name() -> std::borrow::Cow<'static, std::ffi::CStr> {
     use std::borrow::Cow;
     let slot = view_live();
     if slot > 0 {
         return Cow::Owned(std::ffi::CString::new(format!("tab{slot}")).expect("decimal tab ID"));
     }
-    let n = app().view.get() - PLAN_VIEW;
+    let n = app().view.get().saturating_sub(PLAN_VIEW);
     Cow::Borrowed(if n > 0 {
         TAB_NAMES.get(n as usize).copied().unwrap_or(c"overview")
     } else {
@@ -56,7 +54,7 @@ fn mode_index(key: &std::ffi::CStr) -> i32 {
         .map_or(-1, |i| i as i32)
 }
 
-fn mode_command(options: PlanRef<'_>) -> i32 {
+pub(crate) fn mode_command(options: PlanRef<'_>) -> i32 {
     COMMANDS
         .get(mode_index(options.text(c"technique")) as usize)
         .copied()
@@ -374,171 +372,202 @@ pub unsafe extern "C" fn render_reset() {
     drop(app().render_preview.take());
 }
 
-unsafe fn stored_view(p: *mut Json, cam: *mut Json) -> *mut Json {
-    if (*id(cam)) != 0 {
-        return get(get(p, c"renderViews".as_ptr().cast_mut()), id(cam));
+fn effective_render_settings(
+    library: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    camera: PlanRef<'_>,
+    tab: PlanRef<'_>,
+    preview: PlanRef<'_>,
+) -> json::Owned {
+    let mut result = library
+        .property(c"render.settings")
+        .duplicate()
+        .unwrap_or_else(json::Owned::empty_object);
+    let mut out = result.edit();
+    let rendering = drawing.field(c"rendering");
+    out.merge_from(rendering);
+    let types = rendering.field(c"techniques");
+    let mode = types.text(render_class(camera));
+    if mode_index(mode) >= 0 {
+        out.set_text(c"technique", mode);
+    } else if !types.is_null() {
+        out.set_text(c"technique", c"standard");
     }
-    return if p == plan() && cam == app().lens.get() {
-        get(app().render_tabs.get(), slot_name().as_ptr().cast_mut())
+    if camera.has(c"shadows") || camera.has(c"section") {
+        out.set_flag(c"shadows", camera.flag(c"shadows"));
+    }
+    if camera.has(c"sunlight") {
+        out.set_flag(c"sunlight", camera.flag(c"sunlight"));
+    }
+    if camera.has(c"hideFacing") {
+        out.set_flag(c"hideFacingWalls", camera.flag(c"hideFacing"));
+    }
+    let custom = if camera.id().is_empty() {
+        tab
     } else {
-        null_mut::<Json>()
+        drawing.field(c"renderViews").field(camera.id())
     };
+    out.merge_from(custom);
+    out.merge_from(preview);
+    out.set_flag(c"nightLights", rendering.option(c"nightLights", true));
+    if out.view().is(c"sunSource", c"angle")
+        && drawing
+            .field(c"sunAngles")
+            .find_id(out.view().text(c"sunAngleId"))
+            .is_null()
+    {
+        out.set_text(c"sunSource", c"generic");
+    }
+    sanitize_render(out.reborrow(), library);
+    if camera.is(c"kind", c"orthographic") && out.view().is(c"technique", c"pbr") {
+        out.set_text(c"technique", c"standard");
+    }
+    result
 }
 
-// The specification shows the effective view. Only an explicit edit replaces
-// an override. Editing a name or position must leave lighting untouched.
+/// # Safety
+/// The editor or the current render job must keep its catalog readable.
+/// Only the exact active view may inherit temporary preview settings.
+pub(crate) unsafe fn render_settings_for(drawing: PlanRef<'_>, camera: PlanRef<'_>) -> json::Owned {
+    let library = if editor_available() || rendering_copy() {
+        unsafe { PlanRef::from_raw(scene_library().data) }
+    } else {
+        PlanRef::empty()
+    };
+    let active = editor_available()
+        && !rendering_copy()
+        && drawing.as_ptr().cast_mut() == plan()
+        && camera.as_ptr().cast_mut() == app().lens.get();
+    let (tab, preview) = if active {
+        // SAFETY: no callbacks occur during this synchronous read. No
+        // borrowed view escapes the independent result.
+        let tabs = unsafe { PlanRef::from_raw(app().render_tabs.get()) };
+        (tabs.field(&slot_name()), unsafe {
+            PlanRef::from_raw(app().render_preview.get())
+        })
+    } else {
+        (PlanRef::empty(), PlanRef::empty())
+    };
+    effective_render_settings(library, drawing, camera, tab, preview)
+}
 
+/// # Safety
+/// Called on the editor thread with a live plan and camera, or an
+/// untitled view with no camera.
+pub(crate) unsafe fn active_render_settings() -> json::Owned {
+    unsafe {
+        render_settings_for(
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(app().lens.get()),
+        )
+    }
+}
+
+/// # Safety
+/// The drawing and camera are borrowed for this call. The caller takes
+/// ownership of the independent settings tree.
+#[no_mangle]
+pub unsafe extern "C" fn render_options(p: *mut Json, camera: *mut Json) -> *mut Json {
+    unsafe { render_settings_for(PlanRef::from_raw(p), PlanRef::from_raw(camera)) }.into_raw()
+}
+
+const CAMERA_FIELDS: [(&std::ffi::CStr, &std::ffi::CStr); 3] = [
+    (c"shadows", c"shadows"),
+    (c"sunlight", c"sunlight"),
+    (c"hideFacing", c"hideFacingWalls"),
+];
+
+fn camera_look(mut draft: PlanEdit<'_>, options: PlanRef<'_>) {
+    for (field, key) in CAMERA_FIELDS {
+        draft.set_flag(field, options.flag(key));
+    }
+}
+
+fn remove_look_overrides(mut view: PlanEdit<'_>, edited: [bool; 3]) {
+    for ((_, key), changed) in CAMERA_FIELDS.into_iter().zip(edited) {
+        if changed {
+            view.unset(key);
+        }
+    }
+}
+
+// The specification shows the effective view. Only an explicit edit
+// replaces an override. Editing a position leaves lighting untouched.
+/// # Safety
+/// The editor lends its camera, and either a writable draft or readable
+/// changes. The camera and changes may refer to the active drawing.
 #[no_mangle]
 pub unsafe extern "C" fn render_specification(
     camera: *mut Json,
     draft: *mut Json,
     changes: *mut Json,
 ) {
-    let lens: *mut Json = if (*id(camera) as i32) != 0 {
-        camera
-    } else {
+    if !editor_available() {
+        return;
+    }
+    let lens = if unsafe { PlanRef::from_raw(camera) }.id().is_empty() {
         app().lens.get()
-    };
-    let view: *mut Json = stored_view(plan(), lens);
-    let options: *mut Json = if !changes.is_null() {
-        null_mut::<Json>()
     } else {
-        render_options(plan(), lens)
+        camera
     };
-    let mut keys: [*mut i8; 3] = [
-        c"shadows".as_ptr().cast_mut(),
-        c"sunlight".as_ptr().cast_mut(),
-        c"hideFacing".as_ptr().cast_mut(),
-    ];
-    {
-        let mut i: i32 = 0;
-        while (i < ((size_of::<[*mut i8; 3]>() / size_of::<*mut i8>()) as i32)) {
-            {
-                let field0: *mut i8 = keys[i as usize];
-                let key: *mut i8 = if i == 2 {
-                    c"hideFacingWalls".as_ptr().cast_mut()
-                } else {
-                    field0
-                };
-                if changes.is_null() {
-                    setbool(draft, field0, flag(options, key));
-                } else if !get(changes, field0).is_null() {
-                    unset(view, key);
-                }
-            }
-            i += 1;
+    if changes.is_null() {
+        let options =
+            unsafe { render_settings_for(PlanRef::from_raw(plan()), PlanRef::from_raw(lens)) };
+        camera_look(unsafe { PlanEdit::from_raw(draft) }, options.view());
+    } else {
+        let changes = unsafe { PlanRef::from_raw(changes) };
+        let edited = CAMERA_FIELDS.map(|(field, _)| changes.has(field));
+        let id = unsafe { PlanRef::from_raw(lens) }.id().to_owned();
+        // No borrowed keys or field references survive the mutation.
+        if !id.is_empty() {
+            let view = unsafe { PlanEdit::from_raw(plan()) }
+                .into_field(c"renderViews")
+                .into_field(&id);
+            remove_look_overrides(view, edited);
+        } else if lens == app().lens.get() {
+            let tab =
+                unsafe { PlanEdit::from_raw(app().render_tabs.get()) }.into_field(&slot_name());
+            remove_look_overrides(tab, edited);
         }
     }
-    drop(options);
 }
 
+pub(crate) fn copy_camera_look(
+    mut drawing: PlanEdit<'_>,
+    dest: &std::ffi::CStr,
+    source: &std::ffi::CStr,
+    tab: PlanRef<'_>,
+) {
+    if dest.is_empty() {
+        return;
+    }
+    let settings = if source.is_empty() {
+        tab
+    } else {
+        drawing.view().field(c"renderViews").field(source)
+    };
+    if settings.count() == 0 {
+        return;
+    }
+    if let Some(owned) = settings.duplicate() {
+        drawing.ensure_object(c"renderViews").replace(dest, owned);
+    }
+}
+
+/// # Safety
+/// Supply a live writable drawing and readable cameras. Capture their
+/// names before editing since either row may belong to the drawing.
 #[no_mangle]
 pub unsafe extern "C" fn render_copy_camera(p: *mut Json, dest: *mut Json, source: *mut Json) {
-    let src: *mut Json = stored_view(p, source);
-    if (*id(dest) as i32) != 0 && count(src) != 0 {
-        put(
-            ensure(p, c"renderViews".as_ptr().cast_mut(), OBJECT),
-            id(dest),
-            copy(src),
-        );
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn render_options(p: *mut Json, camera: *mut Json) -> *mut Json {
-    let defaults: *mut Json =
-        property(scene_library().data, c"render.settings".as_ptr().cast_mut());
-    let o: *mut Json = if !defaults.is_null() {
-        copy(defaults)
+    let to = unsafe { PlanRef::from_raw(dest) }.id().to_owned();
+    let from = unsafe { PlanRef::from_raw(source) }.id().to_owned();
+    let tab = if editor_available() && p == plan() && source == app().lens.get() && from.is_empty()
+    {
+        unsafe { PlanRef::from_raw(app().render_tabs.get()) }.field(&slot_name())
     } else {
-        node(OBJECT)
+        PlanRef::empty()
     };
-    let r: *mut Json = get(p, c"rendering".as_ptr().cast_mut());
-    merge_fields(o, r);
-    let t: *mut i8 = text(
-        get(r, c"techniques".as_ptr().cast_mut()),
-        render_class(PlanRef::from_raw(camera)),
-    );
-    if mode_index(std::ffi::CStr::from_ptr(t)) >= 0 {
-        setstr(o, c"technique".as_ptr().cast_mut(), t);
-    } else if !get(r, c"techniques".as_ptr().cast_mut()).is_null() {
-        setstr(
-            o,
-            c"technique".as_ptr().cast_mut(),
-            c"standard".as_ptr().cast_mut(),
-        );
-    }
-    if !get(camera, c"shadows".as_ptr().cast_mut()).is_null()
-        || !get(camera, c"section".as_ptr().cast_mut()).is_null()
-    {
-        setbool(
-            o,
-            c"shadows".as_ptr().cast_mut(),
-            flag(camera, c"shadows".as_ptr().cast_mut()),
-        );
-    }
-    if !get(camera, c"sunlight".as_ptr().cast_mut()).is_null() {
-        setbool(
-            o,
-            c"sunlight".as_ptr().cast_mut(),
-            flag(camera, c"sunlight".as_ptr().cast_mut()),
-        );
-    }
-    if !get(camera, c"hideFacing".as_ptr().cast_mut()).is_null() {
-        setbool(
-            o,
-            c"hideFacingWalls".as_ptr().cast_mut(),
-            flag(camera, c"hideFacing".as_ptr().cast_mut()),
-        );
-    }
-    merge_fields(o, stored_view(p, camera));
-    if p == plan() && camera == app().lens.get() {
-        merge_fields(o, app().render_preview.get());
-    }
-    setbool(
-        o,
-        c"nightLights".as_ptr().cast_mut(),
-        option(r, c"nightLights".as_ptr().cast_mut(), true),
-    );
-    if (is(
-        o,
-        c"sunSource".as_ptr().cast_mut(),
-        c"angle".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && find_id(
-            get(p, c"sunAngles".as_ptr().cast_mut()),
-            text(o, c"sunAngleId".as_ptr().cast_mut()),
-        )
-        .is_null()
-    {
-        setstr(
-            o,
-            c"sunSource".as_ptr().cast_mut(),
-            c"generic".as_ptr().cast_mut(),
-        );
-    }
-    render_sanitize(o);
-    if (is(
-        camera,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-        && (is(
-            o,
-            c"technique".as_ptr().cast_mut(),
-            c"pbr".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-    {
-        setstr(
-            o,
-            c"technique".as_ptr().cast_mut(),
-            c"standard".as_ptr().cast_mut(),
-        );
-    }
-    return o;
+    copy_camera_look(unsafe { PlanEdit::from_raw(p) }, &to, &from, tab);
 }
 
 #[no_mangle]
@@ -1404,7 +1433,8 @@ pub unsafe extern "C" fn inspect_render(ui: *mut Inspector) -> bool {
 }
 
 unsafe fn render_dialog(cmd: i32) {
-    let r: *mut Json = render_options(plan(), app().lens.get());
+    let mut defaults = active_render_settings();
+    let r = defaults.as_mut_ptr();
     let patch: *mut Json = node(OBJECT);
     let choices: *mut Json = property(scene_library().data, c"render.modes".as_ptr().cast_mut());
     let images: *mut Json = get(plan(), c"renderBackdrops".as_ptr().cast_mut());
@@ -2260,7 +2290,6 @@ unsafe fn render_dialog(cmd: i32) {
         render_change(patch);
     }
     drop(patch);
-    drop(r);
 }
 
 #[repr(C)]
@@ -2594,13 +2623,14 @@ unsafe fn slide_view() {
         PlanRef::from_raw(scene_library().data),
         PlanRef::from_raw(plan()),
     );
+    let mut options = active_render_settings();
     let mut s: Sliders = Sliders {
         size: [
             fmax(1.0f64, b.hi.x - b.lo.x),
             fmax(1.0f64, b.hi.y - b.lo.y),
             fmax(1.0f64, hi - lo),
         ],
-        options: render_options(plan(), app().lens.get()),
+        options: options.as_mut_ptr(),
         ..Default::default()
     };
     let lens: *mut Json = node(OBJECT);
@@ -2626,7 +2656,6 @@ unsafe fn slide_view() {
         render_change(patch);
     }
     drop(patch);
-    drop(s.options);
     app().rebuild.set(true);
     redraw();
     if answer == 51i64 {
@@ -2870,7 +2899,7 @@ pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
         return false;
     }
     let aspect: f64 = (app().width.get() as f64) / (app().height.get() as f64);
-    let options: *mut Json = render_options(plan(), app().lens.get());
+    let options = active_render_settings();
     let live_samples: i32 = if (traced as i32) != 0 {
         trace_samples()
     } else {
@@ -2900,15 +2929,14 @@ pub unsafe extern "C" fn picture_options(o: *mut Json, traced: bool) -> bool {
     setnum(
         o,
         c"samples".as_ptr().cast_mut(),
-        fmax(64.0f64, num(options, c"ptMaxSamples".as_ptr().cast_mut())),
+        fmax(64.0f64, options.view().num(c"ptMaxSamples")),
     );
     setnum(
         o,
         c"bounces".as_ptr().cast_mut(),
-        num(options, c"ptBounces".as_ptr().cast_mut()),
+        options.view().num(c"ptBounces"),
     );
     setbool(o, c"current".as_ptr().cast_mut(), live_samples > 0);
-    drop(options);
     let mut current: [u16; 100] = [0; 100];
     swprintf(
         &raw mut current as *mut u16,
@@ -2980,15 +3008,14 @@ unsafe fn export_dialog() {
     if app().view.get() == PLAN_VIEW {
         return;
     }
-    let settings0: *mut Json = render_options(plan(), app().lens.get());
+    let settings0 = active_render_settings();
     let o: *mut Json = node(OBJECT);
-    let traced: bool = render_mode(settings0) == R_PBR
+    let traced = mode_command(settings0.view()) == R_PBR
         && !orthographic_view()
         && !study_running()
         && !walk_playing()
         && !app().mep_xray.get()
         && !recording_active();
-    drop(settings0);
     if picture_options(o, traced) {
         let title = PlanRef::from_raw(app().lens.get()).text(c"name");
         let title = if title.is_empty() { c"3D View" } else { title };
@@ -3011,8 +3038,9 @@ unsafe fn export_dialog() {
 
 #[no_mangle]
 pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
-    let o: *mut Json = render_options(plan(), app().lens.get());
-    let mode: i32 = render_mode(o);
+    let mut settings = active_render_settings();
+    let o = settings.as_mut_ptr();
+    let mode: i32 = mode_command(settings.view());
     {
         let mut i: i32 = 0;
         while (i < ((size_of::<[i32; 9]>() / size_of::<i32>()) as i32)) {
@@ -3161,7 +3189,6 @@ pub unsafe extern "C" fn render_checks(menu: *mut c_void) {
         NAV_HIDE as u64,
         flag(o, c"hideFacingWalls".as_ptr().cast_mut()) as i64,
     );
-    drop(o);
 }
 
 #[no_mangle]
@@ -3212,7 +3239,8 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         render_dialog(cmd);
         return true;
     }
-    let o: *mut Json = render_options(plan(), app().lens.get());
+    let mut settings = active_render_settings();
+    let o = settings.as_mut_ptr();
     let patch: *mut Json = node(OBJECT);
     {
         let mut i: i32 = 0;
@@ -3227,7 +3255,7 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         setstr(
             patch,
             c"technique".as_ptr().cast_mut(),
-            if render_mode(o) == R_PBR {
+            if mode_command(settings.view()) == R_PBR {
                 c"standard".as_ptr().cast_mut()
             } else {
                 c"pbr".as_ptr().cast_mut()
@@ -3274,7 +3302,6 @@ pub unsafe extern "C" fn render_command(cmd: i32) -> bool {
         }
     }
     render_change(patch);
-    drop(o);
     drop(patch);
     return true;
 }

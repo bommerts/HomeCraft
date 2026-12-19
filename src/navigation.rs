@@ -1652,17 +1652,15 @@ pub unsafe extern "C" fn nav_command(cmd: i32) -> bool {
         } else if cmd >= KEY_ORBIT && cmd <= KEY_TILT {
             app().key_nav.set(cmd);
         } else if cmd == NAV_HIDE || cmd == NAV_SHADOW {
-            let opts: *mut Json = render_options(plan(), app().lens.get());
-            let patch: *mut Json = node(OBJECT);
-            let key: *mut i8 = if cmd == NAV_HIDE {
-                c"hideFacingWalls".as_ptr().cast_mut()
+            let opts = active_render_settings();
+            let mut patch = json::Owned::empty_object();
+            let key = if cmd == NAV_HIDE {
+                c"hideFacingWalls"
             } else {
-                c"shadows".as_ptr().cast_mut()
+                c"shadows"
             };
-            setbool(patch, key, !flag(opts, key));
-            render_change(patch);
-            drop(opts);
-            drop(patch);
+            patch.edit().set_flag(key, !opts.view().flag(key));
+            render_change(patch.as_mut_ptr());
         } else {
             move_key(cmd, false);
         }

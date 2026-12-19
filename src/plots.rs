@@ -491,12 +491,13 @@ unsafe fn project_scene(p: *mut Projection, o: *mut Json) {
         s.book = book.as_mut_ptr();
     }
     if !cam.is_null() {
-        let options: *mut Json = render_options(plan(), cam);
-        let pose: *mut Json = copy(cam);
-        render_slices(options, pose);
-        build_view(&raw mut s, pose);
-        drop(pose);
-        drop(options);
+        let cam = PlanRef::from_raw(cam);
+        let mut options = render_settings_for(PlanRef::from_raw(plan()), cam);
+        let Some(mut pose) = cam.duplicate() else {
+            return;
+        };
+        render_slices(options.as_mut_ptr(), pose.as_mut_ptr());
+        build_view(&raw mut s, pose.as_mut_ptr());
     } else {
         build_view(&raw mut s, null_mut::<Json>());
     }
