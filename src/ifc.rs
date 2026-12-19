@@ -5210,6 +5210,17 @@ enum Relation {
     InstanceType,
 }
 
+/// Only these append-only collections receive back references. Reopen
+/// the row through the drawing at use time, never retain its address.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+enum ImportTarget {
+    #[default]
+    Missing,
+    Level(usize),
+    Wall(i32),
+    Assembly(i32),
+}
+
 /// Entity links are one-based positions in the sorted table. Zero denotes
 /// no link. The table never grows during conversion. Only each row's
 /// relationship and conversion state are mutable.
@@ -5222,7 +5233,7 @@ struct Item {
     associations: std::cell::Cell<i32>,
     contained: std::cell::Cell<bool>,
     consumed: std::cell::Cell<bool>,
-    obj: std::cell::Cell<*mut Json>,
+    target: std::cell::Cell<ImportTarget>,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -5321,12 +5332,12 @@ impl<'file> Entity<'file> {
             row.contained.set(true)
         }
     }
-    fn object(self) -> *mut Json {
-        self.row().map_or(null_mut(), |r| r.obj.get())
+    fn target(self) -> ImportTarget {
+        self.row().map_or(ImportTarget::Missing, |r| r.target.get())
     }
-    fn set_object(self, value: *mut Json) {
+    fn bind(self, target: ImportTarget) {
         if let Some(row) = self.row() {
-            row.obj.set(value)
+            row.target.set(target)
         }
     }
 }
@@ -5841,11 +5852,12 @@ fn label(t: Value<'_>, out: &mut [i8; 1024]) {
     }
 }
 
-unsafe fn read_id<'file>(obj: *mut Json, e: Entity<'file>, key: *mut i8) {
-    let mut guid: [i8; 1024] = [0; 1024];
+fn read_entity_id(obj: &mut PlanEdit<'_>, e: Entity<'_>, key: &CStr) {
+    let mut guid = [0; 1024];
     label(arg(e, 0), &mut guid);
-    if guid_valid(&raw mut guid as *mut i8) {
-        setstr(obj, key, &raw mut guid as *mut i8);
+    let name = fixed_cstr(&guid);
+    if parse_guid(name.to_bytes()).is_some() {
+        obj.set_text(key, name)
     }
 }
 
@@ -7332,16 +7344,40 @@ impl Body<'_, '_> {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
+#[derive(Default)]
 struct Floor<'file> {
-    pub source: Entity<'file>,
-    pub data: *mut Json,
-    pub elevation: f64,
-    pub attribute: f64,
-    pub height: f64,
-    pub slab: f64,
-    pub has_placement: bool,
+    source: Entity<'file>,
+    id: std::ffi::CString,
+    elevation: f64,
+    relative: f64,
+    attribute: f64,
+    height: f64,
+    slab: f64,
+    has_placement: bool,
+}
+
+/// Storeys are sorted and merged before product import. The first one
+/// provides the same fallback when no storey is at or below a product.
+struct Storeys<'file>(Vec<Floor<'file>>);
+impl<'file> Storeys<'file> {
+    fn locate(&self, e: Entity<'file>, z: f64) -> usize {
+        if let ImportTarget::Level(i) = e.link(Relation::Level).target() {
+            if i < self.0.len() {
+                return i;
+            }
+        }
+        self.0
+            .iter()
+            .rposition(|l| l.elevation <= z + 6.)
+            .unwrap_or(0)
+    }
+    fn floor(&self, e: Entity<'file>, z: f64) -> &Floor<'file> {
+        &self.0[self.locate(e, z)]
+    }
+    fn floor_mut(&mut self, e: Entity<'file>, z: f64) -> &mut Floor<'file> {
+        let i = self.locate(e, z);
+        &mut self.0[i]
+    }
 }
 
 fn door_item<'file>(e: Entity<'file>) -> bool {
@@ -7352,211 +7388,116 @@ fn window_item<'file>(e: Entity<'file>) -> bool {
     return (isa(e, c"IFCWINDOW") as i32) != 0 || (isa(e, c"IFCWINDOWSTANDARDCASE") as i32) != 0;
 }
 
-unsafe fn storeys<'file>(s: &mut Step<'file>, p: *mut Json, floors: *mut Floor<'file>) -> i32 {
-    let mut n: i32 = 0;
-    let mut used: i32 = 0;
-    let mut distinct: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < item_count(s) {
-            {
-                let e: Entity<'file> = item_at(s, i);
-                if !e.link(Relation::Level).is_null()
-                    && !e.link(Relation::Level).consumed()
-                    && ((wall_entity(e) as i32) != 0
-                        || (isa(e, c"IFCSPACE") as i32) != 0
-                        || (door_item(e) as i32) != 0
-                        || (window_item(e) as i32) != 0
-                        || ((furnishing(e) as i32) != 0 && !eq(arg(e, 6), c"$"))
-                        || (isa(e, c"IFCSTAIR") as i32) != 0
-                        || (isa(e, c"IFCRAMP") as i32) != 0
-                        || (isa(e, c"IFCROOF") as i32) != 0
-                        || (pad_type(e) as i32) != 0
-                        || ((slab_type(e) as i32) != 0
-                            && (!eq(arg(e, 4), c"$")
-                                || (eq(arg(e, 8), c".BASESLAB.") as i32) != 0)))
-                {
-                    e.link(Relation::Level).set_consumed(true);
-                    used += 1;
-                }
-                if !isa(e, c"IFCBUILDINGSTOREY") {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if n == 256 {
-                    return 0;
-                }
-                let z: f64 = real(arg(e, 9)) * s.scale;
-                let mut f: Frame = IDENTITY;
-                let placed: bool = placement(s, &mut f, link_to(s, e, 5), 0);
-                if !valid_coord(f.start) || fabs(z) > 100000000.0f64 {
-                    return 0;
-                }
-                if n != 0 && fabs(f.start.z - (*floors.offset(0isize)).elevation) > 0.5f64 {
-                    distinct = true;
-                }
-                let h: f64 = real(specification(s, e, None, c"'NetHeight'")) * s.scale;
-                (*floors.offset({
-                    let old = n;
-                    n += 1;
-                    old
-                } as isize)) = Floor {
-                    source: e,
-                    elevation: f.start.z,
-                    attribute: z,
-                    height: if h > 0.0f64 && h <= 100000.0f64 {
-                        h
-                    } else {
-                        0.0f64
-                    },
-                    has_placement: placed,
-                    ..Default::default()
-                };
-            }
-            i += 1;
-        }
-    }
-    if n == 0 {
-        n += 1;
-    }
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                let l: *mut Floor = floors.offset(i as isize);
-                if !(*l).has_placement || (!distinct && !eq(arg((*l).source, 9), c"$")) {
-                    (*l).elevation = (*l).attribute;
-                }
-            }
-            i += 1;
-        }
-    }
-    if n > 1 {
-        // SAFETY: storeys filled the first n entries of the caller's floor buffer.
-        crt_sort(
-            std::slice::from_raw_parts_mut(floors, n as usize),
-            |a, b| compare_measure(a.elevation, b.elevation),
-        );
-    }
-    let mut kept: i32 = 0;
-    let mut base: i32 = 0;
-    let own: bool = (eq(arg(s.application, 2), c"'Open Architect'") as i32) != 0
-        || !specification(s, s.project, Some(c"'O3HD_Plan'"), c"'PlanUnits'").is_null();
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < n {
-            {
-                let mut l: Floor = *floors.offset(i as isize);
-                if !own && used != 0 && !l.source.is_null() && !l.source.consumed() {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if (kept != 0
-                    && l.elevation - (*floors.offset((kept - 1) as isize)).elevation
-                        < (if (own as i32) != 0 { 0.01f64 } else { 12.0f64 }))
-                {
-                    if !l.source.is_null() {
-                        l.source
-                            .set_object((*floors.offset((kept - 1) as isize)).data);
-                    }
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                l.data = create(p, c"levels".as_ptr().cast_mut(), null_mut::<i8>());
-                let mut name: [i8; 1024] = [0; 1024];
-                label(arg(l.source, 2), &mut name);
-                if (*(&raw mut name as *mut i8)) == 0 {
-                    label(arg(l.source, 7), &mut name);
-                }
-                if (*(&raw mut name as *mut i8)) == 0 {
-                    snprintf(
-                        &raw mut name as *mut i8,
-                        size_of::<[i8; 1024]>(),
-                        c"Floor %d".as_ptr().cast_mut(),
-                        kept + 1,
-                    );
-                }
-                setstr(
-                    l.data,
-                    c"name".as_ptr().cast_mut(),
-                    &raw mut name as *mut i8,
-                );
-                read_id(l.data, l.source, c"ifcGuid".as_ptr().cast_mut());
-                if !l.source.is_null() {
-                    l.source.set_object(l.data);
-                }
-                if (kept != 0
-                    && fabs(l.elevation)
-                        < fabs((*floors.offset(base as isize)).elevation) - 1e-06f64)
-                {
-                    base = kept;
-                }
-                (*floors.offset({
-                    let old = kept;
-                    kept += 1;
-                    old
-                } as isize)) = l;
-            }
-            i += 1;
-        }
-    }
-    {
-        let mut i: i32 = 0;
-        while i < kept {
-            {
-                setstr(
-                    (*floors.offset(i as isize)).data,
-                    c"kind".as_ptr().cast_mut(),
-                    if i < base {
-                        c"basement".as_ptr().cast_mut()
-                    } else {
-                        c"floor".as_ptr().cast_mut()
-                    },
-                );
-                setnum(
-                    (*floors.offset(i as isize)).data,
-                    c"elevation".as_ptr().cast_mut(),
-                    (*floors.offset(i as isize)).elevation
-                        - (*floors.offset(base as isize)).elevation,
-                );
-            }
-            i += 1;
-        }
-    }
-    return kept;
+fn uses_storey(e: Entity<'_>) -> bool {
+    wall_entity(e)
+        || isa(e, c"IFCSPACE")
+        || door_item(e)
+        || window_item(e)
+        || (furnishing(e) && !eq(arg(e, 6), c"$"))
+        || isa(e, c"IFCSTAIR")
+        || isa(e, c"IFCRAMP")
+        || isa(e, c"IFCROOF")
+        || pad_type(e)
+        || (slab_type(e) && (!eq(arg(e, 4), c"$") || eq(arg(e, 8), c".BASESLAB.")))
 }
 
-unsafe fn floor_of<'file>(
-    e: Entity<'file>,
-    floors: *mut Floor<'file>,
-    n: i32,
-    z: f64,
-) -> *mut Floor<'file> {
-    let mut best: *mut Floor = floors;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            {
-                if !e.link(Relation::Level).is_null()
-                    && ((*floors.offset(i as isize)).source == e.link(Relation::Level)
-                        || (*floors.offset(i as isize)).data == e.link(Relation::Level).object())
-                {
-                    return floors.offset(i as isize);
-                }
-                if ((*floors.offset(i as isize)).elevation <= z + 6.0f64) {
-                    best = floors.offset(i as isize);
-                }
-            }
-            i += 1;
+fn storeys<'file>(s: &Step<'file>, mut plan: PlanEdit<'_>) -> Option<Storeys<'file>> {
+    let mut floors = Vec::<Floor>::new();
+    let mut used = false;
+    let mut distinct = false;
+    for i in 0..item_count(s) {
+        let e = item_at(s, i);
+        let level = e.link(Relation::Level);
+        if !level.is_null() && !level.consumed() && uses_storey(e) {
+            level.set_consumed(true);
+            used = true;
+        }
+        if !isa(e, c"IFCBUILDINGSTOREY") {
+            continue;
+        }
+        if floors.len() >= 256 {
+            return None;
+        }
+        let z = real(arg(e, 9)) * s.scale;
+        let mut f = IDENTITY;
+        let placed = placement(s, &mut f, link_to(s, e, 5), 0);
+        if !valid_coord(f.start) || z.abs() > 1e8 {
+            return None;
+        }
+        if floors
+            .first()
+            .is_some_and(|first| (f.start.z - first.elevation).abs() > 0.5)
+        {
+            distinct = true
+        }
+        let h = real(specification(s, e, None, c"'NetHeight'")) * s.scale;
+        floors.push(Floor {
+            source: e,
+            elevation: f.start.z,
+            attribute: z,
+            height: if h > 0. && h <= 1e5 { h } else { 0. },
+            has_placement: placed,
+            ..Default::default()
+        });
+    }
+    if floors.is_empty() {
+        floors.push(Floor::default())
+    }
+    for floor in &mut floors {
+        if !floor.has_placement || (!distinct && !eq(arg(floor.source, 9), c"$")) {
+            floor.elevation = floor.attribute;
         }
     }
-    return best;
+    crt_sort(&mut floors, |a, b| {
+        compare_measure(a.elevation, b.elevation)
+    });
+    let own = eq(arg(s.application, 2), c"'Open Architect'")
+        || !specification(s, s.project, Some(c"'O3HD_Plan'"), c"'PlanUnits'").is_null();
+    let mut kept = Vec::<Floor>::with_capacity(floors.len());
+    let mut base = 0;
+    for mut floor in floors {
+        if !own && used && !floor.source.is_null() && !floor.source.consumed() {
+            continue;
+        }
+        if kept
+            .last()
+            .is_some_and(|prev| floor.elevation - prev.elevation < if own { 0.01 } else { 12. })
+        {
+            floor.source.bind(ImportTarget::Level(kept.len() - 1));
+            continue;
+        }
+        let mut row = plan.append_entity(c"levels", None);
+        if row.view().is_null() {
+            return None;
+        }
+        floor.id = row.view().id().to_owned();
+        let mut name = [0; 1024];
+        label(arg(floor.source, 2), &mut name);
+        if name[0] == 0 {
+            label(arg(floor.source, 7), &mut name)
+        }
+        if name[0] == 0 {
+            let title = std::ffi::CString::new(format!("Floor {}", kept.len() + 1)).ok()?;
+            row.set_text(c"name", &title);
+        } else {
+            row.set_text(c"name", fixed_cstr(&name));
+        }
+        read_entity_id(&mut row, floor.source, c"ifcGuid");
+        floor.source.bind(ImportTarget::Level(kept.len()));
+        if !kept.is_empty() && floor.elevation.abs() < kept[base].elevation.abs() - 1e-6 {
+            base = kept.len()
+        }
+        kept.push(floor);
+    }
+    let origin = kept.get(base)?.elevation;
+    let mut levels = plan.field(c"levels");
+    for (i, floor) in kept.iter_mut().enumerate() {
+        let mut row = levels.at(i as i32);
+        floor.relative = floor.elevation - origin;
+        row.set_text(c"kind", if i < base { c"basement" } else { c"floor" });
+        row.set_number(c"elevation", floor.relative);
+    }
+    Some(Storeys(kept))
 }
 
 /// The most common value, taking the lowest one on a tie. Sorts the values.
@@ -7580,152 +7521,89 @@ fn common_measure(values: &mut [f64]) -> f64 {
     return value;
 }
 
-unsafe fn heights<'file>(p: *mut Json, floors: *mut Floor<'file>, n: i32) {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let cfg: *mut Json = settings(p);
-    let mut values: Vec<f64> = Vec::with_capacity(count(walls) as usize);
-    {
-        let mut i: i32 = 0;
-        while i < n {
+fn heights(mut plan: PlanEdit<'_>, floors: &mut [Floor<'_>]) {
+    let mut values = Vec::with_capacity(plan.view().field(c"walls").count() as usize);
+    for i in 0..floors.len() {
+        let floor = &floors[i];
+        values.clear();
+        for wall in plan.view().field(c"walls").children() {
+            if wall.is(c"levelId", &floor.id)
+                && !wall.is(c"kind", c"railing")
+                && wall.num(c"height") > 6.
             {
-                let l: *mut Floor = floors.offset(i as isize);
-                values.clear();
-                {
-                    let mut j: i32 = 0;
-                    while j < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, j);
-                            if (is(w, c"levelId".as_ptr().cast_mut(), id((*l).data)) as i32) != 0
-                                && !is(
-                                    w,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"railing".as_ptr().cast_mut(),
-                                )
-                                && num(w, c"height".as_ptr().cast_mut()) > 6.0f64
-                            {
-                                values.push(num(w, c"height".as_ptr().cast_mut()));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                let mut h: f64 = if (*l).height > 0.0f64 {
-                    (*l).height
-                } else {
-                    common_measure(&mut values)
-                };
-                if h < 1.0f64 {
-                    h = 96.0f64;
-                }
-                if i + 1 < n {
-                    let delta: f64 = (*l.offset(1isize)).elevation - (*l).elevation;
-                    if delta > 1.0f64 && delta <= 100000.0f64 {
-                        if (*l).height > 0.0f64 && h <= delta {
-                            (*l.offset(1isize)).slab = delta - h;
-                        } else if (*l.offset(1isize)).slab <= 0.0f64
-                            || (*l.offset(1isize)).slab >= delta
-                        {
-                            (*l.offset(1isize)).slab = if h <= delta && delta - h <= 36.0f64 {
-                                (delta - h)
-                            } else {
-                                fmin(12.0f64, delta * 0.12f64)
-                            };
-                        }
-                        h = delta - (*l.offset(1isize)).slab;
-                    }
-                }
-                setnum((*l).data, c"height".as_ptr().cast_mut(), h);
-                setnum(
-                    (*l).data,
-                    c"floorThickness".as_ptr().cast_mut(),
-                    if (*l).slab > 0.0f64 || i != 0 {
-                        (*l).slab
-                    } else {
-                        12.0f64
-                    },
-                );
-                if (is(
-                    (*l).data,
-                    c"kind".as_ptr().cast_mut(),
-                    c"floor".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                    && get(cfg, c"ceilingHeight".as_ptr().cast_mut()).is_null()
-                {
-                    setnum(cfg, c"ceilingHeight".as_ptr().cast_mut(), h);
-                }
+                values.push(wall.num(c"height"));
             }
-            i += 1;
+        }
+        let specified = floor.height > 0.;
+        let mut h = if specified {
+            floor.height
+        } else {
+            common_measure(&mut values)
+        };
+        if h < 1. {
+            h = 96.
+        }
+        let elevation = floor.elevation;
+        let slab = if floor.slab > 0. || i != 0 {
+            floor.slab
+        } else {
+            12.
+        };
+        if let Some(above) = floors.get_mut(i + 1) {
+            let delta = above.elevation - elevation;
+            if delta > 1. && delta <= 1e5 {
+                if specified && h <= delta {
+                    above.slab = delta - h
+                } else if above.slab <= 0. || above.slab >= delta {
+                    above.slab = if h <= delta && delta - h <= 36. {
+                        delta - h
+                    } else {
+                        12f64.min(delta * 0.12)
+                    }
+                }
+                h = delta - above.slab;
+            }
+        }
+        let mut row = plan.field(c"levels").into_at(i as i32);
+        row.set_number(c"height", h);
+        row.set_number(c"floorThickness", slab);
+        if row.view().is(c"kind", c"floor") && !plan.view().settings().has(c"ceilingHeight") {
+            plan.field(c"settings").set_number(c"ceilingHeight", h);
         }
     }
-    restack(p);
-    {
-        let mut i: i32 = 0;
-        while i < 2 {
-            {
-                values.clear();
-                {
-                    let mut j: i32 = 0;
-                    while j < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, j);
-                            if !get(w, c"_external".as_ptr().cast_mut()).is_null()
-                                && (flag(w, c"_external".as_ptr().cast_mut()) as i32)
-                                    == ((i != 0) as i32)
-                            {
-                                values.push(num(w, c"thickness".as_ptr().cast_mut()));
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                let width: f64 = common_measure(&mut values);
-                if width > 0.0f64 {
-                    setnum(
-                        cfg,
-                        if i != 0 {
-                            c"exteriorWallThickness".as_ptr().cast_mut()
-                        } else {
-                            c"interiorWallThickness".as_ptr().cast_mut()
-                        },
-                        width,
-                    );
-                }
-                {
-                    let mut j: i32 = 0;
-                    'cycle5: while j < count(walls) {
-                        {
-                            let w: *mut Json = at(walls, j);
-                            if get(w, c"_external".as_ptr().cast_mut()).is_null()
-                                || (flag(w, c"_external".as_ptr().cast_mut()) as i32)
-                                    != ((i != 0) as i32)
-                            {
-                                {
-                                    j += 1;
-                                    continue 'cycle5;
-                                }
-                            }
-                            if ((*text(w, c"typeId".as_ptr().cast_mut()) as i32) != 0
-                                && fabs(width - num(w, c"thickness".as_ptr().cast_mut()))
-                                    < 0.001f64)
-                            {
-                                setstr(
-                                    cfg,
-                                    if i != 0 {
-                                        c"exteriorWallType".as_ptr().cast_mut()
-                                    } else {
-                                        c"interiorWallType".as_ptr().cast_mut()
-                                    },
-                                    text(w, c"typeId".as_ptr().cast_mut()),
-                                );
-                            }
-                            unset(w, c"_external".as_ptr().cast_mut());
-                        }
-                        j += 1;
-                    }
-                }
+    stack_levels(&mut plan.field(c"levels"));
+    for (ext, thickness, kind) in [
+        (false, c"interiorWallThickness", c"interiorWallType"),
+        (true, c"exteriorWallThickness", c"exteriorWallType"),
+    ] {
+        values.clear();
+        let mut walls = plan.field(c"walls");
+        for wall in walls
+            .view()
+            .children()
+            .filter(|w| w.has(c"_external") && w.flag(c"_external") == ext)
+        {
+            values.push(wall.num(c"thickness"));
+        }
+        let width = common_measure(&mut values);
+        let mut selected = None;
+        for i in 0..walls.view().count() {
+            let mut wall = walls.at(i);
+            let w = wall.view();
+            if !w.has(c"_external") || w.flag(c"_external") != ext {
+                continue;
             }
-            i += 1;
+            if !w.text(c"typeId").is_empty() && (width - w.num(c"thickness")).abs() < 0.001 {
+                selected = Some(w.text(c"typeId").to_owned());
+            }
+            wall.unset(c"_external");
+        }
+        let mut cfg = plan.field(c"settings");
+        if width > 0. {
+            cfg.set_number(thickness, width)
+        }
+        if let Some(id) = selected {
+            cfg.set_text(kind, &id)
         }
     }
 }
@@ -8116,9 +7994,12 @@ unsafe fn read_assembly<'file>(
     if set.is_null() || !isa(set, c"IFCMATERIALLAYERSET") {
         return null_mut::<Json>();
     }
-    if !set.object().is_null() {
-        (*thickness) = type_width(set.object());
-        return set.object();
+    if let ImportTarget::Assembly(index) = set.target() {
+        let row = at(get(p, c"wallTypes".as_ptr().cast_mut()), index);
+        if !row.is_null() {
+            *thickness = type_width(row)
+        }
+        return row;
     }
     let list: Value<'file> = arg(set, 0);
     let mut total: f64 = 0.0f64;
@@ -8223,12 +8104,18 @@ unsafe fn read_assembly<'file>(
     let old: *mut Json = find_id(types, &raw mut key as *mut i8);
     if !old.is_null() {
         drop(type_);
-        set.set_object(old);
+        if let Some(index) = PlanRef::from_raw(types).child_index(old) {
+            set.bind(ImportTarget::Assembly(index))
+        }
         return old;
     }
     setstr(type_, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-    set.set_object(push(types, type_));
-    return type_;
+    let pos = count(types);
+    let result = push(types, type_);
+    if !result.is_null() {
+        set.bind(ImportTarget::Assembly(pos))
+    }
+    result
 }
 
 /// The long side of the smallest box around an outline. It points along the
@@ -8316,7 +8203,7 @@ unsafe fn import_wall<'file>(
     p: *mut Json,
     e: Entity<'file>,
     g: &Geometry<'file>,
-    floor0: *mut Floor<'file>,
+    floor0: &Floor<'file>,
 ) -> bool {
     let mut axis: Vec<V> = wall_path(s, e, g.f);
     let mut n: i32 = axis.len() as i32;
@@ -8461,10 +8348,16 @@ unsafe fn import_wall<'file>(
                         continue 'cycle4;
                     }
                 }
-                let obj: *mut Json = create(p, c"walls".as_ptr().cast_mut(), id((*floor0).data));
-                if e.object().is_null() {
-                    e.set_object(obj);
-                    read_id(obj, e, c"ifcGuid".as_ptr().cast_mut());
+                let obj: *mut Json = create(
+                    p,
+                    c"walls".as_ptr().cast_mut(),
+                    floor0.id.as_ptr().cast_mut(),
+                );
+                if !matches!(e.target(), ImportTarget::Wall(_)) && !obj.is_null() {
+                    e.bind(ImportTarget::Wall(
+                        count(get(p, c"walls".as_ptr().cast_mut())) - 1,
+                    ));
+                    read_entity_id(&mut PlanEdit::from_raw(obj), e, c"ifcGuid");
                 }
                 setpt(obj, c"a".as_ptr().cast_mut(), axis[(i - 1) as usize]);
                 setpt(obj, c"b".as_ptr().cast_mut(), axis[i as usize]);
@@ -8475,8 +8368,8 @@ unsafe fn import_wall<'file>(
                     if g.height > 0.0f64 {
                         g.height
                     } else {
-                        (if (*floor0).height > 0.0f64 {
-                            (*floor0).height
+                        (if floor0.height > 0.0f64 {
+                            floor0.height
                         } else {
                             96.0f64
                         })
@@ -8529,7 +8422,7 @@ unsafe fn import_wall<'file>(
             i += 1;
         }
     }
-    return (e.object() != (null_mut::<c_void>() as *mut Json));
+    matches!(e.target(), ImportTarget::Wall(_))
 }
 
 #[repr(C)]
@@ -8801,7 +8694,7 @@ unsafe fn import_space<'file>(
     p: *mut Json,
     e: Entity<'file>,
     g: &Geometry<'file>,
-    l: *mut Floor<'file>,
+    l: &Floor<'file>,
     rooms: *mut Faces,
 ) -> bool {
     if (*rooms).n == 0 {
@@ -8882,7 +8775,7 @@ unsafe fn import_space<'file>(
     let tag: *mut Json = if !platform.is_null() {
         platform
     } else {
-        create(p, c"roomTags".as_ptr().cast_mut(), id((*l).data))
+        create(p, c"roomTags".as_ptr().cast_mut(), l.id.as_ptr().cast_mut())
     };
     (*(*rooms).room.offset(i as isize)).tag = tag;
     setpt(tag, c"at".as_ptr().cast_mut(), pos);
@@ -8892,7 +8785,7 @@ unsafe fn import_space<'file>(
     if (*kind as i32) != 0 && platform.is_null() {
         setstr(tag, c"type".as_ptr().cast_mut(), kind);
     }
-    read_id(tag, e, c"ifcGuid".as_ptr().cast_mut());
+    read_entity_id(&mut PlanEdit::from_raw(tag), e, c"ifcGuid");
     return true;
 }
 
@@ -8900,7 +8793,7 @@ unsafe fn import_stair<'file>(
     s: &mut Step<'file>,
     p: *mut Json,
     e: Entity<'file>,
-    l: *mut Floor<'file>,
+    l: &Floor<'file>,
 ) -> bool {
     let stair: *mut Json = node(OBJECT);
     let known: bool = read_design(s, e, stair, STAIR_DESIGN);
@@ -8926,9 +8819,13 @@ unsafe fn import_stair<'file>(
         drop(stair);
         return false;
     }
-    setstr(stair, c"levelId".as_ptr().cast_mut(), id((*l).data));
+    setstr(
+        stair,
+        c"levelId".as_ptr().cast_mut(),
+        l.id.as_ptr().cast_mut(),
+    );
     assign_entity_id(stair, c"stairs".as_ptr().cast_mut());
-    read_id(stair, e, c"ifcGuid".as_ptr().cast_mut());
+    read_entity_id(&mut PlanEdit::from_raw(stair), e, c"ifcGuid");
     push(ensure(p, c"stairs".as_ptr().cast_mut(), ARRAY), stair);
     return true;
 }
@@ -8955,7 +8852,7 @@ unsafe fn import_pier<'file>(
     p: *mut Json,
     e: Entity<'file>,
     g: &Geometry<'file>,
-    l: *mut Floor<'file>,
+    l: &Floor<'file>,
 ) -> bool {
     if !g.profile
         || !g.holes.is_null()
@@ -8995,7 +8892,7 @@ unsafe fn import_pier<'file>(
             i += 1;
         }
     }
-    let o: *mut Json = create(p, c"piers".as_ptr().cast_mut(), id((*l).data));
+    let o: *mut Json = create(p, c"piers".as_ptr().cast_mut(), l.id.as_ptr().cast_mut());
     setxy(o, size.center);
     setstr(
         o,
@@ -9011,14 +8908,14 @@ unsafe fn import_pier<'file>(
     setnum(
         o,
         c"top".as_ptr().cast_mut(),
-        (g.body.start.z + g.height) - (*l).elevation,
+        (g.body.start.z + g.height) - l.elevation,
     );
     setnum(
         o,
         c"rotation".as_ptr().cast_mut(),
         atan2(size.u.y, size.u.x),
     );
-    read_id(o, e, c"ifcGuid".as_ptr().cast_mut());
+    read_entity_id(&mut PlanEdit::from_raw(o), e, c"ifcGuid");
     import_finish(s, p, e, o, c"body".as_ptr().cast_mut());
     return true;
 }
@@ -9141,7 +9038,7 @@ unsafe fn import_slab<'file>(
     p: *mut Json,
     e: Entity<'file>,
     g: &Geometry<'file>,
-    l: *mut Floor<'file>,
+    l: &mut Floor<'file>,
 ) -> bool {
     let roof: bool = (eq(arg(e, 8), c".ROOF.") as i32) != 0
         || (isa(e.link(Relation::Parent), c"IFCROOF") as i32) != 0;
@@ -9152,7 +9049,7 @@ unsafe fn import_slab<'file>(
         && ((eq(arg(e, 4), c"'Deck Room'") as i32) != 0
             || (eq(arg(e, 4), c"'Porch Room'") as i32) != 0)
     {
-        let tag: *mut Json = create(p, c"roomTags".as_ptr().cast_mut(), id((*l).data));
+        let tag: *mut Json = create(p, c"roomTags".as_ptr().cast_mut(), l.id.as_ptr().cast_mut());
         let cfg: *mut Json = ensure(tag, c"deck".as_ptr().cast_mut(), OBJECT);
         setpt(tag, c"at".as_ptr().cast_mut(), outline_label(&g.points));
         setstr(
@@ -9164,12 +9061,12 @@ unsafe fn import_slab<'file>(
                 c"deck".as_ptr().cast_mut()
             },
         );
-        read_id(tag, e, c"ifcPlatformGuid".as_ptr().cast_mut());
+        read_entity_id(&mut PlanEdit::from_raw(tag), e, c"ifcPlatformGuid");
         read_design(s, e, cfg, DECK_DESIGN);
         setnum(
             cfg,
             c"height".as_ptr().cast_mut(),
-            (g.body.start.z + g.height) - (*l).elevation,
+            (g.body.start.z + g.height) - l.elevation,
         );
         import_finish(s, p, e, tag, c"floor".as_ptr().cast_mut());
         return true;
@@ -9183,8 +9080,8 @@ unsafe fn import_slab<'file>(
     }
     if !roof && !deck && !paved && !foundation {
         if eq(arg(e, 8), c".FLOOR.") {
-            if (*l).slab == 0.0 {
-                (*l).slab = g.height;
+            if l.slab == 0.0 {
+                l.slab = g.height;
             }
             return true;
         }
@@ -9217,10 +9114,10 @@ unsafe fn import_slab<'file>(
         (if (paved as i32) != 0 {
             null_mut::<i8>()
         } else {
-            id((*l).data)
+            l.id.as_ptr().cast_mut()
         }),
     );
-    read_id(obj, e, c"ifcGuid".as_ptr().cast_mut());
+    read_entity_id(&mut PlanEdit::from_raw(obj), e, c"ifcGuid");
     let list: *mut Json = put(
         obj,
         if (roof as i32) != 0 {
@@ -9259,9 +9156,8 @@ unsafe fn import_slab<'file>(
         setnum(
             obj,
             c"baseHeight".as_ptr().cast_mut(),
-            (top + (dot(sub(base, flat(g.body.start)), up) * pitch) / 12.0f64
-                + num((*l).data, c"elevation".as_ptr().cast_mut()))
-                - (*l).elevation,
+            (top + (dot(sub(base, flat(g.body.start)), up) * pitch) / 12.0f64 + l.relative)
+                - l.elevation,
         );
         setnum(obj, c"pitch".as_ptr().cast_mut(), pitch);
         setstr(
@@ -9272,12 +9168,12 @@ unsafe fn import_slab<'file>(
         read_design(s, e, obj, PLANE_DESIGN);
         profile_cuts(s, g, obj, null_mut::<Json>());
     } else if foundation {
-        setnum(obj, c"top".as_ptr().cast_mut(), top - (*l).elevation);
+        setnum(obj, c"top".as_ptr().cast_mut(), top - l.elevation);
         read_design(s, e, obj, SLAB_DESIGN);
         import_finish(s, p, e, obj, c"surface".as_ptr().cast_mut());
         profile_cuts(s, g, obj, p);
     } else if deck {
-        setnum(obj, c"height".as_ptr().cast_mut(), top - (*l).elevation);
+        setnum(obj, c"height".as_ptr().cast_mut(), top - l.elevation);
         setstr(
             obj,
             c"kind".as_ptr().cast_mut(),
@@ -9331,7 +9227,7 @@ unsafe fn import_object<'file>(
     p: *mut Json,
     e: Entity<'file>,
     g: &Geometry<'file>,
-    mut l: *mut Floor<'file>,
+    l: &Floor<'file>,
 ) -> bool {
     let mut size: Extents = extents(&g.points, unit(flat(g.f.x)));
     if size.width <= 0.0f64
@@ -9343,7 +9239,7 @@ unsafe fn import_object<'file>(
         return false;
     }
     if (isa(e, c"IFCBEAM") as i32) != 0 || (isa(e, c"IFCBEAMSTANDARDCASE") as i32) != 0 {
-        let beam: *mut Json = create(p, c"beams".as_ptr().cast_mut(), id((*l).data));
+        let beam: *mut Json = create(p, c"beams".as_ptr().cast_mut(), l.id.as_ptr().cast_mut());
         if size.depth > size.width {
             size = extents(&g.points, perp(size.u));
         }
@@ -9361,10 +9257,10 @@ unsafe fn import_object<'file>(
         setnum(
             beam,
             c"top".as_ptr().cast_mut(),
-            (g.body.start.z + g.height) - (*l).elevation,
+            (g.body.start.z + g.height) - l.elevation,
         );
         setnum(beam, c"width".as_ptr().cast_mut(), size.depth);
-        read_id(beam, e, c"ifcGuid".as_ptr().cast_mut());
+        read_entity_id(&mut PlanEdit::from_raw(beam), e, c"ifcGuid");
         return true;
     }
     let mut tag: [i8; 1024] = [0; 1024];
@@ -9381,18 +9277,12 @@ unsafe fn import_object<'file>(
             c"Plants".as_ptr().cast_mut(),
             6usize,
         ) == 0;
-    if plant {
-        l = null_mut::<Floor>();
-    }
-    let obj: *mut Json = create(
-        p,
-        c"objects".as_ptr().cast_mut(),
-        id(if !l.is_null() {
-            (*l).data
-        } else {
-            site_floor(p)
-        }),
-    );
+    let level = if plant {
+        id(site_floor(p))
+    } else {
+        l.id.as_ptr().cast_mut()
+    };
+    let obj = create(p, c"objects".as_ptr().cast_mut(), level);
     setstr(
         obj,
         c"catalogId".as_ptr().cast_mut(),
@@ -9419,13 +9309,13 @@ unsafe fn import_object<'file>(
     setnum(
         obj,
         c"elevation".as_ptr().cast_mut(),
-        if !l.is_null() {
-            (g.body.start.z - (*l).elevation)
+        if !plant {
+            (g.body.start.z - l.elevation)
         } else {
             0.0f64
         },
     );
-    read_id(obj, e, c"ifcGuid".as_ptr().cast_mut());
+    read_entity_id(&mut PlanEdit::from_raw(obj), e, c"ifcGuid");
     return true;
 }
 
@@ -9443,7 +9333,7 @@ unsafe fn import_fence<'file>(s: &mut Step<'file>, p: *mut Json, e: Entity<'file
         return false;
     }
     assign_entity_id(obj, c"fences".as_ptr().cast_mut());
-    read_id(obj, e, c"ifcGuid".as_ptr().cast_mut());
+    read_entity_id(&mut PlanEdit::from_raw(obj), e, c"ifcGuid");
     push(ensure(p, c"fences".as_ptr().cast_mut(), ARRAY), obj);
     return true;
 }
@@ -9510,8 +9400,7 @@ unsafe fn import_opening<'file>(
     s: &mut Step<'file>,
     p: *mut Json,
     e: Entity<'file>,
-    floors: *mut Floor<'file>,
-    n: i32,
+    floors: &Storeys<'file>,
 ) -> bool {
     let door: bool = door_item(e);
     let window: bool = window_item(e);
@@ -9531,10 +9420,9 @@ unsafe fn import_opening<'file>(
         } else {
             Entity::default()
         });
-    let mut wall: *mut Json = if !anchor.is_null() {
-        anchor.object()
-    } else {
-        null_mut::<Json>()
+    let mut wall = match anchor.target() {
+        ImportTarget::Wall(index) => at(get(p, c"walls".as_ptr().cast_mut()), index),
+        _ => null_mut(),
     };
     if fill.is_null() && wall.is_null() {
         return false;
@@ -9568,12 +9456,7 @@ unsafe fn import_opening<'file>(
     {
         return false;
     }
-    let l: *mut Floor = floor_of(
-        if !wall.is_null() { anchor } else { e },
-        floors,
-        n,
-        g.body.start.z,
-    );
+    let l = floors.floor(if !wall.is_null() { anchor } else { e }, g.body.start.z);
     let seek_dir: bool = g.n() >= 2 && wall.is_null();
     let mut u: V = if !wall.is_null() {
         unit(vec(wall))
@@ -9596,7 +9479,7 @@ unsafe fn import_opening<'file>(
     if width < 0.1f64 || width > 100000.0f64 || height < 0.1f64 || height > 100000.0f64 {
         return false;
     }
-    let mut sill: f64 = g.body.start.z - (*l).elevation;
+    let mut sill: f64 = g.body.start.z - l.elevation;
     if fill.is_null()
         && (height < 60.0f64 || sill >= 6.0f64)
         && !eq(arg(s.application, 2), c"'Open Architect'")
@@ -9617,7 +9500,7 @@ unsafe fn import_opening<'file>(
             'cycle1: while i < count(walls) {
                 {
                     let w: *mut Json = at(walls, i);
-                    if (!is(w, c"levelId".as_ptr().cast_mut(), id((*l).data))
+                    if (!is(w, c"levelId".as_ptr().cast_mut(), l.id.as_ptr().cast_mut())
                         || ((seek_dir as i32) != 0 && fabs(dot(u, unit(vec(w)))) < 0.9f64))
                     {
                         {
@@ -9696,7 +9579,7 @@ unsafe fn import_opening<'file>(
     {
         setstr(o, c"style".as_ptr().cast_mut(), &raw mut style as *mut i8);
     }
-    read_id(o, e, c"ifcGuid".as_ptr().cast_mut());
+    read_entity_id(&mut PlanEdit::from_raw(o), e, c"ifcGuid");
     if door {
         let mut f: Frame = IDENTITY;
         placement(s, &mut f, link_to(s, fill, 5), 0);
@@ -9784,7 +9667,6 @@ fn is_opening<'file>(e: Entity<'file>) -> bool {
 }
 
 unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -> bool {
-    let mut floors: [Floor; 256] = [Floor::default(); 256];
     setnum(p, c"version".as_ptr().cast_mut(), 2.0f64);
     put(p, c"walls".as_ptr().cast_mut(), node(ARRAY));
     put(p, c"wallTypes".as_ptr().cast_mut(), node(ARRAY));
@@ -9792,11 +9674,10 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
     if !relationships(s, unsafe { PlanEdit::from_raw(p) }) {
         return false;
     }
-    let n: i32 = storeys(s, p, &raw mut floors as *mut Floor);
-    let mut products: i32 = 0;
-    if n == 0 {
+    let Some(mut floors) = storeys(s, PlanEdit::from_raw(p)) else {
         return false;
-    }
+    };
+    let mut products = 0;
     {
         let mut i: i32 = 0;
         'cycle1: while i < item_count(s) {
@@ -9818,15 +9699,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
                 }
                 let mut g: Geometry = Geometry::default();
                 let ok: bool = read_geometry(s, e, &mut g);
-                if !ok
-                    || !import_wall(
-                        s,
-                        p,
-                        e,
-                        &g,
-                        floor_of(e, &raw mut floors as *mut Floor, n, g.f.start.z),
-                    )
-                {
+                if !ok || !import_wall(s, p, e, &g, floors.floor(e, g.f.start.z)) {
                     omit_item(s, e);
                     *skipped += 1;
                 } else {
@@ -9908,7 +9781,7 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
                 {
                     return false;
                 }
-                let l: *mut Floor = floor_of(e, &raw mut floors as *mut Floor, n, g.body.start.z);
+                let l = floors.floor_mut(e, g.body.start.z);
                 if stair {
                     e.set_consumed(import_stair(s, p, e, l));
                 } else if g.n() >= 3 {
@@ -9931,8 +9804,8 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
             i += 1;
         }
     }
-    heights(p, &raw mut floors as *mut Floor, n);
-    let mut rooms: Vec<Option<Faces>> = vec![None; n as usize];
+    heights(PlanEdit::from_raw(p), &mut floors.0);
+    let mut rooms: Vec<Option<Faces>> = vec![None; floors.0.len()];
     let mut ok: bool = true;
     {
         let mut i: i32 = 0;
@@ -9960,18 +9833,17 @@ unsafe fn convert<'file>(s: &mut Step<'file>, p: *mut Json, skipped: &mut i32) -
                     break 'cycle3;
                 }
                 if !isa(e, c"IFCSPACE") {
-                    e.set_consumed(import_opening(s, p, e, &raw mut floors as *mut Floor, n));
+                    e.set_consumed(import_opening(s, p, e, &floors));
                     if !e.consumed() {
                         *skipped += 1;
                     }
                 } else {
                     let mut g: Geometry = Geometry::default();
                     if read_geometry(s, e, &mut g) {
-                        let l: *mut Floor =
-                            floor_of(e, &raw mut floors as *mut Floor, n, g.f.start.z);
-                        let j: i32 = l.offset_from(&raw mut floors as *mut Floor) as i32;
+                        let j = floors.locate(e, g.f.start.z);
+                        let l = &floors.0[j];
                         let found =
-                            rooms[j as usize].get_or_insert_with(|| detect(p, id((*l).data)));
+                            rooms[j].get_or_insert_with(|| detect(p, l.id.as_ptr().cast_mut()));
                         s.vertices += g.n();
                         e.set_consumed(import_space(s, p, e, &g, l, found));
                     }
@@ -10452,6 +10324,55 @@ mod tests {
         }
         assert_eq!(step.omissions.len(), 25);
         assert_eq!(step.omissions[24].0, "Other");
+    }
+
+    #[test]
+    fn imported_floors_merge_nearby_levels_and_reuse_their_locations() {
+        let bytes = file(
+            "",
+            concat!(
+                "#1=IFCBUILDINGSTOREY('1',$,'Main',$,$,$,$,$,.ELEMENT.,0.);",
+                "#2=IFCBUILDINGSTOREY('2',$,'Lower',$,$,$,$,$,.ELEMENT.,-120.);",
+                "#3=IFCBUILDINGSTOREY('3',$,'Near',$,$,$,$,$,.ELEMENT.,4.);",
+                "#4=IFCBUILDINGSTOREY('4',$,'Upper',$,$,$,$,$,.ELEMENT.,108.);",
+                "#5=IFCWALL();"
+            ),
+        );
+        let index = part21::parse(&bytes).unwrap();
+        let mut s = Step::start(&index, 500);
+        s.scale = 1.;
+        let mut plan = json::Owned::empty_object();
+        plan.edit().ensure_object(c"settings");
+        let mut levels = storeys(&s, plan.edit()).unwrap();
+        let wall = s.item(4);
+        assert_eq!(levels.0.len(), 3);
+        assert_eq!(levels.locate(wall, -10.), 0);
+        assert_eq!(levels.locate(wall, 160.), 2);
+        wall.connect(Relation::Level, s.item(2));
+        assert_eq!(levels.locate(wall, -300.), 1);
+        let row = plan.edit().into_field(c"levels");
+        assert_eq!(row.view().at(0).text(c"kind"), c"basement");
+        assert_eq!(row.view().at(1).text(c"name"), c"Main");
+        assert_eq!(row.view().at(2).text(c"name"), c"Upper");
+        levels.0[1].height = 100.;
+        heights(plan.edit(), &mut levels.0);
+        let rows = plan.view().field(c"levels");
+        assert_eq!(rows.at(1).num(c"height"), 100.);
+        assert_eq!(rows.at(2).num(c"floorThickness"), 8.);
+        assert_eq!(rows.at(2).num(c"elevation"), 108.);
+    }
+
+    #[test]
+    fn imported_floor_table_rejects_a_257th_storey_before_installation() {
+        let rows = (1..=257)
+            .map(|n| format!("#{n}=IFCBUILDINGSTOREY();"))
+            .collect::<String>();
+        let source = file("", &rows);
+        let index = part21::parse(&source).unwrap();
+        let step = Step::start(&index, 500);
+        let mut plan = json::Owned::empty_object();
+        assert!(storeys(&step, plan.edit()).is_none());
+        assert!(!plan.view().has(c"levels"));
     }
 
     #[test]
