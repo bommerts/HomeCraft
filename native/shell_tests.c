@@ -2638,6 +2638,18 @@ static void selector_refresh(HWND box) {
     put(plan(), "layerSets", saved);
     tools_refresh();
 }
+static LRESULT CALLBACK change_config_during_drag(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                                   UINT_PTR token, DWORD_PTR data) {
+    if (msg == RB_GETBANDINFOW) {
+        CHECK(RemoveWindowSubclass(h, change_config_during_drag, token));
+        *(bool *)data = true;
+        setstr(app.prefs, "toolbarConfig", "extended");
+        NMHDR nested = {h, 0, RBN_ENDDRAG};
+        CHECK(!tools_notify(&nested));
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 static void toolbar_commands(void) {
     command(NEW_PLAN);
     command(BAR_CONFIG);
@@ -2660,6 +2672,20 @@ static void toolbar_commands(void) {
                            .cchTextMax = COUNT(label),
                            .iItem = btn.idCommand};
     CHECK(tools_notify(&tip.hdr) && wcsstr(label, L"Straight Interior Wall"));
+    // A stale control cannot use a command number belonging to another toolbar.
+    tip.hdr.hwndFrom = band_control(host, 0);
+    CHECK(tip.hdr.hwndFrom && tip.hdr.hwndFrom != arch);
+    label[0] = L'?';
+    CHECK(!tools_notify(&tip.hdr) && label[0] == L'?');
+    tip.hdr.hwndFrom = arch;
+    tip.cchTextMax = 1;
+    label[1] = L'!';
+    CHECK(tools_notify(&tip.hdr) && !label[0] && label[1] == L'!');
+    tip.cchTextMax = 2;
+    label[2] = L'!';
+    CHECK(tools_notify(&tip.hdr) && label[0] == L'S' && !label[1] && label[2] == L'!');
+    tip.cchTextMax = 0;
+    CHECK(!tools_notify(&tip.hdr) && label[0] == L'S');
     NMTBHOTITEM hot = {.hdr = {arch, 0, TBN_HOTITEMCHANGE}, .idNew = btn.idCommand};
     tools_notify(&hot.hdr);
     CHECK(status_has(L"partitions"));
@@ -2739,6 +2765,12 @@ static void toolbar_commands(void) {
     host = bars_host();
     CHECK(SendMessageW(host, RB_MOVEBAND, 0, 1));
     NMHDR end = {host, 0, RBN_ENDDRAG};
+    uint64_t before_drag = json_stamp(0, get(app.prefs, "toolbarArrangement"));
+    bool switched = false;
+    CHECK(SetWindowSubclass(host, change_config_during_drag, 367, (DWORD_PTR)&switched));
+    CHECK(tools_notify(&end) && switched);
+    CHECK(before_drag == json_stamp(0, get(app.prefs, "toolbarArrangement")));
+    setstr(app.prefs, "toolbarConfig", "default");
     CHECK(tools_notify(&end));
     Json *saved = get(get(app.prefs, "toolbarArrangement"), "default|plan");
     CHECK(count(saved) && SAME(str(at(at(saved, 0), 0)), "edit"));

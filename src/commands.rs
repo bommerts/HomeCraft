@@ -760,7 +760,7 @@ pub unsafe extern "C" fn command_id(name: *mut i8) -> i32 {
     )
 }
 
-fn action_label(library: PlanRef<'_>, cmd: i32) -> &CStr {
+pub(crate) fn action_label(library: PlanRef<'_>, cmd: i32) -> &CStr {
     if cmd >= LIBRARY_ITEM {
         let items = library.field(c"items");
         if cmd - LIBRARY_ITEM < items.count() {
