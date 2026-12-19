@@ -2271,23 +2271,39 @@ impl TemplatePreview {
     }
 }
 
+/// # Safety
+/// The owner and editor must be live on the UI thread. A prompt may
+/// dispatch edits to the profile before control returns here.
 unsafe fn forget_defaults(h: *mut c_void, metric: bool) {
-    if native_prompt(
-        h,
-        wide_ptr!("Forget saved defaults for this unit system?"),
-        wide_ptr!("My Defaults"),
-        ((4 | 32) | 256) as u32,
-    ) != 6
+    let key = saved_field(metric);
+    let revision = unsafe {
+        inspect_templates(|src| {
+            src.profile
+                .has(key)
+                .then(|| TemplateRevision::capture(src.profile))
+        })
+    };
+    let Some(revision) = revision else {
+        return;
+    };
+    if unsafe {
+        native_prompt(
+            h,
+            wide_ptr!("Forget saved defaults for this unit system?"),
+            wide_ptr!("My Defaults"),
+            4 | 32 | 256,
+        )
+    } != 6
+        || !unsafe { revision.current() }
     {
         return;
     }
-    let Some(mut next) = PlanRef::from_raw(app().templates.get()).duplicate() else {
+    let Some(mut next) = (unsafe { inspect_templates(|src| src.profile.duplicate()) }) else {
         return;
     };
-    next.edit()
-        .unset(if metric { c"metric" } else { c"imperial" });
-    if !store_templates(next) {
-        template_error();
+    next.edit().unset(key);
+    if !unsafe { store_templates(next) } {
+        unsafe { template_error() };
     }
 }
 
@@ -2392,110 +2408,138 @@ pub unsafe extern "C" fn template_preferences_edit(
     );
 }
 
-unsafe fn manage_defaults(h: *mut c_void, metric: bool) {
-    let key: *mut i8 = if (metric as i32) != 0 {
-        c"metric".as_ptr().cast_mut()
+fn saved_field(metric: bool) -> &'static CStr {
+    if metric {
+        c"metric"
     } else {
-        c"imperial".as_ptr().cast_mut()
-    };
-    let mine: *mut Json = get(app().templates.get(), key);
-    let rows: *mut Json = node(ARRAY);
-    list_row(
-        rows,
-        c"Save current settings as My Defaults..."
-            .as_ptr()
-            .cast_mut(),
-        if (metric_plan(plan()) as i32) != 0 {
-            c"Save the open metric plan's settings and wall types."
-                .as_ptr()
-                .cast_mut()
-        } else {
-            c"Save the open U.S. plan's settings and wall types."
-                .as_ptr()
-                .cast_mut()
-        },
-    );
-    list_row(
-        rows,
-        c"Import My Defaults...".as_ptr().cast_mut(),
-        c"Read a plan or defaults file from another computer."
-            .as_ptr()
-            .cast_mut(),
-    );
-    list_row(
-        rows,
-        c"Export current settings...".as_ptr().cast_mut(),
-        if (metric_plan(plan()) as i32) != 0 {
-            c"Save the metric settings without the drawing."
-                .as_ptr()
-                .cast_mut()
-        } else {
-            c"Save the U.S. settings without the drawing."
-                .as_ptr()
-                .cast_mut()
-        },
-    );
-    list_row(
-        rows,
-        c"Reset plan to factory settings...".as_ptr().cast_mut(),
-        c"Keep the drawing and restore the original settings for this plan's units."
-            .as_ptr()
-            .cast_mut(),
-    );
+        c"imperial"
+    }
+}
+
+fn defaults_menu(drawing: PlanRef<'_>, profile: PlanRef<'_>, metric: bool) -> ChoicePrompt {
+    let current = uses_metric(drawing);
+    let mine = profile.field(saved_field(metric));
+    let mut rows = vec![
+        ListChoice::new(
+            c"Save current settings as My Defaults...",
+            if current {
+                c"Save the open metric plan's settings and wall types."
+            } else {
+                c"Save the open U.S. plan's settings and wall types."
+            },
+            0,
+            true,
+        ),
+        ListChoice::new(
+            c"Import My Defaults...",
+            c"Read a plan or defaults file from another computer.",
+            1,
+            true,
+        ),
+        ListChoice::new(
+            c"Export current settings...",
+            if current {
+                c"Save the metric settings without the drawing."
+            } else {
+                c"Save the U.S. settings without the drawing."
+            },
+            2,
+            true,
+        ),
+        ListChoice::new(
+            c"Reset plan to factory settings...",
+            c"Keep the drawing and restore the original settings for this plan's units.",
+            3,
+            true,
+        ),
+    ];
     if !mine.is_null() {
-        list_row(
-            rows,
-            c"Export My Defaults...".as_ptr().cast_mut(),
-            text(mine, c"saved".as_ptr().cast_mut()),
-        );
-        list_row(
-            rows,
-            c"Forget My Defaults...".as_ptr().cast_mut(),
-            text(mine, c"saved".as_ptr().cast_mut()),
-        );
-        if (metric_plan(plan()) as i32) == (metric as i32) {
-            list_row(
-                rows,
-                c"Apply My Defaults to this plan".as_ptr().cast_mut(),
-                c"Keep the current drawing. Undo restores the previous settings."
-                    .as_ptr()
-                    .cast_mut(),
-            );
+        rows.push(ListChoice::new(
+            c"Export My Defaults...",
+            mine.text(c"saved"),
+            4,
+            true,
+        ));
+        rows.push(ListChoice::new(
+            c"Forget My Defaults...",
+            mine.text(c"saved"),
+            5,
+            true,
+        ));
+        if current == metric {
+            rows.push(ListChoice::new(
+                c"Apply My Defaults to this plan",
+                c"Keep the current drawing. Undo restores the previous settings.",
+                6,
+                true,
+            ));
         }
     }
-    let choice: i32 = ChoicePrompt::read(
-        if (metric as i32) != 0 {
+    ChoicePrompt::new(
+        if metric {
             wide_str!("My Defaults (Metric)")
         } else {
             wide_str!("My Defaults (U.S.)")
         },
-        PlanRef::from_raw(rows),
+        rows,
         0,
         wide_str!("Continue"),
     )
-    .show(h);
-    drop(rows);
-    if  choice == 0  {
-confirm_save_defaults(h,settings_snapshot(PlanRef::from_raw(plan())),false);
 }
-else if  choice == 1  {
-read_template(h,TemplateImport::MyDefaults);
-}
-else if  choice == 2  {
-export_defaults(false, metric);
-}
-else if   choice == 3  &&  native_prompt(h, wide_ptr!("Restore factory defaults for this plan's units? Existing objects will stay in the plan."), wide_ptr!("Default Settings"),  ((4 | 32) | 256) as u32 ) == 6   {
-changed(reset_plan_settings(plan(), false));
-}
-else if  choice == 4  {
-export_defaults(true, metric);
-}
-else if  choice == 5  {
-forget_defaults(h, metric);
-}
-else if   choice == 6  &&  (reset_plan_settings(plan(), true) as i32) != 0   {
-changed(true);
-}
+
+/// # Safety
+/// Run on the UI thread with the picker and the editor's current drawing.
+/// Never carry a borrow of the library or document into a child dialog.
+unsafe fn manage_defaults(window: DialogWindow<'_>, metric: bool) {
+    let h = window.handle;
+    let (revision, menu) = unsafe {
+        inspect_templates(|src| {
+            (
+                TemplateRevision::capture(src.profile),
+                defaults_menu(PlanRef::from_raw(plan()), src.profile, metric),
+            )
+        })
+    };
+    let choice = unsafe { menu.show(h) };
+    if !window.is_live() || !unsafe { revision.current() } {
+        return;
+    }
+    match choice {
+        0 => {
+            let snapshot = settings_snapshot(unsafe { PlanRef::from_raw(plan()) });
+            unsafe { confirm_save_defaults(h, snapshot, false) };
+        }
+        1 => {
+            unsafe { read_template(h, TemplateImport::MyDefaults) };
+        }
+        2 | 4 => unsafe { export_defaults(choice == 4, metric) },
+        3 | 6 => {
+            if choice == 3
+                && (unsafe {
+                    native_prompt(h,wide_ptr!("Restore factory defaults for this plan's units? Existing objects will stay in the plan."),wide_ptr!("Default Settings"),4|32|256)
+                } != 6
+                    || !window.is_live()
+                    || !unsafe { revision.current() })
+            {
+                return;
+            }
+            // SAFETY: the revalidated drawing is distinct from the two
+            // read-only source trees. Only change it after confirmation.
+            let restored = unsafe {
+                restore_settings(
+                    PlanEdit::from_raw(plan()),
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(app().templates.get()),
+                    choice == 6,
+                )
+            };
+            if restored || choice == 3 {
+                unsafe { changed(restored) };
+            }
+        }
+        5 => unsafe { forget_defaults(h, metric) },
+        _ => (),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3079,7 +3123,7 @@ impl TemplateDialog {
                         )
                     })
                 };
-                unsafe { manage_defaults(h, metric) };
+                unsafe { manage_defaults(window, metric) };
                 if window.is_live() {
                     unsafe { self.refresh(window, list, picture) };
                 }

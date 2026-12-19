@@ -12312,6 +12312,18 @@ static int change_drawing_during_template_save(HWND h) {
     app.doc.revision++;
     return IDOK;
 }
+static int stale_default_action(HWND h) {
+    CHECK(ListBox_GetCount(GetDlgItem(h, 11)) >= 4);
+    app.doc.revision++;
+    return 4; // Reset plan to factory settings
+}
+static int open_default_actions(HWND h) {
+    combo_select(h, 10, 1);
+    dialog_pick(h, 11, 0);
+    dialog_press(h, 22);
+    CHECK(IsWindow(h));
+    return IDCANCEL;
+}
 static HWND template_picker;
 static int replace_open_template(HWND h) {
     CHECK(IsWindow(template_picker) && !GetWindowLongPtrW(template_picker, DWLP_USER));
@@ -12381,6 +12393,12 @@ static void template_library_commands(const wchar_t *dir) {
     CHECK(template_preferences_end(false));
     CHECK(at(get(app.templates, "items"), 0) == item && count(get(app.templates, "items")) == 1);
     uint64_t revision = app.doc.revision;
+    uint64_t settings_stamp = json_stamp(0, settings(plan()));
+    expect_step((DialogStep){219, L"New Plan From Template", NULL, open_default_actions});
+    expect_step((DialogStep){206, L"My Defaults (U.S.)", NULL, stale_default_action});
+    command(USER_TEMPLATES);
+    CHECK(app.doc.revision == revision + 1 && json_stamp(0, settings(plan())) == settings_stamp);
+    app.doc.revision = revision;
     expect_inspector(L"Save as Plan Template", change_drawing_during_template_save);
     command(SAVE_TEMPLATE);
     CHECK(app.doc.revision == revision + 1 && count(get(app.templates, "items")) == 1);
