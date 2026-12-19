@@ -552,11 +552,7 @@ impl SceneBook {
                 return FINISH_MASK | index as u32;
             }
         }
-        let len = slot.to_bytes().len().min(entry.slot.len() - 1);
-        for (out, &byte) in entry.slot[..len].iter_mut().zip(slot.to_bytes()) {
-            *out = byte as i8;
-        }
-        entry.slot[len] = 0;
+        copy_label(&mut entry.slot, slot);
         let book = &mut self.0;
         if book.count == book.capacity {
             let cap = if book.capacity == 0 {
@@ -790,7 +786,7 @@ unsafe fn wall_edges<'a>(faces: *mut Faces) -> &'a [Stretch] {
 
 /// The room beside the stretch of `wall` nearest to `position`, or -1.
 /// The first of equally near stretches wins.
-fn nearest_room(edges: &[Stretch], wall: *mut Json, left: bool, position: V) -> i32 {
+pub(crate) fn nearest_room(edges: &[Stretch], wall: *mut Json, left: bool, position: V) -> i32 {
     let mut d: f64 = f64::INFINITY;
     let mut room: i32 = -1;
     for e in edges.iter().filter(|e| e.wall == wall) {
@@ -804,7 +800,7 @@ fn nearest_room(edges: &[Stretch], wall: *mut Json, left: bool, position: V) -> 
 }
 
 /// Whether one side of a wall faces more than one room.
-fn several_rooms(edges: &[Stretch], wall: *mut Json, left: bool) -> bool {
+pub(crate) fn several_rooms(edges: &[Stretch], wall: *mut Json, left: bool) -> bool {
     let mut rooms = edges
         .iter()
         .filter(|e| e.wall == wall)
@@ -830,6 +826,43 @@ pub unsafe extern "C" fn shared_side(faces: *mut Faces, wall: *mut Json, left: b
     several_rooms(wall_edges(faces), wall, left)
 }
 
+fn write_side(out: &mut [i8; 128], left: bool, name: Option<&CStr>) -> bool {
+    let side = if left { c"left" } else { c"right" };
+    copy_label(out, side);
+    let Some(name) = name else {
+        return true;
+    };
+    if name.is_empty() || name.count_bytes() > 118 {
+        return false;
+    }
+    let n = side.count_bytes();
+    out[n] = b'@' as i8;
+    copy_label(&mut out[n + 1..], name);
+    true
+}
+
+/// # Safety
+/// Tags in the detected graph must still belong to the live plan.
+pub(crate) unsafe fn wall_finish_slot(
+    faces: FaceView<'_>,
+    wall: *mut Json,
+    left: bool,
+    room: i32,
+    out: &mut [i8; 128],
+) -> bool {
+    let name = if !several_rooms(faces.edges(), wall, left) {
+        None
+    } else if let Some(found) = faces.room(room) {
+        // SAFETY: the caller pins this room's optional tag during the lookup.
+        Some(unsafe { PlanRef::from_raw(found.tag) }.id())
+    } else {
+        Some(c"outside")
+    };
+    write_side(out, left, name)
+}
+
+/// # Safety
+/// The graph and its tags are readable. Supply space for a 128-byte slot.
 #[no_mangle]
 pub unsafe extern "C" fn face_slot(
     faces: *mut Faces,
@@ -838,25 +871,17 @@ pub unsafe extern "C" fn face_slot(
     room: i32,
     slot: *mut i8,
 ) -> bool {
-    let side: *mut i8 = if (left as i32) != 0 {
-        c"left".as_ptr().cast_mut()
-    } else {
-        c"right".as_ptr().cast_mut()
-    };
-    strcpy(slot, side);
-    if !shared_side(faces, wall, left) {
-        return true;
-    }
-    let name: *mut i8 = (if room >= 0 && room < (*faces).n {
-        id((*(*faces).room.offset(room as isize)).tag)
-    } else {
-        c"outside".as_ptr().cast_mut()
-    });
-    if (*name) == 0 || strlen(name) > 118usize {
+    if slot.is_null() {
         return false;
     }
-    snprintf(slot, 128usize, c"%s@%s".as_ptr().cast_mut(), side, name);
-    return true;
+    let mut key = [0; 128];
+    // SAFETY: build the complete key before writing the caller's buffer.
+    let found = unsafe { wall_finish_slot(FaceView::from_raw(faces), wall, left, room, &mut key) };
+    let n = fixed_cstr(&key).to_bytes_with_nul().len();
+    unsafe {
+        std::ptr::copy_nonoverlapping(key.as_ptr(), slot, n);
+    }
+    found
 }
 
 #[no_mangle]
@@ -895,6 +920,9 @@ pub unsafe extern "C" fn surface_default(
     o: *mut Json,
     slot: *mut i8,
 ) -> *mut i8 {
+    if slot.is_null() {
+        return c"".as_ptr().cast_mut();
+    }
     if !o.is_null() && o == get(p, c"foundation".as_ptr().cast_mut()) {
         return if strcmp(slot, c"beam".as_ptr().cast_mut()) == 0
             || strcmp(slot, c"post".as_ptr().cast_mut()) == 0
@@ -1252,11 +1280,14 @@ pub unsafe extern "C" fn surface_default(
             return c"concrete".as_ptr().cast_mut();
         }
     }
-    return if !get(get(lib.data, c"materials".as_ptr().cast_mut()), slot).is_null() {
-        slot
-    } else {
-        c"".as_ptr().cast_mut()
-    };
+    // Use the catalog's key. The caller may have supplied a temporary slot.
+    PlanRef::from_raw(lib.data)
+        .field(c"materials")
+        .field(CStr::from_ptr(slot))
+        .key()
+        .unwrap_or(c"")
+        .as_ptr()
+        .cast_mut()
 }
 
 #[no_mangle]

@@ -1,6 +1,10 @@
 use crate::*;
 use std::cmp::Ordering;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::{CStr, CString},
+    rc::Rc,
+};
 unsafe fn painter() -> *mut Json {
     let mut state: *mut Json = ensure(app().prefs.get(), c"materials".as_ptr().cast_mut(), OBJECT);
     if state.is_null() && !app().prefs.get().is_null() {
@@ -146,27 +150,57 @@ fn distinct_hits(items: &mut [PaintHit]) -> usize {
     n
 }
 
-/// The hits of a set. An empty or unallocated set has none.
-///
-/// # Safety
-/// `set.items` must hold `set.n` initialized hits which stay unchanged
-/// during the borrow.
-unsafe fn paint_hits(set: &PaintSet) -> &[PaintHit] {
-    match usize::try_from(set.n) {
-        Ok(n) if n != 0 && !set.items.is_null() => std::slice::from_raw_parts(set.items, n),
-        _ => &[],
+fn opening_finish(opening: PlanRef<'_>, wall: PlanRef<'_>, point: V) -> [i8; 128] {
+    let mulled = opening.field(c"mulled");
+    if wall.is_null() || mulled.is_null() {
+        return fixed_text(if opening.is(c"kind", c"door") {
+            c"leaf"
+        } else {
+            c"frame"
+        });
     }
+    let x = dot(sub(point, wall.point(c"a")), unit(wall.direction())) - opening.num(c"offset")
+        + opening.num(c"width") * 0.5;
+    for (i, part) in mulled.field(c"components").children().enumerate() {
+        let dx = x - part.num(c"x");
+        if dx < 0. || dx > part.num(c"width") {
+            continue;
+        }
+        let face = if part.is(c"kind", c"door") {
+            "leaf"
+        } else {
+            "frame"
+        };
+        let name = format!("c{i}:{face}");
+        let mut slot = [0; 128];
+        for (dest, byte) in slot.iter_mut().zip(name.bytes()) {
+            *dest = byte as i8;
+        }
+        return slot;
+    }
+    fixed_text(c"frame")
 }
 
-unsafe fn set_slot(hit: *mut PaintHit, key: *mut i8) {
-    snprintf(
-        &raw mut (*hit).slot as *mut i8,
-        size_of::<[i8; 128]>(),
-        c"%s".as_ptr().cast_mut(),
-        key,
-    );
+fn fixed_finish(group: &CStr, item: PlanRef<'_>) -> Option<&'static CStr> {
+    Some(match group.to_bytes() {
+        b"moldingPolylines" => c"molding",
+        b"countertops" => c"countertop",
+        b"backsplashes" => c"backsplash",
+        b"decks" if item.is(c"kind", c"patio") => c"surface",
+        b"decks" => c"decking",
+        b"stairs" => c"tread",
+        b"beams" => c"body",
+        b"wallRegions" => c"face",
+        b"dormers" => c"walls",
+        b"skylights" => c"frame",
+        b"roofPlanes" | b"slabs" | b"paved" | b"piers" => c"surface",
+        _ => return None,
+    })
 }
 
+/// # Safety
+/// The level, selected item and detected faces belong to the current plan.
+/// The output may be uninitialized but must have room for one complete hit.
 #[no_mangle]
 pub unsafe extern "C" fn paint_target(
     p: *mut Json,
@@ -176,231 +210,126 @@ pub unsafe extern "C" fn paint_target(
     picked: *mut Json,
     hit: *mut PaintHit,
 ) -> bool {
-    if level.is_null() || faces.is_null() {
+    if level.is_null() || faces.is_null() || hit.is_null() {
         return false;
     }
-    (*hit) = PaintHit {
+    // SAFETY: the caller pins this drawing during the synchronous lookup.
+    let faces = unsafe { FaceView::from_raw(faces) };
+    let mut result = PaintHit {
         owner: picked,
-        level: level,
+        level,
         at: pos,
-        room: room_at(faces, pos),
-        ..zeroed()
+        room: faces.room_at(pos),
+        ..Default::default()
     };
-    let group: *mut i8 = entity_group(p, picked);
-    if strcmp(group, c"walls".as_ptr().cast_mut()) == 0 {
-        if is(
-            picked,
-            c"kind".as_ptr().cast_mut(),
-            c"divider".as_ptr().cast_mut(),
-        ) {
-            return false;
-        }
-        let left: bool =
-            cross(vec(picked), sub(pos, pt(picked, c"a".as_ptr().cast_mut()))) >= 0.0f64;
-        (*hit).room = side_room(faces, picked, left, pos);
-        if is(
-            picked,
-            c"kind".as_ptr().cast_mut(),
-            c"deck-railing".as_ptr().cast_mut(),
-        ) {
-            set_slot(hit, c"railing".as_ptr().cast_mut());
-        } else if is(
-            picked,
-            c"kind".as_ptr().cast_mut(),
-            c"railing".as_ptr().cast_mut(),
-        ) {
-            set_slot(hit, c"rail".as_ptr().cast_mut());
-        } else {
-            face_slot(
-                faces,
-                picked,
-                left,
-                (*hit).room,
-                &raw mut (*hit).slot as *mut i8,
-            );
-        }
-    } else if strcmp(group, c"objects".as_ptr().cast_mut()) == 0 {
-        let def: *mut Json = definition(scene_library(), picked);
-        let slot: *mut Json = at(get(def, c"slots".as_ptr().cast_mut()), 0);
-        set_slot(
-            hit,
-            if !cabinet_type(picked).is_null() {
-                (if (cabinet(p, picked).top as i32) != 0 {
-                    c"countertop-run".as_ptr().cast_mut()
-                } else {
-                    c"door".as_ptr().cast_mut()
-                })
-            } else {
-                (if !slot.is_null() {
-                    (*slot).key
-                } else {
-                    c"body".as_ptr().cast_mut()
-                })
-            },
-        );
-        (*hit).room = room_at(faces, xy(picked));
-    } else if strcmp(group, c"openings".as_ptr().cast_mut()) == 0 {
-        let w: *mut Json = host(p, picked);
-        let left: bool =
-            !w.is_null() && cross(vec(w), sub(pos, pt(w, c"a".as_ptr().cast_mut()))) >= 0.0f64;
-        if !w.is_null() {
-            (*hit).room = side_room(faces, w, left, pos);
-        }
-        let mut key: *mut i8 = if (is(
-            picked,
-            c"kind".as_ptr().cast_mut(),
-            c"door".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"leaf".as_ptr().cast_mut()
-        } else {
-            c"frame".as_ptr().cast_mut()
-        };
-        if !w.is_null() && !get(picked, c"mulled".as_ptr().cast_mut()).is_null() {
-            let x: f64 = (dot(sub(pos, pt(w, c"a".as_ptr().cast_mut())), unit(vec(w)))
-                - num(picked, c"offset".as_ptr().cast_mut()))
-                + num(picked, c"width".as_ptr().cast_mut()) * 0.5f64;
-            let parts: *mut Json = property(picked, c"mulled.components".as_ptr().cast_mut());
-            key = c"frame".as_ptr().cast_mut();
-            {
-                let mut i: i32 = 0;
-                'cycle1: while i < count(parts) {
-                    {
-                        let part: *mut Json = at(parts, i);
-                        let dx: f64 = x - num(part, c"x".as_ptr().cast_mut());
-                        if dx < 0.0f64 || dx > num(part, c"width".as_ptr().cast_mut()) {
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        snprintf(
-                            &raw mut (*hit).slot as *mut i8,
-                            size_of::<[i8; 128]>(),
-                            c"c%d:%s".as_ptr().cast_mut(),
-                            i,
-                            if (is(
-                                part,
-                                c"kind".as_ptr().cast_mut(),
-                                c"door".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                            {
-                                c"leaf".as_ptr().cast_mut()
-                            } else {
-                                c"frame".as_ptr().cast_mut()
-                            },
-                        );
-                        return true;
-                    }
-                    i += 1;
-                }
-            }
-        }
-        set_slot(hit, key);
-    } else if strcmp(group, c"mepRuns".as_ptr().cast_mut()) == 0 {
-        set_slot(
-            hit,
-            if (is(
-                run_info(picked),
-                c"family".as_ptr().cast_mut(),
-                c"duct".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"duct".as_ptr().cast_mut()
-            } else {
-                c"pipe".as_ptr().cast_mut()
-            },
-        );
-    } else if strcmp(group, c"moldingPolylines".as_ptr().cast_mut()) == 0 {
-        set_slot(hit, c"molding".as_ptr().cast_mut());
-    } else if strcmp(group, c"countertops".as_ptr().cast_mut()) == 0 {
-        if flag(picked, c"hole".as_ptr().cast_mut()) {
-            return false;
-        }
-        set_slot(hit, c"countertop".as_ptr().cast_mut());
-    } else if strcmp(group, c"backsplashes".as_ptr().cast_mut()) == 0 {
-        set_slot(hit, c"backsplash".as_ptr().cast_mut());
-    } else if strcmp(group, c"decks".as_ptr().cast_mut()) == 0 {
-        set_slot(
-            hit,
-            if (is(
-                picked,
-                c"kind".as_ptr().cast_mut(),
-                c"patio".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"surface".as_ptr().cast_mut()
-            } else {
-                c"decking".as_ptr().cast_mut()
-            },
-        );
-    } else if strcmp(group, c"stairs".as_ptr().cast_mut()) == 0 {
-        set_slot(hit, c"tread".as_ptr().cast_mut());
-    } else if strcmp(group, c"beams".as_ptr().cast_mut()) == 0 {
-        set_slot(hit, c"body".as_ptr().cast_mut());
-    } else if strcmp(group, c"wallRegions".as_ptr().cast_mut()) == 0 {
-        set_slot(hit, c"face".as_ptr().cast_mut());
-    } else if strcmp(group, c"dormers".as_ptr().cast_mut()) == 0 {
-        set_slot(hit, c"walls".as_ptr().cast_mut());
-    } else if strcmp(group, c"skylights".as_ptr().cast_mut()) == 0 {
-        set_slot(hit, c"frame".as_ptr().cast_mut());
-    } else if strcmp(group, c"roofPlanes".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"slabs".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"paved".as_ptr().cast_mut()) == 0
-        || strcmp(group, c"piers".as_ptr().cast_mut()) == 0
-    {
-        set_slot(hit, c"surface".as_ptr().cast_mut());
-    } else {
-        if strcmp(group, c"roomTags".as_ptr().cast_mut()) == 0 {
-            (*hit).room = room_at(faces, pt(picked, c"at".as_ptr().cast_mut()));
-        }
-        if (*hit).room < 0 {
-            return false;
-        }
-        (*hit).owner = (*(*faces).room.offset((*hit).room as isize)).tag;
-        set_slot(
-            hit,
-            if (is(
-                painter(),
-                c"roomSlot".as_ptr().cast_mut(),
-                c"ceiling".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"ceiling".as_ptr().cast_mut()
-            } else {
-                c"floor".as_ptr().cast_mut()
-            },
-        );
+    let ok = unsafe { target_slot(p, faces, &mut result) };
+    // SAFETY: the caller supplied one writable record. No reference to
+    // potentially uninitialized caller storage is needed.
+    unsafe {
+        hit.write(result);
     }
-    return (*(&raw mut (*hit).slot as *mut i8) as i32) != 0;
+    ok
 }
 
-unsafe fn shown_id(p: *mut Json, mut hit: PaintHit) -> *mut i8 {
-    let name: *mut i8 = surface_override(p, hit.owner, &raw mut hit.slot as *mut i8);
-    if hit.owner.is_null()
-        && strcmp(&raw mut hit.slot as *mut i8, c"ground".as_ptr().cast_mut()) == 0
-        && (*name) == 0
-    {
-        return c"ground-grass".as_ptr().cast_mut();
+unsafe fn target_slot(p: *mut Json, faces: FaceView<'_>, hit: &mut PaintHit) -> bool {
+    let picked = hit.owner;
+    let pos = hit.at;
+    let item = unsafe { PlanRef::from_raw(picked) };
+    let group = unsafe { CStr::from_ptr(entity_group(p, picked)) };
+    let left_of = |wall: PlanRef<'_>| cross(wall.direction(), sub(pos, wall.point(c"a"))) >= 0.;
+    match group.to_bytes() {
+        b"walls" => {
+            if item.is(c"kind", c"divider") {
+                return false;
+            }
+            let left = left_of(item);
+            hit.room = nearest_room(faces.edges(), picked, left, pos);
+            match item.text(c"kind").to_bytes() {
+                b"deck-railing" => hit.slot = fixed_text(c"railing"),
+                b"railing" => hit.slot = fixed_text(c"rail"),
+                _ => unsafe {
+                    wall_finish_slot(faces, picked, left, hit.room, &mut hit.slot);
+                },
+            }
+        }
+        b"objects" => {
+            let definition =
+                catalog_definition(unsafe { PlanRef::from_raw(scene_library().data) }, item);
+            let slot = if !unsafe { cabinet_type(picked) }.is_null() {
+                if unsafe { cabinet(p, picked) }.top {
+                    c"countertop-run"
+                } else {
+                    c"door"
+                }
+            } else {
+                definition.field(c"slots").at(0).key().unwrap_or(c"body")
+            };
+            hit.slot = fixed_text(slot);
+            hit.room = faces.room_at(item.xy());
+        }
+        b"openings" => {
+            let wall = unsafe { PlanRef::from_raw(host(p, picked)) };
+            if !wall.is_null() {
+                hit.room =
+                    nearest_room(faces.edges(), wall.as_ptr().cast_mut(), left_of(wall), pos);
+            }
+            hit.slot = opening_finish(item, wall, pos);
+        }
+        b"mepRuns" => {
+            let run = unsafe { PlanRef::from_raw(run_info(picked)) };
+            hit.slot = fixed_text(if run.is(c"family", c"duct") {
+                c"duct"
+            } else {
+                c"pipe"
+            });
+        }
+        b"countertops" if item.flag(c"hole") => return false,
+        _ => {
+            if let Some(key) = fixed_finish(group, item) {
+                hit.slot = fixed_text(key);
+            } else {
+                if group == c"roomTags" {
+                    hit.room = faces.room_at(item.point(c"at"));
+                }
+                let Some(room) = faces.room(hit.room) else {
+                    return false;
+                };
+                hit.owner = room.tag;
+                let ceiling = unsafe { PlanRef::from_raw(painter()) }.is(c"roomSlot", c"ceiling");
+                hit.slot = fixed_text(if ceiling { c"ceiling" } else { c"floor" });
+            }
+        }
     }
-    if (*name) == 0 && !hit.source.is_null() {
-        return id(hit.source);
+    hit.slot[0] != 0
+}
+
+// The plan, hit nodes and library must stay live and unchanged during the
+// borrow. In particular the return value cannot refer to a copy of the hit.
+unsafe fn shown_id(p: *mut Json, hit: &PaintHit) -> &CStr {
+    let slot = fixed_cstr(&hit.slot);
+    let name = unsafe { CStr::from_ptr(surface_override(p, hit.owner, slot.as_ptr().cast_mut())) };
+    if !name.is_empty() {
+        return name;
     }
-    return if (*name as i32) != 0 {
-        name
-    } else {
-        surface_default(scene_library(), p, hit.owner, &raw mut hit.slot as *mut i8)
-    };
+    if hit.owner.is_null() && slot == c"ground" {
+        return c"ground-grass";
+    }
+    if !hit.source.is_null() {
+        return unsafe { PlanRef::from_raw(hit.source) }.id();
+    }
+    unsafe {
+        CStr::from_ptr(surface_default(
+            scene_library(),
+            p,
+            hit.owner,
+            slot.as_ptr().cast_mut(),
+        ))
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn shown_material(p: *mut Json, hit: PaintHit) -> *mut Json {
-    return catalog_material(p, shown_id(p, hit));
+    unsafe { catalog_material(p, shown_id(p, &hit).as_ptr().cast_mut()) }
 }
 
 unsafe extern "C" fn note_surface(ctx: *mut c_void, _: V3, _: V3, _: V3, rgb: u32) {
@@ -439,92 +368,131 @@ pub(crate) unsafe fn indexed_surfaces(p: *mut Json, only_level: *mut Json) -> Sc
     return book;
 }
 
-unsafe fn ensure_room(p: *mut Json, l: *mut Json, f: *mut Faces, i: i32) -> *mut Json {
-    if i < 0 || i >= (*f).n {
-        return null_mut::<Json>();
-    }
-    let r: *mut Room = (*f).room.offset(i as isize);
-    if (*r).tag.is_null() {
-        (*r).tag = create(p, c"roomTags".as_ptr().cast_mut(), id(l));
-        setpt((*r).tag, c"at".as_ptr().cast_mut(), (*r).label);
-    }
-    return (*r).tag;
-}
-
-unsafe fn write_target(p: *mut Json, f: *mut Faces, mut hit: PaintHit, value: *mut i8) -> bool {
-    let erase0: bool = value.is_null();
-    if hit.owner.is_null() && hit.room >= 0 && hit.room < (*f).n {
-        hit.owner = (*(*f).room.offset(hit.room as isize)).tag;
-        if hit.owner.is_null() && !erase0 {
-            hit.owner = ensure_room(p, hit.level, f, hit.room);
-        }
-    }
-    if hit.owner.is_null() || (*id(hit.owner)) == 0 || (*(&raw mut hit.slot as *mut i8)) == 0 {
+fn assign_override(mut materials: PlanEdit<'_>, key: &CStr, value: Option<&CStr>) -> bool {
+    if materials.view().kind() != OBJECT {
         return false;
     }
-    if !cabinet_type(hit.owner).is_null()
-        && (strcmp(
-            &raw mut hit.slot as *mut i8,
-            c"countertop-run".as_ptr().cast_mut(),
-        ) == 0
-            || strcmp(
-                &raw mut hit.slot as *mut i8,
-                c"backsplash-run".as_ptr().cast_mut(),
-            ) == 0)
+    if let Some(value) = value {
+        if materials.view().is(key, value) {
+            return false;
+        }
+        materials.set_text(key, value);
+    } else {
+        if materials.view().field(key).is_null() {
+            return false;
+        }
+        materials.unset(key);
+    }
+    true
+}
+
+fn paint_key(owner: &CStr, slot: &CStr) -> Option<CString> {
+    if owner.is_empty()
+        || slot.is_empty()
+        || owner.count_bytes().checked_add(slot.count_bytes())? >= 767
     {
-        return change_counter_finish(
-            p,
-            hit.owner,
-            if strcmp(
-                &raw mut hit.slot as *mut i8,
-                c"countertop-run".as_ptr().cast_mut(),
-            ) == 0
-            {
-                c"countertop".as_ptr().cast_mut()
-            } else {
-                c"backsplash".as_ptr().cast_mut()
-            },
-            value,
-        );
+        return None;
+    }
+    Some(bounded_label(&[owner, c":", slot], 767))
+}
+
+unsafe fn ensure_room(
+    p: *mut Json,
+    level: *mut Json,
+    faces: &mut DetectedFaces,
+    room: i32,
+) -> *mut Json {
+    let Some(record) = faces.rooms().get(room as usize) else {
+        return null_mut();
+    };
+    if !record.tag.is_null() {
+        return record.tag;
+    }
+    let at = record.label;
+    // SAFETY: the current plan owns the level. The new tag has no aliases
+    // through this freshly detected graph until set_tag publishes it.
+    unsafe {
+        let tag = create(p, c"roomTags".as_ptr().cast_mut(), id(level));
+        if !tag.is_null() {
+            setpt(tag, c"at".as_ptr().cast_mut(), at);
+            faces.set_tag(room as usize, &mut PlanEdit::from_raw(tag));
+        }
+        tag
+    }
+}
+
+unsafe fn write_target(
+    p: *mut Json,
+    faces: &mut DetectedFaces,
+    mut hit: PaintHit,
+    value: Option<&CStr>,
+) -> bool {
+    if hit.owner.is_null() {
+        if let Some(room) = faces.rooms().get(hit.room as usize) {
+            hit.owner = room.tag;
+        }
+        if hit.owner.is_null() && value.is_some() {
+            hit.owner = unsafe { ensure_room(p, hit.level, faces, hit.room) };
+        }
+    }
+    if hit.owner.is_null() || fixed_cstr(&hit.slot).is_empty() {
+        return false;
+    }
+    let owner = unsafe { PlanRef::from_raw(hit.owner) };
+    if owner.id().is_empty() {
+        return false;
+    }
+    let counter = match fixed_cstr(&hit.slot).to_bytes() {
+        b"countertop-run" => Some(c"countertop"),
+        b"backsplash-run" => Some(c"backsplash"),
+        _ => None,
+    };
+    if let Some(key) = counter {
+        // SAFETY: the cabinet is from this plan. Only the independent
+        // replacement ID is borrowed through this operation.
+        if !unsafe { cabinet_type(hit.owner) }.is_null() {
+            return unsafe {
+                change_counter_finish(
+                    p,
+                    hit.owner,
+                    key.as_ptr().cast_mut(),
+                    value.map_or(null_mut(), |s| s.as_ptr().cast_mut()),
+                )
+            };
+        }
     }
     if wall_side(&hit.slot) {
-        let left: bool = (*(&raw mut hit.slot as *mut i8) as i32) == 108;
-        if !face_slot(f, hit.owner, left, hit.room, &raw mut hit.slot as *mut i8) {
-            if (erase0 as i32) != 0
-                || ensure_room(p, hit.level, f, hit.room).is_null()
-                || !face_slot(f, hit.owner, left, hit.room, &raw mut hit.slot as *mut i8)
+        let left = hit.slot[0] == b'l' as i8;
+        // SAFETY: these room tags come from this floor. A shared wall
+        // may need a new room tag before its face can be named.
+        unsafe {
+            if !wall_finish_slot(
+                FaceView::detected(faces),
+                hit.owner,
+                left,
+                hit.room,
+                &mut hit.slot,
+            ) && (value.is_none()
+                || ensure_room(p, hit.level, faces, hit.room).is_null()
+                || !wall_finish_slot(
+                    FaceView::detected(faces),
+                    hit.owner,
+                    left,
+                    hit.room,
+                    &mut hit.slot,
+                ))
             {
                 return false;
             }
         }
     }
-    let mut key: [i8; 768] = [0; 768];
-    let n: i32 = snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 768]>(),
-        c"%s:%s".as_ptr().cast_mut(),
-        id(hit.owner),
-        &raw mut hit.slot as *mut i8,
-    );
-    if (n < 0 || n >= ((size_of::<[i8; 768]>() / size_of::<i8>()) as i32)) {
+    let Some(key) = paint_key(owner.id(), fixed_cstr(&hit.slot)) else {
         return false;
-    }
-    let m: *mut Json = ensure(p, c"materials".as_ptr().cast_mut(), OBJECT);
-    if m.is_null() {
-        return false;
-    }
-    if erase0 {
-        if get(m, &raw mut key as *mut i8).is_null() {
-            return false;
-        }
-        unset(m, &raw mut key as *mut i8);
-    } else {
-        if is(m, &raw mut key as *mut i8, value) {
-            return false;
-        }
-        setstr(m, &raw mut key as *mut i8, value);
-    }
-    return true;
+    };
+    // SAFETY: all source text has been copied before editing the overrides.
+    let materials =
+        unsafe { PlanEdit::from_raw(ensure(p, c"materials".as_ptr().cast_mut(), OBJECT)) };
+    assign_override(materials, &key, value)
 }
 
 fn connected(w: PlanRef<'_>, wall: PlanRef<'_>) -> bool {
@@ -538,795 +506,644 @@ fn connected(w: PlanRef<'_>, wall: PlanRef<'_>) -> bool {
         || dist(b, y) < 0.01f64;
 }
 
-unsafe fn same_run(w: *mut Json, t: *mut Json) -> bool {
-    let a: *mut i8 = text(w, c"kind".as_ptr().cast_mut());
-    let b: *mut i8 = text(t, c"kind".as_ptr().cast_mut());
-    let u: V = unit(vec(w));
-    return (w != t
-        && (is(
-            t,
-            c"levelId".as_ptr().cast_mut(),
-            text(w, c"levelId".as_ptr().cast_mut()),
-        ) as i32)
-            != 0
-        && strcmp(
-            if (*a as i32) != 0 {
-                a
-            } else {
-                c"wall".as_ptr().cast_mut()
-            },
-            if (*b as i32) != 0 {
-                b
-            } else {
-                c"wall".as_ptr().cast_mut()
-            },
-        ) == 0
-        && (is(
-            t,
-            c"typeId".as_ptr().cast_mut(),
-            text(w, c"typeId".as_ptr().cast_mut()),
-        ) as i32)
-            != 0
-        && fabs(
-            num(w, c"thickness".as_ptr().cast_mut()) - num(t, c"thickness".as_ptr().cast_mut()),
-        ) < 0.01f64
-        && fabs(cross(u, unit(vec(t)))) < 0.001f64
-        && fabs(cross(
-            u,
-            sub(
-                pt(t, c"a".as_ptr().cast_mut()),
-                pt(w, c"a".as_ptr().cast_mut()),
-            ),
-        )) < 0.5f64
-        && fabs(cross(
-            u,
-            sub(
-                pt(t, c"b".as_ptr().cast_mut()),
-                pt(w, c"a".as_ptr().cast_mut()),
-            ),
-        )) < 0.5f64);
+const PAINT_LIMIT: usize = 131072;
+
+#[derive(Default)]
+struct PaintTargets {
+    items: Vec<PaintHit>,
+    limited: bool,
 }
 
-unsafe fn add_paint(p: *mut Json, set: *mut PaintSet, mut hit: PaintHit) {
-    if (hit.level.is_null()
-        || (*(&raw mut hit.slot as *mut i8)) == 0
-        || (hit.owner.is_null()
-            && hit.room < 0
-            && !(strcmp(&raw mut hit.slot as *mut i8, c"ground".as_ptr().cast_mut()) == 0)))
-    {
-        return;
+impl PaintTargets {
+    fn add(&mut self, mut hit: PaintHit, source: impl FnOnce(PaintHit) -> *mut Json) {
+        let slot = fixed_cstr(&hit.slot);
+        if hit.level.is_null()
+            || slot.is_empty()
+            || (hit.owner.is_null() && hit.room < 0 && slot != c"ground")
+        {
+            return;
+        }
+        if self.items.len() >= PAINT_LIMIT || self.items.try_reserve(1).is_err() {
+            self.limited = true;
+            return;
+        }
+        if hit.source.is_null() {
+            hit.source = source(hit);
+        }
+        self.items.push(hit);
     }
-    if (*set).n >= 131072 {
-        (*set).limited = true;
-        return;
+
+    fn deduplicate(&mut self) {
+        let n = distinct_hits(&mut self.items);
+        self.items.truncate(n);
     }
-    if (*set).n == (*set).capacity {
-        (*set).capacity = if (*set).capacity != 0 {
-            (2 * (*set).capacity)
-        } else {
-            8
+
+    fn contains(&self, hit: &PaintHit) -> bool {
+        contains_hit(&self.items, hit)
+    }
+}
+
+fn contains_hit(items: &[PaintHit], hit: &PaintHit) -> bool {
+    crt_search(items, |item| paint_order(hit, item)).is_some()
+}
+
+/// Frozen after construction. Windows receives only a read-only header
+/// while a plan redraw keeps the underlying Rust storage alive.
+#[derive(Default)]
+pub(crate) struct PaintPreview {
+    targets: PaintTargets,
+    header: PaintSet,
+}
+
+impl PaintPreview {
+    fn new(targets: PaintTargets) -> Self {
+        let n = targets.items.len() as i32;
+        let header = PaintSet {
+            items: if n == 0 {
+                null_mut()
+            } else {
+                targets.items.as_ptr().cast_mut()
+            },
+            n,
+            capacity: n,
+            limited: targets.limited,
         };
-        (*set).items = (resize(
-            (*set).items as *mut c_void,
-            (((*set).capacity as usize) * size_of::<PaintHit>()),
-        ) as *mut PaintHit);
+        Self { targets, header }
     }
-    if hit.source.is_null() {
-        hit.source = shown_material(p, hit);
+
+    pub(crate) fn items(&self) -> &[PaintHit] {
+        &self.targets.items
     }
-    (*(*set).items.offset({
-        let old = (*set).n;
-        (*set).n += 1;
-        old
-    } as isize)) = hit;
+    pub(crate) fn limited(&self) -> bool {
+        self.targets.limited
+    }
+    pub(crate) fn contains(&self, hit: &PaintHit) -> bool {
+        self.targets.contains(hit)
+    }
 }
 
-unsafe fn distinct_paint(set: *mut PaintSet) {
-    let set = &mut *set;
-    if set.n < 2 || set.items.is_null() {
-        return;
+fn same_run(w: PlanRef<'_>, t: PlanRef<'_>) -> bool {
+    fn kind(wall: PlanRef<'_>) -> &CStr {
+        let kind = wall.text(c"kind");
+        if kind.is_empty() {
+            c"wall"
+        } else {
+            kind
+        }
     }
-    // SAFETY: the set owns `n` initialized hits, and nothing else refers to
-    // them while its owner asks for them to be reduced.
-    let items = std::slice::from_raw_parts_mut(set.items, set.n as usize);
-    set.n = distinct_hits(items) as i32;
+    let u = unit(w.direction());
+    !w.same_node(t)
+        && t.is(c"levelId", w.text(c"levelId"))
+        && kind(w) == kind(t)
+        && t.is(c"typeId", w.text(c"typeId"))
+        && (w.num(c"thickness") - t.num(c"thickness")).abs() < 0.01
+        && cross(u, unit(t.direction())).abs() < 0.001
+        && cross(u, sub(t.point(c"a"), w.point(c"a"))).abs() < 0.5
+        && cross(u, sub(t.point(c"b"), w.point(c"a"))).abs() < 0.5
+}
+
+fn run_walls<'a>(walls: PlanRef<'a>, start: PlanRef<'a>) -> Vec<PlanRef<'a>> {
+    let mut remaining: Vec<_> = walls
+        .children()
+        .filter(|&item| same_run(start, item))
+        .collect();
+    let mut run = vec![start];
+    let mut i = 0;
+    while let Some(&wall) = run.get(i) {
+        remaining.retain(|&candidate| {
+            if !connected(candidate, wall) {
+                return true;
+            }
+            run.push(candidate);
+            false
+        });
+        i += 1;
+    }
+    run
+}
+
+unsafe fn add_paint(p: *mut Json, set: &mut PaintTargets, hit: PaintHit) {
+    // SAFETY: the caller supplies a hit belonging to the live drawing.
+    set.add(hit, |h| unsafe { shown_material(p, h) });
 }
 
 unsafe fn continued(
     p: *mut Json,
-    faces: *mut Faces,
-    mut hit: PaintHit,
-    before: *mut i8,
-    set: *mut PaintSet,
+    faces: FaceView<'_>,
+    hit: PaintHit,
+    before: &CStr,
+    set: &mut PaintTargets,
 ) {
-    let walls: *mut Json = get(p, c"walls".as_ptr().cast_mut());
-    let w: *mut Json = hit.owner;
-    let total = count(walls);
-    let mut list: Vec<*mut Json> = Vec::with_capacity(total.max(0) as usize + 1);
-    list.push(w);
-    // Walls of the same run which have not joined the list yet.
-    let mut state: Vec<bool> = Vec::with_capacity(total.max(0) as usize);
-    for i in 0..total {
-        state.push(same_run(w, at(walls, i)));
-    }
-    {
-        let mut k: usize = 0;
-        while k < list.len() {
-            {
-                let mut i: i32 = 0;
-                'cycle3: while i < total {
-                    {
-                        let t: *mut Json = at(walls, i);
-                        if !state[i as usize]
-                            || !connected(PlanRef::from_raw(t), PlanRef::from_raw(list[k]))
-                        {
-                            {
-                                i += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        state[i as usize] = false;
-                        list.push(t);
-                        let left: bool = ((dot(vec(w), vec(t)) >= 0.0f64) as i32)
-                            == (((*(&raw mut hit.slot as *mut i8) as i32) == 108) as i32);
-                        let mut other: PaintHit = PaintHit {
-                            owner: t,
-                            level: hit.level,
-                            room: hit.room,
-                            ..zeroed()
-                        };
-                        let mut adjacent0: bool = false;
-                        let mut found: bool = false;
-                        {
-                            let mut j: i32 = 0;
-                            'cycle4: while j < (*faces).edges {
-                                if (*(*faces).edge.offset(j as isize)).wall == t {
-                                    let e: Stretch = *(*faces).edge.offset(j as isize);
-                                    found = true;
-                                    if (if (left as i32) != 0 { e.left } else { e.right })
-                                        == hit.room
-                                    {
-                                        adjacent0 = true;
-                                        break 'cycle4;
-                                    }
-                                }
-                                j += 1;
-                            }
-                        }
-                        if !adjacent0 && ((found as i32) != 0 || hit.room != (-1i32)) {
-                            {
-                                i += 1;
-                                continue 'cycle3;
-                            }
-                        }
-                        face_slot(faces, t, left, hit.room, &raw mut other.slot as *mut i8);
-                        if strcmp(shown_id(p, other), before) == 0 {
-                            add_paint(p, set, other);
-                        }
-                    }
-                    i += 1;
-                }
+    let start = unsafe { PlanRef::from_raw(hit.owner) };
+    let walls = unsafe { PlanRef::from_raw(p) }.field(c"walls");
+    for t in run_walls(walls, start).into_iter().skip(1) {
+        let wall = t.as_ptr().cast_mut();
+        let left = (dot(start.direction(), t.direction()) >= 0.) == (hit.slot[0] == b'l' as i8);
+        let mut found = false;
+        let adjacent = faces.edges().iter().filter(|e| e.wall == wall).any(|e| {
+            found = true;
+            (if left { e.left } else { e.right }) == hit.room
+        });
+        if !adjacent && (found || hit.room != -1) {
+            continue;
+        }
+        let mut other = PaintHit {
+            owner: wall,
+            level: hit.level,
+            room: hit.room,
+            ..Default::default()
+        };
+        // SAFETY: the run and room tags belong to this detected floor.
+        unsafe {
+            wall_finish_slot(faces, wall, left, hit.room, &mut other.slot);
+            if shown_id(p, &other) == before {
+                add_paint(p, set, other);
             }
-            k += 1;
         }
     }
 }
 
-unsafe fn belongs_to(f: *mut Faces, ref_: *mut FinishRef, room: i32) -> bool {
+unsafe fn belongs_to(faces: FaceView<'_>, finish: &FinishRef, room: i32) -> bool {
     if room < 0 {
         return false;
     }
-    if (*ref_).room >= 0 {
-        return (*ref_).room == room;
+    if finish.room >= 0 {
+        return finish.room == room;
     }
-    let owner: *mut Json = (*ref_).owner;
-    if !get(owner, c"wallId".as_ptr().cast_mut()).is_null() {
-        {
-            let mut i: i32 = 0;
-            'cycle1: while i < (*f).edges {
-                {
-                    let e: Stretch = *(*f).edge.offset(i as isize);
-                    if !is(owner, c"wallId".as_ptr().cast_mut(), id(e.wall)) {
-                        {
-                            i += 1;
-                            continue 'cycle1;
-                        }
-                    }
-                    let point0: V = along(e.wall, num(owner, c"offset".as_ptr().cast_mut()));
-                    if dist(point0, closest(point0, e.a, e.b)) < 0.01f64
-                        && (e.left == room || e.right == room)
-                    {
-                        return true;
-                    }
-                }
-                i += 1;
+    let owner = unsafe { PlanRef::from_raw(finish.owner) };
+    if !owner.field(c"wallId").is_null() {
+        return faces.edges().iter().any(|e| {
+            // SAFETY: all stretches reference walls from this plan.
+            let wall = unsafe { PlanRef::from_raw(e.wall) };
+            if !owner.is(c"wallId", wall.id()) {
+                return false;
             }
-        }
-        return false;
+            let point = wall.along(owner.num(c"offset"));
+            dist(point, closest(point, e.a, e.b)) < 0.01 && (e.left == room || e.right == room)
+        });
     }
-    if !get(owner, c"x".as_ptr().cast_mut()).is_null() {
-        return room_at(f, xy(owner)) == room;
-    }
-    return false;
+    !owner.field(c"x").is_null() && faces.room_at(owner.xy()) == room
 }
 
-/* Capture the original finish on every target before changing anything. This
-lets a single paint stroke tint brick, wood and solid surfaces independently. */
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaintScope {
+    Plan,
+    Floor,
+    Room,
+    Object,
+    Component,
+}
 
+impl PaintScope {
+    fn parse(name: &CStr) -> Self {
+        match name.to_bytes() {
+            b"plan" => Self::Plan,
+            b"floor" => Self::Floor,
+            b"room" => Self::Room,
+            b"object" => Self::Object,
+            _ => Self::Component,
+        }
+    }
+
+    fn accepts(self, hit: &PaintHit, candidate: &PaintHit, matching: bool, same: bool) -> bool {
+        match self {
+            Self::Plan | Self::Floor => same,
+            Self::Room if !matching && wall_side(&hit.slot) => wall_side(&candidate.slot),
+            Self::Room if !matching && room_slot(&hit.slot) => {
+                fixed_cstr(&hit.slot) == fixed_cstr(&candidate.slot)
+            }
+            Self::Room => same,
+            Self::Object | Self::Component => {
+                candidate.owner == hit.owner
+                    && (!hit.owner.is_null() || candidate.room == hit.room)
+                    && (!matching || same)
+                    && !(wall_side(&hit.slot) && wall_side(&candidate.slot))
+            }
+        }
+    }
+}
+
+fn indexed_hit(table: MaterialTable<'_>, r: &FinishRef) -> PaintHit {
+    PaintHit {
+        owner: r.owner,
+        level: r.level,
+        room: r.room,
+        molding: r.molding,
+        source: table.definition(r.map),
+        slot: r.slot,
+        ..Default::default()
+    }
+}
+
+fn ground_hit(level: *mut Json) -> PaintHit {
+    PaintHit {
+        level,
+        room: -1,
+        slot: fixed_text(c"ground"),
+        ..Default::default()
+    }
+}
+
+/// Collect everything before the first write, including the original
+/// material used for tinting. The index can be shared by successive picks
+/// for the same plan revision. It is never mutated during a visit.
 unsafe fn collect_paint(
     p: *mut Json,
-    mut hit: PaintHit,
-    scope: *mut i8,
-    match_: bool,
-    before: *mut i8,
-    mut index: *mut MaterialBook,
-) -> PaintSet {
-    let mut out: PaintSet = PaintSet::default();
-    let whole: bool = strcmp(scope, c"plan".as_ptr().cast_mut()) == 0;
-    let floor0: bool = strcmp(scope, c"floor".as_ptr().cast_mut()) == 0;
-    let room0: bool = strcmp(scope, c"room".as_ptr().cast_mut()) == 0;
-    let object: bool = strcmp(scope, c"object".as_ptr().cast_mut()) == 0;
-    let face: bool = wall_side(&hit.slot);
-    if !hit.level.is_null() && (*(&raw mut hit.slot as *mut i8) as i32) != 0 {
-        add_paint(p, &raw mut out, hit);
-        if hit.owner.is_null()
-            && strcmp(&raw mut hit.slot as *mut i8, c"ground".as_ptr().cast_mut()) == 0
-        {
+    hit: PaintHit,
+    scope: PaintScope,
+    matching: bool,
+    before: &CStr,
+    index: Option<&SceneBook>,
+) -> PaintTargets {
+    let mut out = PaintTargets::default();
+    let face = wall_side(&hit.slot);
+    if !hit.level.is_null() && hit.slot[0] != 0 {
+        unsafe {
+            add_paint(p, &mut out, hit);
+        }
+        if hit.owner.is_null() && fixed_cstr(&hit.slot) == c"ground" {
             return out;
         }
     }
-    if !whole && !floor0 && !room0 && !object && !face {
+    if scope == PaintScope::Component && !face {
         return out;
     }
-    let need: bool = (whole as i32) != 0
-        || (floor0 as i32) != 0
-        || (object as i32) != 0
-        || ((room0 as i32) != 0 && hit.room >= 0);
-    let mut own: MaterialBook = MaterialBook::default();
-    if (need as i32) != 0 && index.is_null() {
-        own = surface_index(
-            p,
-            (if (whole as i32) != 0 {
-                null_mut::<Json>()
-            } else {
-                hit.level
-            }),
-        );
-        index = &raw mut own;
-    }
-    if (need as i32) != 0 && !index.is_null() && ((*index).limited as i32) != 0 {
-        out.limited = true;
-    }
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < count(levels) {
-            {
-                let l: *mut Json = at(levels, k);
-                if (out.limited as i32) != 0 || (!whole && l != hit.level) {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut faces: Faces = detect(p, id(l));
-                if faces.limited {
-                    out.limited = true;
-                }
-                if (face as i32) != 0 && !whole && !floor0 && !room0 {
-                    continued(p, &raw mut faces, hit, before, &raw mut out);
-                    if object {
-                        let left: bool = (*(&raw mut hit.slot as *mut i8) as i32) != 108;
-                        let mut opposite: PaintHit = hit;
-                        opposite.source = null_mut::<Json>();
-                        opposite.room = side_room(&raw mut faces, hit.owner, left, hit.at);
-                        face_slot(
-                            &raw mut faces,
-                            hit.owner,
-                            left,
-                            opposite.room,
-                            &raw mut opposite.slot as *mut i8,
-                        );
-                        if !match_ || strcmp(shown_id(p, opposite), before) == 0 {
-                            add_paint(p, &raw mut out, opposite);
-                        }
-                    }
-                }
-                {
-                    let mut i: i32 = 0;
-                    'cycle2: while ((need as i32) != 0 && i < (*index).count) {
-                        {
-                            let ref_: *mut FinishRef = (*index).refs.offset(i as isize);
-                            if !(*ref_).used || (*ref_).level != l {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let mut candidate: PaintHit = PaintHit {
-                                owner: (*ref_).owner,
-                                level: l,
-                                room: (*ref_).room,
-                                molding: (*ref_).molding,
-                                source: (if (*ref_).map >= 0 {
-                                    (*(*index).maps.offset((*ref_).map as isize)).def
-                                } else {
-                                    null_mut::<Json>()
-                                }),
-                                ..zeroed()
-                            };
-                            set_slot(&raw mut candidate, &raw mut (*ref_).slot as *mut i8);
-                            let side: bool = wall_side(&(*ref_).slot);
-                            let same: bool = strcmp(
-                                before,
-                                if !candidate.source.is_null() {
-                                    id(candidate.source)
-                                } else {
-                                    shown_id(p, candidate)
-                                },
-                            ) == 0;
-                            if (whole as i32) != 0 || (floor0 as i32) != 0 {
-                                if !same {
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                            } else if room0 {
-                                if !match_ && (face as i32) != 0 {
-                                    if !side {
-                                        {
-                                            i += 1;
-                                            continue 'cycle2;
-                                        }
-                                    }
-                                } else if !match_ && room_slot(&hit.slot) {
-                                    if !(strcmp(
-                                        &raw mut hit.slot as *mut i8,
-                                        &raw mut candidate.slot as *mut i8,
-                                    ) == 0)
-                                    {
-                                        {
-                                            i += 1;
-                                            continue 'cycle2;
-                                        }
-                                    }
-                                } else if !same {
-                                    {
-                                        i += 1;
-                                        continue 'cycle2;
-                                    }
-                                }
-                            } else if (*ref_).owner != hit.owner
-                                || (hit.owner.is_null() && (*ref_).room != hit.room)
-                                || ((match_ as i32) != 0 && !same)
-                                || ((face as i32) != 0 && (side as i32) != 0)
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            if (side as i32) != 0
-                                && !shared_side(
-                                    &raw mut faces,
-                                    candidate.owner,
-                                    (*(&raw mut candidate.slot as *mut i8) as i32) == 108,
-                                )
-                            {
-                                candidate.room = side_room(
-                                    &raw mut faces,
-                                    candidate.owner,
-                                    (*(&raw mut candidate.slot as *mut i8) as i32) == 108,
-                                    pt(candidate.owner, c"a".as_ptr().cast_mut()),
-                                );
-                            }
-                            if (room0 as i32) != 0
-                                && (if (side as i32) != 0 {
-                                    ((candidate.room != hit.room) as i32)
-                                } else {
-                                    (!belongs_to(&raw mut faces, ref_, hit.room) as i32)
-                                }) != 0
-                            {
-                                {
-                                    i += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            add_paint(p, &raw mut out, candidate);
-                        }
-                        i += 1;
-                    }
-                }
-                free_faces(&raw mut faces);
+    let whole = scope == PaintScope::Plan;
+    let need = matches!(
+        scope,
+        PaintScope::Plan | PaintScope::Floor | PaintScope::Object
+    ) || (scope == PaintScope::Room && hit.room >= 0);
+    let local = if need && index.is_none() {
+        // SAFETY: the caller keeps the plan and filter level live while the
+        // synchronous scene builder gathers finishes.
+        Some(unsafe { indexed_surfaces(p, if whole { null_mut() } else { hit.level }) })
+    } else {
+        None
+    };
+    let table = if let Some(book) = index.or(local.as_ref()).filter(|_| need) {
+        out.limited = book.limited();
+        book.table()
+    } else {
+        MaterialTable::default()
+    };
+    let plan = unsafe { PlanRef::from_raw(p) };
+    for level in plan.field(c"levels").children() {
+        let l = level.as_ptr().cast_mut();
+        if out.limited || (!whole && l != hit.level) {
+            continue;
+        }
+        // SAFETY: these arrays and their plan identities stay live through
+        // this iteration. Every exit releases them via DetectedFaces.
+        let detected = unsafe { DetectedFaces::new(p, level.id().as_ptr().cast_mut()) };
+        let faces = FaceView::detected(&detected);
+        out.limited |= detected.limited();
+        if face && matches!(scope, PaintScope::Component | PaintScope::Object) {
+            unsafe {
+                continued(p, faces, hit, before, &mut out);
             }
-            k += 1;
+            if scope == PaintScope::Object {
+                let left = hit.slot[0] != b'l' as i8;
+                let mut opposite = PaintHit {
+                    source: null_mut(),
+                    room: nearest_room(faces.edges(), hit.owner, left, hit.at),
+                    ..hit
+                };
+                unsafe {
+                    wall_finish_slot(faces, hit.owner, left, opposite.room, &mut opposite.slot);
+                    if !matching || shown_id(p, &opposite) == before {
+                        add_paint(p, &mut out, opposite);
+                    }
+                }
+            }
+        }
+        for finish in table.finishes.iter().filter(|f| f.used && f.level == l) {
+            let mut candidate = indexed_hit(table, finish);
+            let side = wall_side(&candidate.slot);
+            let same = if candidate.source.is_null() {
+                (unsafe { shown_id(p, &candidate) }) == before
+            } else {
+                unsafe { PlanRef::from_raw(candidate.source) }.id() == before
+            };
+            if !scope.accepts(&hit, &candidate, matching, same) {
+                continue;
+            }
+            let left = candidate.slot[0] == b'l' as i8;
+            if side && !several_rooms(faces.edges(), candidate.owner, left) {
+                let owner = unsafe { PlanRef::from_raw(candidate.owner) };
+                candidate.room =
+                    nearest_room(faces.edges(), candidate.owner, left, owner.point(c"a"));
+            }
+            if scope == PaintScope::Room {
+                let belongs = if side {
+                    candidate.room == hit.room
+                } else {
+                    unsafe { belongs_to(faces, finish, hit.room) }
+                };
+                if !belongs {
+                    continue;
+                }
+            }
+            unsafe {
+                add_paint(p, &mut out, candidate);
+            }
         }
     }
-    if (whole as i32) != 0
-        && strcmp(
-            before,
-            if (*text(
-                get(p, c"materials".as_ptr().cast_mut()),
-                c"ground".as_ptr().cast_mut(),
-            )
-            .offset(0isize) as i32)
-                != 0
-            {
-                text(
-                    get(p, c"materials".as_ptr().cast_mut()),
-                    c"ground".as_ptr().cast_mut(),
-                )
-            } else {
-                c"ground-grass".as_ptr().cast_mut()
-            },
-        ) == 0
-    {
-        let mut ground: PaintHit = PaintHit {
-            level: site_floor(p),
-            room: -1i32,
-            ..zeroed()
+    if whole {
+        let ground = plan.field(c"materials").text(c"ground");
+        let ground = if ground.is_empty() {
+            c"ground-grass"
+        } else {
+            ground
         };
-        set_slot(&raw mut ground, c"ground".as_ptr().cast_mut());
-        add_paint(p, &raw mut out, ground);
+        if before == ground {
+            unsafe {
+                add_paint(p, &mut out, ground_hit(site_floor(p)));
+            }
+        }
     }
-    free_material_book(&raw mut own);
-    distinct_paint(&raw mut out);
-    return out;
+    out.deduplicate();
+    out
 }
 
-unsafe fn apply_ground(p: *mut Json, value: *mut i8) -> bool {
-    let m: *mut Json = ensure(p, c"materials".as_ptr().cast_mut(), OBJECT);
-    if (m.is_null()
-        || (if !value.is_null() {
-            (is(m, c"ground".as_ptr().cast_mut(), value) as i32)
+fn rewrite_overrides(
+    mut entries: PlanEdit<'_>,
+    matches: impl Fn(&CStr) -> bool,
+    replacement: Option<&CStr>,
+) -> i32 {
+    let mut changed = 0;
+    for i in (0..entries.view().count()).rev() {
+        let entry = entries.view().at(i);
+        if !matches(entry.as_text()) {
+            continue;
+        }
+        if let Some(value) = replacement {
+            let Some(key) = entry.key().map(CStr::to_owned) else {
+                continue;
+            };
+            entries.set_text(&key, value);
         } else {
-            ((get(m, c"ground".as_ptr().cast_mut()) == (null_mut::<c_void>() as *mut Json)) as i32)
-        }) != 0)
-    {
-        return false;
+            entries.remove(i);
+        }
+        changed += 1;
     }
-    if !value.is_null() {
-        setstr(m, c"ground".as_ptr().cast_mut(), value);
-    } else {
-        unset(m, c"ground".as_ptr().cast_mut());
-    }
-    return true;
+    changed
 }
 
 unsafe fn apply_paint(
     p: *mut Json,
-    set: *mut PaintSet,
+    set: &PaintTargets,
     paint: *mut Json,
     blend: bool,
-    replace: *mut i8,
+    replace: Option<&CStr>,
 ) -> i32 {
-    if (*set).limited {
-        return -1i32;
+    if set.limited {
+        return -1;
     }
-    if !paint.is_null() && !catalog_install(p, paint) {
-        return -1i32;
+    let paint_def = unsafe { PlanRef::from_raw(paint) };
+    let chosen = (!paint_def.is_null()).then(|| paint_def.id().to_owned());
+    let tint = blend && chosen.is_some() && paint_def.text(c"texture").is_empty();
+    if chosen.is_some() && !unsafe { catalog_install(p, paint) } {
+        return -1;
     }
-    let tint: bool = (blend as i32) != 0
-        && !paint.is_null()
-        && (*text(paint, c"texture".as_ptr().cast_mut())) == 0;
-    let blends: *mut Json = (if (tint as i32) != 0 {
-        node(OBJECT)
-    } else {
-        null_mut::<Json>()
-    });
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < (*set).n && (tint as i32) != 0) {
-            {
-                let base: *mut Json = (*(*set).items.offset(i as isize)).source;
-                if (*text(base, c"texture".as_ptr().cast_mut())) == 0
-                    || !get(blends, id(base)).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mixed: *mut Json = blend_material(p, base, paint);
+
+    // Decode each distinct source ID once, before writing assignments.
+    // A material edit can replace the string behind a previous lookup.
+    let mut ids = std::collections::HashMap::new();
+    let mut blends = std::collections::HashMap::new();
+    if tint {
+        for hit in &set.items {
+            if ids.contains_key(&hit.source) {
+                continue;
+            }
+            let base = unsafe { PlanRef::from_raw(hit.source) };
+            let key = base.id().to_owned();
+            if !base.text(c"texture").is_empty() && !blends.contains_key(&key) {
+                // SAFETY: current plan, source and paint are live and the
+                // returned material belongs to the current drawing.
+                let mixed = unsafe { PlanRef::from_raw(blend_material(p, hit.source, paint)) };
                 if mixed.is_null() {
-                    drop(blends);
-                    return -1i32;
+                    return -1;
                 }
-                setstr(blends, id(base), id(mixed));
+                blends.insert(key.clone(), mixed.id().to_owned());
             }
-            i += 1;
+            ids.insert(hit.source, key);
         }
     }
-    let mut total: i32 = 0;
-    let mut level: *mut Json = null_mut::<Json>();
-    let mut faces: Faces = Faces::default();
-    {
-        let mut i: i32 = 0;
-        while i < (*set).n {
-            {
-                let mut hit: PaintHit = *(*set).items.offset(i as isize);
-                if level != hit.level {
-                    free_faces(&raw mut faces);
-                    level = hit.level;
-                    faces = detect(p, id(level));
-                }
-                let mut value: *mut i8 = if !paint.is_null() {
-                    id(paint)
-                } else {
-                    null_mut::<i8>()
-                };
-                if !get(blends, id(hit.source)).is_null() {
-                    value = text(blends, id(hit.source));
-                }
-                if hit.owner.is_null()
-                    && strcmp(&raw mut hit.slot as *mut i8, c"ground".as_ptr().cast_mut()) == 0
-                {
-                    total += apply_ground(p, value) as i32;
-                } else {
-                    total += write_target(p, &raw mut faces, hit, value) as i32;
-                }
-            }
-            i += 1;
+    let mut total = 0;
+    let mut level = null_mut();
+    let mut faces = None;
+    for &hit in &set.items {
+        if hit.level != level {
+            level = hit.level;
+            // SAFETY: each hit has a non-null level from this plan.
+            faces = Some(unsafe { DetectedFaces::new(p, id(level)) });
         }
-    }
-    free_faces(&raw mut faces);
-    if !replace.is_null() && (*replace as i32) != 0 {
-        let mut value: *mut i8 = if !paint.is_null() {
-            id(paint)
+        let value = ids
+            .get(&hit.source)
+            .and_then(|key| blends.get(key))
+            .or(chosen.as_ref())
+            .map(CString::as_c_str);
+        let changed = if hit.owner.is_null() && fixed_cstr(&hit.slot) == c"ground" {
+            let materials =
+                unsafe { PlanEdit::from_raw(ensure(p, c"materials".as_ptr().cast_mut(), OBJECT)) };
+            assign_override(materials, c"ground", value)
+        } else if let Some(faces) = faces.as_mut() {
+            unsafe { write_target(p, faces, hit, value) }
         } else {
-            null_mut::<i8>()
+            false
         };
-        if !get(blends, replace).is_null() {
-            value = text(blends, replace);
-        }
-        let m: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-        {
-            let mut i: i32 = count(m) - 1;
-            'cycle3: while i >= 0 {
-                {
-                    let entry: *mut Json = at(m, i);
-                    if !(strcmp(str(entry), replace) == 0)
-                        || (!value.is_null() && strcmp(value, replace) == 0)
-                    {
-                        {
-                            i -= 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    if !value.is_null() {
-                        setstr(m, (*entry).key, value);
-                    } else {
-                        remove_at(m, i);
-                    }
-                    total += 1;
-                }
-                i -= 1;
-            }
+        total += i32::from(changed);
+    }
+    if let Some(before) = replace.filter(|id| !id.is_empty()) {
+        let value = blends.get(before).or(chosen.as_ref());
+        if value.map(CString::as_c_str) != Some(before) {
+            // SAFETY: the old and new names above have independent storage.
+            let entries = unsafe { PlanEdit::from_raw(get(p, c"materials".as_ptr().cast_mut())) };
+            total += rewrite_overrides(entries, |id| id == before, value.map(CString::as_c_str));
         }
     }
-    drop(blends);
-    return total;
+    total
 }
 
+/// # Safety
+/// The hit, plan and optional material must be live on the editing thread.
+/// The scope is a terminated name. The hit's fixed-size slot is checked.
 #[no_mangle]
 pub unsafe extern "C" fn paint_apply(
     p: *mut Json,
-    mut hit: PaintHit,
+    hit: PaintHit,
     scope: *mut i8,
-    match_: bool,
-    material0: *mut Json,
+    matching: bool,
+    material: *mut Json,
     blend: bool,
 ) -> i32 {
-    if hit.level.is_null() || (*(&raw mut hit.slot as *mut i8)) == 0 {
+    if hit.level.is_null() || fixed_cstr(&hit.slot).is_empty() || scope.is_null() {
         return 0;
     }
-    let prior: *mut Json = string_value(shown_id(p, hit));
-    let mut set: PaintSet = collect_paint(
-        p,
-        hit,
-        scope,
-        match_,
-        str(prior),
-        null_mut::<MaterialBook>(),
-    );
-    let replace: bool = strcmp(scope, c"plan".as_ptr().cast_mut()) == 0
-        && !(strcmp(&raw mut hit.slot as *mut i8, c"ground".as_ptr().cast_mut()) == 0);
-    let n: i32 = apply_paint(
-        p,
-        &raw mut set,
-        material0,
-        blend,
-        (if (replace as i32) != 0 {
-            str(prior)
-        } else {
-            null_mut::<i8>()
-        }),
-    );
-    free(set.items as *mut c_void);
-    drop(prior);
-    return n;
+    let scope = PaintScope::parse(unsafe { CStr::from_ptr(scope) });
+    let prior = unsafe { shown_id(p, &hit) }.to_owned();
+    let set = unsafe { collect_paint(p, hit, scope, matching, &prior, None) };
+    let replace = scope == PaintScope::Plan && fixed_cstr(&hit.slot) != c"ground";
+    unsafe {
+        apply_paint(
+            p,
+            &set,
+            material,
+            blend,
+            replace.then_some(prior.as_c_str()),
+        )
+    }
 }
 
+/// # Safety
+/// The drawing must be editable, the source name terminated, and the
+/// optional new material readable throughout the operation.
 #[no_mangle]
 pub unsafe extern "C" fn replace_material(p: *mut Json, from: *mut i8, to: *mut Json) -> i32 {
-    if from.is_null() || (*from) == 0 || (!to.is_null() && strcmp(from, id(to)) == 0) {
+    if from.is_null() {
         return 0;
     }
-    let prior: *mut Json = string_value(from);
-    let mut set: PaintSet = collect_paint(
-        p,
-        zeroed::<PaintHit>(),
-        c"plan".as_ptr().cast_mut(),
-        true,
-        str(prior),
-        null_mut::<MaterialBook>(),
-    );
-    let n: i32 = apply_paint(p, &raw mut set, to, false, str(prior));
-    free(set.items as *mut c_void);
-    drop(prior);
-    return n;
+    let old = unsafe { CStr::from_ptr(from) }.to_owned();
+    if old.is_empty() || unsafe { PlanRef::from_raw(to) }.id() == old.as_c_str() {
+        return 0;
+    }
+    let set = unsafe { collect_paint(p, PaintHit::default(), PaintScope::Plan, true, &old, None) };
+    unsafe { apply_paint(p, &set, to, false, Some(&old)) }
 }
 
-// Resolve all selected finishes before writing. A large merge builds the model once.
-
+/// # Safety
+/// The plan owns its editable material overrides. The selection and
+/// replacement definition remain readable until their identifiers are copied.
 #[no_mangle]
 pub unsafe extern "C" fn merge_finishes(p: *mut Json, sources: *mut Json, keep: *mut Json) -> i32 {
-    if keep.is_null() || count(sources) == 0 {
+    if keep.is_null() || sources.is_null() {
         return 0;
     }
-    let mut book: MaterialBook = surface_index(p, null_mut::<Json>());
-    let mut all: PaintSet = PaintSet {
-        limited: book.limited,
+    let sources = unsafe { PlanRef::from_raw(sources) };
+    let names: std::collections::HashSet<_> = sources
+        .children()
+        .filter_map(|item| item.key().map(CStr::to_owned))
+        .collect();
+    if names.is_empty() {
+        return 0;
+    }
+    let replacement = unsafe { PlanRef::from_raw(keep) }.id().to_owned();
+    let book = unsafe { indexed_surfaces(p, null_mut()) };
+    let mut all = PaintTargets {
+        limited: book.limited(),
         ..Default::default()
     };
-    // Whether each finish in the book is one of the merged sources.
-    let mut moved: Vec<bool> = Vec::with_capacity(book.n.max(0) as usize);
-    for i in 0..book.n {
-        moved.push(!get(sources, id((*book.maps.offset(i as isize)).def)).is_null());
-    }
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < book.count {
-            {
-                let r: *mut FinishRef = book.refs.offset(i as isize);
-                if (!(*r).used || (*r).map < 0 || !moved.get((*r).map as usize).is_some_and(|&m| m))
-                {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut hit: PaintHit = PaintHit {
-                    owner: (*r).owner,
-                    level: (*r).level,
-                    room: (*r).room,
-                    molding: (*r).molding,
-                    source: (*book.maps.offset((*r).map as isize)).def,
-                    ..zeroed()
-                };
-                set_slot(&raw mut hit, &raw mut (*r).slot as *mut i8);
-                add_paint(p, &raw mut all, hit);
+    let table = book.table();
+    let moved: Vec<_> = table
+        .maps
+        .iter()
+        .map(|m| names.contains(unsafe { PlanRef::from_raw(m.def) }.id()))
+        .collect();
+    for r in table.finishes {
+        if r.used && moved.get(r.map as usize) == Some(&true) {
+            unsafe {
+                add_paint(p, &mut all, indexed_hit(table, r));
             }
-            i += 1;
         }
     }
-    free_material_book(&raw mut book);
-    let paints: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    if (*text(paints, c"ground".as_ptr().cast_mut())) == 0
-        && !get(sources, c"ground-grass".as_ptr().cast_mut()).is_null()
-    {
-        let mut hit: PaintHit = PaintHit {
-            level: site_floor(p),
-            room: -1i32,
-            ..zeroed()
-        };
-        set_slot(&raw mut hit, c"ground".as_ptr().cast_mut());
-        add_paint(p, &raw mut all, hit);
+    std::mem::drop(book);
+    let plan = unsafe { PlanRef::from_raw(p) };
+    if plan.field(c"materials").text(c"ground").is_empty() && names.contains(c"ground-grass") {
+        unsafe {
+            add_paint(p, &mut all, ground_hit(site_floor(p)));
+        }
     }
-    distinct_paint(&raw mut all);
-    let mut n: i32 = apply_paint(p, &raw mut all, keep, false, null_mut::<i8>());
-    free(all.items as *mut c_void);
+    all.deduplicate();
+    let n = unsafe { apply_paint(p, &all, keep, false, None) };
     if n < 0 {
-        return -1i32;
+        return -1;
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(paints) {
-            {
-                let item: *mut Json = at(paints, i);
-                if (*str(item) as i32) != 0 && !get(sources, str(item)).is_null() {
-                    setstr(paints, (*item).key, id(keep));
-                    n += 1;
-                }
-            }
-            i += 1;
-        }
-    }
-    return n;
+    let entries = unsafe { PlanEdit::from_raw(get(p, c"materials".as_ptr().cast_mut())) };
+    n + rewrite_overrides(
+        entries,
+        |id| !id.is_empty() && names.contains(id),
+        Some(&replacement),
+    )
 }
 
+/// # Safety
+/// A non-null header must describe an initialized, sorted array that remains
+/// readable until return. The probe may refer to one of the same entries.
 #[no_mangle]
 pub unsafe extern "C" fn paint_contains(set: *mut PaintSet, hit: *mut PaintHit) -> bool {
-    // SAFETY: the caller passes a live, sorted set and a live hit. Both are
-    // only read, so the hit may be one of the set's own.
-    let (set, hit) = (&*set, &*hit);
-    crt_search(paint_hits(set), |item| paint_order(hit, item)).is_some()
+    let (Some(set), Some(hit)) = (unsafe { set.as_ref() }, unsafe { hit.as_ref() }) else {
+        return false;
+    };
+    if set.n <= 0
+        || set.n > set.capacity
+        || set.n as usize > PAINT_LIMIT
+        || set.items.is_null()
+        || !set.items.is_aligned()
+    {
+        return false;
+    }
+    // SAFETY: both the length and capacity have been checked. The caller
+    // keeps this read-only prefix live for the synchronous search.
+    contains_hit(
+        unsafe { std::slice::from_raw_parts(set.items, set.n as usize) },
+        hit,
+    )
 }
 
+/// # Safety
+/// The hit belongs to the live plan. The scope must be terminated.
 #[no_mangle]
 pub unsafe extern "C" fn paint_outside(p: *mut Json, hit: PaintHit, scope: *mut i8) -> i32 {
-    if (*scope) == 0 || strcmp(scope, c"plan".as_ptr().cast_mut()) == 0 {
+    if scope.is_null() || fixed_cstr(&hit.slot).is_empty() {
         return 0;
     }
-    let before: *mut i8 = shown_id(p, hit);
-    let mut book: MaterialBook = surface_index(p, null_mut::<Json>());
-    let mut local: PaintSet = collect_paint(p, hit, scope, true, before, &raw mut book);
-    let all: PaintSet = collect_paint(
-        p,
-        zeroed::<PaintHit>(),
-        c"plan".as_ptr().cast_mut(),
-        true,
-        before,
-        &raw mut book,
-    );
-    let mut outside: i32 = 0;
-    let mut shown_overrides: i32 = 0;
-    let overrides: *mut Json = get(p, c"materials".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < all.n {
-            {
-                let q: *mut PaintHit = all.items.offset(i as isize);
-                if !paint_contains(&raw mut local, q) {
-                    outside += 1;
-                }
-                let mut key: [i8; 768] = [0; 768];
-                if (*q).owner.is_null()
-                    && strcmp(&raw mut (*q).slot as *mut i8, c"ground".as_ptr().cast_mut()) == 0
-                {
-                    strcpy(&raw mut key as *mut i8, c"ground".as_ptr().cast_mut());
-                } else if !(*q).owner.is_null() {
-                    snprintf(
-                        &raw mut key as *mut i8,
-                        size_of::<[i8; 768]>(),
-                        c"%s:%s".as_ptr().cast_mut(),
-                        id((*q).owner),
-                        &raw mut (*q).slot as *mut i8,
-                    );
-                } else {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if is(overrides, &raw mut key as *mut i8, before) {
-                    shown_overrides += 1;
+    let scope = unsafe { CStr::from_ptr(scope) };
+    if scope.is_empty() || scope == c"plan" {
+        return 0;
+    }
+    let before = unsafe { shown_id(p, &hit) }.to_owned();
+    let book = unsafe { indexed_surfaces(p, null_mut()) };
+    let local =
+        unsafe { collect_paint(p, hit, PaintScope::parse(scope), true, &before, Some(&book)) };
+    let all = unsafe {
+        collect_paint(
+            p,
+            PaintHit::default(),
+            PaintScope::Plan,
+            true,
+            &before,
+            Some(&book),
+        )
+    };
+    if local.limited || all.limited || book.limited() {
+        return -1;
+    }
+    let overrides = unsafe { PlanRef::from_raw(p) }.field(c"materials");
+    let mut outside = 0;
+    let mut shown = 0;
+    for q in &all.items {
+        if !local.contains(q) {
+            outside += 1;
+        }
+        let slot = fixed_cstr(&q.slot);
+        if q.owner.is_null() {
+            if slot == c"ground" && overrides.is(c"ground", &before) {
+                shown += 1;
+            }
+        } else {
+            let owner = unsafe { PlanRef::from_raw(q.owner) };
+            if let Some(key) = paint_key(owner.id(), slot) {
+                if overrides.is(&key, &before) {
+                    shown += 1;
                 }
             }
-            i += 1;
         }
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(overrides) {
-            if strcmp(str(at(overrides, i)), before) == 0 && {
-                shown_overrides -= 1;
-                shown_overrides
-            } < 0
-            {
-                outside += 1;
-            }
-            i += 1;
-        }
-    }
-    if (local.limited as i32) != 0 || (all.limited as i32) != 0 || (book.limited as i32) != 0 {
-        outside = -1i32;
-    }
-    free(local.items as *mut c_void);
-    free(all.items as *mut c_void);
-    free_material_book(&raw mut book);
-    return outside;
+    let matches = overrides
+        .children()
+        .filter(|entry| entry.as_text() == before.as_c_str())
+        .count();
+    outside + matches.saturating_sub(shown) as i32
 }
 
 unsafe fn next_copy_name(out: *mut i8, p: *mut Json, material: *mut Json) {
@@ -1659,17 +1476,17 @@ pub unsafe extern "C" fn paint_at(pos: V, hit: *mut PaintHit) -> bool {
 }
 
 struct PaintHover {
+    generation: Cell<u64>,
     p: Cell<*mut Json>,
     revision: Cell<u64>,
-    book: Cell<MaterialBook>,
-    indexed: Cell<bool>,
+    book: RefCell<Option<Rc<SceneBook>>>,
     pending: Cell<bool>,
     ready: Cell<bool>,
     pick0: Cell<bool>,
     match_: Cell<bool>,
     scope: Cell<[i8; 24]>,
     hit: Cell<PaintHit>,
-    set: Cell<PaintSet>,
+    set: RefCell<Rc<PaintPreview>>,
     pixel: Cell<V>,
     pos: Cell<V>,
     view: Cell<i32>,
@@ -1680,15 +1497,15 @@ impl Default for PaintHover {
         Self {
             p: Cell::new(Default::default()),
             revision: Cell::new(Default::default()),
-            book: Cell::new(Default::default()),
-            indexed: Cell::new(Default::default()),
+            generation: Cell::new(0),
+            book: RefCell::new(None),
             pending: Cell::new(Default::default()),
             ready: Cell::new(Default::default()),
             pick0: Cell::new(Default::default()),
             match_: Cell::new(Default::default()),
             scope: Cell::new(Default::default()),
             hit: Cell::new(Default::default()),
-            set: Cell::new(Default::default()),
+            set: RefCell::default(),
             pixel: Cell::new(Default::default()),
             pos: Cell::new(Default::default()),
             view: Cell::new(Default::default()),
@@ -1698,17 +1515,17 @@ impl Default for PaintHover {
 }
 impl PaintHover {
     fn reset(&self) {
+        self.invalidate();
         self.p.set(Default::default());
         self.revision.set(Default::default());
-        self.book.set(Default::default());
-        self.indexed.set(Default::default());
+        self.book.take();
         self.pending.set(Default::default());
         self.ready.set(Default::default());
         self.pick0.set(Default::default());
         self.match_.set(Default::default());
         self.scope.set(Default::default());
         self.hit.set(Default::default());
-        self.set.set(Default::default());
+        self.set.take();
         self.pixel.set(Default::default());
         self.pos.set(Default::default());
         self.view.set(Default::default());
@@ -1725,237 +1542,257 @@ pub unsafe extern "C" fn clear_paint_hover() {
     if (paint_hover.pending.get() as i32) != 0 && !app().main.get().is_null() {
         KillTimer(app().main.get(), 9u64);
     }
-    free_material_book(paint_hover.book.as_ptr());
-    free(paint_hover.set.get().items as *mut c_void);
     paint_hover.reset();
 }
 
-unsafe fn describe_paint(hit: PaintHit) {
-    let paint_hover = PAINT_HOVER.with(Rc::clone);
-    let current: *mut Json = shown_material(plan(), hit);
-    let color0: *mut Json = paint_current();
-    let name: *mut i8 = if !current.is_null() {
-        text(current, c"name".as_ptr().cast_mut())
+fn readout_label(name: &CStr, next: &CStr, pick: bool, edit: bool, count: usize) -> [i8; 512] {
+    let current = bounded_label(&[name], 185);
+    let action = if pick {
+        c"(pick up)"
+    } else if edit {
+        c"(edit)"
     } else {
-        c"Default finish".as_ptr().cast_mut()
+        c"->  "
     };
-    let pick0: bool = app().variant.get() == PAINT_PICK
-        || ((keydown(18) as i32) != 0 && app().variant.get() != PAINT_EDIT);
-    let mut count0: [i8; 48] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if paint_hover.set.get().n > 1 {
-        snprintf(
-            &raw mut count0 as *mut i8,
-            size_of::<[i8; 48]>(),
-            c"  (%d surfaces)".as_ptr().cast_mut(),
-            paint_hover.set.get().n,
-        );
-    }
-    format_utf8!(
-        ((paint_hover.label.as_ptr()) as *mut i8),
-        size_of::<[i8; 512]>(),
-        c"%.185s  %s%.185s%s".as_ptr().cast_mut(),
-        name,
-        (if ((pick0 as i32) != 0) {
-            c"(pick up)".as_ptr().cast_mut()
-        } else {
-            (if (app().variant.get() == PAINT_EDIT) {
-                c"(edit)".as_ptr().cast_mut()
-            } else {
-                c"->  ".as_ptr().cast_mut()
-            })
-        }),
-        (if (((pick0 as i32) != 0) || (app().variant.get() == PAINT_EDIT)) {
-            c"".as_ptr().cast_mut()
-        } else {
-            (if !(color0).is_null() {
-                text(color0, c"name".as_ptr().cast_mut())
-            } else {
-                c"Default finish".as_ptr().cast_mut()
-            })
-        }),
-        ((&raw mut count0) as *mut i8)
-    );
+    let target = if pick || edit {
+        CString::default()
+    } else {
+        bounded_label(&[next], 185)
+    };
+    let suffix = if count > 1 {
+        CString::new(format!("  ({count} surfaces)")).unwrap_or_default()
+    } else {
+        CString::default()
+    };
+    fixed_text(&bounded_label(
+        &[&current, c"  ", action, &target, &suffix],
+        511,
+    ))
 }
 
-unsafe extern "C" fn paint_readout(h: *mut c_void, message: u32, timer: u64, time0: u32) {
-    let paint_hover = PAINT_HOVER.with(Rc::clone);
-    message;
-    time0;
-    if !h.is_null() {
-        KillTimer(h, timer);
+unsafe fn describe_paint(hit: PaintHit) {
+    let hover = PAINT_HOVER.with(Rc::clone);
+    let current = unsafe { PlanRef::from_raw(shown_material(plan(), hit)) };
+    let next = unsafe { PlanRef::from_raw(paint_current()) };
+    let pick = app().variant.get() == PAINT_PICK
+        || (unsafe { keydown(18) } && app().variant.get() != PAINT_EDIT);
+    let name = |m: PlanRef<'_>| {
+        if m.is_null() {
+            c"Default finish".to_owned()
+        } else {
+            m.text(c"name").to_owned()
+        }
+    };
+    let count = hover.set.borrow().items().len();
+    hover.label.set(readout_label(
+        &name(current),
+        &name(next),
+        pick,
+        app().variant.get() == PAINT_EDIT,
+        count,
+    ));
+}
+
+impl PaintHover {
+    fn invalidate(&self) -> u64 {
+        let next = self.generation.get().wrapping_add(1);
+        self.generation.set(next);
+        next
     }
-    paint_hover.pending.set(false);
-    if app().drag.get() != 0
-        || app().tool.get() != PAINT_TOOL
-        || app().view.get() != paint_hover.view.get()
-        || app().view.get() == PLAN_VIEW
-    {
+
+    fn current(&self) -> bool {
+        self.p.get() == plan()
+            && self.revision.get() == app().doc.get().revision
+            && self.view.get() == app().view.get()
+            && app().tool.get() == PAINT_TOOL
+            && app().drag.get() == 0
+            && !app().printing.get()
+    }
+}
+
+unsafe extern "C" fn paint_readout(h: *mut c_void, _message: u32, timer: u64, _time: u32) {
+    if !editor_available() {
         return;
     }
-    let mut hit: PaintHit = zeroed::<PaintHit>();
-    paint_hover.label.as_array_of_cells()[0].set(0 as i8);
-    if view_surface(
-        paint_hover.pixel.get().x as i32,
-        paint_hover.pixel.get().y as i32,
-        &raw mut hit,
-    ) {
-        describe_paint(hit);
+    let hover = PAINT_HOVER.with(Rc::clone);
+    if !h.is_null() {
+        if h != app().main.get() || timer != 9 || !hover.pending.replace(false) {
+            return;
+        }
+        // SAFETY: stop this window's own one-shot timer before picking.
+        unsafe {
+            KillTimer(h, timer);
+        }
     }
-    status();
+    if !hover.current() || app().view.get() == PLAN_VIEW {
+        return;
+    }
+    let generation = hover.generation.get();
+    let mut hit = PaintHit::default();
+    let point = hover.pixel.get();
+    hover.label.set([0; 512]);
+    // SAFETY: view_surface writes a complete local record. A nested
+    // callback can cancel the preview, so check its generation again.
+    let found = unsafe { view_surface(point.x as i32, point.y as i32, &mut hit) };
+    if !hover.current() || generation != hover.generation.get() {
+        return;
+    }
+    if found {
+        unsafe {
+            describe_paint(hit);
+        }
+    }
+    unsafe {
+        status();
+    }
 }
 
+pub(crate) fn active_paint_preview() -> Option<Rc<PaintPreview>> {
+    if !editor_available() {
+        return None;
+    }
+    PAINT_HOVER
+        .with(|hover| (hover.ready.get() && hover.current()).then(|| hover.set.borrow().clone()))
+}
+
+/// A snapshot for the Windows status bar, empty off the editor thread.
+pub fn paint_label() -> [i8; 512] {
+    if active_paint_preview().is_some() {
+        PAINT_HOVER.with(|hover| hover.label.get())
+    } else {
+        [0; 512]
+    }
+}
+
+/// Borrowed read-only native view until the next hover update. Rust
+/// callers instead hold a strong reference for the duration of drawing.
 #[no_mangle]
 pub extern "C" fn paint_preview() -> *mut PaintSet {
-    if !editor_available() {
-        return null_mut();
-    }
-    let paint_hover = PAINT_HOVER.with(Rc::clone);
-    if app().tool.get() != PAINT_TOOL
-        || app().view.get() != paint_hover.view.get()
-        || app().drag.get() != 0
-        || (app().printing.get() as i32) != 0
-        || !paint_hover.ready.get()
-        || paint_hover.p.get() != plan()
-        || app().doc.get().revision != paint_hover.revision.get()
-    {
-        return null_mut::<PaintSet>();
-    }
-    return paint_hover.set.as_ptr();
+    active_paint_preview().map_or(null_mut(), |view| (&raw const view.header).cast_mut())
 }
 
 #[no_mangle]
 pub extern "C" fn paint_readout_text() -> *mut i8 {
-    let paint_hover = PAINT_HOVER.with(Rc::clone);
-    return if !paint_preview().is_null() {
-        (paint_hover.label.as_ptr() as *mut i8)
+    if active_paint_preview().is_some() {
+        PAINT_HOVER.with(|hover| hover.label.as_ptr().cast())
     } else {
         c"".as_ptr().cast_mut()
-    };
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn paint_motion(pos: V, pixel: V) {
-    let paint_hover = PAINT_HOVER.with(Rc::clone);
-    if app().tool.get() != PAINT_TOOL || app().drag.get() != 0 || (app().printing.get() as i32) != 0
+    if !editor_available()
+        || app().tool.get() != PAINT_TOOL
+        || app().drag.get() != 0
+        || app().printing.get()
     {
         return;
     }
-    if app().view.get() != paint_hover.view.get()
-        || paint_hover.p.get() != plan()
-        || paint_hover.revision.get() != app().doc.get().revision
-    {
-        clear_paint_hover();
-        paint_hover.view.set(app().view.get());
-        paint_hover.p.set(plan());
-        paint_hover.revision.set(app().doc.get().revision);
+    let hover = PAINT_HOVER.with(Rc::clone);
+    if !hover.current() {
+        unsafe {
+            clear_paint_hover();
+        }
+        hover.view.set(app().view.get());
+        hover.p.set(plan());
+        hover.revision.set(app().doc.get().revision);
     }
-    paint_hover.pos.set(pos);
-    paint_hover.pixel.set(pixel);
+    let generation = hover.invalidate();
+    hover.pos.set(pos);
+    hover.pixel.set(pixel);
     if app().view.get() != PLAN_VIEW {
-        paint_hover.ready.set(true);
-        if !paint_hover.pending.get() {
-            if !app().main.get().is_null()
-                && SetTimer(app().main.get(), 9u64, 90u32, Some(paint_readout)) != 0
-            {
-                paint_hover.pending.set(true);
+        hover.ready.set(true);
+        if !hover.pending.get() {
+            let h = app().main.get();
+            // SAFETY: the callback is static and resolves state through
+            // the owning thread, never through an address from Windows.
+            if !h.is_null() && unsafe { SetTimer(h, 9, 90, Some(paint_readout)) } != 0 {
+                hover.pending.set(true);
             } else {
-                paint_readout(null_mut::<c_void>(), 0u32, 0u64, 0u32);
+                unsafe {
+                    paint_readout(null_mut(), 0, 0, 0);
+                }
             }
         }
         return;
     }
-    let mut hit: PaintHit = zeroed::<PaintHit>();
-    let p: *mut Json = plan();
-    let state: *mut Json = painter();
-    if !paint_at(pos, &raw mut hit) {
-        paint_hover.ready.set(false);
+    let p = plan();
+    let mut hit = PaintHit::default();
+    let found = unsafe { paint_at(pos, &mut hit) };
+    if !hover.current() || generation != hover.generation.get() {
         return;
     }
-    let mut scope: *mut i8 = text(
-        state,
-        if app().variant.get() == PAINT_EDIT {
-            c"adjustScope".as_ptr().cast_mut()
+    if !found {
+        hover.ready.set(false);
+        return;
+    }
+    let edit = app().variant.get() == PAINT_EDIT;
+    let state = unsafe { PlanRef::from_raw(painter()) };
+    let scope = state.text(if edit { c"adjustScope" } else { c"scope" });
+    let scope = if !scope.is_empty() {
+        scope
+    } else if edit {
+        c"plan"
+    } else {
+        c"component"
+    };
+    let matching = edit || state.option(c"match", true);
+    let scope_key = fixed_text(scope);
+    let scope = PaintScope::parse(scope);
+    let pick = app().variant.get() == PAINT_PICK || (unsafe { keydown(18) } && !edit);
+    let previous = hover.hit.get();
+    let changed = !hover.ready.get()
+        || hover.pick0.get() != pick
+        || hover.match_.get() != matching
+        || scope_key != hover.scope.get()
+        || paint_order(&hit, &previous).is_ne()
+        || (scope == PaintScope::Object && wall_side(&hit.slot) && {
+            let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+            let left = hit.slot[0] != b'l' as i8;
+            nearest_room(faces.edges(), hit.owner, left, hit.at)
+                != nearest_room(faces.edges(), hit.owner, left, previous.at)
+        });
+    if changed {
+        let mut book = hover.book.borrow().clone();
+        if !pick && scope != PaintScope::Component && book.is_none() {
+            book = Some(Rc::new(unsafe { indexed_surfaces(p, null_mut()) }));
+            if !hover.current() || generation != hover.generation.get() {
+                return;
+            }
+            hover.book.replace(book.clone());
+        }
+        let targets = if pick {
+            let mut targets = PaintTargets::default();
+            unsafe {
+                add_paint(p, &mut targets, hit);
+            }
+            targets
         } else {
-            c"scope".as_ptr().cast_mut()
-        },
-    );
-    if (*scope) == 0 {
-        scope = if app().variant.get() == PAINT_EDIT {
-            c"plan".as_ptr().cast_mut()
-        } else {
-            c"component".as_ptr().cast_mut()
+            // Snapshot before a scene visit. No RefCell borrow spans a
+            // callback and the cloned book retains the old allocation.
+            let prior = unsafe { shown_id(p, &hit) }.to_owned();
+            unsafe { collect_paint(p, hit, scope, matching, &prior, book.as_deref()) }
         };
-    }
-    let pick0: bool = app().variant.get() == PAINT_PICK
-        || ((keydown(18) as i32) != 0 && app().variant.get() != PAINT_EDIT);
-    let match_: bool = app().variant.get() == PAINT_EDIT
-        || (option(state, c"match".as_ptr().cast_mut(), true) as i32) != 0;
-    let previous_hit = paint_hover.hit.get();
-    if !paint_hover.ready.get()
-        || (paint_hover.pick0.get() as i32) != (pick0 as i32)
-        || (paint_hover.match_.get() as i32) != (match_ as i32)
-        || !(strcmp(scope, paint_hover.scope.as_ptr() as *mut i8) == 0)
-        || paint_order(&hit, &previous_hit).is_ne()
-        || (strcmp(scope, c"object".as_ptr().cast_mut()) == 0
-            && wall_side(&hit.slot)
-            && side_room(
-                app().faces.as_ptr(),
-                hit.owner,
-                (*(&raw mut hit.slot as *mut i8) as i32) != 108,
-                hit.at,
-            ) != side_room(
-                app().faces.as_ptr(),
-                hit.owner,
-                (*(&raw mut hit.slot as *mut i8) as i32) != 108,
-                paint_hover.hit.get().at,
-            ))
-    {
-        if !pick0
-            && !(strcmp(scope, c"component".as_ptr().cast_mut()) == 0)
-            && !paint_hover.indexed.get()
-        {
-            paint_hover.book.set(surface_index(p, null_mut::<Json>()));
-            paint_hover.indexed.set(true);
+        if !hover.current() || generation != hover.generation.get() {
+            return;
         }
-        free(paint_hover.set.get().items as *mut c_void);
-        paint_hover.set.set(PaintSet::default());
-        if pick0 {
-            add_paint(p, paint_hover.set.as_ptr(), hit);
-        } else {
-            paint_hover.set.set(collect_paint(
-                p,
-                hit,
-                scope,
-                match_,
-                shown_id(p, hit),
-                (if (paint_hover.indexed.get() as i32) != 0 {
-                    (paint_hover.book.as_ptr())
-                } else {
-                    null_mut::<MaterialBook>()
-                }),
-            ));
-        }
-        paint_hover.hit.set(hit);
-        paint_hover.pick0.set(pick0);
-        paint_hover.match_.set(match_);
-        snprintf(
-            paint_hover.scope.as_ptr() as *mut i8,
-            size_of::<[i8; 24]>(),
-            c"%s".as_ptr().cast_mut(),
-            scope,
-        );
+        hover.set.replace(Rc::new(PaintPreview::new(targets)));
+        hover.hit.set(hit);
+        hover.pick0.set(pick);
+        hover.match_.set(matching);
+        hover.scope.set(scope_key);
     }
-    paint_hover.ready.set(true);
-    describe_paint(hit);
+    hover.ready.set(true);
+    unsafe {
+        describe_paint(hit);
+    }
 }
 
 unsafe fn refresh_painter() {
     let paint_hover = PAINT_HOVER.with(Rc::clone);
     preferences_save();
-    if !paint_preview().is_null() {
+    if active_paint_preview().is_some() {
         paint_motion(paint_hover.pos.get(), paint_hover.pixel.get());
     }
     update_ui();
@@ -2119,8 +1956,7 @@ mod paint_tests {
             level: node(level),
             room,
             slot: slot(name),
-            // SAFETY: a hit is plain data, and zero is valid for each field.
-            ..unsafe { zeroed() }
+            ..PaintHit::default()
         }
     }
 
@@ -2229,6 +2065,113 @@ mod paint_tests {
     }
 
     #[test]
+    fn preview_owns_the_hits_until_the_last_redraw_finishes() {
+        let hover = PaintHover::default();
+        let original = hit(1, 2, "left@study", 3);
+        let mut targets = PaintTargets::default();
+        targets.add(original, |_| node(7));
+        targets.add(original, |_| node(8));
+        targets.deduplicate();
+        hover.set.replace(Rc::new(PaintPreview::new(targets)));
+        let draw = hover.set.borrow().clone();
+        let generation = hover.invalidate();
+        hover.reset();
+        assert_ne!(hover.generation.get(), generation);
+        assert!(hover.set.borrow().items().is_empty());
+        assert_eq!(draw.items().len(), 1);
+        assert!(draw.contains(&original));
+        assert_eq!(draw.header.items.cast_const(), draw.items().as_ptr());
+        assert_eq!(draw.header.n, 1);
+    }
+
+    #[test]
+    fn invalid_paint_targets_never_try_to_resolve_an_owner() {
+        let mut targets = PaintTargets::default();
+        let mut bad = hit(1, 2, "body", 0);
+        bad.slot = [1; 128];
+        for item in [bad, hit(0, 2, "body", 0), hit(1, 0, "floor", -1)] {
+            targets.add(item, |_| panic!("invalid target reached the lookup"));
+        }
+        assert!(targets.items.is_empty());
+        targets.add(ground_hit(node(1)), |_| node(3));
+        assert_eq!(targets.items.len(), 1);
+    }
+
+    #[test]
+    fn record_keys_and_hover_text_respect_native_field_limits() {
+        let name = CString::new(vec![b'b'; 766]).unwrap();
+        assert!(paint_key(&name, c"face").is_none());
+        let exact = CString::new(vec![b'a'; 762]).unwrap();
+        assert_eq!(paint_key(&exact, c"face").unwrap().count_bytes(), 767);
+        let label = readout_label(&name, &exact, false, false, 4);
+        assert_eq!(fixed_cstr(&label).count_bytes(), 185 + 6 + 185 + 14);
+        assert_eq!(
+            fixed_cstr(&readout_label(c"Oak", c"Blue", true, false, 1)),
+            c"Oak  (pick up)"
+        );
+        assert_eq!(
+            fixed_cstr(&readout_label(c"Oak", c"Blue", false, true, 1)),
+            c"Oak  (edit)"
+        );
+        assert_eq!(
+            fixed_cstr(&readout_label(c"Oak", c"Blue", false, false, 2)),
+            c"Oak  ->  Blue  (2 surfaces)"
+        );
+    }
+
+    #[test]
+    fn connected_wall_run_follows_reversed_segments_and_skips_gaps() {
+        let walls = json::Owned::from_bytes(
+            br#"[
+            {"a":{"x":0},"b":{"x":10}},
+            {"a":{"x":20},"b":{"x":30}},
+            {"a":{"x":20},"b":{"x":10}},
+            {"a":{"x":31},"b":{"x":40}},
+            {"a":{"x":30},"b":{"x":36},"kind":"railing"}
+        ]"#,
+        )
+        .unwrap();
+        let walls = walls.view();
+        let run = run_walls(walls, walls.at(0));
+        assert_eq!(run.len(), 3);
+        assert!(run[1].same_node(walls.at(2)));
+        assert!(run[2].same_node(walls.at(1)));
+    }
+
+    #[test]
+    fn mulled_doors_and_frames_keep_distinct_component_slots() {
+        let wall = json::Owned::from_bytes(br#"{"a":{"x":5},"b":{"x":125}}"#).unwrap();
+        let door=json::Owned::from_bytes(br#"{"kind":"door","offset":20,"width":40,
+            "mulled":{"components":[{"kind":"door","width":24},{"kind":"window","x":24,"width":16}]}}"#).unwrap();
+        for (x, expected) in [
+            (4., c"frame"),
+            (5., c"c0:leaf"),
+            (29., c"c0:leaf"),
+            (32., c"c1:frame"),
+            (46., c"frame"),
+        ] {
+            assert_eq!(
+                fixed_cstr(&opening_finish(door.view(), wall.view(), v(x, 0.))),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn room_matching_changes_only_the_intended_surface_types() {
+        let wall = hit(1, 3, "left", 0);
+        let other = hit(1, 4, "right", 0);
+        let floor = hit(1, 0, "floor", 0);
+        let ceiling = hit(1, 0, "ceiling", 0);
+        assert!(PaintScope::Room.accepts(&wall, &other, false, false));
+        assert!(!PaintScope::Room.accepts(&wall, &floor, false, true));
+        assert!(!PaintScope::Room.accepts(&floor, &ceiling, false, true));
+        assert!(!PaintScope::Room.accepts(&wall, &other, true, false));
+        assert!(PaintScope::Floor.accepts(&wall, &other, false, true));
+        assert!(!PaintScope::Object.accepts(&wall, &other, false, true));
+    }
+
+    #[test]
     fn an_empty_set_contains_nothing() {
         let mut items = [hit(1, 1, "top", 0), hit(1, 2, "top", 0)];
         let mut set = PaintSet {
@@ -2247,8 +2190,9 @@ mod paint_tests {
             probe.owner = node(3);
             assert!(!paint_contains(&mut set, &mut probe));
             assert!(!paint_contains(&mut empty, &mut probe));
-            distinct_paint(&mut empty);
-            distinct_paint(&mut set);
+            set.n = 3;
+            assert!(!paint_contains(&mut set, first));
+            set.n = 2;
         }
         assert_eq!(set.n, 2);
     }

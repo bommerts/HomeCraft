@@ -1889,7 +1889,7 @@ pub unsafe extern "C" fn polygon_label(p: *mut V, n: i32, area: f64) -> V {
 }
 
 /// The smallest ring containing a point, or -1.
-fn smallest_ring<'a>(rings: impl Iterator<Item = (Bounds, f64, &'a [V])>, p: V) -> i32 {
+pub(crate) fn smallest_ring<'a>(rings: impl Iterator<Item = (Bounds, f64, &'a [V])>, p: V) -> i32 {
     let mut best = -1;
     let mut best_area = 0.0;
     for (i, (b, area, ring)) in rings.enumerate() {

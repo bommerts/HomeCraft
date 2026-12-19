@@ -16518,6 +16518,17 @@ static void test_multisurface_paint(void) {
     setstr(state, "scope", "component");
     paint_motion(wall_points[0], v(0, 0));
     CHECK(paint_preview() && paint_preview()->n == 1 && paint_contains(paint_preview(), h));
+    PaintSet malformed = *paint_preview();
+    malformed.n = malformed.capacity + 1;
+    CHECK(!paint_contains(&malformed, h));
+    CHECK(!paint_contains(NULL, h) && !paint_contains(paint_preview(), NULL));
+    PaintHit bad_slot = *h;
+    memset(bad_slot.slot, 'x', sizeof bad_slot.slot);
+    CHECK(!paint_apply(p, bad_slot, "floor", true, NULL, false));
+    uint64_t old_revision = app.doc.revision;
+    app.doc.revision++;
+    CHECK(!paint_preview() && !*paint_readout_text());
+    app.doc.revision = old_revision;
     setstr(state, "scope", "room");
     setbool(state, "match", false);
     paint_motion(wall_points[0], v(0, 0));
@@ -16533,6 +16544,15 @@ static void test_multisurface_paint(void) {
     CHECK(outside >= 3 && paint_outside(p, h[0], "room") < outside && !paint_outside(p, h[0], "plan"));
     Json *wood = catalog_material(p, "floor-oak"), *brick = catalog_material(p, "brick-red"),
          *red = catalog_material(p, "paint-red");
+    Json *fallback_owner = node(OBJECT);
+    char requested[] = "paint-red";
+    const char *resolved = surface_default(app.lib, p, fallback_owner, requested);
+    CHECK(resolved && resolved != requested && SAME(resolved, "paint-red"));
+    requested[0] = 'X';
+    CHECK(SAME(resolved, "paint-red"));
+    PaintHit fallback_hit = {.owner = fallback_owner, .slot = "paint-red"};
+    CHECK(shown_material(p, fallback_hit) == red);
+    drop(fallback_owner);
     CHECK(paint_apply(p, h[0], "component", true, wood, false) == 1);
     CHECK(paint_apply(p, h[1], "component", true, brick, false) == 1);
     CHECK(paint_apply(p, h[2], "component", true, wood, false) == 1);

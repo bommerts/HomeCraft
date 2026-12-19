@@ -1985,13 +1985,7 @@ pub unsafe extern "C" fn redraw() {
 /// even when a legacy file supplies an overlong key.
 pub(crate) fn fixed_text<const N: usize>(value: &std::ffi::CStr) -> [i8; N] {
     let mut out = [0; N];
-    for (slot, &byte) in out
-        .iter_mut()
-        .take(N.saturating_sub(1))
-        .zip(value.to_bytes())
-    {
-        *slot = byte as i8;
-    }
+    copy_label(&mut out, value);
     out
 }
 
@@ -2001,6 +1995,18 @@ fn fixed_keys_always_leave_space_for_nul() {
     assert_eq!(fixed_text::<1>(c"abc"), [0]);
     assert_eq!(fixed_text::<4>(c"abcde"), [97, 98, 99, 0]);
     assert_eq!(fixed_text::<4>(c"ab"), [97, 98, 0, 0]);
+}
+
+/// Copy a label, cutting it to fit like a bounded native print.
+pub(crate) fn copy_label(out: &mut [i8], s: &std::ffi::CStr) {
+    let Some(space) = out.len().checked_sub(1) else {
+        return;
+    };
+    let n = s.count_bytes().min(space);
+    for (to, &from) in out.iter_mut().zip(&s.to_bytes()[..n]) {
+        *to = from as i8;
+    }
+    out[n] = 0;
 }
 
 /// Borrow a fixed native text buffer, never reading past its last byte. A

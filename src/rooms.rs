@@ -19,7 +19,7 @@ unsafe fn elements<'a, T>(p: *const T, n: i32) -> &'a [T] {
 /// The rooms and boundary stretches of one detection pass. Wall and tag
 /// pointers only identify plan nodes and are never read through this view.
 #[derive(Clone, Copy)]
-struct FaceView<'a> {
+pub(crate) struct FaceView<'a> {
     rooms: &'a [Room],
     edges: &'a [Stretch],
 }
@@ -28,7 +28,7 @@ impl<'a> FaceView<'a> {
     /// # Safety
     /// The graph must be null or come from detect. Its arrays, including the
     /// arrays of every room, must stay live and unchanged while in use.
-    unsafe fn from_raw(f: *const Faces) -> Self {
+    pub(crate) unsafe fn from_raw(f: *const Faces) -> Self {
         if f.is_null() {
             return Self {
                 rooms: &[],
@@ -41,21 +41,34 @@ impl<'a> FaceView<'a> {
         }
     }
 
-    fn detected(f: &'a DetectedFaces) -> Self {
+    pub(crate) fn detected(f: &'a DetectedFaces) -> Self {
         Self {
             rooms: f.rooms(),
             edges: f.edges(),
         }
     }
 
-    fn room(self, index: i32) -> Option<&'a Room> {
+    pub(crate) fn room(self, index: i32) -> Option<&'a Room> {
         self.rooms.get(usize::try_from(index).ok()?)
     }
 
-    fn corners(self, index: i32) -> &'a [V] {
+    pub(crate) fn corners(self, index: i32) -> &'a [V] {
         // SAFETY: the constructors promise the arrays of every room.
         self.room(index)
             .map_or(&[], |r| unsafe { elements(r.p, r.n) })
+    }
+
+    pub(crate) fn edges(self) -> &'a [Stretch] {
+        self.edges
+    }
+
+    pub(crate) fn room_at(self, point: V) -> i32 {
+        let rings = self
+            .rooms
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.bounds, r.area, self.corners(i as i32)));
+        geometry::smallest_ring(rings, point)
     }
 
     /// Edge k is stretch k/2, reversed when odd.
@@ -78,18 +91,6 @@ impl<'a> FaceView<'a> {
 
 fn native(s: &CStr) -> *mut i8 {
     s.as_ptr().cast_mut()
-}
-
-/// Copy a label, cutting it to fit like a bounded native print.
-fn copy_label(out: &mut [i8], s: &CStr) {
-    let Some(space) = out.len().checked_sub(1) else {
-        return;
-    };
-    let n = s.count_bytes().min(space);
-    for (to, &from) in out.iter_mut().zip(&s.to_bytes()[..n]) {
-        *to = from as i8;
-    }
-    out[n] = 0;
 }
 
 /// Own the text in a native buffer, up to its terminator.

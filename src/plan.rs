@@ -14352,135 +14352,84 @@ unsafe fn draw_grips(d: *mut Draw, g: *mut PlanGrips, size: f64) {
 }
 
 unsafe fn paint_overlay(d: *mut Draw) {
-    let set: *mut PaintSet = paint_preview();
-    if set.is_null() || (*set).n == 0 || ((*set).limited as i32) != 0 {
+    let Some(set) = active_paint_preview() else {
+        return;
+    };
+    if set.items().is_empty() || set.limited() {
         return;
     }
-    let l: *mut Json = floor_data();
-    {
-        let mut i: i32 = 0;
-        while i < app().faces.get().edges {
-            {
-                let e: Stretch = *app().faces.get().edge.offset(i as isize);
-                let half: V = mul(
-                    perp(unit(vec(e.wall))),
-                    num(e.wall, c"thickness".as_ptr().cast_mut()) * 0.5f64,
-                );
-                {
-                    let mut right: i32 = 0;
-                    'cycle2: while right <= 1 {
-                        {
-                            let mut h: PaintHit = PaintHit {
-                                owner: e.wall,
-                                level: l,
-                                room: if right != 0 { e.right } else { e.left },
-                                ..zeroed()
-                            };
-                            strcpy(
-                                &raw mut h.slot as *mut i8,
-                                if right != 0 {
-                                    c"right".as_ptr().cast_mut()
-                                } else {
-                                    c"left".as_ptr().cast_mut()
-                                },
-                            );
-                            if !paint_contains(set, &raw mut h) {
-                                {
-                                    right += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let off: V = mul(half, (if right != 0 { (-1i32) } else { 1 }) as f64);
-                            segment(d, add(e.a, off), add(e.b, off), PALETTE.get().line, 4);
-                        }
-                        right += 1;
-                    }
-                }
+    // The frame pins the plan and its detected graph. Keep a strong
+    // reference to the hit list and copy the caption before drawing.
+    let mut readout = paint_label();
+    let level = floor_data();
+    let faces = FaceView::from_raw(app().faces.as_ptr());
+    let ink = PALETTE.get().line;
+    for e in faces.edges() {
+        let wall = PlanRef::from_raw(e.wall);
+        let half = mul(perp(unit(wall.direction())), wall.num(c"thickness") * 0.5);
+        for (slot, room, sign) in [(c"left", e.left, 1.), (c"right", e.right, -1.)] {
+            let h = PaintHit {
+                owner: e.wall,
+                level,
+                room,
+                slot: fixed_text(slot),
+                ..Default::default()
+            };
+            if set.contains(&h) {
+                let off = mul(half, sign);
+                segment(d, add(e.a, off), add(e.b, off), ink, 4);
             }
-            i += 1;
         }
     }
-    let mut last: *mut Json = null_mut::<Json>();
-    {
-        let mut i: i32 = 0;
-        'cycle3: while i < (*set).n {
-            {
-                let mut h: PaintHit = *(*set).items.offset(i as isize);
-                let owner: *mut Json = h.owner;
-                if h.level != l || (!owner.is_null() && owner == last) {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if (strncmp(
-                    &raw mut h.slot as *mut i8,
-                    c"left".as_ptr().cast_mut(),
-                    4usize,
-                ) == 0
-                    || strncmp(
-                        &raw mut h.slot as *mut i8,
-                        c"right".as_ptr().cast_mut(),
-                        5usize,
-                    ) == 0)
-                    && !get(owner, c"thickness".as_ptr().cast_mut()).is_null()
-                {
-                    {
-                        i += 1;
-                        continue 'cycle3;
-                    }
-                }
-                if (h.room >= 0
-                    && h.room < app().faces.get().n
-                    && (owner.is_null()
-                        || owner == (*app().faces.get().room.offset(h.room as isize)).tag))
-                {
-                    let room: Room = *app().faces.get().room.offset(h.room as isize);
-                    path(
-                        d,
-                        raw_slice(room.p, room.n),
-                        true,
-                        PALETTE.get().line,
-                        4294967295u32,
-                        3,
-                    );
-                } else if !get(owner, c"pts".as_ptr().cast_mut()).is_null()
-                    && !run_info(owner).is_null()
-                {
-                    let pts: *mut Json = get(owner, c"pts".as_ptr().cast_mut());
-                    {
-                        let mut k: i32 = 1;
-                        while k < count(pts) {
-                            segment(d, xy(at(pts, k - 1)), xy(at(pts, k)), PALETTE.get().line, 4);
-                            k += 1;
-                        }
-                    }
-                } else if !get(owner, c"catalogId".as_ptr().cast_mut()).is_null() {
-                    let mut q: [V; 4] = [V::default(); 4];
-                    footprint(
-                        xy(owner),
-                        num(owner, c"rotation".as_ptr().cast_mut()),
-                        num(owner, c"width".as_ptr().cast_mut()),
-                        num(owner, c"depth".as_ptr().cast_mut()),
-                        &raw mut q as *mut V,
-                    );
-                    path(d, &q, true, PALETTE.get().line, 4294967295u32, 3);
-                } else {
-                    let b: Bounds = item_bounds(owner);
-                    if b.valid {
-                        let mut q: [V; 4] = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
-                        path(d, &q, true, PALETTE.get().line, 4294967295u32, 3);
-                    }
-                }
-                last = owner;
-            }
-            i += 1;
+    let mut last = null_mut();
+    for h in set.items() {
+        let owner = h.owner;
+        if h.level != level || (!owner.is_null() && owner == last) {
+            continue;
         }
+        let object = PlanRef::from_raw(owner);
+        let slot = fixed_cstr(&h.slot).to_bytes();
+        if (slot.starts_with(b"left") || slot.starts_with(b"right"))
+            && !object.field(c"thickness").is_null()
+        {
+            continue;
+        }
+        if faces
+            .room(h.room)
+            .is_some_and(|r| owner.is_null() || r.tag == owner)
+        {
+            path(d, faces.corners(h.room), true, ink, u32::MAX, 3);
+        } else if !object.field(c"pts").is_null() && !run_info(owner).is_null() {
+            let mut points = object.field(c"pts").children().map(|p| p.xy());
+            if let Some(mut start) = points.next() {
+                for end in points {
+                    segment(d, start, end, ink, 4);
+                    start = end;
+                }
+            }
+        } else if !object.field(c"catalogId").is_null() {
+            let mut q = [V::default(); 4];
+            footprint(
+                object.xy(),
+                object.num(c"rotation"),
+                object.num(c"width"),
+                object.num(c"depth"),
+                q.as_mut_ptr(),
+            );
+            path(d, &q, true, ink, u32::MAX, 3);
+        } else {
+            let b = item_bounds(owner);
+            if b.valid {
+                let q = [b.lo, v(b.hi.x, b.lo.y), b.hi, v(b.lo.x, b.hi.y)];
+                path(d, &q, true, ink, u32::MAX, 3);
+            }
+        }
+        last = owner;
     }
-    let s: *mut i8 = paint_readout_text();
-    let w: f64 = fmin(
-        (app().width.get() as f64) / 2.0f64,
-        (strlen(s) as f64) * 3.2f64 + 6.0f64,
+    let s = readout.as_mut_ptr();
+    let w = fmin(
+        f64::from(app().width.get()) / 2.,
+        fixed_cstr(&readout).count_bytes() as f64 * 3.2 + 6.,
     );
     let a: tagPOINT = pixel(app().mouse.get());
     let q: V = world(v(

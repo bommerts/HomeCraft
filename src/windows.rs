@@ -1148,8 +1148,9 @@ pub unsafe extern "C" fn status() {
                 wide_ptr!("Click to paint. Alt+click to sample")
             })
         };
-        if (*paint_readout_text()) != 0 {
-            wide_source(&mut variant_name, paint_readout_text());
+        let readout = paint_label();
+        if readout[0] != 0 {
+            write_wide(&mut variant_name, fixed_cstr(&readout));
             hint = &raw mut variant_name as *mut u16;
         }
     } else if app().tool.get() == PLACE {
