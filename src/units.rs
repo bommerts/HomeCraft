@@ -287,13 +287,18 @@ pub(crate) fn six_digits(x: f64) -> std::ffi::CString {
     significant_decimal(x, 6)
 }
 
-fn significant_decimal(x: f64, precision: i32) -> std::ffi::CString {
-    use std::ffi::CString;
+fn significant_decimal(x: f64, precision: u8) -> std::ffi::CString {
+    std::ffi::CString::new(significant_text(x, precision)).expect("ASCII decimal")
+}
+
+/// Decimal notation with the file format's requested significant digits.
+pub(crate) fn significant_text(x: f64, precision: u8) -> String {
+    let precision = i32::from(precision.clamp(1, 17));
     if !x.is_finite() {
         return match (x.is_nan(), x.is_sign_negative()) {
-            (true, _) => c"nan".to_owned(),
-            (false, true) => c"-inf".to_owned(),
-            (false, false) => c"inf".to_owned(),
+            (true, _) => "nan".to_owned(),
+            (false, true) => "-inf".to_owned(),
+            (false, false) => "inf".to_owned(),
         };
     }
     let rounded = format!("{:.*e}", (precision - 1) as usize, x.abs());
@@ -316,7 +321,7 @@ fn significant_decimal(x: f64, precision: i32) -> std::ffi::CString {
             fixed.trim_end_matches('0').trim_end_matches('.')
         });
     }
-    CString::new(out).expect("ASCII decimal")
+    out
 }
 
 /// Group the whole digits in threes. Leave the sign and any fraction alone.

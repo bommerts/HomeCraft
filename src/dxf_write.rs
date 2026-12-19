@@ -1,58 +1,125 @@
 use crate::*;
 use std::ffi::{CStr, CString};
-/* Keep the entity section on disk until the layer table and extents are known.
-Closing the handle removes the spool, including on a failed export. */
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, IntoRawHandle};
 
+/// Keep temporary geometry private and delete it when its last owner closes
+/// the file. Neither an interrupted export nor an early return leaves a copy.
+pub(crate) fn scratch_file() -> Option<File> {
+    let mut id = _GUID::default();
+    // SAFETY: CoCreateGuid writes one initialized GUID and retains no pointer.
+    if unsafe { CoCreateGuid(&mut id) } < 0 {
+        return None;
+    }
+    let tail = u64::from_be_bytes(id.Data4);
+    let name = format!(
+        "OpenArchitect-{{{:08X}-{:04X}-{:04X}-{:04X}-{:012X}}}.tmp",
+        id.Data1,
+        id.Data2,
+        id.Data3,
+        tail >> 48,
+        tail & 0xffffffffffff
+    );
+    const TEMPORARY: u32 = 0x100;
+    const DELETE_ON_CLOSE: u32 = 0x04000000;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .attributes(TEMPORARY)
+        .custom_flags(DELETE_ON_CLOSE)
+        .open(std::env::temp_dir().join(name))
+        .ok()
+}
+
+/// Transfer a new scratch file to a native caller. The caller closes a
+/// successful result exactly once with fclose.
 #[no_mangle]
-pub unsafe extern "C" fn scratch_stream() -> *mut c_void {
-    let mut key: _GUID = _GUID::default();
-    let mut temp: [u16; 260] = [0; 260];
-    let mut guid: [u16; 48] = [0; 48];
-    let mut path: [u16; 260] = [0; 260];
-    let n: u32 = GetTempPathW(
-        (((size_of::<[u16; 260]>() / size_of::<u16>()) as i32) as u32),
-        &raw mut temp as *mut u16,
-    );
-    if (n == 0
-        || n >= (((size_of::<[u16; 260]>() / size_of::<u16>()) as i32) as u32)
-        || CoCreateGuid(&raw mut key) < 0
-        || StringFromGUID2(
-            &raw mut key,
-            &raw mut guid as *mut u16,
-            ((size_of::<[u16; 48]>() / size_of::<u16>()) as i32),
-        ) == 0
-        || swprintf(
-            &raw mut path as *mut u16,
-            (((size_of::<[u16; 260]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("%lsOpenArchitect-%ls.tmp"),
-            &raw mut temp as *mut u16,
-            &raw mut guid as *mut u16,
-        ) < 0)
-    {
-        return null_mut::<c_void>();
-    }
-    let h: *mut c_void = CreateFileW(
-        &raw mut path as *mut u16,
-        1073741824u32 | 2147483648u32,
-        0u32,
-        null_mut::<_SECURITY_ATTRIBUTES>(),
-        1u32,
-        (256 | 67108864) as u32,
-        null_mut::<c_void>(),
-    );
-    if h == ((-1i32 as i64) as *mut c_void) {
-        return null_mut::<c_void>();
-    }
-    let fd: i32 = _open_osfhandle(h as isize, (2 | 32768) | 128);
+pub extern "C" fn scratch_stream() -> *mut c_void {
+    let Some(file) = scratch_file() else {
+        return null_mut();
+    };
+    // SAFETY: the new read/write handle is exclusively owned here. The
+    // descriptor takes ownership only on success.
+    let fd = unsafe { _open_osfhandle(file.as_raw_handle() as isize, 2 | 32768 | 128) };
     if fd < 0 {
-        CloseHandle(h);
-        return null_mut::<c_void>();
+        return null_mut();
     }
-    let f: *mut c_void = _fdopen(fd, c"w+b".as_ptr().cast_mut());
-    if f.is_null() {
-        _close(fd);
+    let _ = file.into_raw_handle();
+    // SAFETY: the descriptor is live and has the matching binary mode.
+    let stream = unsafe { _fdopen(fd, c"w+b".as_ptr().cast_mut()) };
+    if stream.is_null() {
+        // SAFETY: conversion failed, so the descriptor still owns the file.
+        unsafe {
+            _close(fd);
+        }
     }
-    return f;
+    stream
+}
+
+/// Buffer only one part of the export. Check the byte budget before each
+/// write, including labels and large paths that occupy a single entity.
+struct Entities {
+    stream: BufWriter<File>,
+    length: usize,
+    failed: bool,
+}
+
+impl Entities {
+    fn new() -> Option<Self> {
+        Some(Self {
+            stream: BufWriter::with_capacity(32768, scratch_file()?),
+            length: 0,
+            failed: false,
+        })
+    }
+    fn bytes(&mut self, data: &[u8]) {
+        if self.failed {
+            return;
+        }
+        if data.len() > MAX_BYTES as usize - self.length || self.stream.write_all(data).is_err() {
+            self.failed = true;
+        } else {
+            self.length += data.len();
+        }
+    }
+    fn print(&mut self, args: std::fmt::Arguments<'_>) {
+        if !self.failed && std::fmt::write(self, args).is_err() {
+            self.failed = true;
+        }
+    }
+    fn copy_to(&mut self, out: &NativeOutput) -> bool {
+        if self.failed || self.stream.flush().is_err() || self.stream.rewind().is_err() {
+            return false;
+        }
+        let mut data = [0u8; 32768];
+        let mut remaining = self.length;
+        while remaining > 0 {
+            let n = remaining.min(data.len());
+            if self.stream.get_mut().read_exact(&mut data[..n]).is_err() {
+                return false;
+            }
+            out.bytes(&data[..n]);
+            if !out.ok() {
+                return false;
+            }
+            remaining -= n;
+        }
+        true
+    }
+}
+impl std::fmt::Write for Entities {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.bytes(s.as_bytes());
+        if self.failed {
+            Err(std::fmt::Error)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 const MAX_OUTPUT_LAYERS: i32 = 8192;
@@ -127,7 +194,7 @@ impl Layers {
 /// The C interface sees this as an opaque pointer. Only the writer owns its
 /// scratch stream. Closing it also deletes the temporary file.
 pub struct DxfWriter {
-    file: std::ptr::NonNull<c_void>,
+    file: Entities,
     unit_code: i32,
     box_: Bounds,
     zmin: f64,
@@ -145,21 +212,11 @@ pub struct DxfWriter {
     failed: bool,
 }
 
-impl Drop for DxfWriter {
-    fn drop(&mut self) {
-        // SAFETY: the stream is opened once by new and never handed to another owner.
-        unsafe {
-            fclose(self.file.as_ptr());
-        }
-    }
-}
-
 impl DxfWriter {
     pub(crate) fn new(options: PlanRef<'_>) -> Option<Box<Self>> {
         let unit = drawing_unit(options.text(c"units"));
         let rgb = !options.option(c"aci", true);
-        // SAFETY: scratch_stream has no input pointers and transfers ownership.
-        let file = std::ptr::NonNull::new(unsafe { scratch_stream() })?;
+        let file = Entities::new()?;
         let mut writer = Box::new(Self {
             file,
             unit_code: unit.code,
@@ -309,222 +366,317 @@ pub unsafe extern "C" fn dxf_begin(options: *mut Json) -> *mut DxfWriter {
     DxfWriter::new(unsafe { PlanRef::from_raw(options) }).map_or(null_mut(), Box::into_raw)
 }
 
+/// # Safety
+/// The writer is null or readable and exclusively owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_ready(w: *mut DxfWriter) -> bool {
-    return !w.is_null() && !(*w).failed;
+    unsafe { w.as_ref() }.is_some_and(DxfWriter::ready)
 }
 
+/// # Safety
+/// The writer is null or readable for the duration of the call.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_centerlines(w: *mut DxfWriter) -> bool {
-    return !w.is_null() && ((*w).centerlines as i32) != 0;
+    unsafe { w.as_ref() }.is_some_and(DxfWriter::centerlines)
 }
 
 fn weight_code(px: f64) -> i32 {
-    const values: &[i32; 24] = &[
-        0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158,
-        200, 211,
-    ];
-    let mut best: i32 = 0;
-    {
-        let mut i: i32 = 1;
-        while (i < ((size_of::<[i32; 24]>() / size_of::<i32>()) as i32)) {
-            if (fabs(px * 25.0f64 - (values[i as usize] as f64))
-                < fabs(px * 25.0f64 - (best as f64)))
-            {
-                best = values[i as usize];
-            }
-            i += 1;
+    let mut best = 0;
+    for value in [
+        5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200,
+        211,
+    ] {
+        if (px * 25. - f64::from(value)).abs() < (px * 25. - f64::from(best)).abs() {
+            best = value;
         }
     }
-    return best;
+    best
 }
 
-unsafe fn begin(
+fn coord(value: f64) -> String {
+    significant_text(value, 13)
+}
+fn degrees_of(rad: f64) -> f64 {
+    let a = fmod(rad * 180. / std::f64::consts::PI, 360.);
+    if a < 0. {
+        a + 360.
+    } else {
+        a
+    }
+}
+
+impl DxfWriter {
+    pub(crate) fn ready(&self) -> bool {
+        !self.failed && !self.file.failed
+    }
+    pub(crate) fn centerlines(&self) -> bool {
+        self.centerlines
+    }
+    fn begin(&mut self, kind: &str, color: u32, width: f64, dash: i32, fill: bool) -> bool {
+        if !self.ready() {
+            return false;
+        }
+        let aci = cad_nearest(color, fill);
+        if self.count >= MAX_ENTITIES || !self.layers.record(aci) {
+            self.failed = true;
+            return false;
+        }
+        let handle = FIRST_HANDLE + self.count;
+        self.count += 1;
+        let name = self.layers.name.to_string_lossy();
+        let f = &mut self.file;
+        f.print(format_args!(
+            "0\n{kind}\n5\n{handle:X}\n330\n20\n100\nAcDbEntity\n8\n{name}\n62\n{aci}\n"
+        ));
+        if self.rgb && aci != 7 {
+            f.print(format_args!("420\n{}\n", color & 0xffffff));
+        }
+        if width >= 0. {
+            f.print(format_args!("370\n{}\n", weight_code(width)));
+        }
+        match dash {
+            1 => f.bytes(b"6\nDASHED\n"),
+            2 => f.bytes(b"6\nDOT\n"),
+            3 => f.bytes(b"6\nCENTER\n"),
+            4 => f.bytes(b"6\nHIDDEN\n"),
+            _ => {}
+        }
+        self.ready()
+    }
+    fn track(&mut self, p: V) {
+        if !(p.x + p.y).is_finite() || p.x.abs() > 1e12 || p.y.abs() > 1e12 {
+            self.failed = true;
+        } else {
+            grow(&mut self.box_, p);
+        }
+    }
+    fn xy(&self, p: V) -> V {
+        v(self.scale * p.x, -self.scale * p.y)
+    }
+    fn write_xy(&mut self, index: i32, p: V, z: bool) {
+        if !self.ready() {
+            return;
+        }
+        let p = self.xy(p);
+        self.track(p);
+        self.file.print(format_args!(
+            "{}\n{}\n{}\n{}\n",
+            10 + index,
+            coord(p.x),
+            20 + index,
+            coord(p.y)
+        ));
+        if z {
+            self.file.print(format_args!("{}\n0\n", 30 + index));
+        }
+    }
+    fn hatch(
+        &mut self,
+        points: &[V],
+        ink: u32,
+        angle: f64,
+        spacing: f64,
+        crossed: bool,
+        circle: bool,
+    ) {
+        let Ok(n) = i32::try_from(points.len()) else {
+            return;
+        };
+        let patterned = spacing > 0.;
+        let enabled = if patterned { self.patterns } else { self.fills };
+        if n < 2 || !enabled || !self.begin("HATCH", to_rgb(ink), -1., 0, !patterned) {
+            return;
+        }
+        let name = if patterned { "_USER" } else { "SOLID" };
+        let solid = i32::from(!patterned);
+        self.file.print(format_args!("100\nAcDbHatch\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\n{name}\n70\n{solid}\n71\n0\n91\n1\n92\n3\n72\n{}\n73\n1\n93\n{n}\n",i32::from(circle)));
+        let mut sum = V::default();
+        for &p in points {
+            self.write_xy(0, p, false);
+            if !self.ready() {
+                return;
+            }
+            if circle {
+                self.file.bytes(b"42\n1\n");
+            }
+            sum = add(sum, p);
+        }
+        self.file.print(format_args!("97\n0\n75\n1\n76\n{solid}\n"));
+        if patterned {
+            let spacing = spacing * self.scale;
+            let lines = i32::from(crossed) + 1;
+            self.file.print(format_args!(
+                "52\n{}\n41\n{}\n77\n{}\n78\n{lines}\n",
+                significant_text(degrees_of(-angle), 12),
+                significant_text(spacing, 12),
+                i32::from(crossed)
+            ));
+            for i in 0..lines {
+                let a = -angle + f64::from(i) * std::f64::consts::PI / 2.;
+                self.file.print(format_args!(
+                    "53\n{}\n43\n0\n44\n0\n45\n{}\n46\n{}\n79\n0\n",
+                    significant_text(degrees_of(a), 12),
+                    significant_text(-sin(a) * spacing, 12),
+                    significant_text(cos(a) * spacing, 12)
+                ));
+            }
+        }
+        self.file.bytes(b"98\n1\n");
+        self.write_xy(0, mul(sum, 1. / f64::from(n)), false);
+    }
+
+    pub(crate) fn pattern(
+        &mut self,
+        points: &[V],
+        ink: u32,
+        angle: f64,
+        spacing: f64,
+        crossed: bool,
+    ) {
+        if spacing > 0. && points.len() >= 3 {
+            self.hatch(points, ink, angle, spacing, crossed, false);
+        }
+    }
+    pub(crate) fn path(
+        &mut self,
+        points: &[V],
+        closed: bool,
+        stroke: u32,
+        fill: u32,
+        width: f64,
+        dash: i32,
+    ) {
+        let Ok(n) = i32::try_from(points.len()) else {
+            return;
+        };
+        if !self.ready() || n < 2 {
+            return;
+        }
+        if closed && n >= 3 && fill != u32::MAX {
+            self.hatch(points, fill, 0., 0., false, false);
+        }
+        if stroke == u32::MAX && fill == u32::MAX {
+            return;
+        }
+        let line = n == 2 && !closed;
+        let outline = stroke == u32::MAX;
+        let color = to_rgb(if outline { fill } else { stroke });
+        if !self.begin(
+            if line { "LINE" } else { "LWPOLYLINE" },
+            color,
+            if outline { 0.5 } else { width },
+            dash,
+            outline,
+        ) {
+            return;
+        }
+        if line {
+            self.file.bytes(b"100\nAcDbLine\n");
+            self.write_xy(0, points[0], true);
+            self.write_xy(1, points[1], true);
+        } else {
+            self.file.print(format_args!(
+                "100\nAcDbPolyline\n90\n{n}\n70\n{}\n43\n0\n",
+                i32::from(closed)
+            ));
+            for &p in points {
+                self.write_xy(0, p, false);
+                if !self.ready() {
+                    break;
+                }
+            }
+        }
+    }
+    pub(crate) fn circle(
+        &mut self,
+        c: V,
+        radius: f64,
+        angle: f64,
+        sweep: f64,
+        ink: u32,
+        fill: u32,
+        width: f64,
+        dash: i32,
+    ) {
+        use std::f64::consts::TAU;
+        if !(radius + angle + sweep).is_finite() || radius <= 0. || !self.ready() {
+            return;
+        }
+        let full = sweep.abs() >= TAU - 1e-6;
+        if full && fill != u32::MAX {
+            let q = [sub(c, v(radius, 0.)), add(c, v(radius, 0.))];
+            self.hatch(&q, fill, 0., 0., false, true);
+        }
+        let outline = ink == u32::MAX;
+        if outline && fill == u32::MAX {
+            return;
+        }
+        let color = to_rgb(if outline { fill } else { ink });
+        if !self.begin(
+            if full { "CIRCLE" } else { "ARC" },
+            color,
+            if outline { 0.5 } else { width },
+            if outline { 0 } else { dash },
+            outline,
+        ) {
+            return;
+        }
+        self.file.bytes(b"100\nAcDbCircle\n");
+        self.write_xy(0, c, true);
+        let radius = radius * self.scale;
+        self.file.print(format_args!("40\n{}\n", coord(radius)));
+        let start = if sweep > 0. { -angle - sweep } else { -angle };
+        if !full {
+            self.file.print(format_args!(
+                "100\nAcDbArc\n50\n{}\n51\n{}\n",
+                coord(degrees_of(start)),
+                coord(degrees_of(start + sweep.abs()))
+            ));
+        }
+        let anchor = self.xy(c);
+        crate::dxf::arc_bounds(
+            &mut self.box_,
+            anchor,
+            radius,
+            start,
+            if full { TAU } else { sweep.abs() },
+        );
+    }
+    fn spot(&mut self, pos: V, ink: u32) {
+        if self.begin("POINT", to_rgb(ink), -1., 0, false) {
+            self.file.bytes(b"100\nAcDbPoint\n");
+            self.write_xy(0, pos, true);
+        }
+    }
+}
+
+/// # Safety
+/// The writer is null or exclusively borrowed for the call.
+#[no_mangle]
+pub unsafe extern "C" fn dxf_circle(
     w: *mut DxfWriter,
-    type_: *mut i8,
-    color0: u32,
+    c: V,
+    radius: f64,
+    angle: f64,
+    sweep: f64,
+    ink: u32,
+    fill: u32,
     width: f64,
     dash: i32,
-    fill: bool,
-) -> bool {
-    if !dxf_ready(w) {
-        return false;
-    }
-    if (*w).count >= MAX_ENTITIES
-        || (((*w).count & 127) == 0 && _ftelli64((*w).file.as_ptr()) > MAX_BYTES)
-    {
-        (*w).failed = true;
-        return false;
-    }
-    let aci = cad_nearest(color0, fill);
-    if !(*w).layers.record(aci) {
-        (*w).failed = true;
-        return false;
-    }
-    let f: *mut c_void = (*w).file.as_ptr();
-    fprintf(
-        f,
-        c"0\n%s\n5\n%X\n330\n20\n100\nAcDbEntity\n8\n%s\n62\n%d\n"
-            .as_ptr()
-            .cast_mut(),
-        type_,
-        FIRST_HANDLE + {
-            let old = (*w).count;
-            (*w).count += 1;
-            old
-        },
-        (*w).layers.name.as_ptr(),
-        aci,
-    );
-    if ((*w).rgb as i32) != 0 && aci != 7 {
-        fprintf(f, c"420\n%u\n".as_ptr().cast_mut(), color0 & 16777215u32);
-    }
-    if width >= 0.0f64 {
-        fprintf(f, c"370\n%d\n".as_ptr().cast_mut(), weight_code(width));
-    }
-    if dash >= 1 && dash <= 4 {
-        const STYLES: [*mut i8; 5] = [
-            c"".as_ptr().cast_mut(),
-            c"DASHED".as_ptr().cast_mut(),
-            c"DOT".as_ptr().cast_mut(),
-            c"CENTER".as_ptr().cast_mut(),
-            c"HIDDEN".as_ptr().cast_mut(),
-        ];
-        fprintf(f, c"6\n%s\n".as_ptr().cast_mut(), STYLES[dash as usize]);
-    }
-    if ferror(f) != 0 {
-        (*w).failed = true;
-    }
-    return !(*w).failed;
-}
-
-unsafe fn track(w: *mut DxfWriter, p: V) {
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, (p.x + p.y) as f64) <= 0)
-        || fabs(p.x) > 1000000000000.0f64
-        || fabs(p.y) > 1000000000000.0f64)
-    {
-        (*w).failed = true;
-    } else {
-        include(&raw mut (*w).box_, p);
-    }
-}
-
-unsafe fn dxf_xy(w: *mut DxfWriter, p: V) -> V {
-    return v((*w).scale * p.x, (-(*w).scale) * p.y);
-}
-
-unsafe fn write_xy(w: *mut DxfWriter, index: i32, mut p: V, z: bool) {
-    if (*w).failed {
-        return;
-    }
-    p = dxf_xy(w, p);
-    track(w, p);
-    fprintf(
-        (*w).file.as_ptr(),
-        c"%d\n%.13g\n%d\n%.13g\n".as_ptr().cast_mut(),
-        10 + index,
-        p.x,
-        20 + index,
-        p.y,
-    );
-    if z {
-        fprintf(
-            (*w).file.as_ptr(),
-            c"%d\n0\n".as_ptr().cast_mut(),
-            30 + index,
-        );
-    }
-}
-
-fn degrees_of(rad: f64) -> f64 {
-    let a: f64 = fmod((rad * 180.0f64) / 3.141592653589793f64, 360.0f64);
-    return if a < 0.0f64 { (a + 360.0f64) } else { a };
-}
-
-unsafe fn hatch(
-    w: *mut DxfWriter,
-    points: &[V],
-    ink: u32,
-    angle: f64,
-    mut spacing: f64,
-    crossed: bool,
-    circle: bool,
 ) {
-    let Ok(n) = i32::try_from(points.len()) else {
-        return;
-    };
-    let patterned = spacing > 0.0;
-    if (n < 2
-        || (if (patterned as i32) != 0 {
-            (!(*w).patterns as i32)
-        } else {
-            (!(*w).fills as i32)
-        }) != 0
-        || !begin(
-            w,
-            c"HATCH".as_ptr().cast_mut(),
-            to_rgb(ink),
-            -1i32 as f64,
-            0,
-            !patterned,
-        ))
-    {
-        return;
+    if let Some(writer) = unsafe { w.as_mut() } {
+        writer.circle(c, radius, angle, sweep, ink, fill, width, dash);
     }
-    let f: *mut c_void = (*w).file.as_ptr();
-    fprintf(f, c"100\nAcDbHatch\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\n%s\n70\n%d\n71\n0\n91\n1\n92\n3\n72\n%d\n73\n1\n93\n%d\n".as_ptr().cast_mut(),  if  (patterned as i32) != 0  { c"_USER".as_ptr().cast_mut() } else { c"SOLID".as_ptr().cast_mut() } ,  !patterned as i32 ,  circle as i32 , n);
-    let mut sum = V::default();
-    for &p in points {
-        write_xy(w, 0, p, false);
-        if circle {
-            fputs(c"42\n1\n".as_ptr().cast_mut(), f);
-        }
-        sum = add(sum, p);
-    }
-    fprintf(
-        f,
-        c"97\n0\n75\n1\n76\n%d\n".as_ptr().cast_mut(),
-        !patterned as i32,
-    );
-    if patterned {
-        spacing *= (*w).scale;
-        fprintf(
-            f,
-            c"52\n%.12g\n41\n%.12g\n77\n%d\n78\n%d\n"
-                .as_ptr()
-                .cast_mut(),
-            degrees_of(-angle),
-            spacing,
-            crossed as i32,
-            1 + (crossed as i32),
-        );
-        {
-            let mut i: i32 = 0;
-            while (i <= (crossed as i32)) {
-                {
-                    let a: f64 = (-angle) + ((i as f64) * 3.141592653589793f64) / 2.0f64;
-                    fprintf(
-                        f,
-                        c"53\n%.12g\n43\n0\n44\n0\n45\n%.12g\n46\n%.12g\n79\n0\n"
-                            .as_ptr()
-                            .cast_mut(),
-                        degrees_of(a),
-                        (-sin(a)) * spacing,
-                        cos(a) * spacing,
-                    );
-                }
-                i += 1;
-            }
-        }
-    }
-    fputs(c"98\n1\n".as_ptr().cast_mut(), f);
-    write_xy(w, 0, mul(sum, 1.0f64 / (n as f64)), false);
 }
 
 /// # Safety
 /// The input is null or contains n initialized, read-only points for the call.
 unsafe fn native_points<'a>(p: *const V, n: i32) -> &'a [V] {
-    if n <= 0 || p.is_null() {
+    if n <= 0
+        || p.is_null()
+        || !p.is_aligned()
+        || n as usize > (isize::MAX as usize / size_of::<V>())
+    {
         return &[];
     }
     // SAFETY: the host keeps all n points live until export returns.
@@ -543,22 +695,9 @@ pub unsafe extern "C" fn dxf_pattern(
     spacing: f64,
     crossed: bool,
 ) {
-    if !w.is_null() {
+    if let Some(writer) = unsafe { w.as_mut() } {
         // SAFETY: the points are borrowed only while the writer consumes them.
-        unsafe { write_pattern(w, native_points(p, n), ink, angle, spacing, crossed) };
-    }
-}
-
-pub(crate) unsafe fn write_pattern(
-    w: *mut DxfWriter,
-    points: &[V],
-    ink: u32,
-    angle: f64,
-    spacing: f64,
-    crossed: bool,
-) {
-    if spacing > 0.0 && points.len() >= 3 {
-        hatch(w, points, ink, angle, spacing, crossed, false);
+        writer.pattern(unsafe { native_points(p, n) }, ink, angle, spacing, crossed);
     }
 }
 
@@ -575,155 +714,16 @@ pub unsafe extern "C" fn dxf_path(
     width: f64,
     dash: i32,
 ) {
-    if !w.is_null() {
+    if let Some(writer) = unsafe { w.as_mut() } {
         // SAFETY: the points are borrowed only while the writer consumes them.
-        unsafe { write_dxf_path(w, native_points(p, n), closed, stroke, fill, width, dash) };
-    }
-}
-
-pub(crate) unsafe fn write_dxf_path(
-    w: *mut DxfWriter,
-    points: &[V],
-    closed: bool,
-    stroke: u32,
-    fill: u32,
-    width: f64,
-    dash: i32,
-) {
-    let Ok(n) = i32::try_from(points.len()) else {
-        return;
-    };
-    if !dxf_ready(w) || n < 2 {
-        return;
-    }
-    if (closed as i32) != 0 && n >= 3 && fill != 4294967295u32 {
-        hatch(w, points, fill, 0.0f64, 0.0f64, false, false);
-    }
-    if stroke == 4294967295u32 && fill == 4294967295u32 {
-        return;
-    }
-    let line: bool = n == 2 && !closed;
-    let outline: bool = stroke == 4294967295u32;
-    let color0: u32 = to_rgb(if (outline as i32) != 0 { fill } else { stroke });
-    if !begin(
-        w,
-        if (line as i32) != 0 {
-            c"LINE".as_ptr().cast_mut()
-        } else {
-            c"LWPOLYLINE".as_ptr().cast_mut()
-        },
-        color0,
-        if (outline as i32) != 0 { 0.5f64 } else { width },
-        dash,
-        outline,
-    ) {
-        return;
-    }
-    if line {
-        fputs(c"100\nAcDbLine\n".as_ptr().cast_mut(), (*w).file.as_ptr());
-        write_xy(w, 0, points[0], true);
-        write_xy(w, 1, points[1], true);
-    } else {
-        fprintf(
-            (*w).file.as_ptr(),
-            c"100\nAcDbPolyline\n90\n%d\n70\n%d\n43\n0\n"
-                .as_ptr()
-                .cast_mut(),
-            n,
-            closed as i32,
+        writer.path(
+            unsafe { native_points(p, n) },
+            closed,
+            stroke,
+            fill,
+            width,
+            dash,
         );
-        for &point in points {
-            write_xy(w, 0, point, false);
-        }
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn dxf_circle(
-    w: *mut DxfWriter,
-    c: V,
-    radius: f64,
-    angle: f64,
-    sweep: f64,
-    ink: u32,
-    fill: u32,
-    width: f64,
-    dash: i32,
-) {
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, (radius + angle + sweep) as f64) <= 0)
-        || radius <= 0.0f64
-        || !dxf_ready(w))
-    {
-        return;
-    }
-    let full: bool = fabs(sweep) >= 2.0f64 * 3.141592653589793f64 - 1e-06f64;
-    if (full as i32) != 0 && fill != 4294967295u32 {
-        let mut q: [V; 2] = [sub(c, v(radius, 0.0f64)), add(c, v(radius, 0.0f64))];
-        hatch(w, &q, fill, 0.0f64, 0.0f64, false, true);
-    }
-    let outline: bool = ink == 4294967295u32;
-    if ((outline as i32) != 0 && fill == 4294967295u32)
-        || !begin(
-            w,
-            if (full as i32) != 0 {
-                c"CIRCLE".as_ptr().cast_mut()
-            } else {
-                c"ARC".as_ptr().cast_mut()
-            },
-            to_rgb(if (outline as i32) != 0 { fill } else { ink }),
-            if (outline as i32) != 0 { 0.5f64 } else { width },
-            if (outline as i32) != 0 { 0 } else { dash },
-            outline,
-        )
-    {
-        return;
-    }
-    fputs(c"100\nAcDbCircle\n".as_ptr().cast_mut(), (*w).file.as_ptr());
-    write_xy(w, 0, c, true);
-    fprintf(
-        (*w).file.as_ptr(),
-        c"40\n%.13g\n".as_ptr().cast_mut(),
-        radius * (*w).scale,
-    );
-    let start: f64 = if sweep > 0.0f64 {
-        ((-angle) - sweep)
-    } else {
-        (-angle)
-    };
-    if !full {
-        fprintf(
-            (*w).file.as_ptr(),
-            c"100\nAcDbArc\n50\n%.13g\n51\n%.13g\n".as_ptr().cast_mut(),
-            degrees_of(start),
-            degrees_of(start + fabs(sweep)),
-        );
-    }
-    let mut item: DxfItem = DxfItem {
-        kind: if (full as i32) != 0 {
-            IMPORT_CIRCLE
-        } else {
-            IMPORT_ARC
-        },
-        anchor: dxf_xy(w, c),
-        radius: radius * (*w).scale,
-        angle: start,
-        sweep: fabs(sweep),
-        ..Default::default()
-    };
-    dxf_bounds(&raw mut (*w).box_, &raw mut item);
-}
-
-unsafe fn spot(w: *mut DxfWriter, pos: V, ink: u32) {
-    if begin(
-        w,
-        c"POINT".as_ptr().cast_mut(),
-        to_rgb(ink),
-        -1i32 as f64,
-        0,
-        false,
-    ) {
-        fputs(c"100\nAcDbPoint\n".as_ptr().cast_mut(), (*w).file.as_ptr());
-        write_xy(w, 0, pos, true);
     }
 }
 
@@ -745,122 +745,103 @@ fn stroke_code(style: &CStr) -> i32 {
     }
 }
 
+/// # Safety
+/// Lend a live exclusive writer and a separate readable CAD object. A
+/// missing writer or shape cannot produce an exact DXF entity.
 #[no_mangle]
 pub unsafe extern "C" fn dxf_shape(w: *mut DxfWriter, o: *mut Json) -> bool {
-    let pts: *mut Json = get(o, c"pts".as_ptr().cast_mut());
-    if count(pts) == 0 || (flag(o, c"oval".as_ptr().cast_mut()) as i32) != 0 {
+    let Some(writer) = (unsafe { w.as_mut() }) else {
         return false;
-    }
-    let c: V = xy(at(pts, 0));
-    let ink: u32 = from_rgb(color(text(o, c"color".as_ptr().cast_mut()), 2828838u32));
-    let fill: u32 = if (*text(o, c"fill".as_ptr().cast_mut()) as i32) != 0 {
-        from_rgb(color(text(o, c"fill".as_ptr().cast_mut()), 16777215u32))
-    } else {
-        4294967295u32
     };
-    let dash: i32 = stroke_code(PlanRef::from_raw(o).text(c"dash"));
-    let weight: f64 = number(o, c"weight".as_ptr().cast_mut(), 1.0f64);
-    if is(o, c"kind".as_ptr().cast_mut(), c"point".as_ptr().cast_mut()) {
-        spot(w, c, ink);
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"circle".as_ptr().cast_mut(),
-    ) {
-        dxf_circle(
-            w,
-            c,
-            num(o, c"r".as_ptr().cast_mut()),
-            0.0f64,
-            2.0f64 * 3.141592653589793f64,
-            ink,
-            fill,
-            weight,
-            dash,
-        );
-    } else if (is(o, c"kind".as_ptr().cast_mut(), c"arc".as_ptr().cast_mut()) as i32) != 0
-        && count(pts) == 3
-    {
-        let mut center: V = V::default();
-        let mut sweep: f64 = 0.0;
-        if !arc_geometry(
-            c,
-            xy(at(pts, 1)),
-            xy(at(pts, 2)),
-            &raw mut center,
-            &raw mut sweep,
-        ) {
+    writer.shape(unsafe { PlanRef::from_raw(o) })
+}
+
+impl DxfWriter {
+    pub(crate) fn shape(&mut self, shape: PlanRef<'_>) -> bool {
+        let pts = shape.field(c"pts");
+        if pts.count() == 0 || shape.flag(c"oval") {
             return false;
         }
-        dxf_circle(
-            w,
-            center,
-            dist(c, center),
-            atan2(c.y - center.y, c.x - center.x),
-            sweep,
-            ink,
-            fill,
-            weight,
-            dash,
-        );
-    } else if is(
-        o,
-        c"kind".as_ptr().cast_mut(),
-        c"ellipse".as_ptr().cast_mut(),
-    ) {
-        let rx: f64 = num(o, c"rx".as_ptr().cast_mut());
-        let ry: f64 = num(o, c"ry".as_ptr().cast_mut());
-        let angle: f64 = num(o, c"rot".as_ptr().cast_mut());
-        if rx <= 0.0f64 || ry <= 0.0f64 {
-            return true;
+        let c = pts.at(0).xy();
+        let color = |key: &CStr, fallback| {
+            from_rgb(parse_color(shape.text(key).to_bytes(), true).unwrap_or(fallback))
+        };
+        let ink = color(c"color", 2828838);
+        let fill = if shape.text(c"fill").is_empty() {
+            u32::MAX
+        } else {
+            color(c"fill", 0xffffff)
+        };
+        let dash = stroke_code(shape.text(c"dash"));
+        let width = shape.number(c"weight", 1.);
+        match shape.text(c"kind").to_bytes() {
+            b"point" => self.spot(c, ink),
+            b"circle" => self.circle(
+                c,
+                shape.num(c"r"),
+                0.,
+                std::f64::consts::TAU,
+                ink,
+                fill,
+                width,
+                dash,
+            ),
+            b"arc" if pts.count() == 3 => {
+                let Some((center, sweep)) = arc_through(c, pts.at(1).xy(), pts.at(2).xy()) else {
+                    return false;
+                };
+                self.circle(
+                    center,
+                    dist(c, center),
+                    atan2(c.y - center.y, c.x - center.x),
+                    sweep,
+                    ink,
+                    fill,
+                    width,
+                    dash,
+                );
+            }
+            b"ellipse" => {
+                let rx = shape.num(c"rx");
+                let ry = shape.num(c"ry");
+                let angle = shape.num(c"rot");
+                if rx <= 0. || ry <= 0. {
+                    return true;
+                }
+                let major = rotate(
+                    v(fmax(rx, ry), 0.),
+                    angle
+                        + if ry > rx {
+                            std::f64::consts::FRAC_PI_2
+                        } else {
+                            0.
+                        },
+                );
+                if fill != u32::MAX && self.fills {
+                    self.hatch(&cad_polyline(shape, 128).points, fill, 0., 0., false, false);
+                }
+                if !self.begin("ELLIPSE", to_rgb(ink), width, dash, false) {
+                    return true;
+                }
+                self.file.bytes(b"100\nAcDbEllipse\n");
+                self.write_xy(0, c, true);
+                let axis = self.xy(major);
+                let a = rotate(v(rx, 0.), angle);
+                let b = rotate(v(0., ry), angle);
+                let span = v(hypot(a.x, b.x), hypot(a.y, b.y));
+                self.track(self.xy(sub(c, span)));
+                self.track(self.xy(add(c, span)));
+                self.file.print(format_args!(
+                    "11\n{}\n21\n{}\n31\n0\n40\n{}\n41\n0\n42\n6.283185307179586\n",
+                    coord(axis.x),
+                    coord(axis.y),
+                    coord(fmin(rx, ry) / fmax(rx, ry))
+                ));
+            }
+            _ => return false,
         }
-        let major: V = rotate(
-            v(fmax(rx, ry), 0.0f64),
-            angle
-                + (if ry > rx {
-                    (3.141592653589793f64 / 2.0f64)
-                } else {
-                    0.0f64
-                }),
-        );
-        if fill != 4294967295u32 && ((*w).fills as i32) != 0 {
-            let path = cad_polyline(PlanRef::from_raw(o), 128);
-            hatch(w, &path.points, fill, 0.0, 0.0, false, false);
-        }
-        if !begin(
-            w,
-            c"ELLIPSE".as_ptr().cast_mut(),
-            to_rgb(ink),
-            weight,
-            dash,
-            false,
-        ) {
-            return true;
-        }
-        fputs(
-            c"100\nAcDbEllipse\n".as_ptr().cast_mut(),
-            (*w).file.as_ptr(),
-        );
-        write_xy(w, 0, c, true);
-        let axis: V = dxf_xy(w, major);
-        let a: V = rotate(v(rx, 0.0f64), angle);
-        let b: V = rotate(v(0.0f64, ry), angle);
-        let span: V = v(hypot(a.x, b.x), hypot(a.y, b.y));
-        track(w, dxf_xy(w, sub(c, span)));
-        track(w, dxf_xy(w, add(c, span)));
-        fprintf(
-            (*w).file.as_ptr(),
-            c"11\n%.13g\n21\n%.13g\n31\n0\n40\n%.13g\n41\n0\n42\n6.283185307179586\n"
-                .as_ptr()
-                .cast_mut(),
-            axis.x,
-            axis.y,
-            fmin(rx, ry) / fmax(rx, ry),
-        );
-    } else {
-        return false;
+        true
     }
-    return true;
 }
 
 /// DXF versions before 2007 store non-ASCII characters as one escape per
@@ -935,112 +916,191 @@ pub unsafe extern "C" fn dxf_caption(
     if s.is_null() {
         return;
     }
-    // SAFETY: the input string is read only during this export operation.
-    unsafe { write_caption(w, p, CStr::from_ptr(s), size, angle, ink, align, baseline) }
+    if let Some(writer) = unsafe { w.as_mut() } {
+        // SAFETY: the label is read only during the call.
+        writer.caption(
+            p,
+            unsafe { CStr::from_ptr(s) },
+            size,
+            angle,
+            ink,
+            align,
+            baseline,
+        );
+    }
 }
 
-pub(crate) unsafe fn write_caption(
-    w: *mut DxfWriter,
-    p: V,
-    text: &CStr,
-    size: f64,
-    angle: f64,
-    ink: u32,
-    align: u32,
-    baseline: i32,
-) {
-    if !dxf_ready(w)
-        || text
-            .to_bytes()
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        || size <= 0.0
-    {
-        return;
-    }
-    let Some((encoded, multi)) = escaped_label(text) else {
-        (*w).failed = true;
-        return;
-    };
-
-    if !begin(
-        w,
-        if (multi as i32) != 0 {
-            c"MTEXT".as_ptr().cast_mut()
-        } else {
-            c"TEXT".as_ptr().cast_mut()
-        },
-        to_rgb(ink),
-        -1i32 as f64,
-        0,
-        false,
+impl DxfWriter {
+    pub(crate) fn caption(
+        &mut self,
+        p: V,
+        text: &CStr,
+        size: f64,
+        angle: f64,
+        ink: u32,
+        align: u32,
+        baseline: i32,
     ) {
-        return;
-    }
-    let f: *mut c_void = (*w).file.as_ptr();
-    let col: i32 = if align == 6u32 {
-        1
-    } else {
-        (if align == 2u32 { 2 } else { 0 })
-    };
-    fprintf(
-        f,
-        c"100\n%s\n".as_ptr().cast_mut(),
-        if (multi as i32) != 0 {
-            c"AcDbMText".as_ptr().cast_mut()
-        } else {
-            c"AcDbText".as_ptr().cast_mut()
-        },
-    );
-    write_xy(w, 0, p, true);
-    fprintf(f, c"40\n%.13g\n".as_ptr().cast_mut(), size * (*w).scale);
-    if multi {
-        let row: i32 = if baseline == 2 {
-            0
-        } else {
-            (if baseline == 1 { 1 } else { 2 })
-        };
-        fprintf(
-            f,
-            c"41\n0\n71\n%d\n72\n1\n".as_ptr().cast_mut(),
-            1 + row * 3 + col,
-        );
-        let mut rest = encoded.as_c_str();
-        while rest.count_bytes() > 250 {
-            let chunk = label_chunk(rest.to_bytes());
-            fprintf(
-                f,
-                c"3\n%.*s\n".as_ptr().cast_mut(),
-                chunk as i32,
-                rest.as_ptr(),
-            );
-            rest = &rest[chunk..];
+        if !self.ready()
+            || text
+                .to_bytes()
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            || size <= 0.
+        {
+            return;
         }
-        fprintf(
-            f,
-            c"1\n%s\n7\nStandard\n11\n%.13g\n21\n%.13g\n31\n0\n"
-                .as_ptr()
-                .cast_mut(),
-            rest.as_ptr(),
-            cos(angle),
-            -sin(angle),
-        );
-    } else {
-        fprintf(
-            f,
-            c"1\n%s\n50\n%.13g\n7\nStandard\n72\n%d\n"
-                .as_ptr()
-                .cast_mut(),
-            encoded.as_ptr(),
-            degrees_of(-angle),
-            col,
-        );
-        write_xy(w, 1, p, true);
-        fprintf(
-            f,
-            c"100\nAcDbText\n73\n%d\n".as_ptr().cast_mut(),
-            baseline + 1,
-        );
+        let Some((encoded, multi)) = escaped_label(text) else {
+            self.failed = true;
+            return;
+        };
+        if !self.begin(
+            if multi { "MTEXT" } else { "TEXT" },
+            to_rgb(ink),
+            -1.,
+            0,
+            false,
+        ) {
+            return;
+        }
+        let col = match align {
+            6 => 1,
+            2 => 2,
+            _ => 0,
+        };
+        self.file.bytes(if multi {
+            b"100\nAcDbMText\n"
+        } else {
+            b"100\nAcDbText\n"
+        });
+        self.write_xy(0, p, true);
+        self.file
+            .print(format_args!("40\n{}\n", coord(size * self.scale)));
+        if multi {
+            let row = match baseline {
+                2 => 0,
+                1 => 1,
+                _ => 2,
+            };
+            self.file
+                .print(format_args!("41\n0\n71\n{}\n72\n1\n", 1 + row * 3 + col));
+            let mut rest = encoded.as_bytes();
+            while rest.len() > 250 {
+                let (chunk, tail) = rest.split_at(label_chunk(rest));
+                self.file.bytes(b"3\n");
+                self.file.bytes(chunk);
+                self.file.bytes(b"\n");
+                rest = tail;
+            }
+            self.file.bytes(b"1\n");
+            self.file.bytes(rest);
+            self.file.print(format_args!(
+                "\n7\nStandard\n11\n{}\n21\n{}\n31\n0\n",
+                coord(cos(angle)),
+                coord(-sin(angle))
+            ));
+        } else {
+            self.file.bytes(b"1\n");
+            self.file.bytes(encoded.as_bytes());
+            self.file.print(format_args!(
+                "\n50\n{}\n7\nStandard\n72\n{col}\n",
+                coord(degrees_of(-angle))
+            ));
+            self.write_xy(1, p, true);
+            self.file.print(format_args!(
+                "100\nAcDbText\n73\n{}\n",
+                i64::from(baseline) + 1
+            ));
+        }
+    }
+    pub(crate) fn primitive(&mut self, shape: ImportedShape<'_>) -> bool {
+        if !self.ready() {
+            return false;
+        }
+        let e = shape.element;
+        self.select_layer(if shape.layer.is_empty() {
+            c"0"
+        } else {
+            shape.layer
+        });
+        let dash = stroke_code(shape.dash);
+        let width = if e.weight < 0. { 0.75 } else { e.weight / 25. };
+        let ink = from_rgb(if shape.owner.flag(c"mono") {
+            cad_paper_color(e.color, e.fill, true)
+        } else {
+            e.color
+        });
+        let (stroke, fill) = if e.fill {
+            (u32::MAX, ink)
+        } else {
+            (ink, u32::MAX)
+        };
+        match e.kind {
+            IMPORT_PATH if e.hatch => self.pattern(shape.points, ink, e.angle, e.spacing, false),
+            IMPORT_PATH => self.path(
+                shape.points,
+                e.closed || e.fill,
+                stroke,
+                fill,
+                width,
+                if e.fill { 0 } else { dash },
+            ),
+            IMPORT_CIRCLE | IMPORT_ARC => {
+                let sweep = if e.kind == IMPORT_CIRCLE {
+                    std::f64::consts::TAU
+                } else {
+                    e.sweep
+                };
+                self.circle(
+                    e.anchor, e.radius, e.angle, sweep, stroke, fill, width, dash,
+                );
+            }
+            IMPORT_POINT => self.spot(e.anchor, ink),
+            IMPORT_LABEL => {
+                let (align, base) = cad_alignment(shape.source);
+                self.caption(
+                    e.anchor,
+                    shape.source.text(c"s"),
+                    e.height,
+                    e.angle,
+                    ink,
+                    align,
+                    base,
+                );
+            }
+            _ => {}
+        }
+        self.ready()
+    }
+
+    /// Map scene coordinates (X, height, plan Y) to a four-corner 3DFACE.
+    /// Repeat the last corner, as required for triangles.
+    pub(crate) fn triangle(&mut self, vertices: &[V3; 3], color: u32) -> bool {
+        if !self.begin("3DFACE", color, -1., 0, true) {
+            return false;
+        }
+        self.file.bytes(b"100\nAcDbFace\n");
+        for (i, p) in vertices.iter().chain(&vertices[2..]).enumerate() {
+            let pos = self.xy(v(p.x, p.z));
+            let z = p.y * self.scale;
+            if !z.is_finite() {
+                self.failed = true;
+                return false;
+            }
+            self.track(pos);
+            self.zmin = fmin(self.zmin, z);
+            self.zmax = fmax(self.zmax, z);
+            self.file.print(format_args!(
+                "{}\n{}\n{}\n{}\n{}\n{}\n",
+                10 + i,
+                coord(pos.x),
+                20 + i,
+                coord(pos.y),
+                30 + i,
+                coord(z)
+            ));
+        }
+        self.ready()
     }
 }
 
@@ -1076,74 +1136,8 @@ pub unsafe extern "C" fn dxf_primitive(w: *mut DxfWriter, e: *const ImportElemen
             },
             mapped: c"",
         };
-        write_primitive(w, shape)
+        (*w).primitive(shape)
     }
-}
-
-pub(crate) unsafe fn write_primitive(w: *mut DxfWriter, shape: ImportedShape<'_>) -> bool {
-    let e = shape.element;
-    if !dxf_ready(w) {
-        return false;
-    }
-    (*w).select_layer(if shape.layer.is_empty() {
-        c"0"
-    } else {
-        shape.layer
-    });
-    let dash = stroke_code(shape.dash);
-    let width = if e.weight < 0.0 {
-        0.75
-    } else {
-        e.weight / 25.0
-    };
-    let ink = from_rgb(if shape.owner.flag(c"mono") {
-        cad_paper_color(e.color, e.fill, true)
-    } else {
-        e.color
-    });
-    let (stroke, fill) = if e.fill {
-        (u32::MAX, ink)
-    } else {
-        (ink, u32::MAX)
-    };
-    match e.kind {
-        IMPORT_PATH if e.hatch => write_pattern(w, shape.points, ink, e.angle, e.spacing, false),
-        IMPORT_PATH => write_dxf_path(
-            w,
-            shape.points,
-            e.closed || e.fill,
-            stroke,
-            fill,
-            width,
-            if e.fill { 0 } else { dash },
-        ),
-        IMPORT_CIRCLE | IMPORT_ARC => {
-            let sweep = if e.kind == IMPORT_CIRCLE {
-                std::f64::consts::TAU
-            } else {
-                e.sweep
-            };
-            dxf_circle(
-                w, e.anchor, e.radius, e.angle, sweep, stroke, fill, width, dash,
-            );
-        }
-        IMPORT_POINT => spot(w, e.anchor, ink),
-        IMPORT_LABEL => {
-            let (align, base) = cad_alignment(shape.source);
-            write_caption(
-                w,
-                e.anchor,
-                shape.source.text(c"s"),
-                e.height,
-                e.angle,
-                ink,
-                align,
-                base,
-            );
-        }
-        _ => {}
-    }
-    dxf_ready(w)
 }
 
 /* Input axes are the native 3D scene's X, height, plan Y, in inches. */
@@ -1156,293 +1150,124 @@ pub unsafe extern "C" fn dxf_face(w: *mut DxfWriter, q: *const V3, color0: u32) 
         return false;
     }
     // SAFETY: the native face format supplies exactly three vertices.
-    unsafe { write_triangle(w, &*q.cast::<[V3; 3]>(), color0) }
+    unsafe { (*w).triangle(&*q.cast::<[V3; 3]>(), color0) }
 }
 
-pub(crate) unsafe fn write_triangle(w: *mut DxfWriter, q: &[V3; 3], color0: u32) -> bool {
-    if !begin(
-        w,
-        c"3DFACE".as_ptr().cast_mut(),
-        color0,
-        -1i32 as f64,
-        0,
-        true,
-    ) {
-        return false;
+// Stable handles below 0x100 are reserved for built-in records. Geometry
+// starts at 0x10000 so names and counts can be discovered while streaming.
+fn table(out: &NativeOutput, name: &str, handle: i32, count: i32) {
+    out.print(format_args!(
+        "0\nTABLE\n2\n{name}\n5\n{handle:X}\n330\n0\n100\nAcDbSymbolTable\n70\n{count}\n"
+    ));
+}
+fn record(out: &NativeOutput, kind: &str, handle: i32, owner: i32, subtype: &str) {
+    out.print(format_args!("0\n{kind}\n5\n{handle:X}\n330\n{owner:X}\n100\nAcDbSymbolTableRecord\n100\nAcDb{subtype}TableRecord\n"));
+}
+fn line_type(out: &NativeOutput, handle: i32, name: &str, pattern: &[f64], scale: f64) {
+    record(out, "LTYPE", handle, 3, "Linetype");
+    let total = pattern.iter().fold(0., |sum, x| sum + x.abs());
+    out.print(format_args!(
+        "2\n{name}\n70\n0\n3\n{name}\n72\n65\n73\n{}\n40\n{}\n",
+        pattern.len(),
+        significant_text(total * scale, 10)
+    ));
+    for &part in pattern {
+        out.print(format_args!(
+            "49\n{}\n74\n0\n",
+            significant_text(part * scale, 10)
+        ));
     }
-    fputs(c"100\nAcDbFace\n".as_ptr().cast_mut(), (*w).file.as_ptr());
-    {
-        let mut i: i32 = 0;
-        while i < 4 {
-            {
-                let p = q[i.min(2) as usize];
-                let pos: V = dxf_xy(w, v(p.x, p.z));
-                let z: f64 = p.y * (*w).scale;
-                if !(fpclassify(2, 1, -1i32, -2i32, 0, z as f64) <= 0) {
-                    return false;
-                }
-                track(w, pos);
-                (*w).zmin = fmin((*w).zmin, z);
-                (*w).zmax = fmax((*w).zmax, z);
-                fprintf(
-                    (*w).file.as_ptr(),
-                    c"%d\n%.13g\n%d\n%.13g\n%d\n%.13g\n".as_ptr().cast_mut(),
-                    10 + i,
-                    pos.x,
-                    20 + i,
-                    pos.y,
-                    30 + i,
-                    z,
-                );
-            }
-            i += 1;
+}
+fn space_block(out: &NativeOutput, name: &str, paper_space: bool) {
+    let h = 34 + i32::from(paper_space) * 2;
+    let owner = 32 + i32::from(paper_space);
+    let flag = if paper_space { "67\n1\n" } else { "" };
+    out.print(format_args!("0\nBLOCK\n5\n{h:X}\n330\n{owner:X}\n100\nAcDbEntity\n{flag}8\n0\n100\nAcDbBlockBegin\n2\n{name}\n70\n0\n10\n0\n20\n0\n30\n0\n3\n{name}\n1\n\n0\nENDBLK\n5\n{:X}\n330\n{owner:X}\n100\nAcDbEntity\n{flag}8\n0\n100\nAcDbBlockEnd\n",h+1));
+}
+
+impl DxfWriter {
+    fn header(&self, out: &NativeOutput) {
+        let lo = self.box_.lo;
+        let hi = self.box_.hi;
+        let version = if self.modern { "AC1018" } else { "AC1015" };
+        let metric = (4..=6).contains(&self.unit_code);
+        out.print(format_args!("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\n{version}\n9\n$DWGCODEPAGE\n3\nANSI_1252\n9\n$INSBASE\n10\n0\n20\n0\n30\n0\n9\n$EXTMIN\n10\n{lx}\n20\n{ly}\n30\n{}\n9\n$EXTMAX\n10\n{hx}\n20\n{hy}\n30\n{}\n9\n$LIMMIN\n10\n{lx}\n20\n{ly}\n9\n$LIMMAX\n10\n{hx}\n20\n{hy}\n9\n$LTSCALE\n40\n1\n9\n$TEXTSTYLE\n7\nStandard\n9\n$CLAYER\n8\n0\n9\n$LUNITS\n70\n{}\n9\n$INSUNITS\n70\n{}\n9\n$MEASUREMENT\n70\n{}\n9\n$HANDSEED\n5\n{:X}\n0\nENDSEC\n0\nSECTION\n2\nCLASSES\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n",
+            coord(self.zmin),coord(self.zmax),if metric{2}else{4},self.unit_code,i32::from(metric),FIRST_HANDLE+self.count,
+            lx=coord(lo.x),ly=coord(lo.y),hx=coord(hi.x),hy=coord(hi.y)));
+        const END: &[u8] = b"0\nENDTAB\n";
+        table(out, "VPORT", 1, 1);
+        record(out, "VPORT", 2, 1, "Viewport");
+        let height = 1.1 * fmax(1., fmax(hi.y - lo.y, (hi.x - lo.x) / 1.6));
+        out.print(format_args!("2\n*Active\n70\n0\n10\n0\n20\n0\n11\n1\n21\n1\n12\n{}\n22\n{}\n13\n0\n23\n0\n14\n1\n24\n1\n15\n1\n25\n1\n16\n0\n26\n0\n36\n1\n17\n0\n27\n0\n37\n0\n40\n{}\n41\n1.6\n42\n50\n43\n0\n44\n0\n50\n0\n51\n0\n71\n0\n72\n100\n73\n1\n74\n3\n75\n0\n76\n0\n77\n0\n78\n0\n",coord((lo.x+hi.x)*0.5),coord((lo.y+hi.y)*0.5),coord(height)));
+        out.bytes(END);
+        table(out, "LTYPE", 3, 7);
+        let scale = 2. * self.scale / self.zoom;
+        line_type(out, 4, "ByBlock", &[], scale);
+        line_type(out, 5, "ByLayer", &[], scale);
+        line_type(out, 6, "Continuous", &[], scale);
+        line_type(out, 7, "DASHED", &[12., -6.], scale);
+        line_type(out, 8, "HIDDEN", &[6., -3.], scale);
+        line_type(out, 9, "DOT", &[0., -4.], scale);
+        line_type(out, 10, "CENTER", &[16., -4., 3., -4.], scale);
+        out.bytes(END);
+        table(out, "LAYER", 11, self.layers.rows.len() as i32);
+        for (i, layer) in self.layers.rows.iter().enumerate() {
+            record(out, "LAYER", FIRST_LAYER + i as i32, 11, "Layer");
+            out.print(format_args!(
+                "2\n{}\n70\n0\n62\n{}\n6\nContinuous\n370\n-3\n",
+                layer.name.to_string_lossy(),
+                layer.aci
+            ));
         }
+        out.bytes(END);
+        table(out, "STYLE", 12, 1);
+        record(out, "STYLE", 13, 12, "TextStyle");
+        out.bytes(b"2\nStandard\n70\n0\n40\n0\n41\n1\n50\n0\n71\n0\n42\n2.5\n3\narial.ttf\n4\n\n");
+        out.bytes(END);
+        table(out, "VIEW", 14, 0);
+        out.bytes(END);
+        table(out, "UCS", 15, 0);
+        out.bytes(END);
+        table(out, "APPID", 16, 1);
+        record(out, "APPID", 17, 16, "RegApp");
+        out.bytes(b"2\nACAD\n70\n0\n");
+        out.bytes(END);
+        table(out, "DIMSTYLE", 18, 1);
+        out.bytes(b"100\nAcDbDimStyleTable\n71\n1\n340\n13\n0\nDIMSTYLE\n105\n13\n330\n12\n100\nAcDbSymbolTableRecord\n100\nAcDbDimStyleTableRecord\n2\nStandard\n70\n0\n");
+        out.bytes(END);
+        table(out, "BLOCK_RECORD", 31, 2);
+        record(out, "BLOCK_RECORD", 32, 31, "Block");
+        out.bytes(b"2\n*Model_Space\n");
+        record(out, "BLOCK_RECORD", 33, 31, "Block");
+        out.bytes(b"2\n*Paper_Space\n");
+        out.bytes(END);
+        out.bytes(b"0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n");
+        space_block(out, "*Model_Space", false);
+        space_block(out, "*Paper_Space", true);
+        out.bytes(b"0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
     }
-    return dxf_ready(w);
-}
 
-/* Stable handles below 0x100 for built-in records, then layers. Geometry
-starts at 0x10000 so names and counts can be discovered while streaming. */
-
-unsafe fn table(f: *mut c_void, name: *mut i8, handle: i32, n: i32) {
-    fprintf(
-        f,
-        c"0\nTABLE\n2\n%s\n5\n%X\n330\n0\n100\nAcDbSymbolTable\n70\n%d\n"
-            .as_ptr()
-            .cast_mut(),
-        name,
-        handle,
-        n,
-    );
-}
-
-unsafe fn record(f: *mut c_void, type_: *mut i8, h: i32, owner0: i32, subtype: *mut i8) {
-    fprintf(
-        f,
-        c"0\n%s\n5\n%X\n330\n%X\n100\nAcDbSymbolTableRecord\n100\nAcDb%sTableRecord\n"
-            .as_ptr()
-            .cast_mut(),
-        type_,
-        h,
-        owner0,
-        subtype,
-    );
-}
-
-unsafe fn line_type(f: *mut c_void, h: i32, name: *mut i8, n: i32, pattern: *mut f64, scale: f64) {
-    record(
-        f,
-        c"LTYPE".as_ptr().cast_mut(),
-        h,
-        3,
-        c"Linetype".as_ptr().cast_mut(),
-    );
-    let mut total: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            total += fabs(*pattern.offset(i as isize));
-            i += 1;
+    fn write_to(mut self: Box<Self>, out: &NativeOutput) -> bool {
+        if !self.ready() || self.count == 0 {
+            return false;
         }
-    }
-    fprintf(
-        f,
-        c"2\n%s\n70\n0\n3\n%s\n72\n65\n73\n%d\n40\n%.10g\n"
-            .as_ptr()
-            .cast_mut(),
-        name,
-        name,
-        n,
-        total * scale,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            fprintf(
-                f,
-                c"49\n%.10g\n74\n0\n".as_ptr().cast_mut(),
-                (*pattern.offset(i as isize)) * scale,
-            );
-            i += 1;
+        const END:&[u8]=b"0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n0\nDICTIONARY\n5\n26\n330\n0\n100\nAcDbDictionary\n281\n1\n3\nACAD_GROUP\n350\n27\n0\nDICTIONARY\n5\n27\n330\n26\n100\nAcDbDictionary\n281\n1\n0\nENDSEC\n0\nEOF\n";
+        self.header(out);
+        let Some(pos) = out.position() else {
+            return false;
+        };
+        let bytes = MAX_BYTES - pos;
+        if bytes < (self.file.length + END.len()) as i64 || !self.file.copy_to(out) {
+            return false;
         }
+        out.bytes(END);
+        out.position().is_some_and(|n| n <= MAX_BYTES)
     }
-}
-
-unsafe fn end_dxf_table(f: *mut c_void) {
-    fputs(c"0\nENDTAB\n".as_ptr().cast_mut(), f);
-}
-
-unsafe fn space_block(f: *mut c_void, name: *mut i8, paper_local: bool) {
-    let h: i32 = 34 + (paper_local as i32) * 2;
-    let owner0: i32 = 32 + (paper_local as i32);
-    let flag0: *mut i8 = if (paper_local as i32) != 0 {
-        c"67\n1\n".as_ptr().cast_mut()
-    } else {
-        c"".as_ptr().cast_mut()
-    };
-    fprintf(f, c"0\nBLOCK\n5\n%X\n330\n%X\n100\nAcDbEntity\n%s8\n0\n100\nAcDbBlockBegin\n2\n%s\n70\n0\n10\n0\n20\n0\n30\n0\n3\n%s\n1\n\n0\nENDBLK\n5\n%X\n330\n%X\n100\nAcDbEntity\n%s8\n0\n100\nAcDbBlockEnd\n".as_ptr().cast_mut(), h, owner0, flag0, name, name,  h + 1 , owner0, flag0);
-}
-
-unsafe fn write_header(w: *mut DxfWriter, f: *mut c_void) {
-    let lo: V = (*w).box_.lo;
-    let hi: V = (*w).box_.hi;
-    let version = if (*w).modern {
-        c"AC1018".as_ptr().cast_mut()
-    } else {
-        c"AC1015".as_ptr().cast_mut()
-    };
-    let metric: bool = (*w).unit_code >= 4 && (*w).unit_code <= 6;
-    fprintf(f, c"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\n%s\n9\n$DWGCODEPAGE\n3\nANSI_1252\n9\n$INSBASE\n10\n0\n20\n0\n30\n0\n9\n$EXTMIN\n10\n%.13g\n20\n%.13g\n30\n%.13g\n9\n$EXTMAX\n10\n%.13g\n20\n%.13g\n30\n%.13g\n9\n$LIMMIN\n10\n%.13g\n20\n%.13g\n9\n$LIMMAX\n10\n%.13g\n20\n%.13g\n9\n$LTSCALE\n40\n1\n9\n$TEXTSTYLE\n7\nStandard\n9\n$CLAYER\n8\n0\n9\n$LUNITS\n70\n%d\n9\n$INSUNITS\n70\n%d\n9\n$MEASUREMENT\n70\n%d\n9\n$HANDSEED\n5\n%X\n0\nENDSEC\n0\nSECTION\n2\nCLASSES\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n".as_ptr().cast_mut(), version,  lo .x,  lo .y, (*w).zmin,  hi .x,  hi .y, (*w).zmax,  lo .x,  lo .y,  hi .x,  hi .y,  if  (metric as i32) != 0  { 2 } else { 4 } , (*w).unit_code,  metric as i32 ,  FIRST_HANDLE + (*w).count );
-    table(f, c"VPORT".as_ptr().cast_mut(), 1, 1);
-    record(
-        f,
-        c"VPORT".as_ptr().cast_mut(),
-        2,
-        1,
-        c"Viewport".as_ptr().cast_mut(),
-    );
-    fprintf(f, c"2\n*Active\n70\n0\n10\n0\n20\n0\n11\n1\n21\n1\n12\n%.13g\n22\n%.13g\n13\n0\n23\n0\n14\n1\n24\n1\n15\n1\n25\n1\n16\n0\n26\n0\n36\n1\n17\n0\n27\n0\n37\n0\n40\n%.13g\n41\n1.6\n42\n50\n43\n0\n44\n0\n50\n0\n51\n0\n71\n0\n72\n100\n73\n1\n74\n3\n75\n0\n76\n0\n77\n0\n78\n0\n".as_ptr().cast_mut(),  ( lo .x +  hi .x) * 0.5f64 ,  ( lo .y +  hi .y) * 0.5f64 ,  1.1f64 * fmax(1.0f64, fmax(  hi .y -  lo .y ,  ( hi .x -  lo .x) / 1.6f64 )) );
-    end_dxf_table(f);
-    table(f, c"LTYPE".as_ptr().cast_mut(), 3, 7);
-    let mut dashed: [f64; 2] = [12.0f64, -6i32 as f64];
-    let mut hidden: [f64; 2] = [6.0f64, -3i32 as f64];
-    let mut dot0: [f64; 2] = [0.0f64, -4i32 as f64];
-    let mut center: [f64; 4] = [16.0f64, -4i32 as f64, 3.0f64, -4i32 as f64];
-    let scale: f64 = (2.0f64 * (*w).scale) / (*w).zoom;
-    line_type(
-        f,
-        4,
-        c"ByBlock".as_ptr().cast_mut(),
-        0,
-        null_mut::<f64>(),
-        scale,
-    );
-    line_type(
-        f,
-        5,
-        c"ByLayer".as_ptr().cast_mut(),
-        0,
-        null_mut::<f64>(),
-        scale,
-    );
-    line_type(
-        f,
-        6,
-        c"Continuous".as_ptr().cast_mut(),
-        0,
-        null_mut::<f64>(),
-        scale,
-    );
-    line_type(
-        f,
-        7,
-        c"DASHED".as_ptr().cast_mut(),
-        2,
-        &raw mut dashed as *mut f64,
-        scale,
-    );
-    line_type(
-        f,
-        8,
-        c"HIDDEN".as_ptr().cast_mut(),
-        2,
-        &raw mut hidden as *mut f64,
-        scale,
-    );
-    line_type(
-        f,
-        9,
-        c"DOT".as_ptr().cast_mut(),
-        2,
-        &raw mut dot0 as *mut f64,
-        scale,
-    );
-    line_type(
-        f,
-        10,
-        c"CENTER".as_ptr().cast_mut(),
-        4,
-        &raw mut center as *mut f64,
-        scale,
-    );
-    end_dxf_table(f);
-    let layers = &(*w).layers.rows;
-    table(f, c"LAYER".as_ptr().cast_mut(), 11, layers.len() as i32);
-    for (i, layer) in layers.iter().enumerate() {
-        record(
-            f,
-            c"LAYER".as_ptr().cast_mut(),
-            FIRST_LAYER + i as i32,
-            11,
-            c"Layer".as_ptr().cast_mut(),
-        );
-        fprintf(
-            f,
-            c"2\n%s\n70\n0\n62\n%d\n6\nContinuous\n370\n-3\n"
-                .as_ptr()
-                .cast_mut(),
-            layer.name.as_ptr(),
-            layer.aci,
-        );
+    /// # Safety
+    /// Lend a separate open binary output stream exclusively until return.
+    pub(crate) unsafe fn finish(self: Box<Self>, out: *mut c_void) -> bool {
+        (unsafe { NativeOutput::with(out, |sink| self.write_to(sink)) }) == Some(true)
     }
-    end_dxf_table(f);
-    table(f, c"STYLE".as_ptr().cast_mut(), 12, 1);
-    record(
-        f,
-        c"STYLE".as_ptr().cast_mut(),
-        13,
-        12,
-        c"TextStyle".as_ptr().cast_mut(),
-    );
-    fputs(
-        c"2\nStandard\n70\n0\n40\n0\n41\n1\n50\n0\n71\n0\n42\n2.5\n3\narial.ttf\n4\n\n"
-            .as_ptr()
-            .cast_mut(),
-        f,
-    );
-    end_dxf_table(f);
-    table(f, c"VIEW".as_ptr().cast_mut(), 14, 0);
-    end_dxf_table(f);
-    table(f, c"UCS".as_ptr().cast_mut(), 15, 0);
-    end_dxf_table(f);
-    table(f, c"APPID".as_ptr().cast_mut(), 16, 1);
-    record(
-        f,
-        c"APPID".as_ptr().cast_mut(),
-        17,
-        16,
-        c"RegApp".as_ptr().cast_mut(),
-    );
-    fputs(c"2\nACAD\n70\n0\n".as_ptr().cast_mut(), f);
-    end_dxf_table(f);
-    table(f, c"DIMSTYLE".as_ptr().cast_mut(), 18, 1);
-    fputs(c"100\nAcDbDimStyleTable\n71\n1\n340\n13\n0\nDIMSTYLE\n105\n13\n330\n12\n100\nAcDbSymbolTableRecord\n100\nAcDbDimStyleTableRecord\n2\nStandard\n70\n0\n".as_ptr().cast_mut(), f);
-    end_dxf_table(f);
-    table(f, c"BLOCK_RECORD".as_ptr().cast_mut(), 31, 2);
-    record(
-        f,
-        c"BLOCK_RECORD".as_ptr().cast_mut(),
-        32,
-        31,
-        c"Block".as_ptr().cast_mut(),
-    );
-    fputs(c"2\n*Model_Space\n".as_ptr().cast_mut(), f);
-    record(
-        f,
-        c"BLOCK_RECORD".as_ptr().cast_mut(),
-        33,
-        31,
-        c"Block".as_ptr().cast_mut(),
-    );
-    fputs(c"2\n*Paper_Space\n".as_ptr().cast_mut(), f);
-    end_dxf_table(f);
-    fputs(c"0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n".as_ptr().cast_mut(), f);
-    space_block(f, c"*Model_Space".as_ptr().cast_mut(), false);
-    space_block(f, c"*Paper_Space".as_ptr().cast_mut(), true);
-    fputs(
-        c"0\nENDSEC\n0\nSECTION\n2\nENTITIES\n".as_ptr().cast_mut(),
-        f,
-    );
 }
 
 /// # Safety
@@ -1456,37 +1281,6 @@ pub unsafe extern "C" fn dxf_finish(w: *mut DxfWriter, out: *mut c_void) -> bool
     }
     // SAFETY: the host transfers the box back exactly once.
     unsafe { Box::from_raw(w).finish(out) }
-}
-
-impl DxfWriter {
-    /// # Safety
-    /// The output stream is null or open for writing and distinct from our file.
-    pub(crate) unsafe fn finish(mut self: Box<Self>, out: *mut c_void) -> bool {
-        let file = self.file.as_ptr();
-        let mut ok: bool = !out.is_null()
-            && !self.failed
-            && self.count != 0
-            && ferror(file) == 0
-            && _ftelli64(file) <= MAX_BYTES
-            && _fseeki64(file, 0i64, 0) == 0;
-        if ok {
-            write_header(self.as_mut(), out);
-            let mut data = [0u8; 32768];
-            loop {
-                let n = fread(data.as_mut_ptr().cast(), 1, data.len(), file);
-                if n == 0 {
-                    break;
-                }
-                if fwrite(data.as_ptr().cast_mut().cast(), 1, n, out) != n {
-                    ok = false;
-                    break;
-                }
-            }
-            fputs(c"0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n0\nDICTIONARY\n5\n26\n330\n0\n100\nAcDbDictionary\n281\n1\n3\nACAD_GROUP\n350\n27\n0\nDICTIONARY\n5\n27\n330\n26\n100\nAcDbDictionary\n281\n1\n0\nENDSEC\n0\nEOF\n".as_ptr().cast_mut(), out);
-            ok = ok && ferror(out) == 0 && ferror(file) == 0 && _ftelli64(out) <= MAX_BYTES;
-        }
-        ok
-    }
 }
 
 #[no_mangle]
@@ -1845,5 +1639,44 @@ mod tests {
         assert!(!writer.fills);
         // SAFETY: null is the native cancellation signal and consumes this writer.
         assert!(!unsafe { dxf_finish(Box::into_raw(writer), null_mut()) });
+    }
+
+    #[test]
+    fn export_budget_stops_a_single_overlong_record_before_writing() {
+        let mut file = Entities::new().unwrap();
+        file.length = MAX_BYTES as usize - 2;
+        file.bytes(b"xx");
+        assert!(!file.failed);
+        file.print(format_args!("{}", "oversize"));
+        assert!(file.failed);
+        assert_eq!(file.length, MAX_BYTES as usize);
+        assert_eq!(file.stream.buffer(), b"xx");
+    }
+    #[test]
+    fn nonfinite_geometry_cannot_leave_a_partially_valid_export() {
+        let options = json::Owned::empty_object();
+        let mut w = DxfWriter::new(options.view()).unwrap();
+        w.path(&[v(0., 1.), v(f64::NAN, 2.)], false, 0, u32::MAX, 1., 0);
+        assert!(!w.ready());
+        let mut w = DxfWriter::new(options.view()).unwrap();
+        let mut vertices = [V3::default(); 3];
+        vertices[1].y = f64::INFINITY;
+        assert!(!w.triangle(&vertices, 0));
+        assert!(!w.ready());
+        w.spot(v(0., 0.), 1);
+        assert_eq!(w.count, 1);
+    }
+    #[test]
+    fn legacy_export_entry_points_reject_missing_storage() {
+        let mut options = json::Owned::empty_object();
+        // SAFETY: missing pointers and zero or negative lengths are permitted.
+        unsafe {
+            assert!(!dxf_shape(null_mut(), options.as_mut_ptr()));
+            assert!(!dxf_face(null_mut(), std::ptr::null(), 0));
+            let mut w = DxfWriter::new(options.view()).unwrap();
+            dxf_path(&mut *w, std::ptr::null(), -1, true, 1, 2, 1., 0);
+            dxf_pattern(&mut *w, std::ptr::null(), 0, 1, 0., 2., false);
+            assert_eq!(w.count, 0);
+        }
     }
 }

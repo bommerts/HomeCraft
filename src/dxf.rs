@@ -748,7 +748,7 @@ pub unsafe extern "C" fn dxf_bulge(
     true
 }
 
-fn arc_bounds(out: &mut Bounds, c: V, radius: f64, mut angle: f64, mut sweep: f64) {
+pub(crate) fn arc_bounds(out: &mut Bounds, c: V, radius: f64, mut angle: f64, mut sweep: f64) {
     if sweep < 0.0 {
         angle += sweep;
         sweep = -sweep;

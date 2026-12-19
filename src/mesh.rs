@@ -1250,7 +1250,7 @@ unsafe fn flat_model(f: *mut c_void, m: &mut Model) -> bool {
                 *point = world_point(part, &w.v[*id0 as usize]);
             }
             if let Some(writer) = dxf.as_deref_mut() {
-                ok = write_triangle(writer, &q, color0);
+                ok = writer.triangle(&q, color0);
                 continue;
             }
             let n: [f32; 3] = w.v[corner[0] as usize].n;
@@ -3112,7 +3112,7 @@ mod tests {
         let mut m = Model::new(null_mut(), OBJ_FILE);
         m.work = Some(work());
         // SAFETY: the stream is owned by the model, which closes it.
-        m.store = unsafe { scratch_stream() };
+        m.store = scratch_stream();
         (!m.store.is_null()).then_some(m)
     }
 

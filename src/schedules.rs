@@ -1430,37 +1430,47 @@ impl GridBlock<'_> {
     }
 }
 
+/// # Safety
+/// Lend an exclusive writer and schedule table for the column width cache.
+/// The placed schedule is readable throughout the call.
 #[no_mangle]
 pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut Json, ink: u32) {
-    let g = grid(t, o, false);
-    let t = PlanRef::from_raw(t);
-    let origin = PlanRef::from_raw(o).point(c"at");
-    let caption = |p: V, s: &CStr, size: f64, align: u32| {
-        dxf_caption(w, p, s.as_ptr().cast_mut(), size, 0.0, ink, align, 1);
+    let Some(writer) = (unsafe { w.as_mut() }) else {
+        return;
+    };
+    let g = unsafe { grid(t, o, false) };
+    let (table, object) = unsafe { (PlanRef::from_raw(t), PlanRef::from_raw(o)) };
+    write_schedule_rows(writer, table, object, ink, g);
+}
+
+fn write_schedule_rows(w: &mut DxfWriter, t: PlanRef<'_>, o: PlanRef<'_>, ink: u32, g: Grid) {
+    let origin = o.point(c"at");
+    let caption = |w: &mut DxfWriter, p: V, s: &CStr, size: f64, align: u32| {
+        w.caption(p, s, size, 0., ink, align, 1)
     };
     if g.title > 0.0 {
         let middle = add(origin, v(g.w * 0.5, g.title * 0.5));
-        caption(middle, &grid_title(t, g.first), g.size * 0.935, 6);
+        caption(w, middle, &grid_title(t, g.first), g.size * 0.935, 6);
     }
     let n = g.end - g.first;
     let lines = n.max(1) + i32::from(g.totals);
     for i in if g.header > 0.0 { -1 } else { 0 }..lines {
-        if !dxf_ready(w) {
+        if !w.ready() {
             break;
         }
         let y = origin.y + g.title + g.header + g.row * f64::from(i);
         let last = g.totals && i + 1 == lines;
-        let mut r = [
+        let r = [
             v(origin.x, y),
             v(origin.x + g.w, y),
             v(origin.x + g.w, y + g.row),
             v(origin.x, y + g.row),
         ];
-        write_dxf_path(w, &r, true, ink, row_color(i, last), 1.0, 0);
+        w.path(&r, true, ink, row_color(i, last), 1.0, 0);
         let middle = y + g.row * 0.5;
         if n == 0 && i == 0 && !last {
             let p = v(origin.x + g.w * 0.5, middle);
-            caption(p, c"No items", g.size * 0.72, 6);
+            caption(w, p, c"No items", g.size * 0.72, 6);
             continue;
         }
         let cells = if last {
@@ -1472,8 +1482,8 @@ pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut J
         for (j, (c, x)) in cols.zip(g.x.windows(2)).enumerate() {
             let (left, right) = (origin.x + x[0], origin.x + x[1]);
             if j != 0 {
-                let mut q = [v(left, y), v(left, y + g.row)];
-                write_dxf_path(w, &q, false, ink, u32::MAX, 1.0, 0);
+                let q = [v(left, y), v(left, y + g.row)];
+                w.path(&q, false, ink, u32::MAX, 1.0, 0);
             }
             let (align, x) = match c.text(c"align").to_bytes() {
                 b"right" => (2, right - g.size / 3.0),
@@ -1485,7 +1495,7 @@ pub unsafe extern "C" fn schedule_dxf(w: *mut DxfWriter, t: *mut Json, o: *mut J
             } else {
                 (cells.at(j as i32).as_text(), 0.72)
             };
-            caption(v(x, middle), text, g.size * size, align);
+            caption(w, v(x, middle), text, g.size * size, align);
         }
     }
 }

@@ -610,16 +610,8 @@ unsafe fn path(
         }
         return;
     }
-    if !(*d).writer.is_null() {
-        write_dxf_path(
-            (*d).writer,
-            points,
-            closed,
-            ink,
-            fill,
-            width as f64,
-            (*d).dash,
-        );
+    if let Some(writer) = (*d).writer.as_mut() {
+        writer.path(points, closed, ink, fill, width as f64, (*d).dash);
         return;
     }
     if (*d).dc.is_null() {
@@ -3403,17 +3395,9 @@ unsafe fn dashed(d: *mut Draw, a: V, b: V, ink: u32) {
         (*d).dash = dash;
         return;
     }
-    if !(*d).writer.is_null() {
+    if let Some(writer) = (*d).writer.as_mut() {
         let mut q: [V; 2] = [a, b];
-        write_dxf_path(
-            (*d).writer,
-            vertex_prefix(&q, 2),
-            false,
-            ink,
-            4294967295u32,
-            1.0f64,
-            1,
-        );
+        writer.path(vertex_prefix(&q, 2), false, ink, 4294967295u32, 1.0f64, 1);
         return;
     }
     if (*d).dc.is_null() || ((*d).selected as i32) != 0 || ((*d).measuring as i32) != 0 {
@@ -3462,13 +3446,17 @@ mod canvas {
             paint(self);
             self.0.dash = previous;
         }
+        fn writer(&mut self) -> Option<&mut DxfWriter> {
+            // SAFETY: the active writer belongs exclusively to this pass.
+            // The borrow ends before the canvas can issue another draw.
+            unsafe { self.0.writer.as_mut() }
+        }
         pub(super) fn centerlines(&self) -> bool {
-            // SAFETY: any active writer is live throughout this pass.
-            unsafe { dxf_centerlines(self.0.writer) }
+            // SAFETY: the pass keeps the writer alive until drawing is done.
+            unsafe { self.0.writer.as_ref() }.is_some_and(DxfWriter::centerlines)
         }
         pub(super) fn exact_shape(&mut self, shape: PlanRef<'_>) -> bool {
-            // SAFETY: the pass owns its writer and the drawing is read-only.
-            self.exporting() && unsafe { dxf_shape(self.0.writer, shape.as_ptr().cast_mut()) }
+            self.writer().is_some_and(|writer| writer.shape(shape))
         }
         pub(super) fn picture(&mut self, image: PlanRef<'_>, corners: [V; 3]) -> bool {
             let [a, b, d] = corners.map(|p| screen(p));
@@ -3484,10 +3472,8 @@ mod canvas {
                 // SAFETY: the pass owns the separate sample tree.
                 unsafe { PlanEdit::from_raw(self.0.sample) }.set_flag(c"hatch", true);
             }
-            if self.exporting() {
-                // SAFETY: the writer belongs to the pass. The points are
-                // borrowed only for the duration of the synchronous write.
-                unsafe { write_pattern(self.0.writer, points, ink, angle, spacing, false) };
+            if let Some(writer) = self.writer() {
+                writer.pattern(points, ink, angle, spacing, false);
                 return;
             }
             if !self.on_dc() || self.measuring() || points.len() < 3 {
@@ -3567,21 +3553,9 @@ mod canvas {
 
         pub(super) fn disk(&mut self, c: V, radius: f64, ink: u32, fill: u32, width: i32) {
             use std::f64::consts::PI;
-            if !self.0.writer.is_null() {
-                // SAFETY: the active writer is owned by the pass.
-                unsafe {
-                    dxf_circle(
-                        self.0.writer,
-                        c,
-                        radius,
-                        0.,
-                        2. * PI,
-                        ink,
-                        fill,
-                        f64::from(width),
-                        self.0.dash,
-                    );
-                }
+            let dash = self.0.dash;
+            if let Some(writer) = self.writer() {
+                writer.circle(c, radius, 0., 2. * PI, ink, fill, f64::from(width), dash);
                 return;
             }
             let points: [V; 40] =
@@ -3660,8 +3634,8 @@ mod canvas {
             )
         }
 
-        pub(super) fn note_lines(&self, note: &NoteLayout<'_>, ink: u32) {
-            if !self.0.writer.is_null() {
+        pub(super) fn note_lines(&mut self, note: &NoteLayout<'_>, ink: u32) {
+            if let Some(writer) = self.writer() {
                 let mut label = String::new();
                 for (i, line) in note.lines().enumerate() {
                     if i != 0 {
@@ -3670,20 +3644,7 @@ mod canvas {
                     label.push_str(&String::from_utf16_lossy(line));
                 }
                 let text = CString::new(label).unwrap_or_default();
-                // SAFETY: the active writer belongs to this pass and copies
-                // text during the call. Notes use the top baseline.
-                unsafe {
-                    write_caption(
-                        self.0.writer,
-                        note.at,
-                        &text,
-                        note.size,
-                        note.angle,
-                        ink,
-                        note.align,
-                        2,
-                    );
-                }
+                writer.caption(note.at, &text, note.size, note.angle, ink, note.align, 2);
                 return;
             }
             if !self.on_dc() || self.measuring() {
@@ -3763,20 +3724,17 @@ mod canvas {
                 half_height,
                 wall: false,
             };
-            if !d.writer.is_null() {
-                // SAFETY: the live DXF writer belongs to this pass.
-                unsafe {
-                    write_caption(
-                        d.writer,
-                        at,
-                        text,
-                        f64::from(size) * 0.72 / tool_zoom(),
-                        angle,
-                        ink,
-                        align,
-                        1,
-                    );
-                }
+            // SAFETY: any writer belongs exclusively to this pass.
+            if let Some(writer) = unsafe { d.writer.as_mut() } {
+                writer.caption(
+                    at,
+                    text,
+                    f64::from(size) * 0.72 / tool_zoom(),
+                    angle,
+                    ink,
+                    align,
+                    1,
+                );
                 if d.collect && !d.openings {
                     d.add_obstacle(obstacle(
                         span * 0.3 / tool_zoom(),
@@ -4896,17 +4854,14 @@ unsafe fn duct_hatch(d: *mut Draw, corners: &[V; 4], u: V, spacing: f64, supply:
             -std::f64::consts::FRAC_PI_4
         },
     );
-    if !writer.is_null() {
-        unsafe {
-            write_pattern(
-                writer,
-                corners,
-                col,
-                atan2(normal.y, normal.x) + std::f64::consts::FRAC_PI_2,
-                spacing,
-                false,
-            )
-        };
+    if let Some(writer) = unsafe { writer.as_mut() } {
+        writer.pattern(
+            corners,
+            col,
+            atan2(normal.y, normal.x) + std::f64::consts::FRAC_PI_2,
+            spacing,
+            false,
+        );
         return;
     }
     let ink = blend_color(
@@ -5269,8 +5224,8 @@ unsafe fn connection_plan(d: *mut Draw, o: *mut Json) {
     };
     let q = shape.trimmed();
     let dc = (*d).dc;
-    if !(*d).writer.is_null() {
-        write_dxf_path((*d).writer, q, false, ink, u32::MAX, 1., style);
+    if let Some(writer) = (*d).writer.as_mut() {
+        writer.path(q, false, ink, u32::MAX, 1., style);
     } else if dc.is_null() || (*d).selected || (*d).measuring || style == 0 {
         path(d, q, false, ink, u32::MAX, 1);
     } else if let Some(pen) = Pen::dashed(style == 2, display_color(&*d, ink)) {
@@ -5455,8 +5410,8 @@ fn hatch_lines(
 }
 
 unsafe fn imported_primitive(d: *mut Draw, shape: ImportedShape<'_>) -> bool {
-    if !(*d).writer.is_null() {
-        return write_primitive((*d).writer, shape);
+    if let Some(writer) = (*d).writer.as_mut() {
+        return writer.primitive(shape);
     }
     let e = shape.element;
     let mapped = shape.mapped.as_ptr().cast_mut();
@@ -6024,7 +5979,7 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: &[V], pattern: i32, c: u32) {
     if vertices.len() < 3 || (*d).dc.is_null() {
         return;
     }
-    if !(*d).writer.is_null() {
+    if let Some(writer) = (*d).writer.as_mut() {
         let angle: f64 = if pattern == 4 || pattern == 0 {
             0.0f64
         } else {
@@ -6038,8 +5993,7 @@ unsafe fn hatch_polygon(d: *mut Draw, vertices: &[V], pattern: i32, c: u32) {
                 })
             })
         };
-        write_pattern(
-            (*d).writer,
+        writer.pattern(
             vertices,
             c,
             angle,
@@ -9961,9 +9915,8 @@ unsafe fn solar_plan(d: *mut Draw, shadows: bool) {
                                 }
                                 let mut q = points(loop_);
                                 path(d, vertex_prefix(&q, n), true, shade, fill, 1);
-                                if !(*d).writer.is_null() {
-                                    write_pattern(
-                                        (*d).writer,
+                                if let Some(writer) = (*d).writer.as_mut() {
+                                    writer.pattern(
                                         vertex_prefix(&q, n),
                                         shade,
                                         (-3.141592653589793f64) * 0.25f64,
@@ -10544,15 +10497,8 @@ unsafe fn layer_pattern(d: *mut Draw, q: &[V; 4], dir: V, mut spacing: f64) {
         }
         return;
     }
-    if !(*d).writer.is_null() {
-        write_pattern(
-            (*d).writer,
-            q,
-            rgb(11381151u32),
-            atan2(dir.y, dir.x),
-            spacing,
-            false,
-        );
+    if let Some(writer) = (*d).writer.as_mut() {
+        writer.pattern(q, rgb(11381151u32), atan2(dir.y, dir.x), spacing, false);
         return;
     }
     let axis: V = perp(dir);
