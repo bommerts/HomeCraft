@@ -1025,14 +1025,17 @@ pub unsafe extern "C" fn translate(mut o: *mut Json, delta: V, handle: i32, dest
     if !get(o, c"position".as_ptr().cast_mut()).is_null()
         && !get(o, c"target".as_ptr().cast_mut()).is_null()
     {
-        return camera_drag(
-            o,
+        let Some(change) = CameraMove::between(
+            PlanRef::from_raw(o),
             handle,
             sub(dest, delta),
             dest,
             app().drag_shift.get(),
-            false,
-        );
+        ) else {
+            return false;
+        };
+        change.commit(o);
+        return true;
     }
     if !get(o, c"from".as_ptr().cast_mut()).is_null()
         && !get(o, c"to".as_ptr().cast_mut()).is_null()
@@ -3100,14 +3103,14 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
                 && !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"target".as_ptr().cast_mut()).is_null()
             {
-                if camera_drag(
-                    app().sel.get(),
+                if let Some(change) = CameraMove::between(
+                    PlanRef::from_raw(app().sel.get()),
                     app().handle.get(),
                     a,
                     b,
                     app().drag_shift.get(),
-                    false,
                 ) {
+                    change.commit(app().sel.get());
                     changed(true);
                 } else {
                     redraw();

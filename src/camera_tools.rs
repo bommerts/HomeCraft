@@ -610,7 +610,7 @@ unsafe fn camera_dialog(c: *mut Json) -> bool {
             path: c"allFloors".as_ptr().cast_mut(),
             label: wide_ptr!("Marker on all floors"),
             type_: CHECK_BOX,
-            initial: camera_all_floors(c) as i32 as f64,
+            initial: all_camera_floors(PlanRef::from_raw(c)) as i32 as f64,
             ..Default::default()
         };
     }
@@ -1078,63 +1078,61 @@ pub unsafe extern "C" fn camera_specification(o: *mut Json) -> bool {
     return true;
 }
 
+/// # Safety
+/// The camera belongs to the live editor drawing. Publishing a change
+/// may switch documents, remove the camera or move the selection.
+unsafe fn publish_camera(index: i32) {
+    let Some(mark) = DrawingMark::capture() else {
+        return;
+    };
+    let camera = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"cameras")
+        .at(index);
+    if camera.is_null() {
+        return;
+    }
+    let key = camera.id().to_owned();
+    let identity = camera.as_ptr().cast_mut();
+    unsafe {
+        select_one(identity);
+        changed(true);
+    }
+    if !mark.same_drawing() || app().sel.get() != identity {
+        return;
+    }
+    let selected = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"cameras")
+        .resolve_child(identity);
+    if !selected.is_null() && selected.id() == key.as_c_str() {
+        unsafe {
+            open_camera(selected.as_ptr().cast_mut());
+        }
+    }
+}
+
+/// # Safety
+/// Run on the editor thread with a live, editable drawing and room graph.
 #[no_mangle]
 pub unsafe extern "C" fn camera_draw(a: V, b: V) -> bool {
-    if app().variant.get() < CAM_PLACE || app().variant.get() > CAM_WALL {
+    if !editor_available() {
         return false;
     }
-    let c: *mut Json = new_camera(
-        plan(),
-        floor_data(),
-        app().variant.get(),
-        a,
-        b,
-        app().faces.as_ptr(),
-        view_aspect(),
-    );
-    if c.is_null() {
-        if app().variant.get() == CAM_WALL {
+    let cmd = app().variant.get();
+    if !(CAM_PLACE..=CAM_WALL).contains(&cmd) {
+        return false;
+    }
+    if let Some(index) =
+        unsafe { place_editor_camera(cmd, a, b, view_aspect(), app().alternate_camera.get()) }
+    {
+        unsafe { publish_camera(index) };
+    } else if cmd == CAM_WALL {
+        unsafe {
             notice(wide_ptr!(
                 "Start inside a room and drag toward the wall to show."
             ));
         }
-        return true;
     }
-    if app().alternate_camera.get() {
-        let k: *mut i8 = if app().variant.get() == CAM_PLACE {
-            c"cameraAlt".as_ptr().cast_mut()
-        } else {
-            c"elevationAlt".as_ptr().cast_mut()
-        };
-        let mut style: *mut i8 = text(
-            property(plan(), c"rendering.techniques".as_ptr().cast_mut()),
-            k,
-        );
-        if (*style) == 0 {
-            style = text(
-                property(
-                    scene_library().data,
-                    c"render.techniques".as_ptr().cast_mut(),
-                ),
-                k,
-            );
-        }
-        setstr(
-            ensure(
-                ensure(plan(), c"renderViews".as_ptr().cast_mut(), OBJECT),
-                id(c),
-                OBJECT,
-            ),
-            c"technique".as_ptr().cast_mut(),
-            style,
-        );
-    }
-    select_one(c);
-    changed(true);
-    if app().sel.get() == c {
-        open_camera(c);
-    }
-    return true;
+    true
 }
 
 #[no_mangle]
@@ -1280,7 +1278,10 @@ unsafe fn save_view(new_view: bool) {
     }
     let draft: *mut Json = node(OBJECT);
     capture_camera(draft);
-    name_camera_copy(plan(), draft);
+    label_camera_copy(
+        PlanRef::from_raw(plan()).field(c"cameras"),
+        PlanEdit::from_raw(draft),
+    );
     let mut f = PropertyForm::new(wide_str!("Save Camera"));
     f.add(
         PropertyTarget::Item,
@@ -1602,20 +1603,16 @@ pub unsafe extern "C" fn camera_command(cmd: i32) -> bool {
             notice(wide_ptr!("Draw walls before creating exterior elevations."));
             return true;
         }
-        let cam: *mut Json = auto_elevation(plan(), k, view_aspect());
-        if cmd == CAM_ALL {
-            {
-                let mut i: i32 = 1;
-                while i <= 3 {
-                    auto_elevation(plan(), i, view_aspect());
-                    i += 1;
+        let lib = PlanRef::from_raw(scene_library().data);
+        let mut drawing = PlanEdit::from_raw(plan());
+        let aspect = view_aspect();
+        if let Some(index) = elevation(lib, drawing.reborrow(), k, aspect) {
+            if cmd == CAM_ALL {
+                for side in 1..=3 {
+                    elevation(lib, drawing.reborrow(), side, aspect);
                 }
             }
-        }
-        select_one(cam);
-        changed(true);
-        if !cam.is_null() && app().sel.get() == cam {
-            open_camera(cam);
+            publish_camera(index);
         }
         return true;
     }

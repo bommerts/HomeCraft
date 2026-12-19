@@ -204,7 +204,7 @@ impl CameraPose {
         Self(source.duplicate().map(Rc::new))
     }
 
-    fn view(&self) -> PlanRef<'_> {
+    pub(crate) fn view(&self) -> PlanRef<'_> {
         self.0
             .as_ref()
             .map_or_else(PlanRef::empty, |pose| pose.view())
@@ -1239,7 +1239,7 @@ unsafe fn refresh_camera_tab(slot: i32, entry: &ViewSlot) {
         get(plan(), c"cameras".as_ptr().cast_mut()),
         pose.id().as_ptr().cast_mut(),
     );
-    if saved.is_null() || !camera_usable(saved) {
+    if !usable_camera(PlanRef::from_raw(saved)) {
         return;
     }
     let stamp: u64 = json_stamp(0u64, saved);
@@ -1502,7 +1502,7 @@ pub unsafe extern "C" fn view_open(kind: i32, cam: *mut Json, separate: bool) ->
     if !camera_kind(kind) {
         return false;
     }
-    if !cam.is_null() && !camera_usable(cam) {
+    if !cam.is_null() && !usable_camera(PlanRef::from_raw(cam)) {
         return false;
     }
     {

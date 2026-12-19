@@ -1,4 +1,5 @@
 use crate::*;
+use std::ffi::{CStr, CString};
 /* Plan coordinates are (x,z) in the model. Elevation is always y. */
 
 pub(crate) fn camera_plan_point(camera: PlanRef<'_>, key: &std::ffi::CStr) -> V {
@@ -102,141 +103,115 @@ pub unsafe extern "C" fn camera_type_name(cam: *mut Json) -> *mut i8 {
     camera_name(PlanRef::from_raw(cam)).as_ptr().cast_mut()
 }
 
+pub(crate) fn all_camera_floors(cam: PlanRef<'_>) -> bool {
+    let all = !matches!(
+        cam.text(c"view").to_bytes(),
+        b"camera" | b"floor-overview" | b"wall-elevation"
+    );
+    cam.option(c"allFloors", all)
+}
+
+/// # Safety
+/// The camera is readable or null.
 #[no_mangle]
 pub unsafe extern "C" fn camera_all_floors(cam: *mut Json) -> bool {
-    let cam = PlanRef::from_raw(cam);
-
-    let all: bool = !cam.is(c"view", c"camera")
-        && !cam.is(c"view", c"floor-overview")
-        && !cam.is(c"view", c"wall-elevation");
-    return cam.option(c"allFloors", all);
+    all_camera_floors(unsafe { PlanRef::from_raw(cam) })
 }
 
+/// # Safety
+/// The camera and current drawing are readable on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn camera_on_floor(cam: *mut Json) -> bool {
-    return (camera_all_floors(cam) as i32) != 0
-        || (*text(cam, c"levelId".as_ptr().cast_mut())) == 0
-        || (here(cam) as i32) != 0;
+    camera_on_level(unsafe { PlanRef::from_raw(cam) }, unsafe {
+        PlanRef::from_raw(floor_data())
+    })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn camera_look(p: *mut Json, cam: *mut Json) {
-    let d: *mut Json = camera_defaults(p);
-    let ortho: bool = is(
-        cam,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    );
-    if is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"camera".as_ptr().cast_mut(),
-    ) {
-        setbool(
-            cam,
-            c"shadows".as_ptr().cast_mut(),
-            option(d, c"cameraShadows".as_ptr().cast_mut(), true),
-        );
-    } else if !get(cam, c"section".as_ptr().cast_mut()).is_null() {
-        let wall: bool = is(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"wall-elevation".as_ptr().cast_mut(),
-        );
-        setbool(
-            cam,
-            c"poche".as_ptr().cast_mut(),
-            option(
-                d,
-                if (wall as i32) != 0 {
-                    c"wallPoche".as_ptr().cast_mut()
-                } else {
-                    (if (flag(cam, c"backClipped".as_ptr().cast_mut()) as i32) != 0 {
-                        c"backClippedPoche".as_ptr().cast_mut()
-                    } else {
-                        c"sectionPoche".as_ptr().cast_mut()
-                    })
-                },
-                true,
-            ),
-        );
-        setstr(
-            cam,
-            c"backdrop".as_ptr().cast_mut(),
-            if (is(
-                d,
-                if (wall as i32) != 0 {
-                    c"wallBackdrop".as_ptr().cast_mut()
-                } else {
-                    c"sectionBackdrop".as_ptr().cast_mut()
-                },
-                c"custom".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"custom".as_ptr().cast_mut()
+pub(crate) fn camera_on_level(camera: PlanRef<'_>, floor: PlanRef<'_>) -> bool {
+    let level = camera.text(c"levelId");
+    all_camera_floors(camera) || level.is_empty() || level == floor.id()
+}
+
+/// Compute camera overrides before editing a camera that may be one of
+/// the drawing's own children.
+fn camera_style(defaults: PlanRef<'_>, cam: PlanRef<'_>) -> json::Owned {
+    let mut style = json::Owned::empty_object();
+    let mut out = style.edit();
+    let ortho = cam.is(c"kind", c"orthographic");
+    if cam.is(c"view", c"camera") {
+        out.set_flag(c"shadows", defaults.option(c"cameraShadows", true));
+    } else if cam.has(c"section") {
+        let wall = cam.is(c"view", c"wall-elevation");
+        let key = if wall {
+            c"wallPoche"
+        } else if cam.flag(c"backClipped") {
+            c"backClippedPoche"
+        } else {
+            c"sectionPoche"
+        };
+        out.set_flag(c"poche", defaults.option(key, true));
+        let custom = defaults.is(
+            if wall {
+                c"wallBackdrop"
             } else {
-                c"plan".as_ptr().cast_mut()
+                c"sectionBackdrop"
             },
+            c"custom",
         );
-        let color: *mut i8 = text(
-            d,
-            if (wall as i32) != 0 {
-                c"wallBackdropColor".as_ptr().cast_mut()
-            } else {
-                c"sectionBackdropColor".as_ptr().cast_mut()
-            },
-        );
-        setstr(
-            cam,
-            c"backdropColor".as_ptr().cast_mut(),
-            if (*color as i32) != 0 {
-                color
-            } else {
-                c"#ffffff".as_ptr().cast_mut()
-            },
+        out.set_text(c"backdrop", if custom { c"custom" } else { c"plan" });
+        let color = defaults.text(if wall {
+            c"wallBackdropColor"
+        } else {
+            c"sectionBackdropColor"
+        });
+        out.set_text(
+            c"backdropColor",
+            if color.is_empty() { c"#ffffff" } else { color },
         );
     } else {
         if ortho {
-            setbool(
-                cam,
-                c"shadows".as_ptr().cast_mut(),
-                option(d, c"orthoShadows".as_ptr().cast_mut(), true),
-            );
+            out.set_flag(c"shadows", defaults.option(c"orthoShadows", true));
         }
-        if is(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"floor-overview".as_ptr().cast_mut(),
-        ) {
-            setbool(
-                cam,
-                c"poche".as_ptr().cast_mut(),
-                option(
-                    d,
-                    if (ortho as i32) != 0 {
-                        c"orthoFloorPoche".as_ptr().cast_mut()
+        if cam.is(c"view", c"floor-overview") {
+            out.set_flag(
+                c"poche",
+                defaults.option(
+                    if ortho {
+                        c"orthoFloorPoche"
                     } else {
-                        c"floorPoche".as_ptr().cast_mut()
+                        c"floorPoche"
                     },
                     true,
                 ),
             );
-            setbool(
-                cam,
-                c"showLowerFloors".as_ptr().cast_mut(),
-                option(
-                    d,
-                    if (ortho as i32) != 0 {
-                        c"orthoFloorLower".as_ptr().cast_mut()
+            out.set_flag(
+                c"showLowerFloors",
+                defaults.option(
+                    if ortho {
+                        c"orthoFloorLower"
                     } else {
-                        c"floorLower".as_ptr().cast_mut()
+                        c"floorLower"
                     },
                     true,
                 ),
             );
         }
     }
+    style
+}
+
+/// # Safety
+/// The plan and camera are readable. The camera must be editable after
+/// the defaults have been copied. It can be part of the plan.
+#[no_mangle]
+pub unsafe extern "C" fn camera_look(p: *mut Json, cam: *mut Json) {
+    let style = unsafe {
+        camera_style(
+            PlanRef::from_raw(p).settings().field(c"cameraDefaults"),
+            PlanRef::from_raw(cam),
+        )
+    };
+    unsafe { PlanEdit::from_raw(cam) }.merge(style);
 }
 
 /// Plan bounds and vertical limits travel together, so a caller cannot
@@ -449,584 +424,433 @@ fn same_line(a: V, b: V, c: V) -> bool {
     return dot(u, d) > 0.99995f64;
 }
 
-unsafe fn wall_section(
-    p: *mut Json,
-    level: *mut Json,
+/// Follow the visible part of the selected room boundary. Indices are
+/// always relative to the same ring, including the closing segment.
+fn wall_section(
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
     q: V,
     towards: V,
-    f: *mut Faces,
-    edge: *mut V,
-) -> *mut Json {
-    let room: i32 = if !f.is_null() { room_at(f, q) } else { (-1i32) };
-    if room < 0 {
-        return null_mut::<Json>();
+    faces: FaceView<'_>,
+) -> Option<(json::Owned, [V; 2])> {
+    let room = faces.room_at(q);
+    let tag = drawing
+        .field(c"roomTags")
+        .resolve_child(faces.room(room)?.tag);
+    let points = faces.corners(room);
+    let n = points.len();
+    if n < 3 {
+        return None;
     }
-    let r: Room = *(*f).room.offset(room as isize);
-    let mut best: i32 = -1i32;
-    let mut nearest: i32 = -1i32;
-    let mut first: f64 = 1000000000000.0f64;
-    let mut minimum: f64 = 1000000000000.0f64;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < r.n {
-            {
-                let a: V = *r.p.offset(i as isize);
-                let b: V = *r.p.offset(((i + 1) % r.n) as isize);
-                let u: V = sub(b, a);
-                let den: f64 = cross(towards, u);
-                let dist0: f64 = dist(q, closest(q, a, b));
-                if dist0 < minimum {
-                    minimum = dist0;
-                    nearest = i;
-                }
-                if fabs(den) < 1e-08f64 || length(towards) < 12.0f64 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let t: f64 = cross(sub(a, q), u) / den;
-                let s: f64 = cross(sub(a, q), towards) / den;
-                if t > 1e-07f64 && t < first && s >= (-1e-05f64) && s <= 1.00001f64 {
-                    first = t;
-                    best = i;
-                }
-            }
-            i += 1;
+    let mut first = 1e12;
+    let mut minimum = 1e12;
+    let mut hit = None;
+    let mut nearest = None;
+    for (i, &a) in points.iter().enumerate() {
+        let b = points[(i + 1) % n];
+        let u = sub(b, a);
+        let den = cross(towards, u);
+        let distance = dist(q, closest(q, a, b));
+        if distance < minimum {
+            minimum = distance;
+            nearest = Some(i);
+        }
+        if fabs(den) < 1e-8 || length(towards) < 12. {
+            continue;
+        }
+        let t = cross(sub(a, q), u) / den;
+        let s = cross(sub(a, q), towards) / den;
+        if t > 1e-7 && t < first && (-1e-5..=1.00001).contains(&s) {
+            first = t;
+            hit = Some(i);
         }
     }
-    if best < 0 {
-        best = nearest;
+    let mut start = hit.or(nearest)?;
+    let mut end = (start + 1) % n;
+    for _ in 0..n {
+        let previous = (start + n - 1) % n;
+        if !same_line(points[previous], points[start], points[end]) {
+            break;
+        }
+        start = previous;
     }
-    if best < 0 {
-        return null_mut::<Json>();
+    for _ in 0..n {
+        let next = (end + 1) % n;
+        if !same_line(points[start], points[end], points[next]) {
+            break;
+        }
+        end = next;
     }
-    let mut i0: i32 = best;
-    let mut i1: i32 = (best + 1) % r.n;
-    {
-        let mut k: i32 = 0;
-        while (k < r.n
-            && (same_line(
-                *r.p.offset((((i0 + r.n) - 1) % r.n) as isize),
-                *r.p.offset(i0 as isize),
-                *r.p.offset(i1 as isize),
-            ) as i32)
-                != 0)
-        {
-            i0 = ((i0 + r.n) - 1) % r.n;
-            k += 1;
+    let (a, b) = (points[start], points[end]);
+    if dist(a, b) < 6. {
+        return None;
+    }
+    let axis = unit(sub(b, a));
+    let normal = perp(axis);
+    let mid = mul(add(a, b), 0.5);
+    let side = dot(sub(q, a), normal);
+    let look = if side < 0. { 1. } else { -1. };
+    let depth = fmax(6., fabs(side));
+    let mut thickness = drawing.settings().number(c"interiorWallThickness", 4.5);
+    let mut err = 2.;
+    let walls = drawing.field(c"walls");
+    for edge in faces.edges() {
+        let wall = walls.resolve_child(edge.wall);
+        if wall.is_null() {
+            continue;
+        }
+        let width = wall.num(c"thickness");
+        let delta = fabs(dist(closest(mid, edge.a, edge.b), mid) - width / 2.);
+        if delta < err {
+            thickness = width;
+            err = delta;
         }
     }
-    {
-        let mut k: i32 = 0;
-        while (k < r.n
-            && (same_line(
-                *r.p.offset(i0 as isize),
-                *r.p.offset(i1 as isize),
-                *r.p.offset(((i1 + 1) % r.n) as isize),
-            ) as i32)
-                != 0)
-        {
-            i1 = (i1 + 1) % r.n;
-            k += 1;
-        }
+    let offset = mul(normal, -look * depth);
+    let mut section = json::Owned::empty_object();
+    let mut row = section.edit();
+    row.set_point(c"a", sub(add(a, offset), mul(axis, 0.25)));
+    row.set_point(c"b", add(add(b, offset), mul(axis, 0.25)));
+    row.set_number(c"look", look);
+    row.set_number(c"backClip", depth + thickness + 2.);
+    row.set_flag(c"clipSides", true);
+    let base = level.num(c"elevation");
+    let height = ceiling_for_room(drawing, faces, room, level.num(c"height"));
+    row.set_numbers(c"clipY", &[base - 0.5, base + height + 0.5]);
+    if !tag.id().is_empty() {
+        row.set_text(c"roomId", tag.id());
     }
-    let a: V = *r.p.offset(i0 as isize);
-    let b: V = *r.p.offset(i1 as isize);
-    let u: V = unit(sub(b, a));
-    let n: V = perp(u);
-    let mid: V = mul(add(a, b), 0.5f64);
-    if dist(a, b) < 6.0f64 {
-        return null_mut::<Json>();
-    }
-    if !edge.is_null() {
-        (*edge.offset(0isize)) = a;
-        (*edge.offset(1isize)) = b;
-    }
-    let look: i32 = if dot(sub(q, a), n) < 0.0f64 {
-        1
-    } else {
-        (-1i32)
-    };
-    let depth: f64 = fmax(6.0f64, fabs(dot(sub(q, a), n)));
-    let mut thick: f64 = number(
-        settings(p),
-        c"interiorWallThickness".as_ptr().cast_mut(),
-        4.5f64,
-    );
-    let mut err: f64 = 2.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < (*f).edges {
-            {
-                let e: Stretch = *(*f).edge.offset(i as isize);
-                let w: f64 = num(e.wall, c"thickness".as_ptr().cast_mut());
-                let delta: f64 = fabs(dist(closest(mid, e.a, e.b), mid) - w / 2.0f64);
-                if delta < err {
-                    thick = w;
-                    err = delta;
-                }
-            }
-            i += 1;
-        }
-    }
-    let offset: V = mul(n, (-look as f64) * depth);
-    let s: *mut Json = node(OBJECT);
-    setpt(
-        s,
-        c"a".as_ptr().cast_mut(),
-        sub(add(a, offset), mul(u, 0.25f64)),
-    );
-    setpt(
-        s,
-        c"b".as_ptr().cast_mut(),
-        add(add(b, offset), mul(u, 0.25f64)),
-    );
-    setnum(s, c"look".as_ptr().cast_mut(), look as f64);
-    setnum(s, c"backClip".as_ptr().cast_mut(), depth + thick + 2.0f64);
-    setbool(s, c"clipSides".as_ptr().cast_mut(), true);
-    let clip: *mut Json = put(s, c"clipY".as_ptr().cast_mut(), node(ARRAY));
-    let base: f64 = num(level, c"elevation".as_ptr().cast_mut());
-    push_number(clip, base - 0.5f64);
-    push_number(
-        clip,
-        base + ceiling_base(f, room, num(level, c"height".as_ptr().cast_mut())) + 0.5f64,
-    );
-    if (*id(r.tag)) != 0 {
-        setstr(s, c"roomId".as_ptr().cast_mut(), id(r.tag));
-    }
-    return s;
+    Some((section, [a, b]))
 }
 
-unsafe fn letter_label(label: *mut i8, mut index: i32) {
-    let mut k: i32 = 23;
-    (*label.offset(k as isize)) = 0 as i8;
+fn letter_label(mut index: usize) -> CString {
+    let mut name = Vec::new();
     while index > 0 {
         index -= 1;
-        (*label.offset({
-            k -= 1;
-            k
-        } as isize)) = (65 + (index % 26)) as i8;
+        name.push(b'A' + (index % 26) as u8);
         index /= 26;
     }
-    memmove(
-        label as *mut c_void,
-        label.offset(k as isize) as *mut c_void,
-        (24u32 as usize) - (k as usize),
-    );
+    name.reverse();
+    CString::new(name).expect("letters have no nul")
 }
 
-unsafe fn used_camera_value(
-    cams: *mut Json,
-    exclude: *mut Json,
-    key: *mut i8,
-    value: *mut i8,
-) -> bool {
-    {
-        let mut i: i32 = 0;
-        while i < count(cams) {
+fn numbered_name(base: &CStr, i: usize) -> CString {
+    let suffix = CString::new(format!(" {i}")).expect("decimal index");
+    bounded_label(&[base, &suffix], 255)
+}
+
+fn camera_value_used(rows: PlanRef<'_>, cam: PlanRef<'_>, key: &CStr, value: &CStr) -> bool {
+    rows.children()
+        .any(|other| !other.same_node(cam) && compare_names(other.text(key), value).is_eq())
+}
+
+struct CameraLabel {
+    name: CString,
+    label: Option<CString>,
+}
+
+impl CameraLabel {
+    fn new(rows: PlanRef<'_>, cam: PlanRef<'_>, base: &CStr) -> Self {
+        let section = cam.is(c"view", c"section");
+        let wall = cam.is(c"view", c"wall-elevation");
+        let base = bounded_label(&[base], 220);
+        // A single row can occupy different numbers in the name and
+        // label columns. Keep the original search limit, including the
+        // new camera even when it is still a detached draft.
+        let limit =
+            rows.count() as usize + 1 + usize::from(!rows.children().any(|r| r.same_node(cam)));
+        for i in 1..=limit {
+            let (name, label) = if section {
+                let label = letter_label(i);
+                (bounded_label(&[c"Section ", &label], 255), Some(label))
+            } else {
+                let label = wall.then(|| CString::new(i.to_string()).expect("decimal index"));
+                (numbered_name(&base, i), label)
+            };
+            if i == limit
+                || (!camera_value_used(rows, cam, c"name", &name)
+                    && !label
+                        .as_deref()
+                        .is_some_and(|value| camera_value_used(rows, cam, c"label", value)))
             {
-                let c: *mut Json = at(cams, i);
-                if c != exclude && _stricmp(text(c, key), value) == 0 {
-                    return true;
-                }
+                return Self { name, label };
             }
-            i += 1;
+        }
+        unreachable!("the search always includes the first name")
+    }
+
+    fn apply(self, mut cam: PlanEdit<'_>) {
+        if let Some(label) = self.label {
+            cam.set_text(c"label", &label);
+        }
+        cam.set_text(c"name", &self.name);
+    }
+
+    fn copied(rows: PlanRef<'_>, cam: PlanRef<'_>) -> Self {
+        let base = match cam.text(c"view").to_bytes() {
+            b"camera" => c"Camera",
+            b"floor-overview" => c"Floor Overview",
+            b"isometric" => c"Isometric",
+            b"wall-elevation" => c"Wall Elevation",
+            b"elevation" => c"Elevation",
+            b"section" => c"Section",
+            b"framing" => c"Framing Overview",
+            _ if cam.is(c"kind", c"orthographic") => c"Orthographic Overview",
+            _ => c"Overview",
+        };
+        let candidates = 1..=rows.count() as usize + 1;
+        let name = candidates
+            .clone()
+            .map(|i| numbered_name(base, i))
+            .find(|text| !camera_value_used(rows, cam, c"name", text))
+            .expect("one more candidate than rows");
+        let label = if cam.text(c"label").is_empty() {
+            None
+        } else {
+            candidates
+                .map(letter_label)
+                .find(|text| !camera_value_used(rows, cam, c"label", text))
+        };
+        Self { name, label }
+    }
+}
+
+pub(crate) fn label_camera_copy(rows: PlanRef<'_>, cam: PlanEdit<'_>) {
+    CameraLabel::copied(rows, cam.view()).apply_copy(cam);
+}
+
+impl CameraLabel {
+    fn apply_copy(self, mut cam: PlanEdit<'_>) {
+        cam.set_text(c"name", &self.name);
+        if cam.view().has(c"section") {
+            cam.set_flag(c"fit", false);
+        }
+        if let Some(label) = self.label {
+            cam.set_text(c"label", &label);
         }
     }
-    return false;
 }
 
-unsafe fn unique_camera(p: *mut Json, cam: *mut Json, base: *mut i8) {
-    let section: bool = is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"section".as_ptr().cast_mut(),
-    );
-    let wall: bool = is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"wall-elevation".as_ptr().cast_mut(),
-    );
-    let cams: *mut Json = get(p, c"cameras".as_ptr().cast_mut());
-    let mut name: [i8; 256] = [0; 256];
-    let mut label: [i8; 24] = [
-        0i8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    {
-        let mut i: i32 = 1;
-        'cycle1: while i <= count(cams) + 1 {
-            {
-                if section {
-                    letter_label(&raw mut label as *mut i8, i);
-                    snprintf(
-                        &raw mut name as *mut i8,
-                        size_of::<[i8; 256]>(),
-                        c"Section %s".as_ptr().cast_mut(),
-                        &raw mut label as *mut i8,
-                    );
-                } else {
-                    if wall {
-                        snprintf(
-                            &raw mut label as *mut i8,
-                            size_of::<[i8; 24]>(),
-                            c"%d".as_ptr().cast_mut(),
-                            i,
-                        );
-                    }
-                    format_utf8!(
-                        ((&raw mut name) as *mut i8),
-                        size_of::<[i8; 256]>(),
-                        c"%.220s %d".as_ptr().cast_mut(),
-                        base,
-                        i
-                    );
-                }
-                if !used_camera_value(
-                    cams,
-                    cam,
-                    c"name".as_ptr().cast_mut(),
-                    &raw mut name as *mut i8,
-                ) && ((*(&raw mut label as *mut i8)) == 0
-                    || !used_camera_value(
-                        cams,
-                        cam,
-                        c"label".as_ptr().cast_mut(),
-                        &raw mut label as *mut i8,
-                    ))
-                {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
-    }
-    if (*(&raw mut label as *mut i8)) != 0 {
-        setstr(cam, c"label".as_ptr().cast_mut(), &raw mut label as *mut i8);
-    }
-    setstr(cam, c"name".as_ptr().cast_mut(), &raw mut name as *mut i8);
-}
-
+/// # Safety
+/// Both trees are readable until the name is chosen. The camera is
+/// then editable, even if it was a child of this same drawing.
 #[no_mangle]
 pub unsafe extern "C" fn name_camera_copy(p: *mut Json, camera: *mut Json) {
-    let cams: *mut Json = get(p, c"cameras".as_ptr().cast_mut());
-    let base: *mut i8 = if (is(
-        camera,
-        c"view".as_ptr().cast_mut(),
-        c"camera".as_ptr().cast_mut(),
-    ) as i32)
-        != 0
-    {
-        c"Camera".as_ptr().cast_mut()
-    } else {
-        (if (is(
-            camera,
-            c"view".as_ptr().cast_mut(),
-            c"floor-overview".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        {
-            c"Floor Overview".as_ptr().cast_mut()
-        } else {
-            (if (is(
-                camera,
-                c"view".as_ptr().cast_mut(),
-                c"isometric".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-            {
-                c"Isometric".as_ptr().cast_mut()
-            } else {
-                (if (is(
-                    camera,
-                    c"view".as_ptr().cast_mut(),
-                    c"wall-elevation".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-                {
-                    c"Wall Elevation".as_ptr().cast_mut()
-                } else {
-                    (if (is(
-                        camera,
-                        c"view".as_ptr().cast_mut(),
-                        c"elevation".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    {
-                        c"Elevation".as_ptr().cast_mut()
-                    } else {
-                        (if (is(
-                            camera,
-                            c"view".as_ptr().cast_mut(),
-                            c"section".as_ptr().cast_mut(),
-                        ) as i32)
-                            != 0
-                        {
-                            c"Section".as_ptr().cast_mut()
-                        } else {
-                            (if (is(
-                                camera,
-                                c"view".as_ptr().cast_mut(),
-                                c"framing".as_ptr().cast_mut(),
-                            ) as i32)
-                                != 0
-                            {
-                                c"Framing Overview".as_ptr().cast_mut()
-                            } else {
-                                (if (is(
-                                    camera,
-                                    c"kind".as_ptr().cast_mut(),
-                                    c"orthographic".as_ptr().cast_mut(),
-                                ) as i32)
-                                    != 0
-                                {
-                                    c"Orthographic Overview".as_ptr().cast_mut()
-                                } else {
-                                    c"Overview".as_ptr().cast_mut()
-                                })
-                            })
-                        })
-                    })
-                })
-            })
-        })
+    let copy = unsafe {
+        CameraLabel::copied(
+            PlanRef::from_raw(p).field(c"cameras"),
+            PlanRef::from_raw(camera),
+        )
     };
-    let mut name: [i8; 96] = [0; 96];
-    {
-        let mut i: i32 = 1;
-        'cycle1: while i <= count(cams) + 1 {
-            {
-                snprintf(
-                    &raw mut name as *mut i8,
-                    size_of::<[i8; 96]>(),
-                    c"%s %d".as_ptr().cast_mut(),
-                    base,
-                    i,
-                );
-                if !used_camera_value(
-                    cams,
-                    camera,
-                    c"name".as_ptr().cast_mut(),
-                    &raw mut name as *mut i8,
-                ) {
-                    break 'cycle1;
-                }
-            }
-            i += 1;
-        }
-    }
-    setstr(
-        camera,
-        c"name".as_ptr().cast_mut(),
-        &raw mut name as *mut i8,
-    );
-    if !get(camera, c"section".as_ptr().cast_mut()).is_null() {
-        setbool(camera, c"fit".as_ptr().cast_mut(), false);
-        if (*text(camera, c"label".as_ptr().cast_mut())) != 0 {
-            let mut label: [i8; 24] = [0; 24];
-            {
-                let mut i: i32 = 1;
-                'cycle2: while i <= count(cams) + 1 {
-                    {
-                        letter_label(&raw mut label as *mut i8, i);
-                        if !used_camera_value(
-                            cams,
-                            camera,
-                            c"label".as_ptr().cast_mut(),
-                            &raw mut label as *mut i8,
-                        ) {
-                            break 'cycle2;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            setstr(
-                camera,
-                c"label".as_ptr().cast_mut(),
-                &raw mut label as *mut i8,
-            );
-        }
+    copy.apply_copy(unsafe { PlanEdit::from_raw(camera) });
+}
+
+fn section_data(a: V, b: V, center: V) -> json::Owned {
+    let mut section = json::Owned::empty_object();
+    let mut row = section.edit();
+    row.set_point(c"a", a);
+    row.set_point(c"b", b);
+    let side = dot(perp(unit(sub(b, a))), sub(center, a));
+    row.set_number(c"look", if side < -1e-6 { -1. } else { 1. });
+    section
+}
+
+pub(crate) struct CameraDraft {
+    pub(crate) row: json::Owned,
+    pub(crate) edge: Option<[V; 2]>,
+}
+
+impl CameraDraft {
+    fn store(self, mut drawing: PlanEdit<'_>) -> Option<i32> {
+        drawing.default_array(c"cameras");
+        let mut list = drawing.field(c"cameras");
+        let index = list.view().count();
+        list.append_owned(self.row).then_some(index)
     }
 }
 
-unsafe fn section_data(a: V, b: V, center: V) -> *mut Json {
-    let sec: *mut Json = node(OBJECT);
-    setpt(sec, c"a".as_ptr().cast_mut(), a);
-    setpt(sec, c"b".as_ptr().cast_mut(), b);
-    setnum(
-        sec,
-        c"look".as_ptr().cast_mut(),
-        ((if dot(perp(unit(sub(b, a))), sub(center, a)) < (-1e-06f64) {
-            (-1i32)
+struct CameraPlacement<'a> {
+    lib: PlanRef<'a>,
+    drawing: PlanRef<'a>,
+    level: PlanRef<'a>,
+    faces: FaceView<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct CameraSave {
+    aspect: f64,
+    ground: f64,
+}
+
+impl CameraPlacement<'_> {
+    fn draft(&self, cmd: i32, a: V, b: V, save: Option<CameraSave>) -> Option<CameraDraft> {
+        let preview = save.is_none();
+        let wall = cmd == CAM_WALL;
+        if !wall && dist(a, b) < if preview { 1. } else { 12. } {
+            return None;
+        }
+        let defs = self.drawing.settings().field(c"cameraDefaults");
+        let mut row = json::Owned::empty_object();
+        let mut cam = row.edit();
+        let wall_view = if wall {
+            Some(wall_section(
+                self.drawing,
+                self.level,
+                a,
+                sub(b, a),
+                self.faces,
+            )?)
         } else {
-            1
-        }) as f64),
-    );
-    return sec;
+            None
+        };
+        let mut edge = None;
+        let mut extent = None;
+        if !preview {
+            cam.set_text(c"id", &entity_name(b'c'));
+            if cmd == CAM_PLACE || wall {
+                cam.set_text(c"levelId", self.level.id());
+            }
+        }
+        if cmd == CAM_PLACE {
+            let base = self.level.num(c"elevation");
+            let mut eye = defs.number(c"eyeHeight", 60.);
+            let pitch = clamp(
+                defs.number(c"pitch", 0.) * std::f64::consts::PI / 180.,
+                -1.45,
+                1.45,
+            );
+            if let Some(CameraSave { ground, .. }) = save {
+                eye += ground - base;
+            }
+            let height = base + eye;
+            cam.set_text(c"view", c"camera");
+            cam.set_text(c"kind", c"perspective");
+            set_camera_point(&mut cam, c"position", a, height);
+            set_camera_point(&mut cam, c"target", b, height + dist(a, b) * tan(pitch));
+            cam.set_number(c"fov", defs.number(c"fov", 55.));
+            cam.set_number(c"eyeHeight", eye);
+        } else {
+            let section = if let Some((section, span)) = wall_view {
+                edge = Some(span);
+                section
+            } else {
+                let model = model_extent(self.lib, self.drawing);
+                extent = Some(model);
+                let bounds = model.bounds;
+                let mut section = if cmd == CAM_BACK_CLIP {
+                    let axis = mul(perp(unit(sub(b, a))), -1.);
+                    let mut half = 120.;
+                    for q in [
+                        bounds.hi,
+                        v(bounds.lo.x, bounds.hi.y),
+                        v(bounds.hi.x, bounds.lo.y),
+                        bounds.lo,
+                    ] {
+                        half = fmax(half, fabs(dot(sub(q, a), axis)) + 24.);
+                    }
+                    let delta = mul(axis, round(half));
+                    let mut section = section_data(sub(a, delta), add(a, delta), b);
+                    section
+                        .edit()
+                        .set_number(c"backClip", round(dist(a, b) * 100.) / 100.);
+                    section
+                } else {
+                    let mut section = section_data(a, b, mul(add(bounds.lo, bounds.hi), 0.5));
+                    let back = defs.num(c"sectionBackClip");
+                    if back > 0. {
+                        section.edit().set_number(c"backClip", back);
+                    }
+                    section
+                };
+                if defs.flag(c"sectionClipSides") {
+                    section.edit().set_flag(c"clipSides", true);
+                }
+                section
+            };
+            cam.set_text(c"view", if wall { c"wall-elevation" } else { c"section" });
+            cam.set_text(c"kind", c"orthographic");
+            cam.replace(c"section", section);
+            if cmd == CAM_BACK_CLIP {
+                cam.set_flag(c"backClipped", true);
+            }
+        }
+        if let Some(CameraSave { aspect, .. }) = save {
+            cam.merge(camera_style(defs, cam.view()));
+            let base = if cmd == CAM_PLACE {
+                c"Camera"
+            } else {
+                c"Wall Elevation"
+            };
+            CameraLabel::new(self.drawing.field(c"cameras"), cam.view(), base)
+                .apply(cam.reborrow());
+            if cmd != CAM_PLACE {
+                fit_section_view(
+                    cam,
+                    extent.unwrap_or_else(|| model_extent(self.lib, self.drawing)),
+                    aspect,
+                );
+            }
+        } else {
+            cam.set_flag(c"noLabel", true);
+        }
+        Some(CameraDraft { row, edge })
+    }
 }
 
-unsafe fn make_camera(
-    p: *mut Json,
-    level: *mut Json,
+pub(crate) fn preview_camera(
+    lib: PlanRef<'_>,
+    drawing: PlanRef<'_>,
+    level: PlanRef<'_>,
+    faces: FaceView<'_>,
     cmd: i32,
     a: V,
     b: V,
-    faces: *mut Faces,
-    aspect: f64,
-    preview: bool,
-    edge: *mut V,
-) -> *mut Json {
-    if (cmd != CAM_WALL && dist(a, b) < ((if (preview as i32) != 0 { 1 } else { 12 }) as f64)) {
-        return null_mut::<Json>();
+) -> Option<CameraDraft> {
+    CameraPlacement {
+        lib,
+        drawing,
+        level,
+        faces,
     }
-    let defs: *mut Json = camera_defaults(p);
-    if cmd == CAM_PLACE {
-        let cam: *mut Json = if (preview as i32) != 0 {
-            node(OBJECT)
-        } else {
-            create(p, c"cameras".as_ptr().cast_mut(), id(level))
-        };
-        let mut eye: f64 = number(defs, c"eyeHeight".as_ptr().cast_mut(), 60.0f64);
-        let pitch: f64 = clamp(
-            (number(defs, c"pitch".as_ptr().cast_mut(), 0.0f64) * 3.141592653589793f64) / 180.0f64,
-            -1.45f64,
-            1.45f64,
-        );
-        if !preview {
-            let surface0: f64 = walk_base_at(p, level, a);
-            eye += surface0 - num(level, c"elevation".as_ptr().cast_mut());
-        }
-        let h: f64 = num(level, c"elevation".as_ptr().cast_mut()) + eye;
-        setstr(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"camera".as_ptr().cast_mut(),
-        );
-        setstr(
-            cam,
-            c"kind".as_ptr().cast_mut(),
-            c"perspective".as_ptr().cast_mut(),
-        );
-        camera_point(cam, c"position".as_ptr().cast_mut(), a, h);
-        camera_point(
-            cam,
-            c"target".as_ptr().cast_mut(),
-            b,
-            h + dist(a, b) * tan(pitch),
-        );
-        setnum(
-            cam,
-            c"fov".as_ptr().cast_mut(),
-            number(defs, c"fov".as_ptr().cast_mut(), 55.0f64),
-        );
-        setnum(cam, c"eyeHeight".as_ptr().cast_mut(), eye);
-        if preview {
-            setbool(cam, c"noLabel".as_ptr().cast_mut(), true);
-            return cam;
-        }
-        camera_look(p, cam);
-        unique_camera(p, cam, c"Camera".as_ptr().cast_mut());
-        return cam;
-    }
-    let wall: bool = cmd == CAM_WALL;
-    let mut s: *mut Json = null_mut::<Json>();
-    if wall {
-        s = wall_section(p, level, a, sub(b, a), faces, edge);
-        if s.is_null() {
-            return null_mut::<Json>();
-        }
-    } else {
-        let box_: Bounds = model_extent(
-            PlanRef::from_raw(scene_library().data),
-            PlanRef::from_raw(p),
-        )
-        .bounds;
-        if cmd == CAM_BACK_CLIP {
-            let axis: V = mul(perp(unit(sub(b, a))), -1i32 as f64);
-            let mut half: f64 = 120.0f64;
-            {
-                let mut i: i32 = 0;
-                while i < 4 {
-                    {
-                        let q: V = v(
-                            if (i & 1) != 0 { box_.lo.x } else { box_.hi.x },
-                            if (i & 2) != 0 { box_.lo.y } else { box_.hi.y },
-                        );
-                        half = fmax(half, fabs(dot(sub(q, a), axis)) + 24.0f64);
-                    }
-                    i += 1;
-                }
-            }
-            s = section_data(
-                sub(a, mul(axis, round(half))),
-                add(a, mul(axis, round(half))),
-                b,
-            );
-            setnum(
-                s,
-                c"backClip".as_ptr().cast_mut(),
-                round(dist(a, b) * 100.0f64) / 100.0f64,
-            );
-        } else {
-            s = section_data(a, b, mul(add(box_.lo, box_.hi), 0.5f64));
-            if num(defs, c"sectionBackClip".as_ptr().cast_mut()) > 0.0f64 {
-                setnum(
-                    s,
-                    c"backClip".as_ptr().cast_mut(),
-                    num(defs, c"sectionBackClip".as_ptr().cast_mut()),
-                );
-            }
-        }
-        if flag(defs, c"sectionClipSides".as_ptr().cast_mut()) {
-            setbool(s, c"clipSides".as_ptr().cast_mut(), true);
-        }
-    }
-    let cam: *mut Json = (if (preview as i32) != 0 {
-        node(OBJECT)
-    } else {
-        create(
-            p,
-            c"cameras".as_ptr().cast_mut(),
-            (if (wall as i32) != 0 {
-                id(level)
-            } else {
-                null_mut::<i8>()
-            }),
-        )
-    });
-    setstr(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        if (wall as i32) != 0 {
-            c"wall-elevation".as_ptr().cast_mut()
-        } else {
-            c"section".as_ptr().cast_mut()
-        },
-    );
-    setstr(
-        cam,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    );
-    put(cam, c"section".as_ptr().cast_mut(), s);
-    if cmd == CAM_BACK_CLIP {
-        setbool(cam, c"backClipped".as_ptr().cast_mut(), true);
-    }
-    if preview {
-        setbool(cam, c"noLabel".as_ptr().cast_mut(), true);
-        return cam;
-    }
-    camera_look(p, cam);
-    unique_camera(p, cam, c"Wall Elevation".as_ptr().cast_mut());
-    let extent = model_extent(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-    );
-    fit_section_view(PlanEdit::from_raw(cam), extent, aspect);
-    return cam;
+    .draft(cmd, a, b, None)
 }
 
+/// # Safety
+/// Borrow a live drawing and floor on the scene thread. A wall camera
+/// additionally requires a valid detection graph, or a null pointer.
+/// End these reads before installing the finished camera.
+unsafe fn placed_camera(
+    p: *mut Json,
+    level: *mut Json,
+    faces: *const Faces,
+    cmd: i32,
+    a: V,
+    b: V,
+    aspect: f64,
+) -> Option<CameraDraft> {
+    let ground = if cmd == CAM_PLACE && dist(a, b) >= 12. {
+        unsafe { walk_base_at(p, level, a) }
+    } else {
+        0.
+    };
+    let placement = unsafe {
+        CameraPlacement {
+            lib: PlanRef::from_raw(scene_library().data),
+            drawing: PlanRef::from_raw(p),
+            level: PlanRef::from_raw(level),
+            faces: FaceView::from_raw(if cmd == CAM_WALL {
+                faces
+            } else {
+                std::ptr::null()
+            }),
+        }
+    };
+    placement.draft(cmd, a, b, Some(CameraSave { aspect, ground }))
+}
+
+/// # Safety
+/// The current scene, drawing, floor and optional wall graph are
+/// readable. The drawing can be edited when placement succeeds.
 #[no_mangle]
 pub unsafe extern "C" fn new_camera(
     p: *mut Json,
@@ -1037,108 +861,171 @@ pub unsafe extern "C" fn new_camera(
     faces: *mut Faces,
     aspect: f64,
 ) -> *mut Json {
-    return make_camera(p, level, cmd, a, b, faces, aspect, false, null_mut::<V>());
+    let Some(draft) = (unsafe { placed_camera(p, level, faces, cmd, a, b, aspect) }) else {
+        return null_mut();
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(p) };
+    let Some(index) = draft.store(drawing.reborrow()) else {
+        return null_mut();
+    };
+    drawing.field(c"cameras").at(index).as_mut_ptr()
 }
 
+/// # Safety
+/// Called on the editor thread while the current library, faces, floor
+/// and walking surface are available to read. No edit overlaps the query.
+pub(crate) unsafe fn place_editor_camera(
+    cmd: i32,
+    a: V,
+    b: V,
+    aspect: f64,
+    alternate: bool,
+) -> Option<i32> {
+    let draft = unsafe {
+        placed_camera(
+            plan(),
+            floor_data(),
+            app().faces.as_ptr(),
+            cmd,
+            a,
+            b,
+            aspect,
+        )
+    }?;
+    let style = if alternate {
+        let key = if cmd == CAM_PLACE {
+            c"cameraAlt"
+        } else {
+            c"elevationAlt"
+        };
+        let choice = unsafe { PlanRef::from_raw(plan()) }
+            .property(c"rendering.techniques")
+            .text(key);
+        let selected = if choice.is_empty() {
+            unsafe { PlanRef::from_raw(scene_library().data) }
+                .property(c"render.techniques")
+                .text(key)
+        } else {
+            choice
+        };
+        Some(selected.to_owned())
+    } else {
+        None
+    };
+    let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+    let index = draft.store(drawing.reborrow())?;
+    if let Some(style) = style {
+        let id = drawing.view().field(c"cameras").at(index).id().to_owned();
+        drawing
+            .ensure_object(c"renderViews")
+            .ensure_object(&id)
+            .set_text(c"technique", &style);
+    }
+    Some(index)
+}
+
+fn walk_frame(walk: PlanRef<'_>, level: PlanRef<'_>, eye: V3, target: V3) -> json::Owned {
+    let mut frame = json::Owned::empty_object();
+    let mut cam = frame.edit();
+    cam.set_text(c"view", c"camera");
+    cam.set_text(c"kind", c"perspective");
+    cam.set_text(c"levelId", level.id());
+    set_camera_point(&mut cam, c"position", v(eye.x, eye.z), eye.y);
+    set_camera_point(&mut cam, c"target", v(target.x, target.z), target.y);
+    cam.set_number(
+        c"eyeHeight",
+        round((eye.y - level.num(c"elevation")) * 100.) / 100.,
+    );
+    cam.set_number(c"fov", walk.number(c"fov", 55.));
+    frame
+}
+
+/// # Safety
+/// Lend the walk and its evaluated route on the scene thread. The
+/// caller owns the returned frame and must release it with drop.
 #[no_mangle]
 pub unsafe extern "C" fn walk_camera(walk: *mut Json, r: *mut Route, time: f64) -> *mut Json {
-    if walk.is_null() || r.is_null() || (*r).controls < 2 || (*r).duration <= 0.0f64 {
-        return null_mut::<Json>();
+    if walk.is_null() || r.is_null() || unsafe { (*r).controls < 2 || (*r).duration <= 0. } {
+        return null_mut();
     }
-    let mut eye: V3 = V3::default();
-    let mut target: V3 = V3::default();
-    route_seek(plan(), walk, r, time, 30, &raw mut eye, &raw mut target);
-    let frame: *mut Json = node(OBJECT);
-    let l: *mut Json = find_id(
-        get(plan(), c"levels".as_ptr().cast_mut()),
-        text(walk, c"levelId".as_ptr().cast_mut()),
-    );
-    setstr(
-        frame,
-        c"view".as_ptr().cast_mut(),
-        c"camera".as_ptr().cast_mut(),
-    );
-    setstr(
-        frame,
-        c"kind".as_ptr().cast_mut(),
-        c"perspective".as_ptr().cast_mut(),
-    );
-    setstr(frame, c"levelId".as_ptr().cast_mut(), id(l));
-    camera_point(
-        frame,
-        c"position".as_ptr().cast_mut(),
-        v(eye.x, eye.z),
-        eye.y,
-    );
-    camera_point(
-        frame,
-        c"target".as_ptr().cast_mut(),
-        v(target.x, target.z),
-        target.y,
-    );
-    setnum(
-        frame,
-        c"eyeHeight".as_ptr().cast_mut(),
-        round((eye.y - num(l, c"elevation".as_ptr().cast_mut())) * 100.0f64) / 100.0f64,
-    );
-    setnum(
-        frame,
-        c"fov".as_ptr().cast_mut(),
-        number(walk, c"fov".as_ptr().cast_mut(), 55.0f64),
-    );
-    return frame;
+    let (mut eye, mut target) = (V3::default(), V3::default());
+    unsafe { route_seek(plan(), walk, r, time, 30, &raw mut eye, &raw mut target) };
+    let (walk, drawing) = unsafe { (PlanRef::from_raw(walk), PlanRef::from_raw(plan())) };
+    let level = drawing.field(c"levels").find_id(walk.text(c"levelId"));
+    walk_frame(walk, level, eye, target).into_raw()
 }
 
+fn stored_walk_frame(drawing: PlanRef<'_>, frame: PlanRef<'_>) -> Option<CameraDraft> {
+    let floor = frame.text(c"levelId");
+    if !usable_camera(frame) || drawing.field(c"levels").find_id(floor).is_null() {
+        return None;
+    }
+    let mut row = json::Owned::empty_object();
+    let mut cam = row.edit();
+    cam.set_text(c"id", &entity_name(b'c'));
+    cam.set_text(c"levelId", floor);
+    cam.merge_from(frame);
+    CameraLabel::new(drawing.field(c"cameras"), cam.view(), c"Camera").apply(cam.reborrow());
+    cam.merge(camera_style(
+        drawing.settings().field(c"cameraDefaults"),
+        cam.view(),
+    ));
+    Some(CameraDraft { row, edge: None })
+}
+
+/// # Safety
+/// The frame is readable on the editor thread until copied. The current
+/// drawing is editable. No reference to either tree survives notification.
 #[no_mangle]
 pub unsafe extern "C" fn save_walk_camera(frame: *mut Json) -> bool {
-    if frame.is_null()
-        || !camera_usable(frame)
-        || find_id(
-            get(plan(), c"levels".as_ptr().cast_mut()),
-            text(frame, c"levelId".as_ptr().cast_mut()),
-        )
-        .is_null()
-    {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
+    let Some(draft) =
+        (unsafe { stored_walk_frame(PlanRef::from_raw(plan()), PlanRef::from_raw(frame)) })
+    else {
+        return false;
+    };
+    let id = draft.row.view().id().to_owned();
+    let Some(index) = draft.store(unsafe { PlanEdit::from_raw(plan()) }) else {
+        return false;
+    };
+    unsafe { changed(true) };
+    if !mark.same_drawing() {
         return false;
     }
-    let cam: *mut Json = create(
-        plan(),
-        c"cameras".as_ptr().cast_mut(),
-        text(frame, c"levelId".as_ptr().cast_mut()),
-    );
-    if cam.is_null() {
-        return false;
-    }
-    merge_fields(cam, frame);
-    unique_camera(plan(), cam, c"Camera".as_ptr().cast_mut());
-    camera_look(plan(), cam);
-    let mut key: [i8; 256] = [0; 256];
-    snprintf(
-        &raw mut key as *mut i8,
-        size_of::<[i8; 256]>(),
-        c"%s".as_ptr().cast_mut(),
-        id(cam),
-    );
-    changed(true);
-    return open_camera(find_id(
-        get(plan(), c"cameras".as_ptr().cast_mut()),
-        &raw mut key as *mut i8,
-    ));
+    let row = unsafe { PlanRef::from_raw(plan()) }
+        .field(c"cameras")
+        .at(index);
+    row.id() == id.as_c_str() && unsafe { open_camera(row.as_ptr().cast_mut()) }
 }
 
+/// # Safety
+/// On the editor thread, the drawing, scene and room graph must be
+/// readable. A non-null edge accepts two points for a wall preview.
+/// The caller owns the returned preview.
 #[no_mangle]
 pub unsafe extern "C" fn camera_preview(cmd: i32, a: V, b: V, edge: *mut V) -> *mut Json {
-    return make_camera(
-        plan(),
-        floor_data(),
-        cmd,
-        a,
-        b,
-        app().faces.as_ptr(),
-        1.0f64,
-        true,
-        edge,
-    );
+    let preview = unsafe {
+        preview_camera(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(floor_data()),
+            FaceView::from_raw(app().faces.as_ptr()),
+            cmd,
+            a,
+            b,
+        )
+    };
+    let Some(preview) = preview else {
+        return null_mut();
+    };
+    if let Some(span) = preview.edge {
+        if !edge.is_null() {
+            unsafe { edge.cast::<[V; 2]>().write(span) };
+        }
+    }
+    preview.row.into_raw()
 }
 
 #[no_mangle]
@@ -1146,199 +1033,162 @@ pub extern "C" fn camera_scale() -> f64 {
     return fmax(1.2f64, 22.0f64 / (18.0f64 * fmax(0.01f64, tool_zoom())));
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn auto_elevation(p: *mut Json, side: i32, aspect: f64) -> *mut Json {
-    const SIDES: [*mut i8; 4] = [
-        c"front".as_ptr().cast_mut(),
-        c"right".as_ptr().cast_mut(),
-        c"back".as_ptr().cast_mut(),
-        c"left".as_ptr().cast_mut(),
+pub(crate) fn elevation(
+    lib: PlanRef<'_>,
+    mut drawing: PlanEdit<'_>,
+    side: i32,
+    aspect: f64,
+) -> Option<i32> {
+    let sides = [
+        (c"front", c"F", c"Front Elevation"),
+        (c"right", c"R", c"Right Elevation"),
+        (c"back", c"B", c"Back Elevation"),
+        (c"left", c"L", c"Left Elevation"),
     ];
-    const LABELS: [*mut i8; 4] = [
-        c"F".as_ptr().cast_mut(),
-        c"R".as_ptr().cast_mut(),
-        c"B".as_ptr().cast_mut(),
-        c"L".as_ptr().cast_mut(),
-    ];
-    const NAMES: [*mut i8; 4] = [
-        c"Front Elevation".as_ptr().cast_mut(),
-        c"Right Elevation".as_ptr().cast_mut(),
-        c"Back Elevation".as_ptr().cast_mut(),
-        c"Left Elevation".as_ptr().cast_mut(),
-    ];
-    if side < 0 || side >= 4 || count(get(p, c"walls".as_ptr().cast_mut())) == 0 {
-        return null_mut::<Json>();
+    let &(direction, label, name) = sides.get(usize::try_from(side).ok()?)?;
+    if drawing.view().field(c"walls").count() == 0 {
+        return None;
     }
-    let box_: Bounds = model_extent(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-    )
-    .bounds;
-    let center: V = mul(add(box_.lo, box_.hi), 0.5f64);
-    let u: V = rotate(
-        v(1.0f64, 0.0f64),
-        ((-side as f64) * 3.141592653589793f64) / 2.0f64,
-    );
-    let n: V = perp(u);
-    let span: V = mul(sub(box_.hi, box_.lo), 0.5f64);
-    let mid: V = add(center, mul(n, 120.0f64 + fabs(dot(n, span))));
-    let half: V = mul(u, 24.0f64 + fabs(dot(u, span)));
-    let mut a: V = sub(mid, half);
-    let mut b: V = add(mid, half);
-    a = v(round(a.x), round(a.y));
-    b = v(round(b.x), round(b.y));
-    let list: *mut Json = get(p, c"cameras".as_ptr().cast_mut());
-    let mut cam: *mut Json = null_mut::<Json>();
+    let extent = model_extent(lib, drawing.view());
+    let bounds = extent.bounds;
+    let center = mul(add(bounds.lo, bounds.hi), 0.5);
+    let u = rotate(v(1., 0.), -(side as f64) * std::f64::consts::PI / 2.);
+    let n = perp(u);
+    let span = mul(sub(bounds.hi, bounds.lo), 0.5);
+    let mid = add(center, mul(n, 120. + fabs(dot(n, span))));
+    let half = mul(u, 24. + fabs(dot(u, span)));
+    let rounded = |p: V| v(round(p.x), round(p.y));
+    let (a, b) = (rounded(sub(mid, half)), rounded(add(mid, half)));
+    let list = drawing.view().field(c"cameras");
+    let existing = (0..list.count()).find(|&i| {
+        let row = list.at(i);
+        row.is(c"auto", direction) && row.is(c"view", c"elevation")
+    });
+    let index = existing.unwrap_or_else(|| list.count());
+    let previous = list.at(index).field(c"section");
+    if !previous.is_null()
+        && dist(a, previous.point(c"a")) < 0.01
+        && dist(b, previous.point(c"b")) < 0.01
     {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            if (is(
-                at(list, i),
-                c"auto".as_ptr().cast_mut(),
-                SIDES[side as usize],
-            ) as i32)
-                != 0
-                && (is(
-                    at(list, i),
-                    c"view".as_ptr().cast_mut(),
-                    c"elevation".as_ptr().cast_mut(),
-                ) as i32)
-                    != 0
-            {
-                cam = at(list, i);
-                break 'cycle1;
-            }
-            i += 1;
+        return Some(index);
+    }
+    let style = previous.is_null();
+    if existing.is_none() {
+        let mut cam = drawing.append_entity(c"cameras", None);
+        if cam.view().is_null() {
+            return None;
         }
+        cam.set_text(c"kind", c"orthographic");
+        cam.set_text(c"view", c"elevation");
+        cam.set_text(c"name", name);
+        cam.set_text(c"label", label);
+        cam.set_text(c"auto", direction);
     }
-    let s: *mut Json = get(cam, c"section".as_ptr().cast_mut());
-    if !s.is_null()
-        && dist(a, pt(s, c"a".as_ptr().cast_mut())) < 0.01f64
-        && dist(b, pt(s, c"b".as_ptr().cast_mut())) < 0.01f64
-    {
-        return cam;
-    }
-    if cam.is_null() {
-        cam = create(p, c"cameras".as_ptr().cast_mut(), null_mut::<i8>());
-        setstr(
-            cam,
-            c"kind".as_ptr().cast_mut(),
-            c"orthographic".as_ptr().cast_mut(),
+    drawing
+        .field(c"cameras")
+        .at(index)
+        .replace(c"section", section_data(a, b, center));
+    if style {
+        let view = drawing.view();
+        let settings = camera_style(
+            view.settings().field(c"cameraDefaults"),
+            view.field(c"cameras").at(index),
         );
-        setstr(
-            cam,
-            c"view".as_ptr().cast_mut(),
-            c"elevation".as_ptr().cast_mut(),
-        );
-        setstr(cam, c"name".as_ptr().cast_mut(), NAMES[side as usize]);
-        setstr(cam, c"label".as_ptr().cast_mut(), LABELS[side as usize]);
-        setstr(cam, c"auto".as_ptr().cast_mut(), SIDES[side as usize]);
+        drawing.field(c"cameras").at(index).merge(settings);
     }
-    put(
-        cam,
-        c"section".as_ptr().cast_mut(),
-        section_data(a, b, center),
-    );
-    if s.is_null() {
-        camera_look(p, cam);
-    }
-    let extent = model_extent(
-        PlanRef::from_raw(scene_library().data),
-        PlanRef::from_raw(p),
-    );
-    fit_section_view(PlanEdit::from_raw(cam), extent, aspect);
-    return cam;
+    fit_section_view(drawing.field(c"cameras").at(index), extent, aspect);
+    Some(index)
 }
 
+/// # Safety
+/// The caller lends the current scene library and an editable drawing.
+/// The result remains a child of the drawing.
+#[no_mangle]
+pub unsafe extern "C" fn auto_elevation(p: *mut Json, side: i32, aspect: f64) -> *mut Json {
+    let (lib, mut drawing) = unsafe {
+        (
+            PlanRef::from_raw(scene_library().data),
+            PlanEdit::from_raw(p),
+        )
+    };
+    let Some(index) = elevation(lib, drawing.reborrow(), side, aspect) else {
+        return null_mut();
+    };
+    drawing.field(c"cameras").at(index).as_mut_ptr()
+}
+
+struct CameraPaste {
+    dy: f64,
+    label: CameraLabel,
+}
+
+impl CameraPaste {
+    fn read(drawing: PlanRef<'_>, cam: PlanRef<'_>, src: PlanRef<'_>) -> Self {
+        let levels = drawing.field(c"levels");
+        let from = levels.find_id(src.text(c"levelId"));
+        let to = levels.find_id(cam.text(c"levelId"));
+        let dy = if from.is_null() || to.is_null() {
+            0.
+        } else {
+            to.num(c"elevation") - from.num(c"elevation")
+        };
+        let mut base = bounded_label(&[src.text(c"name")], 218);
+        let bytes = base.as_bytes();
+        if let Some(pos) = bytes.iter().rposition(|&c| c == b' ') {
+            let suffix = &bytes[pos + 1..];
+            if !suffix.is_empty() && suffix.iter().all(u8::is_ascii_digit) {
+                base = CString::new(&bytes[..pos]).expect("part of a C string");
+            }
+        }
+        let name = if base.is_empty() {
+            c"Camera"
+        } else {
+            base.as_c_str()
+        };
+        Self {
+            dy,
+            label: CameraLabel::new(drawing.field(c"cameras"), cam, name),
+        }
+    }
+
+    fn apply(self, mut cam: PlanEdit<'_>) {
+        cam.unset(c"auto");
+        let raise = |mut point: PlanEdit<'_>| {
+            if !point.view().is_null() {
+                point.set_number(c"y", point.view().num(c"y") + self.dy);
+            }
+        };
+        raise(cam.field(c"position"));
+        raise(cam.field(c"target"));
+        let mut clip = cam.field(c"section").into_field(c"clipY");
+        for i in 0..clip.view().count() {
+            let mut value = clip.at(i);
+            value.update_scalar(value.view().scalar_number() + self.dy);
+        }
+        let mut notes = cam.field(c"notes");
+        for i in 0..notes.view().count() {
+            let mut note = notes.at(i);
+            raise(note.field(c"a"));
+            raise(note.field(c"b"));
+        }
+        self.label.apply(cam);
+    }
+}
+
+/// # Safety
+/// The source camera is readable and the destination and render settings
+/// are independently editable. Both cameras may be drawing children.
 #[no_mangle]
 pub unsafe extern "C" fn camera_paste(p: *mut Json, o: *mut Json, src: *mut Json) {
-    render_copy_camera(p, o, src);
-    unset(o, c"auto".as_ptr().cast_mut());
-    let levels: *mut Json = get(p, c"levels".as_ptr().cast_mut());
-    let from: *mut Json = find_id(levels, text(src, c"levelId".as_ptr().cast_mut()));
-    let to: *mut Json = find_id(levels, text(o, c"levelId".as_ptr().cast_mut()));
-    let dy: f64 = if !from.is_null() && !to.is_null() {
-        (num(to, c"elevation".as_ptr().cast_mut()) - num(from, c"elevation".as_ptr().cast_mut()))
-    } else {
-        0.0f64
+    let paste = unsafe {
+        CameraPaste::read(
+            PlanRef::from_raw(p),
+            PlanRef::from_raw(o),
+            PlanRef::from_raw(src),
+        )
     };
-    let a: *mut Json = get(o, c"position".as_ptr().cast_mut());
-    let b: *mut Json = get(o, c"target".as_ptr().cast_mut());
-    let clip: *mut Json = property(o, c"section.clipY".as_ptr().cast_mut());
-    setnum(
-        a,
-        c"y".as_ptr().cast_mut(),
-        num(a, c"y".as_ptr().cast_mut()) + dy,
-    );
-    setnum(
-        b,
-        c"y".as_ptr().cast_mut(),
-        num(b, c"y".as_ptr().cast_mut()) + dy,
-    );
-    {
-        let mut i: i32 = 0;
-        while i < count(clip) {
-            update_number(at(clip, i), (*at(clip, i)).number + dy);
-            i += 1;
-        }
-    }
-    let notes: *mut Json = get(o, c"notes".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(notes) {
-            {
-                let n: *mut Json = at(notes, i);
-                {
-                    let mut j: i32 = 0;
-                    while j < 2 {
-                        {
-                            let q: *mut Json = get(
-                                n,
-                                if j != 0 {
-                                    c"b".as_ptr().cast_mut()
-                                } else {
-                                    c"a".as_ptr().cast_mut()
-                                },
-                            );
-                            if !q.is_null() {
-                                setnum(
-                                    q,
-                                    c"y".as_ptr().cast_mut(),
-                                    num(q, c"y".as_ptr().cast_mut()) + dy,
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
-        }
-    }
-    let mut base: [i8; 240] = [0; 240];
-    format_utf8!(
-        ((&raw mut base) as *mut i8),
-        size_of::<[i8; 240]>(),
-        c"%.218s".as_ptr().cast_mut(),
-        text(src, c"name".as_ptr().cast_mut())
-    );
-    let space: *mut i8 = strrchr(&raw mut base as *mut i8, 32);
-    if !space.is_null()
-        && (*space.offset(1isize) as i32) != 0
-        && strspn(space.offset(1isize), c"0123456789".as_ptr().cast_mut())
-            == strlen(space.offset(1isize))
-    {
-        (*space) = 0 as i8;
-    }
-    unique_camera(
-        p,
-        o,
-        if (*(&raw mut base as *mut i8) as i32) != 0 {
-            (&raw mut base as *mut i8)
-        } else {
-            c"Camera".as_ptr().cast_mut()
-        },
-    );
+    unsafe { render_copy_camera(p, o, src) };
+    paste.apply(unsafe { PlanEdit::from_raw(o) });
 }
 
 unsafe fn default_id(o: *mut Json, prefix: *mut i8, base: *mut i8, n: i32) {
@@ -1787,6 +1637,188 @@ pub unsafe extern "C" fn near_plane(walk: bool, distance: f64, camera: *mut Json
     near_clip(walk, distance, unsafe { PlanRef::from_raw(camera) })
 }
 
+/// Geometry is calculated from a read-only snapshot. For a real move the
+/// scene is sampled while the old camera is still in place. A preview
+/// never needs access to either the scene or the live editor.
+pub(crate) enum CameraMove {
+    Section {
+        first: V,
+        last: V,
+        fit: bool,
+    },
+    Lens {
+        a: V,
+        b: V,
+        y0: f64,
+        y1: f64,
+        follow: bool,
+    },
+}
+
+impl CameraMove {
+    pub(crate) fn between(
+        cam: PlanRef<'_>,
+        handle: i32,
+        start: V,
+        dest: V,
+        shift: bool,
+    ) -> Option<Self> {
+        if !cam.has(c"position") || !cam.has(c"target") {
+            return None;
+        }
+        let delta = sub(dest, start);
+        let section = cam.field(c"section");
+        if !section.is_null() {
+            let mut first = section.point(c"a");
+            let mut last = section.point(c"b");
+            match handle {
+                1 | 2 => {
+                    let fixed = if handle == 1 { last } else { first };
+                    if !cam.is(c"view", c"section") || dist(dest, fixed) < 12. {
+                        return None;
+                    }
+                    if handle == 1 {
+                        first = dest;
+                    } else {
+                        last = dest;
+                    }
+                }
+                0 | GRIP_MOVE => {
+                    first = add(first, delta);
+                    last = add(last, delta);
+                }
+                _ => return None,
+            }
+            return Some(Self::Section {
+                first,
+                last,
+                fit: cam.option(c"fit", true),
+            });
+        }
+        let old = camera_plan_point(cam, c"position");
+        let mut a = old;
+        let mut b = camera_plan_point(cam, c"target");
+        let y0 = cam.field(c"position").num(c"y");
+        let mut y1 = cam.field(c"target").num(c"y");
+        match handle {
+            GRIP_ROTATE => {
+                let d = sub(dest, a);
+                if length(d) < 0.01 {
+                    return None;
+                }
+                let mut angle = atan2(d.y, d.x);
+                if !shift {
+                    let pi = std::f64::consts::PI;
+                    angle = floor(angle * 12. / pi + 0.5) * pi / 12.;
+                }
+                b = add(a, rotate(v(dist(a, b), 0.), angle));
+            }
+            1 | 2 => {
+                let range = fmax(1., dist(a, b));
+                if handle == 1 {
+                    a = dest;
+                } else {
+                    b = dest;
+                }
+                if dist(a, b) < 12. {
+                    return None;
+                }
+                y1 = y0 + (y1 - y0) * dist(a, b) / range;
+            }
+            0 | GRIP_MOVE => {
+                a = add(a, delta);
+                b = add(b, delta);
+            }
+            _ => return None,
+        }
+        Some(Self::Lens {
+            a,
+            b,
+            y0,
+            y1,
+            follow: cam.is(c"view", c"camera") && dist(a, old) > 1e-5,
+        })
+    }
+
+    pub(crate) fn preview(self, mut cam: PlanEdit<'_>) {
+        match self {
+            Self::Section { first, last, .. } => move_section(
+                cam,
+                mul(add(first, last), 0.5),
+                sub(last, first),
+                dist(first, last),
+                1.,
+                None,
+            ),
+            Self::Lens { a, b, y0, y1, .. } => {
+                set_camera_point(&mut cam, c"position", a, y0);
+                set_camera_point(&mut cam, c"target", b, y1);
+            }
+        }
+    }
+
+    /// # Safety
+    /// The current drawing, library and walking cache are live on the
+    /// editor thread. Lend a readable camera that becomes editable only
+    /// after gathering the scene information.
+    pub(crate) unsafe fn commit(self, cam: *mut Json) {
+        match self {
+            Self::Section {
+                first,
+                last,
+                fit: true,
+            } => {
+                let extent = unsafe {
+                    model_extent(
+                        PlanRef::from_raw(scene_library().data),
+                        PlanRef::from_raw(plan()),
+                    )
+                };
+                let aspect = if app().height.get() != 0 {
+                    f64::from(app().width.get()) / f64::from(app().height.get())
+                } else {
+                    1.5
+                };
+                move_section(
+                    unsafe { PlanEdit::from_raw(cam) },
+                    mul(add(first, last), 0.5),
+                    sub(last, first),
+                    dist(first, last),
+                    aspect,
+                    Some(extent),
+                );
+            }
+            Self::Lens {
+                a,
+                b,
+                y0,
+                y1,
+                follow: true,
+            } => {
+                let (row, drawing) = unsafe { (PlanRef::from_raw(cam), PlanRef::from_raw(plan())) };
+                let level = drawing.field(c"levels").find_id(row.text(c"levelId"));
+                if level.is_null() {
+                    self.preview(unsafe { PlanEdit::from_raw(cam) });
+                    return;
+                }
+                let old = camera_plan_point(row, c"position");
+                let base = level.num(c"elevation");
+                let floor = level.as_ptr().cast_mut();
+                let change =
+                    unsafe { walk_base_at(plan(), floor, a) - walk_base_at(plan(), floor, old) };
+                let mut cam = unsafe { PlanEdit::from_raw(cam) };
+                cam.set_number(c"eyeHeight", y0 + change - base);
+                set_camera_point(&mut cam, c"position", a, y0 + change);
+                set_camera_point(&mut cam, c"target", b, y1 + change);
+            }
+            _ => self.preview(unsafe { PlanEdit::from_raw(cam) }),
+        }
+    }
+}
+
+/// # Safety
+/// Lend an editable camera. Committing its position requires a live
+/// drawing, scene library and walking cache on the editor thread.
 #[no_mangle]
 pub unsafe extern "C" fn camera_drag(
     o: *mut Json,
@@ -1796,133 +1828,17 @@ pub unsafe extern "C" fn camera_drag(
     shift: bool,
     preview: bool,
 ) -> bool {
-    if get(o, c"position".as_ptr().cast_mut()).is_null()
-        || get(o, c"target".as_ptr().cast_mut()).is_null()
-    {
+    let Some(change) =
+        CameraMove::between(unsafe { PlanRef::from_raw(o) }, handle, start, dest, shift)
+    else {
         return false;
-    }
-    let mut a: V = camera_xz(o, c"position".as_ptr().cast_mut());
-    let mut b: V = camera_xz(o, c"target".as_ptr().cast_mut());
-    let mut y0: f64 = num(
-        get(o, c"position".as_ptr().cast_mut()),
-        c"y".as_ptr().cast_mut(),
-    );
-    let mut y1: f64 = num(
-        get(o, c"target".as_ptr().cast_mut()),
-        c"y".as_ptr().cast_mut(),
-    );
-    let s: *mut Json = get(o, c"section".as_ptr().cast_mut());
-    let delta: V = sub(dest, start);
-    if !s.is_null() {
-        let mut first: V = pt(s, c"a".as_ptr().cast_mut());
-        let mut last: V = pt(s, c"b".as_ptr().cast_mut());
-        if handle == 1 || handle == 2 {
-            if !is(
-                o,
-                c"view".as_ptr().cast_mut(),
-                c"section".as_ptr().cast_mut(),
-            ) || dist(
-                dest,
-                pt(
-                    s,
-                    if handle == 1 {
-                        c"b".as_ptr().cast_mut()
-                    } else {
-                        c"a".as_ptr().cast_mut()
-                    },
-                ),
-            ) < 12.0f64
-            {
-                return false;
-            }
-            if handle == 1 {
-                first = dest;
-            } else {
-                last = dest;
-            }
-        } else if handle == 0 || handle == GRIP_MOVE {
-            first = add(first, delta);
-            last = add(last, delta);
-        } else {
-            return false;
-        }
-        let extent = (!preview && PlanRef::from_raw(o).option(c"fit", true)).then(|| {
-            model_extent(
-                PlanRef::from_raw(scene_library().data),
-                PlanRef::from_raw(plan()),
-            )
-        });
-        move_section(
-            PlanEdit::from_raw(o),
-            mul(add(first, last), 0.5f64),
-            sub(last, first),
-            dist(first, last),
-            if app().height.get() != 0 {
-                ((app().width.get() as f64) / (app().height.get() as f64))
-            } else {
-                1.5f64
-            },
-            extent,
-        );
-        return true;
-    }
-    if handle == GRIP_ROTATE {
-        let d: V = sub(dest, a);
-        if length(d) < 0.01f64 {
-            return false;
-        }
-        let mut angle: f64 = atan2(d.y, d.x);
-        if !shift {
-            angle = (floor((angle * 12.0f64) / 3.141592653589793f64 + 0.5f64)
-                * 3.141592653589793f64)
-                / 12.0f64;
-        }
-        b = add(a, rotate(v(dist(a, b), 0.0f64), angle));
-    } else if handle == 1 || handle == 2 {
-        let range: f64 = fmax(1.0f64, dist(a, b));
-        if handle == 1 {
-            a = dest;
-        } else {
-            b = dest;
-        }
-        if dist(a, b) < 12.0f64 {
-            return false;
-        }
-        y1 = y0 + ((y1 - y0) * dist(a, b)) / range;
-    } else if handle == 0 || handle == GRIP_MOVE {
-        a = add(a, delta);
-        b = add(b, delta);
+    };
+    if preview {
+        change.preview(unsafe { PlanEdit::from_raw(o) });
     } else {
-        return false;
+        unsafe { change.commit(o) };
     }
-    if !preview
-        && (is(
-            o,
-            c"view".as_ptr().cast_mut(),
-            c"camera".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        && dist(a, camera_xz(o, c"position".as_ptr().cast_mut())) > 1e-05f64
-    {
-        let l: *mut Json = find_id(
-            get(plan(), c"levels".as_ptr().cast_mut()),
-            text(o, c"levelId".as_ptr().cast_mut()),
-        );
-        if !l.is_null() {
-            let change: f64 = walk_base_at(plan(), l, a)
-                - walk_base_at(plan(), l, camera_xz(o, c"position".as_ptr().cast_mut()));
-            y0 += change;
-            y1 += change;
-            setnum(
-                o,
-                c"eyeHeight".as_ptr().cast_mut(),
-                y0 - num(l, c"elevation".as_ptr().cast_mut()),
-            );
-        }
-    }
-    camera_point(o, c"position".as_ptr().cast_mut(), a, y0);
-    camera_point(o, c"target".as_ptr().cast_mut(), b, y1);
-    return true;
+    true
 }
 
 #[cfg(test)]
@@ -1975,5 +1891,96 @@ mod extent_tests {
         assert_eq!(floor(Some(c"two")).lo.x, 26.);
         assert_eq!(floor(None).hi.x, 34.);
         assert!(!floor(Some(c"missing")).valid);
+    }
+
+    #[test]
+    fn side_clipping_applies_to_both_kinds_of_section() {
+        let drawing = json::Owned::from_bytes(
+            br#"{"settings":{"cameraDefaults":{"sectionClipSides":true,"sectionBackClip":13}}}"#,
+        )
+        .unwrap();
+        let faces = DetectedFaces::new(drawing.view(), c"");
+        let request = CameraPlacement {
+            lib: PlanRef::empty(),
+            drawing: drawing.view(),
+            level: PlanRef::empty(),
+            faces: FaceView::detected(&faces),
+        };
+        for (cmd, depth) in [(CAM_SECTION, 13.), (CAM_BACK_CLIP, 50.)] {
+            for save in [
+                None,
+                Some(CameraSave {
+                    aspect: 1.5,
+                    ground: 0.,
+                }),
+            ] {
+                let draft = request.draft(cmd, v(1., 2.), v(31., 42.), save).unwrap();
+                let section = draft.row.view().field(c"section");
+                assert!(section.flag(c"clipSides"));
+                assert_eq!(section.num(c"backClip"), depth);
+                assert_eq!(draft.row.view().has(c"position"), save.is_some());
+                assert_eq!(draft.row.view().flag(c"noLabel"), save.is_none());
+            }
+        }
+        assert!(request
+            .draft(CAM_WALL, v(0., 0.), v(50., 50.), None)
+            .is_none());
+        assert!(!drawing.view().has(c"cameras"));
+    }
+
+    #[test]
+    fn repeated_section_names_check_both_the_name_and_the_drawing_label() {
+        let mut drawing = json::Owned::empty_object();
+        for i in 1..=26 {
+            let mut plan = drawing.edit();
+            let mut row = plan.append_entity(c"cameras", None);
+            row.set_text(c"label", &letter_label(i));
+        }
+        drawing
+            .edit()
+            .append_entity(c"cameras", None)
+            .set_text(c"name", c"section aa");
+        let draft = json::Owned::from_bytes(br#"{"view":"section"}"#).unwrap();
+        let label = CameraLabel::new(drawing.view().field(c"cameras"), draft.view(), c"");
+        assert_eq!(label.name.as_c_str(), c"Section AB");
+        assert_eq!(label.label.as_deref(), Some(c"AB"));
+    }
+
+    #[test]
+    fn invalid_or_too_short_camera_drags_leave_the_source_alone() {
+        let cam=json::Owned::from_bytes(br#"{"view":"camera","position":{"x":10,"y":8,"z":14},"target":{"x":60,"y":18,"z":14}}"#).unwrap();
+        let old = cam.view().stamp(0);
+        for handle in [2, GRIP_ROTATE, i32::MAX, i32::MIN] {
+            assert!(
+                CameraMove::between(cam.view(), handle, v(60., 14.), v(10., 14.), false).is_none()
+            );
+        }
+        let change = CameraMove::between(cam.view(), 2, v(60., 14.), v(110., 14.), false).unwrap();
+        let mut preview = cam.view().duplicate().unwrap();
+        change.preview(preview.edit());
+        assert_eq!(preview.view().field(c"target").num(c"y"), 28.);
+        assert_eq!(cam.view().stamp(0), old);
+    }
+
+    #[test]
+    fn pasted_camera_moves_both_clip_limits_and_note_endpoints_between_floors() {
+        let drawing = json::Owned::from_bytes(
+            br#"{"levels":[{"id":"a","elevation":-30},{"id":"b","elevation":60}]}"#,
+        )
+        .unwrap();
+        let source = json::Owned::from_bytes(br#"{"levelId":"a","name":"Study 23"}"#).unwrap();
+        let mut target=json::Owned::from_bytes(br#"{"levelId":"b","auto":"front","section":{"clipY":[-20,50]},"notes":[{"a":{"y":0},"b":{"y":8}}]}"#).unwrap();
+        let paste = CameraPaste::read(drawing.view(), target.view(), source.view());
+        paste.apply(target.edit());
+        let target = target.view();
+        assert!(!target.has(c"auto"));
+        assert_eq!(target.text(c"name"), c"Study 1");
+        assert_eq!(target.property(c"section.clipY").at(0).scalar_number(), 70.);
+        assert_eq!(
+            target.property(c"section.clipY").at(1).scalar_number(),
+            140.
+        );
+        assert_eq!(target.field(c"notes").at(0).field(c"a").num(c"y"), 90.);
+        assert_eq!(target.field(c"notes").at(0).field(c"b").num(c"y"), 98.);
     }
 }

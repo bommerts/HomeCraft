@@ -2783,25 +2783,17 @@ pub unsafe extern "C" fn render_media(
     job.options = options;
     job.walk = PlanRef::from_raw(walk).duplicate();
     let snapshot = recent_camera();
-    let recent: *mut Json = if pan && app().view.get() == PLAN_VIEW {
-        snapshot.as_ptr()
+    let recent = if pan && app().view.get() == PLAN_VIEW {
+        snapshot.view()
     } else {
-        null_mut()
+        PlanRef::empty()
     };
-    if !recent.is_null()
-        && camera_usable(recent)
-        && !is(
-            recent,
-            c"kind".as_ptr().cast_mut(),
-            c"orthographic".as_ptr().cast_mut(),
-        )
-    {
-        merge_fields(job.camera.as_mut_ptr(), recent);
-        job.view = camera_view_kind(recent);
-        let levels: *mut Json = get(job.model.as_mut_ptr(), c"levels".as_ptr().cast_mut());
-        for i in 0..count(levels) {
-            if is(recent, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                job.level = i;
+    if usable_camera(recent) && !recent.is(c"kind", c"orthographic") {
+        job.camera.edit().merge_from(recent);
+        job.view = view_for_camera(recent);
+        for (i, level) in job.model.view().field(c"levels").children().enumerate() {
+            if recent.is(c"levelId", level.id()) {
+                job.level = i as i32;
             }
         }
     } else {

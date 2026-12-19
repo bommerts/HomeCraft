@@ -2737,235 +2737,221 @@ pub unsafe extern "C" fn capture_camera(camera: *mut Json) {
     }
 }
 
+pub(crate) fn view_for_camera(cam: PlanRef<'_>) -> i32 {
+    let name = cam.text(c"view");
+    match name.to_bytes() {
+        b"floor-overview" => FLOOR_VIEW,
+        b"framing" => FRAME_VIEW,
+        _ if cam.is(c"kind", c"orthographic") => match cam.text(c"auto").to_bytes() {
+            b"front" | b"back" => FRONT_VIEW,
+            b"left" | b"right" => SIDE_VIEW,
+            _ => ISO_VIEW,
+        },
+        b"camera" => WALK_VIEW,
+        b"" if camera_range(cam) <= 1.01 => WALK_VIEW,
+        _ => ORBIT_VIEW,
+    }
+}
+
+fn camera_range(cam: PlanRef<'_>) -> f64 {
+    let height = cam.field(c"position").num(c"y") - cam.field(c"target").num(c"y");
+    hypot(
+        dist(
+            camera_plan_point(cam, c"position"),
+            camera_plan_point(cam, c"target"),
+        ),
+        height,
+    )
+}
+
+pub(crate) fn usable_camera(cam: PlanRef<'_>) -> bool {
+    cam.field(c"position").kind() == OBJECT
+        && cam.field(c"target").kind() == OBJECT
+        && (1e-5..=100_000_000.).contains(&camera_range(cam))
+}
+
+/// # Safety
+/// The camera is readable or null for this call.
 #[no_mangle]
 pub unsafe extern "C" fn camera_view_kind(cam: *mut Json) -> i32 {
-    if is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"floor-overview".as_ptr().cast_mut(),
-    ) {
-        return FLOOR_VIEW;
-    }
-    if is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"framing".as_ptr().cast_mut(),
-    ) {
-        return FRAME_VIEW;
-    }
-    if is(
-        cam,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    ) {
-        if (is(
-            cam,
-            c"auto".as_ptr().cast_mut(),
-            c"front".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                cam,
-                c"auto".as_ptr().cast_mut(),
-                c"back".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            return FRONT_VIEW;
-        }
-        if (is(
-            cam,
-            c"auto".as_ptr().cast_mut(),
-            c"right".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-            || (is(
-                cam,
-                c"auto".as_ptr().cast_mut(),
-                c"left".as_ptr().cast_mut(),
-            ) as i32)
-                != 0
-        {
-            return SIDE_VIEW;
-        }
-        return ISO_VIEW;
-    }
-    if is(
-        cam,
-        c"view".as_ptr().cast_mut(),
-        c"camera".as_ptr().cast_mut(),
-    ) {
-        return WALK_VIEW;
-    }
-    if (*text(cam, c"view".as_ptr().cast_mut())) != 0 {
-        return ORBIT_VIEW;
-    }
-    let dy: f64 = num(
-        get(cam, c"position".as_ptr().cast_mut()),
-        c"y".as_ptr().cast_mut(),
-    ) - num(
-        get(cam, c"target".as_ptr().cast_mut()),
-        c"y".as_ptr().cast_mut(),
-    );
-    return if hypot(
-        dist(
-            camera_xz(cam, c"position".as_ptr().cast_mut()),
-            camera_xz(cam, c"target".as_ptr().cast_mut()),
-        ),
-        dy,
-    ) <= 1.01f64
-    {
-        WALK_VIEW
-    } else {
-        ORBIT_VIEW
-    };
+    view_for_camera(unsafe { PlanRef::from_raw(cam) })
 }
 
+/// # Safety
+/// The camera is readable or null for this call.
 #[no_mangle]
 pub unsafe extern "C" fn camera_usable(cam: *mut Json) -> bool {
-    let a: *mut Json = get(cam, c"position".as_ptr().cast_mut());
-    let b: *mut Json = get(cam, c"target".as_ptr().cast_mut());
-    if a.is_null() || b.is_null() || (*a).kind != OBJECT || (*b).kind != OBJECT {
-        return false;
-    }
-    let range: f64 = hypot(
-        dist(
-            camera_xz(cam, c"position".as_ptr().cast_mut()),
-            camera_xz(cam, c"target".as_ptr().cast_mut()),
-        ),
-        num(a, c"y".as_ptr().cast_mut()) - num(b, c"y".as_ptr().cast_mut()),
-    );
-    return (fpclassify(2, 1, -1i32, -2i32, 0, range as f64) <= 0
-        && range >= 1e-05f64
-        && range <= 100000000.0f64);
+    usable_camera(unsafe { PlanRef::from_raw(cam) })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
-    if get(camera, c"position".as_ptr().cast_mut()).is_null()
-        || get(camera, c"target".as_ptr().cast_mut()).is_null()
-    {
-        return false;
+/// Keep all model reads and lens fitting independent of the editor.
+/// A rejected pose never replaces the previous lens.
+struct LensPose {
+    lens: json::Owned,
+    kind: i32,
+    level: Option<i32>,
+    section: bool,
+    eye: f64,
+    center: V,
+    yaw: f64,
+    pitch: f64,
+    fov: f64,
+    distance: f64,
+    range: f64,
+}
+
+impl LensPose {
+    fn from_snapshot(
+        mut lens: json::Owned,
+        lib: PlanRef<'_>,
+        drawing: PlanRef<'_>,
+        aspect: f64,
+    ) -> Option<Self> {
+        let cam = lens.view();
+        if !cam.has(c"position") || !cam.has(c"target") {
+            return None;
+        }
+        let section = cam.has(c"section");
+        if section && cam.option(c"fit", true) {
+            fit_section_view(lens.edit(), model_extent(lib, drawing), aspect);
+        }
+        let cam = lens.view();
+        let position = camera_plan_point(cam, c"position");
+        let target = camera_plan_point(cam, c"target");
+        let d = sub(position, target);
+        let y = cam.field(c"position").num(c"y");
+        let target_y = cam.field(c"target").num(c"y");
+        let h = y - target_y;
+        let range = hypot(length(d), h);
+        if !(1e-5..=100_000_000.).contains(&range) {
+            return None;
+        }
+        let kind = view_for_camera(cam);
+        let walk = kind == WALK_VIEW;
+        let levels = drawing.field(c"levels");
+        let level = (0..levels.count()).find(|&i| cam.is(c"levelId", levels.at(i).id()));
+        let fov = clamp(cam.number(c"fov", if walk { 55. } else { 49. }), 5., 150.);
+        let distance = if cam.is(c"kind", c"orthographic") {
+            clamp(cam.number(c"fov", range * 1.04) / 1.04, 1., 100_000_000.)
+        } else {
+            fmax(1., range)
+        };
+        let vertical = std::f64::consts::FRAC_PI_2 - 1e-5;
+        Some(Self {
+            lens,
+            kind,
+            level,
+            section,
+            eye: if walk { y } else { target_y },
+            center: if walk { position } else { target },
+            yaw: atan2(d.x, d.y),
+            pitch: clamp(atan2(h, length(d)), -vertical, vertical),
+            fov,
+            distance,
+            range,
+        })
     }
-    let lens: *mut Json = copy(camera);
-    if !get(lens, c"section".as_ptr().cast_mut()).is_null()
-        && (option(lens, c"fit".as_ptr().cast_mut(), true) as i32) != 0
-    {
-        let extent = model_extent(
+}
+
+/// # Safety
+/// Run on the current editor thread with exclusive access to its active
+/// lens. The drawing, walking surfaces and scene library must be live.
+pub(crate) unsafe fn use_lens(lens: json::Owned) -> bool {
+    let aspect = if app().height.get() > 0 {
+        f64::from(app().width.get()) / f64::from(app().height.get())
+    } else {
+        1.5
+    };
+    let Some(pose) = (unsafe {
+        LensPose::from_snapshot(
+            lens,
             PlanRef::from_raw(scene_library().data),
             PlanRef::from_raw(plan()),
-        );
-        fit_section_view(
-            PlanEdit::from_raw(lens),
-            extent,
-            if app().height.get() > 0 {
-                ((app().width.get() as f64) / (app().height.get() as f64))
-            } else {
-                1.5f64
-            },
-        );
-    }
-    let a: *mut Json = get(lens, c"position".as_ptr().cast_mut());
-    let b: *mut Json = get(lens, c"target".as_ptr().cast_mut());
-    let q: V = camera_xz(lens, c"position".as_ptr().cast_mut());
-    let target: V = camera_xz(lens, c"target".as_ptr().cast_mut());
-    let d: V = sub(q, target);
-    let h: f64 = num(a, c"y".as_ptr().cast_mut()) - num(b, c"y".as_ptr().cast_mut());
-    let r: f64 = hypot(length(d), h);
-    if (!(fpclassify(2, 1, -1i32, -2i32, 0, r as f64) <= 0) || r < 1e-05f64 || r > 100000000.0f64) {
-        drop(lens);
+            aspect,
+        )
+    }) else {
         return false;
-    }
-    let ortho: bool = is(
-        lens,
-        c"kind".as_ptr().cast_mut(),
-        c"orthographic".as_ptr().cast_mut(),
-    );
-    app().view.set(camera_view_kind(lens));
-    let walk: bool = app().view.get() == WALK_VIEW;
-    clear_camera();
-    app().lens.set(lens);
-    if !get(lens, c"section".as_ptr().cast_mut()).is_null() {
+    };
+    app().view.set(pose.kind);
+    unsafe { clear_camera() };
+    app().lens.set(pose.lens.into_raw());
+    if pose.section {
         app().fit_aspect.set(canvas_aspect());
     }
-    let levels: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(levels) {
-            if is(lens, c"levelId".as_ptr().cast_mut(), id(at(levels, i))) {
-                app().level.set(i);
-                break 'cycle1;
-            }
-            i += 1;
-        }
+    if let Some(level) = pose.level {
+        app().level.set(level);
     }
-    app().walk_base.set(if (walk as i32) != 0 {
-        walk_base_at(plan(), floor_data(), q)
+    let base = if pose.kind == WALK_VIEW {
+        unsafe { walk_base_at(plan(), floor_data(), pose.center) }
     } else {
-        num(floor_data(), c"elevation".as_ptr().cast_mut())
-    });
-    app().eye.set(num(
-        if (walk as i32) != 0 { a } else { b },
-        c"y".as_ptr().cast_mut(),
-    ));
-    app()
-        .target
-        .set(if (walk as i32) != 0 { q } else { target });
-    app().yaw.set(atan2(d.x, d.y));
-    app().pitch.set(clamp(
-        atan2(h, length(d)),
-        (-3.141592653589793f64) / 2.0f64 + 1e-05f64,
-        3.141592653589793f64 / 2.0f64 - 1e-05f64,
-    ));
-    app().fov.set(clamp(
-        number(
-            lens,
-            c"fov".as_ptr().cast_mut(),
-            (if (walk as i32) != 0 { 55 } else { 49 }) as f64,
-        ),
-        5.0f64,
-        150.0f64,
-    ));
-    app().distance.set(if (ortho as i32) != 0 {
-        clamp(
-            number(lens, c"fov".as_ptr().cast_mut(), r * 1.04f64) / 1.04f64,
-            1.0f64,
-            100000000.0f64,
-        )
-    } else {
-        fmax(1.0f64, r)
-    });
-    app().focus_length.set(r);
+        unsafe { PlanRef::from_raw(floor_data()) }.num(c"elevation")
+    };
+    app().walk_base.set(base);
+    app().eye.set(pose.eye);
+    app().target.set(pose.center);
+    app().yaw.set(pose.yaw);
+    app().pitch.set(pose.pitch);
+    app().fov.set(pose.fov);
+    app().distance.set(pose.distance);
+    app().focus_length.set(pose.range);
     if !app().printing.get() {
-        nav_reset();
+        unsafe { nav_reset() };
     }
     app().rebuild.set(true);
-    return true;
+    true
 }
 
+/// # Safety
+/// On the editor thread, lend a readable camera until copied. It can
+/// be the old lens itself. The current drawing and scene must be live.
+#[no_mangle]
+pub unsafe extern "C" fn apply_camera(camera: *mut Json) -> bool {
+    let Some(lens) = unsafe { PlanRef::from_raw(camera) }.duplicate() else {
+        return false;
+    };
+    unsafe { use_lens(lens) }
+}
+
+/// # Safety
+/// Called on the editor thread with a live drawing. The camera is
+/// readable through the initial copy. Tool and view changes may reenter.
 #[no_mangle]
 pub unsafe extern "C" fn open_camera(cam: *mut Json) -> bool {
-    if !camera_usable(cam) {
+    let Some(mark) = DrawingMark::capture() else {
+        return false;
+    };
+    let cam = unsafe { PlanRef::from_raw(cam) };
+    if !usable_camera(cam) {
         return false;
     }
-    let snapshot: *mut Json = copy(cam);
-    let old_level: i32 = app().level.get();
-    set_tool(SELECT_TOOL);
+    let Some(mut snapshot) = cam.duplicate() else {
+        return false;
+    };
+    let kind = view_for_camera(snapshot.view());
+    let old_level = app().level.get();
+    unsafe { set_tool(SELECT_TOOL) };
+    if !mark.same_drawing() {
+        return false;
+    }
     if view_count() != 0 {
-        let accepted: bool = view_open(camera_view_kind(snapshot), snapshot, true);
-        drop(snapshot);
-        return accepted;
+        return unsafe { view_open(kind, snapshot.as_mut_ptr(), true) };
     }
-    show_view(camera_view_kind(snapshot));
-    let ok: bool = apply_camera(snapshot);
-    drop(snapshot);
+    unsafe { show_view(kind) };
+    if !mark.same_drawing() {
+        return false;
+    }
+    let ok = unsafe { use_lens(snapshot) };
     if old_level != app().level.get() {
-        select_one(null_mut::<Json>());
-        refresh();
+        unsafe {
+            select_one(null_mut());
+            refresh();
+        }
     }
-    update_ui();
-    redraw();
-    return ok;
+    unsafe {
+        update_ui();
+        redraw();
+    }
+    ok
 }
 
 // OpenGL returns RGBA bytes. GDI uses BGRA. The original monochrome
@@ -3144,6 +3130,30 @@ pub unsafe extern "C" fn draw_camera(dest: *mut c_void, r: tagRECT, camera: *mut
 #[cfg(test)]
 mod display_tests {
     use super::*;
+
+    #[test]
+    fn a_lens_does_not_borrow_the_saved_camera_or_an_unusable_focus() {
+        let drawing =
+            json::Owned::from_bytes(br#"{"levels":[{"id":"first"},{"id":"top"}]}"#).unwrap();
+        let cam=json::Owned::from_bytes(br#"{"levelId":"top","view":"camera","position":{"x":15,"y":8,"z":4},"target":{"x":15,"y":8,"z":4}}"#).unwrap();
+        assert!(!usable_camera(cam.view()));
+        assert!(LensPose::from_snapshot(
+            cam.view().duplicate().unwrap(),
+            PlanRef::empty(),
+            drawing.view(),
+            1.5
+        )
+        .is_none());
+        let mut copy = cam.view().duplicate().unwrap();
+        copy.edit().field(c"target").set_number(c"x", 51.);
+        assert!(usable_camera(copy.view()));
+        let pose = LensPose::from_snapshot(copy, PlanRef::empty(), drawing.view(), 1.5).unwrap();
+        assert_eq!(pose.kind, WALK_VIEW);
+        assert_eq!(pose.level, Some(1));
+        assert_eq!(pose.range, 36.);
+        assert_eq!(pose.lens.view().field(c"target").num(c"x"), 51.);
+        assert_eq!(cam.view().field(c"target").num(c"x"), 15.);
+    }
 
     #[test]
     fn section_ink_and_xray_priorities_are_unchanged() {

@@ -9977,7 +9977,7 @@ unsafe fn camera_plan(d: *mut Draw) {
         'cycle1: while i < count(cams) {
             {
                 let c: *mut Json = at(cams, i);
-                if !camera_on_floor(c)
+                if !camera_on_level(PlanRef::from_raw(c), PlanRef::from_raw(floor_data()))
                     || (get(c, c"section".as_ptr().cast_mut()).is_null()
                         && (!is(
                             c,
@@ -13625,7 +13625,6 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         && app().variant.get() >= CAM_PLACE
         && app().variant.get() <= CAM_WALL
     {
-        let mut edge: [V; 2] = [V::default(); 2];
         let a: V = if app().drag.get() == 1 {
             app().start.get()
         } else {
@@ -13636,15 +13635,21 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
         } else {
             a
         };
-        let preview: *mut Json = camera_preview(app().variant.get(), a, b, &raw mut edge as *mut V);
-        if !preview.is_null() {
-            if app().variant.get() == CAM_WALL {
-                segment(&raw mut d, edge[0], edge[1], PALETTE.get().line, 4);
+        if let Some(mut preview) = preview_camera(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+            PlanRef::from_raw(floor_data()),
+            FaceView::from_raw(app().faces.as_ptr()),
+            app().variant.get(),
+            a,
+            b,
+        ) {
+            if let Some([a, b]) = preview.edge {
+                segment(&raw mut d, a, b, PALETTE.get().line, 4);
             }
             d.selected = true;
-            camera_marker(&raw mut d, preview, true);
+            camera_marker(&raw mut d, preview.row.as_mut_ptr(), true);
             d.selected = false;
-            drop(preview);
         }
     }
     if (plane_pending() as i32) != 0
@@ -14412,20 +14417,17 @@ pub unsafe extern "C" fn render_plan(dc: *mut c_void) {
                 && !get(app().sel.get(), c"position".as_ptr().cast_mut()).is_null()
                 && !get(app().sel.get(), c"target".as_ptr().cast_mut()).is_null()
             {
-                let draft: *mut Json = copy(app().sel.get());
-                if camera_drag(
-                    draft,
-                    app().handle.get(),
-                    a,
-                    b,
-                    app().drag_shift.get(),
-                    true,
-                ) {
-                    d.selected = true;
-                    camera_marker(&raw mut d, draft, true);
-                    d.selected = false;
+                let camera = PlanRef::from_raw(app().sel.get());
+                if let Some(change) =
+                    CameraMove::between(camera, app().handle.get(), a, b, app().drag_shift.get())
+                {
+                    if let Some(mut draft) = camera.duplicate() {
+                        change.preview(draft.edit());
+                        d.selected = true;
+                        camera_marker(&raw mut d, draft.as_mut_ptr(), true);
+                        d.selected = false;
+                    }
                 }
-                drop(draft);
             } else if selection_count() == 1
                 && movable_annotation(PlanRef::from_raw(plan()), app().sel.get()).is_some()
             {
