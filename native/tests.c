@@ -11622,6 +11622,120 @@ static void test_drag_copy(void) {
     app.clipboard = clip;
     release_doc(&app.doc);
 }
+static LRESULT CALLBACK change_plan_at_capture(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR test,
+                                               DWORD_PTR data) {
+    bool *called = (bool *)data;
+    if (msg == WM_CAPTURECHANGED && !*called) {
+        *called = true;
+        Json *rows = get(plan(), "objects"), *obj = at(rows, 0);
+        CHECK(obj && app.sel == obj);
+        if (test == 7)
+            CHECK(app.drag && h != app.canvas);
+        else
+            CHECK(!app.drag && h == app.canvas);
+        switch (test) {
+        case 1:
+            remove_at(rows, 0);
+            break;
+        case 2: {
+            Json *replacement = copy(obj);
+            remove_at(rows, 0);
+            CHECK(push(rows, replacement));
+            select_one(replacement);
+            break;
+        }
+        case 3:
+        case 7:
+            setnum(obj, "width", 77);
+            break;
+        case 4:
+            app.drag = 1;
+            app.start = v(920, 925);
+            app.handle = GRIP_MOVE;
+            break;
+        case 5:
+            cancel_drag();
+            break;
+        case 6:
+            setnum(settings(plan()), "northAngle", 71);
+            CHECK(commit(&app.doc));
+            break;
+        }
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+static void test_plan_capture_changes(void) {
+    HWND old = app.canvas;
+    HWND canvas = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 800, 600, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    HWND other = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 200, 100, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(canvas && other && !IsWindowVisible(canvas) && !IsWindowVisible(other));
+    app.canvas = canvas;
+    Json *prefs = app.prefs;
+    app.prefs = node(OBJECT);
+    for (UINT_PTR test = 1; test <= 10; ++test) {
+        CHECK(load_doc(&app.doc, empty_plan()));
+        app.level = 0;
+        app.view = PLAN_VIEW;
+        app.zoom = 2;
+        app.center = v(100, 100);
+        app.width = 800;
+        app.height = 600;
+        set_tool(SELECT_TOOL);
+        Json *obj = new_item(plan(), floor_data(), get(get(app.lib.data, "items"), "furn-armchair"), v(100, 100), 0);
+        CHECK(obj);
+        setnum(obj, "width", 40);
+        setnum(obj, "depth", 30);
+        CHECK(commit(&app.doc));
+        int prior = app.doc.current;
+        select_one(obj);
+        bool called = false;
+        HWND observe = test == 7 ? other : canvas;
+        if (test <= 7)
+            CHECK(SetWindowSubclass(observe, change_plan_at_capture, test, (DWORD_PTR)&called));
+        if (test == 7)
+            SetCapture(other);
+        process_pointer(WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(440, 330));
+        if (test != 7) {
+            CHECK(app.drag == 1 && app.handle == GRIP_CORNER + 2 && GetCapture() == canvas);
+            process_pointer(WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(458, 364));
+            if (test == 8)
+                SetCapture(other);
+            if (test == 9)
+                setnum(obj, "width", 77);
+            process_pointer(WM_LBUTTONUP, 0, MAKELPARAM(460, 370));
+        }
+        if (test <= 7)
+            CHECK(called && RemoveWindowSubclass(observe, change_plan_at_capture, test));
+        if (test == 8) {
+            CHECK(GetCapture() == other);
+            ReleaseCapture();
+        }
+        CHECK(!GetCapture());
+        if (test == 4)
+            CHECK(app.drag == 1 && app.handle == GRIP_MOVE && app.start.x == 920 && app.start.y == 925);
+        else
+            CHECK(!app.drag);
+        CHECK(app.doc.current == prior + (test == 6 || test == 10));
+        Json *current = at(get(plan(), "objects"), 0);
+        if (test == 1) {
+            CHECK(!current && !app.sel);
+        } else {
+            CHECK(current && app.sel == current);
+            CLOSE_TO(num(current, "width"), test == 10 ? 50 : (test == 3 || test == 7 || test == 9 ? 77 : 40));
+            CLOSE_TO(num(current, "depth"), test == 10 ? 50 : 30);
+        }
+        cancel_drag();
+        select_one(NULL);
+        release_doc(&app.doc);
+    }
+    drop(app.prefs);
+    app.prefs = prefs;
+    app.canvas = old;
+    CHECK(DestroyWindow(canvas) && DestroyWindow(other));
+}
+
+
 static void test_plan_grips(void) {
 
     CHECK(load_doc(&app.doc, empty_plan()));
@@ -26498,6 +26612,7 @@ static void desktop_tests(Json *lib) {
     test_model_placement();
     test_drag_copy();
     test_plan_grips();
+    test_plan_capture_changes();
     test_editor_gestures();
     test_tool_steps();
     test_wall_topology();

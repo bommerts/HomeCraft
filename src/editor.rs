@@ -3063,6 +3063,11 @@ pub unsafe extern "C" fn finish_line(a: V, b: V) {
     let l: *mut i8 = level_id();
     let mut ok: bool = true;
     if t == SELECT_TOOL {
+        if selection_count() > 0 && unsafe { HeldSelection::read() }.is_none() {
+            unsafe { select_one(null_mut()) };
+            app().drag_copy.set(false);
+            return;
+        }
         let copying: bool = app().drag_copy.get();
         app().drag_copy.set(false);
         if dist(a, b) * tool_zoom() >= 2.0f64 {
@@ -3665,6 +3670,7 @@ pub unsafe extern "C" fn place_at(pos: V) {
 
 #[no_mangle]
 pub unsafe extern "C" fn cancel_drag() {
+    retire_press();
     clear_paint_hover();
     app().press_button.set(0u32);
     app().chorded.set(false);
@@ -3766,14 +3772,24 @@ pub unsafe extern "C" fn cancel_drag() {
     reset_wiring();
     app().clear_typed();
     app().handle.set(0);
-    if GetCapture() == app().canvas.get() || GetCapture() == app().gl.get() {
-        ReleaseCapture();
-    }
+    release_editor_capture();
     redraw();
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pointer_motion(raw: V, keys: u64) {
+    if !editor_available() {
+        return;
+    }
+    if app().tool.get() == SELECT_TOOL
+        && !app().sel.get().is_null()
+        && unsafe { with_selected(|row| row.is_null()) }
+    {
+        // A previous command may already have removed the active item.
+        unsafe { select_one(null_mut()) };
+        PointerDispatch::current().discard();
+        return;
+    }
     if app().view.get() == PLAN_VIEW
         && (note_body(app().variant.get()) as i32) != 0
         && app().edit_mode.get() == 0
@@ -4186,9 +4202,8 @@ pub unsafe extern "C" fn abort_pointer() {
     }
     if app().drag.get() == 4 || app().drag.get() == 2 {
         app().drag.set(0);
-        if GetCapture() == app().canvas.get() || GetCapture() == app().gl.get() {
-            ReleaseCapture();
-        }
+        retire_press();
+        release_editor_capture();
     } else {
         cancel_drag();
     }
@@ -4490,13 +4505,10 @@ pub extern "C" fn screen_angle(a: V, b: V) -> f64 {
     );
 }
 
-unsafe fn release_wall_press() {
-    app().drag.set(0);
+unsafe fn release_wall_press() -> bool {
     app().chain_press.set(false);
     app().clear_typed();
-    if GetCapture() == app().canvas.get() {
-        ReleaseCapture();
-    }
+    unsafe { PointerDispatch::release(app().canvas.get(), app().drag.get()) }
 }
 
 #[repr(C)]
@@ -4849,7 +4861,9 @@ pub unsafe extern "C" fn wall_coordinates() -> bool {
     if dist(start, b) < 0.5f64 {
         b = add(start, v(120.0f64, 0.0f64));
     }
-    release_wall_press();
+    if !release_wall_press() {
+        return true;
+    }
     if (enter_location(0, &raw mut start, &raw mut b) as i32) != 0 && dist(start, b) > 1e-06f64 {
         chain_end(b, true);
     }
@@ -4873,7 +4887,9 @@ pub unsafe extern "C" fn typed_length() {
     };
     let end: V = add(app().start.get(), mul(dir, len));
     if chain_tool() {
-        release_wall_press();
+        if !release_wall_press() {
+            return;
+        }
         chain_end(end, true);
         app().chain_next.set(false);
     } else {
@@ -4882,13 +4898,252 @@ pub unsafe extern "C" fn typed_length() {
     }
 }
 
+// Windows sends focus and capture notifications synchronously. Remember
+// identities and content, never borrows, while another handler can edit the
+// scene. Each new press or cancellation retires the previous dispatch.
+thread_local! {
+    static PRESS_SEQUENCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static HELD_SELECTION: std::cell::Cell<Option<HeldSelection>> = const { std::cell::Cell::new(None) };
+}
+
+fn retire_press() {
+    PRESS_SEQUENCE.set(PRESS_SEQUENCE.get().wrapping_add(1));
+    HELD_SELECTION.set(None);
+}
+
+#[derive(PartialEq, Eq)]
+struct HeldSelection {
+    drawing: Option<DrawingMark>,
+    rows: Vec<(*mut Json, u64)>,
+}
+
+impl HeldSelection {
+    /// # Safety
+    /// The editor thread owns the active drawing and preview roots. The
+    /// selection itself may be stale, so find each row via its owner.
+    unsafe fn read() -> Option<Self> {
+        let (drawing, references, preview) = unsafe {
+            (
+                PlanRef::from_raw(plan()),
+                PlanRef::from_raw(app().room_refs.get()),
+                PlanRef::from_raw(app().preview_member.get()),
+            )
+        };
+        let mut rows = Vec::with_capacity(app().selection_len());
+        for i in 0..selection_count() {
+            let id = selected_at(i);
+            let row = live_selection(drawing, references, preview, id);
+            if row.is_null() {
+                return None;
+            }
+            rows.push((id, row.stamp(0)));
+        }
+        Some(Self {
+            drawing: DrawingMark::capture(),
+            rows,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PointerDispatch {
+    sequence: u64,
+    mark: Option<DrawingMark>,
+    window: *mut c_void,
+    view: i32,
+    tool: i32,
+    variant: i32,
+    mode: i32,
+    drag: i32,
+    handle: i32,
+    button: u32,
+    sketch: *mut Json,
+    options: *mut Json,
+    wire: *mut Json,
+}
+
+impl PointerDispatch {
+    fn current() -> Self {
+        let editor = app();
+        let view = editor.view.get();
+        Self {
+            sequence: PRESS_SEQUENCE.get(),
+            mark: DrawingMark::capture(),
+            window: if view == PLAN_VIEW {
+                editor.canvas.get()
+            } else {
+                editor.gl.get()
+            },
+            view,
+            tool: editor.tool.get(),
+            variant: editor.variant.get(),
+            mode: editor.edit_mode.get(),
+            drag: editor.drag.get(),
+            handle: editor.handle.get(),
+            button: editor.press_button.get(),
+            sketch: editor.sketch.get(),
+            options: editor.tool_options.get(),
+            wire: editor.wire_press.get(),
+        }
+    }
+
+    fn selection_drag(self) -> bool {
+        self.view == PLAN_VIEW
+            && self.tool == SELECT_TOOL
+            && self.mode == 0
+            && matches!(self.drag, 1 | DRAG_CONNECTION)
+    }
+
+    /// # Safety
+    /// The native window belongs to this editor thread. No borrowed
+    /// drawing or message data may be held across the focus change.
+    unsafe fn focus(window: *mut c_void) -> bool {
+        let original = Self::current();
+        if window != original.window {
+            return false;
+        }
+        if window.is_null() {
+            return true;
+        }
+        unsafe { SetFocus(window) };
+        original == Self::current()
+    }
+
+    /// # Safety
+    /// The editor thread owns both views. The operation can dispatch a
+    /// notification to the previous owner, including a nested mouse press.
+    unsafe fn acquire(window: *mut c_void) {
+        let before = Self::current();
+        if before.window != window || before.drag == 0 {
+            return;
+        }
+        let held = if before.selection_drag() {
+            let Some(target) = (unsafe { HeldSelection::read() }) else {
+                unsafe { select_one(null_mut()) };
+                before.discard();
+                return;
+            };
+            Some(target)
+        } else {
+            None
+        };
+        if !window.is_null() {
+            unsafe { SetCapture(window) };
+            if PRESS_SEQUENCE.get() != before.sequence {
+                return;
+            }
+            if before != Self::current() || unsafe { GetCapture() } != window {
+                before.discard();
+                return;
+            }
+            if let Some(target) = &held {
+                let current = unsafe { HeldSelection::read() };
+                if current.is_none() {
+                    unsafe { select_one(null_mut()) };
+                }
+                if current.as_ref() != Some(target) {
+                    before.discard();
+                    return;
+                }
+            }
+        }
+        HELD_SELECTION.set(held);
+    }
+
+    fn discard(self) {
+        // A nested press owns its own capture, even on the same window.
+        if self.sequence != PRESS_SEQUENCE.get() || app().drag.get() != self.drag {
+            return;
+        }
+        retire_press();
+        app().drag.set(0);
+        app().press_button.set(0);
+        app().handle.set(0);
+        app().drag_copy.set(false);
+        if self.drag == DRAG_CONNECTION {
+            reset_wiring();
+        }
+        release_if_owned(self.window);
+    }
+
+    /// # Safety
+    /// Retire the old drag before notifying Windows. The active editor
+    /// and its roots must be available again on return from the callback.
+    unsafe fn release(window: *mut c_void, drag: i32) -> bool {
+        let before = Self::current();
+        if before.window != window || before.drag != drag {
+            return false;
+        }
+        let saved = HELD_SELECTION.take();
+        let held = if before.selection_drag() {
+            let current = unsafe { HeldSelection::read() };
+            if current.is_none() {
+                unsafe { select_one(null_mut()) };
+            }
+            if current.is_none() || (saved.is_some() && current != saved) {
+                before.discard();
+                return false;
+            }
+            current
+        } else {
+            None
+        };
+        app().drag.set(0);
+        let released = Self { drag: 0, ..before };
+        if !window.is_null() {
+            let owner = unsafe { GetCapture() };
+            if !owner.is_null() && owner != window {
+                return false;
+            }
+            release_if_owned(window);
+            if PRESS_SEQUENCE.get() != before.sequence || app().drag.get() != 0 {
+                return false;
+            }
+        }
+        if held.is_some() {
+            let current = unsafe { HeldSelection::read() };
+            if current.is_none() {
+                unsafe { select_one(null_mut()) };
+            }
+            if current != held {
+                app().drag_copy.set(false);
+                app().handle.set(0);
+                if drag == DRAG_CONNECTION {
+                    reset_wiring();
+                }
+                return false;
+            }
+        }
+        Self::current() == released && (window.is_null() || unsafe { GetCapture() }.is_null())
+    }
+}
+
+/// Windows treats the handle as an opaque identity. Only release the
+/// caller thread's capture if the requested editor surface still owns it.
+fn release_if_owned(window: *mut c_void) {
+    if !window.is_null() && unsafe { GetCapture() } == window {
+        // SAFETY: this thread owns capture. No editor borrows or locks
+        // are held while Windows delivers WM_CAPTURECHANGED.
+        unsafe { ReleaseCapture() };
+    }
+}
+
+fn release_editor_capture() {
+    let owner = unsafe { GetCapture() };
+    if owner == app().canvas.get() || owner == app().gl.get() {
+        release_if_owned(owner);
+    }
+}
+
+/// # Safety
+/// The editor thread owns the active views and document. Native calls can
+/// synchronously dispatch messages and change either before returning.
 #[no_mangle]
 pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
-    let h: *mut c_void = if app().view.get() == PLAN_VIEW {
-        app().canvas.get()
-    } else {
-        app().gl.get()
-    };
+    if !editor_available() {
+        return;
+    }
+    let h = PointerDispatch::current().window;
     let pixel: V = v(
         (((((pos as u64) & 65535u64) as u16) as i16) as i32) as f64,
         ((((((pos as u64) >> 16) & 65535u64) as u16) as i16) as i32) as f64,
@@ -4982,6 +5237,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         abort_pointer();
     }
     if down {
+        retire_press();
         if msg == 515u32 && (app().deselected.get() as i32) != 0 {
             app().deselected.set(false);
             return;
@@ -4996,7 +5252,9 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         app().press_moved.set(false);
         app().press_alt.set(keydown(18));
         if msg == 516u32 && app().view.get() == PLAN_VIEW {
-            SetFocus(h);
+            if !PointerDispatch::focus(h) {
+                return;
+            }
             if cad_picking() {
                 set_tool(SELECT_TOOL);
                 return;
@@ -5017,7 +5275,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             }
             app().drag.set(4);
             app().last.set(pixel);
-            SetCapture(h);
+            PointerDispatch::acquire(h);
             return;
         }
     } else if (up as i32) != 0 && app().drag.get() != 0 && app().press_button.get() != button {
@@ -5046,9 +5304,8 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             pointer_motion(app().mouse.get(), keys);
         } else {
             if msg == 517u32 {
-                app().drag.set(0);
-                if GetCapture() == h {
-                    ReleaseCapture();
+                if !PointerDispatch::release(h, 4) {
+                    return;
                 }
                 if (draws as i32) != 0 || !app().press_moved.get() {
                     if app().edit_mode.get() != 0 {
@@ -5162,8 +5419,9 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         {
             pointer_motion(app().mouse.get(), keys);
         }
-        app().drag.set(0);
-        ReleaseCapture();
+        if !PointerDispatch::release(h, drag) {
+            return;
+        }
         if drag == DRAG_NOTE {
             note_release(
                 app().mouse.get(),
@@ -5399,7 +5657,9 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         redraw();
         return;
     }
-    SetFocus(h);
+    if !PointerDispatch::focus(h) {
+        return;
+    }
     app().last.set(pixel);
     if ((t == BEAM && app().variant.get() == 0)
         || (frame_tool() as i32) != 0
@@ -5455,7 +5715,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                 app().end.set(value);
                 value
             });
-            SetCapture(h);
+            PointerDispatch::acquire(h);
             return;
         }
     }
@@ -5486,7 +5746,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             app().start.set(pixel);
         }
         app().drag.set(if msg == 519u32 { 2 } else { 3 });
-        SetCapture(h);
+        PointerDispatch::acquire(h);
         return;
     }
     if note_sketch() {
@@ -5512,7 +5772,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             });
             select_one(null_mut::<Json>());
             app().drag.set(1);
-            SetCapture(h);
+            PointerDispatch::acquire(h);
             redraw();
         }
         return;
@@ -5526,7 +5786,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             });
             select_one(null_mut::<Json>());
             app().drag.set(1);
-            SetCapture(h);
+            PointerDispatch::acquire(h);
             redraw();
         }
         return;
@@ -5548,7 +5808,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             run_click(app().mouse.get(), keys);
             if (first as i32) != 0 && !app().sketch.get().is_null() {
                 app().drag.set(DRAG_RUN);
-                SetCapture(h);
+                PointerDispatch::acquire(h);
             }
         }
         return;
@@ -5560,7 +5820,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             site_vertex(app().mouse.get(), keys);
             if !app().sketch.get().is_null() {
                 app().drag.set(DRAG_SITE);
-                SetCapture(h);
+                PointerDispatch::acquire(h);
             }
         }
         status();
@@ -5685,7 +5945,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         });
         app().snap_active.set(false);
         app().drag.set(1);
-        SetCapture(h);
+        PointerDispatch::acquire(h);
         redraw();
         return;
     }
@@ -5697,7 +5957,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         );
         if !app().wire_press.get().is_null() {
             app().drag.set(DRAG_CONNECTION);
-            SetCapture(h);
+            PointerDispatch::acquire(h);
         }
         return;
     }
@@ -5733,7 +5993,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
             });
             app().handle.set(GRIP_CONNECT);
             app().drag.set(DRAG_CONNECTION);
-            SetCapture(h);
+            PointerDispatch::acquire(h);
             redraw();
             return;
         }
@@ -5756,7 +6016,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                 app().end.set(value);
                 value
             });
-            SetCapture(h);
+            PointerDispatch::acquire(h);
             return;
         }
         if app().copy_mode.get() != 0 && ((selected(hit) as i32) != 0 || special == GRIP_MOVE) {
@@ -5767,7 +6027,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
                 value
             });
             app().drag.set(1);
-            SetCapture(h);
+            PointerDispatch::acquire(h);
             redraw();
             return;
         }
@@ -5866,7 +6126,7 @@ pub unsafe extern "C" fn process_pointer(mut msg: u32, keys: u64, pos: i64) {
         app().end.set(app().start.get());
     }
     app().drag.set(1);
-    SetCapture(h);
+    PointerDispatch::acquire(h);
     redraw();
 }
 
