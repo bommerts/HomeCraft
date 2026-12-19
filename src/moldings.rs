@@ -81,26 +81,29 @@ impl Runs {
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Clone, Default)]
 struct Section {
-    pub outline: [V; 64],
-    pub n: i32,
-    pub bottom: f64,
-    pub top: f64,
-    pub z: f64,
-    pub profile: *mut Json,
+    outline: Vec<V>,
+    bottom: f64,
+    top: f64,
+    z: f64,
 }
-impl Default for Section {
-    fn default() -> Self {
-        Self {
-            outline: [Default::default(); 64],
-            n: 0,
-            bottom: 0.0,
-            top: 0.0,
-            z: 0.0,
-            profile: null_mut(),
-        }
+
+#[derive(Clone, Copy)]
+enum Placement<'a> {
+    Room { tag: PlanRef<'a>, ceiling: f64 },
+    Path(f64),
+}
+
+impl<'a> TrimFloor<'a> {
+    fn placement(&self, index: i32, fallback: f64) -> Placement<'a> {
+        let tag = self
+            .faces
+            .room(index)
+            .map(|room| self.drawing.field(c"roomTags").resolve_child(room.tag))
+            .unwrap_or(PlanRef::empty());
+        let ceiling = low_ceiling(self.drawing, self.faces, index, fallback);
+        Placement::Room { tag, ceiling }
     }
 }
 
@@ -889,172 +892,134 @@ pub unsafe extern "C" fn room_low_ceiling(f: *mut Faces, index: i32, fallback: f
     )
 }
 
-unsafe fn section(s: *mut Scene, o: *mut Json, pl: *mut Json) -> Section {
-    let mut x: Section = Section::default();
-    let pr: *mut Json = profile_by_id((*s).lib, text(o, c"profile".as_ptr().cast_mut()));
-    let q: *mut Json = get(pr, c"pts".as_ptr().cast_mut());
-    if (pr.is_null()
-        || count(q) < 3
-        || count(q) > ((size_of::<[V; 64]>() / size_of::<V>()) as i32)
-        || num(pr, c"size".as_ptr().cast_mut()) <= 0.0f64)
-    {
-        return x;
-    }
-    let tag: *mut Json = (if !pl.is_null() {
-        null_mut::<Json>()
-    } else {
-        FaceView::from_raw((*s).faces)
-            .room((*s).room)
-            .map_or(null_mut(), |r| r.tag)
-    });
-    let cover: *mut Json = get(tag, c"wallCoverings".as_ptr().cast_mut());
-    let floor_z: f64 = if !pl.is_null() {
-        num(pl, c"height".as_ptr().cast_mut())
-    } else {
-        room_floor_offset(tag)
-    };
-    let ceiling: f64 = if !pl.is_null() {
-        floor_z
-    } else {
-        low_ceiling(
-            PlanRef::from_raw((*s).plan),
-            FaceView::from_raw((*s).faces),
-            (*s).room,
-            PlanRef::from_raw((*s).level).num(c"height"),
-        )
-    };
-    let crown: bool = is(o, c"type".as_ptr().cast_mut(), c"crown".as_ptr().cast_mut());
-    let offset: f64 = number(
-        o,
-        c"vOffset".as_ptr().cast_mut(),
-        if (is(o, c"type".as_ptr().cast_mut(), c"chair".as_ptr().cast_mut()) as i32) != 0 {
-            number(
-                get(settings((*s).plan), c"moldings".as_ptr().cast_mut()),
-                c"chairRailHeight".as_ptr().cast_mut(),
-                34.0f64,
-            )
-        } else {
-            0.0f64
-        },
-    );
-    x.z = if (crown as i32) != 0 {
-        (ceiling - offset)
-    } else {
-        (floor_z + offset)
-    };
-    let h: f64 = number(
-        o,
-        c"height".as_ptr().cast_mut(),
-        num(pr, c"size".as_ptr().cast_mut()),
-    );
-    let sy: f64 = h / num(pr, c"size".as_ptr().cast_mut());
-    if h <= 0.0f64 || h > 1200.0f64 {
-        return x;
-    }
-    let sx: f64 = if num(o, c"width".as_ptr().cast_mut()) > 0.0f64
-        && num(pr, c"depth".as_ptr().cast_mut()) > 0.0f64
-    {
-        (num(o, c"width".as_ptr().cast_mut()) / num(pr, c"depth".as_ptr().cast_mut()))
-    } else {
-        (if (is(
-            pr,
-            c"kind".as_ptr().cast_mut(),
-            c"crown".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
+impl MoldingSource<'_> {
+    fn section(self, item: PlanRef<'_>, placement: Placement<'_>) -> Option<Section> {
+        let profile = self.profile(item.text(c"profile"));
+        let points = profile.field(c"pts");
+        let size = profile.num(c"size");
+        let height = item.number(c"height", size);
+        if !(3..=64).contains(&points.count())
+            || !size.is_finite()
+            || size <= 0.
+            || !height.is_finite()
+            || height <= 0.
+            || height > 1200.
         {
+            return None;
+        }
+        let (floor, ceiling, coverings) = match placement {
+            Placement::Room { tag, ceiling } => {
+                (floor_adjustment(tag), ceiling, tag.field(c"wallCoverings"))
+            }
+            Placement::Path(z) => (z, z, PlanRef::empty()),
+        };
+        let crown = item.is(c"type", c"crown");
+        let offset = item.number(
+            c"vOffset",
+            if item.is(c"type", c"chair") {
+                self.chair_height()
+            } else {
+                0.
+            },
+        );
+        let z = if crown {
+            ceiling - offset
+        } else {
+            floor + offset
+        };
+        let sy = height / size;
+        let sx = if item.num(c"width") > 0. && profile.num(c"depth") > 0. {
+            item.num(c"width") / profile.num(c"depth")
+        } else if profile.is(c"kind", c"crown") {
             sy
         } else {
-            1.0f64
-        })
-    };
-    let mut lo: f64 = f64::INFINITY;
-    let mut hi: f64 = -(1e+300f64 as f32) as f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(q) {
-            {
-                let a: V = xy(at(q, i));
-                x.outline[i as usize] = v(a.x * sx, a.y * sy);
-                lo = fmin(lo, a.y * sy);
-                hi = fmax(hi, a.y * sy);
-            }
-            i += 1;
+            1.
+        };
+        let mut outline = Vec::with_capacity(points.count() as usize);
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for point in points.children() {
+            let q = point.xy();
+            let point = v(q.x * sx, q.y * sy);
+            lo = fmin(lo, point.y);
+            hi = fmax(hi, point.y);
+            outline.push(point);
         }
+        let bottom = z + if crown { lo - hi } else { 0. };
+        let top = z + if crown { 0. } else { hi - lo };
+        if matches!(placement, Placement::Room { .. })
+            && (bottom < floor - 0.01 || top > ceiling + 0.01)
+        {
+            return None;
+        }
+        let mut projection = 0.;
+        for cover in coverings.children() {
+            let y = band(cover, floor, ceiling);
+            if y.hi > bottom + 0.01 && y.lo < top - 0.01 {
+                projection = fmax(projection, cover.number(c"thickness", 0.375));
+            }
+        }
+        for p in &mut outline {
+            p.x += projection + item.num(c"hOffset");
+            p.y += z - if crown { hi } else { lo };
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return None;
+            }
+        }
+        Some(Section {
+            outline,
+            bottom,
+            top,
+            z,
+        })
     }
-    x.bottom = x.z
-        + (if (crown as i32) != 0 {
-            (lo - hi)
-        } else {
-            0.0f64
-        });
-    x.top = x.z
-        + (if (crown as i32) != 0 {
-            0.0f64
-        } else {
-            (hi - lo)
-        });
-    if pl.is_null() && (x.bottom < floor_z - 0.01f64 || x.top > ceiling + 0.01f64) {
-        return x;
-    }
-    let mut projection: f64 = 0.0f64;
-    {
-        let mut i: i32 = 0;
-        while i < count(cover) {
-            {
-                let c: *mut Json = at(cover, i);
-                let y: Range1 = band(PlanRef::from_raw(c), floor_z, ceiling);
-                if y.hi > x.bottom + 0.01f64 && y.lo < x.top - 0.01f64 {
-                    projection = fmax(
-                        projection,
-                        number(c, c"thickness".as_ptr().cast_mut(), 0.375f64),
-                    );
+
+    fn depth(self, path: PlanRef<'_>) -> f64 {
+        let mut depth = 0.5;
+        for item in path.field(c"items").children() {
+            if let Some(x) = self.section(item, Placement::Path(path.num(c"height"))) {
+                for point in x.outline {
+                    depth = fmax(depth, point.x);
                 }
             }
-            i += 1;
         }
+        clamp(depth, 0.5, 1200.)
     }
-    {
-        let mut i: i32 = 0;
-        while i < count(q) {
-            {
-                x.outline[i as usize].x += projection + num(o, c"hOffset".as_ptr().cast_mut());
-                x.outline[i as usize].y += x.z - (if (crown as i32) != 0 { hi } else { lo });
-            }
-            i += 1;
-        }
-    }
-    x.n = count(q);
-    x.profile = pr;
-    return x;
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn molding_depth(path: *mut Json) -> f64 {
-    let mut s: Scene = Scene {
-        lib: scene_library(),
-        plan: plan(),
-        ..Default::default()
-    };
-    let mut depth: f64 = 0.5f64;
-    let items: *mut Json = get(path, c"items".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(items) {
-            {
-                let mut x: Section = section(&raw mut s, at(items, i), path);
-                {
-                    let mut j: i32 = 0;
-                    while j < x.n {
-                        depth = fmax(depth, x.outline[j as usize].x);
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+impl Section {
+    fn covering(y: Range1, thickness: f64) -> Self {
+        Self {
+            outline: vec![
+                v(0., y.lo),
+                v(thickness, y.lo),
+                v(thickness, y.hi),
+                v(0., y.hi),
+            ],
+            bottom: y.lo,
+            top: y.hi,
+            z: 0.,
         }
     }
-    return clamp(depth, 0.5f64, 1200.0f64);
+}
+
+/// # Safety
+/// The path, drawing and library stay readable on the editor thread.
+#[no_mangle]
+pub unsafe extern "C" fn molding_depth(path: *mut Json) -> f64 {
+    if path.is_null() {
+        return 0.5;
+    }
+    let (source, path) = unsafe {
+        (
+            MoldingSource::new(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            ),
+            PlanRef::from_raw(path),
+        )
+    };
+    source.depth(path)
 }
 
 fn miter(a: V, b: V) -> V {
@@ -1075,207 +1040,174 @@ fn section_point(p: V, m: V, profile: V, z: f64) -> V3 {
     };
 }
 
-/* Clip ears of the profile to close concave trim at a cut. The profile's
-horizontal axis points away from the wall and its vertical axis points up. */
-
-unsafe fn cap_section(s: *mut Scene, x: *mut Section, p: V, normal: V, reverse: bool, rgb: u32) {
-    let mut ring: [i32; 64] = [0; 64];
-    let mut n: i32 = (*x).n;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            ring[i as usize] = i;
-            i += 1;
-        }
-    }
-    let z: f64 = num((*s).level, c"elevation".as_ptr().cast_mut());
-    'cycle2: while n > 2 {
-        let mut i: i32 = 0;
-        {
-            i = 0;
-            'cycle3: while i < n {
-                {
-                    let a: V = (*x).outline[ring[(((i + n) - 1) % n) as usize] as usize];
-                    let b: V = (*x).outline[ring[i as usize] as usize];
-                    let c: V = (*x).outline[ring[((i + 1) % n) as usize] as usize];
-                    if cross(sub(b, a), sub(c, a)) < 1e-10f64 {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    let mut ear: bool = true;
-                    {
-                        let mut j: i32 = 2;
-                        'cycle4: while j < n - 1 {
-                            {
-                                let q: V = (*x).outline[ring[((i + j) % n) as usize] as usize];
-                                if cross(sub(b, a), sub(q, a)) >= (-1e-09f64)
-                                    && cross(sub(c, b), sub(q, b)) >= (-1e-09f64)
-                                    && cross(sub(a, c), sub(q, c)) >= (-1e-09f64)
-                                {
-                                    ear = false;
-                                    break 'cycle4;
-                                }
-                            }
-                            j += 1;
-                        }
-                    }
-                    if !ear {
-                        {
-                            i += 1;
-                            continue 'cycle3;
-                        }
-                    }
-                    let first: V3 = section_point(p, normal, a, z);
-                    let mid: V3 = section_point(p, normal, b, z);
-                    let last: V3 = section_point(p, normal, c, z);
-                    (*s).triangle.emit(
-                        (*s).user,
-                        first,
-                        if (reverse as i32) != 0 { last } else { mid },
-                        if (reverse as i32) != 0 { mid } else { last },
-                        rgb,
-                    );
-                    memmove(
-                        (&raw mut ring as *mut i32).offset(i as isize) as *mut c_void,
-                        (&raw mut ring as *mut i32).offset((i + 1) as isize) as *mut c_void,
-                        (((n - i - 1) as usize) * size_of::<i32>()),
-                    );
-                    break 'cycle3;
-                }
-                i += 1;
+// Remove one ear at a time, retaining the winding used by the model exporter.
+// Build once per profile, then reuse the cap for every break along the wall.
+fn cap_triangles(outline: &[V]) -> Vec<[V; 3]> {
+    let mut ring = outline.to_vec();
+    let mut triangles = Vec::new();
+    while ring.len() >= 3 {
+        let n = ring.len();
+        let mut clipped = false;
+        for i in 0..n {
+            let a = ring[(i + n - 1) % n];
+            let b = ring[i];
+            let c = ring[(i + 1) % n];
+            if cross(sub(b, a), sub(c, a)) < 1e-10 {
+                continue;
             }
+            if (2..n - 1).any(|j| {
+                let q = ring[(i + j) % n];
+                cross(sub(b, a), sub(q, a)) >= -1e-9
+                    && cross(sub(c, b), sub(q, b)) >= -1e-9
+                    && cross(sub(a, c), sub(q, c)) >= -1e-9
+            }) {
+                continue;
+            }
+            triangles.push([a, b, c]);
+            ring.remove(i);
+            clipped = true;
+            break;
         }
-        if i >= n {
-            break 'cycle2;
+        if !clipped {
+            break;
         }
-        n -= 1;
     }
+    triangles
 }
 
-unsafe fn sweep_molding(s: *mut Scene, x: *mut Section, r: &Runs, rgb: u32) {
-    let z: f64 = num((*s).level, c"elevation".as_ptr().cast_mut());
+fn sweep_molding(out: &mut SceneOutput<'_>, x: &Section, r: &Runs, z: f64, rgb: u32) {
+    if r.pieces.is_empty() {
+        return;
+    }
+    let caps = cap_triangles(&x.outline);
     let n = r.pieces.len();
     for (i, &a) in r.pieces.iter().enumerate() {
         let prev = r.pieces[(i + n - 1) % n];
         let next = r.pieces[(i + 1) % n];
-        let start: bool = dist(a.a, prev.b) > 0.001f64;
-        let end: bool = dist(a.b, next.a) > 0.001f64;
-        let ma: V = if (start as i32) != 0 {
-            a.n
-        } else {
-            miter(a.n, prev.n)
-        };
-        let mb: V = if (end as i32) != 0 {
-            a.n
-        } else {
-            miter(a.n, next.n)
-        };
-        let flip: bool = cross(sub(a.b, a.a), a.n) < 0.0f64;
-        if start {
-            cap_section(s, x, a.a, ma, flip, rgb);
-        }
-        if end {
-            cap_section(s, x, a.b, mb, !flip, rgb);
-        }
-        {
-            let mut j: i32 = 0;
-            while j < (*x).n {
-                {
-                    let b: V = (*x).outline[j as usize];
-                    let c: V = (*x).outline[((j + 1) % (*x).n) as usize];
-                    let q: V3 = section_point(a.a, ma, b, z);
-                    let w: V3 = section_point(a.b, mb, b, z);
-                    let e: V3 = section_point(a.b, mb, c, z);
-                    let t: V3 = section_point(a.a, ma, c, z);
-                    if flip {
-                        model_quad(s, q, t, e, w, rgb);
-                    } else {
-                        model_quad(s, q, w, e, t, rgb);
-                    }
+        let start = dist(a.a, prev.b) > 0.001;
+        let end = dist(a.b, next.a) > 0.001;
+        let ma = if start { a.n } else { miter(a.n, prev.n) };
+        let mb = if end { a.n } else { miter(a.n, next.n) };
+        let flip = cross(sub(a.b, a.a), a.n) < 0.;
+        for (cut, p, normal, reverse) in [(start, a.a, ma, flip), (end, a.b, mb, !flip)] {
+            if !cut {
+                continue;
+            }
+            for tri in &caps {
+                let [first, mid, last] = tri.map(|q| section_point(p, normal, q, z));
+                if reverse {
+                    out.triangle(first, last, mid, rgb);
+                } else {
+                    out.triangle(first, mid, last, rgb);
                 }
-                j += 1;
+            }
+        }
+        for (j, &b) in x.outline.iter().enumerate() {
+            let c = x.outline[(j + 1) % x.outline.len()];
+            let q = section_point(a.a, ma, b, z);
+            let w = section_point(a.b, mb, b, z);
+            let e = section_point(a.b, mb, c, z);
+            let t = section_point(a.a, ma, c, z);
+            if flip {
+                out.quad(q, t, e, w, rgb);
+            } else {
+                out.quad(q, w, e, t, rgb);
             }
         }
     }
 }
 
-unsafe fn trim_material(p: *mut Json, pl: *mut Json) -> *mut i8 {
-    let mut m: *mut i8 = text(pl, c"material".as_ptr().cast_mut());
-    if (*m) == 0 {
-        m = text(
-            get(settings(p), c"moldings".as_ptr().cast_mut()),
-            c"material".as_ptr().cast_mut(),
-        );
-    }
-    return if (*m as i32) != 0 {
-        m
-    } else {
-        c"trim-white".as_ptr().cast_mut()
-    };
+#[derive(Clone, Copy)]
+enum Course<'f, 'a> {
+    Room {
+        floor: &'f TrimFloor<'a>,
+        index: i32,
+        placement: Placement<'a>,
+    },
+    Path(PlanRef<'a>),
 }
 
-unsafe fn run_with_edges(
-    s: *mut Scene,
-    item: *mut Json,
-    index: i32,
-    pl: *mut Json,
-    interior: Option<&TrimFloor<'_>>,
-) -> f64 {
-    let mut x: Section = section(s, item, pl);
-    if x.n == 0 {
-        return 0.0f64;
-    }
-    let r = if !pl.is_null() {
-        Runs::custom(PlanRef::from_raw(pl))
-    } else if let Some(floor) = interior {
-        floor.room_runs((*s).room, x.bottom, x.top)
-    } else {
-        TrimFloor::from_scene(&*s, false).room_runs((*s).room, x.bottom, x.top)
-    };
-    if !r.pieces.is_empty() && !(*s).triangle.is_null() {
-        let owner: *mut Json = if !pl.is_null() {
-            pl
-        } else {
-            FaceView::from_raw((*s).faces)
-                .room((*s).room)
-                .map_or(null_mut(), |r| r.tag)
-        };
-        let mut key: [i8; 48] = [
-            109i8, 111, 108, 100, 105, 110, 103, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ];
-        if !pl.is_null() && index > 0 {
-            snprintf(
-                &raw mut key as *mut i8,
-                size_of::<[i8; 48]>(),
-                c"molding-%d".as_ptr().cast_mut(),
-                index,
-            );
+impl<'f, 'a> Course<'f, 'a> {
+    fn room(floor: &'f TrimFloor<'a>, index: i32, height: f64) -> Self {
+        Self::Room {
+            floor,
+            index,
+            placement: floor.placement(index, height),
         }
-        let prior: i32 = (*s).molding;
-        (*s).molding = index + 1;
-        let rgb: u32 = surface_finish(
-            s,
-            owner,
-            if !pl.is_null() {
-                (&raw mut key as *mut i8)
-            } else {
-                MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
-                    .slot()
-                    .as_ptr()
-                    .cast_mut()
-            },
-            trim_material((*s).plan, pl),
-            16184297u32,
-        );
-        (*s).molding = prior;
-        sweep_molding(s, &raw mut x, &r, rgb);
     }
-    return r.length;
+    fn placement(self) -> Placement<'a> {
+        match self {
+            Self::Room { placement, .. } => placement,
+            Self::Path(line) => Placement::Path(line.num(c"height")),
+        }
+    }
+    fn runs(self, section: &Section) -> Runs {
+        match self {
+            Self::Room { floor, index, .. } => floor.room_runs(index, section.bottom, section.top),
+            Self::Path(line) => Runs::custom(line),
+        }
+    }
+    fn owner(self) -> PlanRef<'a> {
+        match self {
+            Self::Room {
+                placement: Placement::Room { tag, .. },
+                ..
+            } => tag,
+            Self::Path(path) => path,
+            _ => PlanRef::empty(),
+        }
+    }
+    fn material(self, source: MoldingSource<'a>) -> &'a CStr {
+        if let Self::Path(line) = self {
+            let name = line.text(c"material");
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        let name = source
+            .drawing
+            .settings()
+            .field(c"moldings")
+            .text(c"material");
+        if name.is_empty() {
+            c"trim-white"
+        } else {
+            name
+        }
+    }
+    fn run(
+        self,
+        source: MoldingSource<'a>,
+        item: PlanRef<'_>,
+        index: i32,
+        z: f64,
+        out: Option<&mut SceneOutput<'_>>,
+    ) -> f64 {
+        let Some(section) = source.section(item, self.placement()) else {
+            return 0.;
+        };
+        let runs = self.runs(&section);
+        if let Some(out) = out.filter(|_| !runs.pieces.is_empty()) {
+            let key;
+            let slot = match self {
+                Self::Path(_) if index > 0 => {
+                    key = std::ffi::CString::new(format!("molding-{index}")).expect("integer slot");
+                    &key
+                }
+                Self::Path(_) => c"molding",
+                Self::Room { .. } => MoldingKind::named(item.text(c"type")).slot(),
+            };
+            let rgb = out.molding_surface(index, slot, self.material(source), 16184297);
+            sweep_molding(out, &section, &runs, z, rgb);
+        }
+        runs.length
+    }
 }
 
+/// # Safety
+/// All scene inputs and the optional line are readable for this pass. A
+/// rendered owner must outlive the scene book. The triangle callback may
+/// inspect the scene but must not mutate its drawing, arrays or sink.
 #[no_mangle]
 pub unsafe extern "C" fn molding_run(
     s: *mut Scene,
@@ -1283,142 +1215,136 @@ pub unsafe extern "C" fn molding_run(
     index: i32,
     pl: *mut Json,
 ) -> f64 {
-    return run_with_edges(s, item, index, pl, None);
+    if s.is_null() || item.is_null() {
+        return 0.;
+    }
+    let (source, level, item, path, room, render) = unsafe {
+        (
+            MoldingSource::new(
+                PlanRef::from_raw((*s).lib.data),
+                PlanRef::from_raw((*s).plan),
+            ),
+            PlanRef::from_raw((*s).level),
+            PlanRef::from_raw(item),
+            PlanRef::from_raw(pl),
+            (*s).room,
+            !(*s).triangle.is_null(),
+        )
+    };
+    let floor;
+    let course = if path.is_null() {
+        floor = unsafe { TrimFloor::from_scene(&*s, false) };
+        Course::room(&floor, room, level.num(c"height"))
+    } else {
+        Course::Path(path)
+    };
+    // Material records may retain only an owner from the drawing.
+    let owner = if path.is_null() {
+        course.owner()
+    } else {
+        source.drawing.field(c"moldingPolylines").resolve_child(pl)
+    };
+    let mut output = render.then(|| unsafe { SceneOutput::bind(s, owner.as_ptr().cast_mut()) });
+    course.run(
+        source,
+        item,
+        index,
+        level.num(c"elevation"),
+        output.as_mut(),
+    )
 }
 
+fn draw_room_courses(
+    out: &mut SceneOutput<'_>,
+    floor: &TrimFloor<'_>,
+    index: i32,
+    level: PlanRef<'_>,
+) {
+    let source = MoldingSource::new(floor.library, floor.drawing);
+    let z = level.num(c"elevation");
+    let course = Course::room(floor, index, level.num(c"height"));
+    let Placement::Room { tag, ceiling } = course.placement() else {
+        return;
+    };
+    let fz = floor_adjustment(tag);
+    for (j, cover) in tag.field(c"wallCoverings").children().enumerate() {
+        let y = band(cover, fz, ceiling);
+        if y.hi - y.lo <= 0.05 {
+            continue;
+        }
+        let x = Section::covering(y, clamp(cover.number(c"thickness", 0.375), 0.01, 36.));
+        let runs = course.runs(&x);
+        let key;
+        let slot = if j == 0 {
+            c"wall-covering"
+        } else {
+            key = std::ffi::CString::new(format!("wall-covering-{j}")).expect("integer slot");
+            &key
+        };
+        let rgb = out.surface(slot, cover.text(c"material"), 14932937);
+        sweep_molding(out, &x, &runs, z, rgb);
+    }
+    let list = room_trim(floor.library, floor.drawing, tag);
+    for (i, item) in list.view().children().enumerate() {
+        course.run(source, item, i as i32, z, Some(out));
+    }
+}
+
+/// # Safety
+/// The scene builder owns its writable scene and book. Drawing data, level,
+/// faces and callback context stay live and stable until the pass returns.
 #[no_mangle]
 pub unsafe extern "C" fn molding_model(s: *mut Scene) {
-    let f: *mut Faces = (*s).faces;
-    if f.is_null() || trim_data((*s).lib).is_null() {
+    if s.is_null() || unsafe { (*s).faces.is_null() } {
         return;
     }
-    let show: bool = visible((*s).plan, c"moldings".as_ptr().cast_mut(), true);
-    let floor = show.then(|| TrimFloor::from_scene(&*s, true));
-    let interior = floor.as_ref();
-    {
-        let mut i: i32 = 0;
-        let faces = FaceView::from_raw(f);
-        while show {
-            {
-                let Some(room) = faces.room(i) else {
-                    break;
-                };
-                let tag = room.tag;
-                (*s).room = i;
-                let cover: *mut Json = get(tag, c"wallCoverings".as_ptr().cast_mut());
-                let fz: f64 = room_floor_offset(tag);
-                {
-                    let mut j: i32 = 0;
-                    'cycle2: while j < count(cover) {
-                        {
-                            let c: *mut Json = at(cover, j);
-                            let y: Range1 = band(
-                                PlanRef::from_raw(c),
-                                fz,
-                                low_ceiling(
-                                    PlanRef::from_raw((*s).plan),
-                                    FaceView::from_raw(f),
-                                    i,
-                                    PlanRef::from_raw((*s).level).num(c"height"),
-                                ),
-                            );
-                            if y.hi - y.lo <= 0.05f64 {
-                                {
-                                    j += 1;
-                                    continue 'cycle2;
-                                }
-                            }
-                            let t: f64 = clamp(
-                                number(c, c"thickness".as_ptr().cast_mut(), 0.375f64),
-                                0.01f64,
-                                36.0f64,
-                            );
-                            let mut x: Section = Section {
-                                outline: {
-                                    let mut values = [V::default(); 64];
-                                    values[0] = V { x: 0.0f64, y: y.lo };
-                                    values[1] = V { x: t, y: y.lo };
-                                    values[2] = V { x: t, y: y.hi };
-                                    values[3] = V { x: 0.0f64, y: y.hi };
-                                    values
-                                },
-                                n: 4,
-                                ..Default::default()
-                            };
-                            let Some(floor) = interior else {
-                                break;
-                            };
-                            let runs = floor.room_runs(i, y.lo, y.hi);
-                            let mut key: [i8; 48] = [
-                                119i8, 97, 108, 108, 45, 99, 111, 118, 101, 114, 105, 110, 103, 0,
-                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                            ];
-                            if j != 0 {
-                                snprintf(
-                                    &raw mut key as *mut i8,
-                                    size_of::<[i8; 48]>(),
-                                    c"wall-covering-%d".as_ptr().cast_mut(),
-                                    j,
-                                );
-                            }
-                            sweep_molding(
-                                s,
-                                &raw mut x,
-                                &runs,
-                                surface_finish(
-                                    s,
-                                    tag,
-                                    &raw mut key as *mut i8,
-                                    text(c, c"material".as_ptr().cast_mut()),
-                                    14932937u32,
-                                ),
-                            );
-                        }
-                        j += 1;
-                    }
-                }
-                let drawing = PlanRef::from_raw((*s).plan);
-                let room = drawing.field(c"roomTags").resolve_child(tag);
-                let list = room_trim(PlanRef::from_raw((*s).lib.data), drawing, room);
-                for (index, item) in list.view().children().enumerate() {
-                    run_with_edges(
-                        s,
-                        item.as_ptr().cast_mut(),
-                        index as i32,
-                        null_mut(),
-                        interior,
-                    );
-                }
-            }
-            i += 1;
+    let (source, level, render) = unsafe {
+        (
+            MoldingSource::new(
+                PlanRef::from_raw((*s).lib.data),
+                PlanRef::from_raw((*s).plan),
+            ),
+            PlanRef::from_raw((*s).level),
+            !(*s).triangle.is_null(),
+        )
+    };
+    if source.library.field(c"trim").is_null() {
+        return;
+    }
+    if render && layer_visible(source.drawing, c"moldings", true) {
+        let floor = unsafe { TrimFloor::from_scene(&*s, true) };
+        let tags = source.drawing.field(c"roomTags");
+        for (i, room) in floor.faces.rooms().iter().enumerate() {
+            let owner = tags.resolve_child(room.tag);
+            // Only a checked owner from the scene plan can enter the book.
+            // There is no outstanding mutable scene reference during drawing.
+            let mut out = unsafe {
+                (*s).room = i as i32;
+                SceneOutput::bind(s, owner.as_ptr().cast_mut())
+            };
+            draw_room_courses(&mut out, &floor, i as i32, level);
         }
     }
-    (*s).room = -1i32;
-    let lines: *mut Json = get((*s).plan, c"moldingPolylines".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        'cycle4: while i < count(lines) {
-            {
-                let pl: *mut Json = at(lines, i);
-                if !is(pl, c"levelId".as_ptr().cast_mut(), id((*s).level))
-                    || !object_visible((*s).plan, pl, c"moldings".as_ptr().cast_mut(), true)
-                {
-                    {
-                        i += 1;
-                        continue 'cycle4;
-                    }
-                }
-                let items: *mut Json = get(pl, c"items".as_ptr().cast_mut());
-                {
-                    let mut j: i32 = 0;
-                    while j < count(items) {
-                        molding_run(s, at(items, j), j, pl);
-                        j += 1;
-                    }
-                }
-            }
-            i += 1;
+    unsafe { (*s).room = -1 };
+    if !render {
+        return;
+    }
+    let group = c"moldingPolylines";
+    for path in source.drawing.field(group).children() {
+        if !path.is(c"levelId", level.id())
+            || !item_visible(source.drawing, group, path, c"moldings", true)
+        {
+            continue;
+        }
+        let mut out = unsafe { SceneOutput::bind(s, path.as_ptr().cast_mut()) };
+        for (j, item) in path.field(c"items").children().enumerate() {
+            Course::Path(path).run(
+                source,
+                item,
+                j as i32,
+                level.num(c"elevation"),
+                Some(&mut out),
+            );
         }
     }
 }
@@ -1444,7 +1370,20 @@ unsafe fn tally(
                         continue 'cycle1;
                     }
                 }
-                let len: f64 = run_with_edges(s, item, j, pl, interior);
+                let source = MoldingSource::new(
+                    PlanRef::from_raw((*s).lib.data),
+                    PlanRef::from_raw((*s).plan),
+                );
+                let course = if let Some(floor) = interior {
+                    Course::room(
+                        floor,
+                        (*s).room,
+                        PlanRef::from_raw((*s).level).num(c"height"),
+                    )
+                } else {
+                    Course::Path(PlanRef::from_raw(pl))
+                };
+                let len = course.run(source, PlanRef::from_raw(item), j, 0., None);
                 if len <= 0.0f64 {
                     {
                         j += 1;
@@ -1824,16 +1763,19 @@ pub unsafe extern "C" fn molding_room_path(
         ..Default::default()
     };
     let z: f64 = room_floor_offset((*room).tag) + height;
-    let x: Section = section(&raw mut s, item, null_mut::<Json>());
-    if choice >= 0 && (item.is_null() || x.n == 0) {
-        return null_mut();
-    }
-    let (bottom, top) = if item.is_null() {
-        (z, z + 1.)
+    let floor = TrimFloor::from_scene(&s, false);
+    let r = if item.is_null() && choice < 0 {
+        floor.room_runs(index, z, z + 1.)
     } else {
-        (x.bottom, x.top)
+        let source = MoldingSource::new(floor.library, drawing);
+        let Some(x) = source.section(
+            list.view().at(choice),
+            floor.placement(index, PlanRef::from_raw(l).num(c"height")),
+        ) else {
+            return null_mut();
+        };
+        floor.room_runs(index, x.bottom, x.top)
     };
-    let r = TrimFloor::from_scene(&s, false).room_runs(index, bottom, top);
     if !item.is_null() {
         list.edit().at(choice).set_number(c"vOffset", 0.);
     }
@@ -1975,48 +1917,24 @@ struct ProfilePicker {
 }
 thread_local! {static LAST_PROFILE:std::cell::Cell<[i8;128]>=const {std::cell::Cell::new([0;128])};}
 unsafe fn trim_section(item: *mut Json, covering: bool) -> Section {
+    let item = PlanRef::from_raw(item);
     if !covering {
-        let mut pl: Json = Json {
-            kind: OBJECT,
-            ..Default::default()
-        };
-        let mut s: Scene = Scene {
-            lib: scene_library(),
-            plan: plan(),
-            ..Default::default()
-        };
-        return section(&raw mut s, item, &raw mut pl);
+        return MoldingSource::new(
+            PlanRef::from_raw(scene_library().data),
+            PlanRef::from_raw(plan()),
+        )
+        .section(item, Placement::Path(0.))
+        .unwrap_or_default();
     }
-    let y: Range1 = band(
-        PlanRef::from_raw(item),
-        0.0f64,
-        fmax(
-            12.0f64,
-            number(floor_data(), c"height".as_ptr().cast_mut(), 96.0f64),
-        ),
+    let y = band(
+        item,
+        0.,
+        fmax(12., PlanRef::from_raw(floor_data()).number(c"height", 96.)),
     );
-    let t: f64 = clamp(
-        number(item, c"thickness".as_ptr().cast_mut(), 0.375f64),
-        0.01f64,
-        120.0f64,
-    );
-    if (y.hi <= y.lo || !(fpclassify(2, 1, -1i32, -2i32, 0, (y.hi + y.lo) as f64) <= 0)) {
+    if y.hi <= y.lo || !(y.hi + y.lo).is_finite() {
         return Section::default();
     }
-    return Section {
-        outline: {
-            let mut values = [V::default(); 64];
-            values[0] = V { x: 0.0f64, y: y.lo };
-            values[1] = V { x: t, y: y.lo };
-            values[2] = V { x: t, y: y.hi };
-            values[3] = V { x: 0.0f64, y: y.hi };
-            values
-        },
-        n: 4,
-        bottom: y.lo,
-        top: y.hi,
-        ..Default::default()
-    };
+    Section::covering(y, clamp(item.number(c"thickness", 0.375), 0.01, 120.))
 }
 
 unsafe fn profile_shape(
@@ -2032,7 +1950,7 @@ unsafe fn profile_shape(
         return;
     }
     let selected0: Section = trim_section(item, covering);
-    if selected0.n < 3 {
+    if selected0.outline.len() < 3 {
         return;
     }
     let state: i32 = SaveDC(dc);
@@ -2097,11 +2015,11 @@ unsafe fn profile_shape(
                                 }
                             }
                             let mut s: Section = if (active as i32) != 0 {
-                                selected0
+                                selected0.clone()
                             } else {
                                 trim_section(m, covering)
                             };
-                            if s.n < 3 {
+                            if s.outline.len() < 3 {
                                 {
                                     i += 1;
                                     continue 'cycle2;
@@ -2120,7 +2038,7 @@ unsafe fn profile_shape(
                             if pass == 0 {
                                 {
                                     let mut j: i32 = 0;
-                                    while j < s.n {
+                                    while j < s.outline.len() as i32 {
                                         include(&raw mut b, s.outline[j as usize]);
                                         j += 1;
                                     }
@@ -2133,7 +2051,7 @@ unsafe fn profile_shape(
                             let mut q: [tagPOINT; 64] = [tagPOINT::default(); 64];
                             {
                                 let mut j: i32 = 0;
-                                while j < s.n {
+                                while j < s.outline.len() as i32 {
                                     {
                                         q[j as usize].x =
                                             round(origin.x + scale * s.outline[j as usize].x)
@@ -2161,7 +2079,7 @@ unsafe fn profile_shape(
                                     ui_colors().raised
                                 },
                             );
-                            Polygon(dc, &raw mut q as *mut tagPOINT, s.n);
+                            Polygon(dc, &raw mut q as *mut tagPOINT, s.outline.len() as i32);
                         }
                         i += 1;
                     }
@@ -3204,7 +3122,7 @@ unsafe fn trim_update(d: *mut TrimEditor) {
         let mut depth: f64 = 0.0f64;
         {
             let mut i: i32 = 0;
-            while i < section0.n {
+            while i < section0.outline.len() as i32 {
                 depth = fmax(
                     depth,
                     section0.outline[i as usize].x - num(item, c"hOffset".as_ptr().cast_mut()),
@@ -4644,55 +4562,48 @@ unsafe fn convert_room(idx: i32) {
         room: idx,
         ..Default::default()
     };
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < count(list) {
-            {
-                let item: *mut Json = at(list, i);
-                let x: Section = section(&raw mut s, item, null_mut::<Json>());
-                if x.n == 0 {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let runs = TrimFloor::from_scene(&s, false).room_runs(s.room, x.bottom, x.top);
-                let placed = !runs.pieces.is_empty();
-                if !placed {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                let mut key: [i8; 32] = [0; 32];
-                let mut label: [i8; 256] = [0; 256];
-                snprintf(
-                    &raw mut key as *mut i8,
-                    size_of::<[i8; 32]>(),
-                    c"%d".as_ptr().cast_mut(),
-                    i,
-                );
-                snprintf(
-                    &raw mut label as *mut i8,
-                    size_of::<[i8; 256]>(),
-                    c"%s - %s".as_ptr().cast_mut(),
-                    MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
-                        .label()
-                        .as_ptr()
-                        .cast_mut(),
-                    text(x.profile, c"label".as_ptr().cast_mut()),
-                );
-                let row: *mut Json = list_row(rows, &raw mut label as *mut i8, null_mut::<i8>());
-                setstr(row, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
-                setnum(
-                    row,
-                    c"height".as_ptr().cast_mut(),
-                    x.z - room_floor_offset(tag),
-                );
-                setnum(row, c"source".as_ptr().cast_mut(), i as f64);
-            }
-            i += 1;
+    let floor = TrimFloor::from_scene(&s, false);
+    let source = MoldingSource::new(floor.library, floor.drawing);
+    let placement = floor.placement(idx, PlanRef::from_raw(s.level).num(c"height"));
+    for (i, entry) in PlanRef::from_raw(list).children().enumerate() {
+        let i = i as i32;
+        let Some(x) = source.section(entry, placement) else {
+            continue;
+        };
+        if floor.room_runs(idx, x.bottom, x.top).pieces.is_empty() {
+            continue;
         }
+        let item = entry.as_ptr().cast_mut();
+        let mut key: [i8; 32] = [0; 32];
+        let mut label: [i8; 256] = [0; 256];
+        snprintf(
+            &raw mut key as *mut i8,
+            size_of::<[i8; 32]>(),
+            c"%d".as_ptr().cast_mut(),
+            i,
+        );
+        snprintf(
+            &raw mut label as *mut i8,
+            size_of::<[i8; 256]>(),
+            c"%s - %s".as_ptr().cast_mut(),
+            MoldingKind::named(PlanRef::from_raw(item).text(c"type"))
+                .label()
+                .as_ptr()
+                .cast_mut(),
+            source
+                .profile(entry.text(c"profile"))
+                .text(c"label")
+                .as_ptr()
+                .cast_mut(),
+        );
+        let row: *mut Json = list_row(rows, &raw mut label as *mut i8, null_mut::<i8>());
+        setstr(row, c"id".as_ptr().cast_mut(), &raw mut key as *mut i8);
+        setnum(
+            row,
+            c"height".as_ptr().cast_mut(),
+            x.z - room_floor_offset(tag),
+        );
+        setnum(row, c"source".as_ptr().cast_mut(), i as f64);
     }
     setstr(
         list_row(rows, c"Blank molding".as_ptr().cast_mut(), null_mut::<i8>()),
@@ -5174,5 +5085,108 @@ mod tests {
         }
         assert_eq!(runs.length, MAX_RUN_PARTS as f64);
         assert_eq!(runs.pieces.len(), MAX_RUN_PARTS);
+    }
+
+    #[test]
+    fn concave_caps_end_without_reading_a_removed_corner() {
+        let outline = [
+            v(0., 0.),
+            v(4., 0.),
+            v(4., 2.),
+            v(2., 2.),
+            v(2., 4.),
+            v(0., 4.),
+        ];
+        let triangles = cap_triangles(&outline);
+        assert_eq!(triangles.len(), 4);
+        let area: f64 = triangles
+            .iter()
+            .map(|[a, b, c]| cross(sub(*b, *a), sub(*c, *a)) * 0.5)
+            .sum();
+        assert_eq!(area, 12.);
+        assert!(cap_triangles(&[v(1., 1.); 64]).is_empty());
+        assert!(cap_triangles(&[]).is_empty());
+    }
+
+    #[test]
+    fn triangle_sink_can_measure_another_course_without_disturbing_the_scene() {
+        struct Probe {
+            scene: *const Scene,
+            seen: usize,
+            changed: bool,
+            inner: f64,
+        }
+        unsafe extern "C" fn inspect(ctx: *mut c_void, _: V3, _: V3, _: V3, _: u32) {
+            // SAFETY: the test supplies this context for the synchronous
+            // pass. The nested measurement has no sink or material book.
+            let probe = unsafe { &mut *ctx.cast::<Probe>() };
+            let mut nested = unsafe { *probe.scene };
+            probe.changed |= nested.molding != 42;
+            probe.seen += 1;
+            if probe.seen == 1 {
+                nested.triangle = Triangle::default();
+                nested.book = null_mut();
+                nested.user = null_mut();
+                let path = unsafe { PlanRef::from_raw(nested.plan) }
+                    .field(c"moldingPolylines")
+                    .at(1);
+                let item = path.field(c"items").at(0);
+                probe.inner = unsafe {
+                    molding_run(
+                        &raw mut nested,
+                        item.as_ptr().cast_mut(),
+                        0,
+                        path.as_ptr().cast_mut(),
+                    )
+                };
+            }
+        }
+
+        let mut library=json::Owned::from_bytes(br#"{"trim":{"profiles":[{"id":"square","size":2,"depth":1,"pts":[{},{"x":1},{"x":1,"y":2},{"y":2}]}]}}"#).unwrap();
+        let mut drawing = json::Owned::from_bytes(
+            br#"{"moldingPolylines":[
+            {"id":"first","pts":[{},{"x":11}],"items":[{},{"profile":"square"}]},
+            {"id":"second","pts":[{},{"x":3,"y":4}],"items":[{"profile":"square"}]}
+        ]}"#,
+        )
+        .unwrap();
+        let mut book = SceneBook::default();
+        let mut probe = Probe {
+            scene: std::ptr::null(),
+            seen: 0,
+            changed: false,
+            inner: 0.,
+        };
+        let mut scene = Scene {
+            lib: Library {
+                data: library.as_mut_ptr(),
+                ..Default::default()
+            },
+            plan: drawing.as_mut_ptr(),
+            room: -1,
+            molding: 42,
+            book: book.as_mut_ptr(),
+            triangle: Triangle::new(inspect),
+            user: (&raw mut probe).cast(),
+            ..Default::default()
+        };
+        let path = drawing.view().field(c"moldingPolylines").at(0);
+        let item = path.field(c"items").at(1);
+        let ptr = &raw mut scene;
+        probe.scene = ptr;
+        // SAFETY: drawing, library, book and context outlive the pass, and
+        // both items are read through their own drawing.
+        let length =
+            unsafe { molding_run(ptr, item.as_ptr().cast_mut(), 1, path.as_ptr().cast_mut()) };
+        assert_eq!(length, 11.);
+        assert_eq!(probe.inner, 5.);
+        assert_eq!(probe.seen, 12);
+        assert!(!probe.changed);
+        assert_eq!(scene.molding, 42);
+        let finishes = book.table().finishes;
+        assert_eq!(finishes.len(), 1);
+        assert_eq!(finishes[0].owner, path.as_ptr().cast_mut());
+        assert_eq!(finishes[0].molding, 2);
+        assert_eq!(fixed_cstr(&finishes[0].slot), c"molding-1");
     }
 }

@@ -1665,12 +1665,12 @@ mod output {
 
         pub(crate) fn surface(
             &mut self,
-            slot: &'static std::ffi::CStr,
+            slot: &std::ffi::CStr,
             base: &std::ffi::CStr,
             fallback: u32,
         ) -> u32 {
             // SAFETY: the book retains only the drawing owner and its own
-            // material entries. The base name is read during this call.
+            // material entries. The slot is copied, and the base name is read here.
             unsafe {
                 surface_finish(
                     self.scene.as_ptr(),
@@ -1680,6 +1680,28 @@ mod output {
                     fallback,
                 )
             }
+        }
+
+        /// Mark just the material lookup. The triangle callback must see
+        /// the caller's original molding index.
+        pub(crate) fn molding_surface(
+            &mut self,
+            index: i32,
+            slot: &std::ffi::CStr,
+            base: &std::ffi::CStr,
+            fallback: u32,
+        ) -> u32 {
+            // SAFETY: bind grants exclusive access for this pass. The lookup
+            // copies its slot and invokes no external scene callbacks.
+            let saved = unsafe {
+                let scene = self.scene.as_mut();
+                std::mem::replace(&mut scene.molding, index.saturating_add(1))
+            };
+            let color = self.surface(slot, base, fallback);
+            unsafe {
+                self.scene.as_mut().molding = saved;
+            }
+            color
         }
 
         pub(crate) fn triangle(&mut self, a: V3, b: V3, c: V3, color: u32) {
