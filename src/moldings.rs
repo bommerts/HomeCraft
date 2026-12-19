@@ -198,14 +198,6 @@ fn kind_index(item: PlanRef) -> i32 {
     MoldingKind::named(item.text(c"type")) as i32
 }
 
-unsafe fn trim_data(lib: Library) -> *mut Json {
-    return get(lib.data, c"trim".as_ptr().cast_mut());
-}
-
-unsafe fn profile_by_id(lib: Library, key: *mut i8) -> *mut Json {
-    return find_id(get(trim_data(lib), c"profiles".as_ptr().cast_mut()), key);
-}
-
 fn molding_defaults(library: PlanRef, drawing: PlanRef) -> json::Owned {
     let mut defaults = library
         .field(c"trim")
@@ -3341,24 +3333,20 @@ pub unsafe extern "C" fn edit_molding_list(list: *mut Json, covering: bool) -> b
     unsafe { PlanEdit::from_raw(list) }.replace_contents(result)
 }
 
+/// # Safety
+/// The current graph, temporary selection and editor document are readable.
 unsafe fn selected_room() -> i32 {
-    {
-        let mut i: i32 = 0;
-        while i < selection_count() {
-            {
-                let index: i32 = room_index(selected_at(i));
-                if can_trim(index) {
-                    return index;
-                }
-            }
-            i += 1;
-        }
+    if !editor_available() {
+        return -1;
     }
-    return if selection_count() != 0 {
-        (-1i32)
-    } else {
-        room_at(app().faces.as_ptr(), app().mouse.get())
-    };
+    let n = selection_count();
+    if n == 0 {
+        return unsafe { room_index(null_mut()) };
+    }
+    (0..n)
+        .map(|i| unsafe { room_index(selected_at(i)) })
+        .find(|&index| unsafe { can_trim(index) })
+        .unwrap_or(-1)
 }
 
 fn can_edit_trim(library: PlanRef, drawing: PlanRef, faces: FaceView, index: i32) -> bool {
@@ -3391,274 +3379,321 @@ unsafe fn can_trim(index: i32) -> bool {
 
 #[no_mangle]
 pub unsafe extern "C" fn can_trim_rooms() -> bool {
-    return selection_count() != 0 && selected_room() >= 0;
+    selection_count() != 0 && unsafe { selected_room() } >= 0
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn apply_room_moldings(choices: *mut Json) -> bool {
-    let mut edit: bool = false;
-    let mut any: bool = false;
-    {
-        let mut k: i32 = 0;
-        'cycle1: while k < 3 {
-            {
-                let key: *mut i8 = text(
-                    choices,
-                    MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
-                );
-                if (*key) == 0 || strcmp(key, c"keep".as_ptr().cast_mut()) == 0 {
-                    {
-                        k += 1;
-                        continue 'cycle1;
-                    }
+#[derive(PartialEq)]
+struct SelectedRoom {
+    index: i32,
+    tag: *mut Json,
+    center: [f64; 2],
+}
+
+struct RoomTrim {
+    first: RoomTarget,
+    rooms: Vec<SelectedRoom>,
+}
+
+enum RoomFinish {
+    Reset,
+    Profiles(json::Owned),
+    Coverings(json::Owned),
+}
+
+impl RoomTrim {
+    fn selection(
+        library: PlanRef,
+        drawing: PlanRef,
+        faces: FaceView,
+        temporary: PlanRef,
+    ) -> Vec<SelectedRoom> {
+        let mut rooms = Vec::new();
+        let count = selection_count();
+        for n in 0..count.max(1) {
+            let id = if count == 0 {
+                null_mut()
+            } else {
+                selected_at(n)
+            };
+            let index = faces.selection_index(temporary, id, app().mouse.get());
+            if !can_edit_trim(library, drawing, faces, index) {
+                continue;
+            }
+            if let Some(room) = faces.room(index) {
+                rooms.push(SelectedRoom {
+                    index,
+                    tag: room.tag,
+                    center: [room.label.x, room.label.y],
+                });
+            }
+        }
+        rooms
+    }
+
+    /// # Safety
+    /// Read the graph and selection on the editor thread without dispatching.
+    unsafe fn capture() -> Option<Self> {
+        if !editor_available() {
+            return None;
+        }
+        let (library, drawing, faces, temporary) = unsafe {
+            (
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+                FaceView::from_raw(app().faces.as_ptr()),
+                PlanRef::from_raw(app().room_refs.get()),
+            )
+        };
+        let rooms = Self::selection(library, drawing, faces, temporary);
+        let first = RoomTarget::capture(drawing, faces, rooms.first()?.index)?;
+        Some(Self { first, rooms })
+    }
+
+    /// # Safety
+    /// The active editor roots and detected rooms are readable. Recompute
+    /// eligible rooms as locks or the selection can change without undo.
+    unsafe fn current(&self) -> bool {
+        unsafe {
+            self.first.current()
+                && Self::selection(
+                    PlanRef::from_raw(scene_library().data),
+                    PlanRef::from_raw(plan()),
+                    FaceView::from_raw(app().faces.as_ptr()),
+                    PlanRef::from_raw(app().room_refs.get()),
+                ) == self.rooms
+        }
+    }
+
+    fn choices(library: PlanRef, multiple: bool) -> (InspectorFields, json::Owned) {
+        let profiles = library.field(c"trim").field(c"profiles");
+        let labels: [&[u16]; 3] = [
+            wide_str!("Base molding"),
+            wide_str!("Chair rail"),
+            wide_str!("Crown molding"),
+        ];
+        let mut fields = InspectorFields::default();
+        let mut draft = json::Owned::empty_object();
+        for (kind, label) in MoldingKind::ALL.into_iter().zip(labels) {
+            let mut rows = json::Owned::empty_array();
+            for (key, text) in [
+                (c"keep", c"No change"),
+                (c"default", c"Room type default"),
+                (c"none", c"None"),
+            ] {
+                rows.edit().append_owned(named_choice(key, text));
+            }
+            for i in 0..profiles.count() {
+                let pr = profiles.at(i);
+                if MoldingKind::named(pr.text(c"kind")) == kind {
+                    rows.edit()
+                        .append_owned(named_choice(pr.id(), pr.text(c"label")));
                 }
-                let pr: *mut Json = profile_by_id(scene_library(), key);
-                if !(strcmp(key, c"none".as_ptr().cast_mut()) == 0)
-                    && !(strcmp(key, c"default".as_ptr().cast_mut()) == 0)
-                    && (pr.is_null() || profile_kind(PlanRef::from_raw(pr)) != k)
-                {
+            }
+            draft.edit().set_text(kind.key(), c"keep");
+            fields
+                .add(wide_str!("Moldings"), kind.key(), label, CHOICE)
+                .items(rows);
+        }
+        if !multiple {
+            fields.add(
+                wide_str!("Moldings"),
+                c"_individual",
+                wide_str!("Edit individual moldings"),
+                CHECK_BOX,
+            );
+        }
+        (fields, draft)
+    }
+
+    fn valid(source: MoldingSource, choices: PlanRef) -> bool {
+        if choices.is_null() {
+            return true;
+        }
+        let mut edit = choices.flag(c"_individual");
+        for kind in MoldingKind::ALL {
+            let key = choices.text(kind.key());
+            if key.is_empty() || key == c"keep" {
+                continue;
+            }
+            if key != c"none" && key != c"default" {
+                let pr = source.profile(key);
+                if pr.is_null() || MoldingKind::named(pr.text(c"kind")) != kind {
                     return false;
                 }
-                edit = true;
             }
-            k += 1;
+            edit = true;
         }
+        edit
     }
-    if !choices.is_null() && !edit && !flag(choices, c"_individual".as_ptr().cast_mut()) {
-        return false;
-    }
-    let n: i32 = selection_count();
-    {
-        let mut i: i32 = 0;
-        'cycle2: while i < (if n != 0 { n } else { 1 }) {
-            {
-                let index: i32 = room_index(if n != 0 {
-                    selected_at(i)
-                } else {
-                    null_mut::<Json>()
-                });
-                if !can_trim(index) {
-                    {
-                        i += 1;
-                        continue 'cycle2;
-                    }
-                }
-                let mut tag: *mut Json = (*app().faces.get().room.offset(index as isize)).tag;
+
+    fn prepare(&self, source: MoldingSource, choices: PlanRef) -> Vec<(i32, RoomFinish)> {
+        if !Self::valid(source, choices) {
+            return Vec::new();
+        }
+        self.rooms
+            .iter()
+            .filter_map(|room| {
+                let tag = source.drawing.field(c"roomTags").resolve_child(room.tag);
                 if choices.is_null() {
-                    if get(tag, c"moldingList".as_ptr().cast_mut()).is_null()
-                        && get(tag, c"moldings".as_ptr().cast_mut()).is_null()
-                    {
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    unset(tag, c"moldingList".as_ptr().cast_mut());
+                    (tag.has(c"moldingList") || tag.has(c"moldings"))
+                        .then_some((room.index, RoomFinish::Reset))
                 } else {
-                    let list = MoldingSource::new(
-                        PlanRef::from_raw(scene_library().data),
-                        PlanRef::from_raw(plan()),
-                    )
-                    .chosen(PlanRef::from_raw(tag), PlanRef::from_raw(choices))
-                    .into_raw();
-                    if (flag(choices, c"_individual".as_ptr().cast_mut()) as i32) != 0
-                        && !edit_molding_list(list, false)
-                    {
-                        drop(list);
-                        {
-                            i += 1;
-                            continue 'cycle2;
-                        }
-                    }
-                    tag = stored_room(index);
-                    put(tag, c"moldingList".as_ptr().cast_mut(), list);
+                    Some((
+                        room.index,
+                        RoomFinish::Profiles(source.chosen(tag, choices)),
+                    ))
                 }
-                unset(tag, c"moldings".as_ptr().cast_mut());
-                any = true;
-            }
-            i += 1;
-        }
+            })
+            .collect()
     }
-    return any;
+
+    /// # Safety
+    /// Only detached lists enter the nested editors. No drawing updates
+    /// are made until every editor has returned to the original selection.
+    unsafe fn profiles(&self, choices: Option<json::Owned>) -> bool {
+        if !unsafe { self.current() } {
+            return false;
+        }
+        let choices = choices.as_ref().map_or(PlanRef::empty(), json::Owned::view);
+        let source = unsafe {
+            MoldingSource::new(
+                PlanRef::from_raw(scene_library().data),
+                PlanRef::from_raw(plan()),
+            )
+        };
+        let mut edits = self.prepare(source, choices);
+        if choices.flag(c"_individual") {
+            let mut accepted = Vec::new();
+            for (index, change) in edits {
+                let RoomFinish::Profiles(items) = change else {
+                    continue;
+                };
+                let result = unsafe { edit_trim_items(app().main.get(), items, false, false) };
+                if !unsafe { self.current() } {
+                    return false;
+                }
+                if let Some(list) = result {
+                    accepted.push((index, RoomFinish::Profiles(list)));
+                }
+            }
+            edits = accepted;
+        }
+        unsafe { self.publish(edits) }
+    }
+
+    unsafe fn covers(&self) -> bool {
+        let Some(first) = self.rooms.first() else {
+            return false;
+        };
+        let items = unsafe { PlanRef::from_raw(plan()) }
+            .field(c"roomTags")
+            .resolve_child(first.tag)
+            .field(c"wallCoverings")
+            .duplicate()
+            .unwrap_or_else(json::Owned::empty_array);
+        let Some(list) = (unsafe { edit_trim_items(app().main.get(), items, true, false) }) else {
+            return false;
+        };
+        if !unsafe { self.current() } {
+            return false;
+        }
+        let edits = self
+            .rooms
+            .iter()
+            .filter_map(|room| Some((room.index, RoomFinish::Coverings(list.view().duplicate()?))))
+            .collect();
+        unsafe { self.publish(edits) }
+    }
+
+    /// # Safety
+    /// The active editor owns the checked graph and drawing exclusively.
+    /// No callbacks may run between validation and the final update.
+    unsafe fn publish(&self, edits: Vec<(i32, RoomFinish)>) -> bool {
+        if edits.is_empty() || !unsafe { self.current() } {
+            return false;
+        }
+        let mut drawing = unsafe { PlanEdit::from_raw(plan()) };
+        let level = drawing
+            .view()
+            .field(c"levels")
+            .at(app().level.get())
+            .id()
+            .to_owned();
+        let mut any = false;
+        for (index, change) in edits {
+            let Some(slot) =
+                (unsafe { bind_room(app().faces.as_ptr(), index, &level, &mut drawing) })
+            else {
+                continue;
+            };
+            let mut tag = drawing.field(c"roomTags").into_at(slot);
+            match change {
+                RoomFinish::Reset => {
+                    tag.unset(c"moldingList");
+                    tag.unset(c"moldings");
+                }
+                RoomFinish::Profiles(list) => {
+                    tag.replace(c"moldingList", list);
+                    tag.unset(c"moldings");
+                }
+                RoomFinish::Coverings(list) => {
+                    if list.view().count() > 0 {
+                        tag.replace(c"wallCoverings", list);
+                    } else {
+                        tag.unset(c"wallCoverings");
+                    }
+                }
+            }
+            any = true;
+        }
+        any
+    }
 }
 
-unsafe fn rooms_dialog(index: i32, covers: bool, reset: bool) {
-    if !can_trim(index) {
-        notice(wide_ptr!("Select an unlocked room first."));
-        return;
-    }
-    if reset {
-        if apply_room_moldings(null_mut::<Json>()) {
-            changed(true);
-        }
-        return;
-    }
-    let n: i32 = selection_count();
-    let mut rooms: i32 = 0;
-    {
-        let mut i: i32 = 0;
-        while i < n {
-            if can_trim(room_index(selected_at(i))) {
-                rooms += 1;
-            }
-            i += 1;
-        }
-    }
-    if covers {
-        let mut list: *mut Json = copy(get(
-            (*app().faces.get().room.offset(index as isize)).tag,
-            c"wallCoverings".as_ptr().cast_mut(),
-        ));
-        if list.is_null() {
-            list = node(ARRAY);
-        }
-        if edit_molding_list(list, true) {
-            {
-                let mut i: i32 = 0;
-                while i < (if n != 0 { n } else { 1 }) {
-                    {
-                        let r: i32 = if n != 0 {
-                            room_index(selected_at(i))
-                        } else {
-                            index
-                        };
-                        if can_trim(r) {
-                            let tag: *mut Json = stored_room(r);
-                            if count(list) != 0 {
-                                put(tag, c"wallCoverings".as_ptr().cast_mut(), copy(list));
-                            } else {
-                                unset(tag, c"wallCoverings".as_ptr().cast_mut());
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            changed(true);
-        }
-        drop(list);
-        return;
-    }
-    let form: *mut Json = node(OBJECT);
-    let profiles: *mut Json = get(trim_data(scene_library()), c"profiles".as_ptr().cast_mut());
-    let mut labels: [*mut u16; 3] = [
-        wide_ptr!("Base molding"),
-        wide_ptr!("Chair rail"),
-        wide_ptr!("Crown molding"),
-    ];
-    let mut f: [Setting; 4] = [Setting::default(); 4];
-    let mut rows: [*mut Json; 3] = [null_mut::<Json>(); 3];
-    {
-        let mut k: i32 = 0;
-        while k < 3 {
-            {
-                rows[k as usize] = node(ARRAY);
-                setstr(
-                    list_row(
-                        rows[k as usize],
-                        c"No change".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    c"keep".as_ptr().cast_mut(),
-                );
-                setstr(
-                    list_row(
-                        rows[k as usize],
-                        c"Room type default".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    c"default".as_ptr().cast_mut(),
-                );
-                setstr(
-                    list_row(
-                        rows[k as usize],
-                        c"None".as_ptr().cast_mut(),
-                        null_mut::<i8>(),
-                    ),
-                    c"id".as_ptr().cast_mut(),
-                    c"none".as_ptr().cast_mut(),
-                );
-                {
-                    let mut j: i32 = 0;
-                    while j < count(profiles) {
-                        {
-                            let pr: *mut Json = at(profiles, j);
-                            if profile_kind(PlanRef::from_raw(pr)) == k {
-                                setstr(
-                                    list_row(
-                                        rows[k as usize],
-                                        text(pr, c"label".as_ptr().cast_mut()),
-                                        null_mut::<i8>(),
-                                    ),
-                                    c"id".as_ptr().cast_mut(),
-                                    id(pr),
-                                );
-                            }
-                        }
-                        j += 1;
-                    }
-                }
-                setstr(
-                    form,
-                    MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
-                    c"keep".as_ptr().cast_mut(),
-                );
-                f[k as usize] = Setting {
-                    page: wide_ptr!("Moldings"),
-                    path: MoldingKind::ALL[k as usize].key().as_ptr().cast_mut(),
-                    label: labels[k as usize],
-                    type_: CHOICE,
-                    initial: 0.0f64,
-                    min: 0.0f64,
-                    max: 0.0f64,
-                    options: null_mut::<i8>(),
-                    items: rows[k as usize],
-                };
-            }
-            k += 1;
-        }
-    }
-    f[3] = Setting {
-        page: wide_ptr!("Moldings"),
-        path: c"_individual".as_ptr().cast_mut(),
-        label: wide_ptr!("Edit individual moldings"),
-        type_: CHECK_BOX,
-        ..Default::default()
+/// # Safety
+/// The current editor owns the graph. A non-null choices tree is
+/// readable at entry and may be part of the drawing being changed.
+#[no_mangle]
+pub unsafe extern "C" fn apply_room_moldings(choices: *mut Json) -> bool {
+    let Some(batch) = (unsafe { RoomTrim::capture() }) else {
+        return false;
     };
-    let mut title: [u16; 96] = [
-        82u16, 111, 111, 109, 32, 77, 111, 108, 100, 105, 110, 103, 115, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    if rooms > 1 {
-        swprintf_s(
-            &raw mut title as *mut u16,
-            (((size_of::<[u16; 96]>() / size_of::<u16>()) as i32) as usize),
-            wide_ptr!("Moldings of %d Rooms"),
-            rooms,
+    let draft = unsafe { PlanRef::from_raw(choices) }.duplicate();
+    if !choices.is_null() && draft.is_none() {
+        return false;
+    }
+    unsafe { batch.profiles(draft) }
+}
+
+unsafe fn rooms_dialog(covers: bool, reset: bool) {
+    let Some(batch) = (unsafe { RoomTrim::capture() }) else {
+        unsafe {
+            notice(wide_ptr!("Select an unlocked room first."));
+        }
+        return;
+    };
+    let applied = if reset {
+        unsafe { batch.profiles(None) }
+    } else if covers {
+        unsafe { batch.covers() }
+    } else {
+        let count = batch.rooms.len();
+        let title = if count > 1 {
+            trim_text(&format!("Moldings of {count} Rooms"))
+        } else {
+            trim_text("Room Moldings")
+        };
+        let (mut fields, mut form) = RoomTrim::choices(
+            unsafe { PlanRef::from_raw(scene_library().data) },
+            count > 1,
         );
-    }
-    let mut ui: Inspector = Inspector {
-        title: &raw mut title as *mut u16,
-        target: form,
-        fields: &raw mut f as *mut Setting,
-        count: if rooms > 1 { 3 } else { 4 },
-        ..Default::default()
+        unsafe { fields.edit(&title, &mut form) && batch.profiles(Some(form)) }
     };
-    if (inspect_settings(&raw mut ui) as i32) != 0 && (apply_room_moldings(form) as i32) != 0 {
-        changed(true);
-    }
-    {
-        let mut k: i32 = 0;
-        while k < 3 {
-            drop(rows[k as usize]);
-            k += 1;
+    if applied {
+        unsafe {
+            changed(true);
         }
     }
-    drop(form);
 }
 
 #[repr(C)]
@@ -5076,7 +5111,7 @@ pub unsafe extern "C" fn molding_command(cmd: i32) -> bool {
     if cmd == MOLD_DEFAULTS {
         molding_default_page(null_mut::<u16>());
     } else if cmd == MOLD_ROOMS || cmd == MOLD_RESET || cmd == MOLD_COVERINGS {
-        rooms_dialog(selected_room(), cmd == MOLD_COVERINGS, cmd == MOLD_RESET);
+        rooms_dialog(cmd == MOLD_COVERINGS, cmd == MOLD_RESET);
     } else if cmd == MOLD_ROOM_PATH {
         convert_room(selected_room());
     } else if cmd == MOLD_REPORT {

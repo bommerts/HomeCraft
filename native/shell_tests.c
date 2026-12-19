@@ -4731,12 +4731,31 @@ static int show_all_edges(HWND h) {
     CHECK(GetDlgItemTextW(h, 303, msg, COUNT(msg)) && wcsstr(msg, L"3 of 3 edges"));
     return IDOK;
 }
+static int change_trim_selection(HWND h) {
+    many_trim(h);
+    select_one(room_reference(1));
+    return IDOK;
+}
+static int remove_cover_selection(HWND h) {
+    dialog_press(h, 16);
+    CHECK(ListView_GetItemCount(GetDlgItem(h, 10)) == 1);
+    select_one(NULL);
+    return IDOK;
+}
 static void trim_commands(void) {
     command(NEW_PLAN);
     room_box(0, 0, 144, 144);
     room_box(250, 20, 174, 120);
     changed(true);
     CHECK(app.faces.n == 2);
+    select_one(room_reference(0));
+    CHECK(toggle_selection(room_reference(1)));
+    int original_step = app.doc.current;
+    uint64_t original_plan = json_stamp(0, plan());
+    expect_inspector(L"Moldings of 2 Rooms", change_trim_selection);
+    command(MOLD_ROOMS);
+    CHECK(app.doc.current == original_step && json_stamp(0, plan()) == original_plan);
+    CHECK(selection_count() == 1 && room_index(app.sel) == 1);
     select_one(room_reference(0));
     CHECK(toggle_selection(room_reference(1)));
     expect_inspector(L"Moldings of 2 Rooms", many_trim);
@@ -4760,6 +4779,10 @@ static void trim_commands(void) {
     }
     int step = app.doc.current;
     uint64_t stamp = json_stamp(0, plan());
+    select_one(room_reference(0));
+    expect_step((DialogStep){226, L"Wall Coverings", NULL, remove_cover_selection});
+    command(MOLD_COVERINGS);
+    CHECK(!selection_count() && app.doc.current == step && json_stamp(0, plan()) == stamp);
     select_one(room_reference(0));
     expect_step((DialogStep){226, L"Wall Coverings", NULL, cancel_cover});
     command(MOLD_COVERINGS);

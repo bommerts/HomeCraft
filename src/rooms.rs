@@ -75,6 +75,22 @@ impl<'a> FaceView<'a> {
         self.edges
     }
 
+    /// Resolve both stored tags and uncommitted automatic room selections.
+    /// An external identity is only compared to members of the live stores.
+    pub(crate) fn selection_index(self, temporary: PlanRef, identity: *mut Json, cursor: V) -> i32 {
+        if identity.is_null() {
+            return self.room_at(cursor);
+        }
+        let reference = temporary.field(c"roomTags").resolve_child(identity);
+        if !reference.is_null() {
+            return self.room_at(reference.point(c"at"));
+        }
+        self.rooms
+            .iter()
+            .position(|r| r.tag == identity)
+            .map_or(-1, |i| i as i32)
+    }
+
     pub(crate) fn room_at(self, point: V) -> i32 {
         let rings = self
             .rooms
@@ -1580,19 +1596,21 @@ pub unsafe extern "C" fn clear_room_references() {
     app().room_refs.set(null_mut::<Json>());
 }
 
+/// # Safety
+/// The active graph and its selection store must be readable on this thread.
+/// The incoming pointer is used only as a selection identity.
 #[no_mangle]
 pub unsafe extern "C" fn room_index(tag: *mut Json) -> i32 {
-    if tag.is_null() {
-        return room_at(app().faces.as_ptr(), app().mouse.get());
+    if !editor_available() {
+        return -1;
     }
-    if automatic_room(tag) {
-        return room_at(app().faces.as_ptr(), PlanRef::from_raw(tag).point(c"at"));
-    }
-    FaceView::from_raw(app().faces.as_ptr().cast_const())
-        .rooms
-        .iter()
-        .position(|r| r.tag == tag)
-        .map_or(-1, |i| i as i32)
+    let faces = unsafe { FaceView::from_raw(app().faces.as_ptr()) };
+    let refs = if rendering_copy() {
+        PlanRef::empty()
+    } else {
+        unsafe { PlanRef::from_raw(app().room_refs.get()) }
+    };
+    faces.selection_index(refs, tag, app().mouse.get())
 }
 
 fn temporary_at<'a>(refs: PlanRef<'a>, level: &CStr, label: V) -> PlanRef<'a> {
