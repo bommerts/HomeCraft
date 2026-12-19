@@ -1212,6 +1212,42 @@ impl SavedDc {
         }
     }
 
+    /// Measure and draw a centered, wrapped footer. Return the lower
+    /// edge available to the diagram, with the same inset above the text.
+    pub(crate) fn wrapped_footer(
+        &mut self,
+        bounds: tagRECT,
+        inset: i32,
+        ink: u32,
+        text: &[u16],
+    ) -> Option<i32> {
+        let count = i32::try_from(wide_content(text).len()).ok()?;
+        let mut rect = tagRECT {
+            left: bounds.left.checked_add(inset)?,
+            right: bounds.right.checked_sub(inset)?,
+            top: bounds.top.checked_add(inset)?,
+            bottom: bounds.bottom.checked_sub(inset)?,
+        };
+        let style = 16 | 1 | 2048;
+        // SAFETY: neither draw modifies the input. The count is in UTF-16
+        // units, and DT_CALCRECT writes only the local rectangle.
+        unsafe {
+            SetTextColor(self.dc(), ink);
+            let height = DrawTextW(
+                self.dc(),
+                text.as_ptr().cast_mut(),
+                count,
+                &mut rect,
+                style | 1024,
+            );
+            rect.bottom = bounds.bottom.checked_sub(inset)?;
+            rect.top = rect.bottom.checked_sub(height)?;
+            rect.right = bounds.right.checked_sub(inset)?;
+            DrawTextW(self.dc(), text.as_ptr().cast_mut(), count, &mut rect, style);
+        }
+        rect.top.checked_sub(inset)
+    }
+
     pub(crate) fn centered(&mut self, rect: tagRECT, ink: u32, text: &[u16]) {
         draw_centered(self, rect, ink, text, false);
     }

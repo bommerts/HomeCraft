@@ -1,5 +1,7 @@
 use crate::*;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
+use std::rc::Rc;
 
 /* Most rail breaks one edge considers. */
 const SPAN_LIMIT: usize = 256;
@@ -2216,855 +2218,751 @@ fn stair_tool_checks_preset_slots_and_keeps_the_landing_rotation_separate() {
     assert_eq!(preset.rotation[8], std::f64::consts::FRAC_PI_2);
 }
 
+/// Only the settings and floor heights used by the diagram. Do not keep
+/// pointers into an editor drawing while another modal window is open.
+fn diagram_plan(drawing: PlanRef<'_>) -> json::Owned {
+    let mut sample = json::Owned::empty_object();
+    let mut floors = json::Owned::empty_array();
+    for level in drawing.field(c"levels").children() {
+        let mut floors = floors.edit();
+        let mut row = floors.append_object();
+        row.set_text(c"id", level.id());
+        row.set_text(c"kind", level.text(c"kind"));
+        row.set_number(c"elevation", level.num(c"elevation"));
+        row.set_number(c"height", level.number(c"height", 96.));
+    }
+    let settings = drawing.settings();
+    let mut cfg = json::Owned::empty_object();
+    cfg.edit().copy_field(settings, c"stairs");
+    cfg.edit()
+        .set_number(c"floorThickness", settings.number(c"floorThickness", 12.));
+    cfg.edit()
+        .set_number(c"grade", settings.number(c"grade", site_grade(drawing)));
+    sample.edit().replace(c"levels", floors);
+    sample.edit().replace(c"settings", cfg);
+    sample
+}
+
+struct StairDiagram {
+    drawing: json::Owned,
+    tool: i32,
+    down: bool,
+}
+impl StairDiagram {
+    fn configure(&self, mut draft: PlanEdit<'_>) {
+        if self.tool == 1 {
+            let name = if draft.view().flag(c"winders") {
+                c"winder"
+            } else {
+                c"l"
+            };
+            draft.set_text(c"type", name);
+        }
+        if self.tool == 7 {
+            draft.set_number(c"length", draft.view().num(c"width"));
+        }
+        if !matches!(self.tool, 4 | 7) {
+            let rails = draft.view().text(c"rails");
+            let left = rails != c"none" && rails != c"right";
+            let right = rails != c"none" && rails != c"left";
+            draft.set_flag(c"railLeft", left);
+            draft.set_flag(c"railRight", right);
+        }
+        if self.down {
+            draft.set_flag(c"down", true);
+        }
+    }
+}
+
+/// # Safety
+/// The inspector lends the DC and preview row for this paint only. The
+/// ticket is an identity, never an address supplied to a dereference.
 unsafe extern "C" fn stair_diagram(
     dc: *mut c_void,
     mut r: tagRECT,
     draft: *mut Json,
     context: *mut c_void,
 ) {
-    let tool: i32 = *(context as *mut i32);
-    let sample: *mut Json = node(OBJECT);
-    let levels: *mut Json = put(sample, c"levels".as_ptr().cast_mut(), node(ARRAY));
-    let cfg: *mut Json = put(sample, c"settings".as_ptr().cast_mut(), node(OBJECT));
-    put(
-        cfg,
-        c"stairs".as_ptr().cast_mut(),
-        copy(get(settings(plan()), c"stairs".as_ptr().cast_mut())),
-    );
-    setnum(
-        cfg,
-        c"floorThickness".as_ptr().cast_mut(),
-        number(
-            settings(plan()),
-            c"floorThickness".as_ptr().cast_mut(),
-            12.0f64,
-        ),
-    );
-    setnum(
-        cfg,
-        c"grade".as_ptr().cast_mut(),
-        number(
-            settings(plan()),
-            c"grade".as_ptr().cast_mut(),
-            grade_height(plan()),
-        ),
-    );
-    let all: *mut Json = get(plan(), c"levels".as_ptr().cast_mut());
-    {
-        let mut i: i32 = 0;
-        while i < count(all) {
-            {
-                let level: *mut Json = at(all, i);
-                let l: *mut Json = push(levels, node(OBJECT));
-                setstr(l, c"id".as_ptr().cast_mut(), id(level));
-                setstr(
-                    l,
-                    c"kind".as_ptr().cast_mut(),
-                    text(level, c"kind".as_ptr().cast_mut()),
-                );
-                setnum(
-                    l,
-                    c"elevation".as_ptr().cast_mut(),
-                    num(level, c"elevation".as_ptr().cast_mut()),
-                );
-                setnum(
-                    l,
-                    c"height".as_ptr().cast_mut(),
-                    number(level, c"height".as_ptr().cast_mut(), 96.0f64),
-                );
-            }
-            i += 1;
-        }
-    }
-    if tool == 1 {
-        setstr(
-            draft,
-            c"type".as_ptr().cast_mut(),
-            if (flag(draft, c"winders".as_ptr().cast_mut()) as i32) != 0 {
-                c"winder".as_ptr().cast_mut()
-            } else {
-                c"l".as_ptr().cast_mut()
-            },
+    let Some(state) = InspectorContext::<StairDiagram>::lookup(context) else {
+        return;
+    };
+    let Some(mut stair) = unsafe { PlanRef::from_raw(draft) }.duplicate() else {
+        return;
+    };
+    state.configure(stair.edit());
+    let layout = stair_profile(state.drawing.view(), stair.view());
+    let label = describe_stair(unsafe { PlanRef::from_raw(plan()) }, stair.view(), layout);
+    let mut text = [0u16; 256];
+    write_wide(&mut text, &label);
+    let Some(mut saved) = (unsafe { SavedDc::save(dc) }) else {
+        return;
+    };
+    let colors = ui_colors();
+    saved.fill(r, colors.field);
+    saved.transparent();
+    let Some(bottom) = saved.wrapped_footer(r, 8, colors.text, &text) else {
+        return;
+    };
+    r.bottom = bottom;
+    unsafe {
+        draw_stair_example(
+            dc,
+            r,
+            state.drawing.as_ptr().cast_mut(),
+            stair.as_mut_ptr(),
+            layout,
         );
     }
-    if tool == 7 {
-        setnum(
-            draft,
-            c"length".as_ptr().cast_mut(),
-            num(draft, c"width".as_ptr().cast_mut()),
-        );
-    }
-    if tool != 4 && tool != 7 {
-        setbool(
-            draft,
-            c"railLeft".as_ptr().cast_mut(),
-            !is(
-                draft,
-                c"rails".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
-            ) && !is(
-                draft,
-                c"rails".as_ptr().cast_mut(),
-                c"right".as_ptr().cast_mut(),
-            ),
-        );
-        setbool(
-            draft,
-            c"railRight".as_ptr().cast_mut(),
-            !is(
-                draft,
-                c"rails".as_ptr().cast_mut(),
-                c"none".as_ptr().cast_mut(),
-            ) && !is(
-                draft,
-                c"rails".as_ptr().cast_mut(),
-                c"left".as_ptr().cast_mut(),
-            ),
-        );
-    }
-    if ((tool == 0 && app().variant.get() != STAIR_KIND) || tool == 6)
-        && (app().stair_down.get() as i32) != 0
-    {
-        setbool(draft, c"down".as_ptr().cast_mut(), true);
-    }
-    let layout: StairLayout = stair_layout(sample, draft, None, null_mut::<c_void>());
-    theme_fill(dc, &raw mut r, ui_colors().field);
-    let state: i32 = SaveDC(dc);
-    SetBkMode(dc, 1);
-    SetTextColor(dc, ui_colors().text);
-    let label = describe_stair(PlanRef::from_raw(plan()), PlanRef::from_raw(draft), layout);
-    let mut line = [0u16; 256];
-    write_wide(&mut line, &label);
-    let mut text0: tagRECT = r;
-    InflateRect(&raw mut text0, -8i32, -8i32);
-    let h: i32 = DrawTextW(
-        dc,
-        &raw mut line as *mut u16,
-        -1i32,
-        &raw mut text0,
-        (((1024 | 16) | 1) | 2048) as u32,
-    );
-    text0.bottom = r.bottom - 8;
-    text0.top = text0.bottom - h;
-    text0.right = r.right - 8;
-    DrawTextW(
-        dc,
-        &raw mut line as *mut u16,
-        -1i32,
-        &raw mut text0,
-        ((16 | 1) | 2048) as u32,
-    );
-    r.bottom = text0.top - 8;
-    draw_stair_example(dc, r, sample, draft, layout);
-    RestoreDC(dc, state);
-    drop(sample);
 }
 
-unsafe fn stair_options_for(
-    owner: *mut c_void,
-    mut tool: i32,
-    shape_only: bool,
-    staged: *mut Json,
-) -> bool {
-    let preset: *mut StairPreset = app().stair_preset.as_ptr();
-    let shape: *mut Json = if !staged.is_null() {
-        staged
-    } else {
-        get(app().prefs.get(), c"stairs.newShaped".as_ptr().cast_mut())
-    };
-    let k: i32 = if tool == 1 && (flag(shape, c"winders".as_ptr().cast_mut()) as i32) != 0 {
-        3
-    } else {
-        tool
-    };
-    let o = stair_template(
-        PlanRef::from_raw(plan()),
-        PlanRef::from_raw(floor_data()),
-        &app().stair_preset.get(),
-        k,
-        PlanRef::from_raw(shape),
-    )
-    .map_or(null_mut(), json::Owned::into_raw);
-    if o.is_null() {
-        return false;
-    }
-    setstr(
-        o,
-        c"rails".as_ptr().cast_mut(),
-        if (*(&raw mut (*preset).rails as *mut i8) as i32) != 0 {
-            (&raw mut (*preset).rails as *mut i8)
-        } else {
-            c"both".as_ptr().cast_mut()
-        },
-    );
-    setbool(
-        o,
-        c"onlyOnDoubleClick".as_ptr().cast_mut(),
-        flag(shape, c"onlyOnDoubleClick".as_ptr().cast_mut()),
-    );
-    setbool(
-        o,
-        c"winders".as_ptr().cast_mut(),
-        flag(shape, c"winders".as_ptr().cast_mut()),
-    );
-    let mut f: [Setting; 12] = [Setting::default(); 12];
-    let mut n: i32 = 0;
-    if k >= 1 && k <= 3 {
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Shape"),
-            path: c"turn".as_ptr().cast_mut(),
-            label: wide_ptr!("Default direction"),
-            type_: CHOICE,
-            initial: 0.0f64,
-            min: 0.0f64,
-            max: 0.0f64,
-            options: c"right=Clockwise|left=Counterclockwise".as_ptr().cast_mut(),
-            ..Default::default()
-        };
+fn stair_controls(tool: i32, k: i32, shape_only: bool) -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    if (1..=3).contains(&k) {
+        fields
+            .add(
+                wide_str!("Shape"),
+                c"turn",
+                wide_str!("Default direction"),
+                CHOICE,
+            )
+            .options(c"right=Clockwise|left=Counterclockwise");
         if tool == 1 {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Shape"),
-                path: c"winders".as_ptr().cast_mut(),
-                label: wide_ptr!("Make winders"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
+            fields.add(
+                wide_str!("Shape"),
+                c"winders",
+                wide_str!("Make winders"),
+                CHECK_BOX,
+            );
         }
         if k == 2 {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Shape"),
-                path: c"gap".as_ptr().cast_mut(),
-                label: wide_ptr!("Gap"),
-                type_: DISTANCE,
-                initial: 4.0f64,
-                min: 0.0f64,
-                max: 120.0f64,
-                ..Default::default()
-            };
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Shape"),
-                path: c"splitLanding".as_ptr().cast_mut(),
-                label: wide_ptr!("Split landing"),
-                type_: CHECK_BOX,
-                ..Default::default()
-            };
+            fields
+                .add(wide_str!("Shape"), c"gap", wide_str!("Gap"), DISTANCE)
+                .range(4., 0., 120.);
+            fields.add(
+                wide_str!("Shape"),
+                c"splitLanding",
+                wide_str!("Split landing"),
+                CHECK_BOX,
+            );
         }
-        f[{
-            let old = n;
-            n += 1;
-            old
-        } as usize] = Setting {
-            page: wide_ptr!("Shape"),
-            path: c"onlyOnDoubleClick".as_ptr().cast_mut(),
-            label: wide_ptr!("Show only on double-click"),
-            type_: CHECK_BOX,
-            ..Default::default()
-        };
+        fields.add(
+            wide_str!("Shape"),
+            c"onlyOnDoubleClick",
+            wide_str!("Show only on double-click"),
+            CHECK_BOX,
+        );
     }
     if !shape_only {
         if k != 4 {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Size"),
-                path: c"width".as_ptr().cast_mut(),
-                label: if k == 7 {
-                    wide_ptr!("Size on click")
-                } else {
-                    wide_ptr!("Width")
-                },
-                type_: POSITIVE,
-                initial: 36.0f64,
-                min: 12.0f64,
-                max: 240.0f64,
-                ..Default::default()
-            };
+            fields
+                .add(
+                    wide_str!("Size"),
+                    c"width",
+                    if k == 7 {
+                        wide_str!("Size on click")
+                    } else {
+                        wide_str!("Width")
+                    },
+                    POSITIVE,
+                )
+                .range(36., 12., 240.);
         }
         if k < 6 && k != 4 {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Size"),
-                path: c"tread".as_ptr().cast_mut(),
-                label: wide_ptr!("Tread depth"),
-                type_: POSITIVE,
-                initial: 10.5f64,
-                min: 6.0f64,
-                max: 20.0f64,
-                ..Default::default()
-            };
+            fields
+                .add(
+                    wide_str!("Size"),
+                    c"tread",
+                    wide_str!("Tread depth"),
+                    POSITIVE,
+                )
+                .range(10.5f64, 6., 20.);
         }
-        if k != 7 && k != 4 {
-            f[{
-                let old = n;
-                n += 1;
-                old
-            } as usize] = Setting {
-                page: wide_ptr!("Size"),
-                path: c"rails".as_ptr().cast_mut(),
-                label: wide_ptr!("Railings"),
-                type_: CHOICE,
-                initial: 0.0f64,
-                min: 0.0f64,
-                max: 0.0f64,
-                options: c"both=Both sides|left=Left|right=Right|none=None"
-                    .as_ptr()
-                    .cast_mut(),
-                ..Default::default()
-            };
+        if !matches!(k, 4 | 7) {
+            fields
+                .add(wide_str!("Size"), c"rails", wide_str!("Railings"), CHOICE)
+                .options(c"both=Both sides|left=Left|right=Right|none=None");
         }
         if k != 7 {
-            (*(( &raw mut f  as *mut Setting)).offset({ let place =  &raw mut n ; let old = *place; *place += 1; old } as isize)) = Setting { page: wide_ptr!("Size"), path: c"railStyle".as_ptr().cast_mut(), label: wide_ptr!("Railing style"), type_: CHOICE, initial: 0.0f64, min: 0.0f64, max: 0.0f64, options: c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable".as_ptr().cast_mut(), ..Default::default() };
+            fields.add(wide_str!("Size"),c"railStyle",wide_str!("Railing style"),CHOICE).options(c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable");
         }
     }
-    let before: *mut Json = copy(o);
-    let mut ui: Inspector = Inspector {
-        title: if (shape_only as i32) != 0 {
-            wide_ptr!("New Shaped Staircase")
-        } else {
-            (if k == 7 {
-                wide_ptr!("New Landing")
-            } else {
-                (if k == 6 {
-                    wide_ptr!("New Ramp")
-                } else {
-                    wide_ptr!("New Staircase")
-                })
-            })
-        },
-        target: o,
-        fields: &raw mut f as *mut Setting,
-        count: n,
-        owner: owner,
+    fields
+}
+
+struct StairPreferences {
+    document: DrawingMark,
+    view: ViewMark,
+    prefs: *mut Json,
+    shape: u64,
+    settings: u64,
+}
+
+impl StairPreferences {
+    /// # Safety
+    /// Called with the editor's preferences and drawing attached.
+    unsafe fn capture() -> Option<Self> {
+        let document = DrawingMark::capture()?;
+        let prefs = app().prefs.get();
+        Some(Self {
+            document,
+            view: ViewMark::capture(),
+            prefs,
+            shape: unsafe { PlanRef::from_raw(prefs) }
+                .field(c"stairs.newShaped")
+                .stamp(0),
+            settings: unsafe { PlanRef::from_raw(plan()) }
+                .settings()
+                .field(c"stairs")
+                .stamp(0),
+        })
+    }
+    unsafe fn current(&self) -> bool {
+        self.document.current()
+            && self.view.current()
+            && app().prefs.get() == self.prefs
+            && unsafe { PlanRef::from_raw(app().prefs.get()) }
+                .field(c"stairs.newShaped")
+                .stamp(0)
+                == self.shape
+            && unsafe { PlanRef::from_raw(plan()) }
+                .settings()
+                .field(c"stairs")
+                .stamp(0)
+                == self.settings
+    }
+}
+
+fn copy_shape(shape: PlanRef<'_>) -> json::Owned {
+    if shape.kind() == OBJECT {
+        shape.duplicate().unwrap_or_else(json::Owned::empty_object)
+    } else {
+        json::Owned::empty_object()
+    }
+}
+
+fn update_preset(
+    preset: &mut StairPreset,
+    kind: i32,
+    slot: i32,
+    before: PlanRef<'_>,
+    next: PlanRef<'_>,
+) {
+    if kind != 4 && next.num(c"width") != before.num(c"width") {
+        if let Some(value) = preset.width.get_mut(slot as usize) {
+            *value = next.num(c"width");
+        }
+    }
+    if kind != 4 && kind < 6 && next.num(c"tread") != before.num(c"tread") {
+        preset.tread = next.num(c"tread");
+    }
+    if !matches!(kind, 4 | 7) && !before.is(c"rails", next.text(c"rails")) {
+        copy_label(&mut preset.rails, next.text(c"rails"));
+    }
+    if kind != 7 && !before.is(c"railStyle", next.text(c"railStyle")) {
+        copy_label(&mut preset.style, next.text(c"railStyle"));
+    }
+}
+
+/// # Safety
+/// The parent is the live inspector or null. A staged shape belongs to
+/// the suspended caller, never to the active drawing or preferences.
+unsafe fn stair_options_for(
+    owner: *mut c_void,
+    tool: i32,
+    shape_only: bool,
+    staged: Option<&mut json::Owned>,
+) -> bool {
+    let Some(mark) = (unsafe { StairPreferences::capture() }) else {
+        return false;
+    };
+    let editor = app();
+    let preset = editor.stair_preset.get();
+    let shape = staged.as_ref().map_or_else(
+        || unsafe { PlanRef::from_raw(editor.prefs.get()) }.field(c"stairs.newShaped"),
+        |s| s.view(),
+    );
+    let k = stair_kind(tool, shape);
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let level = drawing.field(c"levels").at(editor.level.get());
+    let Some(mut draft) = stair_template(drawing, level, &preset, k, shape) else {
+        return false;
+    };
+    let rails = fixed_cstr(&preset.rails);
+    draft
+        .edit()
+        .set_text(c"rails", if rails.is_empty() { c"both" } else { rails });
+    draft
+        .edit()
+        .set_flag(c"onlyOnDoubleClick", shape.flag(c"onlyOnDoubleClick"));
+    draft.edit().set_flag(c"winders", shape.flag(c"winders"));
+    let mut next = copy_shape(shape);
+    let Some(before) = draft.view().duplicate() else {
+        return false;
+    };
+    let diagram = StairDiagram {
+        drawing: diagram_plan(drawing),
+        tool,
+        down: ((tool == 0 && editor.variant.get() != STAIR_KIND) || tool == 6)
+            && editor.stair_down.get(),
+    };
+    let Some(ticket) = InspectorContext::register(Rc::new(diagram)) else {
+        return false;
+    };
+    let title: &[u16] = if shape_only {
+        wide_str!("New Shaped Staircase")
+    } else {
+        match k {
+            7 => wide_str!("New Landing"),
+            6 => wide_str!("New Ramp"),
+            _ => wide_str!("New Staircase"),
+        }
+    };
+    let options = Inspector {
+        owner,
         diagram: Some(stair_diagram),
-        context: &raw mut tool as *mut c_void,
+        context: ticket.token(),
         ..Default::default()
     };
-    let ok: bool = inspect_settings(&raw mut ui);
-    if ok {
-        if k >= 1 && k <= 3 {
-            let changed_shape: *mut Json = if !shape.is_null() && (*shape).kind == OBJECT {
-                copy(shape)
-            } else {
-                node(OBJECT)
-            };
-            setstr(
-                changed_shape,
-                c"turn".as_ptr().cast_mut(),
-                text(o, c"turn".as_ptr().cast_mut()),
-            );
-            setbool(
-                changed_shape,
-                c"winders".as_ptr().cast_mut(),
-                flag(o, c"winders".as_ptr().cast_mut()),
-            );
-            setbool(
-                changed_shape,
-                c"onlyOnDoubleClick".as_ptr().cast_mut(),
-                flag(o, c"onlyOnDoubleClick".as_ptr().cast_mut()),
-            );
-            if k == 2 {
-                setnum(
-                    changed_shape,
-                    c"gap".as_ptr().cast_mut(),
-                    num(o, c"gap".as_ptr().cast_mut()),
-                );
-                setbool(
-                    changed_shape,
-                    c"splitLanding".as_ptr().cast_mut(),
-                    flag(o, c"splitLanding".as_ptr().cast_mut()),
-                );
-            }
-            if !staged.is_null() {
-                merge_fields(staged, changed_shape);
-                drop(changed_shape);
-            } else if json_stamp(0u64, shape) != json_stamp(0u64, changed_shape) {
-                put(
-                    app().prefs.get(),
-                    c"stairs.newShaped".as_ptr().cast_mut(),
-                    changed_shape,
-                );
-                preferences_save();
-            } else {
-                drop(changed_shape);
-            }
-        }
-        if !shape_only {
-            if k != 4
-                && num(o, c"width".as_ptr().cast_mut()) != num(before, c"width".as_ptr().cast_mut())
-            {
-                let index = stair_kind(
-                    app().stair_kind.get(),
-                    PlanRef::from_raw(app().prefs.get()).field(c"stairs.newShaped"),
-                );
-                let mut current = app().stair_preset.get();
-                if let Some(width) = current.width.get_mut(index as usize) {
-                    *width = PlanRef::from_raw(o).num(c"width");
-                    app().stair_preset.set(current);
-                }
-            }
-            if k != 4
-                && k < 6
-                && num(o, c"tread".as_ptr().cast_mut()) != num(before, c"tread".as_ptr().cast_mut())
-            {
-                (*preset).tread = num(o, c"tread".as_ptr().cast_mut());
-            }
-            if k != 7
-                && k != 4
-                && !is(
-                    before,
-                    c"rails".as_ptr().cast_mut(),
-                    text(o, c"rails".as_ptr().cast_mut()),
-                )
-            {
-                snprintf(
-                    &raw mut (*preset).rails as *mut i8,
-                    size_of::<[i8; 8]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    text(o, c"rails".as_ptr().cast_mut()),
-                );
-            }
-            if k != 7
-                && !is(
-                    before,
-                    c"railStyle".as_ptr().cast_mut(),
-                    text(o, c"railStyle".as_ptr().cast_mut()),
-                )
-            {
-                snprintf(
-                    &raw mut (*preset).style as *mut i8,
-                    size_of::<[i8; 32]>(),
-                    c"%s".as_ptr().cast_mut(),
-                    text(o, c"railStyle".as_ptr().cast_mut()),
-                );
-            }
-        }
-        if staged.is_null() {
-            update_ui();
-            redraw();
+    let mut fields = stair_controls(tool, k, shape_only);
+    if !unsafe { fields.edit_using(title, &mut draft, options) } || !unsafe { mark.current() } {
+        return false;
+    }
+    if staged.is_none() && (editor.tool.get() != STAIR || editor.stair_kind.get() != tool) {
+        return false;
+    }
+    let item = draft.view();
+    let shaped = (1..=3).contains(&k);
+    if shaped {
+        let mut shape = next.edit();
+        shape.set_text(c"turn", item.text(c"turn"));
+        shape.set_flag(c"winders", item.flag(c"winders"));
+        shape.set_flag(c"onlyOnDoubleClick", item.flag(c"onlyOnDoubleClick"));
+        if k == 2 {
+            shape.set_number(c"gap", item.num(c"gap"));
+            shape.set_flag(c"splitLanding", item.flag(c"splitLanding"));
         }
     }
-    drop(before);
-    drop(o);
-    return ok;
+    if let Some(staged) = staged {
+        if shaped {
+            *staged = next;
+        }
+        return true;
+    }
+    if !shape_only {
+        let mut preset = editor.stair_preset.get();
+        update_preset(
+            &mut preset,
+            k,
+            stair_kind(tool, next.view()),
+            before.view(),
+            item,
+        );
+        editor.stair_preset.set(preset);
+    }
+    if shaped && next.view().stamp(0) != mark.shape {
+        unsafe { PlanEdit::from_raw(editor.prefs.get()) }.replace(c"stairs.newShaped", next);
+        unsafe {
+            preferences_save();
+        }
+    }
+    unsafe {
+        update_ui();
+        redraw();
+    }
+    true
 }
 
 unsafe fn stair_options(shape_only: bool) -> bool {
-    return stair_options_for(
-        null_mut::<c_void>(),
-        app().stair_kind.get(),
-        shape_only,
-        null_mut::<Json>(),
-    );
+    unsafe { stair_options_for(null_mut(), app().stair_kind.get(), shape_only, None) }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct StairDefaults {
-    pub shape: *mut Json,
-    pub edited: bool,
-    pub reset: bool,
+#[derive(Copy, Clone)]
+enum StairField {
+    Number(i32, f64, f64, f64),
+    Choice(&'static CStr, &'static CStr),
+    Action(&'static CStr),
 }
-const stair_fields: &[Setting; 12] = &[
-    Setting {
-        page: wide_ptr!("Stairs"),
-        path: c"stairs.width".as_ptr().cast_mut(),
-        label: wide_ptr!("Width"),
-        type_: POSITIVE,
-        initial: 36.0f64,
-        min: 12.0f64,
-        max: 240.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Stairs"),
-        path: c"stairs.tread".as_ptr().cast_mut(),
-        label: wide_ptr!("Tread depth"),
-        type_: POSITIVE,
-        initial: 10.5f64,
-        min: 4.0f64,
-        max: 30.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Stairs"),
-        path: c"stairs.nosing".as_ptr().cast_mut(),
-        label: wide_ptr!("Nosing"),
-        type_: DISTANCE,
-        initial: 1.0f64,
-        min: 0.0f64,
-        max: 3.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Stairs"),
-        path: c"stairs.stringers".as_ptr().cast_mut(),
-        label: wide_ptr!("Stringers"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"closed=Closed|open=Open|center=Center".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Stairs"),
-        path: c"stairs.railHeight".as_ptr().cast_mut(),
-        label: wide_ptr!("Railing height"),
-        type_: POSITIVE,
-        initial: 36.0f64,
-        min: 24.0f64,
-        max: 60.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Stairs"),
-        path: c"stairs.railStyle".as_ptr().cast_mut(),
-        label: wide_ptr!("Railing style"),
-        type_: CHOICE,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options:
-            c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable"
-                .as_ptr()
-                .cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Stairs"),
-        path: c"_shape".as_ptr().cast_mut(),
-        label: wide_ptr!("Direction and landing"),
-        type_: ACTION_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"New Shaped Staircase...".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Stairs"),
-        path: c"_resetStairs".as_ptr().cast_mut(),
-        label: wide_ptr!("Stairs and ramps"),
-        type_: ACTION_FIELD,
-        initial: 0.0f64,
-        min: 0.0f64,
-        max: 0.0f64,
-        options: c"Reset Stair Defaults".as_ptr().cast_mut(),
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Fit"),
-        path: c"stairs.targetRiser".as_ptr().cast_mut(),
-        label: wide_ptr!("Preferred riser"),
-        type_: POSITIVE,
-        initial: 6.75f64,
-        min: 1.0f64,
-        max: 30.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Fit"),
-        path: c"stairs.maxRiser".as_ptr().cast_mut(),
-        label: wide_ptr!("Maximum riser"),
-        type_: POSITIVE,
-        initial: 7.75f64,
-        min: 1.0f64,
-        max: 30.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Fit"),
-        path: c"stairs.minTread".as_ptr().cast_mut(),
-        label: wide_ptr!("Minimum tread"),
-        type_: POSITIVE,
-        initial: 10.0f64,
-        min: 4.0f64,
-        max: 30.0f64,
-        ..Setting::EMPTY
-    },
-    Setting {
-        page: wide_ptr!("Fit"),
-        path: c"stairs.headroom".as_ptr().cast_mut(),
-        label: wide_ptr!("Headroom"),
-        type_: POSITIVE,
-        initial: 80.0f64,
-        min: 1.0f64,
-        max: 300.0f64,
-        ..Setting::EMPTY
-    },
+const STAIR_FIELDS: &[(&[u16], &CStr, &[u16], StairField)] = &[
+    (
+        wide_str!("Stairs"),
+        c"stairs.width",
+        wide_str!("Width"),
+        StairField::Number(POSITIVE, 36., 12., 240.),
+    ),
+    (
+        wide_str!("Stairs"),
+        c"stairs.tread",
+        wide_str!("Tread depth"),
+        StairField::Number(POSITIVE, 10.5f64, 4., 30.),
+    ),
+    (
+        wide_str!("Stairs"),
+        c"stairs.nosing",
+        wide_str!("Nosing"),
+        StairField::Number(DISTANCE, 1., 0., 3.),
+    ),
+    (
+        wide_str!("Stairs"),
+        c"stairs.stringers",
+        wide_str!("Stringers"),
+        StairField::Choice(c"closed", c"closed=Closed|open=Open|center=Center"),
+    ),
+    (
+        wide_str!("Stairs"),
+        c"stairs.railHeight",
+        wide_str!("Railing height"),
+        StairField::Number(POSITIVE, 36., 24., 60.),
+    ),
+    (
+        wide_str!("Stairs"),
+        c"stairs.railStyle",
+        wide_str!("Railing style"),
+        StairField::Choice(
+            c"balusters",
+            c"balusters=Balusters|open=Open|middle=Middle rail|solid=Solid|glass=Glass|cable=Cable",
+        ),
+    ),
+    (
+        wide_str!("Stairs"),
+        c"_shape",
+        wide_str!("Direction and landing"),
+        StairField::Action(c"New Shaped Staircase..."),
+    ),
+    (
+        wide_str!("Stairs"),
+        c"_resetStairs",
+        wide_str!("Stairs and ramps"),
+        StairField::Action(c"Reset Stair Defaults"),
+    ),
+    (
+        wide_str!("Fit"),
+        c"stairs.targetRiser",
+        wide_str!("Preferred riser"),
+        StairField::Number(POSITIVE, 6.75f64, 1., 30.),
+    ),
+    (
+        wide_str!("Fit"),
+        c"stairs.maxRiser",
+        wide_str!("Maximum riser"),
+        StairField::Number(POSITIVE, 7.75f64, 1., 30.),
+    ),
+    (
+        wide_str!("Fit"),
+        c"stairs.minTread",
+        wide_str!("Minimum tread"),
+        StairField::Number(POSITIVE, 10., 4., 30.),
+    ),
+    (
+        wide_str!("Fit"),
+        c"stairs.headroom",
+        wide_str!("Headroom"),
+        StairField::Number(POSITIVE, 80., 1., 300.),
+    ),
 ];
-unsafe fn stair_choice(field0: &Setting) -> *mut i8 {
-    return if strcmp(field0.path, c"stairs.stringers".as_ptr().cast_mut()) == 0 {
-        c"closed".as_ptr().cast_mut()
-    } else {
-        c"balusters".as_ptr().cast_mut()
-    };
+
+fn default_stair_fields() -> InspectorFields {
+    let mut fields = InspectorFields::default();
+    for &(page, key, label, field) in STAIR_FIELDS {
+        match field {
+            StairField::Number(kind, start, low, high) => {
+                fields.add(page, key, label, kind).range(start, low, high);
+            }
+            StairField::Choice(_, options) => {
+                fields.add(page, key, label, CHOICE).options(options);
+            }
+            StairField::Action(button) => {
+                fields.add(page, key, label, ACTION_FIELD).options(button);
+            }
+        }
+    }
+    fields
 }
 
+struct StairDefaults {
+    shape: RefCell<json::Owned>,
+    edited: Cell<bool>,
+    reset: Cell<bool>,
+    busy: Cell<bool>,
+}
+
+/// # Safety
+/// This callback belongs to the active inspector. The context and changes
+/// are used as identities to acquire their owners on the editor thread.
 unsafe extern "C" fn edit_stair_defaults(h: *mut c_void, changes: *mut Json, context: *mut c_void) {
-    let d: *mut StairDefaults = context as *mut StairDefaults;
-    if (flag(changes, c"_shape".as_ptr().cast_mut()) as i32) != 0
-        && (stair_options_for(h, 2, true, (*d).shape) as i32) != 0
-    {
-        (*d).edited = true;
-    }
-    if !flag(changes, c"_resetStairs".as_ptr().cast_mut()) {
+    let Some(state) = InspectorContext::<StairDefaults>::lookup(context) else {
+        return;
+    };
+    let Some(update) = InspectorUpdate::for_edit(h, changes, context) else {
+        return;
+    };
+    if state.busy.get() {
         return;
     }
-    (*d).reset = true;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while (i < ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32)) {
-            {
-                let f = &stair_fields[i as usize];
-                if f.type_ == ACTION_FIELD {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if f.type_ == CHOICE {
-                    setstr(changes, f.path, stair_choice(f));
-                } else {
-                    setnum(changes, f.path, f.initial);
-                }
-                refresh_inspector_field(h, f.path);
+    let _guard = TemporaryCell::new(&state.busy, true);
+    let Some((edit, reset)) = update.edit(|values| {
+        (
+            values.view().flag(c"_shape"),
+            values.view().flag(c"_resetStairs"),
+        )
+    }) else {
+        return;
+    };
+    if edit {
+        let mut shape = copy_shape(state.shape.borrow().view());
+        if unsafe { stair_options_for(h, 2, true, Some(&mut shape)) } && update.active() {
+            state.shape.replace(shape);
+            state.edited.set(true);
+        }
+    }
+    if !reset || !update.active() {
+        return;
+    }
+    state.reset.set(true);
+    for &(_, key, _, field) in STAIR_FIELDS {
+        if matches!(field, StairField::Action(_)) {
+            continue;
+        }
+        if update
+            .edit(|mut values| match field {
+                StairField::Number(_, initial, _, _) => values.set_number(key, initial),
+                StairField::Choice(initial, _) => values.set_text(key, initial),
+                StairField::Action(_) => {}
+            })
+            .is_none()
+        {
+            break;
+        }
+        update.refresh(key);
+    }
+}
+
+fn remove_stair_defaults(mut settings: PlanEdit<'_>) {
+    for &(_, key, _, field) in STAIR_FIELDS {
+        let value = settings.view().property(key);
+        if value.is_null() {
+            continue;
+        }
+        let unchanged = match field {
+            StairField::Choice(text, _) => value.as_text() == text,
+            StairField::Number(_, number, _, _) => value.scalar_number() == number,
+            StairField::Action(_) => false,
+        };
+        if unchanged {
+            if let Some(name) = value.key().map(CStr::to_owned) {
+                settings.field(c"stairs").unset(&name);
             }
-            i += 1;
         }
     }
 }
 
+/// # Safety
+/// Called with the editor thread's current preferences and document.
 unsafe fn stair_defaults() {
-    let settings0: *mut Json = settings(plan());
-    let draft: *mut Json = node(OBJECT);
-    let shape: *mut Json = get(app().prefs.get(), c"stairs.newShaped".as_ptr().cast_mut());
-    put(
-        draft,
-        c"stairs".as_ptr().cast_mut(),
-        copy(get(settings0, c"stairs".as_ptr().cast_mut())),
-    );
-    let mut context: StairDefaults = StairDefaults {
-        shape: if !shape.is_null() && (*shape).kind == OBJECT {
-            copy(shape)
-        } else {
-            node(OBJECT)
-        },
-        ..Default::default()
+    let Some(mark) = (unsafe { StairPreferences::capture() }) else {
+        return;
     };
-    let mut fields = *stair_fields;
-    let mut ui: Inspector = Inspector {
-        title: wide_ptr!("Stair and Ramp Defaults"),
-        target: draft,
-        fields: fields.as_mut_ptr(),
-        count: ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32),
-        context: &raw mut context as *mut c_void,
+    let mut draft = json::Owned::empty_object();
+    draft
+        .edit()
+        .copy_field(unsafe { PlanRef::from_raw(plan()) }.settings(), c"stairs");
+    let shape =
+        copy_shape(unsafe { PlanRef::from_raw(app().prefs.get()) }.field(c"stairs.newShaped"));
+    let state = Rc::new(StairDefaults {
+        shape: RefCell::new(shape),
+        edited: Cell::new(false),
+        reset: Cell::new(false),
+        busy: Cell::new(false),
+    });
+    let Some(ticket) = InspectorContext::register(state.clone()) else {
+        return;
+    };
+    let ui = Inspector {
+        context: ticket.token(),
         on_edit: Some(edit_stair_defaults),
         ..Default::default()
     };
-    if inspect_settings(&raw mut ui) {
-        let stairs: *mut Json = get(draft, c"stairs".as_ptr().cast_mut());
-        if context.reset {
-            {
-                let mut i: i32 = 0;
-                'cycle1: while (i < ((size_of::<[Setting; 12]>() / size_of::<Setting>()) as i32)) {
-                    {
-                        let f = &stair_fields[i as usize];
-                        let value: *mut Json = property(draft, f.path);
-                        if value.is_null() || f.type_ == ACTION_FIELD {
-                            {
-                                i += 1;
-                                continue 'cycle1;
-                            }
-                        }
-                        if (if f.type_ == CHOICE {
-                            ((strcmp(str(value), stair_choice(f)) == 0) as i32)
-                        } else {
-                            (((*value).number == f.initial) as i32)
-                        }) != 0
-                        {
-                            unset(stairs, (*value).key);
-                        }
-                    }
-                    i += 1;
+    if !unsafe {
+        default_stair_fields().edit_using(wide_str!("Stair and Ramp Defaults"), &mut draft, ui)
+    } || !unsafe { mark.current() }
+    {
+        return;
+    }
+    if state.reset.get() {
+        remove_stair_defaults(draft.edit());
+    }
+    {
+        let mut cfg = unsafe { PlanEdit::from_raw(plan()) }.into_field(c"settings");
+        if draft.view().field(c"stairs").count() != 0 {
+            cfg.copy_field(draft.view(), c"stairs");
+        } else {
+            cfg.unset(c"stairs");
+        }
+    }
+    if state.edited.get() {
+        let shape = copy_shape(state.shape.borrow().view());
+        unsafe { PlanEdit::from_raw(app().prefs.get()) }.replace(c"stairs.newShaped", shape);
+        unsafe {
+            preferences_save();
+        }
+    }
+    if mark.document.current() {
+        unsafe {
+            changed(true);
+        }
+    }
+}
+
+#[test]
+fn stair_reset_keeps_custom_values_and_unrelated_settings() {
+    let mut draft = json::Owned::from_bytes(
+        br#"{"stairs":{"width":36,"tread":13,"railStyle":"balusters","headroom":80,"other":7}}"#,
+    )
+    .unwrap();
+    remove_stair_defaults(draft.edit());
+    let cfg = draft.view().field(c"stairs");
+    assert_eq!(cfg.count(), 2);
+    assert_eq!(cfg.num(c"tread"), 13.);
+    assert_eq!(cfg.num(c"other"), 7.);
+}
+
+/// # Safety
+/// The editor may activate tools, save preferences or update windows.
+#[no_mangle]
+pub unsafe extern "C" fn stair_command(cmd: i32) -> bool {
+    if !editor_available() {
+        return false;
+    }
+    let editor = app();
+    if (STAIR_KIND..STAIR_KIND + 8).contains(&cmd) {
+        let Some(mark) = DrawingMark::capture() else {
+            return true;
+        };
+        unsafe {
+            start_variant(STAIR, cmd, null_mut());
+        }
+        if !mark.current() || editor.tool.get() != STAIR || editor.variant.get() != cmd {
+            return true;
+        }
+        let tool = cmd - STAIR_KIND;
+        editor.stair_kind.set(tool);
+        let ask = matches!(tool, 1 | 2)
+            && !unsafe { PlanRef::from_raw(editor.prefs.get()) }
+                .field(c"stairs.newShaped")
+                .flag(c"onlyOnDoubleClick")
+            && !editor.main.get().is_null();
+        if ask && !unsafe { stair_options(true) } && mark.current() && editor.variant.get() == cmd {
+            unsafe {
+                set_tool(SELECT_TOOL);
+            }
+        }
+        unsafe {
+            update_ui();
+            redraw();
+        }
+        return true;
+    }
+    match cmd {
+        NEW_SHAPED_STAIR => {
+            if editor.tool.get() == STAIR && matches!(editor.stair_kind.get(), 1 | 2) {
+                unsafe {
+                    stair_options(true);
                 }
             }
         }
-        if count(stairs) != 0 {
-            put(settings0, c"stairs".as_ptr().cast_mut(), copy(stairs));
-        } else {
-            unset(settings0, c"stairs".as_ptr().cast_mut());
+        NEW_STAIR_OPTIONS | RESET_STAIR_OPTIONS => {
+            if editor.tool.get() == STAIR {
+                if cmd == NEW_STAIR_OPTIONS {
+                    unsafe {
+                        stair_options(false);
+                    }
+                } else {
+                    editor.stair_preset.set(StairPreset {
+                        rotation: editor.stair_preset.get().rotation,
+                        ..Default::default()
+                    });
+                    unsafe {
+                        update_ui();
+                        redraw();
+                    }
+                }
+            }
         }
-        if context.edited {
-            put(
-                app().prefs.get(),
-                c"stairs.newShaped".as_ptr().cast_mut(),
-                copy(context.shape),
-            );
-            preferences_save();
-        }
-        changed(true);
-    }
-    drop(context.shape);
-    drop(draft);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn stair_command(cmd: i32) -> bool {
-    if (cmd >= STAIR_KIND
-        && cmd < STAIR_KIND + ((size_of::<[*mut i8; 8]>() / size_of::<*mut i8>()) as i32))
-    {
-        start_variant(STAIR, cmd, null_mut::<Json>());
-        app().stair_kind.set(cmd - STAIR_KIND);
-        if (app().stair_kind.get() == 1 || app().stair_kind.get() == 2)
-            && !flag(
-                get(app().prefs.get(), c"stairs.newShaped".as_ptr().cast_mut()),
-                c"onlyOnDoubleClick".as_ptr().cast_mut(),
-            )
-            && !app().main.get().is_null()
-            && !stair_options(true)
-        {
-            set_tool(SELECT_TOOL);
-        }
-        update_ui();
-        redraw();
-        return true;
-    }
-    if cmd == NEW_SHAPED_STAIR {
-        if app().tool.get() == STAIR && (app().stair_kind.get() == 1 || app().stair_kind.get() == 2)
-        {
-            stair_options(true);
-        }
-        return true;
-    }
-    if cmd == NEW_STAIR_OPTIONS || cmd == RESET_STAIR_OPTIONS {
-        if app().tool.get() == STAIR {
-            if cmd == NEW_STAIR_OPTIONS {
-                stair_options(false);
-            } else {
-                let mut defaults: StairPreset = StairPreset::default();
-                memcpy(
-                    (&raw mut defaults.rotation as *mut f64) as *mut c_void,
-                    (&raw mut (*app().stair_preset.as_ptr()).rotation as *mut f64) as *mut c_void,
-                    size_of::<[f64; 9]>(),
-                );
-                app().stair_preset.set(defaults);
+        STAIR_DEFAULTS => unsafe { stair_defaults() },
+        DRAW_RAILING => unsafe { start_variant(HALF_WALL, DRAW_RAILING, null_mut()) },
+        STAIR_DOWN => {
+            editor.stair_down.set(!editor.stair_down.get());
+            unsafe {
                 update_ui();
                 redraw();
             }
         }
-        return true;
+        MAKE_WELL | ADD_STAIR_BREAK | REMOVE_STAIR_BREAK => unsafe { edit_stair_break(cmd) },
+        _ => return false,
     }
-    if cmd == STAIR_DEFAULTS {
-        stair_defaults();
-        return true;
+    true
+}
+
+fn flight_row(stair: PlanRef<'_>) -> bool {
+    !stair.is_null() && !stair.is(c"type", c"landing") && !stair.is(c"type", c"ramp")
+}
+
+unsafe fn edit_stair_break(cmd: i32) {
+    let editor = app();
+    let drawing = unsafe { PlanRef::from_raw(plan()) };
+    let stairs = drawing.field(c"stairs");
+    let active = stairs.resolve_child(editor.sel.get());
+    if !flight_row(active) {
+        unsafe {
+            notice(wide_ptr!("Select a flight of stairs first."));
+        }
+        return;
     }
-    if cmd == DRAW_RAILING {
-        start_variant(HALF_WALL, DRAW_RAILING, null_mut::<Json>());
-        return true;
-    }
-    if cmd == STAIR_DOWN {
-        app().stair_down.set(!app().stair_down.get());
-        update_ui();
-        redraw();
-        return true;
-    }
-    if cmd != MAKE_WELL && cmd != ADD_STAIR_BREAK && cmd != REMOVE_STAIR_BREAK {
-        return false;
-    }
-    let p: *mut Json = plan();
-    let o: *mut Json = app().sel.get();
-    if o.is_null()
-        || find_id(get(p, c"stairs".as_ptr().cast_mut()), id(o)) != o
-        || (is(
-            o,
-            c"type".as_ptr().cast_mut(),
-            c"landing".as_ptr().cast_mut(),
-        ) as i32)
-            != 0
-        || (is(o, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32) != 0
-    {
-        notice(wide_ptr!("Select a flight of stairs first."));
-        return true;
-    }
+    let library = unsafe { PlanRef::from_raw(scene_library().data) };
+    let locked = |item| group_locked(library, drawing, c"stairs", item);
     if cmd == MAKE_WELL {
-        let layout: StairLayout = stair_layout(p, o, None, null_mut::<c_void>());
-        if layout.upper.is_null() || (flag(o, c"down".as_ptr().cast_mut()) as i32) != 0 {
-            notice(wide_ptr!("Choose stairs that rise toward an upper floor."));
-            return true;
-        }
-        if !option(o, c"autoStairwell".as_ptr().cast_mut(), true) {
-            notice(wide_ptr!("This stair already has a manual stairwell."));
-            return true;
-        }
-        if !needs_stairwell(p, o, layout) {
-            if !item_locked(o) {
-                notice(wide_ptr!(
-                    "This stair does not need an opening in the floor above."
-                ));
+        let layout = stair_profile(drawing, active);
+        let row = active.as_ptr().cast_mut();
+        if layout.upper.is_null() || active.flag(c"down") {
+            unsafe {
+                notice(wide_ptr!("Choose stairs that rise toward an upper floor."));
             }
-            return true;
+        } else if !active.option(c"autoStairwell", true) {
+            unsafe {
+                notice(wide_ptr!("This stair already has a manual stairwell."));
+            }
+        } else if !unsafe { needs_stairwell(plan(), row, layout) } {
+            if !locked(active) {
+                unsafe {
+                    notice(wide_ptr!(
+                        "This stair does not need an opening in the floor above."
+                    ));
+                }
+            }
+        } else {
+            unsafe {
+                changed(create_stairwell(plan(), row));
+            }
         }
-        changed(create_stairwell(p, o));
-        return true;
+        return;
     }
-    let mut edited: bool = false;
-    {
-        let mut i: i32 = 0;
-        'cycle1: while i < selection_count() {
-            {
-                let st: *mut Json = selected_at(i);
-                if (item_locked(st) as i32) != 0
-                    || !(strcmp(entity_group(p, st), c"stairs".as_ptr().cast_mut()) == 0)
-                    || (is(
-                        st,
-                        c"type".as_ptr().cast_mut(),
-                        c"landing".as_ptr().cast_mut(),
-                    ) as i32)
-                        != 0
-                    || (is(st, c"type".as_ptr().cast_mut(), c"ramp".as_ptr().cast_mut()) as i32)
-                        != 0
-                {
-                    {
-                        i += 1;
-                        continue 'cycle1;
-                    }
-                }
-                if cmd == REMOVE_STAIR_BREAK {
-                    setbool(st, c"breakline".as_ptr().cast_mut(), false);
-                } else {
-                    unset(st, c"breakline".as_ptr().cast_mut());
-                }
-                edited = true;
-            }
-            i += 1;
+    let chosen: Vec<i32> = (0..editor.selection_len())
+        .filter_map(|i| stairs.child_index(editor.selection_at(i as i32)))
+        .filter(|&i| flight_row(stairs.at(i)) && !locked(stairs.at(i)))
+        .collect();
+    if chosen.is_empty() {
+        return;
+    }
+    let mut rows = unsafe { PlanEdit::from_raw(plan()) }.into_field(c"stairs");
+    for i in chosen {
+        if cmd == REMOVE_STAIR_BREAK {
+            rows.at(i).set_flag(c"breakline", false);
+        } else {
+            rows.at(i).unset(c"breakline");
         }
     }
-    if edited {
+    unsafe {
         changed(true);
     }
-    return true;
 }
 
 const rail_finishes: &[Setting; 5] = &[
